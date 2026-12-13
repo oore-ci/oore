@@ -18,7 +18,7 @@
 <p align="center">
   <a href="https://zerodha.tech"><img src="https://zerodha.tech/static/images/github-badge.svg" /></a>
   <br />
-  <a href="https://github.com/oore-ci/oore.build/actions/workflows/validate.yml"><img src="https://github.com/oore-ci/oore.build/actions/workflows/validate.yml/badge.svg?branch=master" alt="CI" /></a>
+  <a href="https://github.com/oore-ci/oore/actions/workflows/validate.yml"><img src="https://github.com/oore-ci/oore/actions/workflows/validate.yml/badge.svg?branch=master" alt="CI" /></a>
 </p>
 
 > **Alpha** — APIs, configuration formats, and CLI flags can change before the stable release.
