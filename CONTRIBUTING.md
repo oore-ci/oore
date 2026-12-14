@@ -1,13 +1,30 @@
 # Contributing to Oore
 
-Thank you for contributing to Oore.
+## Repository boundaries
+
+Start in the repository that owns the change. Core coordinates releases and
+self-hosted upgrades. Each release uses the full commit IDs recorded in that
+core revision.
+
+| Repository                                                  | Owns                                                                               | How core consumes it                                                                                |
+| ----------------------------------------------------------- | ---------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| [oore](https://github.com/oore-ci/oore)                     | Daemon, CLI, runner, contracts, native web runtime, installers and release tooling | Builds and signs the release bundles                                                                |
+| [oore-web](https://github.com/oore-ci/oore-web)             | Solid UI and demo                                                                  | Rolling PR for `tools/web.commit`                                                                   |
+| [oore-docs](https://github.com/oore-ci/oore-docs)           | Docs site and authored guides                                                      | Rolling PR for `tools/docs.commit`                                                                  |
+| [oore-website](https://github.com/oore-ci/oore-website)     | Marketing site                                                                     | Manual update to `tools/website.commit`                                                             |
+| [oore-client-js](https://github.com/oore-ci/oore-client-js) | JavaScript SDK generator and npm package                                           | `tools/client-js.commit` selects the preview generator. Web locks the published package separately. |
+
+Keep the [brand guidelines and artwork](shared/brand/BRAND.md) in core.
+Copy changed assets into each affected site in its own PR. Sites build from
+their own files. The screenshots in `shared/media/product/` illustrate the core README.
 
 ## Requirements
 
 Install these tools before you start:
 
 - Rust and Cargo
-- Bun
+- Bun and Node.js 24
+- actionlint (`make install-actionlint`)
 - Go
 - ShellCheck
 
@@ -21,9 +38,29 @@ cd oore
 make setup
 ```
 
-The UI lives in [oore-web](https://github.com/oore-ci/oore-web). Set
-`WEB_DIR` to use a checkout outside the default `../oore-web` location.
-`make setup-web` installs dependencies without switching an existing checkout.
+`make setup` installs core tooling and sets up `../oore-web` and `../oore-docs`.
+Missing siblings start at their pinned commits with detached HEADs. Create
+a branch in each checkout you plan to edit. Existing checkouts stay on their
+current revisions, so local validation can differ from CI. Pass `WEB_DIR`
+and `DOCS_DIR` to each Make invocation if your checkouts live elsewhere.
+
+## Working across repositories
+
+- **UI or guide only** — Run `make dev` or `make dev-docs` from core. Merge the
+  source PR first, then review the rolling pin PR in core.
+- **API or CLI** — Update the [reference contracts](#reference-contracts)
+  in the same core PR. Test the [preview SDK](#try-an-api-change-before-publishing-the-sdk)
+  for API changes and [preview the docs](#cross-repository-previews) for
+  reference changes. Link paired PRs and verify the final pins together.
+- **Website** — In a separate `oore-website` checkout, run
+  `bun install --frozen-lockfile`, then `make dev` and `make validate`.
+  After CI passes, propose the reviewed commit in core. Core stages the
+  installer scripts, worker and headers. The local site omits those routes.
+- **Installer or runtime** — Edit `scripts/`, `tools/website/` or `tools/web/`
+  in core. For bootstrap changes, use `make smoke-install` on a clean host. Run
+  `make validate-web-launcher` for the standalone server and updater.
+
+## Local checks
 
 Create a branch for one focused change.
 
