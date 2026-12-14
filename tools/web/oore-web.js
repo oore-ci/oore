@@ -6,7 +6,7 @@ import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import { spawn, spawnSync } from 'node:child_process'
-import releaseSigningPublicKey from '../../../tools/release-signing-key.pub' with { type: 'text' }
+import releaseSigningPublicKey from '../release-signing-key.pub' with { type: 'text' }
 
 const env = (...keys) => {
   const fallback = keys.pop()

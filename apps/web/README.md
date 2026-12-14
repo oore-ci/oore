@@ -24,8 +24,8 @@ native control or a hand-written widget role anywhere in `src`
 (`kit/sdk-controls`). Look in `node_modules/@ui-sdk/solid/package.json` for
 the component before drawing anything a person presses or types into.
 
-`tools` holds the lint plugins, the build check and `oore-web.js`, the
-launcher that serves the built app in a release.
+`tools` holds the lint plugins and build check. The standalone server and
+updater live in [tools/web](../../tools/web) at the repository root.
 
 ## Demo mode
 

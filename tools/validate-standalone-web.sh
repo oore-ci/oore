@@ -6,13 +6,19 @@ if [[ "$#" -gt 1 ]]; then
   exit 2
 fi
 
+dist="${WEB_DIST:-apps/web/dist}"
+if [[ ! -d "$dist" || -L "$dist" || ! -s "$dist/index.html" || -L "$dist/index.html" ]]; then
+  echo "Expected a built web UI with a regular index.html in $dist" >&2
+  exit 1
+fi
+
 if [[ "$#" -eq 1 ]]; then
   launcher="$1"
 else
   launcher_dir="$(mktemp -d "${TMPDIR:-/tmp}/oore-web-launcher.XXXXXX")"
   trap 'rm -rf -- "$launcher_dir"' EXIT
   launcher="$launcher_dir/oore-web-native"
-  bun build --compile --outfile "$launcher" apps/web/tools/oore-web.js
+  bun build --compile --outfile "$launcher" "${WEB_RELEASE_ENTRY:-tools/web/oore-web.js}"
   chmod +x "$launcher"
   if [[ "$(uname -s)" == Darwin ]]; then
     command -v codesign >/dev/null 2>&1 || {
@@ -28,13 +34,13 @@ fi
   --backend-url http://100.64.10.20:8787 \
   --browser-transport-protected \
   --backend-transport-protected \
-  --dist-dir apps/web/dist
+  --dist-dir "$dist"
 
 if "$launcher" validate-config \
   --listen 100.64.10.30:4174 \
   --backend-url http://100.64.10.20:8787 \
   --browser-transport-protected \
-  --dist-dir apps/web/dist; then
+  --dist-dir "$dist"; then
   echo 'Standalone launcher accepted an unprotected remote HTTP backend.' >&2
   exit 1
 fi
@@ -43,7 +49,7 @@ if "$launcher" validate-config \
   --listen 100.64.10.30:4174 \
   --backend-url http://100.64.10.20:8787 \
   --backend-transport-protected \
-  --dist-dir apps/web/dist; then
+  --dist-dir "$dist"; then
   echo 'Standalone launcher accepted an unprotected non-loopback listener.' >&2
   exit 1
 fi

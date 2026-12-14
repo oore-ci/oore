@@ -138,6 +138,7 @@ Notes:
 ## Project Structure
 
 ```
+tools/web/               Standalone oore-web server and updater
 apps/web/                Solid 2.0 + UI SDK (product UI)
 apps/docs/               Astro 7 + Fumadocs static documentation
 crates/oored/            Daemon — Axum HTTP server
@@ -148,6 +149,15 @@ crates/oore-google-play/ Google Play Developer API client
 crates/oore-cli-ui/      Shared terminal presentation for the CLIs
 shared/media/            Product screenshots used by the README, site, and docs
 ```
+
+## Standalone web runtime
+
+`make build-web` builds the production UI in `apps/web/dist`. Run
+`make validate-web-launcher` to build the UI and check the native launcher,
+or `make validate-web-dist WEB_DIST=/path/to/dist` to check a prebuilt UI.
+The release workflow uses the same production directory for hosted deployment
+and every web bundle. The installed launcher in `bin/oore-web` still resolves
+`web-dist` beside `bin`. Demo builds are for the demo deployment only.
 
 ## Website
 

@@ -11,9 +11,9 @@
 	register-runner release-smoke run-daemon run-runner setup-token \
 	rust-target-size clean-rust-debug-dry-run clean-rust-debug \
 	check-client-openapi smoke-install \
-	test-deployment-headers test-docs test-rust test-tools test-web \
+	test-deployment-headers test-docs test-rust test-tools test-web test-web-runtime \
 	validate validate-ci validate-docs validate-frontend validate-rust \
-	validate-shell validate-web-launcher validate-workflows
+	validate-shell validate-web-dist validate-web-launcher validate-workflows
 
 RUNNER_DAEMON_URL ?= http://127.0.0.1:8787
 CARGO_BUILD_JOBS ?= 4
@@ -44,7 +44,8 @@ PAGES_COMMIT_MESSAGE ?=
 RELEASE_INDEX_SOURCE ?= dist/github-releases.json
 RELEASE_INDEX_OUTPUT ?= dist/release-index
 RELEASE_INDEX_REPOSITORY ?= oore-ci/oore.build
-WEB_RELEASE_ENTRY ?= apps/web/tools/oore-web.js
+WEB_RELEASE_ENTRY ?= tools/web/oore-web.js
+WEB_DIST ?= apps/web/dist
 WEB_RELEASE_OUTPUT ?= dist
 RELEASE_TAG ?=
 RELEASE_OUTPUT ?= dist/releases/$(RELEASE_TAG)
@@ -86,7 +87,7 @@ deploy-web: build-web
 	$(WRANGLER) pages deploy apps/web/dist --project-name=$(PAGES_PROJECT_WEB)$(PAGES_BRANCH_FLAG)$(PAGES_COMMIT_HASH_FLAG)$(PAGES_COMMIT_MESSAGE_FLAG) --commit-dirty=true
 
 deploy-web-dist:
-	$(WRANGLER) pages deploy apps/web/dist --project-name=$(PAGES_PROJECT_WEB)$(PAGES_BRANCH_FLAG)$(PAGES_COMMIT_HASH_FLAG)$(PAGES_COMMIT_MESSAGE_FLAG) --commit-dirty=true
+	$(WRANGLER) pages deploy "$(WEB_DIST)" --project-name=$(PAGES_PROJECT_WEB)$(PAGES_BRANCH_FLAG)$(PAGES_COMMIT_HASH_FLAG)$(PAGES_COMMIT_MESSAGE_FLAG) --commit-dirty=true
 
 build-demo:
 	cd apps/web && bun run build:demo && bun run check:build --demo
@@ -99,9 +100,13 @@ deploy-demo-dist:
 
 lint-web:
 	cd apps/web && bun run lint
+	bun run oxlint --type-aware tools/web
 
-test-web:
+test-web: test-web-runtime
 	cd apps/web && bun --conditions=browser --conditions=development test ./src ./tools
+
+test-web-runtime:
+	bun test ./tools/web/
 
 # Documentation and website publication
 dev-docs:
@@ -283,7 +288,8 @@ check-client-openapi:
 	bun tools/check-client-openapi.ts apps/docs/public/openapi.json
 
 validate-web-launcher: build-web
-	bash tools/validate-standalone-web.sh
+validate-web-launcher validate-web-dist:
+	WEB_DIST="$(WEB_DIST)" WEB_RELEASE_ENTRY="$(WEB_RELEASE_ENTRY)" bash tools/validate-standalone-web.sh
 
 validate-frontend: format-check lint-web test-web check-client-openapi validate-web-launcher
 
