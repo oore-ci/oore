@@ -71,6 +71,28 @@ PAGES_BRANCH_FLAG :=$(if $(strip $(PAGES_BRANCH)), --branch=$(PAGES_BRANCH),)
 PAGES_COMMIT_HASH_FLAG :=$(if $(strip $(PAGES_COMMIT_HASH)), --commit-hash=$(PAGES_COMMIT_HASH),)
 PAGES_COMMIT_MESSAGE_FLAG :=$(if $(strip $(PAGES_COMMIT_MESSAGE)), --commit-message=$(PAGES_COMMIT_MESSAGE),)
 
+.PHONY: setup dev web-status preview-sdk check-web-preview dev-web-preview
+
+setup: setup-web
+	bun install --frozen-lockfile
+
+dev:
+	WEB_DIR="$(abspath $(WEB_DIR))" OORED_URL="$(OORED_DEV_DAEMON_URL)" bun tools/dev.ts
+
+web-status:
+	@echo "Release pin: $$(cat tools/web.commit)"
+	@git -C "$(WEB_DIR)" status --short --branch
+	@git -C "$(WEB_DIR)" rev-parse HEAD
+
+preview-sdk:
+	bash tools/preview-sdk.sh
+
+check-web-preview:
+	WEB_DIR="$(WEB_DIR)" bash tools/web-preview.sh check
+
+dev-web-preview:
+	WEB_DIR="$(WEB_DIR)" OORED_URL="$(OORED_DEV_DAEMON_URL)" bash tools/web-preview.sh dev
+
 # Web app
 setup-web:
 	@if [ ! -e "$(WEB_DIR)" ]; then \
@@ -82,7 +104,7 @@ setup-web:
 	cd "$(WEB_DIR)" && bun install --frozen-lockfile
 
 dev-web:
-	cd "$(WEB_DIR)" && bun run dev
+	cd "$(WEB_DIR)" && OORED_URL="$${OORED_URL:-$(OORED_DEV_DAEMON_URL)}" bun run dev
 
 dev-demo:
 	cd "$(WEB_DIR)" && bun run dev:demo

@@ -42,7 +42,7 @@ export function compareOperations(expected: Set<string>, actual: Set<string>) {
 }
 
 async function main() {
-  const [specPath, webDir = '../oore-web'] = process.argv.slice(2)
+  const [specPath, webDir = '../oore-web', mode] = process.argv.slice(2)
   if (!specPath) {
     throw new Error(
       'usage: bun tools/check-client-openapi.ts <openapi.json> [web-app-dir]',
@@ -55,6 +55,12 @@ async function main() {
   const { version } = JSON.parse(
     await readFile(path.join(clientDir, 'package.json'), 'utf8'),
   ) as { version: string }
+
+  if (version.startsWith('0.0.0-preview.') !== (mode === '--preview')) {
+    throw new Error(
+      `Unexpected @oore/client ${version} for ${mode ?? 'release'} validation`,
+    )
+  }
 
   const bundledSpec = path.join(clientDir, 'openapi/openapi.json')
   if (existsSync(bundledSpec)) {
