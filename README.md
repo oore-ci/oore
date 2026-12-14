@@ -150,6 +150,14 @@ crates/oore-cli-ui/      Shared terminal presentation for the CLIs
 shared/media/            Product screenshots used by the README, site, and docs
 ```
 
+## Web UI extraction
+
+[Oore Web](https://github.com/oore-ci/oore-web) now builds the UI independently.
+During the transition, releases still use `apps/web`. The revision in
+`tools/web.commit` is for validation only. Changing it checks both standalone
+builds, the client against this daemon’s API, and the production UI with the
+core launcher. Keep changes to the shipping UI in sync until cutover.
+
 ## Standalone web runtime
 
 `make build-web` builds the production UI in `apps/web/dist`. Run
