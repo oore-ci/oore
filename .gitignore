@@ -46,3 +46,6 @@ package-lock.json
 # PR screenshots belong in the PR, not the repository
 pr-screenshots/
 dist/sdk-preview/
+
+# Version-specific CLI export from make gen-cli-reference
+/contracts/cli/commands.json

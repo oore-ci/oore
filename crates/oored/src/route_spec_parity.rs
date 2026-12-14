@@ -103,7 +103,7 @@ fn has_method_call(call: &str, method: &str) -> bool {
 
 fn routes_in_spec() -> BTreeSet<(String, String)> {
     let spec: serde_json::Value =
-        serde_json::from_str(include_str!("../../../apps/docs/public/openapi.json")).unwrap();
+        serde_json::from_str(include_str!("../../../contracts/openapi.json")).unwrap();
     let mut routes = BTreeSet::new();
     for (path, item) in spec["paths"].as_object().unwrap() {
         for method in METHODS {
@@ -147,7 +147,7 @@ fn every_route_is_in_the_spec_and_every_spec_path_is_served() {
         .collect();
     assert!(
         missing_from_spec.is_empty() && not_served.is_empty(),
-        "routes missing from apps/docs/public/openapi.json: {missing_from_spec:?}\n\
+        "routes missing from contracts/openapi.json: {missing_from_spec:?}\n\
          spec paths the daemon does not serve: {not_served:?}"
     );
 }

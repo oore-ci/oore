@@ -20,6 +20,23 @@ const htmlPages = walk(dist)
   .map((file) => path.relative(dist, file))
   .filter((file) => file !== '404.html')
 
+// A missing linked source can silently remove both the HTML and its twin.
+for (const page of [
+  'reference/cli/commands.html',
+  'reference/config/oore-yaml-v2.html',
+  'reference/errors.html',
+  'reference/webhooks.html',
+]) {
+  if (!htmlPages.includes(page)) failures.push(`Missing reference page ${page}`)
+}
+
+for (const file of ['openapi.json', 'schema/oore-yaml-v2.json']) {
+  const source = readFileSync(path.join(dist, '../public', file))
+  if (!source.equals(readFileSync(path.join(dist, file)))) {
+    failures.push(`Built ${file} differs from its source`)
+  }
+}
+
 for (const page of htmlPages) {
   const twin = page.replace(/\.html$/, '.md')
   if (!existsSync(path.join(dist, twin))) {

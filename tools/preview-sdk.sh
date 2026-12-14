@@ -11,7 +11,7 @@ if ! git -C "$source_dir" cat-file -e "$sha^{commit}" 2>/dev/null; then
   git clone --quiet --no-checkout https://github.com/oore-ci/oore-client-js.git "$source_dir"
 fi
 git -C "$source_dir" archive "$sha" | tar -x -C "$tmp/package"
-cp apps/docs/public/openapi.json "$tmp/package/openapi/openapi.json"
+cp contracts/openapi.json "$tmp/package/openapi/openapi.json"
 (
   cd "$tmp/package"
   bun install --frozen-lockfile

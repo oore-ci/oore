@@ -48,7 +48,7 @@ jobs:
               - 'tools/web.commit'
               - '.github/workflows/web.yml'
               - '.github/workflows/release.yml'
-              - 'apps/docs/public/openapi.json'
+              - 'contracts/openapi.json'
               - 'shared/brand/**'
               - 'tools/check-client-openapi.ts'
               - 'tools/validate-standalone-web.sh'
@@ -63,6 +63,7 @@ jobs:
               - '.github/workflows/validate.yml'
               - '.github/actions/setup-js/**'
             docs:
+              - 'contracts/**'
               - 'apps/docs/**'
               - 'shared/brand/**'
               - 'shared/media/product/**'
@@ -74,6 +75,8 @@ jobs:
               - '.github/workflows/validate.yml'
               - '.github/actions/setup-js/**'
             rust:
+              - 'contracts/**'
+              - 'apps/docs/content/docs/**/*.mdx'
               - 'crates/**'
               - 'apps/docs/public/openapi.json'
               - 'Cargo.toml'
@@ -86,6 +89,7 @@ jobs:
               - '.github/workflows/validate.yml'
               - '.github/actions/setup-rust/**'
             installer:
+              - 'contracts/openapi.json'
               - 'crates/oore/**'
               - 'crates/oore-cli-ui/**'
               - 'crates/oore-contract/**'

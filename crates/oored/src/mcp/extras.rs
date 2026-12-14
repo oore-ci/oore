@@ -10,8 +10,7 @@ pub const OORE_YAML_URI: &str = "oore://docs/oore-yaml-v2.md";
 
 /// The docs page, read when the daemon is built, so it always matches this
 /// version. Its front matter is dropped.
-const OORE_YAML_PAGE: &str =
-    include_str!("../../../../apps/docs/content/docs/reference/config/oore-yaml-v2.mdx");
+const OORE_YAML_PAGE: &str = include_str!("../../../../contracts/reference/oore-yaml-v2.mdx");
 
 fn oore_yaml_markdown() -> String {
     let body = OORE_YAML_PAGE

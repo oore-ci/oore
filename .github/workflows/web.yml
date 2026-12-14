@@ -59,7 +59,12 @@ jobs:
         run: |
           test "$(git rev-parse HEAD)" = "${{ steps.web.outputs.sha }}"
           bun install --frozen-lockfile
-          bun ../core/tools/check-client-openapi.ts ../core/apps/docs/public/openapi.json .
+          # Older tags with an extracted UI still kept the schema in apps/docs.
+          spec=../core/contracts/openapi.json
+          if [[ ! -d ../core/contracts ]]; then
+            spec=../core/apps/docs/public/openapi.json
+          fi
+          bun ../core/tools/check-client-openapi.ts "$spec" .
           make lint-web test-web
           make build-demo
           mv dist ../demo

@@ -140,6 +140,7 @@ Notes:
 
 ```
 tools/web/               Standalone oore-web server and updater
+contracts/               Core API, CLI, pipeline and daemon reference files
 apps/docs/               Astro 7 + Fumadocs static documentation
 crates/oored/            Daemon — Axum HTTP server
 crates/oore/             Operator CLI — Clap

@@ -20,7 +20,7 @@ fi
     await Bun.write("package.json", JSON.stringify(pkg, null, 2))
   '
   bun install --ignore-scripts
-  bun "$core/tools/check-client-openapi.ts" "$core/apps/docs/public/openapi.json" . --preview
+  bun "$core/tools/check-client-openapi.ts" "$core/contracts/openapi.json" . --preview
   if [[ "$1" == dev ]]; then
     cat > preview.config.ts <<'CONFIG'
 import config from './vite.config.ts'

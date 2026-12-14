@@ -1,11 +1,11 @@
 .PHONY: \
 	build build-demo build-docs build-release-index build-web bump-version \
-	check check-docs-types check-openapi check-rust \
+	check check-docs-inputs check-docs-reference check-docs-types check-openapi check-openapi-mirror check-rust \
 	clean-dev-state compile-web-release-launchers deployment-header-smoke dev-demo dev-docs dev-fresh-setup dev-web doctor \
 	deploy-demo deploy-demo-dist deploy-docs deploy-docs-dist \
 	deploy-release-index-dist deploy-site-dist deploy-web deploy-web-dist \
 	fix format format-check format-rust format-rust-check \
-	gen-error-codes gen-openapi install-actionlint install-local \
+	gen-cli-reference gen-docs-reference gen-error-codes gen-openapi install-actionlint install-local \
 	lint lint-docs lint-rust lint-rust-full lint-web lint-web-runtime \
 	package-release-assets preview-docs preview-web \
 	register-runner release-smoke run-daemon run-runner setup-token setup-web \
@@ -145,13 +145,13 @@ test-web-runtime:
 	bun test ./tools/web/
 
 # Documentation and website publication
-dev-docs:
+dev-docs: check-docs-inputs
 	cd apps/docs && bun run dev
 
 preview-docs:
 	cd apps/docs && bun run preview
 
-build-docs:
+build-docs: check-docs-inputs
 	cd apps/docs && bun run build
 
 deploy-site-dist:
@@ -213,6 +213,9 @@ check-rust:
 	cargo check --workspace --locked
 
 # The workspace has no executable doc-tests; skip rustdoc invocation across all crates.
+ifneq ($(wildcard apps/docs/content/docs),)
+test-rust: export OORE_DOCS_CONTENT ?= $(CURDIR)/apps/docs/content/docs
+endif
 test-rust:
 	cargo test --workspace --locked --lib --bins --tests
 
@@ -264,18 +267,53 @@ clean-rust-debug-dry-run:
 clean-rust-debug:
 	cargo clean --profile dev
 
-# OpenAPI
-gen-openapi:
-	cargo run -p oore-contract --features openapi --bin openapi-export --locked > apps/docs/public/openapi.json
-	@echo "OpenAPI spec generated → apps/docs/public/openapi.json"
+# Core contracts and their public documentation paths
+gen-docs-reference: gen-openapi gen-cli-reference gen-error-codes
 
+gen-cli-reference:
+	@set -eu; tmp="$$(mktemp)"; trap 'rm -f "$$tmp"' EXIT; \
+		cargo run -p oore --locked -- commands --markdown > "$$tmp"; \
+		cp "$$tmp" contracts/cli/commands.mdx; \
+		cargo run -p oore --locked -- commands --json > "$$tmp"; \
+		cp "$$tmp" contracts/cli/commands.json
+
+gen-openapi:
+	@set -eu; tmp="$$(mktemp)"; trap 'rm -f "$$tmp"' EXIT; \
+		cargo run -p oore-contract --features openapi --bin openapi-export --locked > "$$tmp"; \
+		cp "$$tmp" contracts/openapi.json; \
+		if [ -d apps/docs/public ]; then \
+			chmod 644 "$$tmp"; \
+			mv -f "$$tmp" apps/docs/public/openapi.json; \
+		fi
+
+# The released SDK fetches this path as raw JSON. A Git symlink would
+# return its target path to raw.githubusercontent.com.
+check-openapi-mirror:
+	@test ! -L apps/docs/public/openapi.json && cmp -s contracts/openapi.json apps/docs/public/openapi.json || \
+		{ echo "Expected a regular copy of contracts/openapi.json in apps/docs/public. Run make gen-openapi."; exit 1; }
+
+check-docs-inputs: check-openapi-mirror
+	@test contracts/cli/commands.mdx -ef apps/docs/content/docs/reference/cli/commands.mdx
+	@test contracts/reference/errors.mdx -ef 'apps/docs/content/docs/reference/(product-values)/errors.mdx'
+	@test contracts/reference/webhooks.mdx -ef apps/docs/content/docs/reference/webhooks.mdx
+	@test contracts/reference/oore-yaml-v2.mdx -ef apps/docs/content/docs/reference/config/oore-yaml-v2.mdx
+	@test contracts/schema/oore-yaml-v2.json -ef apps/docs/public/schema/oore-yaml-v2.json
+
+check-docs-reference: check-openapi
+	cargo test -p oore --locked --bin oore the_reference_page_matches_the_cli
+	cargo test -p oored --locked --lib error_catalog::tests::docs_error_code_table_is_current
+
+ifneq ($(wildcard apps/docs/public),)
+check-docs-reference: check-docs-inputs
+check-openapi: check-openapi-mirror
+endif
 check-openapi:
 	@set -eu; \
 		openapi_tmp="$$(mktemp)"; \
 		trap 'rm -f "$$openapi_tmp"' EXIT; \
 		cargo run -p oore-contract --features openapi --bin openapi-export --locked > "$$openapi_tmp"; \
-		if ! cmp -s apps/docs/public/openapi.json "$$openapi_tmp"; then \
-			echo "apps/docs/public/openapi.json is stale; run make gen-openapi"; \
+		if ! cmp -s contracts/openapi.json "$$openapi_tmp"; then \
+			echo "contracts/openapi.json is stale; run make gen-openapi"; \
 			exit 1; \
 		fi
 
@@ -321,7 +359,7 @@ smoke-install:
 # The web app builds against the published @oore/client; its bundled spec must
 # match the daemon's.
 check-client-openapi:
-	bun tools/check-client-openapi.ts apps/docs/public/openapi.json "$(WEB_DIR)"
+	bun tools/check-client-openapi.ts contracts/openapi.json "$(WEB_DIR)"
 
 validate-web-launcher: build-web
 validate-web-launcher validate-web-dist:

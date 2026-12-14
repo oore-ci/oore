@@ -46,6 +46,30 @@ you open a pull request.
 For interface changes, inspect the result at desktop and compact widths. Check
 keyboard navigation, focus order, loading states, empty states, and errors.
 
+## Reference contracts
+
+Core owns `contracts/`. The daemon and CLI embed `contracts/openapi.json`,
+and the MCP resource embeds `contracts/reference/oore-yaml-v2.mdx`.
+Rust builds and SDK previews can use these files without the docs app.
+
+| Change                       | How to update the reference                                                                                                                 |
+| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| Rust API                     | Run `make gen-openapi` and commit both JSON files.                                                                                          |
+| CLI commands or flags        | Run `make gen-cli-reference` and commit `contracts/cli/commands.mdx`. The version-specific `commands.json` export is ignored.               |
+| Daemon error catalog         | Run `make gen-error-codes` to refresh the table in `contracts/reference/errors.mdx`.                                                        |
+| Pipeline or webhook behavior | Edit the schema in `contracts/schema/` and the relevant page in `contracts/reference/`. Run `make test-rust` for parser and payload checks. |
+
+Run `make gen-docs-reference` to refresh all generated files and
+`make check-docs-reference` to check them without rewriting anything.
+`make test-rust` also reads authored pipeline examples from the docs app.
+Set `OORE_DOCS_CONTENT` to test another content directory.
+
+The docs app links to the core reference pages and schema. Keep
+`apps/docs/public/openapi.json` as a regular, byte-identical copy while
+`oore-client-js` downloads that raw path from release tags. A Git symlink
+would serve the target path as text. `make build-docs` checks these inputs
+and verifies the published files and reference routes.
+
 ## Working across core and web
 
 Run `make dev` to start the daemon and Vite together. For example,

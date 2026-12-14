@@ -17,7 +17,7 @@ use crate::extractors::AuthUser;
 
 /// The OpenAPI file generated from this source tree. `make check-openapi`
 /// keeps it equal to what `openapi-export` prints.
-const OPENAPI_JSON: &str = include_str!("../../../apps/docs/public/openapi.json");
+const OPENAPI_JSON: &str = include_str!("../../../contracts/openapi.json");
 
 /// Optional API features every daemon of this version has. Add one string
 /// per feature a client may want to detect; clients ignore unknown ones.

@@ -1,7 +1,7 @@
 //! Standalone binary that prints the Oore CI OpenAPI 3.1 specification to stdout.
 //!
 //! Usage:
-//!   cargo run -p oore-contract --features openapi --bin openapi-export --locked > apps/docs/public/openapi.json
+//!   make gen-openapi
 //!
 //! This is used in CI (`make gen-openapi`) to generate a static spec file that
 //! the Fumadocs site bundles and serves.

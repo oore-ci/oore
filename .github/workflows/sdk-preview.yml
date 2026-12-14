@@ -2,7 +2,7 @@ name: Preview web SDK
 on:
   pull_request:
     paths:
-      - apps/docs/public/openapi.json
+      - contracts/openapi.json
       - tools/client-js.commit
       - tools/preview-sdk.sh
       - tools/web-preview.sh

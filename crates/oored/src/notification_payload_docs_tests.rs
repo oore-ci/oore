@@ -1,5 +1,5 @@
 //! The example payloads on the "Outbound webhooks" docs page
-//! (`apps/docs/content/docs/reference/webhooks.mdx`) must have the same
+//! (`contracts/reference/webhooks.mdx`) must have the same
 //! fields as the payloads this module sends, so the docs cannot drift.
 //!
 //! Each `json` block on the page with an `event` field is compared, key by
@@ -11,7 +11,7 @@ use serde_json::Value;
 
 fn docs_examples() -> Vec<Value> {
     let page = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../apps/docs/content/docs/reference/webhooks.mdx");
+        .join("../../contracts/reference/webhooks.mdx");
     let text = std::fs::read_to_string(&page).unwrap();
     let mut examples = Vec::new();
     let mut lines = text.lines();
@@ -211,7 +211,7 @@ async fn webhook_docs_examples_match_the_payloads_sent() {
 fn webhook_docs_list_every_release_event() {
     let page = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../apps/docs/content/docs/reference/webhooks.mdx"),
+            .join("../../contracts/reference/webhooks.mdx"),
     )
     .unwrap();
     let kinds = [
