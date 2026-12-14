@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-PUBLIC_DIR="$ROOT_DIR/apps/site/public"
+PUBLIC_DIR="${1:-$ROOT_DIR/dist/website}"
 
 mkdir -p "$PUBLIC_DIR"
 

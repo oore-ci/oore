@@ -105,7 +105,7 @@
   ],
   "settings": {
     "tailwindcss": {
-      "entryPoint": "apps/site/src/styles.css"
+      "entryPoint": "apps/docs/src/styles.css"
     }
   },
   "rules": {

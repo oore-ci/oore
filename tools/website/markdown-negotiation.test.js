@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 
-import worker, { acceptsMarkdown } from '../public/_worker.js'
+import worker, { acceptsMarkdown } from './_worker.js'
 
 const env = {
   ASSETS: {

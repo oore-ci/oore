@@ -30,6 +30,7 @@ jobs:
       installer: ${{ steps.filter.outputs.installer }}
       installer_macos: ${{ steps.filter.outputs.installer_macos }}
       tooling: ${{ steps.filter.outputs.tooling }}
+      website: ${{ steps.filter.outputs.website }}
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -58,10 +59,8 @@ jobs:
               - '.github/actions/setup-js/**'
             docs:
               - 'apps/docs/**'
-              - 'apps/site/**'
               - 'shared/brand/**'
               - 'shared/media/product/**'
-              - 'tools/sync-install-scripts.sh'
               - 'bun.lock'
               - 'package.json'
               - '.oxfmtrc.json'
@@ -107,6 +106,16 @@ jobs:
               - 'crates/oore-contract/src/install_root.rs'
               - 'rust-toolchain.toml'
               - '.github/actions/setup-rust/**'
+            website:
+              - 'tools/website.commit'
+              - 'tools/website/**'
+              - 'tools/stage-website.sh'
+              - 'tools/sync-install-scripts.sh'
+              - 'tools/release-signing-key.pub'
+              - 'scripts/install.sh'
+              - 'scripts/uninstall.sh'
+              - '.github/workflows/website.yml'
+              - '.github/workflows/release.yml'
             tooling:
               - 'scripts/**'
               - 'tools/**'
@@ -154,16 +163,16 @@ jobs:
         run: make format-check
 
       - name: Lint
-        run: make lint-docs lint-site
+        run: make lint-docs
 
       - name: Test
-        run: make test-site test-docs
+        run: make test-docs
 
       - name: Type check
         run: make check-docs-types
 
       - name: Build static output
-        run: make build-docs build-site
+        run: make build-docs
 
   rust:
     name: Rust
@@ -256,10 +265,19 @@ jobs:
       - name: Lint workflows and shell scripts, run tool tests
         run: make validate-ci
 
+  website:
+    needs: changes
+    if: needs.changes.outputs.website == 'true'
+    uses: ./.github/workflows/website.yml
+    with:
+      revision: ${{ github.sha }}
+      preview: true
+      rehearse: true
+
   required:
     name: Required validation
     if: ${{ always() && !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
-    needs: [changes, frontend, docs, rust, installer, installer_macos, tooling]
+    needs: [changes, frontend, docs, rust, installer, installer_macos, tooling, website]
     runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-latest' || vars.RUNNER_LINUX || 'oore-linux' }}
     timeout-minutes: 5
     env:
@@ -269,11 +287,12 @@ jobs:
       RUST_RESULT: ${{ needs.rust.result }}
       INSTALLER_RESULT: ${{ needs.installer.result }}
       INSTALLER_MACOS_RESULT: ${{ needs.installer_macos.result }}
+      WEBSITE_RESULT: ${{ needs.website.result }}
       TOOLING_RESULT: ${{ needs.tooling.result }}
     steps:
       - name: Evaluate path-aware validation
         run: |
           test "$CHANGES_RESULT" = success
-          for result in "$FRONTEND_RESULT" "$DOCS_RESULT" "$RUST_RESULT" "$INSTALLER_RESULT" "$INSTALLER_MACOS_RESULT" "$TOOLING_RESULT"; do
+          for result in "$FRONTEND_RESULT" "$DOCS_RESULT" "$RUST_RESULT" "$INSTALLER_RESULT" "$INSTALLER_MACOS_RESULT" "$TOOLING_RESULT" "$WEBSITE_RESULT"; do
             case "$result" in success|skipped) ;; *) exit 1 ;; esac
           done
