@@ -911,13 +911,17 @@ jobs:
           # published release may deploy it.
           bash trusted/tools/require-current-release.sh "$RELEASE_TAG" --most-recent
 
+          # On detached checkouts Wrangler infers "HEAD", a preview deployment.
           PAGES_COMMIT_HASH="$RELEASE_COMMIT"
           "$GITHUB_WORKSPACE/trusted/node_modules/.bin/wrangler" pages deploy \
             trusted/dist/website \
-            --project-name=oore \
+            --project-name=oore --branch=stable \
             --commit-hash="$PAGES_COMMIT_HASH" \
             --commit-message="$PAGES_COMMIT_MESSAGE" \
             --commit-dirty=true
+
+      - name: Verify production installer endpoints before publishing the index
+        run: bash trusted/tools/verify-live-installer.sh trusted/dist/website
 
   deploy-release-index:
     name: Deploy release index
