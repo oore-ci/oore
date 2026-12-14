@@ -12,7 +12,7 @@
 	rust-target-size clean-rust-debug-dry-run clean-rust-debug \
 	check-client-openapi smoke-install \
 	test-deployment-headers test-docs test-rust test-tools test-web test-web-runtime \
-	validate validate-ci validate-docs validate-frontend validate-rust \
+	validate validate-ci validate-docs validate-extracted-docs validate-frontend validate-rust \
 	validate-shell validate-web-dist validate-web-launcher validate-workflows
 
 RUNNER_DAEMON_URL ?= http://127.0.0.1:8787
@@ -153,6 +153,9 @@ preview-docs:
 
 build-docs: check-docs-inputs
 	cd apps/docs && bun run build
+
+validate-extracted-docs: build-docs
+	bash tools/validate-extracted-docs.sh
 
 deploy-site-dist:
 	$(WRANGLER) pages deploy dist/website --project-name=$(PAGES_PROJECT_SITE)$(PAGES_BRANCH_FLAG)$(PAGES_COMMIT_HASH_FLAG)$(PAGES_COMMIT_MESSAGE_FLAG) --commit-dirty=true

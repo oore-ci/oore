@@ -70,6 +70,24 @@ The docs app links to the core reference pages and schema. Keep
 would serve the target path as text. `make build-docs` checks these inputs
 and verifies the published files and reference routes.
 
+## Verify the extracted documentation
+
+[Oore Docs](https://github.com/oore-ci/oore-docs) contains the standalone
+Astro site. Releases still publish `apps/docs` during the transition.
+Keep authored changes in both trees until the release build switches over.
+For generated pages, edit only the core contracts.
+
+Run `make validate-extracted-docs` after installing core dependencies.
+It builds the bundled site and the exact revision in `tools/docs.commit`
+using this checkout's contracts, then compares the complete output. It
+uses the pinned Git objects from `../oore-docs` or `DOCS_DIR` when available
+and fetches them otherwise. Your sibling working files stay untouched.
+
+To preview uncommitted edits in the sibling checkout, run
+`make -C ../oore-docs setup CORE_DIR="$PWD"` and `make -C ../oore-docs dev`.
+Run `make -C ../oore-docs sync-reference CORE_DIR="$PWD"` after regenerating
+contracts. No Rust toolchain is needed to build the standalone site.
+
 ## Working across core and web
 
 Run `make dev` to start the daemon and Vite together. For example,
