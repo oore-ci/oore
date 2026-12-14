@@ -54,39 +54,38 @@ Rust builds and SDK previews can use these files without the docs app.
 
 | Change                       | How to update the reference                                                                                                                 |
 | ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| Rust API                     | Run `make gen-openapi` and commit both JSON files.                                                                                          |
+| Rust API                     | Run `make gen-openapi` and commit `contracts/openapi.json`.                                                                                 |
 | CLI commands or flags        | Run `make gen-cli-reference` and commit `contracts/cli/commands.mdx`. The version-specific `commands.json` export is ignored.               |
 | Daemon error catalog         | Run `make gen-error-codes` to refresh the table in `contracts/reference/errors.mdx`.                                                        |
 | Pipeline or webhook behavior | Edit the schema in `contracts/schema/` and the relevant page in `contracts/reference/`. Run `make test-rust` for parser and payload checks. |
 
 Run `make gen-docs-reference` to refresh all generated files and
 `make check-docs-reference` to check them without rewriting anything.
-`make test-rust` also reads authored pipeline examples from the docs app.
-Set `OORE_DOCS_CONTENT` to test another content directory.
+`make test-rust` checks authored pipeline examples when a sibling docs
+checkout is available. CI checks those examples at the exact docs pin.
 
-The docs app links to the core reference pages and schema. Keep
-`apps/docs/public/openapi.json` as a regular, byte-identical copy while
-`oore-client-js` downloads that raw path from release tags. A Git symlink
-would serve the target path as text. `make build-docs` checks these inputs
-and verifies the published files and reference routes.
+## Building documentation
 
-## Verify the extracted documentation
+The Astro site lives in [Oore Docs](https://github.com/oore-ci/oore-docs).
+Run `make setup-docs` to create a sibling checkout at the pinned revision
+and install its locked dependencies. An existing checkout stays on its
+current branch. Set `DOCS_DIR` to use a different path.
 
-[Oore Docs](https://github.com/oore-ci/oore-docs) contains the standalone
-Astro site. Releases still publish `apps/docs` during the transition.
-Keep authored changes in both trees until the release build switches over.
-For generated pages, edit only the core contracts.
+Run `make dev-docs` to preview the current core reference files or
+`make validate-docs` to run the site checks and verify its output. Both
+refresh the ignored reference inputs from this checkout. Run
+`make sync-docs-reference` to refresh a running dev server.
 
-Run `make validate-extracted-docs` after installing core dependencies.
-It builds the bundled site and the exact revision in `tools/docs.commit`
-using this checkout's contracts, then compares the complete output. It
-uses the pinned Git objects from `../oore-docs` or `DOCS_DIR` when available
-and fetches them otherwise. Your sibling working files stay untouched.
+To ship an authored change, update `tools/docs.commit` to the full reviewed
+SHA. Validation and releases build a fresh checkout with the **core
+revision being tested or released**. The standalone site's `tools/core.commit`
+is only a default for working without a local core tree.
 
-To preview uncommitted edits in the sibling checkout, run
-`make -C ../oore-docs setup CORE_DIR="$PWD"` and `make -C ../oore-docs dev`.
-Run `make -C ../oore-docs sync-reference CORE_DIR="$PWD"` after regenerating
-contracts. No Rust toolchain is needed to build the standalone site.
+The build job produces a static artifact. The Pages job downloads it
+without running the docs build with deployment credentials. Historical
+tags containing the bundled Astro app use their own source and Makefile.
+SDK consumers should read `contracts/openapi.json` from a published tag,
+using `apps/docs/public/openapi.json` only for tags missing the new path.
 
 ## Working across core and web
 

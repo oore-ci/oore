@@ -1,22 +1,18 @@
 {
   "name": "oore-build",
   "private": true,
-  "workspaces": [
-    "apps/*"
-  ],
   "scripts": {
     "format": "oxfmt .",
     "format:check": "oxfmt --check .",
     "lint": "oxlint --type-aware .",
     "lint:fix": "oxlint --type-aware --fix .",
-    "update:latest": "bun update --latest --recursive"
+    "update:latest": "bun update --latest"
   },
   "devDependencies": {
     "@types/bun": "^1.4.3",
     "@types/node": "^26.4.0",
     "oxfmt": "0.65.0",
     "oxlint": "1.80.0",
-    "oxlint-tailwindcss": "^1.10.2",
     "oxlint-tsgolint": "7.0.2001",
     "wrangler": "4.151.3"
   },

@@ -1,6 +1,6 @@
 .PHONY: \
 	build build-demo build-docs build-release-index build-web bump-version \
-	check check-docs-inputs check-docs-reference check-docs-types check-openapi check-openapi-mirror check-rust \
+	check check-docs-dist check-docs-reference check-docs-types check-openapi check-rust \
 	clean-dev-state compile-web-release-launchers deployment-header-smoke dev-demo dev-docs dev-fresh-setup dev-web doctor \
 	deploy-demo deploy-demo-dist deploy-docs deploy-docs-dist \
 	deploy-release-index-dist deploy-site-dist deploy-web deploy-web-dist \
@@ -8,11 +8,11 @@
 	gen-cli-reference gen-docs-reference gen-error-codes gen-openapi install-actionlint install-local \
 	lint lint-docs lint-rust lint-rust-full lint-web lint-web-runtime \
 	package-release-assets preview-docs preview-web \
-	register-runner release-smoke run-daemon run-runner setup-token setup-web \
+	register-runner release-smoke run-daemon run-runner setup-token setup-web setup-docs sync-docs-reference \
 	rust-target-size clean-rust-debug-dry-run clean-rust-debug \
 	check-client-openapi smoke-install \
 	test-deployment-headers test-docs test-rust test-tools test-web test-web-runtime \
-	validate validate-ci validate-docs validate-extracted-docs validate-frontend validate-rust \
+	validate validate-ci validate-docs validate-frontend validate-rust \
 	validate-shell validate-web-dist validate-web-launcher validate-workflows
 
 RUNNER_DAEMON_URL ?= http://127.0.0.1:8787
@@ -46,6 +46,8 @@ RELEASE_INDEX_OUTPUT ?= dist/release-index
 RELEASE_INDEX_REPOSITORY ?= oore-ci/oore.build
 WEB_RELEASE_ENTRY ?= tools/web/oore-web.js
 # Local development may use a sibling checkout. Releases only consume artifacts.
+DOCS_DIR ?= ../oore-docs
+DOCS_DIST ?= $(DOCS_DIR)/dist
 WEB_DIR ?= ../oore-web
 WEB_DIST ?= $(WEB_DIR)/dist
 DEMO_DIST ?= $(WEB_DIR)/dist
@@ -73,7 +75,7 @@ PAGES_COMMIT_MESSAGE_FLAG :=$(if $(strip $(PAGES_COMMIT_MESSAGE)), --commit-mess
 
 .PHONY: setup dev web-status preview-sdk check-web-preview dev-web-preview
 
-setup: setup-web
+setup: setup-web setup-docs
 	bun install --frozen-lockfile
 
 dev:
@@ -145,26 +147,36 @@ test-web-runtime:
 	bun test ./tools/web/
 
 # Documentation and website publication
-dev-docs: check-docs-inputs
-	cd apps/docs && bun run dev
+setup-docs:
+	@if [ ! -e "$(DOCS_DIR)" ]; then bash tools/checkout-docs.sh "$(DOCS_DIR)"; fi
+	$(MAKE) -C "$(DOCS_DIR)" setup CORE_DIR="$(CURDIR)"
+
+sync-docs-reference:
+	$(MAKE) -C "$(DOCS_DIR)" sync-reference CORE_DIR="$(CURDIR)"
+
+dev-docs: sync-docs-reference
+	$(MAKE) -C "$(DOCS_DIR)" dev
 
 preview-docs:
-	cd apps/docs && bun run preview
+	$(MAKE) -C "$(DOCS_DIR)" preview
 
-build-docs: check-docs-inputs
-	cd apps/docs && bun run build
+build-docs: sync-docs-reference
+	$(MAKE) -C "$(DOCS_DIR)" build
+	$(MAKE) check-docs-dist
 
-validate-extracted-docs: build-docs
-	bash tools/validate-extracted-docs.sh
+check-docs-dist:
+	cmp contracts/openapi.json "$(DOCS_DIR)/dist/openapi.json"
+	cmp contracts/schema/oore-yaml-v2.json "$(DOCS_DIR)/dist/schema/oore-yaml-v2.json"
+	cmp contracts/cli/commands.mdx "$(DOCS_DIR)/content/docs/reference/cli/commands.mdx"
 
 deploy-site-dist:
 	$(WRANGLER) pages deploy dist/website --project-name=$(PAGES_PROJECT_SITE)$(PAGES_BRANCH_FLAG)$(PAGES_COMMIT_HASH_FLAG)$(PAGES_COMMIT_MESSAGE_FLAG) --commit-dirty=true
 
 deploy-docs: build-docs
-	$(WRANGLER) pages deploy apps/docs/dist --project-name=$(PAGES_PROJECT_DOCS)$(PAGES_BRANCH_FLAG)$(PAGES_COMMIT_HASH_FLAG)$(PAGES_COMMIT_MESSAGE_FLAG) --commit-dirty=true
+	$(WRANGLER) pages deploy "$(DOCS_DIST)" --project-name=$(PAGES_PROJECT_DOCS)$(PAGES_BRANCH_FLAG)$(PAGES_COMMIT_HASH_FLAG)$(PAGES_COMMIT_MESSAGE_FLAG) --commit-dirty=true
 
 deploy-docs-dist:
-	$(WRANGLER) pages deploy apps/docs/dist --project-name=$(PAGES_PROJECT_DOCS)$(PAGES_BRANCH_FLAG)$(PAGES_COMMIT_HASH_FLAG)$(PAGES_COMMIT_MESSAGE_FLAG) --commit-dirty=true
+	$(WRANGLER) pages deploy "$(DOCS_DIST)" --project-name=$(PAGES_PROJECT_DOCS)$(PAGES_BRANCH_FLAG)$(PAGES_COMMIT_HASH_FLAG)$(PAGES_COMMIT_MESSAGE_FLAG) --commit-dirty=true
 
 # ── Release discovery index ───────────────────────────────────────
 build-release-index:
@@ -192,14 +204,14 @@ package-release-assets:
 deploy-release-index-dist:
 	$(WRANGLER) pages deploy $(RELEASE_INDEX_OUTPUT) --project-name=$(PAGES_PROJECT_RELEASES) --branch=$(PAGES_RELEASES_BRANCH)$(PAGES_COMMIT_HASH_FLAG)$(PAGES_COMMIT_MESSAGE_FLAG) --commit-dirty=true
 
-check-docs-types:
-	cd apps/docs && bun run types:check
+check-docs-types: sync-docs-reference
+	cd "$(DOCS_DIR)" && bun run types:check
 
-lint-docs:
-	cd apps/docs && bun run lint
+lint-docs: sync-docs-reference
+	cd "$(DOCS_DIR)" && bun run lint
 
-test-docs:
-	cd apps/docs && bun run test
+test-docs: sync-docs-reference
+	cd "$(DOCS_DIR)" && bun run test
 
 test-deployment-headers:
 	bun test tools/check-deployment-headers.test.ts
@@ -216,8 +228,8 @@ check-rust:
 	cargo check --workspace --locked
 
 # The workspace has no executable doc-tests; skip rustdoc invocation across all crates.
-ifneq ($(wildcard apps/docs/content/docs),)
-test-rust: export OORE_DOCS_CONTENT ?= $(CURDIR)/apps/docs/content/docs
+ifneq ($(wildcard $(DOCS_DIR)/content/docs),)
+test-rust: export OORE_DOCS_CONTENT ?= $(abspath $(DOCS_DIR))/content/docs
 endif
 test-rust:
 	cargo test --workspace --locked --lib --bins --tests
@@ -283,33 +295,12 @@ gen-cli-reference:
 gen-openapi:
 	@set -eu; tmp="$$(mktemp)"; trap 'rm -f "$$tmp"' EXIT; \
 		cargo run -p oore-contract --features openapi --bin openapi-export --locked > "$$tmp"; \
-		cp "$$tmp" contracts/openapi.json; \
-		if [ -d apps/docs/public ]; then \
-			chmod 644 "$$tmp"; \
-			mv -f "$$tmp" apps/docs/public/openapi.json; \
-		fi
-
-# The released SDK fetches this path as raw JSON. A Git symlink would
-# return its target path to raw.githubusercontent.com.
-check-openapi-mirror:
-	@test ! -L apps/docs/public/openapi.json && cmp -s contracts/openapi.json apps/docs/public/openapi.json || \
-		{ echo "Expected a regular copy of contracts/openapi.json in apps/docs/public. Run make gen-openapi."; exit 1; }
-
-check-docs-inputs: check-openapi-mirror
-	@test contracts/cli/commands.mdx -ef apps/docs/content/docs/reference/cli/commands.mdx
-	@test contracts/reference/errors.mdx -ef 'apps/docs/content/docs/reference/(product-values)/errors.mdx'
-	@test contracts/reference/webhooks.mdx -ef apps/docs/content/docs/reference/webhooks.mdx
-	@test contracts/reference/oore-yaml-v2.mdx -ef apps/docs/content/docs/reference/config/oore-yaml-v2.mdx
-	@test contracts/schema/oore-yaml-v2.json -ef apps/docs/public/schema/oore-yaml-v2.json
+		cp "$$tmp" contracts/openapi.json
 
 check-docs-reference: check-openapi
 	cargo test -p oore --locked --bin oore the_reference_page_matches_the_cli
 	cargo test -p oored --locked --lib error_catalog::tests::docs_error_code_table_is_current
 
-ifneq ($(wildcard apps/docs/public),)
-check-docs-reference: check-docs-inputs
-check-openapi: check-openapi-mirror
-endif
 check-openapi:
 	@set -eu; \
 		openapi_tmp="$$(mktemp)"; \
@@ -347,8 +338,6 @@ validate-shell:
 	shellcheck scripts/*.sh tools/*.sh
 	@for script in scripts/*.sh tools/*.sh; do bash -n "$$script" || exit 1; done
 
-# A leading ./ makes Bun treat the argument as a path instead of a name filter
-# that would also match apps/*/tools tests.
 test-tools:
 	bun test ./tools/
 
@@ -370,7 +359,9 @@ validate-web-launcher validate-web-dist:
 
 validate-frontend: format-check lint-web test-web check-client-openapi validate-web-launcher
 
-validate-docs: format-check lint-docs test-docs check-docs-types build-docs
+validate-docs: sync-docs-reference
+	$(MAKE) -C "$(DOCS_DIR)" validate
+	$(MAKE) check-docs-dist
 
 validate-rust: format-rust-check lint-rust test-rust check-openapi
 

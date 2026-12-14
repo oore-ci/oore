@@ -35,8 +35,8 @@
 - The product UI lives in oore-ci/oore-web. Pin a reviewed full commit in `tools/web.commit`.
 - Keep the standalone server and updater in `tools/web`. Keep demo output out of release bundles.
 - Never commit PR screenshots to the repository. Attach them to the pull request instead.
-- `apps/docs` stays on Base UI through Fumadocs.
-- Keep `apps/docs` as an Astro and Fumadocs static site.
+- The Astro and Fumadocs site lives in oore-ci/oore-docs. Pin its reviewed SHA in `tools/docs.commit`.
+- Keep contract files in `contracts/`. Build the pinned docs with the release revision’s contracts.
 - The website lives in oore-ci/oore-website. Keep installer and Pages routing here.
 
 ## Backend

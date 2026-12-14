@@ -64,23 +64,17 @@ jobs:
               - '.github/actions/setup-js/**'
             docs:
               - 'tools/docs.commit'
-              - 'tools/validate-extracted-docs.sh'
+              - 'tools/checkout-docs.sh'
               - 'contracts/**'
-              - 'apps/docs/**'
-              - 'shared/brand/**'
-              - 'shared/media/product/**'
-              - 'bun.lock'
-              - 'package.json'
-              - '.oxfmtrc.json'
-              - '.oxlintrc.json'
+              - '.github/workflows/docs.yml'
+              - '.github/workflows/release.yml'
               - 'Makefile'
               - '.github/workflows/validate.yml'
-              - '.github/actions/setup-js/**'
             rust:
+              - 'tools/docs.commit'
+              - 'tools/checkout-docs.sh'
               - 'contracts/**'
-              - 'apps/docs/content/docs/**/*.mdx'
               - 'crates/**'
-              - 'apps/docs/public/openapi.json'
               - 'Cargo.toml'
               - 'Cargo.lock'
               - 'rust-toolchain.toml'
@@ -151,48 +145,11 @@ jobs:
         run: make lint-web-runtime test-web-runtime
 
   docs:
-    name: Docs
-    needs: changes
-    if: needs.changes.result == 'success' && needs.changes.outputs.docs == 'true'
-    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-latest' || vars.RUNNER_LINUX || 'oore-linux' }}
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: ./.github/actions/setup-js
-
-      - name: Format check
-        if: needs.changes.outputs.frontend != 'true'
-        run: make format-check
-
-      - name: Lint
-        run: make lint-docs
-
-      - name: Test
-        run: make test-docs
-
-      - name: Type check
-        run: make check-docs-types
-
-      - name: Build static output
-        run: make build-docs
-
-  extracted_docs:
-    name: Compare extracted docs
     needs: changes
     if: needs.changes.outputs.docs == 'true'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 24
-      - uses: ./.github/actions/setup-js
-      - run: make validate-extracted-docs
+    uses: ./.github/workflows/docs.yml
+    with:
+      revision: ${{ github.sha }}
 
   rust:
     name: Rust
@@ -217,7 +174,13 @@ jobs:
 
       # Runs on macOS so the macOS-gated code paths are tested too.
       - name: Test
-        run: make test-rust
+        run: |
+          # Read authored YAML examples from the same pin without running
+          # any external build scripts on the persistent macOS runner.
+          docs="$(mktemp -d)"
+          trap 'rm -rf "$docs"' EXIT
+          bash tools/checkout-docs.sh "$docs/site"
+          OORE_DOCS_CONTENT="$docs/site/content/docs" make test-rust
 
   installer:
     name: Installer (Linux)
@@ -304,7 +267,7 @@ jobs:
   required:
     name: Required validation
     if: ${{ always() && !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
-    needs: [changes, frontend, docs, rust, installer, installer_macos, tooling, website, extracted_web, extracted_docs]
+    needs: [changes, frontend, docs, rust, installer, installer_macos, tooling, website, extracted_web]
     runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-latest' || vars.RUNNER_LINUX || 'oore-linux' }}
     timeout-minutes: 5
     env:
@@ -314,7 +277,6 @@ jobs:
       RUST_RESULT: ${{ needs.rust.result }}
       INSTALLER_RESULT: ${{ needs.installer.result }}
       INSTALLER_MACOS_RESULT: ${{ needs.installer_macos.result }}
-      EXTRACTED_DOCS_RESULT: ${{ needs.extracted_docs.result }}
       EXTRACTED_WEB_RESULT: ${{ needs.extracted_web.result }}
       WEBSITE_RESULT: ${{ needs.website.result }}
       TOOLING_RESULT: ${{ needs.tooling.result }}
@@ -322,6 +284,6 @@ jobs:
       - name: Evaluate path-aware validation
         run: |
           test "$CHANGES_RESULT" = success
-          for result in "$FRONTEND_RESULT" "$DOCS_RESULT" "$RUST_RESULT" "$INSTALLER_RESULT" "$INSTALLER_MACOS_RESULT" "$TOOLING_RESULT" "$WEBSITE_RESULT" "$EXTRACTED_WEB_RESULT" "$EXTRACTED_DOCS_RESULT"; do
+          for result in "$FRONTEND_RESULT" "$DOCS_RESULT" "$RUST_RESULT" "$INSTALLER_RESULT" "$INSTALLER_MACOS_RESULT" "$TOOLING_RESULT" "$WEBSITE_RESULT" "$EXTRACTED_WEB_RESULT"; do
             case "$result" in success|skipped) ;; *) exit 1 ;; esac
           done

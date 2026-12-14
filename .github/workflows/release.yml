@@ -145,6 +145,12 @@ jobs:
     with:
       revision: ${{ needs.source.outputs.commit }}
 
+  docs:
+    needs: source
+    uses: ./.github/workflows/docs.yml
+    with:
+      revision: ${{ needs.source.outputs.commit }}
+
   website:
     needs: [source, publish-release]
     uses: ./.github/workflows/website.yml
@@ -154,8 +160,9 @@ jobs:
 
   deploy:
     name: Deploy Pages
-    needs: [source, acceptance, release, publish-release, website, web]
+    needs: [source, acceptance, release, publish-release, website, web, docs]
     env:
+      DOCS_DIST: ${{ needs.docs.outputs.dist }}
       WEB_DIST: ${{ needs.web.outputs.dist }}
     runs-on: ${{ vars.RUNNER_MACOS || 'oore-mac' }}
     timeout-minutes: 30
@@ -197,6 +204,11 @@ jobs:
 
       - name: Install dependencies
         run: bun install --frozen-lockfile
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-docs-dist-${{ needs.source.outputs.commit }}
+          path: ${{ env.DOCS_DIST }}
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -258,8 +270,6 @@ jobs:
           export PAGES_COMMIT_HASH
           export PAGES_COMMIT_MESSAGE="$tag"
           export WRANGLER="./node_modules/.bin/wrangler"
-
-          make build-docs
 
           # Deploy serially so one release does not burst Cloudflare's Pages API.
           bash trusted/tools/deploy-pages-with-retry.sh deploy-docs-dist
@@ -413,7 +423,7 @@ jobs:
 
   release:
     name: Build release assets
-    needs: [source, acceptance, rust, rust-linux, web]
+    needs: [source, acceptance, rust, rust-linux, web, docs]
     env:
       WEB_DIST: ${{ needs.web.outputs.dist }}
     runs-on: ${{ vars.RUNNER_MACOS || 'oore-mac' }}

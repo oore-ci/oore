@@ -16,7 +16,6 @@
     ".pi/**",
     ".roo/**",
     ".windsurf/**",
-    "apps/docs/public/openapi.json",
     "contracts/openapi.json",
     "contracts/cli/commands.mdx",
     "research/fumadocs-astro-7-architecture.md",

@@ -141,15 +141,22 @@ Notes:
 ```
 tools/web/               Standalone oore-web server and updater
 contracts/               Core API, CLI, pipeline and daemon reference files
-apps/docs/               Astro 7 + Fumadocs static documentation
 crates/oored/            Daemon — Axum HTTP server
 crates/oore/             Operator CLI — Clap
 crates/oore-runner/      Build runner agent
 crates/oore-contract/    Shared data types (Serde structs)
 crates/oore-google-play/ Google Play Developer API client
 crates/oore-cli-ui/      Shared terminal presentation for the CLIs
-shared/media/            Product screenshots used by the README, site, and docs
+shared/media/            Product screenshots used by the README
 ```
+
+## Documentation
+
+[Oore Docs](https://github.com/oore-ci/oore-docs) hosts the Astro and
+Fumadocs source. Run `make setup-docs` and `make dev-docs` to preview it
+with the current core contracts. Releases build the commit pinned in
+`tools/docs.commit`. See the [contributor guide](CONTRIBUTING.md#building-documentation)
+for local checkouts and reference generation.
 
 ## Product UI
 
