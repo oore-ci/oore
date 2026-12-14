@@ -1,0 +1,118 @@
+name: Website
+on:
+  workflow_call:
+    inputs:
+      revision:
+        type: string
+        required: true
+      preview:
+        type: boolean
+        required: true
+      rehearse:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  # Build outside the self-hosted deployment runners, without Pages credentials.
+  website:
+    name: Build website (${{ matrix.channel }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      matrix:
+        channel: ${{ fromJSON(inputs.preview && '["stable","preview"]' || '["stable"]') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: inputs.rehearse
+        with:
+          ref: ${{ inputs.revision }}
+          persist-credentials: false
+          path: proposed
+
+      - name: Resolve the published stable site source
+        id: stable
+        if: matrix.channel == 'stable'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        # Build the site from the newest published stable release, not the
+        # moving stable branch, so an alpha release never ships stable
+        # content that has not been released.
+        run: |
+          set -euo pipefail
+          stable_tag="$(
+            gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+              --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' |
+              { grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true; } | sort -V | tail -n1
+          )"
+          if [[ -n "$stable_tag" ]]; then
+            printf 'ref=refs/tags/%s\n' "$stable_tag" >> "$GITHUB_OUTPUT"
+          else
+            echo '::warning::No stable release is published yet. Building the site from the stable branch.'
+            printf 'ref=refs/heads/stable\n' >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.stable.outputs.ref || inputs.revision }}
+          persist-credentials: false
+          path: core
+
+      - name: Resolve website revision
+        id: pin
+        run: |
+          set -euo pipefail
+          if [[ -f core/tools/website.commit ]]; then
+            sha="$(cat core/tools/website.commit)"
+            [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || exit 1
+            echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          else
+            test -f core/apps/site/package.json
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.pin.outputs.sha
+        with:
+          repository: oore-ci/oore-website
+          ref: ${{ steps.pin.outputs.sha }}
+          persist-credentials: false
+          path: website
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.4
+
+      - name: Build pinned website
+        if: steps.pin.outputs.sha
+        working-directory: website
+        run: |
+          bun install --frozen-lockfile
+          make test
+          mv dist ../assets
+
+      - name: Build bundled website for pre-extraction tags
+        if: ${{ !steps.pin.outputs.sha }}
+        working-directory: core
+        run: |
+          bun install --frozen-lockfile
+          make build-site
+          mv apps/site/dist ../assets
+          # The protected workflow checkout supplies these at deployment.
+          rm -f ../assets/{install,uninstall,_worker.js,_headers}
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: website-${{ matrix.channel }}
+          path: assets/
+          if-no-files-found: error
+          overwrite: true
+
+      - name: Rehearse staging with the proposed installer
+        if: inputs.rehearse
+        run: bash proposed/tools/stage-website.sh assets

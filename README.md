@@ -140,7 +140,6 @@ Notes:
 ```
 apps/web/                Solid 2.0 + UI SDK (product UI)
 apps/docs/               Astro 7 + Fumadocs static documentation
-apps/site/               Landing and install site (oore.build)
 crates/oored/            Daemon — Axum HTTP server
 crates/oore/             Operator CLI — Clap
 crates/oore-runner/      Build runner agent
@@ -149,6 +148,15 @@ crates/oore-google-play/ Google Play Developer API client
 crates/oore-cli-ui/      Shared terminal presentation for the CLIs
 shared/media/            Product screenshots used by the README, site, and docs
 ```
+
+## Website
+
+The [oore.build source](https://github.com/oore-ci/oore-website) lives separately.
+To ship a website change, update `tools/website.commit` to the full reviewed
+commit SHA after site CI passes. Alpha and beta preview their own pins.
+Production uses the latest published stable tag's pin, including when a
+prerelease refreshes the installers. Older tags build their bundled site.
+Core owns the Pages worker, headers and installer endpoints.
 
 ## Releases
 

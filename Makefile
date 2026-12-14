@@ -1,17 +1,17 @@
 .PHONY: \
-	build build-demo build-docs build-release-index build-site build-web bump-version \
+	build build-demo build-docs build-release-index build-web bump-version \
 	check check-docs-types check-openapi check-rust \
-	clean-dev-state compile-web-release-launchers deployment-header-smoke dev-demo dev-docs dev-fresh-setup dev-site dev-web doctor \
+	clean-dev-state compile-web-release-launchers deployment-header-smoke dev-demo dev-docs dev-fresh-setup dev-web doctor \
 	deploy-demo deploy-demo-dist deploy-docs deploy-docs-dist \
-	deploy-release-index-dist deploy-site deploy-site-dist deploy-web deploy-web-dist \
+	deploy-release-index-dist deploy-site-dist deploy-web deploy-web-dist \
 	fix format format-check format-rust format-rust-check \
 	gen-error-codes gen-openapi install-actionlint install-local \
-	lint lint-docs lint-rust lint-rust-full lint-site lint-web \
-	package-release-assets preview-docs preview-site preview-web \
+	lint lint-docs lint-rust lint-rust-full lint-web \
+	package-release-assets preview-docs preview-web \
 	register-runner release-smoke run-daemon run-runner setup-token \
 	rust-target-size clean-rust-debug-dry-run clean-rust-debug \
 	check-client-openapi smoke-install \
-	test-deployment-headers test-docs test-rust test-site test-tools test-web \
+	test-deployment-headers test-docs test-rust test-tools test-web \
 	validate validate-ci validate-docs validate-frontend validate-rust \
 	validate-shell validate-web-launcher validate-workflows
 
@@ -103,30 +103,18 @@ lint-web:
 test-web:
 	cd apps/web && bun --conditions=browser --conditions=development test ./src ./tools
 
-# Documentation and public site
+# Documentation and website publication
 dev-docs:
 	cd apps/docs && bun run dev
 
 preview-docs:
 	cd apps/docs && bun run preview
 
-dev-site:
-	cd apps/site && bun run dev
-
-preview-site:
-	cd apps/site && bun run preview
-
 build-docs:
 	cd apps/docs && bun run build
 
-build-site:
-	cd apps/site && bun run build
-
-deploy-site: build-site
-	$(WRANGLER) pages deploy apps/site/dist --project-name=$(PAGES_PROJECT_SITE)$(PAGES_BRANCH_FLAG)$(PAGES_COMMIT_HASH_FLAG)$(PAGES_COMMIT_MESSAGE_FLAG) --commit-dirty=true
-
 deploy-site-dist:
-	$(WRANGLER) pages deploy apps/site/dist --project-name=$(PAGES_PROJECT_SITE)$(PAGES_BRANCH_FLAG)$(PAGES_COMMIT_HASH_FLAG)$(PAGES_COMMIT_MESSAGE_FLAG) --commit-dirty=true
+	$(WRANGLER) pages deploy dist/website --project-name=$(PAGES_PROJECT_SITE)$(PAGES_BRANCH_FLAG)$(PAGES_COMMIT_HASH_FLAG)$(PAGES_COMMIT_MESSAGE_FLAG) --commit-dirty=true
 
 deploy-docs: build-docs
 	$(WRANGLER) pages deploy apps/docs/dist --project-name=$(PAGES_PROJECT_DOCS)$(PAGES_BRANCH_FLAG)$(PAGES_COMMIT_HASH_FLAG)$(PAGES_COMMIT_MESSAGE_FLAG) --commit-dirty=true
@@ -165,12 +153,6 @@ check-docs-types:
 
 lint-docs:
 	cd apps/docs && bun run lint
-
-lint-site:
-	cd apps/site && bun run lint
-
-test-site:
-	cd apps/site && bun run test
 
 test-docs:
 	cd apps/docs && bun run test
@@ -267,11 +249,11 @@ fix:
 	bun run format
 	bun run lint:fix
 
-build: build-web build-docs build-site
+build: build-web build-docs
 
 check: format-check lint check-rust
 
-lint: lint-web lint-docs lint-site lint-rust
+lint: lint-web lint-docs lint-rust
 
 install-actionlint:
 	go install github.com/rhysd/actionlint/cmd/actionlint@$(ACTIONLINT_VERSION)
@@ -305,7 +287,7 @@ validate-web-launcher: build-web
 
 validate-frontend: format-check lint-web test-web check-client-openapi validate-web-launcher
 
-validate-docs: format-check lint-docs lint-site test-site test-docs check-docs-types build-docs build-site
+validate-docs: format-check lint-docs test-docs check-docs-types build-docs
 
 validate-rust: format-rust-check lint-rust test-rust check-openapi
 

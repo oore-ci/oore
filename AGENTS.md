@@ -36,9 +36,9 @@
 - Use the tokens from `apps/web/src/kit/kit.css` for colors in the web app.
 - Support light, dark, and system appearance.
 - Never commit PR screenshots to the repository. Attach them to the pull request instead.
-- `apps/site` uses shadcn with UI SDK primitives (`@ui-sdk/react`, style `ui-sdk-rhea`). `apps/docs` stays on Base UI through Fumadocs.
+- `apps/docs` stays on Base UI through Fumadocs.
 - Keep `apps/docs` as an Astro and Fumadocs static site.
-- Keep `apps/site` as a static Vite site.
+- The website lives in oore-ci/oore-website. Keep installer and Pages routing here.
 
 ## Backend
 

@@ -138,11 +138,16 @@ jobs:
         if: env.SKIP_RUST_ACCEPTANCE != 'true'
         run: make release-smoke
 
-  # Starts once the GitHub Release is published, beside the release index
-  # and installer jobs rather than after them.
+  website:
+    needs: [source, publish-release]
+    uses: ./.github/workflows/website.yml
+    with:
+      revision: ${{ needs.source.outputs.commit }}
+      preview: ${{ contains(inputs.tag, '-') }}
+
   deploy:
     name: Deploy Pages
-    needs: [source, acceptance, release, publish-release]
+    needs: [source, acceptance, release, publish-release, website]
     runs-on: ${{ vars.RUNNER_MACOS || 'oore-mac' }}
     timeout-minutes: 30
     steps:
@@ -160,6 +165,13 @@ jobs:
             tools/require-current-release.sh
             tools/resolve-tag-commit.sh
             tools/deploy-pages-with-retry.sh
+            tools/stage-website.sh
+            tools/sync-install-scripts.sh
+            tools/release-lib.sh
+            tools/release-signing-key.pub
+            tools/website/
+            scripts/install.sh
+            scripts/uninstall.sh
           sparse-checkout-cone-mode: false
           path: trusted
 
@@ -181,6 +193,21 @@ jobs:
         with:
           name: release-web-dist-${{ needs.source.outputs.commit }}
           path: apps/web/dist
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: contains(inputs.tag, '-')
+        with:
+          name: website-preview
+          path: dist/website
+
+      - name: Stage preview installer and routing
+        if: contains(inputs.tag, '-')
+        run: |
+          bash trusted/tools/stage-website.sh dist/website
+          # Pre-extraction tags deploy from their old Makefile path.
+          if [[ ! -f tools/website.commit ]]; then
+            mv dist/website apps/site/dist
+          fi
 
       - name: Build and deploy Pages
         env:
@@ -224,7 +251,6 @@ jobs:
           # Stable site publication stays behind the signed-installer job.
           # Alpha and beta need a candidate preview for site acceptance.
           if [ "$pages_branch" != "stable" ]; then
-            make build-site
             bash trusted/tools/deploy-pages-with-retry.sh deploy-site-dist
           fi
 
@@ -826,41 +852,13 @@ jobs:
 
   deploy-installer:
     name: Deploy signed installer
-    needs: [source, sign-release-index]
+    needs: [source, sign-release-index, website]
     runs-on: ${{ vars.RUNNER_MACOS || 'oore-mac' }}
     timeout-minutes: 20
     permissions:
       actions: read
       contents: read
     steps:
-      - name: Resolve the published stable site source
-        id: site-source
-        env:
-          GH_TOKEN: ${{ github.token }}
-        # Build the site from the newest published stable release, not the
-        # moving stable branch, so an alpha release never ships stable
-        # content that has not been released.
-        run: |
-          set -euo pipefail
-          stable_tag="$(
-            gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
-              --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' |
-              { grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true; } | sort -V | tail -n1
-          )"
-          if [[ -n "$stable_tag" ]]; then
-            printf 'ref=refs/tags/%s\n' "$stable_tag" >> "$GITHUB_OUTPUT"
-          else
-            echo '::warning::No stable release is published yet. Building the site from the stable branch.'
-            printf 'ref=refs/heads/stable\n' >> "$GITHUB_OUTPUT"
-          fi
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-          ref: ${{ steps.site-source.outputs.ref }}
-          path: site-source
-
       # The self-hosted Macs reuse workspaces, and other jobs check out a
       # sparse `trusted` holding one script. A checkout into that directory
       # keeps its sparse pattern, so the installer scripts go missing.
@@ -886,23 +884,17 @@ jobs:
         with:
           node-version: 24
 
-      - name: Install dependencies
-        working-directory: site-source
-        run: bun install --frozen-lockfile
-
       - name: Install trusted deploy dependencies
         working-directory: trusted
         run: bun install --frozen-lockfile
 
-      - name: Build signed installer
-        run: |
-          set -euo pipefail
-          # Build stable site content, then replace only the public installer
-          # endpoints with scripts generated from the protected master commit.
-          bash trusted/tools/sync-install-scripts.sh
-          make -C site-source build-site
-          install -m 0644 trusted/apps/site/public/install site-source/apps/site/dist/install
-          install -m 0644 trusted/apps/site/public/uninstall site-source/apps/site/dist/uninstall
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: website-stable
+          path: trusted/dist/website
+
+      - name: Stage protected installer and routing
+        run: bash trusted/tools/stage-website.sh trusted/dist/website
 
       - name: Deploy signed installer
         env:
@@ -919,9 +911,9 @@ jobs:
           # published release may deploy it.
           bash trusted/tools/require-current-release.sh "$RELEASE_TAG" --most-recent
 
-          PAGES_COMMIT_HASH="$(git -C site-source rev-parse HEAD)"
+          PAGES_COMMIT_HASH="$RELEASE_COMMIT"
           "$GITHUB_WORKSPACE/trusted/node_modules/.bin/wrangler" pages deploy \
-            site-source/apps/site/dist \
+            trusted/dist/website \
             --project-name=oore \
             --commit-hash="$PAGES_COMMIT_HASH" \
             --commit-message="$PAGES_COMMIT_MESSAGE" \

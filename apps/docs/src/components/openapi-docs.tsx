@@ -58,7 +58,7 @@ export function OpenAPIDocs({
               ) : null}
               {markdownHref ? (
                 <a
-                  className="text-fd-muted-foreground hover:text-fd-foreground ms-auto underline-offset-4 hover:underline"
+                  className="ms-auto text-fd-muted-foreground underline-offset-4 hover:text-fd-foreground hover:underline"
                   href={markdownHref}
                 >
                   View as Markdown
