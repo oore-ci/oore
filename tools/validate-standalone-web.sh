@@ -6,7 +6,7 @@ if [[ "$#" -gt 1 ]]; then
   exit 2
 fi
 
-dist="${WEB_DIST:-apps/web/dist}"
+dist="${WEB_DIST:-../oore-web/dist}"
 if [[ ! -d "$dist" || -L "$dist" || ! -s "$dist/index.html" || -L "$dist/index.html" ]]; then
   echo "Expected a built web UI with a regular index.html in $dist" >&2
   exit 1
@@ -53,3 +53,5 @@ if "$launcher" validate-config \
   echo 'Standalone launcher accepted an unprotected non-loopback listener.' >&2
   exit 1
 fi
+
+bun tools/web/verify-upgrade.js "$launcher" "$dist"

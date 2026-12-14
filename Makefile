@@ -6,9 +6,9 @@
 	deploy-release-index-dist deploy-site-dist deploy-web deploy-web-dist \
 	fix format format-check format-rust format-rust-check \
 	gen-error-codes gen-openapi install-actionlint install-local \
-	lint lint-docs lint-rust lint-rust-full lint-web \
+	lint lint-docs lint-rust lint-rust-full lint-web lint-web-runtime \
 	package-release-assets preview-docs preview-web \
-	register-runner release-smoke run-daemon run-runner setup-token \
+	register-runner release-smoke run-daemon run-runner setup-token setup-web \
 	rust-target-size clean-rust-debug-dry-run clean-rust-debug \
 	check-client-openapi smoke-install \
 	test-deployment-headers test-docs test-rust test-tools test-web test-web-runtime \
@@ -45,7 +45,10 @@ RELEASE_INDEX_SOURCE ?= dist/github-releases.json
 RELEASE_INDEX_OUTPUT ?= dist/release-index
 RELEASE_INDEX_REPOSITORY ?= oore-ci/oore.build
 WEB_RELEASE_ENTRY ?= tools/web/oore-web.js
-WEB_DIST ?= apps/web/dist
+# Local development may use a sibling checkout. Releases only consume artifacts.
+WEB_DIR ?= ../oore-web
+WEB_DIST ?= $(WEB_DIR)/dist
+DEMO_DIST ?= $(WEB_DIR)/dist
 WEB_RELEASE_OUTPUT ?= dist
 RELEASE_TAG ?=
 RELEASE_OUTPUT ?= dist/releases/$(RELEASE_TAG)
@@ -69,41 +72,52 @@ PAGES_COMMIT_HASH_FLAG :=$(if $(strip $(PAGES_COMMIT_HASH)), --commit-hash=$(PAG
 PAGES_COMMIT_MESSAGE_FLAG :=$(if $(strip $(PAGES_COMMIT_MESSAGE)), --commit-message=$(PAGES_COMMIT_MESSAGE),)
 
 # Web app
+setup-web:
+	@if [ ! -e "$(WEB_DIR)" ]; then \
+		sha="$$(cat tools/web.commit)" && \
+		printf '%s\n' "$$sha" | grep -Eq '^[0-9a-f]{40}$$' && \
+		git clone --no-checkout https://github.com/oore-ci/oore-web.git "$(WEB_DIR)" && \
+		git -C "$(WEB_DIR)" checkout --detach "$$sha"; \
+	fi
+	cd "$(WEB_DIR)" && bun install --frozen-lockfile
+
 dev-web:
-	cd apps/web && bun run dev
+	cd "$(WEB_DIR)" && bun run dev
 
 dev-demo:
-	cd apps/web && bun run dev:demo
+	cd "$(WEB_DIR)" && bun run dev:demo
 
 preview-web:
-	cd apps/web && bun run preview
+	cd "$(WEB_DIR)" && bun run preview
 
 # The build is checked against budget.json: allowed runtime dependencies,
 # first-paint script size, one stylesheet, and no demo code in production.
 build-web:
-	cd apps/web && bun run build && bun run check:build
+	cd "$(WEB_DIR)" && bun run build && bun run check:build
 
 deploy-web: build-web
-	$(WRANGLER) pages deploy apps/web/dist --project-name=$(PAGES_PROJECT_WEB)$(PAGES_BRANCH_FLAG)$(PAGES_COMMIT_HASH_FLAG)$(PAGES_COMMIT_MESSAGE_FLAG) --commit-dirty=true
+	$(WRANGLER) pages deploy "$(WEB_DIR)/dist" --project-name=$(PAGES_PROJECT_WEB)$(PAGES_BRANCH_FLAG)$(PAGES_COMMIT_HASH_FLAG)$(PAGES_COMMIT_MESSAGE_FLAG) --commit-dirty=true
 
 deploy-web-dist:
 	$(WRANGLER) pages deploy "$(WEB_DIST)" --project-name=$(PAGES_PROJECT_WEB)$(PAGES_BRANCH_FLAG)$(PAGES_COMMIT_HASH_FLAG)$(PAGES_COMMIT_MESSAGE_FLAG) --commit-dirty=true
 
 build-demo:
-	cd apps/web && bun run build:demo && bun run check:build --demo
+	cd "$(WEB_DIR)" && bun run build:demo && bun run check:build --demo
 
 deploy-demo: build-demo
-	$(WRANGLER) pages deploy apps/web/dist --project-name=$(PAGES_PROJECT_DEMO)$(PAGES_BRANCH_FLAG)$(PAGES_COMMIT_HASH_FLAG)$(PAGES_COMMIT_MESSAGE_FLAG) --commit-dirty=true
+	$(WRANGLER) pages deploy "$(WEB_DIR)/dist" --project-name=$(PAGES_PROJECT_DEMO)$(PAGES_BRANCH_FLAG)$(PAGES_COMMIT_HASH_FLAG)$(PAGES_COMMIT_MESSAGE_FLAG) --commit-dirty=true
 
 deploy-demo-dist:
-	$(WRANGLER) pages deploy apps/web/dist --project-name=$(PAGES_PROJECT_DEMO)$(PAGES_BRANCH_FLAG)$(PAGES_COMMIT_HASH_FLAG)$(PAGES_COMMIT_MESSAGE_FLAG) --commit-dirty=true
+	$(WRANGLER) pages deploy "$(DEMO_DIST)" --project-name=$(PAGES_PROJECT_DEMO)$(PAGES_BRANCH_FLAG)$(PAGES_COMMIT_HASH_FLAG)$(PAGES_COMMIT_MESSAGE_FLAG) --commit-dirty=true
 
-lint-web:
-	cd apps/web && bun run lint
+lint-web: lint-web-runtime
+	cd "$(WEB_DIR)" && bun run lint
+
+lint-web-runtime:
 	bun run oxlint --type-aware tools/web
 
 test-web: test-web-runtime
-	cd apps/web && bun --conditions=browser --conditions=development test ./src ./tools
+	cd "$(WEB_DIR)" && bun --conditions=browser --conditions=development test ./src ./tools
 
 test-web-runtime:
 	bun test ./tools/web/
@@ -285,7 +299,7 @@ smoke-install:
 # The web app builds against the published @oore/client; its bundled spec must
 # match the daemon's.
 check-client-openapi:
-	bun tools/check-client-openapi.ts apps/docs/public/openapi.json
+	bun tools/check-client-openapi.ts apps/docs/public/openapi.json "$(WEB_DIR)"
 
 validate-web-launcher: build-web
 validate-web-launcher validate-web-dist:

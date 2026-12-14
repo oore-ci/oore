@@ -16,10 +16,15 @@ Install these tools before you start:
 Fork the repository, then clone your fork.
 
 ```bash
-git clone https://github.com/<your-name>/oore.build.git
-cd oore.build
+git clone https://github.com/<your-name>/oore.git
+cd oore
 bun install
+make setup-web
 ```
+
+The UI lives in [oore-web](https://github.com/oore-ci/oore-web). Set
+`WEB_DIR` to use a checkout outside the default `../oore-web` location.
+`make setup-web` installs dependencies without switching an existing checkout.
 
 Create a branch for one focused change.
 

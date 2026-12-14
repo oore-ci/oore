@@ -14,7 +14,7 @@ Do not include exploit details, secrets, or sensitive logs.
 - The daemon (`oored`).
 - The operator CLI (`oore`).
 - The runner (`oore-runner`).
-- The web UI (`apps/web`) and standalone server and updater (`tools/web`).
+- The web UI ([oore-web](https://github.com/oore-ci/oore-web)) and standalone server and updater (`tools/web`).
 
 Hosted UI at `ci.oore.build` is UI-only and does not accept backend secrets.
 

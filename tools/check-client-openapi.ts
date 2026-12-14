@@ -42,7 +42,7 @@ export function compareOperations(expected: Set<string>, actual: Set<string>) {
 }
 
 async function main() {
-  const [specPath, webDir = 'apps/web'] = process.argv.slice(2)
+  const [specPath, webDir = '../oore-web'] = process.argv.slice(2)
   if (!specPath) {
     throw new Error(
       'usage: bun tools/check-client-openapi.ts <openapi.json> [web-app-dir]',
@@ -94,7 +94,7 @@ function fail(
     `@oore/client ${version} was generated from a different spec than ${specPath}.`,
     ...missing.map((operation) => `  missing from the client: ${operation}`),
     ...extra.map((operation) => `  only in the client: ${operation}`),
-    'Publish @oore/client from the current spec (oore-ci/oore-client-js), then update apps/web/package.json and bun.lock.',
+    'Publish @oore/client from the current spec (oore-ci/oore-client-js), then update oore-ci/oore-web and pin its commit in tools/web.commit.',
   ]
   console.error(lines.join('\n'))
   process.exit(1)

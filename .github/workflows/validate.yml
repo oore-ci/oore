@@ -31,7 +31,6 @@ jobs:
       installer_macos: ${{ steps.filter.outputs.installer_macos }}
       tooling: ${{ steps.filter.outputs.tooling }}
       website: ${{ steps.filter.outputs.website }}
-      extracted_web: ${{ steps.filter.outputs.extracted_web }}
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -46,7 +45,9 @@ jobs:
           base: ${{ github.event.pull_request.base.sha || github.event.before || github.ref }}
           filters: |
             frontend:
-              - 'apps/web/**'
+              - 'tools/web.commit'
+              - '.github/workflows/web.yml'
+              - '.github/workflows/release.yml'
               - 'apps/docs/public/openapi.json'
               - 'shared/brand/**'
               - 'tools/check-client-openapi.ts'
@@ -110,9 +111,6 @@ jobs:
               - 'crates/oore-contract/src/install_root.rs'
               - 'rust-toolchain.toml'
               - '.github/actions/setup-rust/**'
-            extracted_web:
-              - 'tools/web.commit'
-              - '.github/workflows/validate.yml'
             website:
               - 'tools/website.commit'
               - 'tools/website/**'
@@ -143,17 +141,8 @@ jobs:
       - name: Format check
         run: make format-check
 
-      - name: Lint
-        run: make lint-web
-
-      - name: Test
-        run: make test-web
-
-      - name: Check @oore/client against the OpenAPI spec
-        run: make check-client-openapi
-
-      - name: Build against the budget and validate standalone server
-        run: make validate-web-launcher
+      - name: Check the standalone runtime
+        run: make lint-web-runtime test-web-runtime
 
   docs:
     name: Docs
@@ -281,49 +270,12 @@ jobs:
       preview: true
       rehearse: true
 
-  # Rehearse the extraction without changing what release.yml ships.
   extracted_web:
-    name: Extracted web compatibility
     needs: changes
-    if: needs.changes.outputs.extracted_web == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          path: core
-      - name: Read candidate revision
-        id: web
-        run: |
-          sha="$(cat core/tools/web.commit)"
-          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || exit 1
-          echo "sha=$sha" >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: oore-ci/oore-web
-          ref: ${{ steps.web.outputs.sha }}
-          persist-credentials: false
-          path: web
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 24
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
-        with:
-          bun-version: 1.4.4
-      - name: Build the standalone demo and production UI
-        working-directory: web
-        run: |
-          bun install --frozen-lockfile
-          make build-demo
-          make build-web
-      - name: Check the candidate SDK and serve configuration against core
-        working-directory: core
-        run: |
-          bun tools/check-client-openapi.ts apps/docs/public/openapi.json ../web
-          make validate-web-dist WEB_DIST=../web/dist
+    if: needs.changes.outputs.frontend == 'true'
+    uses: ./.github/workflows/web.yml
+    with:
+      revision: ${{ github.sha }}
 
   required:
     name: Required validation

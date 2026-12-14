@@ -18,14 +18,16 @@ Oore backend or API proxy.
 
 ## 1. Build the web assets
 
-From a source checkout:
+From the Oore core checkout for the release running on your backend,
+use a fresh directory to build its matching [web UI](https://github.com/oore-ci/oore-web).
+The setup command leaves existing checkouts on their current revision.
 
 ```bash
-bun install --frozen-lockfile
-make build-web
+export WEB_DIR="../oore-web-$(cat tools/web.commit)"
+make setup-web build-web
 ```
 
-Publish the regular files from `apps/web/dist` with your static host. Configure
+Publish the regular files from `$WEB_DIR/dist` with your static host. Configure
 that host for the web application's client routes.
 
 ## 2. Configure the backend boundary

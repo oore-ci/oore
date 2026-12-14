@@ -117,6 +117,7 @@ oore update --check
 
 ```bash
 bun install
+make setup-web
 
 make clean-dev-state
 make run-daemon
@@ -139,7 +140,6 @@ Notes:
 
 ```
 tools/web/               Standalone oore-web server and updater
-apps/web/                Solid 2.0 + UI SDK (product UI)
 apps/docs/               Astro 7 + Fumadocs static documentation
 crates/oored/            Daemon — Axum HTTP server
 crates/oore/             Operator CLI — Clap
@@ -150,17 +150,23 @@ crates/oore-cli-ui/      Shared terminal presentation for the CLIs
 shared/media/            Product screenshots used by the README, site, and docs
 ```
 
-## Web UI extraction
+## Product UI
 
-[Oore Web](https://github.com/oore-ci/oore-web) now builds the UI independently.
-During the transition, releases still use `apps/web`. The revision in
-`tools/web.commit` is for validation only. Changing it checks both standalone
-builds, the client against this daemon’s API, and the production UI with the
-core launcher. Keep changes to the shipping UI in sync until cutover.
+[Oore Web](https://github.com/oore-ci/oore-web) contains the Solid application.
+`make setup-web` creates a sibling checkout at the pinned commit when missing
+and installs its locked dependencies. It leaves an existing checkout on its
+current revision. Set `WEB_DIR` to use another checkout.
+
+To ship a UI change, update `tools/web.commit` to the full reviewed commit
+SHA. CI checks the locked client against the daemon schema and validates the
+launcher. The release builds the pin from the tagged core revision. Production
+assets feed both Pages and the downloadable bundles. Demo assets are separate.
+Historical tags containing `apps/web` retain their bundled UI. To roll back the
+UI, pin a compatible earlier commit and ship a new core release.
 
 ## Standalone web runtime
 
-`make build-web` builds the production UI in `apps/web/dist`. Run
+`make build-web` builds the production UI in `$(WEB_DIR)/dist`. Run
 `make validate-web-launcher` to build the UI and check the native launcher,
 or `make validate-web-dist WEB_DIST=/path/to/dist` to check a prebuilt UI.
 The release workflow uses the same production directory for hosted deployment

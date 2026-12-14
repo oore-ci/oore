@@ -32,9 +32,8 @@
 ## Frontend
 
 - Use Bun for frontend package and tool commands.
-- `apps/web` is Solid 2.0 with UI SDK parts (`@ui-sdk/solid`) and Solid Query. Read `DESIGN.md` and `apps/web/README.md` before working there: screens are built only from its closed kit, and a new runtime dependency is a change to `apps/web/budget.json`.
-- Use the tokens from `apps/web/src/kit/kit.css` for colors in the web app.
-- Support light, dark, and system appearance.
+- The product UI lives in oore-ci/oore-web. Pin a reviewed full commit in `tools/web.commit`.
+- Keep the standalone server and updater in `tools/web`. Keep demo output out of release bundles.
 - Never commit PR screenshots to the repository. Attach them to the pull request instead.
 - `apps/docs` stays on Base UI through Fumadocs.
 - Keep `apps/docs` as an Astro and Fumadocs static site.

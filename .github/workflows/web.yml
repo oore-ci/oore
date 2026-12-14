@@ -1,0 +1,99 @@
+name: Build product UI
+
+on:
+  workflow_call:
+    inputs:
+      revision:
+        required: true
+        type: string
+    outputs:
+      dist:
+        description: Production asset path expected by this revision of core
+        value: ${{ jobs.build.outputs.dist }}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      dist: ${{ steps.web.outputs.dist }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: core
+          ref: ${{ inputs.revision }}
+      - name: Resolve the UI from the release source
+        id: web
+        run: |
+          # Tags through the transition still shipped the in-tree application,
+          # even if a candidate pin was present for testing.
+          if [[ -f core/apps/web/package.json ]]; then
+            echo "dist=apps/web/dist" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "dist=dist/web-production" >> "$GITHUB_OUTPUT"
+          sha="$(cat core/tools/web.commit)"
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || exit 1
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.web.outputs.sha
+        with:
+          repository: oore-ci/oore-web
+          ref: ${{ steps.web.outputs.sha }}
+          persist-credentials: false
+          path: web
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.4
+
+      - name: Build the pinned UI and check the daemon contract
+        if: steps.web.outputs.sha
+        working-directory: web
+        run: |
+          test "$(git rev-parse HEAD)" = "${{ steps.web.outputs.sha }}"
+          bun install --frozen-lockfile
+          bun ../core/tools/check-client-openapi.ts ../core/apps/docs/public/openapi.json .
+          make lint-web test-web
+          make build-demo
+          mv dist ../demo
+          make build-web
+          mv dist ../production
+
+      - name: Build the bundled UI for historical tags
+        if: ${{ !steps.web.outputs.sha }}
+        working-directory: core
+        run: |
+          bun install --frozen-lockfile
+          make build-demo
+          mv apps/web/dist ../demo
+          make build-web
+          mv apps/web/dist ../production
+
+      - name: Validate the pinned UI with the native launcher
+        if: steps.web.outputs.sha
+        working-directory: core
+        run: make validate-web-dist WEB_DIST=../production
+
+      # Only production is consumed by packaging. Preserve the Vite manifest
+      # included in previous self-hosted archives.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-web-dist-${{ inputs.revision }}
+          path: production/
+          include-hidden-files: true
+          if-no-files-found: error
+          overwrite: true
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-demo-dist-${{ inputs.revision }}
+          path: demo/
+          if-no-files-found: error
+          overwrite: true
