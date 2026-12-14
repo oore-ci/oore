@@ -1,5 +1,5 @@
 //! The published JSON Schema for `.oore.yaml` version 2
-//! (`apps/docs/public/schema/oore-yaml-v2.json`) must agree with the parser.
+//! (`contracts/schema/oore-yaml-v2.json`) must agree with the parser.
 //!
 //! The schema is written by hand, because most v2 types have their own
 //! `Deserialize`. These tests keep it honest:
@@ -20,7 +20,7 @@ fn repo_root() -> PathBuf {
 }
 
 fn schema() -> Value {
-    let path = repo_root().join("apps/docs/public/schema/oore-yaml-v2.json");
+    let path = repo_root().join("contracts/schema/oore-yaml-v2.json");
     serde_json::from_str(&std::fs::read_to_string(&path).unwrap())
         .unwrap_or_else(|error| panic!("{} is not JSON: {error}", path.display()))
 }
@@ -395,7 +395,7 @@ fn collect_mdx(dir: &Path, out: &mut Vec<PathBuf>) {
         let path = entry.unwrap().path();
         if path.is_dir() {
             collect_mdx(&path, out);
-        } else if path.extension().is_some_and(|ext| ext == "mdx") {
+        } else if !path.is_symlink() && path.extension().is_some_and(|ext| ext == "mdx") {
             out.push(path);
         }
     }
@@ -419,7 +419,12 @@ fn v2_examples() -> Vec<(String, String)> {
     }
 
     let mut pages = Vec::new();
-    collect_mdx(&repo_root().join("apps/docs/content/docs"), &mut pages);
+    collect_mdx(&repo_root().join("contracts/reference"), &mut pages);
+    // Standalone Rust builds have the contract examples. Integration tests
+    // also check the authored guides, which may live in a sibling checkout.
+    if let Some(content) = std::env::var_os("OORE_DOCS_CONTENT") {
+        collect_mdx(Path::new(&content), &mut pages);
+    }
     pages.sort();
     for page in pages {
         let text = std::fs::read_to_string(&page).unwrap();

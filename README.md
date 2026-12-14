@@ -116,13 +116,14 @@ oore update --check
 ## Development (from source)
 
 ```bash
-bun install
-
-make clean-dev-state
-make run-daemon
-make setup-token
-make dev-web
+make setup
+make dev
 ```
+
+Open the local URL printed by Vite. Run `make setup-token` in another terminal
+if you need a setup token. Ctrl-C stops both processes. See the
+[contributor guide](CONTRIBUTING.md#working-across-core-and-web) for custom
+checkouts, preview SDKs and the web update workflow.
 
 To explore the UI with seeded data and no daemon, run `make dev-demo`. It opens signed in as the owner; sign out to pick another demo account. This is the same demo as [demo.oore.build](https://demo.oore.build).
 
@@ -138,7 +139,8 @@ Notes:
 ## Project Structure
 
 ```
-apps/web/                Solid 2.0 + UI SDK (product UI)
+tools/web/               Standalone oore-web server and updater
+contracts/               Core API, CLI, pipeline and daemon reference files
 apps/docs/               Astro 7 + Fumadocs static documentation
 crates/oored/            Daemon — Axum HTTP server
 crates/oore/             Operator CLI — Clap
@@ -148,6 +150,30 @@ crates/oore-google-play/ Google Play Developer API client
 crates/oore-cli-ui/      Shared terminal presentation for the CLIs
 shared/media/            Product screenshots used by the README, site, and docs
 ```
+
+## Product UI
+
+[Oore Web](https://github.com/oore-ci/oore-web) contains the Solid application.
+`make setup-web` creates a sibling checkout at the pinned commit when missing
+and installs its locked dependencies. It leaves an existing checkout on its
+current revision. Set `WEB_DIR` to use another checkout.
+
+The Sync Oore Web workflow proposes validated commits from web's `main`
+in one rolling pull request. Review and merge the pin in `tools/web.commit`
+to include that revision in the next release. CI checks the locked client
+against the daemon schema and validates the launcher. The release builds the pin from the tagged core revision. Production
+assets feed both Pages and the downloadable bundles. Demo assets are separate.
+Historical tags containing `apps/web` retain their bundled UI. To roll back the
+UI, pin a compatible earlier commit and ship a new core release.
+
+## Standalone web runtime
+
+`make build-web` builds the production UI in `$(WEB_DIR)/dist`. Run
+`make validate-web-launcher` to build the UI and check the native launcher,
+or `make validate-web-dist WEB_DIST=/path/to/dist` to check a prebuilt UI.
+The release workflow uses the same production directory for hosted deployment
+and every web bundle. The installed launcher in `bin/oore-web` still resolves
+`web-dist` beside `bin`. Demo builds are for the demo deployment only.
 
 ## Website
 

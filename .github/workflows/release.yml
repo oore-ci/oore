@@ -16,6 +16,7 @@ concurrency:
 
 env:
   RELEASE_TAG: ${{ inputs.tag }}
+  DEMO_DIST: dist/web-demo
 
 permissions:
   actions: read
@@ -138,6 +139,12 @@ jobs:
         if: env.SKIP_RUST_ACCEPTANCE != 'true'
         run: make release-smoke
 
+  web:
+    needs: source
+    uses: ./.github/workflows/web.yml
+    with:
+      revision: ${{ needs.source.outputs.commit }}
+
   website:
     needs: [source, publish-release]
     uses: ./.github/workflows/website.yml
@@ -147,7 +154,9 @@ jobs:
 
   deploy:
     name: Deploy Pages
-    needs: [source, acceptance, release, publish-release, website]
+    needs: [source, acceptance, release, publish-release, website, web]
+    env:
+      WEB_DIST: ${{ needs.web.outputs.dist }}
     runs-on: ${{ vars.RUNNER_MACOS || 'oore-mac' }}
     timeout-minutes: 30
     steps:
@@ -192,7 +201,12 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-web-dist-${{ needs.source.outputs.commit }}
-          path: apps/web/dist
+          path: ${{ env.WEB_DIST }}
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-demo-dist-${{ needs.source.outputs.commit }}
+          path: ${{ env.DEMO_DIST }}
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: contains(inputs.tag, '-')
@@ -207,6 +221,12 @@ jobs:
           # Pre-extraction tags deploy from their old Makefile path.
           if [[ ! -f tools/website.commit ]]; then
             mv dist/website apps/site/dist
+          fi
+
+      - name: Keep the self-hosted Vite manifest off Pages
+        run: |
+          if [[ -d "$WEB_DIST/.vite" ]]; then
+            mv "$WEB_DIST/.vite" dist/web-build-metadata
           fi
 
       - name: Build and deploy Pages
@@ -245,7 +265,11 @@ jobs:
           bash trusted/tools/deploy-pages-with-retry.sh deploy-docs-dist
           bash trusted/tools/deploy-pages-with-retry.sh deploy-web-dist
 
-          make build-demo
+          # Old deploy-demo-dist targets read the same path as deploy-web-dist.
+          if [[ -f apps/web/package.json ]]; then
+            mv apps/web/dist dist/deployed-production
+            mv "$DEMO_DIST" apps/web/dist
+          fi
           bash trusted/tools/deploy-pages-with-retry.sh deploy-demo-dist
 
           # Stable site publication stays behind the signed-installer job.
@@ -389,7 +413,9 @@ jobs:
 
   release:
     name: Build release assets
-    needs: [source, acceptance, rust, rust-linux]
+    needs: [source, acceptance, rust, rust-linux, web]
+    env:
+      WEB_DIST: ${{ needs.web.outputs.dist }}
     runs-on: ${{ vars.RUNNER_MACOS || 'oore-mac' }}
     timeout-minutes: 45
     permissions:
@@ -429,14 +455,10 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
-      - name: Build web
-        run: make build-web
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-web-dist-${{ needs.source.outputs.commit }}
-          path: apps/web/dist
-          if-no-files-found: error
+          path: ${{ env.WEB_DIST }}
 
       - name: Compile standalone web server
         run: make compile-web-release-launchers WEB_RELEASE_OUTPUT=dist
@@ -466,7 +488,7 @@ jobs:
             for spec in "$@"; do
               install -m 0755 "${spec%%:*}" "$dir/bin/${spec#*:}"
             done
-            [[ "$web" == true ]] && cp -R apps/web/dist "$dir/web-dist"
+            [[ "$web" == true ]] && cp -R "$WEB_DIST" "$dir/web-dist"
             cp LICENSE "$dir/LICENSE"
             printf '%s\n' "$ver" > "$dir/VERSION"
           }
@@ -479,6 +501,12 @@ jobs:
             stage_bundle "dist/stage-web-linux-$arch" true "dist/oore-web-linux-$arch:oore-web"
             stage_bundle "dist/stage-cli-linux-$arch" false "dist/rust/linux-$arch/oore:oore"
             [[ -x "dist/stage-$arch/bin/oore" && -x "dist/stage-$arch/bin/oored" && -x "dist/stage-$arch/bin/oore-web" ]]
+          done
+
+          # Check the installed layout without the build-time dist override.
+          for root in "dist/stage-$(uname -m)" "dist/stage-web-darwin-$(uname -m)"; do
+            env -u OORE_WEB_DIST_DIR "$root/bin/oore-web" validate-config \
+              --listen 127.0.0.1:4173 --backend-url http://127.0.0.1:8787
           done
 
           make package-release-assets \
@@ -911,13 +939,17 @@ jobs:
           # published release may deploy it.
           bash trusted/tools/require-current-release.sh "$RELEASE_TAG" --most-recent
 
+          # On detached checkouts Wrangler infers "HEAD", a preview deployment.
           PAGES_COMMIT_HASH="$RELEASE_COMMIT"
           "$GITHUB_WORKSPACE/trusted/node_modules/.bin/wrangler" pages deploy \
             trusted/dist/website \
-            --project-name=oore \
+            --project-name=oore --branch=stable \
             --commit-hash="$PAGES_COMMIT_HASH" \
             --commit-message="$PAGES_COMMIT_MESSAGE" \
             --commit-dirty=true
+
+      - name: Verify production installer endpoints before publishing the index
+        run: bash trusted/tools/verify-live-installer.sh trusted/dist/website
 
   deploy-release-index:
     name: Deploy release index

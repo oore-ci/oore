@@ -9,7 +9,8 @@ bun.lockb
 apps/*/dist/
 apps/*/.output/
 apps/*/.source/
-apps/web/src/lib/api-client/generated/
+dist/web-production/
+dist/web-demo/
 target/
 
 # local env
@@ -44,3 +45,7 @@ package-lock.json
 
 # PR screenshots belong in the PR, not the repository
 pr-screenshots/
+dist/sdk-preview/
+
+# Version-specific CLI export from make gen-cli-reference
+/contracts/cli/commands.json

@@ -13100,13 +13100,13 @@ mod tests {
         let page = command_tree::markdown(Cli::command());
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../apps/docs/content/docs/reference/cli/commands.mdx"
+            "/../../contracts/cli/commands.mdx"
         );
         let committed = std::fs::read_to_string(path).unwrap_or_default();
         assert!(
             committed == page,
-            "apps/docs/content/docs/reference/cli/commands.mdx is out of date; run \
-             `cargo run -p oore -- commands --markdown > apps/docs/content/docs/reference/cli/commands.mdx`"
+            "contracts/cli/commands.mdx is out of date; run \
+             `make gen-cli-reference`"
         );
     }
 

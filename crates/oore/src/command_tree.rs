@@ -238,7 +238,7 @@ fn markdown_command(command: &serde_json::Value, out: &mut String) {
     }
 }
 
-/// The reference page `apps/docs/content/docs/reference/cli/commands.mdx`.
+/// The reference page `contracts/cli/commands.mdx`.
 pub(crate) fn markdown(command: Command) -> String {
     let tree = tree(command);
     let mut out = String::from(

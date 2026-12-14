@@ -22,7 +22,12 @@ Use `preview` to inspect the static build locally.
   `src/lib/source.ts`
 - Static routes and Fumadocs island: `src/pages/` and `src/components/`
 - Shared shadcn registry configuration: `components.json`
-- Generated API contract and other static assets: `public/`
+- Published API contract, pipeline schema and static assets: `public/`
+
+Core owns the [contract files](../../contracts/). Edit linked reference pages
+there. From the repository root, run `make gen-docs-reference` after changing
+the API, CLI or error catalog. See the [contributor guide](../../CONTRIBUTING.md#reference-contracts)
+for the public OpenAPI compatibility path.
 
 Brand assets and product screenshots are linked from `shared/brand` and
 `shared/media/product`. Astro materializes those links as regular files in

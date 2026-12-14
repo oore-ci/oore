@@ -10,7 +10,7 @@ use crate::build_commands::{Api, ApiConnectionArgs};
 use crate::cli_contract::{CliError, print_json};
 
 /// The OpenAPI document this CLI was built with.
-const OPENAPI: &str = include_str!("../../../apps/docs/public/openapi.json");
+const OPENAPI: &str = include_str!("../../../contracts/openapi.json");
 
 const METHODS: [&str; 7] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
 

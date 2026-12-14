@@ -830,8 +830,8 @@ mod tests {
     /// `make gen-error-codes` to rewrite it.
     #[test]
     fn docs_error_code_table_is_current() {
-        let page = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../apps/docs/content/docs/reference/(product-values)/errors.mdx");
+        let page =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contracts/reference/errors.mdx");
         let text = std::fs::read_to_string(&page).unwrap();
         let start = text.find(START).expect("errors.mdx has the start marker");
         let end = text.find(END).expect("errors.mdx has the end marker");

@@ -45,11 +45,16 @@ jobs:
           base: ${{ github.event.pull_request.base.sha || github.event.before || github.ref }}
           filters: |
             frontend:
-              - 'apps/web/**'
-              - 'apps/docs/public/openapi.json'
+              - 'tools/web.commit'
+              - '.github/workflows/web.yml'
+              - '.github/workflows/release.yml'
+              - 'contracts/openapi.json'
               - 'shared/brand/**'
               - 'tools/check-client-openapi.ts'
               - 'tools/validate-standalone-web.sh'
+              - 'tools/web/**'
+              - 'tools/release-signing-key.pub'
+              - 'tools/compile-web-release-launchers.sh'
               - 'bun.lock'
               - 'package.json'
               - '.oxfmtrc.json'
@@ -58,6 +63,9 @@ jobs:
               - '.github/workflows/validate.yml'
               - '.github/actions/setup-js/**'
             docs:
+              - 'tools/docs.commit'
+              - 'tools/validate-extracted-docs.sh'
+              - 'contracts/**'
               - 'apps/docs/**'
               - 'shared/brand/**'
               - 'shared/media/product/**'
@@ -69,6 +77,8 @@ jobs:
               - '.github/workflows/validate.yml'
               - '.github/actions/setup-js/**'
             rust:
+              - 'contracts/**'
+              - 'apps/docs/content/docs/**/*.mdx'
               - 'crates/**'
               - 'apps/docs/public/openapi.json'
               - 'Cargo.toml'
@@ -81,6 +91,7 @@ jobs:
               - '.github/workflows/validate.yml'
               - '.github/actions/setup-rust/**'
             installer:
+              - 'contracts/openapi.json'
               - 'crates/oore/**'
               - 'crates/oore-cli-ui/**'
               - 'crates/oore-contract/**'
@@ -136,17 +147,8 @@ jobs:
       - name: Format check
         run: make format-check
 
-      - name: Lint
-        run: make lint-web
-
-      - name: Test
-        run: make test-web
-
-      - name: Check @oore/client against the OpenAPI spec
-        run: make check-client-openapi
-
-      - name: Build against the budget and validate standalone server
-        run: make validate-web-launcher
+      - name: Check the standalone runtime
+        run: make lint-web-runtime test-web-runtime
 
   docs:
     name: Docs
@@ -173,6 +175,24 @@ jobs:
 
       - name: Build static output
         run: make build-docs
+
+  extracted_docs:
+    name: Compare extracted docs
+    needs: changes
+    if: needs.changes.outputs.docs == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - uses: ./.github/actions/setup-js
+      - run: make validate-extracted-docs
 
   rust:
     name: Rust
@@ -274,10 +294,17 @@ jobs:
       preview: true
       rehearse: true
 
+  extracted_web:
+    needs: changes
+    if: needs.changes.outputs.frontend == 'true'
+    uses: ./.github/workflows/web.yml
+    with:
+      revision: ${{ github.sha }}
+
   required:
     name: Required validation
     if: ${{ always() && !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
-    needs: [changes, frontend, docs, rust, installer, installer_macos, tooling, website]
+    needs: [changes, frontend, docs, rust, installer, installer_macos, tooling, website, extracted_web, extracted_docs]
     runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-latest' || vars.RUNNER_LINUX || 'oore-linux' }}
     timeout-minutes: 5
     env:
@@ -287,12 +314,14 @@ jobs:
       RUST_RESULT: ${{ needs.rust.result }}
       INSTALLER_RESULT: ${{ needs.installer.result }}
       INSTALLER_MACOS_RESULT: ${{ needs.installer_macos.result }}
+      EXTRACTED_DOCS_RESULT: ${{ needs.extracted_docs.result }}
+      EXTRACTED_WEB_RESULT: ${{ needs.extracted_web.result }}
       WEBSITE_RESULT: ${{ needs.website.result }}
       TOOLING_RESULT: ${{ needs.tooling.result }}
     steps:
       - name: Evaluate path-aware validation
         run: |
           test "$CHANGES_RESULT" = success
-          for result in "$FRONTEND_RESULT" "$DOCS_RESULT" "$RUST_RESULT" "$INSTALLER_RESULT" "$INSTALLER_MACOS_RESULT" "$TOOLING_RESULT" "$WEBSITE_RESULT"; do
+          for result in "$FRONTEND_RESULT" "$DOCS_RESULT" "$RUST_RESULT" "$INSTALLER_RESULT" "$INSTALLER_MACOS_RESULT" "$TOOLING_RESULT" "$WEBSITE_RESULT" "$EXTRACTED_WEB_RESULT" "$EXTRACTED_DOCS_RESULT"; do
             case "$result" in success|skipped) ;; *) exit 1 ;; esac
           done
