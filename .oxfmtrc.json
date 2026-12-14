@@ -18,7 +18,6 @@
     ".windsurf/**",
     "contracts/openapi.json",
     "contracts/cli/commands.mdx",
-    "research/fumadocs-astro-7-architecture.md",
     "*.toml",
     ".github/**",
     "crates/**"

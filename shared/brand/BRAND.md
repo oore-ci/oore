@@ -2,7 +2,7 @@
 
 The settled identity for Oore. It applies to the web app, the site, the docs,
 the README, and anything else that carries the name. Decided in
-[#1098](https://github.com/oore-ci/oore.build/issues/1098).
+[#1098](https://github.com/oore-ci/oore/issues/1098).
 
 ## Logo
 

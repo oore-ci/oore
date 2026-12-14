@@ -2,9 +2,9 @@
 
 ## Questions and setup help
 
-Use [GitHub Discussions](https://github.com/oore-ci/oore.build/discussions) for questions.
+Use [GitHub Discussions](https://github.com/oore-ci/oore/discussions) for questions.
 
-Use [GitHub Issues](https://github.com/oore-ci/oore.build/issues) for bugs and feature requests.
+Use [GitHub Issues](https://github.com/oore-ci/oore/issues) for bugs and feature requests.
 
 ## Bug reports
 

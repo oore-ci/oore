@@ -21,16 +21,11 @@
     ".pi/**",
     ".roo/**",
     ".windsurf/**",
-    "**/.nx/**",
-    "**/.svelte-kit/**",
     "**/build/**",
     "**/coverage/**",
     "**/dist/**",
     "**/snap/**",
-    "**/vite.config.*.timestamp-*.*",
-    "**/tools/oxlint/anti-slop/**",
-    "**/generated/**",
-    "**/routeTree.gen.ts"
+    "**/generated/**"
   ],
-  "plugins": ["react", "import", "react-perf", "oxc", "promise", "typescript"]
+  "plugins": ["import", "oxc", "promise", "typescript"]
 }

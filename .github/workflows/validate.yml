@@ -49,15 +49,14 @@ jobs:
               - '.github/workflows/web.yml'
               - '.github/workflows/release.yml'
               - 'contracts/openapi.json'
-              - 'shared/brand/**'
               - 'tools/check-client-openapi.ts'
               - 'tools/validate-standalone-web.sh'
               - 'tools/web/**'
               - 'tools/release-signing-key.pub'
               - 'tools/compile-web-release-launchers.sh'
+              - 'bunfig.toml'
               - 'bun.lock'
               - 'package.json'
-              - '.oxfmtrc.json'
               - '.oxlintrc.json'
               - 'Makefile'
               - '.github/workflows/validate.yml'
@@ -66,6 +65,7 @@ jobs:
               - '.github/workflows/sync-docs.yml'
               - 'tools/sync-docs-pin.sh'
               - 'tools/sync-pin.sh'
+              - 'crates/oored/src/error_catalog.rs'
               - 'crates/oore/src/command_tree.rs'
               - 'crates/oore-contract/src/bin/openapi_export.rs'
               - 'tools/docs.commit'
@@ -84,6 +84,8 @@ jobs:
               - 'Cargo.lock'
               - 'rust-toolchain.toml'
               - 'scripts/**'
+              - 'tools/release-signing-key.pub'
+              - 'tools/release-lib.sh'
               - 'tools/install-smoke.sh'
               - 'tools/release-smoke.sh'
               - 'Makefile'
@@ -100,6 +102,8 @@ jobs:
               - 'Cargo.lock'
               - 'rust-toolchain.toml'
               - 'scripts/**'
+              - 'tools/release-signing-key.pub'
+              - 'tools/release-lib.sh'
               - 'tools/install-smoke.sh'
               - 'Makefile'
               - '.github/workflows/validate.yml'
@@ -107,6 +111,8 @@ jobs:
             installer_macos:
               - 'scripts/install.sh'
               - 'scripts/uninstall.sh'
+              - 'tools/release-signing-key.pub'
+              - 'tools/release-lib.sh'
               - 'tools/install-smoke.sh'
               - 'crates/oore/src/installer.rs'
               - 'crates/oore/src/uninstaller.rs'
@@ -120,13 +126,24 @@ jobs:
               - 'tools/website.commit'
               - 'tools/website/**'
               - 'tools/stage-website.sh'
+              - 'tools/release-lib.sh'
               - 'tools/sync-install-scripts.sh'
               - 'tools/release-signing-key.pub'
               - 'scripts/install.sh'
               - 'scripts/uninstall.sh'
+              - '.github/workflows/validate.yml'
               - '.github/workflows/website.yml'
               - '.github/workflows/release.yml'
             tooling:
+              - '.oxfmtrc.json'
+              - '.oxlintrc.json'
+              - '.vscode/**'
+              - 'bun.lock'
+              - 'bunfig.toml'
+              - 'package.json'
+              - '*.md'
+              - 'shared/brand/**'
+              - 'contracts/**'
               - 'scripts/**'
               - 'tools/**'
               - 'Makefile'
@@ -142,9 +159,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-js
-
-      - name: Format check
-        run: make format-check
 
       - name: Check the standalone runtime
         run: make lint-web-runtime test-web-runtime
@@ -250,8 +264,8 @@ jobs:
           tar -xJf shellcheck.tar.xz --strip-components=1 "shellcheck-v${SHELLCHECK_VERSION}/shellcheck"
           echo "$tools_dir" >> "$GITHUB_PATH"
 
-      - name: Lint workflows and shell scripts, run tool tests
-        run: make validate-ci
+      - name: Check formatting, lint workflows and shell scripts, run tool tests
+        run: make format-check validate-ci
 
   website:
     needs: changes
