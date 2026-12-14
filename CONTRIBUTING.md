@@ -76,10 +76,38 @@ Run `make dev-docs` to preview the current core reference files or
 refresh the ignored reference inputs from this checkout. Run
 `make sync-docs-reference` to refresh a running dev server.
 
-To ship an authored change, update `tools/docs.commit` to the full reviewed
-SHA. Validation and releases build a fresh checkout with the **core
-revision being tested or released**. The standalone site's `tools/core.commit`
-is only a default for working without a local core tree.
+### Rolling docs updates
+
+**Sync Oore Docs** checks the tip of `oore-ci/oore-docs` main every 30 minutes.
+It requires a successful Validate push run for that exact SHA and a forward
+change from `tools/docs.commit`. The release bot maintains one
+`automation/oore-docs` PR. Review the linked range, preview and core checks
+before merging. Keep unrelated changes off that branch. Closing a proposal
+suppresses it until a newer SHA arrives. Run `bash tools/sync-docs-pin.sh`
+for a read-only check. Manual workflow dispatch also defaults to a dry run.
+
+### Cross-repository previews
+
+Docs PRs build against core master. Core validates the pinned site with the
+contracts from the **core revision being tested or released**. Authored
+pipeline examples run through the Rust parser and schema tests. The
+standalone site's `tools/core.commit` is a local development default.
+
+Core validation runs that build docs upload two seven-day artifacts.
+`docs-preview-<sha>` contains the static site. `docs-contracts-<sha>`
+contains the reference inputs and is available even if the site build fails.
+Extract the latter, then run these commands in the docs checkout.
+
+```sh
+make sync-reference CONTRACTS_DIR=/path/to/extracted-contracts
+make validate
+make preview
+```
+
+For paired PRs, dispatch **Validate** on the docs branch with the full
+core SHA. Preview builds do not deploy or qualify a commit for the rolling
+PR. If the changes must land together, pin the reviewed docs SHA directly
+in the core PR and verify its preview before merging.
 
 The build job produces a static artifact. The Pages job downloads it
 without running the docs build with deployment credentials. Historical

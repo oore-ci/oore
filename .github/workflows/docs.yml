@@ -5,6 +5,10 @@ on:
       revision:
         required: true
         type: string
+      release:
+        description: Produce the deployment artifact for the release workflow
+        type: boolean
+        default: false
     outputs:
       dist:
         description: Pages input path expected by this core revision
@@ -31,7 +35,17 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: 1.4.4
-      - name: Build docs with the release revision's contracts
+      # The inputs remain available when a breaking change needs a docs PR.
+      - name: Upload preview inputs
+        if: ${{ !inputs.release }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: docs-contracts-${{ inputs.revision }}
+          path: core/contracts/
+          retention-days: 7
+          if-no-files-found: error
+          overwrite: true
+      - name: Build docs with the selected core contracts
         id: docs
         working-directory: core
         run: |
@@ -47,7 +61,19 @@ jobs:
             echo "dist=dist/docs" >> "$GITHUB_OUTPUT"
             mv ../docs/dist ../site
           fi
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - name: Upload static preview
+        if: ${{ !inputs.release }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: docs-preview-${{ inputs.revision }}
+          path: site
+          retention-days: 7
+          if-no-files-found: error
+          include-hidden-files: true
+          overwrite: true
+      - name: Upload release documentation
+        if: inputs.release
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-docs-dist-${{ inputs.revision }}
           path: site

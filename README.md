@@ -154,8 +154,8 @@ shared/media/            Product screenshots used by the README
 
 [Oore Docs](https://github.com/oore-ci/oore-docs) hosts the Astro and
 Fumadocs source. Run `make setup-docs` and `make dev-docs` to preview it
-with the current core contracts. Releases build the commit pinned in
-`tools/docs.commit`. See the [contributor guide](CONTRIBUTING.md#building-documentation)
+with the current core contracts. The release bot proposes validated docs
+updates in one rolling PR. Releases build the commit pinned in `tools/docs.commit`. See the [contributor guide](CONTRIBUTING.md#building-documentation)
 for local checkouts and reference generation.
 
 ## Product UI

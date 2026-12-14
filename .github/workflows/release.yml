@@ -149,6 +149,7 @@ jobs:
     needs: source
     uses: ./.github/workflows/docs.yml
     with:
+      release: true
       revision: ${{ needs.source.outputs.commit }}
 
   website:

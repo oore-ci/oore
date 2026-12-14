@@ -63,6 +63,11 @@ jobs:
               - '.github/workflows/validate.yml'
               - '.github/actions/setup-js/**'
             docs:
+              - '.github/workflows/sync-docs.yml'
+              - 'tools/sync-docs-pin.sh'
+              - 'tools/sync-pin.sh'
+              - 'crates/oore/src/command_tree.rs'
+              - 'crates/oore-contract/src/bin/openapi_export.rs'
               - 'tools/docs.commit'
               - 'tools/checkout-docs.sh'
               - 'contracts/**'
