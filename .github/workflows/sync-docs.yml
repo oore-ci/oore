@@ -1,0 +1,42 @@
+name: Sync Oore Docs
+on:
+  schedule:
+    - cron: '24,54 * * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Check the candidate without writing a branch or PR
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-oore-docs
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository == 'oore-ci/oore' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: release-train
+    steps:
+      # A bot token ensures a PR push starts the normal required checks.
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        id: bot
+        with:
+          client-id: ${{ vars.RELEASE_BOT_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_BOT_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: master
+          token: ${{ steps.bot.outputs.token }}
+      - name: Propose the latest validated main commit
+        env:
+          GH_TOKEN: ${{ steps.bot.outputs.token }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+        run: bash tools/sync-docs-pin.sh

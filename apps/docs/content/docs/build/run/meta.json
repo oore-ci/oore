@@ -1,4 +1,0 @@
-{
-  "title": "Run builds",
-  "pages": ["trigger", "approve", "cancel", "retry-step", "explain-failure"]
-}
