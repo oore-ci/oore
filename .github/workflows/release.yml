@@ -114,7 +114,7 @@ jobs:
 
       # Self-hosted Macs have no preinstalled rustup guarantee (jarvis has
       # none on the runner PATH), so install it the way Validate does.
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         if: env.SKIP_RUST_ACCEPTANCE != 'true'
         with:
           toolchain: ${{ steps.rust-toolchain.outputs.channel }}
@@ -313,7 +313,7 @@ jobs:
 
       # Self-hosted Macs have no preinstalled rustup guarantee, so install the
       # pinned toolchain and target the way Validate does.
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: ${{ steps.rust-toolchain.outputs.channel }}
           targets: ${{ matrix.target }}
@@ -364,7 +364,7 @@ jobs:
 
       # Same as the macOS builds: the self-hosted runner has no preinstalled
       # rustup guarantee.
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: ${{ steps.rust-toolchain.outputs.channel }}
           targets: x86_64-unknown-linux-musl, aarch64-unknown-linux-musl
