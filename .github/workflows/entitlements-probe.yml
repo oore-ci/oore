@@ -25,9 +25,29 @@ jobs:
           <key>keychain-access-groups</key><array><string>$(AppIdentifierPrefix)com.example.shared</string></array>
           </dict></plist>
           P
-          sed -i '' 's/^\(.*\)PRODUCT_BUNDLE_IDENTIFIER = com.example.probeApp;/&\
-          CODE_SIGN_ENTITLEMENTS = Runner\/Runner.entitlements;/' ios/Runner.xcodeproj/project.pbxproj
-          grep -n CODE_SIGN_ENTITLEMENTS ios/Runner.xcodeproj/project.pbxproj
+          cp ios/Runner/Runner.entitlements ios/Widget.entitlements
+          mkdir -p ios/Widget
+          echo 'import Foundation' > ios/Widget/Widget.swift
+          gem list xcodeproj | grep xcodeproj || sudo gem install xcodeproj
+          cat > "$RUNNER_TEMP/ext.rb" <<'R'
+          require 'xcodeproj'
+          pr = Xcodeproj::Project.open('ios/Runner.xcodeproj')
+          app = pr.targets.find { |t| t.name == 'Runner' }
+          app.build_configurations.each { |c| c.build_settings['CODE_SIGN_ENTITLEMENTS'] = 'Runner/Runner.entitlements' }
+          ext = pr.new_target(:app_extension, 'Widget', :ios, '13.0')
+          ext.add_file_references([pr.main_group.new_file('Widget/Widget.swift')])
+          pr.build_configurations.each { |c| ext.add_build_configuration(c.name, :release) unless ext.build_configurations.any? { |e| e.name == c.name } }
+          ext.build_configurations.each do |c|
+            c.build_settings.merge!('PRODUCT_BUNDLE_IDENTIFIER' => 'com.example.probeApp.widget', 'CODE_SIGN_ENTITLEMENTS' => 'Widget.entitlements', 'GENERATE_INFOPLIST_FILE' => 'YES', 'SWIFT_VERSION' => '5.0', 'MARKETING_VERSION' => '1.0', 'CURRENT_PROJECT_VERSION' => '1', 'INFOPLIST_KEY_CFBundleDisplayName' => 'Widget', 'PRODUCT_NAME' => '$(TARGET_NAME)')
+          end
+          app.add_dependency(ext)
+          ph = app.new_copy_files_build_phase('Embed Extensions')
+          ph.symbol_dst_subfolder_spec = :plug_ins
+          ph.add_file_reference(ext.product_reference)
+          app.build_phases.move(ph, 1)
+          pr.save
+          R
+          "$(command -v ruby)" "$RUNNER_TEMP/ext.rb"
           flutter build ipa --release --no-codesign
       - name: Inspect
         if: always()
@@ -41,4 +61,9 @@ jobs:
           codesign -dv "$APP/Runner" || true
           plutil -p build/ios/archive/*.xcarchive/Info.plist
           plutil -convert json -o - ios/Runner.xcodeproj/project.pbxproj | head -c 3000
-          (cd ios && time xcodebuild -workspace Runner.xcworkspace -scheme Runner -configuration Release -showBuildSettings -json | grep -E 'CODE_SIGN_ENTITLEMENTS|"PRODUCT_BUNDLE_IDENTIFIER|AppIdentifierPrefix|FULL_PRODUCT_NAME|SRCROOT"')
+          cd ios
+          for sel in "-workspace Runner.xcworkspace -scheme Runner" "-project Runner.xcodeproj -alltargets"; do
+            time xcodebuild $sel -configuration Release -showBuildSettings -json > /tmp/s.json; echo "exit $?"
+            head -c 300 /tmp/s.json
+            grep -E '"target"|"action"|CODE_SIGN_ENTITLEMENTS|"PRODUCT_BUNDLE_IDENTIFIER|IdentifierPrefix|FULL_PRODUCT_NAME|"SRCROOT"|"PROJECT_DIR"' /tmp/s.json
+          done
