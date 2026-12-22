@@ -1,0 +1,44 @@
+name: Entitlements probe (temporary)
+on:
+  push:
+    branches: [claude/project-thread-76n92w]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - name: Build an unsigned archive of an app with Associated Domains
+        run: |
+          set -eux
+          git clone -q --depth 1 -b stable https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          export PATH="$RUNNER_TEMP/flutter/bin:$PATH"
+          cd "$RUNNER_TEMP"
+          flutter create --platforms ios --org com.example probe_app
+          cd probe_app
+          cat > ios/Runner/Runner.entitlements <<'P'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+          <key>com.apple.developer.associated-domains</key><array><string>applinks:example.com</string></array>
+          <key>keychain-access-groups</key><array><string>$(AppIdentifierPrefix)com.example.shared</string></array>
+          </dict></plist>
+          P
+          sed -i '' 's/^\(.*\)PRODUCT_BUNDLE_IDENTIFIER = com.example.probeApp;/&\
+          CODE_SIGN_ENTITLEMENTS = Runner\/Runner.entitlements;/' ios/Runner.xcodeproj/project.pbxproj
+          grep -n CODE_SIGN_ENTITLEMENTS ios/Runner.xcodeproj/project.pbxproj
+          flutter build ipa --release --no-codesign
+      - name: Inspect
+        if: always()
+        run: |
+          set -x
+          cd "$RUNNER_TEMP/probe_app"
+          xcodebuild -version
+          find . "$HOME/Library/Developer/Xcode/DerivedData" -name '*.xcent*' -print -exec cat {} \; 2>/dev/null
+          APP=$(ls -d build/ios/archive/*.xcarchive/Products/Applications/*.app)
+          ls "$APP"; codesign -d --entitlements - --xml "$APP" || true
+          codesign -dv "$APP/Runner" || true
+          plutil -p build/ios/archive/*.xcarchive/Info.plist
+          plutil -convert json -o - ios/Runner.xcodeproj/project.pbxproj | head -c 3000
+          (cd ios && time xcodebuild -workspace Runner.xcworkspace -scheme Runner -configuration Release -showBuildSettings -json | grep -E 'CODE_SIGN_ENTITLEMENTS|"PRODUCT_BUNDLE_IDENTIFIER|AppIdentifierPrefix|FULL_PRODUCT_NAME|SRCROOT"')
