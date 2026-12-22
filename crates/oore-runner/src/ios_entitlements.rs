@@ -7,7 +7,7 @@
 //! `associated-domains = *` leaves an app that claims no domain, and its
 //! universal links stop opening.
 
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use serde_json::{Map, Value};
@@ -142,11 +142,10 @@ impl ProjectSettings {
         };
         let root = setting(settings, "SRCROOT").context("the target has no SRCROOT")?;
         let path = Path::new(root).join(file);
-        // macOS reports /tmp and /var paths with their /private prefix.
+        let path = without_private(&path);
         let relative = [&self.build_workspace, &self.workspace]
             .into_iter()
-            .flat_map(|base| [base.clone(), Path::new("/private").join(strip_root(base))])
-            .find_map(|base| path.strip_prefix(base).ok().map(Path::to_path_buf))
+            .find_map(|base| path.strip_prefix(without_private(base)).ok())
             .with_context(|| format!("entitlements file {file} is outside the build workspace"))?;
         let host = self.workspace.join(relative);
         let resolved = host
@@ -161,10 +160,10 @@ impl ProjectSettings {
     }
 }
 
-fn strip_root(path: &Path) -> PathBuf {
-    path.components()
-        .filter(|part| !matches!(part, Component::RootDir))
-        .collect()
+/// macOS reports the same `/tmp` and `/var` paths with and without `/private`.
+fn without_private(path: &Path) -> PathBuf {
+    path.strip_prefix("/private")
+        .map_or_else(|_| path.to_path_buf(), |rest| Path::new("/").join(rest))
 }
 
 fn setting<'a>(settings: &'a BuildSettings, key: &str) -> Option<&'a str> {
@@ -427,7 +426,7 @@ mod tests {
             json!({ "action": "build", "target": name, "buildSettings": {
                 "PRODUCT_BUNDLE_IDENTIFIER": id,
                 "FULL_PRODUCT_NAME": name,
-                "SRCROOT": "/Users/admin/work/ios",
+                "SRCROOT": "/tmp/work/ios",
                 "CODE_SIGN_ENTITLEMENTS": file,
             }})
         };
@@ -449,7 +448,7 @@ mod tests {
             .unwrap()
         );
         let project =
-            ProjectSettings::parse(&output, Path::new("/Users/admin/work"), &workspace).unwrap();
+            ProjectSettings::parse(&output, Path::new("/private/tmp/work"), &workspace).unwrap();
         let file = |id: &str, name: &str| {
             project
                 .target(id, name)
