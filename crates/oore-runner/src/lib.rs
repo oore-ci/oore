@@ -41,12 +41,15 @@ mod app_store_preflight;
 mod app_store_upload;
 mod caches;
 mod devices;
+mod ios_entitlements;
 mod metrics;
 mod publish;
 mod repository_notes;
 mod tart;
 mod test_reports;
 mod toolchain;
+
+use ios_entitlements::{Entitlements, ProjectSettings};
 
 const AUTO_CONFIG_PATHS: [&str; 2] = [".oore.yaml", ".oore.yml"];
 const OORE_ANDROID_KEYSTORE_PATH_ENV: &str = "OORE_ANDROID_KEYSTORE_PATH";
@@ -68,6 +71,8 @@ const ANDROID_SIGNER_KEY_PASSWORD_ENV: &str = "OORE_SIGNER_KEY_PASSWORD";
 /// Copying the workspace back from a VM after a step is logged once it takes
 /// at least this long.
 const VM_SYNC_NOTE_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
+/// Xcode may resolve Swift packages before it prints the build settings.
+const IOS_BUILD_SETTINGS_TIMEOUT: Duration = Duration::from_secs(300);
 const IOS_SIGNING_DIR: &str = ".oore/ios-signing";
 const IOS_CLEANUP_JOURNAL: &str = ".oore/ios-signing/cleanup-journal.json";
 const BUILD_WORKSPACE_PREFIX: &str = "oore-build";
@@ -1856,6 +1861,8 @@ struct IosAppMetadata {
 struct SignedIosArchive {
     ipa_path: PathBuf,
     app: IosAppMetadata,
+    /// One log line for each bundle, naming the entitlements it got.
+    signed_bundles: Vec<String>,
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -2606,23 +2613,114 @@ fn profile_path_for_bundle<'a>(
         })
 }
 
-fn extract_profile_entitlements(profile_path: &Path, output_path: &Path) -> anyhow::Result<()> {
-    let decoded_path = output_path.with_extension("profile.plist");
+fn read_plist_entitlements(json: &str, source: &Path) -> anyhow::Result<Entitlements> {
+    serde_json::from_str(json)
+        .with_context(|| format!("{} holds no entitlements", source.display()))
+}
+
+fn read_profile_entitlements(
+    profile_path: &Path,
+    scratch_dir: &Path,
+) -> anyhow::Result<Entitlements> {
+    let decoded_path = scratch_dir.join("profile.plist");
     let profile = profile_path.display().to_string();
     let decoded = decoded_path.display().to_string();
-    let output = output_path.display().to_string();
     run_ios_signing_tool(
         "/usr/bin/security",
         ["cms", "-D", "-i", &profile, "-o", &decoded],
         &format!("decode provisioning profile {profile}"),
     )?;
-    run_ios_signing_tool(
+    let json = run_ios_signing_tool(
         "/usr/bin/plutil",
-        ["-extract", "Entitlements", "xml1", "-o", &output, &decoded],
+        ["-extract", "Entitlements", "json", "-o", "-", &decoded],
         &format!("extract entitlements from {profile}"),
     )?;
-    let _ = fs::remove_file(decoded_path);
-    Ok(())
+    let _ = fs::remove_file(&decoded_path);
+    read_plist_entitlements(&json, profile_path)
+}
+
+/// Writes the entitlements `bundle` is signed with to `output_path`: the ones
+/// its Xcode target requests, checked against the provisioning profile.
+fn write_bundle_entitlements(
+    bundle: &Path,
+    bundle_id: &str,
+    profile: &Path,
+    project: &ProjectSettings,
+    output_path: &Path,
+) -> anyhow::Result<Entitlements> {
+    let bundle_name = bundle
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    let settings = project.target(bundle_id, bundle_name)?;
+    let requested = match project.entitlements_file(settings)? {
+        Some(file) => {
+            let path = file.display().to_string();
+            let json = run_ios_signing_tool(
+                "/usr/bin/plutil",
+                ["-convert", "json", "-o", "-", &path],
+                &format!("read entitlements file {path}"),
+            )?;
+            read_plist_entitlements(&json, &file)?
+        }
+        None => Entitlements::new(),
+    };
+    let scratch_dir = output_path.parent().unwrap_or(Path::new("."));
+    let allowed = read_profile_entitlements(profile, scratch_dir)?;
+    let entitlements =
+        ios_entitlements::signing_entitlements(bundle_id, requested, settings, &allowed)?;
+
+    let output = output_path.display().to_string();
+    fs::write(output_path, serde_json::to_vec(&entitlements)?)?;
+    run_ios_signing_tool(
+        "/usr/bin/plutil",
+        ["-convert", "xml1", &output],
+        &format!("write entitlements for {bundle_id}"),
+    )?;
+    Ok(entitlements)
+}
+
+/// Asks Xcode for the archived project's build settings, where the build ran.
+async fn read_ios_project_settings(
+    vm: Option<&BuildVm>,
+    workspace: &Path,
+    command: &str,
+    env: &[(String, String)],
+) -> anyhow::Result<ProjectSettings> {
+    let archive = find_newest_path_with_extension(workspace, "xcarchive")?;
+    // Flutter archives to <app>/build/ios/archive/<name>.xcarchive.
+    let ios_dir = archive
+        .ancestors()
+        .nth(4)
+        .map(|app| app.join("ios"))
+        .context("the archive is not in a Flutter build directory")?;
+    let project = find_direct_path_with_extension(&ios_dir, "xcodeproj")?;
+    let scheme = read_apple_bundle_value(&archive, "SchemeName").unwrap_or_default();
+    let script = ios_entitlements::settings_script(
+        ios_dir.strip_prefix(workspace)?,
+        &project
+            .file_name()
+            .unwrap_or_default()
+            .display()
+            .to_string(),
+        command,
+        &scheme,
+    );
+    let child = spawn_step_command(vm, &script, workspace, env).await?;
+    let output = tokio::time::timeout(IOS_BUILD_SETTINGS_TIMEOUT, child.wait_with_output())
+        .await
+        .context("xcodebuild took too long to print the build settings")??;
+    anyhow::ensure!(
+        output.status.success(),
+        "xcodebuild could not print the build settings: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    let build_workspace = vm.map_or(workspace, |vm| Path::new(vm.vm.guest_workspace()));
+    ProjectSettings::parse(
+        &String::from_utf8_lossy(&output.stdout),
+        build_workspace,
+        workspace,
+    )
 }
 
 fn codesign_path(
@@ -2680,22 +2778,29 @@ fn provision_and_sign_bundle(
     bundle: &Path,
     entitlements_dir: &Path,
     materialization: &IosSigningMaterialization,
-) -> anyhow::Result<()> {
+    project: &ProjectSettings,
+) -> anyhow::Result<String> {
     let bundle_id = read_apple_bundle_identifier(bundle)?;
     let profile = profile_path_for_bundle(materialization, &bundle_id)?;
     fs::copy(profile, bundle.join("embedded.mobileprovision"))
         .map_err(|error| anyhow::anyhow!("failed to embed profile for {bundle_id}: {error}"))?;
-    let entitlements = entitlements_dir.join(format!(
+    let entitlements_path = entitlements_dir.join(format!(
         "{}.plist",
         xcode_build_setting_identifier(&bundle_id)
     ));
-    extract_profile_entitlements(profile, &entitlements)?;
-    codesign_path(bundle, materialization, Some(&entitlements))
+    let entitlements =
+        write_bundle_entitlements(bundle, &bundle_id, profile, project, &entitlements_path)?;
+    codesign_path(bundle, materialization, Some(&entitlements_path))?;
+    Ok(format!(
+        "{bundle_id} signed with entitlements: {}",
+        entitlements.keys().cloned().collect::<Vec<_>>().join(", ")
+    ))
 }
 
 fn manually_sign_ios_archive(
     workspace: &Path,
     materialization: &IosSigningMaterialization,
+    project: &ProjectSettings,
 ) -> anyhow::Result<SignedIosArchive> {
     let archive = find_newest_path_with_extension(workspace, "xcarchive")?;
     let app = find_direct_path_with_extension(&archive.join("Products/Applications"), "app")?;
@@ -2712,8 +2817,14 @@ fn manually_sign_ios_archive(
     for path in nested_code {
         codesign_path(&path, materialization, None)?;
     }
+    let mut signed_bundles = Vec::new();
     for bundle in collect_provisioned_bundles_deepest_first(&app)? {
-        provision_and_sign_bundle(&bundle, &entitlements_dir, materialization)?;
+        signed_bundles.push(provision_and_sign_bundle(
+            &bundle,
+            &entitlements_dir,
+            materialization,
+            project,
+        )?);
     }
 
     let app_str = app.display().to_string();
@@ -2768,6 +2879,7 @@ fn manually_sign_ios_archive(
     Ok(SignedIosArchive {
         ipa_path,
         app: app_metadata,
+        signed_bundles,
     })
 }
 
@@ -5926,7 +6038,13 @@ Install the required tooling on the runner, set isolation: vm, or override build
                     ),
                 )
                 .await;
-                let signing_result = manually_sign_ios_archive(&workspace, &materialization);
+                let signing_result =
+                    read_ios_project_settings(vm, &workspace, &normalized_command, &step_env)
+                        .await
+                        .context("could not find which entitlements the app asks for")
+                        .and_then(|project| {
+                            manually_sign_ios_archive(&workspace, &materialization, &project)
+                        });
                 let signing_succeeded = signing_result.is_ok();
                 steps.push(finished_step(
                     signing_step_name,
@@ -5937,6 +6055,10 @@ Install the required tooling on the runner, set isolation: vm, or override build
                 ));
                 match signing_result {
                     Ok(signed_archive) => {
+                        for line in &signed_archive.signed_bundles {
+                            rjob.stdout(log_seq, &format!("[oore-signing] {line}"))
+                                .await;
+                        }
                         rjob.stdout(
                             log_seq,
                             &format!(
