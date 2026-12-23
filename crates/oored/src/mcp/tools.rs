@@ -10,6 +10,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::arguments;
 use super::client::{ApiClient, ApiFailure, MAX_WAIT};
+use super::data;
 use super::logs;
 use super::shape;
 
@@ -288,6 +289,40 @@ pub const TOOLS: &[ToolSpec] = &[
         || object(json!({}), &[])
     ),
     tool!(
+        "find_data",
+        "Find other data",
+        "Finds what else can be read when no other tool fits: insights and trends, app sizes, test \
+         results, members, runners, feedback, store vitals, settings, the audit log and more. \
+         Returns operations with their parameters, to read with read_data.",
+        Kind::Read,
+        false,
+        true,
+        || object(
+            json!({
+                "question": {"type": "string", "description": "What you want to know, in a few words, such as \"build success rate\"."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 20, "default": 5},
+            }),
+            &["question"],
+        )
+    ),
+    tool!(
+        "read_data",
+        "Read other data",
+        "Reads one operation that find_data returned. Changes nothing. Use a tool of its own where \
+         there is one: its answer is smaller.",
+        Kind::Read,
+        false,
+        true,
+        || object(
+            json!({
+                "operation": {"type": "string", "description": "The operation, from find_data."},
+                "parameters": {"type": "object", "additionalProperties": true, "description": "Its parameters by name, as find_data lists them. Apps, pipelines and builds go by ID."},
+                "path": {"type": "string", "description": "Only this part of the answer, such as build.config_snapshot or entries.0."},
+            }),
+            &["operation"],
+        )
+    ),
+    tool!(
         "run_build",
         "Start a build",
         "Starts a build of a pipeline. Returns the new build at once; then call wait_for_build.",
@@ -518,17 +553,17 @@ pub fn describe(spec: &ToolSpec) -> Tool {
         .destructive(spec.destructive)
         .idempotent(spec.idempotent)
         .open_world(false);
-    let mut output: JsonObject = match output_schema(spec.name) {
-        Value::Object(map) => map,
-        _ => JsonObject::new(),
+    let tool = Tool::new(spec.name, spec.description, std::sync::Arc::new(schema))
+        .with_title(spec.title)
+        .with_annotations(annotations);
+    // What read_data answers depends on the operation, so no schema fits.
+    let Some(Value::Object(mut output)) = output_schema(spec.name) else {
+        return tool;
     };
     if spec.kind != Kind::Read {
         allow_waiting(&mut output);
     }
-    Tool::new(spec.name, spec.description, std::sync::Arc::new(schema))
-        .with_title(spec.title)
-        .with_annotations(annotations)
-        .with_raw_output_schema(std::sync::Arc::new(output))
+    tool.with_raw_output_schema(std::sync::Arc::new(output))
 }
 
 /// Any call that acts may be held for a person's approval ("ask a person
@@ -553,7 +588,7 @@ fn allow_waiting(output: &mut JsonObject) {
 
 /// What a tool answers. Loose on purpose: the main fields are named and
 /// typed, and the API may add more.
-fn output_schema(name: &str) -> Value {
+fn output_schema(name: &str) -> Option<Value> {
     let array = |description: &str| json!({"type": "array", "description": description, "items": {"type": "object"}});
     let build = json!({"type": "object", "description": "A build: id, build_number, status, branch, commit, steps."});
     let (properties, required): (Value, &[&str]) = match name {
@@ -660,10 +695,21 @@ fn output_schema(name: &str) -> Value {
             json!({"share_id": {"type": "string"}, "group_name": {"type": "string"}, "recipients": {"type": "integer"}}),
             &[],
         ),
-        _ => (json!({}), &[]),
+        "find_data" => (
+            json!({
+                "found": array("Operations: operation, what, parameters, required, returns. Those with use_tool have their own tool."),
+                "also_readable": {"type": "array", "items": {"type": "string"}, "description": "Every other readable operation, by name."},
+                "next": {"type": "string"},
+            }),
+            &["found", "also_readable"],
+        ),
+        _ => return None,
     };
-    json!({"type": "object", "properties": properties, "required": required})
+    Some(json!({"type": "object", "properties": properties, "required": required}))
 }
+
+/// The code of a call that needs the `read_admin` ability.
+pub const ADMIN_READ_NOT_ALLOWED: &str = "admin_read_not_allowed";
 
 /// A tool failure, shown to the agent as the tool's result.
 #[derive(Debug)]
@@ -694,6 +740,17 @@ impl ToolError {
             hint: hint.map(Into::into),
             approval: None,
         }
+    }
+
+    pub fn admin_read_not_allowed() -> Self {
+        Self::new(
+            ADMIN_READ_NOT_ALLOWED,
+            "This is admin data, and the token may not read it.",
+            Some(403),
+            Some(
+                "A person gives a token the read_admin ability when making it, or ticks it when connecting the app.",
+            ),
+        )
     }
 
     pub fn rate_limited() -> Self {
@@ -961,10 +1018,32 @@ pub async fn call(
     api: &ApiClient,
     arguments: &JsonObject,
     cancel: &CancellationToken,
+    may_read_admin: bool,
 ) -> ToolResult {
     arguments::check(&(spec.schema)(), arguments).map_err(ToolError::usage)?;
     let args = Args(arguments);
     match spec.name {
+        "find_data" => {
+            let limit = args.limit("limit", 5, 20)?;
+            Ok(data::find(
+                &args.str("question")?,
+                limit as usize,
+                may_read_admin,
+            ))
+        }
+        "read_data" => {
+            let none = JsonObject::new();
+            data::read(
+                api,
+                &args.str("operation")?,
+                args.raw("parameters")
+                    .and_then(Value::as_object)
+                    .unwrap_or(&none),
+                args.opt_str("path")?.as_deref(),
+                may_read_admin,
+            )
+            .await
+        }
         "list_apps" => {
             let limit = args.limit("limit", 25, 100)?;
             let found = api

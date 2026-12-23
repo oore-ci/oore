@@ -54,6 +54,9 @@ impl TokenRole {
 pub(crate) enum TokenAbility {
     /// Read apps, pipelines, builds, logs and releases.
     Read,
+    /// Read people, settings, tokens, names of secrets and the audit log
+    /// over MCP.
+    ReadAdmin,
     /// Start, cancel and re-run builds, write release notes, send to testers.
     Build,
     /// Pause and halt store releases.
@@ -68,6 +71,7 @@ impl TokenAbility {
     fn as_str(self) -> &'static str {
         match self {
             Self::Read => "read",
+            Self::ReadAdmin => "read_admin",
             Self::Build => "build",
             Self::ReleaseOperate => "release_operate",
             Self::ReleaseManage => "release_manage",
@@ -191,7 +195,11 @@ fn create_body(args: &TokenCreateArgs, name: &str, now: i64) -> anyhow::Result<V
     if !apps.is_empty() {
         body["project_ids"] = json!(apps);
     }
-    if args.ask_first.contains(&TokenAbility::Read) {
+    if args
+        .ask_first
+        .iter()
+        .any(|ability| matches!(ability, TokenAbility::Read | TokenAbility::ReadAdmin))
+    {
         return Err(admin_api::UsageError(
             "--ask-first read is not possible: reading never waits for a person".into(),
         )

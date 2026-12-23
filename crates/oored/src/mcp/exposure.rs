@@ -26,7 +26,6 @@ use Exposure::{AdminRead, Never, Read, Tool};
 
 /// The label of each operation, by operation ID.
 pub const EXPOSURE: &[(&str, Exposure)] = &[
-    ("list_build_artifacts", Read),
     ("list_scoped_download_tokens", Read),
     ("list_build_actors", Read),
     ("get_build_insights", Read),
@@ -51,8 +50,6 @@ pub const EXPOSURE: &[(&str, Exposure)] = &[
     ("get_instance_meta", Read),
     ("list_operator_incidents", Read),
     ("list_all_pipelines", Read),
-    ("export_pipeline_yaml", Read),
-    ("plan_pipeline", Read),
     ("get_pipeline", Read),
     ("get_pipeline_android_signing", Read),
     ("get_pipeline_ios_signing", Read),

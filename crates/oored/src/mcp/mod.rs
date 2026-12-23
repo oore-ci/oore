@@ -18,10 +18,7 @@
 mod arguments;
 mod client;
 pub(crate) use client::McpInternalCall;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "find_data and read_data will use it")
-)]
+mod data;
 mod exposure;
 mod extras;
 pub(crate) mod logs;
@@ -32,7 +29,7 @@ mod tools;
 use crate::util::{forbidden, not_found};
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use axum::Router;
 use axum::body::Body;
@@ -54,7 +51,7 @@ use tower::ServiceExt;
 
 use crate::AppState;
 use crate::extractors::authenticate_bearer;
-use crate::session::SessionInfo;
+use crate::session::{Ability, SessionInfo, TokenGrant};
 use crate::util::{api_err, extract_bearer, now_unix};
 
 use client::ApiClient;
@@ -75,7 +72,7 @@ const CALLS_WINDOW_SECS: i64 = 60;
 const INSTRUCTIONS: &str = "Oore builds, tests and ships mobile apps. Apps are Oore projects; each has \
 pipelines that build it. To look into a failed build call diagnose_build; to follow a build call \
 wait_for_build repeatedly until done is true. Results are trimmed: log tools say when lines were \
-left out and how to read more.";
+left out and how to read more. For anything no other tool reads, call find_data, then read_data.";
 
 /// Adds `POST /mcp` to the finished router. Call it last, so tool calls go
 /// through every layer the API has.
@@ -117,6 +114,9 @@ struct McpState {
 #[derive(Clone)]
 struct Caller {
     session: SessionInfo,
+    /// Set by a tool call that needs an ability the token does not have,
+    /// when the token came from OAuth and the client can ask for more.
+    needs: Arc<OnceLock<Ability>>,
 }
 
 /// Whether an owner turned MCP on. A database without the setting yet
@@ -230,11 +230,44 @@ async fn entry(State(state): State<McpState>, request: Request) -> Response {
             return unauthorized(rejection, issuer.as_deref(), sent);
         }
     };
-    parts.extensions.insert(Caller { session });
+    let needs = Arc::new(OnceLock::new());
+    let challenge = match &session.token {
+        Some(grant) if grant.mcp_only => oauth::issuer(&state.app, &parts.headers)
+            .await
+            .map(|issuer| (issuer, Arc::clone(grant))),
+        _ => None,
+    };
+    parts.extensions.insert(Caller {
+        session,
+        needs: Arc::clone(&needs),
+    });
     let request = Request::from_parts(parts, body);
-    match state.service.clone().oneshot(request).await {
+    // Answers are plain JSON, so the call is over once there is a response.
+    let mut response = match state.service.clone().oneshot(request).await {
         Ok(response) => response.map(Body::new),
         Err(never) => match never {},
+    };
+    if let (Some(needed), Some((issuer, grant))) = (needs.get(), challenge) {
+        insufficient_scope(&mut response, &issuer, &grant, *needed);
+    }
+    response
+}
+
+/// Turns the answer into a 403 that names the scopes to sign in again with
+/// (RFC 6750 §3.1): what the token has, and what the call needed.
+fn insufficient_scope(response: &mut Response, issuer: &str, grant: &TokenGrant, needed: Ability) {
+    let mut scopes: Vec<&str> = grant.abilities.iter().map(|a| a.as_str()).collect();
+    scopes.push(needed.as_str());
+    let challenge = format!(
+        "Bearer realm=\"oore\", error=\"insufficient_scope\", scope=\"{}\", resource_metadata=\"{}\"",
+        scopes.join(" "),
+        oauth::resource_metadata_url(issuer)
+    );
+    if let Ok(value) = HeaderValue::from_str(&challenge) {
+        *response.status_mut() = StatusCode::FORBIDDEN;
+        response
+            .headers_mut()
+            .insert(header::WWW_AUTHENTICATE, value);
     }
 }
 
@@ -278,19 +311,18 @@ impl OoreMcp {
 /// Whether the caller sees a tool. The API checks every call again; this
 /// only keeps tools a caller can never use out of the list.
 fn visible(spec: &tools::ToolSpec, session: &SessionInfo) -> bool {
-    use crate::session::Ability;
     match spec.kind {
         tools::Kind::Read | tools::Kind::Link => true,
         tools::Kind::Build => session.role != "qa_viewer" && session.has_ability(Ability::Build),
-        tools::Kind::ReleaseOperate => release_tools_allowed(session, Ability::ReleaseOperate),
-        tools::Kind::ReleaseManage => release_tools_allowed(session, Ability::ReleaseManage),
+        tools::Kind::ReleaseOperate => chosen_ability(session, Ability::ReleaseOperate),
+        tools::Kind::ReleaseManage => chosen_ability(session, Ability::ReleaseManage),
     }
 }
 
-/// Release tools reach real users, so they are offered only to an API token
-/// whose abilities were chosen and include `ability`. A sign-in session or
-/// a token made before abilities existed never sees them.
-fn release_tools_allowed(session: &SessionInfo, ability: crate::session::Ability) -> bool {
+/// Whether someone gave this token `ability` on purpose. Releasing to real
+/// users and reading admin data need that: a sign-in session or a token made
+/// before abilities existed never may.
+fn chosen_ability(session: &SessionInfo, ability: Ability) -> bool {
     session.role != "qa_viewer"
         && session
             .token
@@ -349,14 +381,20 @@ impl ServerHandler for OoreMcp {
             return Ok(tools::ToolError::rate_limited().into_result().into());
         }
         let arguments = request.arguments.unwrap_or_default();
-        let result = match tools::call(spec, &api, &arguments, &context.ct).await {
+        let may_read_admin = chosen_ability(&caller.session, Ability::ReadAdmin);
+        let result = match tools::call(spec, &api, &arguments, &context.ct, may_read_admin).await {
             Ok(value) => {
                 let mut result =
                     CallToolResult::success(vec![ContentBlock::text(value.to_string())]);
                 result.structured_content = Some(value);
                 result
             }
-            Err(error) => error.into_result(),
+            Err(error) => {
+                if error.code == tools::ADMIN_READ_NOT_ALLOWED {
+                    let _ = caller.needs.set(Ability::ReadAdmin);
+                }
+                error.into_result()
+            }
         };
         Ok(result.into())
     }

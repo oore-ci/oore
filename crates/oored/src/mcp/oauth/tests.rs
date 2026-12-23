@@ -252,8 +252,8 @@ impl Daemon {
         request.send().await.unwrap()
     }
 
-    /// Calls one MCP tool and returns its JSON-RPC result.
-    async fn mcp_call(&self, token: &str, tool: &str, arguments: Value) -> Value {
+    /// Calls one MCP tool.
+    async fn mcp_send(&self, token: &str, tool: &str, arguments: Value) -> reqwest::Response {
         let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
             "name": tool,
             "arguments": arguments,
@@ -263,8 +263,7 @@ impl Daemon {
                 "io.modelcontextprotocol/clientCapabilities": {},
             },
         }});
-        let response = self
-            .client
+        self.client
             .post(format!("{}/mcp", self.base))
             .header("accept", "application/json, text/event-stream")
             .header("mcp-protocol-version", "2026-07-28")
@@ -274,7 +273,12 @@ impl Daemon {
             .json(&body)
             .send()
             .await
-            .unwrap();
+            .unwrap()
+    }
+
+    /// Calls one MCP tool and returns its JSON-RPC result.
+    async fn mcp_call(&self, token: &str, tool: &str, arguments: Value) -> Value {
+        let response = self.mcp_send(token, tool, arguments).await;
         let status = response.status();
         let text = response.text().await.unwrap();
         assert!(status.is_success(), "{status}: {text}");
@@ -936,4 +940,41 @@ fn pkce_is_checked_exactly() {
     // Too short to be a verifier, even if it hashed right.
     let short = "abc";
     assert!(!super::pkce_matches(short, &challenge(short)));
+}
+
+#[tokio::test]
+async fn an_app_without_admin_data_is_told_which_scope_to_ask_for() {
+    let d = daemon().await;
+    let connect = |abilities: Value| {
+        let d = &d;
+        async move {
+            let request = d.start().await;
+            let (status, decision) = d.approve(&request, json!({"abilities": abilities})).await;
+            assert_eq!(status, 200, "{decision}");
+            let code = param(decision["redirect_to"].as_str().unwrap(), "code").unwrap();
+            let (status, token) = d.redeem(&code, VERIFIER).await;
+            assert_eq!(status, 200, "{token}");
+            token["access_token"].as_str().unwrap().to_string()
+        }
+    };
+    let users = json!({"operation": "list_users"});
+    let reading = connect(json!(["read"])).await;
+    let refused = d.mcp_send(&reading, "read_data", users.clone()).await;
+    assert_eq!(refused.status().as_u16(), 403);
+    let challenge = refused.headers()["www-authenticate"].to_str().unwrap();
+    assert!(
+        challenge.contains("error=\"insufficient_scope\""),
+        "{challenge}"
+    );
+    assert!(
+        challenge.contains("scope=\"read read_admin\""),
+        "{challenge}"
+    );
+    // The body is still the tool's answer.
+    let body: Value = refused.json().await.unwrap();
+    assert_eq!(body["result"]["isError"], true);
+
+    let admin = connect(json!(["read", "read_admin"])).await;
+    let answer = d.mcp_call(&admin, "read_data", users).await;
+    assert!(answer["structuredContent"]["data"]["users"].is_array());
 }
