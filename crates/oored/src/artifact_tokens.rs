@@ -139,6 +139,7 @@ pub struct ValidatedDownloadToken {
     pub single_use: bool,
     pub created_by: String,
     pub purpose: String,
+    pub expires_at: i64,
 }
 
 pub async fn validate_download_token(
@@ -149,7 +150,7 @@ pub async fn validate_download_token(
     let now = now_unix();
 
     let row = sqlx::query(
-        "SELECT t.token_hash, t.artifact_id, t.single_use, t.used_at, t.created_by, t.purpose, \
+        "SELECT t.token_hash, t.artifact_id, t.single_use, t.used_at, t.created_by, t.purpose, t.expires_at, \
                 a.artifact_type, a.file_path, a.name AS artifact_name, a.expires_at AS artifact_expires_at \
          FROM artifact_download_tokens t \
          JOIN artifacts a ON a.id = t.artifact_id \
@@ -173,6 +174,7 @@ pub async fn validate_download_token(
         single_use: r.get::<i32, _>("single_use") != 0,
         created_by: r.get("created_by"),
         purpose: r.get("purpose"),
+        expires_at: r.get("expires_at"),
     }))
 }
 
