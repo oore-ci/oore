@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use oore_contract::{
     ArtifactInstall, ArtifactInstallPlatform, BuildPlatform, BuildShare, BuildShareRecipient,
@@ -25,7 +25,10 @@ use tracing::{error, warn};
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::artifact_tokens::ValidatedDownloadToken;
+use crate::artifact_tokens::{
+    ValidatedDownloadToken, claim_single_use_token, download_via_scoped_token,
+    validate_download_token,
+};
 use crate::extractors::AuthUser;
 use crate::personal::{queue_email, visible_projects};
 use crate::project_rbac::{ProjectPermission, require_pipeline_project_permission};
@@ -454,6 +457,94 @@ pub async fn open_latest_link(
         ArtifactInstallPlatform::Android => "Download the APK",
     };
     install_page(&title, &detail, Some((&link.install_url, label)))
+}
+
+// ── Share links ─────────────────────────────────────────────────
+
+/// The browser a person opens a link with on an iPhone or iPad.
+#[derive(Debug, PartialEq, Eq)]
+enum IphoneBrowser {
+    /// Safari, Chrome and other full browsers, which hand installs to iOS.
+    Full,
+    /// A browser inside another app, which may swallow the install prompt.
+    Embedded,
+}
+
+/// Tells browsers apart the way the web app does. The system's own installer
+/// and command line tools ask for the file, not for a page, and get `None`.
+fn iphone_browser(headers: &HeaderMap) -> Option<IphoneBrowser> {
+    let text = |name| headers.get(name).and_then(|value| value.to_str().ok());
+    let agent = text(header::USER_AGENT)?;
+    let person = text(header::ACCEPT)?.contains("text/html")
+        && agent.contains("Mozilla/")
+        && ["iPhone", "iPad", "iPod"]
+            .iter()
+            .any(|it| agent.contains(it));
+    if !person {
+        return None;
+    }
+    const APPS: [&str; 8] = [
+        "FBAN",
+        "FBAV",
+        "FB_IAB",
+        "Instagram",
+        "GSA",
+        "Line",
+        "MicroMessenger",
+        "Snapchat",
+    ];
+    // Full browsers carry a Safari token; a bare embedded one drops it.
+    let embedded = !agent.contains("Safari/")
+        || agent
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .any(|word| APPS.contains(&word));
+    Some(if embedded {
+        IphoneBrowser::Embedded
+    } else {
+        IphoneBrowser::Full
+    })
+}
+
+/// `GET /install/artifact/{token}` — the file behind a download token. An
+/// iPhone cannot install an IPA it downloads, so a share link to an ad hoc IPA
+/// opens a page with an install button there. Everything else gets the file.
+pub async fn open_artifact_link(
+    State(state): State<Arc<AppState>>,
+    Path(token): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiFailure> {
+    if let Some(browser) = iphone_browser(&headers)
+        && let Ok(Some(share)) = validate_download_token(&state.db, &token).await
+        && share.purpose == "share_link"
+        && share.artifact_type == "ipa"
+        && let Ok(link) = crate::artifact_install::install_link_for_share(&state, &share).await
+    {
+        let embedded = browser == IphoneBrowser::Embedded;
+        if share.single_use && embedded {
+            // Its one use must not be lost to a browser that cannot install.
+            return Ok(install_page(
+                &share.artifact_name,
+                "This link works once. Open it in Safari or Chrome to install the app.",
+                None,
+            ));
+        }
+        // A one-time link that someone else just used is refused below.
+        if !share.single_use || claim_single_use_token(&state.db, &share.token_hash).await {
+            let detail = if share.single_use {
+                "This link works once. Install the app on a registered iPhone before you close this page."
+            } else if embedded {
+                "If the iOS install prompt does not appear, open this link in Safari or Chrome."
+            } else {
+                "Use a registered iPhone, then confirm the iOS install prompt."
+            };
+            return Ok(install_page(
+                &share.artifact_name,
+                detail,
+                Some((&link.install_url, "Install")),
+            ));
+        }
+    }
+    download_via_scoped_token(State(state), Path(token)).await
 }
 
 // ── Tester groups ───────────────────────────────────────────────
@@ -1088,5 +1179,213 @@ mod tests {
     fn latest_links_are_for_phones() {
         assert_eq!(platform_str(BuildPlatform::Ios).unwrap(), "ios");
         assert!(platform_str(BuildPlatform::Macos).is_err());
+    }
+
+    /// The daemon with one ad hoc IPA (`ipa`), one App Store IPA
+    /// (`store-ipa`) and one APK (`apk`), reached over HTTPS from outside.
+    async fn daemon_with_files() -> (String, SqlitePool, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::store::SetupStore::connect(dir.path().join("data/oore.db"))
+            .await
+            .unwrap();
+        let pool = store.pool().clone();
+        let metadata = |method: &str| {
+            serde_json::json!({
+                "ios_signing": {
+                    "effective_export_method": method,
+                    "bundle_ids": ["com.example.kite"],
+                },
+                "ios_app": {
+                    "bundle_identifier": "com.example.kite",
+                    "display_name": "Kite <QA>",
+                    "version": "2.4.0",
+                    "build_number": "118",
+                },
+            })
+            .to_string()
+        };
+        for statement in [
+            "INSERT INTO users (id, email, oidc_subject, role, created_at, updated_at) \
+             VALUES ('dev', 'dev@example.com', 'dev', 'developer', 0, 0)",
+            "INSERT INTO projects (id, name, created_by, created_at, updated_at) \
+             VALUES ('p1', 'Kite', 'dev', 0, 0)",
+            "INSERT INTO pipelines (id, project_id, name, created_at, updated_at) \
+             VALUES ('pl1', 'p1', 'iOS ad hoc', 0, 0)",
+            "INSERT INTO builds (id, project_id, pipeline_id, build_number, status, trigger_type, \
+               queued_at, created_at, updated_at, notified_status) \
+             VALUES ('b1', 'p1', 'pl1', 12, 'succeeded', 'manual', 0, 0, 0, 'succeeded')",
+            "INSERT INTO external_access_network_settings (id, public_url, created_at, updated_at) \
+             VALUES (1, 'https://oore.example.com', 0, 0)",
+        ] {
+            sqlx::query(statement).execute(&pool).await.unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO artifact_storage_settings (id, provider, local_base_dir, created_at, updated_at) \
+             VALUES (1, 'local', ?1, 0, 0)",
+        )
+        .bind(dir.path().join("artifacts").to_string_lossy().to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+        for (id, artifact_type, metadata) in [
+            ("ipa", "ipa", metadata("ad-hoc")),
+            ("store-ipa", "ipa", metadata("app-store-connect")),
+            ("apk", "apk", "{}".to_string()),
+        ] {
+            sqlx::query(
+                "INSERT INTO artifacts (id, build_id, name, file_path, artifact_type, metadata, created_at) \
+                 VALUES (?1, 'b1', ?1, 'x/' || ?1, ?2, ?3, 0)",
+            )
+            .bind(id)
+            .bind(artifact_type)
+            .bind(metadata)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let base = crate::store::test_db::spawn_router(store, vec![7u8; 32]).await;
+        (base, pool, dir)
+    }
+
+    const IPHONE: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) \
+         AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Mobile/15E148 Safari/604.1";
+    const EMBEDDED: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) \
+         AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148";
+    const PAGE: &str = "text/html,application/xhtml+xml,*/*;q=0.8";
+
+    /// Opens a link without following redirects.
+    async fn open(url: &str, agent: &str, accept: &str) -> reqwest::Response {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap()
+            .get(url)
+            .header("accept", accept)
+            .header("user-agent", agent)
+            .send()
+            .await
+            .unwrap()
+    }
+
+    fn is_file(response: &reqwest::Response) -> bool {
+        response.status() == 307
+            && response.headers()["location"]
+                .to_str()
+                .unwrap()
+                .contains("/install/download/")
+    }
+
+    async fn token(pool: &SqlitePool, artifact: &str, ttl: i64, once: bool, for_: &str) -> String {
+        crate::artifact_tokens::create_download_token_for(pool, artifact, "dev", ttl, once, for_)
+            .await
+            .unwrap()
+            .1
+    }
+
+    #[tokio::test]
+    async fn an_iphone_installs_an_ad_hoc_ipa_from_a_share_link() {
+        let (base, pool, _dir) = daemon_with_files().await;
+        let share = token(&pool, "ipa", 600, false, "share_link").await;
+        let page = open(&format!("{base}/install/artifact/{share}"), IPHONE, PAGE).await;
+        assert_eq!(page.status(), 200);
+        let html = page.text().await.unwrap();
+        let manifest = html
+            .split("itms-services://?action=download-manifest&amp;url=")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .unwrap();
+        let manifest = urlencoding::decode(manifest).unwrap();
+        let manifest = manifest.strip_prefix("https://oore.example.com").unwrap();
+
+        // The page is not an install, and its token ends with the share link.
+        let installs = || sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM artifact_installs");
+        assert_eq!(installs().fetch_one(&pool).await.unwrap(), 0);
+        let latest: i64 =
+            sqlx::query_scalar("SELECT MAX(expires_at) FROM artifact_download_tokens")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(latest <= now_unix() + 600);
+
+        // What the system does after a person confirms.
+        let installer = "com.apple.appstored/1.0 iOS/26.0";
+        let plist = open(&format!("{base}{manifest}"), installer, "*/*").await;
+        assert_eq!(plist.status(), 200);
+        let plist = plist.text().await.unwrap();
+        let file = plist
+            .split("<string>https://oore.example.com")
+            .nth(1)
+            .and_then(|rest| rest.split('<').next())
+            .unwrap();
+        assert!(is_file(
+            &open(&format!("{base}{file}"), installer, "*/*").await
+        ));
+        assert_eq!(installs().fetch_one(&pool).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_one_time_share_link_opens_one_install_page() {
+        let (base, pool, _dir) = daemon_with_files().await;
+        let share = token(&pool, "ipa", 600, true, "share_link").await;
+        let url = format!("{base}/install/artifact/{share}");
+        assert_eq!(open(&url, IPHONE, PAGE).await.status(), 200);
+        assert_eq!(open(&url, IPHONE, PAGE).await.status(), 401);
+        assert_eq!(open(&url, "curl/8", "*/*").await.status(), 401);
+    }
+
+    #[tokio::test]
+    async fn a_browser_inside_another_app_points_to_safari() {
+        let (base, pool, _dir) = daemon_with_files().await;
+        let share = token(&pool, "ipa", 600, false, "share_link").await;
+        let url = format!("{base}/install/artifact/{share}");
+        for agent in [EMBEDDED.to_string(), format!("{IPHONE} GSA/350.0")] {
+            let html = open(&url, &agent, PAGE).await.text().await.unwrap();
+            assert!(html.contains("open this link in Safari") && html.contains("itms-services"));
+        }
+        let html = open(&url, IPHONE, PAGE).await.text().await.unwrap();
+        assert!(!html.contains("Safari"));
+
+        // There it does not use up a one-time link.
+        let once = token(&pool, "ipa", 600, true, "share_link").await;
+        let url = format!("{base}/install/artifact/{once}");
+        let html = open(&url, EMBEDDED, PAGE).await.text().await.unwrap();
+        assert!(html.contains("Open it in Safari") && !html.contains("itms-services"));
+        assert_eq!(open(&url, IPHONE, PAGE).await.status(), 200);
+    }
+
+    #[tokio::test]
+    async fn every_other_download_still_gets_the_file() {
+        let (base, pool, _dir) = daemon_with_files().await;
+        let android = "Mozilla/5.0 (Linux; Android 16; Pixel 9)";
+        let mac = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)";
+        for (artifact, purpose, agent, accept) in [
+            ("ipa", "share_link", mac, PAGE),
+            ("ipa", "share_link", "curl/8", "*/*"),
+            ("ipa", "share_link", IPHONE, "*/*"),
+            ("ipa", "install_page", IPHONE, PAGE),
+            ("ipa", "latest_link", IPHONE, PAGE),
+            ("store-ipa", "share_link", IPHONE, PAGE),
+            ("apk", "share_link", android, PAGE),
+            ("apk", "install_page", android, PAGE),
+            ("apk", "latest_link", android, PAGE),
+            ("apk", "share_link", IPHONE, PAGE),
+        ] {
+            let token = token(&pool, artifact, 600, false, purpose).await;
+            let response = open(&format!("{base}/install/artifact/{token}"), agent, accept).await;
+            assert!(is_file(&response), "{artifact} {purpose} {agent}");
+        }
+        // The versioned API route never answers with a page.
+        let share = token(&pool, "ipa", 600, false, "share_link").await;
+        let api = open(&format!("{base}/v1/artifacts/dl/{share}"), IPHONE, PAGE).await;
+        assert!(is_file(&api));
+        // Without HTTPS an iPhone cannot install, so the link stays a download.
+        sqlx::query("UPDATE external_access_network_settings SET public_url = 'http://oore.local'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let plain = open(&format!("{base}/install/artifact/{share}"), IPHONE, PAGE).await;
+        assert!(is_file(&plain));
+        let bad = open(&format!("{base}/install/artifact/nope"), IPHONE, PAGE).await;
+        assert_eq!(bad.status(), 401);
     }
 }
