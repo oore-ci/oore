@@ -206,7 +206,9 @@ mod tests {
                 visit(items);
             }
         }
-        let own = crate::mcp::tools::TOOLS.iter().map(|tool| (tool.schema)());
+        let own = crate::mcp::data::TOOLS
+            .iter()
+            .map(|tool| Value::Object(tool.input_schema.as_ref().clone()));
         let shared = oore_ops::REGISTRY
             .iter()
             .map(|entry| Value::Object((entry.input_schema)()));

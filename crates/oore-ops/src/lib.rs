@@ -11,16 +11,22 @@
 
 pub mod api;
 pub mod app;
+pub mod approval;
 pub mod args;
 pub mod build;
 pub mod exit;
 pub mod logs;
+pub mod notes;
 mod op;
 pub mod pipeline;
+pub mod release;
 mod schema;
+pub mod tester;
 pub mod text;
 
 pub use api::{Api, Events, Method, OpError, Request, ServerEvent};
-pub use op::{Command, Cx, Effect, Entry, Failure, Meta, Op, REGISTRY, find, name_operations};
+pub use op::{
+    Act, Command, Cx, Effect, Entry, Failure, Meta, Op, Plan, REGISTRY, find, name_operations,
+};
 
 pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn Future<Output = T> + Send + 'a>>;

@@ -5,18 +5,114 @@
 //! a new `GET` operation becomes readable by labelling it. `read_data` sends
 //! `GET` requests only, and only to operations labelled readable.
 
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
+use rmcp::model::{Tool, ToolAnnotations};
 use serde_json::{Map, Value, json};
 
+use super::answer::ToolError;
 use super::arguments;
 use super::client::ApiClient;
 use super::exposure::{self, Exposure};
-use super::tools::ToolError;
 
 /// How much of an answer one call returns, in bytes of JSON. About 10,000
 /// tokens.
 const MAX_ANSWER: usize = 40_000;
+
+/// The two tools that are not operations of `oore-ops`: they work from this
+/// daemon's own contract. `oore api` is the command that does the same.
+pub static TOOLS: LazyLock<[Tool; 2]> = LazyLock::new(|| {
+    let find = json!({
+        "type": "object",
+        "properties": {
+            "question": {"type": "string", "description": "What you want to know, in a few words, such as \"build success rate\"."},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 20, "default": 5},
+        },
+        "required": ["question"],
+        "additionalProperties": false,
+    });
+    let found = json!({
+        "type": "object",
+        "properties": {
+            "found": {"type": "array", "items": {"type": "object"}, "description": "Operations: operation, what, parameters, required, returns. Those with use_tool have their own tool."},
+            "also_readable": {"type": "array", "items": {"type": "string"}, "description": "Every other readable operation, by name."},
+            "next": {"type": "string"},
+        },
+        "required": ["found", "also_readable"],
+    });
+    let read = json!({
+        "type": "object",
+        "properties": {
+            "operation": {"type": "string", "description": "The operation, from find_data."},
+            "parameters": {"type": "object", "additionalProperties": true, "description": "Its parameters by name, as find_data lists them. Apps, pipelines and builds go by ID."},
+            "path": {"type": "string", "description": "Only this part of the answer, such as build.config_snapshot or entries.0."},
+        },
+        "required": ["operation"],
+        "additionalProperties": false,
+    });
+    let tool = |name, title, about, input| {
+        Tool::new(name, about, object(input))
+            .with_title(title)
+            .with_annotations(ToolAnnotations::new().read_only(true).open_world(false))
+    };
+    [
+        tool(
+            "find_data",
+            "Find other data",
+            "Finds what else can be read when no other tool fits: insights and trends, app sizes, \
+             test results, members, runners, feedback, store vitals, settings, the audit log and \
+             more. Returns operations with their parameters, to read with read_data.",
+            find,
+        )
+        .with_raw_output_schema(object(found)),
+        // What it answers depends on the operation, so no schema fits.
+        tool(
+            "read_data",
+            "Read other data",
+            "Reads one operation that find_data returned. Changes nothing. Use a tool of its own \
+             where there is one: its answer is smaller.",
+            read,
+        ),
+    ]
+});
+
+fn object(schema: Value) -> Arc<Map<String, Value>> {
+    match schema {
+        Value::Object(map) => Arc::new(map),
+        _ => Arc::default(),
+    }
+}
+
+pub fn tool(name: &str) -> Option<&'static Tool> {
+    TOOLS.iter().find(|tool| tool.name == name)
+}
+
+/// Runs one of the two.
+pub async fn call(
+    tool: &Tool,
+    api: &ApiClient,
+    arguments: &Map<String, Value>,
+    may_read_admin: bool,
+) -> Result<Value, ToolError> {
+    let schema = Value::Object(tool.input_schema.as_ref().clone());
+    arguments::check(&schema, arguments).map_err(ToolError::usage)?;
+    let text = |name: &str| arguments.get(name).and_then(Value::as_str);
+    if tool.name == "find_data" {
+        let limit = arguments.get("limit").and_then(Value::as_u64).unwrap_or(5);
+        let question = text("question").unwrap_or_default();
+        return Ok(find(question, limit as usize, may_read_admin));
+    }
+    let none = Map::new();
+    let parameters = arguments.get("parameters").and_then(Value::as_object);
+    read(
+        api,
+        text("operation").unwrap_or_default().trim(),
+        parameters.unwrap_or(&none),
+        text("path"),
+        may_read_admin,
+    )
+    .await
+}
 
 struct Operation {
     id: String,
@@ -181,7 +277,7 @@ fn scores(question: &str) -> Vec<(f64, &'static Operation)> {
     scores
 }
 
-pub fn find(question: &str, limit: usize, may_read_admin: bool) -> Value {
+fn find(question: &str, limit: usize, may_read_admin: bool) -> Value {
     let found = scores(question);
     let shown = &found[..found.len().min(limit)];
     // Word matching misses questions such as "who deleted the pipeline", so
@@ -218,7 +314,7 @@ fn describe(operation: &Operation, may_read_admin: bool) -> Value {
     out
 }
 
-pub async fn read(
+async fn read(
     api: &ApiClient,
     id: &str,
     parameters: &Map<String, Value>,

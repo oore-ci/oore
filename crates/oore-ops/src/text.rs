@@ -62,6 +62,23 @@ pub fn filled(value: Option<&str>) -> Option<&str> {
     value.map(str::trim).filter(|value| !value.is_empty())
 }
 
+/// `2026-11-16 20:44 UTC`.
+pub fn time(unix: i64) -> String {
+    chrono::DateTime::from_timestamp(unix, 0)
+        .map(|time| time.format("%Y-%m-%d %H:%M UTC").to_string())
+        .unwrap_or_else(|| "-".to_string())
+}
+
+/// A fraction from 0 to 1 in percent.
+pub fn percent(fraction: f64) -> String {
+    let value = fraction * 100.0;
+    if (value - value.round()).abs() < 0.05 {
+        format!("{value:.0}%")
+    } else {
+        format!("{value:.1}%")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -88,5 +105,12 @@ mod tests {
             table,
             "ID   APP   REPOSITORY\np1   Coin  zerodha/coin\np22  Kite\n"
         );
+    }
+
+    #[test]
+    fn rollout_percentages_read_cleanly() {
+        assert_eq!(percent(0.2), "20%");
+        assert_eq!(percent(0.025), "2.5%");
+        assert_eq!(percent(1.0), "100%");
     }
 }

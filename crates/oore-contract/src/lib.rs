@@ -2039,6 +2039,7 @@ pub struct RepositoryReleaseNotes {
 /// Release notes in one language.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ReleaseNotesLocale {
     /// Such as `de-DE`.
     pub locale: String,
@@ -2048,6 +2049,7 @@ pub struct ReleaseNotesLocale {
 /// Where an app version's release notes came from.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ReleaseNotesSource {
     /// Drafted from commit titles since the last released version.
@@ -2064,6 +2066,7 @@ pub enum ReleaseNotesSource {
 /// them: TestFlight "What to Test", App Store "What's New" and Google Play.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct VersionReleaseNotes {
     pub project_id: String,
     pub version_name: String,
@@ -7777,6 +7780,7 @@ impl ReleaseStore {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ReleaseState {
     Uploading,
@@ -7895,6 +7899,7 @@ impl ReleaseState {
 /// Manual controls on a release.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ReleaseAction {
     Raise,
@@ -7943,6 +7948,7 @@ impl_string_enum!(ReleaseAction, err = "release action", {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ReleaseHealth {
     Unknown,
@@ -8443,6 +8449,7 @@ pub struct EnvironmentApproversInput {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum PromotionState {
     /// Waiting for an approval; nothing changed at the store.
@@ -8741,6 +8748,7 @@ pub struct ApiTokenSummary {
 /// Where an approval request stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalRequestStatus {
     /// Waiting for a person.
@@ -8761,6 +8769,7 @@ pub enum ApprovalRequestStatus {
 /// The answer of an approved call, as the API gave it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ApprovalRequestResult {
     /// The HTTP status the call answered with.
     pub status: u16,

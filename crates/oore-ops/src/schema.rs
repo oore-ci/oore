@@ -22,20 +22,25 @@ fn generate<T: JsonSchema>(settings: SchemaSettings) -> Schema {
 pub fn input<T: JsonSchema>() -> Map<String, Value> {
     let mut schema = generate::<T>(SchemaSettings::draft2020_12());
     RecursiveTransform(drop_null).transform_root(&mut schema);
-    // A tool without required arguments says so too.
-    schema
-        .ensure_object()
+    // A tool without arguments, or without required ones, says so too.
+    let object = schema.ensure_object();
+    object
+        .entry("properties")
+        .or_insert_with(|| Value::Object(Map::new()));
+    object
         .entry("required")
         .or_insert_with(|| Value::Array(Vec::new()));
     into_map(schema)
 }
 
-/// What a tool answers, once [`without_nulls`] went over it. Only the top-level fields are described; the names
-/// below them speak for themselves.
+/// What a tool answers, once [`without_nulls`] went over it. Only the
+/// top-level fields are described: the names below them speak for themselves,
+/// and an answer shows its own value of an enum.
 pub fn output<T: JsonSchema>() -> Map<String, Value> {
     let mut schema = generate::<T>(SchemaSettings::draft2020_12().for_serialize());
     RecursiveTransform(absent_when_null).transform_root(&mut schema);
     RecursiveTransform(drop_null).transform_root(&mut schema);
+    RecursiveTransform(drop_enum).transform_root(&mut schema);
     if let Some(Value::Object(properties)) = schema.get_mut("properties") {
         for property in properties.values_mut() {
             let about = property
@@ -125,6 +130,13 @@ fn absent_when_null(schema: &mut Schema) {
     }
 }
 
+/// Leaves the type of an enum and drops its list of names.
+fn drop_enum(schema: &mut Schema) {
+    if schema.get("type").is_some() {
+        schema.remove("enum");
+    }
+}
+
 /// An `Option` field is optional because it is not in `required`. That it may
 /// also be null is only a second way to say the same thing.
 fn drop_null(schema: &mut Schema) {
@@ -208,7 +220,7 @@ mod tests {
                 "type": "object",
                 "properties": {
                     "name": {"type": "string", "description": "The thing's name."},
-                    "colour": {"type": "string", "enum": ["Blue", "Red"]},
+                    "colour": {"type": "string"},
                     "inner": {
                         "type": "object",
                         "description": "What is in it.",

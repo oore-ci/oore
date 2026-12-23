@@ -33,6 +33,8 @@ use oore_ops::build::{
     RerunBuild, RetryStep, RunBuild, ShowBuild, WaitForBuild,
 };
 use oore_ops::pipeline::{CheckStoreReadiness, ListPipelines, ListWorkflows};
+use oore_ops::release::PromoteBuild;
+use oore_ops::tester::ShareBuild;
 use oore_runner::RunnerConfig;
 use ring::aead::{self, AES_256_GCM, Aad, BoundKey, NONCE_LEN, Nonce, NonceSequence, UnboundKey};
 use ring::rand::{SecureRandom, SystemRandom};
@@ -212,8 +214,8 @@ enum Commands {
     Tester(tester_commands::TesterArgs),
     /// Read and drive store releases, tracks and release freezes
     Release(release_commands::ReleaseArgs),
-    /// Promote a build's release into another track
-    Promote(release_commands::PromoteArgs),
+    #[command(about = PromoteBuild::META.about)]
+    Promote(ops::ActArgs<PromoteBuild>),
     /// Bridge an agent's MCP client on standard input and output to the
     /// daemon's MCP endpoint
     Mcp(mcp_bridge::McpArgs),
@@ -978,8 +980,8 @@ enum BuildSubcommand {
     Artifacts(ops::OpArgs<ListArtifacts>),
     #[command(about = GetInstallLinks::META.about)]
     InstallLink(ops::OpArgs<GetInstallLinks>),
-    /// Send a build to a tester group by email.
-    Share(tester_commands::BuildShareArgs),
+    #[command(about = ShareBuild::META.about)]
+    Share(ops::OpArgs<ShareBuild>),
 }
 
 #[derive(Debug, Args)]
@@ -12946,7 +12948,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Commands::Signing(args) => admin_api::run(signing_commands::handle(args)),
         Commands::Tester(args) => admin_api::run(tester_commands::handle(args)),
         Commands::Release(args) => admin_api::run(release_commands::handle(args)),
-        Commands::Promote(args) => admin_api::run(release_commands::promote(args)),
+        Commands::Promote(args) => admin_api::run(ops::act(args)),
         Commands::Mcp(args) => admin_api::run(mcp_bridge::handle(args)),
         Commands::Build(build) => match build.command {
             BuildSubcommand::Run(args) => block_on(build_commands::handle_build_run(args)),
@@ -12960,7 +12962,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             BuildSubcommand::RetryStep(args) => block_on(ops::run(args)),
             BuildSubcommand::Artifacts(args) => block_on(ops::run(args)),
             BuildSubcommand::InstallLink(args) => block_on(ops::run(args)),
-            BuildSubcommand::Share(args) => admin_api::run(tester_commands::share_build(args)),
+            BuildSubcommand::Share(args) => block_on(ops::run(args)),
         },
         Commands::Project(project) => match project.command {
             ProjectSubcommand::List(args) => block_on(ops::run(args)),

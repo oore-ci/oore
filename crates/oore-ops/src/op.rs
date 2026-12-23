@@ -5,8 +5,8 @@ use schemars::JsonSchema;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 
-use crate::api::{Api, OpError};
-use crate::{BoxFuture, app, build, pipeline, schema};
+use crate::api::{Api, OpError, Request};
+use crate::{BoxFuture, app, approval, build, notes, pipeline, release, schema, tester};
 
 /// What an operation may change, which decides who is offered it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,6 +104,28 @@ pub trait Op: clap::Args + DeserializeOwned + JsonSchema + Send + Sync + 'static
     }
 }
 
+/// What an operation that changes something is about to do.
+pub struct Plan {
+    /// Asks a person whether to go ahead.
+    pub question: String,
+    /// The call that makes the change. Its answer is the operation's.
+    pub request: Request,
+    /// What the plan looked up on the way, for a person who only wants to
+    /// see it.
+    pub state: Map<String, Value>,
+}
+
+/// An operation that can say what it would do before it does it.
+pub trait Act: Op {
+    /// Reads what it must know and changes nothing. With `preview`, also
+    /// reads what tells a person whether it would work.
+    fn plan(
+        &self,
+        cx: &Cx<'_>,
+        preview: bool,
+    ) -> impl Future<Output = Result<Plan, OpError>> + Send;
+}
+
 /// An operation with its types erased, as the MCP server uses it.
 pub struct Entry {
     pub meta: Meta,
@@ -165,6 +187,21 @@ pub static REGISTRY: &[Entry] = &[
     Entry::of::<build::CancelBuild>(),
     Entry::of::<build::RerunBuild>(),
     Entry::of::<build::RetryStep>(),
+    Entry::of::<notes::SetReleaseNotes>(),
+    Entry::of::<tester::ListTesterGroups>(),
+    Entry::of::<tester::ShareBuild>(),
+    Entry::of::<release::ListReleases>(),
+    Entry::of::<release::ShowRelease>(),
+    Entry::of::<release::PauseRelease>(),
+    Entry::of::<release::HaltRelease>(),
+    Entry::of::<release::ResumeRelease>(),
+    Entry::of::<release::RaiseRelease>(),
+    Entry::of::<release::CompleteRelease>(),
+    Entry::of::<release::ApproveRelease>(),
+    Entry::of::<release::ReleaseNow>(),
+    Entry::of::<release::RetryRelease>(),
+    Entry::of::<release::PromoteBuild>(),
+    Entry::of::<approval::GetApprovalRequest>(),
 ];
 
 /// Fills in the names of operations in a hint: `name` turns the operation

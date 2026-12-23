@@ -94,20 +94,19 @@ pub struct RunBuild {
     #[serde(default)]
     pub platforms: Vec<BuildPlatform>,
 
-    /// Release notes for the app version this build makes. They become the
-    /// version's notes, shared by its other builds and sent to testers,
-    /// Google Play and the App Store, unless the repository's CHANGELOG.md
-    /// already has them.
+    /// Release notes for the app version this build makes. Its other builds,
+    /// testers and the stores get them too, unless the repository's
+    /// CHANGELOG.md already has notes.
     #[arg(long = "notes", value_name = "TEXT")]
     pub store_notes: Option<String>,
 
-    /// Rehearse the release: build and sign as usual, then ask Google Play
-    /// and App Store Connect to check it. Nothing is submitted or released.
+    /// Rehearse the release: build, sign and let the stores check it, but
+    /// submit nothing.
     #[arg(long)]
     #[serde(default)]
     pub rehearsal: bool,
 
-    /// Send the same key when retrying the same request, so it runs once.
+    /// Send the same key when retrying, so it runs once.
     #[arg(long, value_name = "KEY")]
     pub idempotency_key: Option<String>,
 }
@@ -239,7 +238,7 @@ pub struct RerunBuild {
     /// The build's ID.
     pub build_id: Id,
 
-    /// Send the same key when retrying the same request, so it runs once.
+    /// Send the same key when retrying, so it runs once.
     #[arg(long, value_name = "KEY")]
     pub idempotency_key: Option<String>,
 }
@@ -288,7 +287,7 @@ pub struct RetryStep {
     #[arg(long)]
     pub step: Id,
 
-    /// Send the same key when retrying the same request, so it runs once.
+    /// Send the same key when retrying, so it runs once.
     #[arg(long, value_name = "KEY")]
     pub idempotency_key: Option<String>,
 }

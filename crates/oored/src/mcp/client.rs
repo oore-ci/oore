@@ -95,19 +95,6 @@ impl ApiClient {
         self.send(Method::GET, path, None, None).await
     }
 
-    pub async fn post_idempotent(
-        &self,
-        path: &str,
-        body: Option<Value>,
-        idempotency_key: Option<&str>,
-    ) -> Result<Value, ApiFailure> {
-        self.send(Method::POST, path, body, idempotency_key).await
-    }
-
-    pub async fn put(&self, path: &str, body: Value) -> Result<Value, ApiFailure> {
-        self.send(Method::PUT, path, Some(body), None).await
-    }
-
     pub(super) async fn send(
         &self,
         method: Method,
