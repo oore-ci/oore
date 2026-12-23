@@ -3,12 +3,12 @@
 
 use anyhow::Context as _;
 use clap::Args;
-use oore_ops::{BoxFuture, Cx, Events, Method, Op, OpError, Request, ServerEvent};
+use oore_ops::{BoxFuture, Command, Cx, Events, Method, Op, OpError, Request, ServerEvent};
 use serde_json::Value;
 
 use crate::build_commands::{Api, ApiConnectionArgs, api_failure};
 use crate::build_logs::SseParser;
-use crate::cli_contract::{CliError, exit, print_json};
+use crate::cli_contract::{CliError, exit, exit_for_status, print_json};
 
 /// How often to check on something when `--interval` does not say.
 const POLL: std::time::Duration = std::time::Duration::from_secs(10);
@@ -101,8 +101,17 @@ fn from_cli(error: anyhow::Error) -> OpError {
 
 pub(crate) fn into_cli(error: OpError) -> anyhow::Error {
     error.cause.unwrap_or_else(|| {
-        let mut cli = CliError::new(exit::FAILED, error.code, error.message);
-        cli.hint = error.hint;
+        let exit = match error.code.as_str() {
+            "not_found" => exit::NOT_FOUND,
+            _ => error.status.map_or(exit::FAILED, exit_for_status),
+        };
+        let mut cli = CliError::new(exit, error.code, error.message);
+        cli.hint = error.hint.map(|hint| {
+            oore_ops::name_operations(&hint, |meta| match meta.command {
+                Command::Is(command) => format!("`oore {command}`"),
+                Command::None(_) => meta.title.to_lowercase(),
+            })
+        });
         cli.into()
     })
 }
@@ -195,5 +204,37 @@ impl EventStream {
 impl Events for EventStream {
     fn next(&mut self) -> BoxFuture<'_, Option<ServerEvent>> {
         Box::pin(async move { Self::next(self).await.ok().flatten() })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory as _;
+
+    use super::*;
+
+    /// An operation without a command must say why in its META, and one with
+    /// a command must take the same arguments there.
+    #[test]
+    fn every_operation_has_its_command() {
+        let cli = crate::Cli::command();
+        for entry in oore_ops::REGISTRY {
+            let Command::Is(path) = entry.meta.command else {
+                continue;
+            };
+            let command = path.split(' ').fold(&cli, |command, name| {
+                command
+                    .find_subcommand(name)
+                    .unwrap_or_else(|| panic!("there is no `oore {path}`"))
+            });
+            let about = command.get_about().map(ToString::to_string);
+            assert_eq!(about.as_deref(), Some(entry.meta.about), "{path}");
+            for argument in (entry.arguments)() {
+                assert!(
+                    command.get_arguments().any(|arg| arg.get_id() == &argument),
+                    "`oore {path}` does not take {argument}"
+                );
+            }
+        }
     }
 }

@@ -60,10 +60,6 @@ impl CliError {
         }
     }
 
-    pub(crate) fn not_found(message: impl Into<String>) -> Self {
-        Self::new(exit::NOT_FOUND, "not_found", message)
-    }
-
     pub(crate) fn usage(message: impl Into<String>) -> Self {
         Self::new(exit::USAGE, "usage", message)
     }
@@ -372,7 +368,8 @@ mod tests {
     #[test]
     fn failures_keep_their_exit_code_through_context() {
         use anyhow::Context;
-        let error: anyhow::Result<()> = Err(CliError::not_found("no app named coin").into());
+        let error: anyhow::Result<()> =
+            Err(CliError::new(exit::NOT_FOUND, "not_found", "no app named coin").into());
         let error = error.context("resolving --project").unwrap_err();
         let failure = describe_failure(&error);
         assert_eq!(failure.exit, exit::NOT_FOUND);

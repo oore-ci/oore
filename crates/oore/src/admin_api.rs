@@ -171,7 +171,7 @@ pub(crate) fn format_time(unix: Option<i64>) -> String {
 
 /// Prints rows as aligned columns under a header.
 pub(crate) fn print_table(header: &[&str], rows: &[Vec<String>]) {
-    print!("{}", crate::project_commands::render_table(header, rows));
+    print!("{}", oore_ops::text::render_table(header, rows));
 }
 
 /// Where a secret value comes from. Never from a command-line argument, so

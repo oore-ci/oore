@@ -3,13 +3,12 @@
 
 use clap::Args;
 use oore_contract::{BuildDetailResponse, BuildLogChunk};
-use oore_ops::build::DiagnoseBuild;
-use oore_ops::logs::{LogFilter, LogLine, fetch_chunks, log_lines};
+use oore_ops::build::{DiagnoseBuild, ReadBuildLog};
+use oore_ops::logs::{LogFilter, LogLine, log_lines};
 use oore_ops::{Op as _, Request, ServerEvent};
 
 use crate::build_commands::{Api, ApiConnectionArgs};
 use crate::cli_contract::{CliError, exit, print_json, print_json_line};
-use crate::ops::into_cli;
 
 /// Splits a byte stream into server-sent events.
 #[derive(Debug, Default)]
@@ -54,25 +53,13 @@ impl SseParser {
 
 #[derive(Debug, Args)]
 pub(crate) struct BuildLogsArgs {
-    /// Build whose log to print.
-    build_id: String,
+    #[command(flatten)]
+    op: ReadBuildLog,
 
     /// Keep printing new lines until the build finishes, then exit as
     /// `oore build watch` does.
     #[arg(long, short = 'f')]
     follow: bool,
-
-    /// Only the lines of this step, such as "Build Android".
-    #[arg(long)]
-    step: Option<String>,
-
-    /// Only the last N lines.
-    #[arg(long, value_name = "N")]
-    tail: Option<usize>,
-
-    /// Only lines that contain this text, ignoring case.
-    #[arg(long)]
-    search: Option<String>,
 
     #[command(flatten)]
     connection: ApiConnectionArgs,
@@ -96,51 +83,24 @@ fn print_lines(lines: &[LogLine], json_lines: bool) -> anyhow::Result<()> {
 
 pub(crate) async fn handle_build_logs(args: BuildLogsArgs) -> anyhow::Result<()> {
     let api = Api::connect(&args.connection)?;
-    let build_id = args.build_id.trim().to_string();
-    let filter = LogFilter {
-        step: args.step.clone().filter(|step| !step.trim().is_empty()),
-        search: args
-            .search
-            .clone()
-            .filter(|search| !search.trim().is_empty()),
-        tail: args.tail,
-    };
-    let filtered = filter.step.is_some() || filter.search.is_some() || filter.tail.is_some();
-    let server_filters = filtered
-        && api
-            .features()
-            .await
-            .iter()
-            .any(|feature| feature == "log_filters");
-    let chunks = fetch_chunks(&api, &build_id, server_filters.then_some(&filter))
-        .await
-        .map_err(into_cli)?;
-    let mut current = None;
-    let lines = log_lines(&chunks, &mut current);
-    let (lines, truncated) = if server_filters {
-        (lines, false)
-    } else {
-        filter.apply(lines)
-    };
+    let log = crate::ops::answer(&api, &args.op).await?;
     if args.json && !args.follow {
-        return print_json(&serde_json::json!({
-            "build_id": build_id,
-            "lines": lines,
-            "truncated": truncated,
-        }));
+        return print_json(&log);
     }
-    print_lines(&lines, args.json)?;
+    print_lines(&log.lines, args.json)?;
     if !args.follow {
         return Ok(());
     }
     let follow_filter = LogFilter {
         tail: None,
-        ..filter
+        ..args.op.filter()
     };
-    let mut last = chunks.last().map(|chunk| chunk.sequence);
+    let build_id = args.op.build_id.as_str();
+    let mut current = log.step;
+    let mut last = log.last_sequence;
     let mut stream = crate::ops::stream(
         &api,
-        &Request::get(&["v1", "builds", &build_id, "logs", "stream"], "log stream"),
+        &Request::get(&["v1", "builds", build_id, "logs", "stream"], "log stream"),
         last,
     )
     .await?;

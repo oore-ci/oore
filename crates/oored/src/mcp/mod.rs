@@ -21,7 +21,6 @@ pub(crate) use client::McpInternalCall;
 mod data;
 mod exposure;
 mod extras;
-pub(crate) mod logs;
 pub mod oauth;
 mod ops;
 mod shape;

@@ -10,7 +10,7 @@ use super::{headline, is_failure, is_finished, view::BuildView};
 use crate::api::{Events, OpError, Request};
 use crate::args::Id;
 use crate::logs::StepMarker;
-use crate::{Cx, Effect, Failure, Meta, Op, exit};
+use crate::{Command, Cx, Effect, Failure, Meta, Op, exit};
 
 /// The longest the daemon holds one request open.
 const HOLD: Duration = Duration::from_secs(50);
@@ -99,7 +99,7 @@ impl fmt::Display for Change<'_> {
 impl Op for WaitForBuild {
     const META: Meta = Meta {
         tool: "wait_for_build",
-        command: "build watch",
+        command: Command::Is("build watch"),
         title: "Wait for a build",
         about: "Follow a build to its result, or with `store` to the store's answer.",
         for_agents: "Answers within a minute. If done is false, call it again after \

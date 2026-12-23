@@ -38,6 +38,11 @@ pub(super) async fn daemon() -> Daemon {
                  '[{\"name\":\"Install\",\"status\":\"succeeded\",\"started_at\":0,\"finished_at\":1,\"duration_ms\":1},\
                    {\"name\":\"Build Android\",\"status\":\"failed\",\"exit_code\":1,\"started_at\":1,\"finished_at\":2,\"duration_ms\":1}]'), \
                 ('b2', 'p2', 'pl2', 1, 'succeeded', 'manual', 0, 0, 0, 'succeeded', '{}', NULL)",
+        "INSERT INTO builds (id, project_id, pipeline_id, build_number, status, trigger_type, \
+           queued_at, created_at, updated_at) \
+         VALUES ('b3', 'p1', 'pl1', 13, 'running', 'manual', 0, 0, 0)",
+        "INSERT INTO artifacts (id, build_id, name, artifact_type, file_path, created_at) \
+         VALUES ('a1', 'b1', 'app.apk', 'apk', 'builds/b1/app.apk', 0)",
         "INSERT INTO build_logs (id, build_id, sequence, stream, content, created_at) VALUES \
            ('l0', 'b1', 0, 'stdout', '[oore-step] {\"event\":\"start\",\"name\":\"Install\",\"command\":\"x\"}', 0), \
            ('l1', 'b1', 1, 'stdout', 'fetching packages', 0), \
@@ -201,7 +206,7 @@ async fn wrong_arguments_are_refused_not_ignored() {
         (
             "list_builds",
             json!({"limit": 5000}),
-            "limit must be at most 50",
+            "limit must be at most 200",
         ),
         ("get_build", json!({}), "build_id is required"),
     ] {
@@ -344,8 +349,9 @@ async fn read_tools_answer_small_and_respect_access() {
         .as_array()
         .unwrap()
         .clone();
-    assert_eq!(builds.len(), 1);
-    assert_eq!(builds[0]["failed_step"]["name"], "Build Android");
+    assert_eq!(builds.len(), 2);
+    let failed = builds.iter().find(|build| build["id"] == "b1").unwrap();
+    assert_eq!(failed["failed_step"]["name"], "Build Android");
 
     let build = call(&d, &d.dev, "get_build", json!({"build_id": "b1"})).await;
     assert_eq!(build["isError"], false);
@@ -376,10 +382,6 @@ async fn read_tools_answer_small_and_respect_access() {
     assert_eq!(
         logs["structuredContent"]["lines"],
         json!(["4 * What went wrong:"])
-    );
-    assert_eq!(
-        logs["structuredContent"]["steps"],
-        json!(["Install", "Build Android"])
     );
 
     let diagnosis = call(&d, &d.dev, "diagnose_build", json!({"build_id": "b1"})).await;
@@ -424,14 +426,6 @@ async fn build_tools_go_through_the_api_checks() {
 async fn a_call_that_waits_for_a_person_says_so() {
     let d = daemon().await;
     enable(&d.pool).await;
-    sqlx::query(
-        "INSERT INTO builds (id, project_id, pipeline_id, build_number, status, trigger_type, \
-           queued_at, created_at, updated_at) \
-         VALUES ('b3', 'p1', 'pl1', 13, 'running', 'manual', 0, 0, 0)",
-    )
-    .execute(&d.pool)
-    .await
-    .unwrap();
     let created: Value = reqwest::Client::new()
         .post(format!("{}/v1/api-tokens", d.base))
         .bearer_auth(&d.dev)

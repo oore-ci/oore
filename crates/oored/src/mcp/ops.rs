@@ -20,7 +20,7 @@ const POLL: Duration = Duration::from_secs(3);
 /// The MCP description of an operation.
 pub fn describe(entry: &Entry) -> Tool {
     let meta = &entry.meta;
-    let annotations = ToolAnnotations::with_title(meta.title)
+    let annotations = ToolAnnotations::new()
         .read_only(meta.effect == Effect::Read)
         .destructive(meta.destructive)
         .idempotent(meta.idempotent)
@@ -163,6 +163,16 @@ mod tests {
         }
     }
 
+    /// These end in a call that needs a repository, a stored file or a store
+    /// upload, which this daemon does not have.
+    const REFUSED_HERE: &[&str] = &[
+        "list_workflows",
+        "get_install_link",
+        "run_build",
+        "rerun_build",
+        "retry_step",
+    ];
+
     /// Runs an operation and checks its calls and its answer against what it
     /// says about itself.
     async fn check(entry: &Entry, arguments: Value, without: Option<&'static str>) {
@@ -183,14 +193,15 @@ mod tests {
         let Value::Object(arguments) = arguments else {
             panic!("{tool}: arguments are an object")
         };
-        let answer = (entry.call)(arguments, &cx)
-            .await
-            .unwrap_or_else(|error| panic!("{tool}: {error:?}"));
-        arguments::check(
-            &Value::Object((entry.output_schema)()),
-            answer.as_object().unwrap(),
-        )
-        .unwrap_or_else(|error| panic!("{tool} answers against its schema: {error}: {answer}"));
+        match (entry.call)(arguments, &cx).await {
+            Ok(answer) => arguments::check(
+                &Value::Object((entry.output_schema)()),
+                answer.as_object().unwrap(),
+            )
+            .unwrap_or_else(|error| panic!("{tool} answers against its schema: {error}: {answer}")),
+            Err(error) if REFUSED_HERE.contains(&tool) && error.status.is_some() => {}
+            Err(error) => panic!("{tool}: {error:?}"),
+        }
         for id in api.called.into_inner().unwrap() {
             assert!(
                 entry.meta.calls.contains(&id.as_str()),
@@ -204,6 +215,19 @@ mod tests {
         for entry in REGISTRY {
             let arguments = match entry.meta.tool {
                 "get_build" | "diagnose_build" | "wait_for_build" => json!({"build_id": "b1"}),
+                "list_apps" => json!({"search": "kite"}),
+                "list_pipelines" => json!({"app": "Kite"}),
+                "list_workflows" | "get_store_readiness" => json!({"pipeline": "Android"}),
+                "validate_pipeline_file" => json!({"yaml": "version: 9"}),
+                "list_builds" => {
+                    json!({"app": "Kite", "pipeline": "Android", "commit_sha": "0123456"})
+                }
+                "get_build_logs" => json!({"build_id": "b1", "step": "Build Android"}),
+                "list_artifacts" | "get_install_link" => json!({"build_id": "b1"}),
+                "run_build" => json!({"pipeline": "Android", "app": "Kite"}),
+                "cancel_build" => json!({"build_id": "b3"}),
+                "rerun_build" => json!({"build_id": "b1"}),
+                "retry_step" => json!({"build_id": "b1", "step": "publish-play"}),
                 tool => panic!("add arguments for {tool} here"),
             };
             check(entry, arguments, None).await;
@@ -222,6 +246,7 @@ mod tests {
     /// label cannot send an agent to a tool that does not read it.
     #[test]
     fn labels_name_tools_that_make_the_call() {
+        let spec = crate::meta::OPENAPI_JSON.replace("\": \"", "\":\"");
         for (id, exposure) in exposure::EXPOSURE {
             if let Exposure::Tool(tool) = exposure
                 && let Some(entry) = oore_ops::find(tool)
@@ -231,6 +256,10 @@ mod tests {
         }
         for entry in REGISTRY {
             for id in entry.meta.calls {
+                assert!(
+                    spec.contains(&format!("\"operationId\":\"{id}\"")),
+                    "no operation {id}"
+                );
                 assert!(
                     !matches!(exposure::of(id), Some(Exposure::Never(_)))
                         || *id == "stream_build_logs",
@@ -254,6 +283,17 @@ mod tests {
             )
             .collect();
         assert!(tools.len() <= 40, "{} tools", tools.len());
+        for t in &tools {
+            eprintln!(
+                "SZ {} {} in={} out={}",
+                serde_json::to_string(t).unwrap().len(),
+                t.name,
+                serde_json::to_string(&t.input_schema).unwrap().len(),
+                t.output_schema
+                    .as_ref()
+                    .map_or(0, |o| serde_json::to_string(o).unwrap().len())
+            );
+        }
         let size = serde_json::to_string(&tools).unwrap().len();
         assert!(size <= 40_000, "the tool list is {size} bytes");
     }

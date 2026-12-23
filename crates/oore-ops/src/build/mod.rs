@@ -1,14 +1,22 @@
-//! Builds: show one, wait for it, and find out why it failed.
+//! Builds: start them, follow them, and find out why they failed.
 
 mod diagnose;
+mod files;
+mod list;
+mod log;
 mod show;
+mod start;
 mod view;
 mod wait;
 
 use oore_contract::{Build, BuildStatus};
 
 pub use diagnose::{DiagnoseBuild, Diagnosis};
+pub use files::{GetInstallLinks, ListArtifacts};
+pub use list::ListBuilds;
+pub use log::ReadBuildLog;
 pub use show::ShowBuild;
+pub use start::{CancelBuild, RerunBuild, RetryStep, RunBuild};
 pub use wait::{WaitForBuild, Waited};
 
 fn is_finished(status: &str) -> bool {
