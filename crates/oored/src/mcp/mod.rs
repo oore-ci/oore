@@ -18,6 +18,11 @@
 mod arguments;
 mod client;
 pub(crate) use client::McpInternalCall;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "find_data and read_data will use it")
+)]
+mod exposure;
 mod extras;
 pub(crate) mod logs;
 pub mod oauth;
