@@ -8,9 +8,9 @@ use rmcp::model::{Tool, ToolAnnotations};
 use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
 
+use super::answer::{ToolError, allow_waiting};
 use super::arguments;
 use super::client::{ApiClient, ApiFailure};
-use super::tools::{ToolError, allow_waiting};
 
 /// The longest one tool call takes. Clients give up on a call after a
 /// minute.
@@ -20,11 +20,15 @@ const POLL: Duration = Duration::from_secs(3);
 /// The MCP description of an operation.
 pub fn describe(entry: &Entry) -> Tool {
     let meta = &entry.meta;
-    let annotations = ToolAnnotations::new()
-        .read_only(meta.effect == Effect::Read)
-        .destructive(meta.destructive)
-        .idempotent(meta.idempotent)
-        .open_world(false);
+    let mut annotations = ToolAnnotations::new().open_world(false);
+    // The other two mean something only for a tool that changes things.
+    annotations = match meta.effect {
+        Effect::Read => annotations.read_only(true),
+        _ => annotations
+            .read_only(false)
+            .destructive(meta.destructive)
+            .idempotent(meta.idempotent),
+    };
     let description = format!("{} {}", meta.about, meta.for_agents);
     let mut output = (entry.output_schema)();
     if meta.effect != Effect::Read {
@@ -163,20 +167,52 @@ mod tests {
         }
     }
 
-    /// These end in a call that needs a repository, a stored file or a store
-    /// upload, which this daemon does not have.
+    /// These end in a call that needs a repository, a stored file, a store or
+    /// a role, which this daemon does not have.
     const REFUSED_HERE: &[&str] = &[
         "list_workflows",
         "get_install_link",
         "run_build",
         "rerun_build",
         "retry_step",
+        "share_build_with_testers",
+        "halt_release",
+        "resume_release",
+        "update_rollout",
+        "complete_release",
+        "approve_release",
+        "release_now",
+        "retry_release",
+        "promote_build",
+    ];
+
+    const STORE_ROWS: &[&str] = &[
+        "INSERT INTO releases (id, project_id, build_id, artifact_id, store, track, state, \
+         rollout_fraction, created_at, updated_at) \
+         VALUES ('r1', 'p1', 'b1', NULL, 'google_play', 'production', 'rolling', 0.2, 0, 0)",
+        "INSERT INTO project_environments (id, project_id, env_key, name, store, track, \
+         created_at, updated_at) \
+         VALUES ('e1', 'p1', 'production', 'Production', 'google_play', 'production', 0, 0)",
+        "INSERT INTO tester_groups (id, name, created_by, created_at, updated_at) \
+         VALUES ('g1', 'QA', 'dev', 0, 0)",
+        "INSERT INTO version_release_notes (project_id, version_name, text, source, updated_at) \
+         VALUES ('p1', '1.2', 'Old', 'manual', 0)",
+        "INSERT INTO approval_requests (id, token_id, token_name, requested_by, ability, \
+         gate_json, summary, method, path, body_hash, created_at, expires_at) \
+         VALUES ('ap1', 't1', 'agent', 'dev', 'build', '{}', 'Start a build', 'POST', \
+         '/v1/builds', '', 0, 9999999999)",
     ];
 
     /// Runs an operation and checks its calls and its answer against what it
     /// says about itself.
     async fn check(entry: &Entry, arguments: Value, without: Option<&'static str>) {
         let d = crate::mcp::tests::daemon().await;
+        for row in STORE_ROWS {
+            sqlx::query(sqlx::AssertSqlSafe(*row))
+                .execute(&d.pool)
+                .await
+                .unwrap();
+        }
         let tool = entry.meta.tool;
         let api = Recorder {
             base: d.base.clone(),
@@ -227,6 +263,20 @@ mod tests {
                 "run_build" => json!({"pipeline": "Android", "app": "Kite"}),
                 "cancel_build" => json!({"build_id": "b3"}),
                 "rerun_build" => json!({"build_id": "b1"}),
+                "set_release_notes" => {
+                    json!({"app": "Kite", "version_name": "1.2", "text": "Faster"})
+                }
+                "list_tester_groups" => json!({}),
+                "share_build_with_testers" => json!({"build_id": "b1", "group": "QA"}),
+                "list_releases" => json!({"app": "Kite", "state": "rolling"}),
+                "get_release" => json!({"release_id": "r1"}),
+                "update_rollout" => json!({"release_id": "r1", "percent": 50}),
+                "pause_release" | "halt_release" | "resume_release" | "complete_release"
+                | "approve_release" | "release_now" | "retry_release" => {
+                    json!({"release_id": "r1"})
+                }
+                "promote_build" => json!({"build_id": "b1", "track": "production"}),
+                "get_approval_request" => json!({"approval_request_id": "ap1"}),
                 "retry_step" => json!({"build_id": "b1", "step": "publish-play"}),
                 tool => panic!("add arguments for {tool} here"),
             };
@@ -276,24 +326,9 @@ mod tests {
         let tools: Vec<Tool> = REGISTRY
             .iter()
             .map(describe)
-            .chain(
-                super::super::tools::TOOLS
-                    .iter()
-                    .map(super::super::tools::describe),
-            )
+            .chain(crate::mcp::data::TOOLS.iter().cloned())
             .collect();
         assert!(tools.len() <= 40, "{} tools", tools.len());
-        for t in &tools {
-            eprintln!(
-                "SZ {} {} in={} out={}",
-                serde_json::to_string(t).unwrap().len(),
-                t.name,
-                serde_json::to_string(&t.input_schema).unwrap().len(),
-                t.output_schema
-                    .as_ref()
-                    .map_or(0, |o| serde_json::to_string(o).unwrap().len())
-            );
-        }
         let size = serde_json::to_string(&tools).unwrap().len();
         assert!(size <= 40_000, "the tool list is {size} bytes");
     }

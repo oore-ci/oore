@@ -131,6 +131,8 @@ pub const EXPOSURE: &[(&str, Exposure)] = &[
     ("pause_release", Tool("pause_release")),
     ("raise_release", Tool("update_rollout")),
     ("resume_release", Tool("resume_release")),
+    ("release_now_release", Tool("release_now")),
+    ("retry_release", Tool("retry_release")),
     ("list_tester_groups", Tool("list_tester_groups")),
     ("healthz", Never("health check for the host")),
     ("download_via_scoped_token", Never("a signed download link")),
@@ -345,7 +347,7 @@ mod tests {
         for (operation, exposure) in EXPOSURE {
             if let Tool(tool) = exposure {
                 assert!(
-                    crate::mcp::tools::find(tool).is_some() || oore_ops::find(tool).is_some(),
+                    crate::mcp::data::tool(tool).is_some() || oore_ops::find(tool).is_some(),
                     "{operation} names {tool}, which is not a tool"
                 );
             }

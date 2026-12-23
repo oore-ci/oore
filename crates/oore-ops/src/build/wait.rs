@@ -6,7 +6,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
-use super::{headline, is_failure, is_finished, view::BuildView};
+use super::{headline, is_failure, is_finished, view::BuildRow};
 use crate::api::{Events, OpError, Request};
 use crate::args::Id;
 use crate::logs::StepMarker;
@@ -55,7 +55,9 @@ pub struct WaitView {
     /// False when the time ran out first.
     pub done: bool,
     pub status: String,
-    pub build: BuildView,
+    pub build: BuildRow,
+    /// How far the store release got.
+    pub release_outcome: Option<BuildReleaseOutcome>,
     /// When done is false: wait this long, then call again.
     pub next_check_seconds: Option<u32>,
     pub next: Option<String>,
@@ -173,6 +175,7 @@ impl Op for WaitForBuild {
         WaitView {
             done,
             status: build.status.clone(),
+            release_outcome: build.release_outcome,
             next_check_seconds: (!done).then_some(match build.status.as_str() {
                 "queued" | "scheduled" => 30,
                 _ => 15,

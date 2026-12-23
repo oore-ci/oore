@@ -111,3 +111,65 @@ impl<const MIN: u32, const MAX: u32, const DEFAULT: u32> JsonSchema for Bounded<
         json_schema!({"type": "integer", "minimum": MIN, "maximum": MAX, "default": DEFAULT})
     }
 }
+
+/// A share of users in percent, above 0 and at most 100.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Percent(f64);
+
+impl Percent {
+    /// From 0 to 1, as the API counts it.
+    pub fn fraction(self) -> f64 {
+        self.0 / 100.0
+    }
+
+    fn new(value: f64) -> Result<Self, String> {
+        match value > 0.0 && value <= 100.0 {
+            true => Ok(Self(value)),
+            false => Err(format!("{value} is not above 0 and at most 100")),
+        }
+    }
+}
+
+impl FromStr for Percent {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, String> {
+        Self::new(
+            value
+                .parse()
+                .map_err(|_| "it is not a number".to_string())?,
+        )
+    }
+}
+
+impl<'de> Deserialize<'de> for Percent {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::new(f64::deserialize(deserializer)?).map_err(D::Error::custom)
+    }
+}
+
+impl JsonSchema for Percent {
+    fn inline_schema() -> bool {
+        true
+    }
+    fn schema_name() -> Cow<'static, str> {
+        "Percent".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({"type": "number", "exclusiveMinimum": 0, "maximum": 100})
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_percentage_is_above_0_and_at_most_100() {
+        assert_eq!("25".parse::<Percent>().unwrap().fraction(), 0.25);
+        assert_eq!("100".parse::<Percent>().unwrap().fraction(), 1.0);
+        for bad in ["0", "-5", "100.5", "NaN", "x"] {
+            assert!(bad.parse::<Percent>().is_err(), "{bad}");
+        }
+    }
+}

@@ -329,9 +329,9 @@ Queue a build of a pipeline, optionally naming its workflow.
 | `--branch <BRANCH>` | Branch to build. Defaults to the project's default branch. |
 | `--commit <COMMIT>` | Exact commit to build. Overrides the branch head. |
 | `--platform <PLATFORM>` | Build only `android`, `ios` or `macos`. Repeat for several. |
-| `--notes <TEXT>` | Release notes for the app version this build makes. They become the version's notes, shared by its other builds and sent to testers, Google Play and the App Store, unless the repository's CHANGELOG.md already has them. |
-| `--rehearsal` | Rehearse the release: build and sign as usual, then ask Google Play and App Store Connect to check it. Nothing is submitted or released. |
-| `--idempotency-key <KEY>` | Send the same key when retrying the same request, so it runs once. |
+| `--notes <TEXT>` | Release notes for the app version this build makes. Its other builds, testers and the stores get them too, unless the repository's CHANGELOG.md already has notes. |
+| `--rehearsal` | Rehearse the release: build, sign and let the stores check it, but submit nothing. |
+| `--idempotency-key <KEY>` | Send the same key when retrying, so it runs once. |
 | `--wait` | Follow the build to its result, like `oore build watch`, with the same exit codes. When the token must ask a person first, also wait for their answer instead of exiting 2. |
 | `--store` | With --wait, also wait for the store's answer. |
 | `--interval <INTERVAL>` | With --wait, seconds between checks. Default `10`. |
@@ -430,7 +430,7 @@ Start a new build of the same commit and settings.
 | Flag | What it does |
 | --- | --- |
 | `<BUILD_ID>` | The build's ID. Required. |
-| `--idempotency-key <KEY>` | Send the same key when retrying the same request, so it runs once. |
+| `--idempotency-key <KEY>` | Send the same key when retrying, so it runs once. |
 | `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
 | `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
 | `--json` | Print the answer as JSON. |
@@ -443,7 +443,7 @@ Run one step of a finished build again, such as a store upload.
 | --- | --- |
 | `<BUILD_ID>` | The build whose step to run again. Required. |
 | `--step <STEP>` | Step to run again, such as publish-play or publish-app-store. Required. |
-| `--idempotency-key <KEY>` | Send the same key when retrying the same request, so it runs once. |
+| `--idempotency-key <KEY>` | Send the same key when retrying, so it runs once. |
 | `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
 | `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
 | `--json` | Print the answer as JSON. |
@@ -480,9 +480,10 @@ Send a build to a tester group by email.
 | `<BUILD_ID>` | Build to send. Required. |
 | `--group <GROUP>` | Tester group to send it to, by name or ID. Required. |
 | `--message <MESSAGE>` | A note for the testers, added to the email. |
+| `--idempotency-key <KEY>` | Send the same key when retrying, so it runs once. |
 | `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
 | `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
-| `--json` | Print the share as JSON. |
+| `--json` | Print the answer as JSON. |
 
 ## `oore project list`
 
@@ -551,7 +552,7 @@ Print the release notes of an app version.
 
 | Flag | What it does |
 | --- | --- |
-| `--project <PROJECT>` | Project the app belongs to. Required. |
+| `--project <PROJECT>` | App the version belongs to. Required. |
 | `--version <VERSION>` | App version, as in pubspec.yaml without the +build number, such as 2.5.1. Required. |
 | `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
 | `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
@@ -563,7 +564,7 @@ Write the release notes of an app version.
 
 | Flag | What it does |
 | --- | --- |
-| `--project <PROJECT>` | Project the app belongs to. Required. |
+| `--project <PROJECT>` | App the version belongs to. Required. |
 | `--version <VERSION>` | App version, as in pubspec.yaml without the +build number, such as 2.5.1. Required. |
 | `--text <TEXT>` | The notes, in the default language (en-US unless the pipeline says otherwise). |
 | `--file <PATH>` | Read the notes from a file, or from standard input with `-`. |
@@ -578,7 +579,7 @@ Print notes drafted from the commits since the last released version. Nothing is
 
 | Flag | What it does |
 | --- | --- |
-| `--project <PROJECT>` | Project the app belongs to. Required. |
+| `--project <PROJECT>` | App the version belongs to. Required. |
 | `--version <VERSION>` | App version, as in pubspec.yaml without the +build number, such as 2.5.1. Required. |
 | `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
 | `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
@@ -713,7 +714,7 @@ List tester groups and their members.
 | --- | --- |
 | `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
 | `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
-| `--json` | Print the daemon's response as JSON. |
+| `--json` | Print the answer as JSON. |
 
 ## `oore tester group create`
 
@@ -759,13 +760,13 @@ List store releases, newest first.
 
 | Flag | What it does |
 | --- | --- |
-| `--project <PROJECT_ID>` | Only this app's releases. |
+| `--project <APP>` | Only this app's releases. Takes a name or an ID. |
 | `--build <BUILD_ID>` | Only releases of this build. |
 | `--state <STATE>` | Only releases in this state. One of `uploading`, `processing`, `blocked`, `in-review`, `approved`, `rejected`, `rolling`, `paused`, `halted`, `complete`, `failed`. |
-| `--limit <LIMIT>` | How many to list. Default `20`. |
+| `--limit <LIMIT>` | How many to list, newest first. Default `20`. |
 | `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
 | `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
-| `--json` | Print the daemon's response as JSON. |
+| `--json` | Print the answer as JSON. |
 
 ## `oore release show`
 
@@ -773,10 +774,10 @@ Show a release, its history and the actions it allows now.
 
 | Flag | What it does |
 | --- | --- |
-| `<RELEASE_ID>` | Release ID, from `oore release list`. Required. |
+| `<RELEASE_ID>` | The release's ID. Required. |
 | `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
 | `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
-| `--json` | Print the daemon's response as JSON. |
+| `--json` | Print the answer as JSON. |
 
 ## `oore release pause`
 
@@ -784,14 +785,15 @@ Pause a staged rollout. Needs release_operate.
 
 | Flag | What it does |
 | --- | --- |
-| `<RELEASE_ID>` | Release ID, from `oore release list`. Required. |
-| `--dry-run` | Print what would be sent and the actions the release allows now, and change nothing. |
-| `-y, --yes` | Go ahead without asking. Required when no terminal is attached. |
+| `<RELEASE_ID>` | The release's ID. Required. |
 | `--reason <REASON>` | Why, recorded in the release's history. |
+| `--idempotency-key <KEY>` | Send the same key when retrying, so it runs once. |
+| `--dry-run` | Print what would be sent and what is known about it now, and change nothing. |
+| `-y, --yes` | Go ahead without asking. Required when no terminal is attached. |
 | `--wait` | When the token must ask a person first, wait for their answer instead of exiting 2. |
 | `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
 | `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
-| `--json` | Print the result as JSON. |
+| `--json` | Print the answer as JSON. |
 
 ## `oore release halt`
 
@@ -799,14 +801,15 @@ Halt a release at the store. Needs release_operate.
 
 | Flag | What it does |
 | --- | --- |
-| `<RELEASE_ID>` | Release ID, from `oore release list`. Required. |
-| `--dry-run` | Print what would be sent and the actions the release allows now, and change nothing. |
-| `-y, --yes` | Go ahead without asking. Required when no terminal is attached. |
+| `<RELEASE_ID>` | The release's ID. Required. |
 | `--reason <REASON>` | Why, recorded in the release's history. |
+| `--idempotency-key <KEY>` | Send the same key when retrying, so it runs once. |
+| `--dry-run` | Print what would be sent and what is known about it now, and change nothing. |
+| `-y, --yes` | Go ahead without asking. Required when no terminal is attached. |
 | `--wait` | When the token must ask a person first, wait for their answer instead of exiting 2. |
 | `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
 | `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
-| `--json` | Print the result as JSON. |
+| `--json` | Print the answer as JSON. |
 
 ## `oore release resume`
 
@@ -814,14 +817,15 @@ Resume a paused or halted rollout. Needs release_manage.
 
 | Flag | What it does |
 | --- | --- |
-| `<RELEASE_ID>` | Release ID, from `oore release list`. Required. |
-| `--dry-run` | Print what would be sent and the actions the release allows now, and change nothing. |
-| `-y, --yes` | Go ahead without asking. Required when no terminal is attached. |
+| `<RELEASE_ID>` | The release's ID. Required. |
 | `--reason <REASON>` | Why, recorded in the release's history. |
+| `--idempotency-key <KEY>` | Send the same key when retrying, so it runs once. |
+| `--dry-run` | Print what would be sent and what is known about it now, and change nothing. |
+| `-y, --yes` | Go ahead without asking. Required when no terminal is attached. |
 | `--wait` | When the token must ask a person first, wait for their answer instead of exiting 2. |
 | `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
 | `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
-| `--json` | Print the result as JSON. |
+| `--json` | Print the answer as JSON. |
 
 ## `oore release complete`
 
@@ -829,14 +833,15 @@ Roll out to everyone and finish the release. Needs release_manage.
 
 | Flag | What it does |
 | --- | --- |
-| `<RELEASE_ID>` | Release ID, from `oore release list`. Required. |
-| `--dry-run` | Print what would be sent and the actions the release allows now, and change nothing. |
-| `-y, --yes` | Go ahead without asking. Required when no terminal is attached. |
+| `<RELEASE_ID>` | The release's ID. Required. |
 | `--reason <REASON>` | Why, recorded in the release's history. |
+| `--idempotency-key <KEY>` | Send the same key when retrying, so it runs once. |
+| `--dry-run` | Print what would be sent and what is known about it now, and change nothing. |
+| `-y, --yes` | Go ahead without asking. Required when no terminal is attached. |
 | `--wait` | When the token must ask a person first, wait for their answer instead of exiting 2. |
 | `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
 | `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
-| `--json` | Print the result as JSON. |
+| `--json` | Print the answer as JSON. |
 
 ## `oore release approve`
 
@@ -844,14 +849,15 @@ Approve a release that waits for approval. Needs release_manage.
 
 | Flag | What it does |
 | --- | --- |
-| `<RELEASE_ID>` | Release ID, from `oore release list`. Required. |
-| `--dry-run` | Print what would be sent and the actions the release allows now, and change nothing. |
-| `-y, --yes` | Go ahead without asking. Required when no terminal is attached. |
+| `<RELEASE_ID>` | The release's ID. Required. |
 | `--reason <REASON>` | Why, recorded in the release's history. |
+| `--idempotency-key <KEY>` | Send the same key when retrying, so it runs once. |
+| `--dry-run` | Print what would be sent and what is known about it now, and change nothing. |
+| `-y, --yes` | Go ahead without asking. Required when no terminal is attached. |
 | `--wait` | When the token must ask a person first, wait for their answer instead of exiting 2. |
 | `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
 | `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
-| `--json` | Print the result as JSON. |
+| `--json` | Print the answer as JSON. |
 
 ## `oore release release-now`
 
@@ -859,14 +865,15 @@ Release an approved App Store version now. Needs release_manage.
 
 | Flag | What it does |
 | --- | --- |
-| `<RELEASE_ID>` | Release ID, from `oore release list`. Required. |
-| `--dry-run` | Print what would be sent and the actions the release allows now, and change nothing. |
-| `-y, --yes` | Go ahead without asking. Required when no terminal is attached. |
+| `<RELEASE_ID>` | The release's ID. Required. |
 | `--reason <REASON>` | Why, recorded in the release's history. |
+| `--idempotency-key <KEY>` | Send the same key when retrying, so it runs once. |
+| `--dry-run` | Print what would be sent and what is known about it now, and change nothing. |
+| `-y, --yes` | Go ahead without asking. Required when no terminal is attached. |
 | `--wait` | When the token must ask a person first, wait for their answer instead of exiting 2. |
 | `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
 | `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
-| `--json` | Print the result as JSON. |
+| `--json` | Print the answer as JSON. |
 
 ## `oore release retry`
 
@@ -874,14 +881,15 @@ Retry a release the store refused or that failed. Needs release_manage.
 
 | Flag | What it does |
 | --- | --- |
-| `<RELEASE_ID>` | Release ID, from `oore release list`. Required. |
-| `--dry-run` | Print what would be sent and the actions the release allows now, and change nothing. |
-| `-y, --yes` | Go ahead without asking. Required when no terminal is attached. |
+| `<RELEASE_ID>` | The release's ID. Required. |
 | `--reason <REASON>` | Why, recorded in the release's history. |
+| `--idempotency-key <KEY>` | Send the same key when retrying, so it runs once. |
+| `--dry-run` | Print what would be sent and what is known about it now, and change nothing. |
+| `-y, --yes` | Go ahead without asking. Required when no terminal is attached. |
 | `--wait` | When the token must ask a person first, wait for their answer instead of exiting 2. |
 | `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
 | `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
-| `--json` | Print the result as JSON. |
+| `--json` | Print the answer as JSON. |
 
 ## `oore release raise`
 
@@ -889,15 +897,16 @@ Raise a staged rollout to a percentage. Needs release_manage.
 
 | Flag | What it does |
 | --- | --- |
-| `<RELEASE_ID>` | Release ID, from `oore release list`. Required. |
-| `--to <PERCENT>` | Rollout percentage to raise to, above 0 and up to 100. Required. |
-| `--dry-run` | Print what would be sent and the actions the release allows now, and change nothing. |
-| `-y, --yes` | Go ahead without asking. Required when no terminal is attached. |
+| `<RELEASE_ID>` | The release's ID. Required. |
+| `--to <PERCENT>` | Percent of users to raise to, above 0 and up to 100. Required. |
 | `--reason <REASON>` | Why, recorded in the release's history. |
+| `--idempotency-key <KEY>` | Send the same key when retrying, so it runs once. |
+| `--dry-run` | Print what would be sent and what is known about it now, and change nothing. |
+| `-y, --yes` | Go ahead without asking. Required when no terminal is attached. |
 | `--wait` | When the token must ask a person first, wait for their answer instead of exiting 2. |
 | `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
 | `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
-| `--json` | Print the result as JSON. |
+| `--json` | Print the answer as JSON. |
 
 ## `oore release freeze list`
 
@@ -916,9 +925,9 @@ Freeze store releases for one app, or for every app without --project. Needs rel
 | Flag | What it does |
 | --- | --- |
 | `--project <PROJECT_ID>` | Freeze only this app. |
-| `--dry-run` | Print what would be sent and the actions the release allows now, and change nothing. |
+| `--dry-run` | Print what would be sent, and change nothing. |
 | `-y, --yes` | Go ahead without asking. Required when no terminal is attached. |
-| `--reason <REASON>` | Why, recorded in the release's history. |
+| `--reason <REASON>` | Why, recorded with the freeze. |
 | `--wait` | When the token must ask a person first, wait for their answer instead of exiting 2. |
 | `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
 | `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
@@ -931,9 +940,9 @@ Lift a freeze. Needs release_manage.
 | Flag | What it does |
 | --- | --- |
 | `<FREEZE_ID>` | Freeze ID, from `oore release freeze list`. Required. |
-| `--dry-run` | Print what would be sent and the actions the release allows now, and change nothing. |
+| `--dry-run` | Print what would be sent, and change nothing. |
 | `-y, --yes` | Go ahead without asking. Required when no terminal is attached. |
-| `--reason <REASON>` | Why, recorded in the release's history. |
+| `--reason <REASON>` | Why, recorded with the freeze. |
 | `--wait` | When the token must ask a person first, wait for their answer instead of exiting 2. |
 | `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
 | `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
@@ -941,19 +950,20 @@ Lift a freeze. Needs release_manage.
 
 ## `oore promote`
 
-Promote a build's release into another track.
+Promote a build's release into another track. Needs release_manage.
 
 | Flag | What it does |
 | --- | --- |
 | `<BUILD_ID>` | Build whose release to promote. Required. |
 | `--to <TRACK>` | Track to promote into, by name, key or ID, such as production. Required. |
-| `--dry-run` | Print what would be sent and the actions the release allows now, and change nothing. |
-| `-y, --yes` | Go ahead without asking. Required when no terminal is attached. |
 | `--reason <REASON>` | Why, recorded in the release's history. |
+| `--idempotency-key <KEY>` | Send the same key when retrying, so it runs once. |
+| `--dry-run` | Print what would be sent and what is known about it now, and change nothing. |
+| `-y, --yes` | Go ahead without asking. Required when no terminal is attached. |
 | `--wait` | When the token must ask a person first, wait for their answer instead of exiting 2. |
 | `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
 | `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
-| `--json` | Print the result as JSON. |
+| `--json` | Print the answer as JSON. |
 
 ## `oore mcp`
 

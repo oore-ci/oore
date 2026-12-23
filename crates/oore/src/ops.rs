@@ -3,12 +3,15 @@
 
 use anyhow::Context as _;
 use clap::Args;
-use oore_ops::{BoxFuture, Command, Cx, Events, Method, Op, OpError, Request, ServerEvent};
+use oore_ops::{
+    Act, BoxFuture, Command, Cx, Effect, Events, Method, Op, OpError, Request, ServerEvent,
+};
 use serde_json::Value;
 
 use crate::build_commands::{Api, ApiConnectionArgs, api_failure};
 use crate::build_logs::SseParser;
 use crate::cli_contract::{CliError, exit, exit_for_status, print_json};
+use crate::release_commands::{MANAGE_HINT, OPERATE_HINT, dry_run_plan, print_plan};
 
 /// How often to check on something when `--interval` does not say.
 const POLL: std::time::Duration = std::time::Duration::from_secs(10);
@@ -38,15 +41,84 @@ pub(crate) async fn run<T: Op>(args: OpArgs<T>) -> anyhow::Result<()> {
     settle(&args.op, &out)
 }
 
-/// Runs an operation that reports nothing on the way.
-pub(crate) async fn answer<T: Op>(api: &Api, op: &T) -> anyhow::Result<T::Out> {
-    let cx = Cx {
+/// What a command takes that changes something people see.
+#[derive(Debug, Args)]
+pub(crate) struct ActArgs<T: Args> {
+    #[command(flatten)]
+    pub(crate) op: T,
+
+    /// Print what would be sent and what is known about it now, and change
+    /// nothing.
+    #[arg(long)]
+    pub(crate) dry_run: bool,
+
+    /// Go ahead without asking. Required when no terminal is attached.
+    #[arg(long, short = 'y')]
+    pub(crate) yes: bool,
+
+    /// When the token must ask a person first, wait for their answer
+    /// instead of exiting 2.
+    #[arg(long)]
+    pub(crate) wait: bool,
+
+    #[command(flatten)]
+    pub(crate) connection: ApiConnectionArgs,
+
+    /// Print the answer as JSON.
+    #[arg(long)]
+    pub(crate) json: bool,
+}
+
+/// Says what an operation would do and asks before it does it.
+pub(crate) async fn act<T: Act>(args: ActArgs<T>) -> anyhow::Result<()>
+where
+    T::Out: serde::de::DeserializeOwned,
+{
+    crate::approval_wait::wait_for_approval(args.wait);
+    let api = Api::connect(&args.connection)?;
+    let cx = context(&api);
+    let plan = args.op.plan(&cx, args.dry_run).await.map_err(into_cli)?;
+    let request = plan.request;
+    if args.dry_run {
+        let method = format!("{:?}", request.method).to_uppercase();
+        let body = request.body.unwrap_or_default();
+        let plan = dry_run_plan(&method, &request.path, &body, Value::Object(plan.state));
+        return print_plan(&plan, args.json);
+    }
+    crate::admin_api::confirm(args.yes, &plan.question)?;
+    let out: T::Out = cx.api.read(request).await.map_err(|error| {
+        let refused = error.status == Some(403);
+        let error = into_cli(error);
+        match (error.downcast_ref::<CliError>(), T::META.effect) {
+            (Some(cli), Effect::ReleaseOperate) if refused => {
+                cli.clone().with_hint(OPERATE_HINT).into()
+            }
+            (Some(cli), Effect::ReleaseManage) if refused => {
+                cli.clone().with_hint(MANAGE_HINT).into()
+            }
+            _ => error,
+        }
+    })?;
+    if args.json {
+        print_json(&out)?;
+    } else {
+        print!("{}", args.op.text(&out));
+    }
+    settle(&args.op, &out)
+}
+
+fn context(api: &Api) -> Cx<'_> {
+    Cx {
         api,
         longest_wait: None,
         poll: POLL,
         report: &|_, _| Ok(()),
-    };
-    op.run(&cx).await.map_err(into_cli)
+    }
+}
+
+/// Runs an operation that reports nothing on the way.
+pub(crate) async fn answer<T: Op>(api: &Api, op: &T) -> anyhow::Result<T::Out> {
+    op.run(&context(api)).await.map_err(into_cli)
 }
 
 /// Runs an operation that says what happens as it happens: one JSON line per

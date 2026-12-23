@@ -124,9 +124,49 @@ async fn answer(response: reqwest::Response) -> Value {
         .unwrap_or_else(|| panic!("no JSON-RPC answer in {text}"))
 }
 
+/// Asks as an MCP client would: at `/mcp`, or through `oore mcp` when
+/// `OORE_BRIDGE` is the path of an `oore`, so both are held to these tests.
+async fn ask(d: &Daemon, token: &str, body: &Value) -> Value {
+    match std::env::var_os("OORE_BRIDGE") {
+        Some(oore) => through_bridge(&oore, d, token, body).await,
+        None => answer(post(d, Some(token), body).await).await,
+    }
+}
+
+async fn through_bridge(oore: &std::ffi::OsStr, d: &Daemon, token: &str, body: &Value) -> Value {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let home = tempfile::tempdir().unwrap();
+    let mut bridge = tokio::process::Command::new(oore)
+        .arg("mcp")
+        .env_clear()
+        .env("HOME", home.path())
+        .env("OORE_CONFIG_FILE", home.path().join("config.json"))
+        .env("OORE_URL", &d.base)
+        .env("OORE_TOKEN", token)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut stdin = bridge.stdin.take().unwrap();
+    stdin
+        .write_all(format!("{body}\n").as_bytes())
+        .await
+        .unwrap();
+    let mut lines = BufReader::new(bridge.stdout.take().unwrap()).lines();
+    while let Some(line) = lines.next_line().await.unwrap() {
+        let message: Value = serde_json::from_str(&line).unwrap();
+        if message.get("id").is_some() {
+            return message;
+        }
+    }
+    panic!("`oore mcp` ended without an answer")
+}
+
 async fn call(d: &Daemon, token: &str, tool: &str, arguments: Value) -> Value {
     let body = rpc("tools/call", json!({"name": tool, "arguments": arguments}));
-    let reply = answer(post(d, Some(token), &body).await).await;
+    let reply = ask(d, token, &body).await;
     reply
         .get("result")
         .cloned()
@@ -277,7 +317,7 @@ async fn tools_are_listed_by_what_the_caller_may_do() {
     let d = daemon().await;
     enable(&d.pool).await;
     let body = rpc("tools/list", json!({}));
-    let dev = tool_names(&answer(post(&d, Some(&d.dev), &body).await).await);
+    let dev = tool_names(&ask(&d, &d.dev, &body).await);
     for name in [
         "list_apps",
         "get_build_logs",
@@ -290,12 +330,12 @@ async fn tools_are_listed_by_what_the_caller_may_do() {
             "{name} missing from {dev:?}"
         );
     }
-    let qa = tool_names(&answer(post(&d, Some(&d.qa), &body).await).await);
+    let qa = tool_names(&ask(&d, &d.qa, &body).await);
     assert!(qa.contains(&"get_build".to_string()));
     assert!(!qa.contains(&"run_build".to_string()));
     assert!(!qa.contains(&"cancel_build".to_string()));
 
-    let listed = answer(post(&d, Some(&d.dev), &body).await).await;
+    let listed = ask(&d, &d.dev, &body).await;
     let get_build = listed["result"]["tools"]
         .as_array()
         .unwrap()
@@ -351,7 +391,7 @@ async fn read_tools_answer_small_and_respect_access() {
         .clone();
     assert_eq!(builds.len(), 2);
     let failed = builds.iter().find(|build| build["id"] == "b1").unwrap();
-    assert_eq!(failed["failed_step"]["name"], "Build Android");
+    assert_eq!(failed["failed_step"], "Build Android");
 
     let build = call(&d, &d.dev, "get_build", json!({"build_id": "b1"})).await;
     assert_eq!(build["isError"], false);
@@ -408,7 +448,7 @@ async fn build_tools_go_through_the_api_checks() {
         "tools/call",
         json!({"name": "cancel_build", "arguments": {"build_id": "b1"}}),
     );
-    let reply = answer(post(&d, Some(&d.qa), &body).await).await;
+    let reply = ask(&d, &d.qa, &body).await;
     assert!(reply.get("error").is_some(), "{reply}");
 
     // Bad arguments are the tool's error, with a code.
@@ -493,11 +533,13 @@ async fn token_with_role(d: &Daemon, session: &str, role: &str, abilities: Value
 }
 
 const OPERATE_TOOLS: [&str; 2] = ["pause_release", "halt_release"];
-const MANAGE_TOOLS: [&str; 5] = [
+const MANAGE_TOOLS: [&str; 7] = [
     "resume_release",
     "update_rollout",
     "complete_release",
     "approve_release",
+    "release_now",
+    "retry_release",
     "promote_build",
 ];
 
@@ -509,7 +551,7 @@ async fn release_tools_need_a_token_with_the_ability() {
     let names = |token: String| {
         let d = &d;
         let body = &body;
-        async move { tool_names(&answer(post(d, Some(&token), body).await).await) }
+        async move { tool_names(&ask(d, &token, body).await) }
     };
 
     // A sign-in session never sees them, though it may act in the web app.
@@ -538,7 +580,7 @@ async fn release_tools_need_a_token_with_the_ability() {
 
     // release_operate shows pause and halt only, marked destructive.
     let operator = token_with(&d, &d.dev, json!(["build", "release_operate"])).await;
-    let listed = answer(post(&d, Some(&operator), &body).await).await;
+    let listed = ask(&d, &operator, &body).await;
     let operate = tool_names(&listed);
     for tool in OPERATE_TOOLS {
         assert!(operate.contains(&tool.to_string()), "{tool} missing");
@@ -555,16 +597,13 @@ async fn release_tools_need_a_token_with_the_ability() {
         assert!(!operate.contains(&tool.to_string()), "{tool} listed");
     }
     // A tool that is not listed cannot be called either.
-    let refused = answer(
-        post(
-            &d,
-            Some(&operator),
-            &rpc(
-                "tools/call",
-                json!({"name": "resume_release", "arguments": {"release_id": "r1"}}),
-            ),
-        )
-        .await,
+    let refused = ask(
+        &d,
+        &operator,
+        &rpc(
+            "tools/call",
+            json!({"name": "resume_release", "arguments": {"release_id": "r1"}}),
+        ),
     )
     .await;
     assert!(refused.get("error").is_some(), "{refused}");
@@ -599,12 +638,12 @@ async fn release_tools_need_a_token_with_the_ability() {
         .unwrap();
     assert_eq!(state, "rolling");
 
-    // A fraction outside (0, 1] is refused before the API is called.
+    // A percentage outside 0 to 100 is refused before the API is called.
     let result = call(
         &d,
         &token_with(&d, &d.dev, json!(["release_manage"])).await,
         "update_rollout",
-        json!({"release_id": "r2", "fraction": 1.5}),
+        json!({"release_id": "r2", "percent": 150}),
     )
     .await;
     assert_eq!(result["isError"], true, "{result}");
@@ -620,7 +659,7 @@ fn an_approval_request_is_reported_as_waiting() {
         "requested_by_email": "dev@example.com", "created_at": 0, "expires_at": 86400,
         "url": "https://oore.example/approvals/apr_1", "can_decide": false,
     });
-    let reported = super::tools::waiting_for_approval_for_tests(202, &pending).unwrap();
+    let reported = super::answer::waiting_for_approval_for_tests(202, &pending).unwrap();
     assert_eq!(reported["waiting_for_approval"], true);
     assert_eq!(reported["approval_request"]["id"], "apr_1");
     assert_eq!(
@@ -634,9 +673,9 @@ fn an_approval_request_is_reported_as_waiting() {
     assert!(next.contains("get_approval_request"), "{next}");
     // An accepted release action is an ordinary answer, not a wait.
     let release = json!({"id": "r1", "state": "paused", "status": "pending"});
-    assert!(super::tools::waiting_for_approval_for_tests(202, &release).is_none());
+    assert!(super::answer::waiting_for_approval_for_tests(202, &release).is_none());
     // Only a 202 is a wait.
-    assert!(super::tools::waiting_for_approval_for_tests(200, &pending).is_none());
+    assert!(super::answer::waiting_for_approval_for_tests(200, &pending).is_none());
 }
 
 #[tokio::test]

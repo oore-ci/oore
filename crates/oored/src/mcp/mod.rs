@@ -15,6 +15,7 @@
 //!   with the caller's credentials (see [`client`]), so permissions, token
 //!   limits and audit entries are exactly the API's.
 
+mod answer;
 mod arguments;
 mod client;
 pub(crate) use client::McpInternalCall;
@@ -23,8 +24,6 @@ mod exposure;
 mod extras;
 pub mod oauth;
 mod ops;
-mod shape;
-mod tools;
 
 use crate::util::{forbidden, not_found};
 use std::collections::{HashMap, VecDeque};
@@ -55,6 +54,7 @@ use crate::extractors::authenticate_bearer;
 use crate::session::{Ability, SessionInfo, TokenGrant};
 use crate::util::{api_err, extract_bearer, now_unix};
 
+use answer::ToolError;
 use client::ApiClient;
 
 /// The path of the MCP endpoint.
@@ -360,11 +360,7 @@ impl ServerHandler for OoreMcp {
             .iter()
             .filter(|entry| visible(entry.meta.effect, session))
             .map(ops::describe);
-        let own = tools::TOOLS
-            .iter()
-            .filter(|spec| visible(spec.kind, session))
-            .map(tools::describe);
-        let listed = shared.chain(own).collect();
+        let listed = shared.chain(data::TOOLS.iter().cloned()).collect();
         Ok(ListToolsResult::with_all_items(listed))
     }
 
@@ -379,7 +375,7 @@ impl ServerHandler for OoreMcp {
         let session = &caller.session;
         let shared =
             oore_ops::find(&request.name).filter(|entry| visible(entry.meta.effect, session));
-        let own = tools::find(&request.name).filter(|spec| visible(spec.kind, session));
+        let own = data::tool(&request.name);
         if shared.is_none() && own.is_none() {
             return Err(rmcp::ErrorData::invalid_params(
                 format!("Unknown tool: {}", request.name),
@@ -387,14 +383,14 @@ impl ServerHandler for OoreMcp {
             ));
         }
         if !self.admit(session) {
-            return Ok(tools::ToolError::rate_limited().into_result().into());
+            return Ok(ToolError::rate_limited().into_result().into());
         }
         let arguments = request.arguments.unwrap_or_default();
         let answer = match (shared, own) {
             (Some(entry), _) => ops::call(entry, &api, arguments, &context.ct).await,
-            (None, Some(spec)) => {
+            (None, Some(tool)) => {
                 let may_read_admin = chosen_ability(session, Ability::ReadAdmin);
-                tools::call(spec, &api, &arguments, may_read_admin).await
+                data::call(tool, &api, &arguments, may_read_admin).await
             }
             (None, None) => unreachable!("refused above"),
         };
@@ -406,7 +402,7 @@ impl ServerHandler for OoreMcp {
                 result
             }
             Err(error) => {
-                if error.code == tools::ADMIN_READ_NOT_ALLOWED {
+                if error.code == answer::ADMIN_READ_NOT_ALLOWED {
                     let _ = caller.needs.set(Ability::ReadAdmin);
                 }
                 error.into_result()

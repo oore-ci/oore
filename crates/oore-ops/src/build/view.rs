@@ -27,8 +27,10 @@ pub struct BuildRow {
     pub created_at: i64,
     pub started_at: Option<i64>,
     pub finished_at: Option<i64>,
-    pub failed_step: Option<Step>,
-    pub current_step: Option<Step>,
+    /// The name of the step that failed.
+    pub failed_step: Option<String>,
+    /// The name of the step that runs now.
+    pub current_step: Option<String>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -47,7 +49,6 @@ pub struct BuildView {
     pub commit_author: Option<String>,
     pub version_name: Option<String>,
     pub version_code: Option<i64>,
-    pub exit_code: Option<i32>,
     pub queued_at: i64,
     pub updated_at: i64,
     /// A rehearsal checks the store release and submits nothing.
@@ -59,7 +60,6 @@ pub struct BuildView {
     /// The build this one repeats or retries.
     pub source_build_id: Option<String>,
     pub retry_steps: Option<Vec<String>>,
-    pub runner_id: Option<String>,
     pub runner_name: Option<String>,
     pub approval: Option<BuildApproval>,
     /// How far the store release got.
@@ -95,10 +95,7 @@ impl From<Build> for BuildRow {
             steps
                 .iter()
                 .find(|step| step.status == status)
-                .map(|step| Step {
-                    duration_ms: None,
-                    ..step.into()
-                })
+                .map(|step| step.name.clone())
         };
         let failed_step = step("failed");
         let current_step = match failed_step {
@@ -138,7 +135,6 @@ impl From<Build> for BuildView {
             commit_author: build.commit_author.take(),
             version_name: build.version_name.take(),
             version_code: build.version_code,
-            exit_code: build.exit_code,
             queued_at: build.queued_at,
             updated_at: build.updated_at,
             rehearsal: build.rehearsal,
@@ -146,7 +142,6 @@ impl From<Build> for BuildView {
             store_notes: build.store_notes.take(),
             source_build_id: build.source_build_id.take(),
             retry_steps: build.retry_steps.take(),
-            runner_id: build.runner_id.take(),
             runner_name: build
                 .context
                 .as_mut()
@@ -193,10 +188,7 @@ mod tests {
         assert!(!view.to_string().contains("xxx"));
         assert_eq!(view["commit_sha"], "0123456789ab");
         assert_eq!(view["app_name"], "Kite");
-        assert_eq!(
-            view["failed_step"],
-            json!({"name": "Build", "status": "failed", "exit_code": 1, "duration_ms": null})
-        );
+        assert_eq!(view["failed_step"], "Build");
         assert_eq!(view["steps"].as_array().unwrap().len(), 2);
         assert!(view.get("rehearsal").is_none());
     }
