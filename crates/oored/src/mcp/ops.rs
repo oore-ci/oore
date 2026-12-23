@@ -1,0 +1,260 @@
+//! The operations of `oore-ops` as MCP tools.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use oore_ops::{Api, BoxFuture, Cx, Effect, Entry, Method, OpError, Request};
+use rmcp::model::{Tool, ToolAnnotations};
+use serde_json::{Map, Value};
+use tokio_util::sync::CancellationToken;
+
+use super::arguments;
+use super::client::{ApiClient, ApiFailure};
+use super::tools::{ToolError, allow_waiting};
+
+/// The longest one tool call takes. Clients give up on a call after a
+/// minute.
+const LONGEST_WAIT: Duration = Duration::from_secs(45);
+const POLL: Duration = Duration::from_secs(3);
+
+/// The MCP description of an operation.
+pub fn describe(entry: &Entry) -> Tool {
+    let meta = &entry.meta;
+    let annotations = ToolAnnotations::with_title(meta.title)
+        .read_only(meta.effect == Effect::Read)
+        .destructive(meta.destructive)
+        .idempotent(meta.idempotent)
+        .open_world(false);
+    let description = format!("{} {}", meta.about, meta.for_agents);
+    let mut output = (entry.output_schema)();
+    if meta.effect != Effect::Read {
+        allow_waiting(&mut output);
+    }
+    Tool::new(
+        meta.tool,
+        description.trim_end().to_string(),
+        Arc::new((entry.input_schema)()),
+    )
+    .with_title(meta.title)
+    .with_annotations(annotations)
+    .with_raw_output_schema(Arc::new(output))
+}
+
+pub async fn call(
+    entry: &Entry,
+    api: &ApiClient,
+    arguments: Map<String, Value>,
+    cancel: &CancellationToken,
+) -> Result<Value, ToolError> {
+    arguments::check(&Value::Object((entry.input_schema)()), &arguments)
+        .map_err(ToolError::usage)?;
+    let cx = Cx {
+        api,
+        longest_wait: Some(LONGEST_WAIT),
+        poll: POLL,
+        // Answers are plain JSON, so there is nowhere to send progress.
+        report: &|_, _| Ok(()),
+    };
+    tokio::select! {
+        answer = (entry.call)(arguments, &cx) => answer.map_err(Into::into),
+        () = cancel.cancelled() => Err(ToolError::usage("The call was cancelled.")),
+    }
+}
+
+impl Api for ApiClient {
+    fn send(&self, request: Request) -> BoxFuture<'_, Result<Value, OpError>> {
+        Box::pin(async move {
+            let method = match request.method {
+                Method::Get => axum::http::Method::GET,
+                Method::Post => axum::http::Method::POST,
+                Method::Put => axum::http::Method::PUT,
+                Method::Delete => axum::http::Method::DELETE,
+            };
+            let key = request.idempotency_key.as_deref();
+            Self::send(self, method, &request.target(), request.body.clone(), key)
+                .await
+                .map_err(Into::into)
+        })
+    }
+}
+
+impl From<ApiFailure> for OpError {
+    fn from(failure: ApiFailure) -> Self {
+        Self {
+            status: Some(failure.status.as_u16()),
+            hint: failure.hint,
+            approval: failure.approval,
+            ..Self::new(failure.code, failure.message)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::sync::Mutex;
+
+    use axum::http::StatusCode;
+    use oore_ops::REGISTRY;
+    use serde_json::json;
+
+    use super::*;
+    use crate::mcp::exposure::{self, Exposure};
+
+    /// Calls a daemon, and keeps the operation ID of every call.
+    struct Recorder {
+        base: String,
+        token: String,
+        /// An operation this daemon is too old to have.
+        without: Option<&'static str>,
+        called: Mutex<BTreeSet<String>>,
+    }
+
+    fn operation_id(method: &str, path: &str) -> String {
+        let spec: Value = serde_json::from_str(crate::meta::OPENAPI_JSON).unwrap();
+        let wanted: Vec<&str> = path.split('/').collect();
+        let fits = |template: &str| {
+            let parts: Vec<&str> = template.split('/').collect();
+            parts.len() == wanted.len()
+                && parts
+                    .iter()
+                    .zip(&wanted)
+                    .all(|(part, wanted)| part.starts_with('{') || part == wanted)
+        };
+        let paths = spec["paths"].as_object().unwrap();
+        // A fixed segment wins over a parameter in the same place.
+        paths
+            .iter()
+            .filter(|(template, methods)| fits(template) && methods.get(method).is_some())
+            .min_by_key(|(template, _)| template.matches('{').count())
+            .map(|(_, methods)| methods[method]["operationId"].as_str().unwrap().to_string())
+            .unwrap_or_else(|| panic!("no operation for {method} {path}"))
+    }
+
+    impl Api for Recorder {
+        fn send(&self, request: Request) -> BoxFuture<'_, Result<Value, OpError>> {
+            let method = format!("{:?}", request.method).to_lowercase();
+            let id = operation_id(&method, &request.path);
+            let missing = self.without == Some(id.as_str());
+            self.called.lock().unwrap().insert(id);
+            Box::pin(async move {
+                let refused = |status: StatusCode| OpError {
+                    status: Some(status.as_u16()),
+                    ..OpError::new("refused", request.what)
+                };
+                if missing {
+                    return Err(refused(StatusCode::NOT_FOUND));
+                }
+                let mut call = reqwest::Client::new()
+                    .request(
+                        method.to_uppercase().parse().unwrap(),
+                        format!("{}{}", self.base, request.target()),
+                    )
+                    .bearer_auth(&self.token);
+                if let Some(body) = &request.body {
+                    call = call.json(body);
+                }
+                let response = call.send().await.unwrap();
+                if !response.status().is_success() {
+                    return Err(refused(response.status()));
+                }
+                Ok(response.json().await.unwrap())
+            })
+        }
+    }
+
+    /// Runs an operation and checks its calls and its answer against what it
+    /// says about itself.
+    async fn check(entry: &Entry, arguments: Value, without: Option<&'static str>) {
+        let d = crate::mcp::tests::daemon().await;
+        let tool = entry.meta.tool;
+        let api = Recorder {
+            base: d.base.clone(),
+            token: d.dev.clone(),
+            without,
+            called: Mutex::default(),
+        };
+        let cx = Cx {
+            api: &api,
+            longest_wait: Some(Duration::from_secs(1)),
+            poll: Duration::from_secs(1),
+            report: &|_, _| Ok(()),
+        };
+        let Value::Object(arguments) = arguments else {
+            panic!("{tool}: arguments are an object")
+        };
+        let answer = (entry.call)(arguments, &cx)
+            .await
+            .unwrap_or_else(|error| panic!("{tool}: {error:?}"));
+        arguments::check(
+            &Value::Object((entry.output_schema)()),
+            answer.as_object().unwrap(),
+        )
+        .unwrap_or_else(|error| panic!("{tool} answers against its schema: {error}: {answer}"));
+        for id in api.called.into_inner().unwrap() {
+            assert!(
+                entry.meta.calls.contains(&id.as_str()),
+                "{tool} calls {id}, which its META does not list"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn operations_do_what_they_say() {
+        for entry in REGISTRY {
+            let arguments = match entry.meta.tool {
+                "get_build" | "diagnose_build" | "wait_for_build" => json!({"build_id": "b1"}),
+                tool => panic!("add arguments for {tool} here"),
+            };
+            check(entry, arguments, None).await;
+        }
+        // Against a daemon from before the diagnosis endpoint.
+        let diagnose = oore_ops::find("diagnose_build").unwrap();
+        check(
+            diagnose,
+            json!({"build_id": "b1"}),
+            Some("get_build_diagnosis"),
+        )
+        .await;
+    }
+
+    /// An operation that has its own tool is in that tool's calls, so the
+    /// label cannot send an agent to a tool that does not read it.
+    #[test]
+    fn labels_name_tools_that_make_the_call() {
+        for (id, exposure) in exposure::EXPOSURE {
+            if let Exposure::Tool(tool) = exposure
+                && let Some(entry) = oore_ops::find(tool)
+            {
+                assert!(entry.meta.calls.contains(id), "{tool} never calls {id}");
+            }
+        }
+        for entry in REGISTRY {
+            for id in entry.meta.calls {
+                assert!(
+                    !matches!(exposure::of(id), Some(Exposure::Never(_)))
+                        || *id == "stream_build_logs",
+                    "{} calls {id}, which agents may not read",
+                    entry.meta.tool
+                );
+            }
+        }
+    }
+
+    /// Every client reads the whole list before it does anything.
+    #[test]
+    fn the_tool_list_stays_small() {
+        let tools: Vec<Tool> = REGISTRY
+            .iter()
+            .map(describe)
+            .chain(
+                super::super::tools::TOOLS
+                    .iter()
+                    .map(super::super::tools::describe),
+            )
+            .collect();
+        assert!(tools.len() <= 40, "{} tools", tools.len());
+        let size = serde_json::to_string(&tools).unwrap().len();
+        assert!(size <= 40_000, "the tool list is {size} bytes");
+    }
+}

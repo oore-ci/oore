@@ -345,7 +345,7 @@ mod tests {
         for (operation, exposure) in EXPOSURE {
             if let Tool(tool) = exposure {
                 assert!(
-                    crate::mcp::tools::find(tool).is_some(),
+                    crate::mcp::tools::find(tool).is_some() || oore_ops::find(tool).is_some(),
                     "{operation} names {tool}, which is not a tool"
                 );
             }

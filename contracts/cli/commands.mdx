@@ -338,13 +338,14 @@ Queue a build of a pipeline, optionally naming its workflow.
 
 ## `oore build watch`
 
-Follow a build to its result, and with --store to the store's answer. Exits 1 when the build does not succeed, and 3 with --store when the store blocks, rejects or fails its release.
+Follow a build to its result, or with `store` to the store's answer.
 
 | Flag | What it does |
 | --- | --- |
-| `<BUILD_ID>` | Build to follow. Required. |
-| `--store` | Keep watching after the build succeeds until the store is done with its release: live, rejected, failed, or blocked until someone acts. |
-| `--interval <INTERVAL>` | Seconds between checks. Default `10`. |
+| `<BUILD_ID>` | The build's ID. Required. |
+| `--store` | Keep waiting after the build succeeds until the store is done with its release: live, rejected, failed, or blocked until someone acts. |
+| `--timeout <SECONDS>` | Stop waiting after this many seconds. |
+| `--interval <INTERVAL>` | Seconds between checks, when the daemon does not say that something changed. Default `10`. |
 | `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
 | `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
 | `--json` | Print one JSON line per change, then the settled build. |
@@ -369,14 +370,14 @@ List builds, newest first, with the ID first.
 
 ## `oore build show`
 
-Show one build: status, commit, version and steps.
+Show one build: status, commit, version, steps and store release.
 
 | Flag | What it does |
 | --- | --- |
-| `<BUILD_ID>` | The build. Required. |
+| `<BUILD_ID>` | The build's ID. Required. |
 | `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
 | `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
-| `--json` | Print the daemon's answer as JSON. |
+| `--json` | Print the answer as JSON. |
 
 ## `oore build logs`
 
@@ -399,7 +400,7 @@ Explain why a build failed: the step, the likely cause and fix, the failed tests
 
 | Flag | What it does |
 | --- | --- |
-| `<BUILD_ID>` | Build to explain. Required. |
+| `<BUILD_ID>` | The build's ID. Required. |
 | `--tail <TAIL>` | Lines of the failed step to show. Default `40`. |
 | `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
 | `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |

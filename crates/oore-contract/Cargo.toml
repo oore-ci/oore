@@ -10,9 +10,11 @@ workspace = true
 
 [features]
 openapi = ["dep:utoipa"]
+schema = ["dep:schemars"]
 
 [dependencies]
 hex.workspace = true
+schemars = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml.workspace = true

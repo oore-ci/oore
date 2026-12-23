@@ -37,13 +37,6 @@ pub fn approval(request: &Value) -> Value {
     ))
 }
 
-pub fn is_terminal(status: &str) -> bool {
-    matches!(
-        status,
-        "succeeded" | "failed" | "canceled" | "timed_out" | "expired"
-    )
-}
-
 pub fn app(project: &Value) -> Value {
     let mut out = pick(
         project,
@@ -142,52 +135,6 @@ pub fn build_row(build: &Value) -> Value {
     Value::Object(out)
 }
 
-/// One build in full, still without the config snapshot.
-pub fn build_detail(build: &Value) -> Value {
-    let mut out = match build_row(build) {
-        Value::Object(map) => map,
-        _ => Map::new(),
-    };
-    for field in [
-        "commit_author",
-        "exit_code",
-        "queued_at",
-        "updated_at",
-        "rehearsal",
-        "changelog",
-        "store_notes",
-        "source_build_id",
-        "runner_id",
-        "approval",
-        "release_outcome",
-        "superseded_by",
-        "runner_policy_block_reason",
-        "retry_steps",
-    ] {
-        if let Some(value) = build.get(field)
-            && !value.is_null()
-            && value != &json!(false)
-        {
-            out.insert(field.into(), value.clone());
-        }
-    }
-    if let Some(steps) = build.get("step_results").and_then(Value::as_array) {
-        let steps: Vec<Value> = steps
-            .iter()
-            .map(|step| Value::Object(pick(step, &["name", "status", "exit_code", "duration_ms"])))
-            .collect();
-        out.insert("steps".into(), json!(steps));
-    }
-    if let Some(runner) = build
-        .get("context")
-        .and_then(|context| context.get("runner_name"))
-        .filter(|v| !v.is_null())
-    {
-        out.insert("runner_name".into(), runner.clone());
-    }
-    Value::Object(out)
-}
-
 pub fn artifact(artifact: &Value) -> Value {
     Value::Object(pick(
         artifact,
@@ -265,8 +212,5 @@ mod tests {
         assert_eq!(row["commit_sha"], "0123456789ab");
         assert_eq!(row["app_name"], "Kite");
         assert_eq!(row["failed_step"]["name"], "Build");
-        let detail = build_detail(&build);
-        assert!(detail.get("config_snapshot").is_none());
-        assert_eq!(detail["steps"].as_array().unwrap().len(), 2);
     }
 }

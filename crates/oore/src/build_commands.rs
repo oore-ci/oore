@@ -6,16 +6,17 @@
 use anyhow::Context;
 use clap::Args;
 use oore_contract::{
-    Artifact, ArtifactDownloadLinkResponse, ArtifactInstallLinkResponse, Build,
-    BuildDetailResponse, BuildLogChunk, BuildPlatform, BuildReleaseOutcome, CancelBuildResponse,
-    CreateBuildRequest, CreateBuildResponse, ListArtifactsResponse, ListBuildsResponse,
-    PipelineFileState, PipelineWorkflowSummary, PipelineWorkflowsResponse, ReadinessLevel,
-    ReleaseStore, RerunBuildResponse, RetryBuildStepRequest, StoreReadinessResponse,
+    Artifact, ArtifactDownloadLinkResponse, ArtifactInstallLinkResponse, Build, BuildPlatform,
+    CancelBuildResponse, CreateBuildRequest, CreateBuildResponse, ListArtifactsResponse,
+    ListBuildsResponse, PipelineFileState, PipelineWorkflowSummary, PipelineWorkflowsResponse,
+    ReadinessLevel, ReleaseStore, RerunBuildResponse, RetryBuildStepRequest,
+    StoreReadinessResponse,
 };
+use oore_ops::build::{WaitForBuild, headline};
+use oore_ops::text::{ago, short_sha};
 
-use crate::build_logs::{LogStream, StepMarker};
 use crate::cli_contract::{CliError, exit, print_json, print_json_line};
-use crate::project_commands::{ago, render_table, resolve_pipeline, resolve_project};
+use crate::project_commands::{render_table, resolve_pipeline, resolve_project};
 use crate::{endpoint_http_client_builder, resolve_daemon_url, resolve_session_token};
 
 /// Where to reach the daemon and how to sign in, shared by these commands.
@@ -97,15 +98,11 @@ pub(crate) struct BuildRunArgs {
 
 #[derive(Debug, Args)]
 pub(crate) struct BuildWatchArgs {
-    /// Build to follow.
-    build_id: String,
+    #[command(flatten)]
+    op: WaitForBuild,
 
-    /// Keep watching after the build succeeds until the store is done with
-    /// its release: live, rejected, failed, or blocked until someone acts.
-    #[arg(long, default_value = "false")]
-    store: bool,
-
-    /// Seconds between checks.
+    /// Seconds between checks, when the daemon does not say that something
+    /// changed.
     #[arg(long, default_value = "10", value_parser = clap::value_parser!(u64).range(2..=3600))]
     interval: u64,
 
@@ -413,7 +410,7 @@ pub(crate) async fn handle_build_run(args: BuildRunArgs) -> anyhow::Result<()> {
         return print_json(&build);
     }
     if args.json {
-        print_json_line(&WatchEvent::Queued { build: &build })?;
+        print_json_line(&RunEvent::Queued { build: &build })?;
     } else {
         let mut line = format!(
             "Queued {} #{} of {}",
@@ -440,210 +437,26 @@ pub(crate) async fn handle_build_run(args: BuildRunArgs) -> anyhow::Result<()> {
     if !args.wait {
         return Ok(());
     }
-    let settled = follow_build(&api, &build.id, args.store, args.interval, args.json).await?;
-    finish_watch(&settled, args.store, args.json)
-}
-
-const FINISHED_BUILD_STATUSES: [&str; 5] =
-    ["succeeded", "failed", "canceled", "timed_out", "expired"];
-
-/// One line for where a build stands, such as "Build #12 succeeded, in
-/// store review".
-fn watch_line(build: &Build) -> String {
-    let mut line = format!(
-        "Build #{} {}",
-        build.build_number,
-        build.status.replace('_', " ")
-    );
-    if let Some(outcome) = build.release_outcome {
-        line.push_str(&format!(", {}", outcome.phrase()));
-    }
-    line
-}
-
-/// Whether there is nothing more to wait for: the build has finished and,
-/// when the store's answer was asked for, the store is done with it too.
-fn watch_done(build: &Build, store: bool) -> bool {
-    if !FINISHED_BUILD_STATUSES.contains(&build.status.as_str()) {
-        return false;
-    }
-    !store
-        || build.status != "succeeded"
-        || build
-            .release_outcome
-            .is_none_or(BuildReleaseOutcome::is_settled)
-}
-
-/// The exit code a finished watch reports: 0 for a good result, 1 for a
-/// build that did not succeed, 3 for a release the store did not take.
-fn watch_exit_code(build: &Build, store: bool) -> i32 {
-    if build.status != "succeeded" {
-        return 1;
-    }
-    match build.release_outcome {
-        Some(
-            BuildReleaseOutcome::Blocked
-            | BuildReleaseOutcome::Rejected
-            | BuildReleaseOutcome::Failed,
-        ) if store => 3,
-        _ => 0,
-    }
+    let op = WaitForBuild {
+        build_id: build.id.parse().map_err(anyhow::Error::msg)?,
+        store: args.store,
+        timeout_seconds: None,
+    };
+    let interval = std::time::Duration::from_secs(args.interval);
+    crate::ops::follow(&api, &op, interval, args.json).await
 }
 
 pub(crate) async fn handle_build_watch(args: BuildWatchArgs) -> anyhow::Result<()> {
     let api = Api::connect(&args.connection)?;
-    let build = follow_build(
-        &api,
-        args.build_id.trim(),
-        args.store,
-        args.interval,
-        args.json,
-    )
-    .await?;
-    finish_watch(&build, args.store, args.json)
+    let interval = std::time::Duration::from_secs(args.interval);
+    crate::ops::follow(&api, &args.op, interval, args.json).await
 }
 
-/// Ends a watch: the settled build as JSON, a nudge about `--store`, and the
-/// shared exit code for the result.
-fn finish_watch(build: &Build, store: bool, json: bool) -> anyhow::Result<()> {
-    if json {
-        print_json_line(&WatchEvent::Settled { build })?;
-    } else if !store
-        && build.status == "succeeded"
-        && build
-            .release_outcome
-            .is_some_and(|outcome| !outcome.is_settled())
-    {
-        println!("Add --store to wait for the store too.");
-    }
-    match watch_exit_code(build, store) {
-        0 => Ok(()),
-        code => Err(CliError::outcome(
-            u8::try_from(code).unwrap_or(exit::FAILED),
-            if code == i32::from(exit::STORE_REFUSED) {
-                "store_refused"
-            } else {
-                "build_not_succeeded"
-            },
-            watch_line(build),
-        )
-        .into()),
-    }
-}
-
-/// One change `oore build watch --json` prints as a JSON line.
+/// What `oore build run --wait --json` prints first.
 #[derive(Debug, serde::Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
-pub(crate) enum WatchEvent<'a> {
-    /// `oore build run --wait` queued the build.
+enum RunEvent<'a> {
     Queued { build: &'a Build },
-    /// The build's status or store answer changed.
-    Status {
-        build_id: &'a str,
-        build_number: i64,
-        status: &'a str,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        release_outcome: Option<BuildReleaseOutcome>,
-    },
-    /// A step started or ended.
-    Step {
-        build_id: &'a str,
-        name: &'a str,
-        state: &'a str,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        exit_code: Option<i64>,
-    },
-    /// Nothing more to wait for.
-    Settled { build: &'a Build },
-}
-
-/// Follows a build until `watch_done`, printing each status change and,
-/// from the live log stream, each step as it starts and ends. Falls back to
-/// checking every `interval` seconds when the stream is not available.
-pub(crate) async fn follow_build(
-    api: &Api,
-    build_id: &str,
-    store: bool,
-    interval: u64,
-    json: bool,
-) -> anyhow::Result<Build> {
-    let path = api.url_with(&["v1", "builds", build_id])?;
-    let interval = std::time::Duration::from_secs(interval);
-    let mut last_line = String::new();
-    let mut stream: Option<LogStream> = None;
-    let mut stream_finished = false;
-    let mut last_sequence: Option<i64> = None;
-    loop {
-        let detail: BuildDetailResponse = api.send(api.client.get(&path), "build lookup").await?;
-        let build = detail.build;
-        let line = watch_line(&build);
-        if line != last_line {
-            if json {
-                print_json_line(&WatchEvent::Status {
-                    build_id: &build.id,
-                    build_number: build.build_number,
-                    status: &build.status,
-                    release_outcome: build.release_outcome,
-                })?;
-            } else {
-                println!("{line}");
-            }
-            last_line = line;
-        }
-        if watch_done(&build, store) {
-            return Ok(build);
-        }
-        let running = !FINISHED_BUILD_STATUSES.contains(&build.status.as_str())
-            && build.status != "queued"
-            && build.status != "pending";
-        if stream.is_none() && running && !stream_finished {
-            stream = LogStream::open(api, build_id, last_sequence).await.ok();
-        }
-        let Some(live) = stream.as_mut() else {
-            tokio::time::sleep(interval).await;
-            continue;
-        };
-        // Read the stream until the next check is due.
-        let deadline = tokio::time::Instant::now() + interval;
-        loop {
-            let event = match tokio::time::timeout_at(deadline, live.next()).await {
-                Err(_elapsed) => break,
-                Ok(Ok(Some(event))) => event,
-                Ok(Ok(None) | Err(_)) => {
-                    stream = None;
-                    stream_finished = true;
-                    break;
-                }
-            };
-            if event.event == "done" {
-                stream = None;
-                stream_finished = true;
-                break;
-            }
-            if event.event != "log" {
-                continue;
-            }
-            let Ok(chunk) = serde_json::from_str::<BuildLogChunk>(&event.data) else {
-                continue;
-            };
-            last_sequence = Some(chunk.sequence);
-            for text in chunk.content.lines() {
-                let Some(marker) = StepMarker::parse(text) else {
-                    continue;
-                };
-                if json {
-                    print_json_line(&WatchEvent::Step {
-                        build_id,
-                        name: &marker.name,
-                        state: marker.state(),
-                        exit_code: marker.exit_code,
-                    })?;
-                } else {
-                    println!("  {}", marker.describe());
-                }
-            }
-        }
-    }
 }
 
 fn platform_label(platform: &BuildPlatform) -> &'static str {
@@ -1013,11 +826,6 @@ pub(crate) struct ArtifactDownloadArgs {
     json: bool,
 }
 
-fn short_sha(sha: Option<&str>) -> String {
-    sha.map(|sha| sha.chars().take(8).collect())
-        .unwrap_or_default()
-}
-
 pub(crate) async fn handle_build_list(args: BuildListArgs) -> anyhow::Result<()> {
     let api = Api::connect(&args.connection)?;
     let mut query: Vec<(&str, String)> = vec![("limit", args.limit.to_string())];
@@ -1105,82 +913,6 @@ pub(crate) async fn handle_build_list(args: BuildListArgs) -> anyhow::Result<()>
     Ok(())
 }
 
-pub(crate) async fn handle_build_show(args: BuildIdArgs) -> anyhow::Result<()> {
-    let api = Api::connect(&args.connection)?;
-    let path = api.url_with(&["v1", "builds", args.build_id.trim()])?;
-    let detail: BuildDetailResponse = api.send(api.client.get(path), "build lookup").await?;
-    if args.json {
-        return print_json(&detail);
-    }
-    print!("{}", render_build(&detail));
-    Ok(())
-}
-
-fn render_build(detail: &BuildDetailResponse) -> String {
-    let build = &detail.build;
-    let mut out = format!("{}\n", watch_line(build));
-    let mut field = |label: &str, value: Option<String>| {
-        if let Some(value) = value.filter(|value| !value.is_empty()) {
-            out.push_str(&format!("  {label:<9} {value}\n"));
-        }
-    };
-    let context = build.context.as_ref();
-    field("ID", Some(build.id.clone()));
-    field("App", context.and_then(|c| c.project_name.clone()));
-    field("Pipeline", context.and_then(|c| c.pipeline_name.clone()));
-    field("Workflow", build.workflow.clone());
-    field("Branch", build.branch.clone());
-    field(
-        "Commit",
-        build
-            .commit_sha
-            .as_deref()
-            .map(|sha| match &build.commit_title {
-                Some(title) => format!("{} {title}", short_sha(Some(sha))),
-                None => short_sha(Some(sha)),
-            }),
-    );
-    field(
-        "Version",
-        build
-            .version_name
-            .as_deref()
-            .map(|name| match build.version_code {
-                Some(code) => format!("{name} ({code})"),
-                None => name.to_string(),
-            }),
-    );
-    field("Started by", build.trigger_actor.clone());
-    field("Runner", context.and_then(|c| c.runner_name.clone()));
-    field("Created", Some(ago(build.created_at)));
-    if let Some(steps) = build
-        .step_results
-        .as_ref()
-        .filter(|steps| !steps.is_empty())
-    {
-        out.push_str("\nSteps:\n");
-        for step in steps {
-            let seconds = step.duration_ms / 1000;
-            let code = step
-                .exit_code
-                .filter(|code| *code != 0)
-                .map(|code| format!(" (exit {code})"))
-                .unwrap_or_default();
-            out.push_str(&format!(
-                "  {:<9} {}  {seconds}s{code}\n",
-                step.status, step.name
-            ));
-        }
-    }
-    if build.status == "failed" {
-        out.push_str(&format!(
-            "\nRun `oore build why {}` to see why.\n",
-            build.id
-        ));
-    }
-    out
-}
-
 pub(crate) async fn handle_build_cancel(args: BuildIdArgs) -> anyhow::Result<()> {
     let api = Api::connect(&args.connection)?;
     let path = api.url_with(&["v1", "builds", args.build_id.trim(), "cancel"])?;
@@ -1188,7 +920,7 @@ pub(crate) async fn handle_build_cancel(args: BuildIdArgs) -> anyhow::Result<()>
     if args.json {
         return print_json(&response.build);
     }
-    println!("{}", watch_line(&response.build));
+    println!("{}", headline(&response.build));
     Ok(())
 }
 
@@ -1437,58 +1169,6 @@ mod tests {
         let ok = text.find("✓ App Store: API key works").unwrap();
         assert!(blocking < ok);
         assert!(text.contains("Fix it: https://appstoreconnect.apple.com/apps/1"));
-    }
-
-    fn watched(status: &str, outcome: Option<BuildReleaseOutcome>) -> Build {
-        let mut build: Build = serde_json::from_value(serde_json::json!({
-            "id": "b1",
-            "project_id": "p1",
-            "pipeline_id": "pl1",
-            "build_number": 12,
-            "status": status,
-            "trigger_type": "manual",
-            "queued_at": 0,
-            "created_at": 0,
-            "updated_at": 0,
-            "config_snapshot": {},
-        }))
-        .unwrap();
-        build.release_outcome = outcome;
-        build
-    }
-
-    #[test]
-    fn watch_follows_the_build_then_the_store_when_asked() {
-        use BuildReleaseOutcome::*;
-        let running = watched("running", None);
-        assert_eq!(watch_line(&running), "Build #12 running");
-        assert!(!watch_done(&running, false));
-
-        let in_review = watched("succeeded", Some(InReview));
-        assert_eq!(
-            watch_line(&in_review),
-            "Build #12 succeeded, in store review"
-        );
-        assert!(watch_done(&in_review, false));
-        assert!(!watch_done(&in_review, true));
-        assert_eq!(watch_exit_code(&in_review, false), 0);
-
-        let live = watched("succeeded", Some(Live));
-        assert!(watch_done(&live, true));
-        assert_eq!(watch_exit_code(&live, true), 0);
-
-        let rejected = watched("succeeded", Some(Rejected));
-        assert!(watch_done(&rejected, true));
-        assert_eq!(watch_exit_code(&rejected, true), 3);
-        assert_eq!(watch_exit_code(&rejected, false), 0);
-
-        let timed_out = watched("timed_out", None);
-        assert_eq!(watch_line(&timed_out), "Build #12 timed out");
-        assert!(watch_done(&timed_out, true));
-        assert_eq!(watch_exit_code(&timed_out, true), 1);
-
-        // A build with no store release has nothing to wait for.
-        assert!(watch_done(&watched("succeeded", None), true));
     }
 
     fn run_args(argv: &[&str]) -> BuildRunArgs {

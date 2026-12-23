@@ -16,6 +16,7 @@ dirs.workspace = true
 hex.workspace = true
 humantime.workspace = true
 oore-contract = { path = "../oore-contract" }
+oore-ops = { path = "../oore-ops" }
 oore-cli-ui = { path = "../oore-cli-ui" }
 oore-runner = { path = "../oore-runner" }
 rand.workspace = true

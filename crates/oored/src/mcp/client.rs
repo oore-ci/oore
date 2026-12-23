@@ -7,7 +7,6 @@
 //! included, and cannot drift from them.
 
 use std::net::SocketAddr;
-use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
@@ -113,7 +112,7 @@ impl ApiClient {
         self.send(Method::PUT, path, Some(body), None).await
     }
 
-    async fn send(
+    pub(super) async fn send(
         &self,
         method: Method,
         path: &str,
@@ -216,10 +215,6 @@ fn default_code(status: StatusCode) -> &'static str {
         _ => "request_failed",
     }
 }
-
-/// How long a tool may wait in one call before it answers. Clients give
-/// up on a tool call after about a minute.
-pub const MAX_WAIT: Duration = Duration::from_secs(50);
 
 /// The approval request in a 202 answer, when the call was held for a
 /// person's approval ("ask a person first"). Other 202 answers, such as an
