@@ -461,18 +461,48 @@ pub async fn open_latest_link(
 
 // ── Share links ─────────────────────────────────────────────────
 
-/// A person opening a link in a browser on an iPhone or iPad. The system's
-/// own installer and command line tools ask for the file, not for a page.
-fn opens_on_iphone(headers: &HeaderMap) -> bool {
-    let has = |name: header::HeaderName, what: &[&str]| {
-        headers
-            .get(name)
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| what.iter().any(|each| value.contains(each)))
-    };
-    has(header::ACCEPT, &["text/html"])
-        && has(header::USER_AGENT, &["Mozilla/"])
-        && has(header::USER_AGENT, &["iPhone", "iPad", "iPod"])
+/// The browser a person opens a link with on an iPhone or iPad.
+#[derive(Debug, PartialEq, Eq)]
+enum IphoneBrowser {
+    /// Safari, Chrome and other full browsers, which hand installs to iOS.
+    Full,
+    /// A browser inside another app, which may swallow the install prompt.
+    Embedded,
+}
+
+/// Tells browsers apart the way the web app does. The system's own installer
+/// and command line tools ask for the file, not for a page, and get `None`.
+fn iphone_browser(headers: &HeaderMap) -> Option<IphoneBrowser> {
+    let text = |name| headers.get(name).and_then(|value| value.to_str().ok());
+    let agent = text(header::USER_AGENT)?;
+    let person = text(header::ACCEPT)?.contains("text/html")
+        && agent.contains("Mozilla/")
+        && ["iPhone", "iPad", "iPod"]
+            .iter()
+            .any(|it| agent.contains(it));
+    if !person {
+        return None;
+    }
+    const APPS: [&str; 8] = [
+        "FBAN",
+        "FBAV",
+        "FB_IAB",
+        "Instagram",
+        "GSA",
+        "Line",
+        "MicroMessenger",
+        "Snapchat",
+    ];
+    // Full browsers carry a Safari token; a bare embedded one drops it.
+    let embedded = !agent.contains("Safari/")
+        || agent
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .any(|word| APPS.contains(&word));
+    Some(if embedded {
+        IphoneBrowser::Embedded
+    } else {
+        IphoneBrowser::Full
+    })
 }
 
 /// `GET /install/artifact/{token}` — the file behind a download token. An
@@ -483,24 +513,36 @@ pub async fn open_artifact_link(
     Path(token): Path<String>,
     headers: HeaderMap,
 ) -> Result<Response, ApiFailure> {
-    if opens_on_iphone(&headers)
+    if let Some(browser) = iphone_browser(&headers)
         && let Ok(Some(share)) = validate_download_token(&state.db, &token).await
         && share.purpose == "share_link"
         && share.artifact_type == "ipa"
         && let Ok(link) = crate::artifact_install::install_link_for_share(&state, &share).await
-        // A one-time link that someone else just used is refused below.
-        && (!share.single_use || claim_single_use_token(&state.db, &share.token_hash).await)
     {
-        let detail = if share.single_use {
-            "This link works once. Install the app before you close this page."
-        } else {
-            "Select Install, then confirm on your iPhone."
-        };
-        return Ok(install_page(
-            &share.artifact_name,
-            detail,
-            Some((&link.install_url, "Install on this iPhone")),
-        ));
+        let embedded = browser == IphoneBrowser::Embedded;
+        if share.single_use && embedded {
+            // Its one use must not be lost to a browser that cannot install.
+            return Ok(install_page(
+                &share.artifact_name,
+                "This link works once. Open it in Safari or Chrome to install the app.",
+                None,
+            ));
+        }
+        // A one-time link that someone else just used is refused below.
+        if !share.single_use || claim_single_use_token(&state.db, &share.token_hash).await {
+            let detail = if share.single_use {
+                "This link works once. Install the app on a registered iPhone before you close this page."
+            } else if embedded {
+                "If the iOS install prompt does not appear, open this link in Safari or Chrome."
+            } else {
+                "Use a registered iPhone, then confirm the iOS install prompt."
+            };
+            return Ok(install_page(
+                &share.artifact_name,
+                detail,
+                Some((&link.install_url, "Install")),
+            ));
+        }
     }
     download_via_scoped_token(State(state), Path(token)).await
 }
@@ -1205,7 +1247,10 @@ mod tests {
         (base, pool, dir)
     }
 
-    const IPHONE: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X)";
+    const IPHONE: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) \
+         AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Mobile/15E148 Safari/604.1";
+    const EMBEDDED: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) \
+         AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148";
     const PAGE: &str = "text/html,application/xhtml+xml,*/*;q=0.8";
 
     /// Opens a link without following redirects.
@@ -1286,6 +1331,26 @@ mod tests {
         assert_eq!(open(&url, IPHONE, PAGE).await.status(), 200);
         assert_eq!(open(&url, IPHONE, PAGE).await.status(), 401);
         assert_eq!(open(&url, "curl/8", "*/*").await.status(), 401);
+    }
+
+    #[tokio::test]
+    async fn a_browser_inside_another_app_points_to_safari() {
+        let (base, pool, _dir) = daemon_with_files().await;
+        let share = token(&pool, "ipa", 600, false, "share_link").await;
+        let url = format!("{base}/install/artifact/{share}");
+        for agent in [EMBEDDED.to_string(), format!("{IPHONE} GSA/350.0")] {
+            let html = open(&url, &agent, PAGE).await.text().await.unwrap();
+            assert!(html.contains("open this link in Safari") && html.contains("itms-services"));
+        }
+        let html = open(&url, IPHONE, PAGE).await.text().await.unwrap();
+        assert!(!html.contains("Safari"));
+
+        // There it does not use up a one-time link.
+        let once = token(&pool, "ipa", 600, true, "share_link").await;
+        let url = format!("{base}/install/artifact/{once}");
+        let html = open(&url, EMBEDDED, PAGE).await.text().await.unwrap();
+        assert!(html.contains("Open it in Safari") && !html.contains("itms-services"));
+        assert_eq!(open(&url, IPHONE, PAGE).await.status(), 200);
     }
 
     #[tokio::test]
