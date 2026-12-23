@@ -164,14 +164,12 @@ pub(crate) use crate::cli_contract::print_json;
 
 /// `2026-11-16 20:44 UTC`, or `-` for none.
 pub(crate) fn format_time(unix: Option<i64>) -> String {
-    unix.and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0))
-        .map(|time| time.format("%Y-%m-%d %H:%M UTC").to_string())
-        .unwrap_or_else(|| "-".to_string())
+    unix.map_or_else(|| "-".to_string(), oore_ops::text::time)
 }
 
 /// Prints rows as aligned columns under a header.
 pub(crate) fn print_table(header: &[&str], rows: &[Vec<String>]) {
-    print!("{}", crate::project_commands::render_table(header, rows));
+    print!("{}", oore_ops::text::render_table(header, rows));
 }
 
 /// Where a secret value comes from. Never from a command-line argument, so

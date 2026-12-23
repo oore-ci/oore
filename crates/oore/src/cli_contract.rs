@@ -8,24 +8,7 @@ use std::sync::OnceLock;
 
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 
-/// Exit codes shared by every command. `reference/cli/exit-codes` documents
-/// them; keep the two in step.
-pub(crate) mod exit {
-    /// The command did what was asked.
-    pub(crate) const OK: u8 = 0;
-    /// The command failed, or the build it followed did not succeed.
-    pub(crate) const FAILED: u8 = 1;
-    /// Blocked until a person acts: readiness blocked, waiting for approval.
-    pub(crate) const BLOCKED: u8 = 2;
-    /// The store blocked, rejected or failed the release.
-    pub(crate) const STORE_REFUSED: u8 = 3;
-    /// Not signed in, or not allowed (HTTP 401 or 403).
-    pub(crate) const NOT_ALLOWED: u8 = 4;
-    /// The thing named does not exist (HTTP 404).
-    pub(crate) const NOT_FOUND: u8 = 5;
-    /// The command line was wrong. Clap's own default, 2, means "blocked" here.
-    pub(crate) const USAGE: u8 = 64;
-}
+pub(crate) use oore_ops::exit;
 
 /// The exit code table as `--help` prints it.
 pub(crate) const EXIT_CODES_HELP: &str = "\
@@ -75,10 +58,6 @@ impl CliError {
             quiet: true,
             ..Self::new(exit, code, message)
         }
-    }
-
-    pub(crate) fn not_found(message: impl Into<String>) -> Self {
-        Self::new(exit::NOT_FOUND, "not_found", message)
     }
 
     pub(crate) fn usage(message: impl Into<String>) -> Self {
@@ -389,7 +368,8 @@ mod tests {
     #[test]
     fn failures_keep_their_exit_code_through_context() {
         use anyhow::Context;
-        let error: anyhow::Result<()> = Err(CliError::not_found("no app named coin").into());
+        let error: anyhow::Result<()> =
+            Err(CliError::new(exit::NOT_FOUND, "not_found", "no app named coin").into());
         let error = error.context("resolving --project").unwrap_err();
         let failure = describe_failure(&error);
         assert_eq!(failure.exit, exit::NOT_FOUND);

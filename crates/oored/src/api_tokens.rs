@@ -944,7 +944,7 @@ mod tests {
         let old = &list["tokens"][0];
         assert_eq!(
             old["abilities"],
-            json!(["read", "build", "release_operate", "manage"])
+            json!(["read", "read_admin", "build", "release_operate", "manage"])
         );
         assert_eq!(old["abilities_chosen"], json!(false));
         // A developer token of an admin is capped at developer, as before.

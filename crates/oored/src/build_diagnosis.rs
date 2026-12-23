@@ -8,6 +8,7 @@ use std::sync::Arc;
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use oore_contract::{BuildDiagnosis, BuildDiagnosisStep, BuildDiagnosisTest, StepResult};
+use oore_ops::logs::StepMarker;
 use serde::Deserialize;
 use sqlx::{Row, SqlitePool};
 
@@ -52,6 +53,18 @@ const STAGE_LABELS: &[(&str, &str)] = &[
 ];
 
 /// `pre_build-1` as (`pre_build`, `1`).
+/// A step marker as words, such as "== step started: Build Android".
+fn in_words(marker: &StepMarker) -> String {
+    let Some(status) = &marker.status else {
+        return format!("== step started: {}", marker.name);
+    };
+    let words = format!("== step ended: {}, {status}", marker.name);
+    match marker.exit_code {
+        Some(code) => format!("{words}, exit code {code}"),
+        None => words,
+    }
+}
+
 fn numbered_step(name: &str) -> Option<(&str, &str)> {
     let (stage, index) = name.rsplit_once('-')?;
     (STAGE_LABELS.iter().any(|(known, _)| *known == stage)
@@ -184,8 +197,8 @@ pub(crate) async fn load_diagnosis(
     let skip = lines.len().saturating_sub(tail);
     let log_tail = lines[skip..]
         .iter()
-        .map(|line| match crate::mcp::logs::readable_marker(line) {
-            Some(words) => words,
+        .map(|line| match StepMarker::parse(line) {
+            Some(marker) => in_words(&marker),
             None => shortened(line, MAX_LINE_CHARS),
         })
         .collect();

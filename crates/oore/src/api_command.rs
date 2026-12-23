@@ -305,7 +305,7 @@ fn list_operations(args: &ApiArgs) -> anyhow::Result<()> {
         .collect();
     print!(
         "{}",
-        crate::project_commands::render_table(&["OPERATION", "METHOD", "PATH", "SUMMARY"], &rows)
+        oore_ops::text::render_table(&["OPERATION", "METHOD", "PATH", "SUMMARY"], &rows)
     );
     Ok(())
 }

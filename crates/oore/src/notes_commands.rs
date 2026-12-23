@@ -7,11 +7,13 @@ use std::path::PathBuf;
 use anyhow::Context;
 use clap::{Args, Subcommand};
 use oore_contract::{
-    ReleaseNotesDraftResponse, ReleaseNotesSource, UpdateVersionReleaseNotesRequest,
-    VersionReleaseNotes,
+    ReleaseNotesDraftResponse, ReleaseNotesLocale, ReleaseNotesSource, VersionReleaseNotes,
 };
+use oore_ops::Op as _;
+use oore_ops::notes::SetReleaseNotes;
 
 use crate::build_commands::{Api, ApiConnectionArgs};
+use crate::ops::OpArgs;
 
 #[derive(Debug, Args)]
 pub(crate) struct NotesArgs {
@@ -23,7 +25,7 @@ pub(crate) struct NotesArgs {
 pub(crate) enum NotesSubcommand {
     /// Print the release notes of an app version.
     Show(NotesShowArgs),
-    /// Write the release notes of an app version.
+    #[command(about = SetReleaseNotes::META.about)]
     Set(NotesSetArgs),
     /// Print notes drafted from the commits since the last released version.
     /// Nothing is saved.
@@ -33,9 +35,9 @@ pub(crate) enum NotesSubcommand {
 /// The app version whose notes to read or write.
 #[derive(Debug, Args)]
 pub(crate) struct VersionArgs {
-    /// Project the app belongs to.
-    #[arg(long)]
-    project: String,
+    /// App the version belongs to.
+    #[arg(long = "project", value_name = "PROJECT")]
+    app: String,
 
     /// App version, as in pubspec.yaml without the +build number, such as 2.5.1.
     #[arg(long = "version", value_name = "VERSION")]
@@ -90,7 +92,7 @@ fn notes_url(api: &Api, version: &VersionArgs) -> anyhow::Result<url::Url> {
         .extend([
             "v1",
             "projects",
-            version.project.trim(),
+            version.app.trim(),
             "release-notes",
             version.version_name.trim(),
         ]);
@@ -139,7 +141,8 @@ fn read_text(path: &PathBuf) -> anyhow::Result<String> {
     std::fs::read_to_string(path).with_context(|| format!("failed to read {}", path.display()))
 }
 
-fn update_request(args: &NotesSetArgs) -> anyhow::Result<UpdateVersionReleaseNotesRequest> {
+/// The operation, with the files read.
+fn set_notes(args: &NotesSetArgs) -> anyhow::Result<SetReleaseNotes> {
     let text = match (&args.text, &args.file) {
         (Some(text), _) => text.clone(),
         (None, Some(path)) => read_text(path)?,
@@ -152,13 +155,16 @@ fn update_request(args: &NotesSetArgs) -> anyhow::Result<UpdateVersionReleaseNot
             let (locale, path) = entry
                 .split_once('=')
                 .with_context(|| format!("--locale {entry}: use LOCALE=PATH"))?;
-            Ok(oore_contract::ReleaseNotesLocale {
+            Ok(ReleaseNotesLocale {
                 locale: locale.trim().to_string(),
                 text: read_text(&PathBuf::from(path.trim()))?.trim().to_string(),
             })
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
-    Ok(UpdateVersionReleaseNotesRequest {
+    let id = |value: &str| value.parse().map_err(crate::cli_contract::CliError::usage);
+    Ok(SetReleaseNotes {
+        app: id(&args.version.app)?,
+        version_name: id(&args.version.version_name)?,
         text: text.trim().to_string(),
         locales,
     })
@@ -181,24 +187,13 @@ pub(crate) async fn handle_notes(args: NotesArgs) -> anyhow::Result<()> {
             }
         }
         NotesSubcommand::Set(args) => {
-            let request = update_request(&args)?;
-            let api = Api::connect(&args.connection)?;
-            let notes: VersionReleaseNotes = api
-                .send(
-                    api.client
-                        .put(notes_url(&api, &args.version)?)
-                        .json(&request),
-                    "release notes update",
-                )
-                .await?;
-            if args.json {
-                println!("{}", serde_json::to_string_pretty(&notes)?);
-            } else {
-                println!(
-                    "Saved the release notes for {}. Every build of it, and its next store upload or promotion, uses them.",
-                    notes.version_name
-                );
-            }
+            let op = set_notes(&args)?;
+            return crate::ops::run(OpArgs {
+                op,
+                connection: args.connection,
+                json: args.json,
+            })
+            .await;
         }
         NotesSubcommand::Draft(args) => {
             let api = Api::connect(&args.connection)?;
@@ -263,7 +258,7 @@ mod tests {
         std::fs::write(&german, "  Schneller\n").unwrap();
         let args = NotesSetArgs {
             version: VersionArgs {
-                project: "p".into(),
+                app: "p".into(),
                 version_name: "2.5.1".into(),
             },
             text: Some(" Faster sync \n".into()),
@@ -272,7 +267,7 @@ mod tests {
             connection: ApiConnectionArgs::default(),
             json: false,
         };
-        let request = update_request(&args).unwrap();
+        let request = set_notes(&args).unwrap();
         assert_eq!(request.text, "Faster sync");
         assert_eq!(request.locales[0].locale, "de-DE");
         assert_eq!(request.locales[0].text, "Schneller");
@@ -282,6 +277,6 @@ mod tests {
             locales: vec!["de-DE".into()],
             ..args
         };
-        assert!(update_request(&missing).is_err());
+        assert!(set_notes(&missing).is_err());
     }
 }

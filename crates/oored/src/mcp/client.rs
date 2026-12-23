@@ -7,7 +7,6 @@
 //! included, and cannot drift from them.
 
 use std::net::SocketAddr;
-use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
@@ -45,9 +44,6 @@ pub struct ApiFailure {
     pub code: String,
     pub message: String,
     pub hint: Option<String>,
-    /// Whether the body was an Oore API error. A bare 404 without one means
-    /// the route does not exist on this daemon.
-    pub from_api: bool,
     /// The call waits for a person: the API answered 202 with this
     /// approval request ("ask a person first").
     pub approval: Option<Value>,
@@ -60,15 +56,8 @@ impl ApiFailure {
             code: "mcp_internal".to_string(),
             message: message.into(),
             hint: None,
-            from_api: false,
             approval: None,
         }
-    }
-
-    /// The route is missing on this daemon, as opposed to the API answering
-    /// that the thing asked for does not exist.
-    pub fn route_missing(&self) -> bool {
-        !self.from_api && matches!(self.status.as_u16(), 404 | 405)
     }
 }
 
@@ -106,24 +95,7 @@ impl ApiClient {
         self.send(Method::GET, path, None, None).await
     }
 
-    pub async fn post(&self, path: &str, body: Option<Value>) -> Result<Value, ApiFailure> {
-        self.send(Method::POST, path, body, None).await
-    }
-
-    pub async fn post_idempotent(
-        &self,
-        path: &str,
-        body: Option<Value>,
-        idempotency_key: Option<&str>,
-    ) -> Result<Value, ApiFailure> {
-        self.send(Method::POST, path, body, idempotency_key).await
-    }
-
-    pub async fn put(&self, path: &str, body: Value) -> Result<Value, ApiFailure> {
-        self.send(Method::PUT, path, Some(body), None).await
-    }
-
-    async fn send(
+    pub(super) async fn send(
         &self,
         method: Method,
         path: &str,
@@ -140,7 +112,6 @@ impl ApiClient {
                     code: "invalid_idempotency_key".to_string(),
                     message: "idempotency_key must be printable ASCII".to_string(),
                     hint: None,
-                    from_api: false,
                     approval: None,
                 })?;
                 headers.insert(HeaderName::from_static("idempotency-key"), value);
@@ -181,7 +152,6 @@ impl ApiClient {
                 code: "approval_required".to_string(),
                 message: "Waiting for a person to approve this call".to_string(),
                 hint: None,
-                from_api: true,
                 approval: Some(body),
             });
         }
@@ -202,11 +172,9 @@ impl ApiClient {
                 .and_then(Value::as_str)
                 .map(str::to_string)
         };
-        let code = field("code");
         Err(ApiFailure {
             status,
-            from_api: code.is_some(),
-            code: code.unwrap_or_else(|| default_code(status).to_string()),
+            code: field("code").unwrap_or_else(|| default_code(status).to_string()),
             message: field("error").unwrap_or_else(|| {
                 status
                     .canonical_reason()
@@ -230,10 +198,6 @@ fn default_code(status: StatusCode) -> &'static str {
         _ => "request_failed",
     }
 }
-
-/// How long a tool may wait in one call before it answers. Clients give
-/// up on a tool call after about a minute.
-pub const MAX_WAIT: Duration = Duration::from_secs(50);
 
 /// The approval request in a 202 answer, when the call was held for a
 /// person's approval ("ask a person first"). Other 202 answers, such as an

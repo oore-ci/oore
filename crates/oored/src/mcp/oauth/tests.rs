@@ -252,8 +252,8 @@ impl Daemon {
         request.send().await.unwrap()
     }
 
-    /// Calls one MCP tool and returns its JSON-RPC result.
-    async fn mcp_call(&self, token: &str, tool: &str, arguments: Value) -> Value {
+    /// Calls one MCP tool.
+    async fn mcp_send(&self, token: &str, tool: &str, arguments: Value) -> reqwest::Response {
         let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
             "name": tool,
             "arguments": arguments,
@@ -263,8 +263,7 @@ impl Daemon {
                 "io.modelcontextprotocol/clientCapabilities": {},
             },
         }});
-        let response = self
-            .client
+        self.client
             .post(format!("{}/mcp", self.base))
             .header("accept", "application/json, text/event-stream")
             .header("mcp-protocol-version", "2026-07-28")
@@ -274,7 +273,12 @@ impl Daemon {
             .json(&body)
             .send()
             .await
-            .unwrap();
+            .unwrap()
+    }
+
+    /// Calls one MCP tool and returns its JSON-RPC result.
+    async fn mcp_call(&self, token: &str, tool: &str, arguments: Value) -> Value {
+        let response = self.mcp_send(token, tool, arguments).await;
         let status = response.status();
         let text = response.text().await.unwrap();
         assert!(status.is_success(), "{status}: {text}");
@@ -356,11 +360,17 @@ async fn metadata_documents_and_the_401_challenge() {
     assert!(asm.get("registration_endpoint").is_none());
 
     // No token, or a bad one: 401 naming the metadata.
-    let expected = format!(
-        "Bearer realm=\"oore\", resource_metadata=\"{}/.well-known/oauth-protected-resource/mcp\"",
+    let sign_in = format!(
+        "resource_metadata=\"{}/.well-known/oauth-protected-resource/mcp\", scope=\"read build\"",
         d.base
     );
-    for token in [None, Some("oore_not-a-token")] {
+    for (token, expected) in [
+        (None, format!("Bearer realm=\"oore\", {sign_in}")),
+        (
+            Some("oore_not-a-token"),
+            format!("Bearer realm=\"oore\", error=\"invalid_token\", {sign_in}"),
+        ),
+    ] {
         let response = d.mcp_tools(token).await;
         assert_eq!(response.status().as_u16(), 401);
         assert_eq!(
@@ -580,6 +590,62 @@ async fn unknown_clients_and_redirects_get_an_error_page_never_a_redirect() {
         .await
         .unwrap();
     assert_eq!(count, 0);
+}
+
+#[tokio::test]
+async fn an_app_on_this_computer_may_use_any_port() {
+    let d = daemon_with(json!({
+        "client_name": "Local agent",
+        "redirect_uris": ["http://localhost/callback", "http://127.0.0.1/callback", "https://chat.example.com/callback"],
+        "token_endpoint_auth_method": "none",
+    }))
+    .await;
+    for (uri, status) in [
+        ("http://localhost/callback", 302),
+        ("http://localhost:53211/callback", 302),
+        ("http://127.0.0.1:53211/callback", 302),
+        ("http://localhost:53211/other", 400),
+        ("http://localhost:53211/callback?x=1", 400),
+        ("http://user@localhost:53211/callback", 400),
+        ("https://localhost:53211/callback", 400),
+        ("http://localhost.evil.example:53211/callback", 400),
+    ] {
+        let response = d.authorize(&[("redirect_uri", Some(uri))]).await;
+        assert_eq!(response.status().as_u16(), status, "{uri}");
+    }
+    // Only on this computer: anywhere else the port must match.
+    let elsewhere = "https://chat.example.com:8443/callback";
+    let response = d.authorize(&[("redirect_uri", Some(elsewhere))]).await;
+    assert_eq!(response.status().as_u16(), 400);
+}
+
+#[tokio::test]
+async fn sign_in_is_not_offered_over_plain_http() {
+    let d = daemon().await;
+    let get = |path: &str| {
+        d.client
+            .get(format!("{}{path}", d.base))
+            .header("host", "ci.example.com")
+            .send()
+    };
+    for path in [
+        "/.well-known/oauth-protected-resource/mcp",
+        "/.well-known/oauth-authorization-server",
+    ] {
+        assert_eq!(get(path).await.unwrap().status().as_u16(), 404, "{path}");
+    }
+    let response = d
+        .client
+        .post(d.resource())
+        .header("host", "ci.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 401);
+    assert_eq!(
+        response.headers()["www-authenticate"],
+        "Bearer realm=\"oore\""
+    );
 }
 
 #[tokio::test]
@@ -874,4 +940,41 @@ fn pkce_is_checked_exactly() {
     // Too short to be a verifier, even if it hashed right.
     let short = "abc";
     assert!(!super::pkce_matches(short, &challenge(short)));
+}
+
+#[tokio::test]
+async fn an_app_without_admin_data_is_told_which_scope_to_ask_for() {
+    let d = daemon().await;
+    let connect = |abilities: Value| {
+        let d = &d;
+        async move {
+            let request = d.start().await;
+            let (status, decision) = d.approve(&request, json!({"abilities": abilities})).await;
+            assert_eq!(status, 200, "{decision}");
+            let code = param(decision["redirect_to"].as_str().unwrap(), "code").unwrap();
+            let (status, token) = d.redeem(&code, VERIFIER).await;
+            assert_eq!(status, 200, "{token}");
+            token["access_token"].as_str().unwrap().to_string()
+        }
+    };
+    let users = json!({"operation": "list_users"});
+    let reading = connect(json!(["read"])).await;
+    let refused = d.mcp_send(&reading, "read_data", users.clone()).await;
+    assert_eq!(refused.status().as_u16(), 403);
+    let challenge = refused.headers()["www-authenticate"].to_str().unwrap();
+    assert!(
+        challenge.contains("error=\"insufficient_scope\""),
+        "{challenge}"
+    );
+    assert!(
+        challenge.contains("scope=\"read read_admin\""),
+        "{challenge}"
+    );
+    // The body is still the tool's answer.
+    let body: Value = refused.json().await.unwrap();
+    assert_eq!(body["result"]["isError"], true);
+
+    let admin = connect(json!(["read", "read_admin"])).await;
+    let answer = d.mcp_call(&admin, "read_data", users).await;
+    assert!(answer["structuredContent"]["data"]["users"].is_array());
 }
