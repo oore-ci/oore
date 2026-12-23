@@ -46,6 +46,7 @@ fn check_object(schema: &Value, value: &Map<String, Value>, at: &str) -> Result<
         .unwrap_or(&none);
     for (key, item) in value {
         match properties.get(key) {
+            None if schema.get("additionalProperties") == Some(&Value::Bool(true)) => {}
             // Clients send null for an optional argument they leave out.
             Some(_) if item.is_null() => {}
             Some(property) => check_value(property, item, &name(key))?,

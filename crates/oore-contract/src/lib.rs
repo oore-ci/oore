@@ -8555,6 +8555,9 @@ pub struct PromotionDecisionRequest {
 pub enum TokenAbility {
     /// Read apps, pipelines, builds, logs, artifacts and releases.
     Read,
+    /// Read people, settings, API tokens, names of secrets and the audit log
+    /// over MCP. The API itself goes by the token's role.
+    ReadAdmin,
     /// Start, cancel, re-run and retry builds, set release notes and send
     /// builds to testers.
     Build,
@@ -8569,6 +8572,7 @@ pub enum TokenAbility {
 
 impl_string_enum!(TokenAbility, as_str, {
     Read => "read",
+    ReadAdmin => "read_admin",
     Build => "build",
     ReleaseOperate => "release_operate",
     ReleaseManage => "release_manage",
@@ -8576,8 +8580,9 @@ impl_string_enum!(TokenAbility, as_str, {
 });
 
 impl TokenAbility {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Read,
+        Self::ReadAdmin,
         Self::Build,
         Self::ReleaseOperate,
         Self::ReleaseManage,
@@ -8588,7 +8593,13 @@ impl TokenAbility {
     pub fn implied_by_role(role: &str) -> Vec<Self> {
         match role {
             "owner" | "admin" => Self::ALL.to_vec(),
-            "developer" => vec![Self::Read, Self::Build, Self::ReleaseOperate, Self::Manage],
+            "developer" => vec![
+                Self::Read,
+                Self::ReadAdmin,
+                Self::Build,
+                Self::ReleaseOperate,
+                Self::Manage,
+            ],
             _ => vec![Self::Read],
         }
     }
@@ -8603,7 +8614,7 @@ impl std::str::FromStr for TokenAbility {
             .find(|ability| ability.as_str() == value)
             .ok_or_else(|| {
                 format!(
-                    "unknown ability '{value}'; use read, build, release_operate, release_manage or manage"
+                    "unknown ability '{value}'; use read, read_admin, build, release_operate, release_manage or manage"
                 )
             })
     }

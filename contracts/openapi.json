@@ -32668,6 +32668,7 @@
         "description": "What an API token may do, on top of its role. A token may do the least\nof its creator's own rights, its role, its abilities and its app list.",
         "enum": [
           "read",
+          "read_admin",
           "build",
           "release_operate",
           "release_manage",

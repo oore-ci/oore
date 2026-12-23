@@ -481,10 +481,14 @@ async fn a_call_that_waits_for_a_person_says_so() {
 
 /// Makes an API token as `session` with the given abilities.
 async fn token_with(d: &Daemon, session: &str, abilities: Value) -> String {
+    token_with_role(d, session, "developer", abilities).await
+}
+
+async fn token_with_role(d: &Daemon, session: &str, role: &str, abilities: Value) -> String {
     let response = reqwest::Client::new()
         .post(format!("{}/v1/api-tokens", d.base))
         .bearer_auth(session)
-        .json(&json!({"name": "agent", "role": "developer", "abilities": abilities}))
+        .json(&json!({"name": "agent", "role": role, "abilities": abilities}))
         .send()
         .await
         .unwrap();
@@ -639,4 +643,91 @@ fn an_approval_request_is_reported_as_waiting() {
     assert!(super::tools::waiting_for_approval_for_tests(202, &release).is_none());
     // Only a 202 is a wait.
     assert!(super::tools::waiting_for_approval_for_tests(200, &pending).is_none());
+}
+
+#[tokio::test]
+async fn other_data_is_found_and_read_as_the_caller() {
+    let d = daemon().await;
+    enable(&d.pool).await;
+    let found = call(&d, &d.dev, "find_data", json!({"question": "app members"})).await;
+    let first = &found["structuredContent"]["found"][0];
+    assert_eq!(first["operation"], "list_project_members");
+    assert_eq!(first["required"], json!(["project_id"]));
+
+    let read = |token: String, arguments: Value| {
+        let d = &d;
+        async move { call(d, &token, "read_data", arguments).await }
+    };
+    let members = json!({"operation": "list_project_members", "parameters": {"project_id": "p1"}});
+    let answer = read(d.dev.clone(), members.clone()).await;
+    assert_eq!(
+        answer["structuredContent"]["data"]["members"][1]["user_id"],
+        "qa"
+    );
+    let part = json!({"operation": "list_project_members", "parameters": {"project_id": "p1"}, "path": "members.0.user_id"});
+    let answer = read(d.dev.clone(), part).await;
+    assert_eq!(answer["structuredContent"]["data"], "dev");
+
+    // The API's own checks still decide.
+    let refused = read(d.outsider.clone(), members).await;
+    assert_eq!(refused["isError"], true);
+
+    for (arguments, expected) in [
+        (
+            json!({"operation": "list_project_members"}),
+            "project_id is required",
+        ),
+        (
+            json!({"operation": "list_project_members", "parameters": {"project_id": "p1", "nope": 1}}),
+            "There is no argument nope",
+        ),
+        (json!({"operation": "list_builds"}), "Call list_builds"),
+        (
+            json!({"operation": "list_latest_install_links"}),
+            "links anyone can install from",
+        ),
+        (
+            json!({"operation": "create_api_token"}),
+            "no readable operation",
+        ),
+    ] {
+        let refused = read(d.dev.clone(), arguments).await;
+        let text = refused["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains(expected), "{text}");
+        assert_eq!(refused["isError"], true);
+    }
+}
+
+#[tokio::test]
+async fn admin_data_needs_its_own_ability() {
+    let d = daemon().await;
+    enable(&d.pool).await;
+    sqlx::query("UPDATE users SET role = 'admin' WHERE id = 'dev'")
+        .execute(&d.pool)
+        .await
+        .unwrap();
+    let users = json!({"operation": "list_users"});
+    // A sign-in session and a token without the ability are refused, even
+    // though the person is an admin.
+    let reading = token_with_role(&d, &d.dev, "admin", json!(["read"])).await;
+    for token in [&d.dev, &reading] {
+        let refused = call(&d, token, "read_data", users.clone()).await;
+        let text = refused["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("admin_read_not_allowed"), "{text}");
+        assert!(text.contains("read_admin"));
+    }
+    let admin = token_with_role(&d, &d.dev, "admin", json!(["read", "read_admin"])).await;
+    let answer = call(&d, &admin, "read_data", users.clone()).await;
+    assert!(
+        answer["structuredContent"]["data"]["users"].is_array(),
+        "{answer}"
+    );
+
+    // The role still limits: a developer's token cannot list users.
+    sqlx::query("UPDATE users SET role = 'developer' WHERE id = 'dev'")
+        .execute(&d.pool)
+        .await
+        .unwrap();
+    let refused = call(&d, &admin, "read_data", users).await;
+    assert_eq!(refused["isError"], true);
 }
