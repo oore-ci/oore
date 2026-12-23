@@ -20,9 +20,7 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::builds::{
-    RunnerResults, fetch_build_events, transition_build, transition_build_with_results,
-};
+use crate::builds::{BuildClaim, RunnerResults, fetch_build_events, transition_build_with_results};
 use crate::extractors::AuthUser;
 use crate::incidents::{self, IncidentInput};
 use crate::rbac::check_permission;
@@ -748,7 +746,7 @@ pub(crate) async fn release_runner_builds_except(
     reason: &str,
 ) -> sqlx::Result<Vec<String>> {
     let rows = sqlx::query(
-        "SELECT id, status FROM builds \
+        "SELECT id, status, runner_id, signing_token_hash FROM builds \
          WHERE runner_id = ?1 AND status IN ('assigned', 'running')",
     )
     .bind(runner_id)
@@ -767,7 +765,18 @@ pub(crate) async fn release_runner_builds_except(
         } else {
             BuildStatus::Queued
         };
-        match transition_build(pool, &build_id, target, Some("system"), Some(reason)).await {
+        let claim = BuildClaim::from_row(&row);
+        match transition_build_with_results(
+            pool,
+            &build_id,
+            Some(&claim),
+            target,
+            Some("system"),
+            Some(reason),
+            None,
+        )
+        .await
+        {
             Ok(_) => {
                 info!(build_id = %build_id, runner_id = %runner_id, to = %target, reason, "released build held by runner");
                 if target == BuildStatus::Failed {
@@ -961,15 +970,15 @@ pub async fn update_job_status(
     let pool = &state.db;
 
     // Verify build exists and belongs to this runner
-    let build_row = sqlx::query("SELECT runner_id FROM builds WHERE id = ?1")
+    let build_row = sqlx::query("SELECT runner_id, signing_token_hash FROM builds WHERE id = ?1")
         .bind(&job_id)
         .fetch_optional(pool)
         .await
         .map_err(map_store_error("Failed to fetch build"))?
         .ok_or_else(|| not_found("not_found", "Build not found"))?;
 
-    let build_runner_id: Option<String> = build_row.get("runner_id");
-    if build_runner_id.as_deref() != Some(&runner_id) {
+    let claim = BuildClaim::from_row(&build_row);
+    if !claim.is_held_by(&runner_id) {
         return Err(forbidden(
             "runner_mismatch",
             "This build is not assigned to your runner",
@@ -1021,6 +1030,7 @@ pub async fn update_job_status(
     let build = transition_build_with_results(
         pool,
         &job_id,
+        Some(&claim),
         target_status,
         Some(&actor_str),
         Some(reason),
@@ -1620,6 +1630,7 @@ fn checked_file_size_budgets(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::builds::transition_build;
 
     const GIB: u64 = 1024 * 1024 * 1024;
 
@@ -2349,6 +2360,7 @@ mod tests {
             transition_build_with_results(
                 &pool,
                 id,
+                None,
                 BuildStatus::Succeeded,
                 Some("runner:mac"),
                 None,
@@ -2415,6 +2427,79 @@ mod tests {
         );
     }
 
+    async fn claim_of(pool: &sqlx::SqlitePool, id: &str) -> BuildClaim {
+        let row = sqlx::query("SELECT runner_id, signing_token_hash FROM builds WHERE id = ?1")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        BuildClaim::from_row(&row)
+    }
+
+    async fn claim_b1(pool: &sqlx::SqlitePool, runner_id: &str, grant: &str) -> BuildClaim {
+        let actor = format!("runner:{runner_id}");
+        assert!(
+            claim_eligible_direct_runner_build(pool, "b1", runner_id, &actor, grant)
+                .await
+                .unwrap()
+        );
+        claim_of(pool, "b1").await
+    }
+
+    async fn report(
+        pool: &sqlx::SqlitePool,
+        claim: &BuildClaim,
+        status: BuildStatus,
+    ) -> Result<oore_contract::Build, ApiFailure> {
+        transition_build_with_results(pool, "b1", Some(claim), status, None, None, None).await
+    }
+
+    /// A runner repeats the report when it never got the answer to the first.
+    #[tokio::test]
+    async fn repeating_the_running_report_succeeds_without_a_second_event() {
+        let pool = pool().await;
+        insert_runner(&pool, "mac", "macos").await;
+        queue_build(&pool, "b1", 1, &[]).await;
+        let claim = claim_b1(&pool, "mac", "grant").await;
+
+        let first = report(&pool, &claim, BuildStatus::Running).await.unwrap();
+        let again = report(&pool, &claim, BuildStatus::Running).await.unwrap();
+
+        assert_eq!(again.status, "running");
+        assert_eq!(again.started_at, first.started_at);
+        let started: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM build_events WHERE build_id = 'b1' AND to_status = 'running'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(started, 1);
+        report(&pool, &claim, BuildStatus::Succeeded).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_late_change_cannot_touch_a_build_claimed_again() {
+        let pool = pool().await;
+        insert_runner(&pool, "mac", "macos").await;
+        insert_runner(&pool, "mini", "macos").await;
+        queue_build(&pool, "b1", 1, &[]).await;
+        let old = claim_b1(&pool, "mac", "grant-1").await;
+
+        for (runner_id, grant) in [("mini", "grant-2"), ("mac", "grant-3")] {
+            transition_build(&pool, "b1", BuildStatus::Queued, None, None)
+                .await
+                .unwrap();
+            let new = claim_b1(&pool, runner_id, grant).await;
+            // The old runner's report, and the lease monitor's requeue.
+            for late in [BuildStatus::Running, BuildStatus::Queued] {
+                let (status, _) = report(&pool, &old, late).await.unwrap_err();
+                assert_eq!(status, StatusCode::CONFLICT);
+            }
+            assert_eq!(claim_of(&pool, "b1").await, new);
+            assert_eq!(build_status(&pool, "b1").await.0, "assigned");
+        }
+    }
+
     #[tokio::test]
     async fn a_status_change_rolls_back_when_its_event_cannot_be_recorded() {
         let pool = pool().await;
@@ -2437,6 +2522,7 @@ mod tests {
         let (status, _) = transition_build_with_results(
             &pool,
             "b1",
+            None,
             BuildStatus::Succeeded,
             Some("runner:mac"),
             None,
@@ -2469,6 +2555,7 @@ mod tests {
         let build = transition_build_with_results(
             &pool,
             "b1",
+            None,
             BuildStatus::Succeeded,
             Some("runner:mac"),
             None,

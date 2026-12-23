@@ -15,17 +15,20 @@
 //!   with the caller's credentials (see [`client`]), so permissions, token
 //!   limits and audit entries are exactly the API's.
 
+mod answer;
+mod arguments;
 mod client;
 pub(crate) use client::McpInternalCall;
+mod data;
+mod exposure;
 mod extras;
-pub(crate) mod logs;
 pub mod oauth;
-mod shape;
-mod tools;
+mod ops;
 
 use crate::util::{forbidden, not_found};
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use axum::Router;
 use axum::body::Body;
@@ -33,6 +36,7 @@ use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
+use oore_ops::{Effect, REGISTRY};
 use rmcp::ServerHandler;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, GetPromptRequestParams,
@@ -47,9 +51,10 @@ use tower::ServiceExt;
 
 use crate::AppState;
 use crate::extractors::authenticate_bearer;
-use crate::session::SessionInfo;
-use crate::util::{api_err, extract_bearer};
+use crate::session::{Ability, SessionInfo, TokenGrant};
+use crate::util::{api_err, extract_bearer, now_unix};
 
+use answer::ToolError;
 use client::ApiClient;
 
 /// The path of the MCP endpoint.
@@ -59,16 +64,25 @@ pub const PATH: &str = "/mcp";
 /// validate is the biggest.
 const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 
+/// Tool calls per API token (or per person, for a sign-in session) per
+/// window. Far more than an agent at work needs, and few enough that one
+/// stuck in a loop does not slow the instance down.
+const MAX_CALLS: usize = 240;
+const CALLS_WINDOW_SECS: i64 = 60;
+
 const INSTRUCTIONS: &str = "Oore builds, tests and ships mobile apps. Apps are Oore projects; each has \
 pipelines that build it. To look into a failed build call diagnose_build; to follow a build call \
 wait_for_build repeatedly until done is true. Results are trimmed: log tools say when lines were \
-left out and how to read more.";
+left out and how to read more. For anything no other tool reads, call find_data, then read_data.";
 
 /// Adds `POST /mcp` to the finished router. Call it last, so tool calls go
 /// through every layer the API has.
 pub fn mount(router: Router, state: Arc<AppState>) -> Router {
     let api = router.clone();
-    let handler = OoreMcp { api };
+    let handler = OoreMcp {
+        api,
+        calls: Arc::default(),
+    };
     let mut config = StreamableHttpServerConfig::default();
     // Sessions are gone in 2026-07-28; older clients are served statelessly
     // as well, so nothing is kept between requests.
@@ -101,6 +115,9 @@ struct McpState {
 #[derive(Clone)]
 struct Caller {
     session: SessionInfo,
+    /// Set by a tool call that needs an ability the token does not have,
+    /// when the token came from OAuth and the client can ask for more.
+    needs: Arc<OnceLock<Ability>>,
 }
 
 /// Whether an owner turned MCP on. A database without the setting yet
@@ -114,55 +131,54 @@ pub async fn mcp_enabled(pool: &sqlx::SqlitePool) -> bool {
         .is_some_and(|value| value != 0)
 }
 
-/// Browsers send `Origin`; agents do not. A browser page may only call the
-/// endpoint from the daemon's own origin, which stops DNS rebinding against
-/// a daemon on loopback.
-fn origin_allowed(headers: &axum::http::HeaderMap) -> bool {
+/// Browsers send `Origin`; agents do not. A page may call the endpoint only
+/// from this computer, the public URL or an allowed frontend origin. The
+/// request's own `Host` says nothing: with DNS rebinding a hostile page
+/// chooses that too.
+async fn origin_allowed(state: &AppState, headers: &axum::http::HeaderMap) -> bool {
     let Some(origin) = headers.get(header::ORIGIN) else {
         return true;
     };
-    let Ok(origin) = origin.to_str() else {
+    let Some(origin) = origin
+        .to_str()
+        .ok()
+        .and_then(|origin| url::Url::parse(origin).ok())
+    else {
         return false;
     };
-    let Some(host) = headers.get(header::HOST).and_then(|h| h.to_str().ok()) else {
+    if !matches!(origin.scheme(), "http" | "https") {
         return false;
+    }
+    if oauth::is_loopback_url(&origin) {
+        return true;
+    }
+    let same = |allowed: &str| {
+        url::Url::parse(allowed).is_ok_and(|allowed| allowed.origin() == origin.origin())
     };
-    let Ok(parsed) = url::Url::parse(origin) else {
-        return false;
-    };
-    let Some(origin_host) = parsed.host_str() else {
-        return false;
-    };
-    let origin_authority = match parsed.port() {
-        Some(port) => format!("{origin_host}:{port}"),
-        None => origin_host.to_string(),
-    };
-    let default_port = match parsed.scheme() {
-        "https" => ":443",
-        "http" => ":80",
-        _ => return false,
-    };
-    let host = host.to_ascii_lowercase();
-    let origin_authority = origin_authority.to_ascii_lowercase();
-    host == origin_authority
-        || host.strip_suffix(default_port) == Some(origin_authority.as_str())
-        || origin_authority.strip_suffix(default_port) == Some(host.as_str())
+    state.public_url.read().await.as_deref().is_some_and(same)
+        || state.allowed_origins.read().await.iter().any(|o| same(o))
 }
 
-/// A 401 that tells OAuth clients where to sign in (RFC 9728 §5.1).
+/// A 401 that tells OAuth clients where to sign in and what to ask for
+/// (RFC 9728 §5.1, RFC 6750 §3). `invalid` when a token was sent.
 fn unauthorized(
     rejection: (StatusCode, axum::Json<oore_contract::ApiError>),
     issuer: Option<&str>,
+    invalid: bool,
 ) -> Response {
     let mut response = rejection.into_response();
     if response.status() == StatusCode::UNAUTHORIZED {
-        let challenge = match issuer {
-            Some(issuer) => format!(
-                "Bearer realm=\"oore\", resource_metadata=\"{}\"",
-                oauth::resource_metadata_url(issuer)
-            ),
-            None => "Bearer realm=\"oore\"".to_string(),
-        };
+        let mut challenge = "Bearer realm=\"oore\"".to_string();
+        if invalid {
+            challenge.push_str(", error=\"invalid_token\"");
+        }
+        if let Some(issuer) = issuer {
+            challenge.push_str(&format!(
+                ", resource_metadata=\"{}\", scope=\"{}\"",
+                oauth::resource_metadata_url(issuer),
+                oauth::DEFAULT_SCOPES.join(" ")
+            ));
+        }
         if let Ok(value) = HeaderValue::from_str(&challenge) {
             response
                 .headers_mut()
@@ -176,10 +192,10 @@ async fn entry(State(state): State<McpState>, request: Request) -> Response {
     if !mcp_enabled(&state.app.db).await {
         return not_found("not_found", "Not found").into_response();
     }
-    if !origin_allowed(request.headers()) {
+    if !origin_allowed(&state.app, request.headers()).await {
         return forbidden(
             "origin_not_allowed",
-            "MCP requests from a browser must come from this Oore instance's own address.",
+            "MCP requests from a browser must come from this Oore instance's public URL or an allowed origin.",
         )
         .into_response();
     }
@@ -188,8 +204,20 @@ async fn entry(State(state): State<McpState>, request: Request) -> Response {
     // Resolve the credential here rather than through `AuthUser`: `/mcp`
     // sits outside the API's request-scope layer, and its tool calls go
     // back through that layer, where a token's limits apply.
-    let resolved = match extract_bearer(&parts.headers) {
-        Some(token) => authenticate_bearer(&state.app, token).await,
+    let token = extract_bearer(&parts.headers);
+    let sent = token.is_some();
+    let resolved = match token {
+        Some(token) => authenticate_bearer(&state.app, token)
+            .await
+            .and_then(|session| {
+                session.ok_or_else(|| {
+                    api_err(
+                        StatusCode::UNAUTHORIZED,
+                        "invalid_session",
+                        "Invalid or expired token",
+                    )
+                })
+            }),
         None => Err(api_err(
             StatusCode::UNAUTHORIZED,
             "missing_auth",
@@ -197,28 +225,50 @@ async fn entry(State(state): State<McpState>, request: Request) -> Response {
         )),
     };
     let session = match resolved {
-        Ok(Some(session)) => session,
-        Ok(None) => {
-            let issuer = oauth::issuer(&state.app, &parts.headers).await;
-            return unauthorized(
-                api_err(
-                    StatusCode::UNAUTHORIZED,
-                    "invalid_session",
-                    "Invalid or expired token",
-                ),
-                issuer.as_deref(),
-            );
-        }
+        Ok(session) => session,
         Err(rejection) => {
             let issuer = oauth::issuer(&state.app, &parts.headers).await;
-            return unauthorized(rejection, issuer.as_deref());
+            return unauthorized(rejection, issuer.as_deref(), sent);
         }
     };
-    parts.extensions.insert(Caller { session });
+    let needs = Arc::new(OnceLock::new());
+    let challenge = match &session.token {
+        Some(grant) if grant.mcp_only => oauth::issuer(&state.app, &parts.headers)
+            .await
+            .map(|issuer| (issuer, Arc::clone(grant))),
+        _ => None,
+    };
+    parts.extensions.insert(Caller {
+        session,
+        needs: Arc::clone(&needs),
+    });
     let request = Request::from_parts(parts, body);
-    match state.service.clone().oneshot(request).await {
+    // Answers are plain JSON, so the call is over once there is a response.
+    let mut response = match state.service.clone().oneshot(request).await {
         Ok(response) => response.map(Body::new),
         Err(never) => match never {},
+    };
+    if let (Some(needed), Some((issuer, grant))) = (needs.get(), challenge) {
+        insufficient_scope(&mut response, &issuer, &grant, *needed);
+    }
+    response
+}
+
+/// Turns the answer into a 403 that names the scopes to sign in again with
+/// (RFC 6750 §3.1): what the token has, and what the call needed.
+fn insufficient_scope(response: &mut Response, issuer: &str, grant: &TokenGrant, needed: Ability) {
+    let mut scopes: Vec<&str> = grant.abilities.iter().map(|a| a.as_str()).collect();
+    scopes.push(needed.as_str());
+    let challenge = format!(
+        "Bearer realm=\"oore\", error=\"insufficient_scope\", scope=\"{}\", resource_metadata=\"{}\"",
+        scopes.join(" "),
+        oauth::resource_metadata_url(issuer)
+    );
+    if let Ok(value) = HeaderValue::from_str(&challenge) {
+        *response.status_mut() = StatusCode::FORBIDDEN;
+        response
+            .headers_mut()
+            .insert(header::WWW_AUTHENTICATE, value);
     }
 }
 
@@ -226,9 +276,20 @@ async fn entry(State(state): State<McpState>, request: Request) -> Response {
 struct OoreMcp {
     /// The daemon's router, without `/mcp`.
     api: Router,
+    /// When each token or person called tools lately.
+    calls: Arc<Mutex<HashMap<String, VecDeque<i64>>>>,
 }
 
 impl OoreMcp {
+    fn admit(&self, session: &SessionInfo) -> bool {
+        let key = match &session.token {
+            Some(grant) => format!("token:{}", grant.id),
+            None => format!("user:{}", session.user_id),
+        };
+        let mut calls = self.calls.lock().unwrap_or_else(PoisonError::into_inner);
+        crate::device_login::admit(&mut calls, key, now_unix(), CALLS_WINDOW_SECS, MAX_CALLS)
+    }
+
     fn parts(context: &RequestContext<RoleServer>) -> Option<&axum::http::request::Parts> {
         context.extensions.get::<axum::http::request::Parts>()
     }
@@ -250,20 +311,19 @@ impl OoreMcp {
 
 /// Whether the caller sees a tool. The API checks every call again; this
 /// only keeps tools a caller can never use out of the list.
-fn visible(spec: &tools::ToolSpec, session: &SessionInfo) -> bool {
-    use crate::session::Ability;
-    match spec.kind {
-        tools::Kind::Read => true,
-        tools::Kind::Build => session.role != "qa_viewer" && session.has_ability(Ability::Build),
-        tools::Kind::ReleaseOperate => release_tools_allowed(session, Ability::ReleaseOperate),
-        tools::Kind::ReleaseManage => release_tools_allowed(session, Ability::ReleaseManage),
+fn visible(effect: Effect, session: &SessionInfo) -> bool {
+    match effect {
+        Effect::Read | Effect::Link => true,
+        Effect::Build => session.role != "qa_viewer" && session.has_ability(Ability::Build),
+        Effect::ReleaseOperate => chosen_ability(session, Ability::ReleaseOperate),
+        Effect::ReleaseManage => chosen_ability(session, Ability::ReleaseManage),
     }
 }
 
-/// Release tools reach real users, so they are offered only to an API token
-/// whose abilities were chosen and include `ability`. A sign-in session or
-/// a token made before abilities existed never sees them.
-fn release_tools_allowed(session: &SessionInfo, ability: crate::session::Ability) -> bool {
+/// Whether someone gave this token `ability` on purpose. Releasing to real
+/// users and reading admin data need that: a sign-in session or a token made
+/// before abilities existed never may.
+fn chosen_ability(session: &SessionInfo, ability: Ability) -> bool {
     session.role != "qa_viewer"
         && session
             .token
@@ -295,11 +355,12 @@ impl ServerHandler for OoreMcp {
         let Some(caller) = Self::caller(&context) else {
             return Err(rmcp::ErrorData::internal_error("missing caller", None));
         };
-        let listed = tools::TOOLS
+        let session = &caller.session;
+        let shared = REGISTRY
             .iter()
-            .filter(|spec| visible(spec, &caller.session))
-            .map(tools::describe)
-            .collect();
+            .filter(|entry| visible(entry.meta.effect, session))
+            .map(ops::describe);
+        let listed = shared.chain(data::TOOLS.iter().cloned()).collect();
         Ok(ListToolsResult::with_all_items(listed))
     }
 
@@ -311,22 +372,41 @@ impl ServerHandler for OoreMcp {
         let (Some(caller), Some(api)) = (Self::caller(&context), self.client(&context)) else {
             return Err(rmcp::ErrorData::internal_error("missing caller", None));
         };
-        let Some(spec) = tools::find(&request.name).filter(|spec| visible(spec, &caller.session))
-        else {
+        let session = &caller.session;
+        let shared =
+            oore_ops::find(&request.name).filter(|entry| visible(entry.meta.effect, session));
+        let own = data::tool(&request.name);
+        if shared.is_none() && own.is_none() {
             return Err(rmcp::ErrorData::invalid_params(
                 format!("Unknown tool: {}", request.name),
                 None,
             ));
-        };
+        }
+        if !self.admit(session) {
+            return Ok(ToolError::rate_limited().into_result().into());
+        }
         let arguments = request.arguments.unwrap_or_default();
-        let result = match tools::call(spec, &api, &arguments, &context.ct).await {
+        let answer = match (shared, own) {
+            (Some(entry), _) => ops::call(entry, &api, arguments, &context.ct).await,
+            (None, Some(tool)) => {
+                let may_read_admin = chosen_ability(session, Ability::ReadAdmin);
+                data::call(tool, &api, &arguments, may_read_admin).await
+            }
+            (None, None) => unreachable!("refused above"),
+        };
+        let result = match answer {
             Ok(value) => {
                 let mut result =
                     CallToolResult::success(vec![ContentBlock::text(value.to_string())]);
                 result.structured_content = Some(value);
                 result
             }
-            Err(error) => error.into_result(),
+            Err(error) => {
+                if error.code == answer::ADMIN_READ_NOT_ALLOWED {
+                    let _ = caller.needs.set(Ability::ReadAdmin);
+                }
+                error.into_result()
+            }
         };
         Ok(result.into())
     }
@@ -364,9 +444,7 @@ impl ServerHandler for OoreMcp {
     ) -> Result<GetPromptResponse, rmcp::ErrorData> {
         extras::get(&request.name, request.arguments.as_ref())
             .map(Into::into)
-            .ok_or_else(|| {
-                rmcp::ErrorData::invalid_params(format!("No prompt {}", request.name), None)
-            })
+            .map_err(|message| rmcp::ErrorData::invalid_params(message, None))
     }
 }
 

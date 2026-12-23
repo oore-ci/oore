@@ -2781,7 +2781,7 @@ pub async fn build_router_with_recovery(
         )
         .route(
             "/install/artifact/{token}",
-            get(artifact_tokens::download_via_scoped_token),
+            get(testers::open_artifact_link),
         )
         .route(
             "/install/ios/{token}/manifest.plist",

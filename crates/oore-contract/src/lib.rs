@@ -1344,6 +1344,7 @@ pub struct ListSourceRepositoriesResponse {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum BuildStatus {
     Queued,
@@ -1359,6 +1360,7 @@ pub enum BuildStatus {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum RunnerPolicyBlockReason {
     InstancePaused,
@@ -1646,6 +1648,7 @@ pub struct TargetSizeBudget {
 /// Build approval state. Pending builds stay `queued` but no runner claims them.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum BuildApprovalState {
     Pending,
@@ -1661,6 +1664,7 @@ impl_string_enum!(BuildApprovalState, err = "build approval state", {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct BuildApproval {
     pub state: BuildApprovalState,
     pub requested_at: i64,
@@ -1907,6 +1911,7 @@ pub struct Build {
 /// show beside the build status.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum BuildReleaseOutcome {
     /// Uploaded; the store is still processing it.
@@ -1993,6 +1998,7 @@ impl BuildReleaseOutcome {
 /// Another build, by id and number.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct BuildReference {
     pub id: String,
     pub build_number: i64,
@@ -2033,6 +2039,7 @@ pub struct RepositoryReleaseNotes {
 /// Release notes in one language.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ReleaseNotesLocale {
     /// Such as `de-DE`.
     pub locale: String,
@@ -2042,6 +2049,7 @@ pub struct ReleaseNotesLocale {
 /// Where an app version's release notes came from.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ReleaseNotesSource {
     /// Drafted from commit titles since the last released version.
@@ -2058,6 +2066,7 @@ pub enum ReleaseNotesSource {
 /// them: TestFlight "What to Test", App Store "What's New" and Google Play.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct VersionReleaseNotes {
     pub project_id: String,
     pub version_name: String,
@@ -2251,6 +2260,7 @@ pub struct BuildRetention {
 /// each pipeline's median build time.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct BuildQueueEstimate {
     /// Queued builds that a runner takes first.
     pub ahead: i64,
@@ -2442,6 +2452,7 @@ pub struct BuildTrendsResponse {
 /// the likely cause.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct BuildFailureHint {
     /// The step whose log the line is in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3646,6 +3657,7 @@ pub struct ArtifactDownloadLinkResponse {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ArtifactInstallPlatform {
     Android,
@@ -4290,6 +4302,7 @@ pub struct ListProjectsResponse {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ProjectRole {
     Maintainer,
@@ -4378,12 +4391,23 @@ pub struct ListProjectMemberCandidatesResponse {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum BuildPlatform {
     #[default]
     Android,
     Ios,
     Macos,
+}
+
+impl BuildPlatform {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Android => "android",
+            Self::Ios => "ios",
+            Self::Macos => "macos",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -4518,6 +4542,7 @@ pub struct RepositoryWorkflowExecutionPreview {
 /// What Oore found at a pipeline's config path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum PipelineFileState {
     /// No file, so the pipeline's UI configuration applies.
@@ -4583,6 +4608,7 @@ pub struct PipelineWorkflowsResponse {
 /// branch, from the last time Oore read the repository.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum PipelineHealthState {
     /// The file exists and parses, and the pipeline's workflow is in it.
@@ -4601,6 +4627,7 @@ pub enum PipelineHealthState {
 /// listing.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct PipelineHealth {
     pub state: PipelineHealthState,
     /// What is wrong, in one line. Absent when `state` is `ok`.
@@ -5229,6 +5256,7 @@ pub struct ValidatePipelineRequest {
 
 #[derive(Debug, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ValidatePipelineResponse {
     pub valid: bool,
     pub errors: Vec<String>,
@@ -5723,6 +5751,7 @@ pub struct GooglePlayPublishConfig {
 /// What a failed pre-flight check does to the publish step.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum PublishPreflight {
     /// Warn until the pipeline has had a release accepted by the store,
@@ -7727,6 +7756,7 @@ pub struct StoreVitalsResponse {
 /// Store a release is published to.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ReleaseStore {
     GooglePlay,
@@ -7750,6 +7780,7 @@ impl ReleaseStore {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ReleaseState {
     Uploading,
@@ -7868,6 +7899,7 @@ impl ReleaseState {
 /// Manual controls on a release.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ReleaseAction {
     Raise,
@@ -7916,6 +7948,7 @@ impl_string_enum!(ReleaseAction, err = "release action", {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ReleaseHealth {
     Unknown,
@@ -8246,6 +8279,7 @@ pub struct StoreSyncResponse {
 /// How serious a store readiness finding is.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ReadinessLevel {
     Ok,
@@ -8258,6 +8292,7 @@ pub enum ReadinessLevel {
 /// One store readiness finding for a pipeline's publishing.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct StoreReadinessItem {
     pub store: ReleaseStore,
     /// Stable identifier, such as `age_rating` or `version_live`.
@@ -8277,6 +8312,7 @@ pub struct StoreReadinessItem {
 /// `GET /v1/pipelines/{pipeline_id}/publish/readiness`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct StoreReadinessResponse {
     pub pipeline_id: String,
     #[cfg_attr(feature = "openapi", schema(required = true))]
@@ -8413,6 +8449,7 @@ pub struct EnvironmentApproversInput {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum PromotionState {
     /// Waiting for an approval; nothing changed at the store.
@@ -8555,6 +8592,9 @@ pub struct PromotionDecisionRequest {
 pub enum TokenAbility {
     /// Read apps, pipelines, builds, logs, artifacts and releases.
     Read,
+    /// Read people, settings, API tokens, names of secrets and the audit log
+    /// over MCP. The API itself goes by the token's role.
+    ReadAdmin,
     /// Start, cancel, re-run and retry builds, set release notes and send
     /// builds to testers.
     Build,
@@ -8569,6 +8609,7 @@ pub enum TokenAbility {
 
 impl_string_enum!(TokenAbility, as_str, {
     Read => "read",
+    ReadAdmin => "read_admin",
     Build => "build",
     ReleaseOperate => "release_operate",
     ReleaseManage => "release_manage",
@@ -8576,8 +8617,9 @@ impl_string_enum!(TokenAbility, as_str, {
 });
 
 impl TokenAbility {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Read,
+        Self::ReadAdmin,
         Self::Build,
         Self::ReleaseOperate,
         Self::ReleaseManage,
@@ -8588,7 +8630,13 @@ impl TokenAbility {
     pub fn implied_by_role(role: &str) -> Vec<Self> {
         match role {
             "owner" | "admin" => Self::ALL.to_vec(),
-            "developer" => vec![Self::Read, Self::Build, Self::ReleaseOperate, Self::Manage],
+            "developer" => vec![
+                Self::Read,
+                Self::ReadAdmin,
+                Self::Build,
+                Self::ReleaseOperate,
+                Self::Manage,
+            ],
             _ => vec![Self::Read],
         }
     }
@@ -8603,7 +8651,7 @@ impl std::str::FromStr for TokenAbility {
             .find(|ability| ability.as_str() == value)
             .ok_or_else(|| {
                 format!(
-                    "unknown ability '{value}'; use read, build, release_operate, release_manage or manage"
+                    "unknown ability '{value}'; use read, read_admin, build, release_operate, release_manage or manage"
                 )
             })
     }
@@ -8700,6 +8748,7 @@ pub struct ApiTokenSummary {
 /// Where an approval request stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalRequestStatus {
     /// Waiting for a person.
@@ -8720,6 +8769,7 @@ pub enum ApprovalRequestStatus {
 /// The answer of an approved call, as the API gave it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ApprovalRequestResult {
     /// The HTTP status the call answered with.
     pub status: u16,

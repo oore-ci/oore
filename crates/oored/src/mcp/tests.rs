@@ -2,9 +2,9 @@
 
 use serde_json::{Value, json};
 
-struct Daemon {
+pub(super) struct Daemon {
     inner: crate::store::test_db::TestDaemon,
-    dev: String,
+    pub(super) dev: String,
     qa: String,
     outsider: String,
 }
@@ -16,8 +16,10 @@ impl std::ops::Deref for Daemon {
     }
 }
 
-async fn daemon() -> Daemon {
+pub(super) async fn daemon() -> Daemon {
     let inner = crate::store::test_db::TestDaemon::start(&[
+        "INSERT INTO external_access_network_settings (id, public_url, allowed_origins_json, created_at, updated_at) \
+         VALUES (1, 'https://ci.example.com', '[\"https://app.example.com\"]', 0, 0)",
         "INSERT INTO users (id, email, oidc_subject, display_name, role, created_at, updated_at) \
          VALUES ('dev', 'dev@example.com', 'dev', NULL, 'developer', 0, 0), \
                 ('qa', 'qa@example.com', 'qa', NULL, 'qa_viewer', 0, 0), \
@@ -36,6 +38,11 @@ async fn daemon() -> Daemon {
                  '[{\"name\":\"Install\",\"status\":\"succeeded\",\"started_at\":0,\"finished_at\":1,\"duration_ms\":1},\
                    {\"name\":\"Build Android\",\"status\":\"failed\",\"exit_code\":1,\"started_at\":1,\"finished_at\":2,\"duration_ms\":1}]'), \
                 ('b2', 'p2', 'pl2', 1, 'succeeded', 'manual', 0, 0, 0, 'succeeded', '{}', NULL)",
+        "INSERT INTO builds (id, project_id, pipeline_id, build_number, status, trigger_type, \
+           queued_at, created_at, updated_at) \
+         VALUES ('b3', 'p1', 'pl1', 13, 'running', 'manual', 0, 0, 0)",
+        "INSERT INTO artifacts (id, build_id, name, artifact_type, file_path, created_at) \
+         VALUES ('a1', 'b1', 'app.apk', 'apk', 'builds/b1/app.apk', 0)",
         "INSERT INTO build_logs (id, build_id, sequence, stream, content, created_at) VALUES \
            ('l0', 'b1', 0, 'stdout', '[oore-step] {\"event\":\"start\",\"name\":\"Install\",\"command\":\"x\"}', 0), \
            ('l1', 'b1', 1, 'stdout', 'fetching packages', 0), \
@@ -117,9 +124,49 @@ async fn answer(response: reqwest::Response) -> Value {
         .unwrap_or_else(|| panic!("no JSON-RPC answer in {text}"))
 }
 
+/// Asks as an MCP client would: at `/mcp`, or through `oore mcp` when
+/// `OORE_BRIDGE` is the path of an `oore`, so both are held to these tests.
+async fn ask(d: &Daemon, token: &str, body: &Value) -> Value {
+    match std::env::var_os("OORE_BRIDGE") {
+        Some(oore) => through_bridge(&oore, d, token, body).await,
+        None => answer(post(d, Some(token), body).await).await,
+    }
+}
+
+async fn through_bridge(oore: &std::ffi::OsStr, d: &Daemon, token: &str, body: &Value) -> Value {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let home = tempfile::tempdir().unwrap();
+    let mut bridge = tokio::process::Command::new(oore)
+        .arg("mcp")
+        .env_clear()
+        .env("HOME", home.path())
+        .env("OORE_CONFIG_FILE", home.path().join("config.json"))
+        .env("OORE_URL", &d.base)
+        .env("OORE_TOKEN", token)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut stdin = bridge.stdin.take().unwrap();
+    stdin
+        .write_all(format!("{body}\n").as_bytes())
+        .await
+        .unwrap();
+    let mut lines = BufReader::new(bridge.stdout.take().unwrap()).lines();
+    while let Some(line) = lines.next_line().await.unwrap() {
+        let message: Value = serde_json::from_str(&line).unwrap();
+        if message.get("id").is_some() {
+            return message;
+        }
+    }
+    panic!("`oore mcp` ended without an answer")
+}
+
 async fn call(d: &Daemon, token: &str, tool: &str, arguments: Value) -> Value {
     let body = rpc("tools/call", json!({"name": tool, "arguments": arguments}));
-    let reply = answer(post(d, Some(token), &body).await).await;
+    let reply = ask(d, token, &body).await;
     reply
         .get("result")
         .cloned()
@@ -155,23 +202,82 @@ async fn browsers_from_another_origin_are_refused() {
     let d = daemon().await;
     enable(&d.pool).await;
     let body = rpc("tools/list", json!({}));
-    let send = |origin: String| {
-        reqwest::Client::new()
+    let send = |origin: String, host: Option<&str>| {
+        let mut request = reqwest::Client::new()
             .post(format!("{}/mcp", d.base))
             .header("accept", "application/json, text/event-stream")
             .header("mcp-protocol-version", VERSION)
             .header("mcp-method", "tools/list")
             .header("origin", origin)
             .bearer_auth(&d.dev)
-            .json(&body)
-            .send()
+            .json(&body);
+        if let Some(host) = host {
+            request = request.header("host", host);
+        }
+        async move { request.send().await.unwrap().status().as_u16() }
     };
+    assert_eq!(send("https://evil.example".into(), None).await, 403);
+    assert_eq!(send("null".into(), None).await, 403);
+    // DNS rebinding: the page's own name now points at this daemon.
     assert_eq!(
-        send("https://evil.example".into()).await.unwrap().status(),
+        send("http://evil.example".into(), Some("evil.example")).await,
         403
     );
-    let same = d.base.clone();
-    assert_eq!(send(same).await.unwrap().status(), 200);
+    assert_eq!(send(d.base.clone(), None).await, 200);
+    assert_eq!(send("https://ci.example.com".into(), None).await, 200);
+    assert_eq!(send("https://app.example.com".into(), None).await, 200);
+}
+
+#[tokio::test]
+async fn wrong_arguments_are_refused_not_ignored() {
+    let d = daemon().await;
+    enable(&d.pool).await;
+    for (tool, arguments, expected) in [
+        (
+            "list_builds",
+            json!({"brunch": "main"}),
+            "There is no argument brunch",
+        ),
+        (
+            "list_builds",
+            json!({"status": "exploded"}),
+            "status must be one of queued",
+        ),
+        (
+            "list_builds",
+            json!({"limit": 5000}),
+            "limit must be at most 200",
+        ),
+        ("get_build", json!({}), "build_id is required"),
+    ] {
+        let result = call(&d, &d.dev, tool, arguments).await;
+        assert_eq!(result["isError"], true, "{result}");
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains(expected), "{text}");
+        assert!(text.contains("invalid_arguments"));
+    }
+    let prompt = rpc("prompts/get", json!({"name": "diagnose_build"}));
+    let reply = post(&d, Some(&d.dev), &prompt).await.text().await.unwrap();
+    assert!(reply.contains("build is required"), "{reply}");
+}
+
+#[tokio::test]
+async fn too_many_calls_are_refused_per_caller() {
+    let d = daemon().await;
+    enable(&d.pool).await;
+    for _ in 0..super::MAX_CALLS {
+        call(&d, &d.dev, "list_builds", json!({"limit": 0})).await;
+    }
+    let refused = call(&d, &d.dev, "get_build", json!({"build_id": "b1"})).await;
+    assert_eq!(refused["isError"], true);
+    let text = refused["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("rate_limited"), "{text}");
+    // Someone else is not held up, and neither is a token of the same person.
+    let other = call(&d, &d.qa, "get_build", json!({"build_id": "b1"})).await;
+    assert_eq!(other["structuredContent"]["id"], "b1");
+    let token = token_with(&d, &d.dev, json!(["read"])).await;
+    let other = call(&d, &token, "get_build", json!({"build_id": "b1"})).await;
+    assert_eq!(other["structuredContent"]["id"], "b1");
 }
 
 #[tokio::test]
@@ -211,7 +317,7 @@ async fn tools_are_listed_by_what_the_caller_may_do() {
     let d = daemon().await;
     enable(&d.pool).await;
     let body = rpc("tools/list", json!({}));
-    let dev = tool_names(&answer(post(&d, Some(&d.dev), &body).await).await);
+    let dev = tool_names(&ask(&d, &d.dev, &body).await);
     for name in [
         "list_apps",
         "get_build_logs",
@@ -224,12 +330,12 @@ async fn tools_are_listed_by_what_the_caller_may_do() {
             "{name} missing from {dev:?}"
         );
     }
-    let qa = tool_names(&answer(post(&d, Some(&d.qa), &body).await).await);
+    let qa = tool_names(&ask(&d, &d.qa, &body).await);
     assert!(qa.contains(&"get_build".to_string()));
     assert!(!qa.contains(&"run_build".to_string()));
     assert!(!qa.contains(&"cancel_build".to_string()));
 
-    let listed = answer(post(&d, Some(&d.dev), &body).await).await;
+    let listed = ask(&d, &d.dev, &body).await;
     let get_build = listed["result"]["tools"]
         .as_array()
         .unwrap()
@@ -246,6 +352,15 @@ async fn tools_are_listed_by_what_the_caller_may_do() {
         .unwrap()
         .clone();
     assert_eq!(cancel["annotations"]["destructiveHint"], true);
+    // It makes a link anyone can use, so it is not a read-only tool.
+    let link = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "get_install_link")
+        .unwrap()
+        .clone();
+    assert_eq!(link["annotations"]["readOnlyHint"], false);
 }
 
 #[tokio::test]
@@ -274,8 +389,9 @@ async fn read_tools_answer_small_and_respect_access() {
         .as_array()
         .unwrap()
         .clone();
-    assert_eq!(builds.len(), 1);
-    assert_eq!(builds[0]["failed_step"]["name"], "Build Android");
+    assert_eq!(builds.len(), 2);
+    let failed = builds.iter().find(|build| build["id"] == "b1").unwrap();
+    assert_eq!(failed["failed_step"], "Build Android");
 
     let build = call(&d, &d.dev, "get_build", json!({"build_id": "b1"})).await;
     assert_eq!(build["isError"], false);
@@ -307,10 +423,6 @@ async fn read_tools_answer_small_and_respect_access() {
         logs["structuredContent"]["lines"],
         json!(["4 * What went wrong:"])
     );
-    assert_eq!(
-        logs["structuredContent"]["steps"],
-        json!(["Install", "Build Android"])
-    );
 
     let diagnosis = call(&d, &d.dev, "diagnose_build", json!({"build_id": "b1"})).await;
     let diagnosis = &diagnosis["structuredContent"];
@@ -336,7 +448,7 @@ async fn build_tools_go_through_the_api_checks() {
         "tools/call",
         json!({"name": "cancel_build", "arguments": {"build_id": "b1"}}),
     );
-    let reply = answer(post(&d, Some(&d.qa), &body).await).await;
+    let reply = ask(&d, &d.qa, &body).await;
     assert!(reply.get("error").is_some(), "{reply}");
 
     // Bad arguments are the tool's error, with a code.
@@ -354,14 +466,6 @@ async fn build_tools_go_through_the_api_checks() {
 async fn a_call_that_waits_for_a_person_says_so() {
     let d = daemon().await;
     enable(&d.pool).await;
-    sqlx::query(
-        "INSERT INTO builds (id, project_id, pipeline_id, build_number, status, trigger_type, \
-           queued_at, created_at, updated_at) \
-         VALUES ('b3', 'p1', 'pl1', 13, 'running', 'manual', 0, 0, 0)",
-    )
-    .execute(&d.pool)
-    .await
-    .unwrap();
     let created: Value = reqwest::Client::new()
         .post(format!("{}/v1/api-tokens", d.base))
         .bearer_auth(&d.dev)
@@ -411,10 +515,14 @@ async fn a_call_that_waits_for_a_person_says_so() {
 
 /// Makes an API token as `session` with the given abilities.
 async fn token_with(d: &Daemon, session: &str, abilities: Value) -> String {
+    token_with_role(d, session, "developer", abilities).await
+}
+
+async fn token_with_role(d: &Daemon, session: &str, role: &str, abilities: Value) -> String {
     let response = reqwest::Client::new()
         .post(format!("{}/v1/api-tokens", d.base))
         .bearer_auth(session)
-        .json(&json!({"name": "agent", "role": "developer", "abilities": abilities}))
+        .json(&json!({"name": "agent", "role": role, "abilities": abilities}))
         .send()
         .await
         .unwrap();
@@ -425,11 +533,13 @@ async fn token_with(d: &Daemon, session: &str, abilities: Value) -> String {
 }
 
 const OPERATE_TOOLS: [&str; 2] = ["pause_release", "halt_release"];
-const MANAGE_TOOLS: [&str; 5] = [
+const MANAGE_TOOLS: [&str; 7] = [
     "resume_release",
     "update_rollout",
     "complete_release",
     "approve_release",
+    "release_now",
+    "retry_release",
     "promote_build",
 ];
 
@@ -441,7 +551,7 @@ async fn release_tools_need_a_token_with_the_ability() {
     let names = |token: String| {
         let d = &d;
         let body = &body;
-        async move { tool_names(&answer(post(d, Some(&token), body).await).await) }
+        async move { tool_names(&ask(d, &token, body).await) }
     };
 
     // A sign-in session never sees them, though it may act in the web app.
@@ -470,7 +580,7 @@ async fn release_tools_need_a_token_with_the_ability() {
 
     // release_operate shows pause and halt only, marked destructive.
     let operator = token_with(&d, &d.dev, json!(["build", "release_operate"])).await;
-    let listed = answer(post(&d, Some(&operator), &body).await).await;
+    let listed = ask(&d, &operator, &body).await;
     let operate = tool_names(&listed);
     for tool in OPERATE_TOOLS {
         assert!(operate.contains(&tool.to_string()), "{tool} missing");
@@ -487,16 +597,13 @@ async fn release_tools_need_a_token_with_the_ability() {
         assert!(!operate.contains(&tool.to_string()), "{tool} listed");
     }
     // A tool that is not listed cannot be called either.
-    let refused = answer(
-        post(
-            &d,
-            Some(&operator),
-            &rpc(
-                "tools/call",
-                json!({"name": "resume_release", "arguments": {"release_id": "r1"}}),
-            ),
-        )
-        .await,
+    let refused = ask(
+        &d,
+        &operator,
+        &rpc(
+            "tools/call",
+            json!({"name": "resume_release", "arguments": {"release_id": "r1"}}),
+        ),
     )
     .await;
     assert!(refused.get("error").is_some(), "{refused}");
@@ -531,12 +638,12 @@ async fn release_tools_need_a_token_with_the_ability() {
         .unwrap();
     assert_eq!(state, "rolling");
 
-    // A fraction outside (0, 1] is refused before the API is called.
+    // A percentage outside 0 to 100 is refused before the API is called.
     let result = call(
         &d,
         &token_with(&d, &d.dev, json!(["release_manage"])).await,
         "update_rollout",
-        json!({"release_id": "r2", "fraction": 1.5}),
+        json!({"release_id": "r2", "percent": 150}),
     )
     .await;
     assert_eq!(result["isError"], true, "{result}");
@@ -552,7 +659,7 @@ fn an_approval_request_is_reported_as_waiting() {
         "requested_by_email": "dev@example.com", "created_at": 0, "expires_at": 86400,
         "url": "https://oore.example/approvals/apr_1", "can_decide": false,
     });
-    let reported = super::tools::waiting_for_approval_for_tests(202, &pending).unwrap();
+    let reported = super::answer::waiting_for_approval_for_tests(202, &pending).unwrap();
     assert_eq!(reported["waiting_for_approval"], true);
     assert_eq!(reported["approval_request"]["id"], "apr_1");
     assert_eq!(
@@ -566,7 +673,94 @@ fn an_approval_request_is_reported_as_waiting() {
     assert!(next.contains("get_approval_request"), "{next}");
     // An accepted release action is an ordinary answer, not a wait.
     let release = json!({"id": "r1", "state": "paused", "status": "pending"});
-    assert!(super::tools::waiting_for_approval_for_tests(202, &release).is_none());
+    assert!(super::answer::waiting_for_approval_for_tests(202, &release).is_none());
     // Only a 202 is a wait.
-    assert!(super::tools::waiting_for_approval_for_tests(200, &pending).is_none());
+    assert!(super::answer::waiting_for_approval_for_tests(200, &pending).is_none());
+}
+
+#[tokio::test]
+async fn other_data_is_found_and_read_as_the_caller() {
+    let d = daemon().await;
+    enable(&d.pool).await;
+    let found = call(&d, &d.dev, "find_data", json!({"question": "app members"})).await;
+    let first = &found["structuredContent"]["found"][0];
+    assert_eq!(first["operation"], "list_project_members");
+    assert_eq!(first["required"], json!(["project_id"]));
+
+    let read = |token: String, arguments: Value| {
+        let d = &d;
+        async move { call(d, &token, "read_data", arguments).await }
+    };
+    let members = json!({"operation": "list_project_members", "parameters": {"project_id": "p1"}});
+    let answer = read(d.dev.clone(), members.clone()).await;
+    assert_eq!(
+        answer["structuredContent"]["data"]["members"][1]["user_id"],
+        "qa"
+    );
+    let part = json!({"operation": "list_project_members", "parameters": {"project_id": "p1"}, "path": "members.0.user_id"});
+    let answer = read(d.dev.clone(), part).await;
+    assert_eq!(answer["structuredContent"]["data"], "dev");
+
+    // The API's own checks still decide.
+    let refused = read(d.outsider.clone(), members).await;
+    assert_eq!(refused["isError"], true);
+
+    for (arguments, expected) in [
+        (
+            json!({"operation": "list_project_members"}),
+            "project_id is required",
+        ),
+        (
+            json!({"operation": "list_project_members", "parameters": {"project_id": "p1", "nope": 1}}),
+            "There is no argument nope",
+        ),
+        (json!({"operation": "list_builds"}), "Call list_builds"),
+        (
+            json!({"operation": "list_latest_install_links"}),
+            "links anyone can install from",
+        ),
+        (
+            json!({"operation": "create_api_token"}),
+            "no readable operation",
+        ),
+    ] {
+        let refused = read(d.dev.clone(), arguments).await;
+        let text = refused["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains(expected), "{text}");
+        assert_eq!(refused["isError"], true);
+    }
+}
+
+#[tokio::test]
+async fn admin_data_needs_its_own_ability() {
+    let d = daemon().await;
+    enable(&d.pool).await;
+    sqlx::query("UPDATE users SET role = 'admin' WHERE id = 'dev'")
+        .execute(&d.pool)
+        .await
+        .unwrap();
+    let users = json!({"operation": "list_users"});
+    // A sign-in session and a token without the ability are refused, even
+    // though the person is an admin.
+    let reading = token_with_role(&d, &d.dev, "admin", json!(["read"])).await;
+    for token in [&d.dev, &reading] {
+        let refused = call(&d, token, "read_data", users.clone()).await;
+        let text = refused["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("admin_read_not_allowed"), "{text}");
+        assert!(text.contains("read_admin"));
+    }
+    let admin = token_with_role(&d, &d.dev, "admin", json!(["read", "read_admin"])).await;
+    let answer = call(&d, &admin, "read_data", users.clone()).await;
+    assert!(
+        answer["structuredContent"]["data"]["users"].is_array(),
+        "{answer}"
+    );
+
+    // The role still limits: a developer's token cannot list users.
+    sqlx::query("UPDATE users SET role = 'developer' WHERE id = 'dev'")
+        .execute(&d.pool)
+        .await
+        .unwrap();
+    let refused = call(&d, &admin, "read_data", users).await;
+    assert_eq!(refused["isError"], true);
 }

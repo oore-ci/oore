@@ -16,7 +16,9 @@ use tracing::info;
 use url::Url;
 
 use crate::AppState;
-use crate::artifact_tokens::{create_download_token_for, validate_download_token};
+use crate::artifact_tokens::{
+    ValidatedDownloadToken, create_download_token_for, validate_download_token,
+};
 use crate::extractors::AuthUser;
 use crate::instance_settings::{
     load_effective_external_access_network_settings, load_warpgate_install_ticket,
@@ -409,6 +411,23 @@ pub(crate) async fn install_link_for_artifact(
 ) -> Result<ArtifactInstallLinkResponse, ApiFailure> {
     let artifact = load_install_artifact(&state.db, artifact_id).await?;
     mint_install_link(state, &artifact, created_by, purpose)
+        .await
+        .map(|(link, _, _)| link)
+}
+
+/// The device install link behind a share link. It is valid no longer than the
+/// share link itself.
+pub(crate) async fn install_link_for_share(
+    state: &AppState,
+    share: &ValidatedDownloadToken,
+) -> Result<ArtifactInstallLinkResponse, ApiFailure> {
+    let mut artifact = load_install_artifact(&state.db, &share.artifact_id).await?;
+    artifact.expires_at = Some(
+        artifact
+            .expires_at
+            .map_or(share.expires_at, |at| at.min(share.expires_at)),
+    );
+    mint_install_link(state, &artifact, &share.created_by, &share.purpose)
         .await
         .map(|(link, _, _)| link)
 }

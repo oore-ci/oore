@@ -67,9 +67,13 @@ pub fn prompts() -> Vec<Prompt> {
     vec![prompt]
 }
 
-pub fn get(name: &str, arguments: Option<&rmcp::model::JsonObject>) -> Option<GetPromptResult> {
+/// The prompt filled in, or what is wrong with the request.
+pub fn get(
+    name: &str,
+    arguments: Option<&rmcp::model::JsonObject>,
+) -> Result<GetPromptResult, String> {
     if name != DIAGNOSE {
-        return None;
+        return Err(format!("No prompt {name}"));
     }
     let arg = |key: &str| {
         arguments
@@ -79,7 +83,7 @@ pub fn get(name: &str, arguments: Option<&rmcp::model::JsonObject>) -> Option<Ge
             .filter(|value| !value.is_empty())
             .map(str::to_string)
     };
-    let build = arg("build").unwrap_or_else(|| "the most recent failed build".into());
+    let build = arg("build").ok_or("build is required")?;
     let find = match arg("app") {
         Some(app) => format!(
             "First call list_builds with app {app:?} and find build {build}; use its id below."
@@ -100,7 +104,7 @@ pub fn get(name: &str, arguments: Option<&rmcp::model::JsonObject>) -> Option<Ge
          Answer with: what failed, the evidence (quote the log lines), the most likely cause, and the \
          fix. Say plainly when you are guessing. Do not start a new build unless asked."
     );
-    Some(
+    Ok(
         GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)])
             .with_description("Diagnose a failed Oore build"),
     )
@@ -128,6 +132,7 @@ mod tests {
         let text = serde_json::to_string(&result).unwrap();
         assert!(text.contains("b123"));
         assert!(text.contains("diagnose_build"));
-        assert!(get("other", None).is_none());
+        assert_eq!(get(DIAGNOSE, None).unwrap_err(), "build is required");
+        assert_eq!(get("other", None).unwrap_err(), "No prompt other");
     }
 }
