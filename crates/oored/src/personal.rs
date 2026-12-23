@@ -141,6 +141,33 @@ pub async fn decorate_projects(
         .map(|row| (row.get("project_id"), row.get("last")))
         .collect();
 
+    // Walks each project's build numbers down to the first finished build, so
+    // a long history costs nothing.
+    let sql = format!(
+        "SELECT b.project_id, b.finished_at, COALESCE(b.expired_from, b.status) AS status \
+         FROM projects p JOIN builds b ON b.id = ( \
+           SELECT f.id FROM builds f \
+           WHERE f.project_id = p.id AND f.finished_at IS NOT NULL \
+             AND f.status IN ('succeeded', 'failed', 'timed_out', 'canceled', 'expired') \
+           ORDER BY f.build_number DESC LIMIT 1) \
+         WHERE p.id IN ({placeholders})"
+    );
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
+    for id in &ids {
+        query = query.bind(*id);
+    }
+    let mut last_finished: HashMap<String, (String, i64)> = query
+        .fetch_all(pool)
+        .await?
+        .iter()
+        .map(|row| {
+            (
+                row.get("project_id"),
+                (row.get("status"), row.get("finished_at")),
+            )
+        })
+        .collect();
+
     let sql = format!(
         "SELECT project_id, execution_config FROM pipelines WHERE project_id IN ({placeholders})"
     );
@@ -180,6 +207,8 @@ pub async fn decorate_projects(
     for project in projects.iter_mut() {
         project.is_favorite = favorites.contains(&project.id);
         project.last_build_at = last_builds.get(&project.id).copied();
+        (project.last_build_status, project.last_build_finished_at) =
+            last_finished.remove(&project.id).unzip();
         let mut found = platforms.remove(&project.id).unwrap_or_default();
         found.sort_by_key(|p| match p {
             BuildPlatform::Android => 0,
@@ -1213,12 +1242,18 @@ mod tests {
             auto_add_pipelines: false,
             is_favorite: false,
             last_build_at: None,
+            last_build_status: None,
+            last_build_finished_at: None,
             platforms: vec![],
             live_version: None,
         }];
         decorate_projects(&pool, "u1", &mut projects).await.unwrap();
         assert!(projects[0].is_favorite);
         assert_eq!(projects[0].live_version.as_deref(), Some("2.1.0"));
+        // b5 is newer, but only finished builds have an outcome.
+        assert_eq!(projects[0].last_build_at, Some(now - 20));
+        assert_eq!(projects[0].last_build_status.as_deref(), Some("succeeded"));
+        assert_eq!(projects[0].last_build_finished_at, Some(now - 200));
         assert_eq!(
             projects[0].platforms,
             vec![BuildPlatform::Android, BuildPlatform::Ios]

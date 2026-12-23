@@ -930,8 +930,8 @@ pub struct ListBuildsQuery {
     pub created_after: Option<i64>,
     /// Unix seconds; builds created before this time.
     pub created_before: Option<i64>,
-    /// Free-text search across build number, branch, commit, pipeline and
-    /// project.
+    /// Free-text search across build number, branch, commit, app version,
+    /// pipeline and project.
     pub q: Option<String>,
     pub limit: Option<i64>,
     pub offset: Option<i64>,
@@ -947,17 +947,22 @@ fn escape_like(value: &str) -> String {
 }
 
 /// The `q` filter for `GET /v1/builds`. A number (with or without `#`)
-/// matches the build number; any text matches part of the branch, the start
-/// of the commit, or part of the pipeline or project name, ignoring case.
-/// Names come from subqueries so the count query needs no joins.
+/// matches the build number; any text matches part of the branch, commit
+/// title, commit author, pipeline or project name, or the start of the commit
+/// or app version. LIKE ignores the case of ASCII letters and compares others
+/// as typed, as SQLite's lower() does. Names come from subqueries so the
+/// count query needs no joins.
 fn build_search_condition(query: &str, bind_values: &mut Vec<String>) -> String {
     let needle = query.trim();
-    let escaped = escape_like(&needle.to_lowercase());
+    let escaped = escape_like(needle);
     bind_values.push(format!("%{escaped}%"));
     let contains = bind_values.len();
     bind_values.push(format!("{escaped}%"));
     let prefix = bind_values.len();
     let mut clauses = vec![
+        format!("builds.commit_title LIKE ?{contains} ESCAPE '\\'"),
+        format!("builds.commit_author LIKE ?{contains} ESCAPE '\\'"),
+        format!("builds.version_name LIKE ?{prefix} ESCAPE '\\'"),
         format!("lower(COALESCE(builds.branch, '')) LIKE ?{contains} ESCAPE '\\'"),
         format!("lower(COALESCE(builds.commit_sha, '')) LIKE ?{prefix} ESCAPE '\\'"),
         format!(
@@ -3876,8 +3881,24 @@ mod tests {
             .unwrap();
         }
 
+        exec(
+            &pool,
+            "UPDATE builds SET commit_title = 'Fix 100% crash when the cart_view is empty', \
+             commit_author = 'Mina Örn', version_name = '2.5.0' WHERE id = 'b2'",
+        )
+        .await;
+
         for (query, expected) in [
             ("#12", &["b1"][..]),
+            ("CRASH when", &["b2"]),
+            ("mina", &["b2"]),
+            ("Örn", &["b2"]),
+            ("2.5", &["b2"]),
+            ("5.0", &[]),
+            ("100%", &["b2"]),
+            ("0% c_ash", &[]),
+            ("cartxview", &[]),
+            ("cart_view", &["b2"]),
             ("120", &["b2"]),
             ("STRIPE", &["b1"]),
             ("abc123", &["b1"]),

@@ -23,13 +23,15 @@ use crate::util::ApiResult;
 const DAY: i64 = 86_400;
 const WINDOWS: [i64; 4] = [7, 14, 30, 90];
 const MAX_PROJECTS: usize = 50;
-const MAX_FAILING_PIPELINES: usize = 5;
+const DEFAULT_FAILING_PIPELINES: i64 = 5;
+const MAX_FAILING_PIPELINES: i64 = 200;
 
 #[derive(Debug, Deserialize)]
 pub struct BuildInsightsQuery {
     pub days: Option<i64>,
     pub project_id: Option<String>,
     pub utc_offset_minutes: Option<i64>,
+    pub failing_limit: Option<i64>,
 }
 
 /// Who may see which builds, and which project to narrow to.
@@ -107,15 +109,29 @@ pub async fn get_build_insights(
             "utc_offset_minutes must be between -720 and 840",
         ));
     }
+    let failing_limit = params.failing_limit.unwrap_or(DEFAULT_FAILING_PIPELINES);
+    if !(1..=MAX_FAILING_PIPELINES).contains(&failing_limit) {
+        return Err(bad_request(
+            "invalid_input",
+            "failing_limit must be between 1 and 200",
+        ));
+    }
     let privileged = auth.0.role == "owner" || auth.0.role == "admin";
     let scope = Scope {
         member_user_id: (!privileged).then_some(auth.0.user_id.as_str()),
         project_id: params.project_id.as_deref(),
     };
-    load_build_insights(&state.db, &scope, days, offset_minutes, now_unix())
-        .await
-        .map(Json)
-        .map_err(map_store_error("Failed to load build insights"))
+    load_build_insights(
+        &state.db,
+        &scope,
+        days,
+        offset_minutes,
+        failing_limit as usize,
+        now_unix(),
+    )
+    .await
+    .map(Json)
+    .map_err(map_store_error("Failed to load build insights"))
 }
 
 /// Unix seconds at the start of the caller's local day containing `now`.
@@ -130,6 +146,7 @@ async fn load_build_insights(
     scope: &Scope<'_>,
     days: i64,
     offset_minutes: i64,
+    failing_limit: usize,
     now: i64,
 ) -> Result<BuildInsightsResponse, sqlx::Error> {
     let since = local_day_start(now, offset_minutes) - (days - 1) * DAY;
@@ -213,7 +230,7 @@ async fn load_build_insights(
         daily: daily(&current, since, days),
         queue,
         projects: projects(&current),
-        failing_pipelines: failing_pipelines(&current),
+        failing_pipelines: failing_pipelines(&current, failing_limit),
     })
 }
 
@@ -348,7 +365,7 @@ fn projects(builds: &[&FinishedBuild]) -> Vec<ProjectBuildInsights> {
     projects
 }
 
-fn failing_pipelines(builds: &[&FinishedBuild]) -> Vec<FailingPipelineInsights> {
+fn failing_pipelines(builds: &[&FinishedBuild], limit: usize) -> Vec<FailingPipelineInsights> {
     let mut by_pipeline: HashMap<&str, Vec<&FinishedBuild>> = HashMap::new();
     for build in builds {
         by_pipeline
@@ -386,7 +403,7 @@ fn failing_pipelines(builds: &[&FinishedBuild]) -> Vec<FailingPipelineInsights> 
             .then_with(|| b.failures.cmp(&a.failures))
             .then_with(|| b.last_failed_at.cmp(&a.last_failed_at))
     });
-    pipelines.truncate(MAX_FAILING_PIPELINES);
+    pipelines.truncate(limit);
     pipelines
 }
 
@@ -498,7 +515,9 @@ mod tests {
         // Too old for either window.
         finished(&pool, SHOP, 6, "failed", 20 * DAY, 60).await;
 
-        let insights = load_build_insights(&pool, &OWNER, 7, 0, NOW).await.unwrap();
+        let insights = load_build_insights(&pool, &OWNER, 7, 0, 5, NOW)
+            .await
+            .unwrap();
 
         assert_eq!(insights.totals.finished, 4);
         assert_eq!(insights.totals.succeeded, 2);
@@ -522,7 +541,9 @@ mod tests {
         finished(&pool, SHOP, 1, "succeeded", 3_600, 600).await;
         finished(&pool, SHOP, 2, "failed", 7_200, 120).await;
         finished(&pool, SHOP, 3, "expired", 7_300, 0).await;
-        let before = load_build_insights(&pool, &OWNER, 7, 0, NOW).await.unwrap();
+        let before = load_build_insights(&pool, &OWNER, 7, 0, 5, NOW)
+            .await
+            .unwrap();
         sqlx::query(
             "UPDATE builds SET expired_from = status, status = 'expired' \
              WHERE build_number IN (1, 2)",
@@ -531,7 +552,9 @@ mod tests {
         .await
         .unwrap();
 
-        let after = load_build_insights(&pool, &OWNER, 7, 0, NOW).await.unwrap();
+        let after = load_build_insights(&pool, &OWNER, 7, 0, 5, NOW)
+            .await
+            .unwrap();
 
         assert_eq!(
             (
@@ -556,7 +579,9 @@ mod tests {
         finished(&pool, PAYMENTS, 3, "canceled", DAY + 100, 60).await;
         finished(&pool, PAYMENTS, 4, "timed_out", DAY, 60).await;
 
-        let insights = load_build_insights(&pool, &OWNER, 7, 0, NOW).await.unwrap();
+        let insights = load_build_insights(&pool, &OWNER, 7, 0, 5, NOW)
+            .await
+            .unwrap();
 
         let failing: Vec<_> = insights
             .failing_pipelines
@@ -590,6 +615,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn lists_as_many_failing_pipelines_as_asked_for() {
+        let pool = pool().await;
+        for n in 0..7 {
+            let id = format!("broken-{n}");
+            sqlx::query(
+                "INSERT INTO pipelines (id, project_id, name, created_at, updated_at) \
+                 VALUES (?1, 'p1', ?1, 0, 0)",
+            )
+            .bind(&id)
+            .execute(&pool)
+            .await
+            .unwrap();
+            finished(&pool, ("p1", &id), n, "failed", 3_600, 60).await;
+        }
+
+        for (limit, listed) in [(5, 5), (100, 7)] {
+            let insights = load_build_insights(&pool, &OWNER, 7, 0, limit, NOW)
+                .await
+                .unwrap();
+            assert_eq!(insights.failing_pipelines.len(), listed);
+        }
+    }
+
+    #[tokio::test]
     async fn counts_the_live_queue_without_approval_holds() {
         let pool = pool().await;
         build(&pool, SHOP, 1, "queued", 900, None, None).await;
@@ -601,7 +650,9 @@ mod tests {
             .await
             .unwrap();
 
-        let insights = load_build_insights(&pool, &OWNER, 7, 0, NOW).await.unwrap();
+        let insights = load_build_insights(&pool, &OWNER, 7, 0, 5, NOW)
+            .await
+            .unwrap();
 
         assert_eq!(insights.queue.waiting, 2);
         assert_eq!(insights.queue.awaiting_approval, 1);
@@ -627,7 +678,7 @@ mod tests {
             project_id: None,
         };
 
-        let insights = load_build_insights(&pool, &member, 7, 0, NOW)
+        let insights = load_build_insights(&pool, &member, 7, 0, 5, NOW)
             .await
             .unwrap();
 
