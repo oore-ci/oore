@@ -145,6 +145,7 @@ crates/oored/            Daemon — Axum HTTP server
 crates/oore/             Operator CLI — Clap
 crates/oore-runner/      Build runner agent
 crates/oore-contract/    Shared data types (Serde structs)
+crates/oore-ops/         Operations shared by the CLI and the MCP server
 crates/oore-google-play/ Google Play Developer API client
 crates/oore-cli-ui/      Shared terminal presentation for the CLIs
 shared/media/            Product screenshots used by the README

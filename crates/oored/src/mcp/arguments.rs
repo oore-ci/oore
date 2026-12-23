@@ -206,10 +206,13 @@ mod tests {
                 visit(items);
             }
         }
-        for tool in crate::mcp::tools::TOOLS {
-            let schema = (tool.schema)();
+        let own = crate::mcp::tools::TOOLS.iter().map(|tool| (tool.schema)());
+        let shared = oore_ops::REGISTRY
+            .iter()
+            .map(|entry| Value::Object((entry.input_schema)()));
+        for schema in own.chain(shared) {
             visit(&schema);
-            assert_eq!(schema["additionalProperties"], false, "{}", tool.name);
+            assert_eq!(schema["additionalProperties"], false, "{schema}");
         }
     }
 }

@@ -4,6 +4,7 @@ members = [
   "crates/oore-cli-ui",
   "crates/oore-contract",
   "crates/oore-google-play",
+  "crates/oore-ops",
   "crates/oore-runner",
   "crates/oored",
 ]
@@ -52,6 +53,7 @@ tower-http = { version = "0.6", features = ["cors"] }
 tower = { version = "0.5", features = ["util"] }
 tokio-util = "0.7"
 rmcp = { version = "3.10.0", default-features = false, features = ["server", "transport-streamable-http-server"] }
+schemars = "1"
 semver = "1"
 flate2 = "1"
 tar = "0.4"

@@ -26,6 +26,8 @@ use oore_contract::{
     SetupTrustedProxyConfigureRequest, UserProfileResponse, local_recovery_socket_path,
     parse_repository_config,
 };
+use oore_ops::Op as _;
+use oore_ops::build::{DiagnoseBuild, ShowBuild, WaitForBuild};
 use oore_runner::RunnerConfig;
 use ring::aead::{self, AES_256_GCM, Aad, BoundKey, NONCE_LEN, Nonce, NonceSequence, UnboundKey};
 use ring::rand::{SecureRandom, SystemRandom};
@@ -51,6 +53,7 @@ mod linux_runner_service;
 mod managed_services;
 mod mcp_bridge;
 mod notes_commands;
+mod ops;
 mod pipeline_credentials;
 mod project_commands;
 mod release_commands;
@@ -945,18 +948,19 @@ struct BuildArgs {
 enum BuildSubcommand {
     /// Queue a build of a pipeline, optionally naming its workflow.
     Run(build_commands::BuildRunArgs),
-    /// Follow a build to its result, and with --store to the store's answer.
-    /// Exits 1 when the build does not succeed, and 3 with --store when the
-    /// store blocks, rejects or fails its release.
+    #[command(
+        about = WaitForBuild::META.about,
+        after_help = "Exits 1 when the build does not succeed, and 3 with --store when the store \
+                      blocks, rejects or fails its release."
+    )]
     Watch(build_commands::BuildWatchArgs),
     /// List builds, newest first, with the ID first.
     List(build_commands::BuildListArgs),
-    /// Show one build: status, commit, version and steps.
-    Show(build_commands::BuildIdArgs),
+    #[command(about = ShowBuild::META.about)]
+    Show(ops::OpArgs<ShowBuild>),
     /// Print a build's log, or follow it with -f.
     Logs(build_logs::BuildLogsArgs),
-    /// Explain why a build failed: the step, the likely cause and fix, the
-    /// failed tests and the last lines of the log.
+    #[command(about = DiagnoseBuild::META.about)]
     Why(build_logs::BuildWhyArgs),
     /// Stop a queued or running build.
     Cancel(build_commands::BuildIdArgs),
@@ -12948,7 +12952,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             BuildSubcommand::Run(args) => block_on(build_commands::handle_build_run(args)),
             BuildSubcommand::Watch(args) => block_on(build_commands::handle_build_watch(args)),
             BuildSubcommand::List(args) => block_on(build_commands::handle_build_list(args)),
-            BuildSubcommand::Show(args) => block_on(build_commands::handle_build_show(args)),
+            BuildSubcommand::Show(args) => block_on(ops::run(args)),
             BuildSubcommand::Logs(args) => block_on(build_logs::handle_build_logs(args)),
             BuildSubcommand::Why(args) => block_on(build_logs::handle_build_why(args)),
             BuildSubcommand::Cancel(args) => block_on(build_commands::handle_build_cancel(args)),

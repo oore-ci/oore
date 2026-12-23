@@ -95,6 +95,7 @@ jobs:
               - 'crates/oore-cli-ui/**'
               - 'crates/oore-contract/**'
               - 'crates/oore-google-play/**'
+              - 'crates/oore-ops/**'
               - 'crates/oore-runner/**'
               - 'Cargo.toml'
               - 'Cargo.lock'

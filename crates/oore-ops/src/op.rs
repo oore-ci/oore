@@ -1,0 +1,175 @@
+use std::fmt::Display;
+use std::time::Duration;
+
+use schemars::JsonSchema;
+use serde::{Serialize, de::DeserializeOwned};
+use serde_json::{Map, Value};
+
+use crate::api::{Api, OpError};
+use crate::{BoxFuture, build, schema};
+
+/// What an operation may change, which decides who is offered it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Effect {
+    /// Reads only.
+    Read,
+    /// Makes a link that lets anyone who has it download a build. Offered to
+    /// everyone who can read the build, but not read-only.
+    Link,
+    /// Starts, stops or changes builds, notes and tester shares.
+    Build,
+    /// Pauses or halts a store release. Needs `release_operate`.
+    ReleaseOperate,
+    /// Raises, resumes, completes, approves or promotes. Needs
+    /// `release_manage`.
+    ReleaseManage,
+}
+
+pub struct Meta {
+    /// The MCP tool's name.
+    pub tool: &'static str,
+    /// The command after `oore`, such as `build show`.
+    pub command: &'static str,
+    /// A few words, for tool lists.
+    pub title: &'static str,
+    /// What it does, for people and agents.
+    pub about: &'static str,
+    /// What only an agent needs to know: when to pick this tool, and what
+    /// to call next. Empty when `about` says it all.
+    pub for_agents: &'static str,
+    /// Every API operation it may call, by operation ID. A test compares
+    /// this with what it really calls.
+    pub calls: &'static [&'static str],
+    pub effect: Effect,
+    /// Stops or throws away work, such as cancelling a build.
+    pub destructive: bool,
+    /// Calling it again with the same arguments changes nothing more.
+    pub idempotent: bool,
+}
+
+/// What surrounds one run of an operation.
+pub struct Cx<'a> {
+    pub api: &'a dyn Api,
+    /// The longest one call may take; `None` when it may take hours.
+    pub longest_wait: Option<Duration>,
+    /// How long to pause between checks when nothing says that something
+    /// changed.
+    pub poll: Duration,
+    /// Hears of progress, as one line of JSON and as text.
+    pub report: &'a (dyn Fn(&str, &str) -> Result<(), OpError> + Send + Sync),
+}
+
+impl Cx<'_> {
+    pub fn report(&self, event: &(impl Serialize + Display)) -> Result<(), OpError> {
+        let json = serde_json::to_string(event)
+            .map_err(|error| OpError::new("internal", error.to_string()))?;
+        (self.report)(&json, &event.to_string())
+    }
+}
+
+/// How a run that worked can still be bad news, such as a build that
+/// failed. The CLI exits with `exit`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Failure {
+    pub exit: u8,
+    pub code: &'static str,
+    pub message: String,
+}
+
+/// One operation. `Self` is its arguments: the fields, with their doc
+/// comments, types and defaults, are both the flags and the tool's input.
+pub trait Op: clap::Args + DeserializeOwned + JsonSchema + Send + Sync + 'static {
+    const META: Meta;
+    /// The full answer, which `--json` prints.
+    type Out: Serialize + Send + Sync;
+    /// The answer an agent gets: what says what it is and what state it is
+    /// in, since agents pay for every word they read. Empty options are left
+    /// out of it.
+    type View: Serialize + JsonSchema;
+
+    fn run(&self, cx: &Cx<'_>) -> impl Future<Output = Result<Self::Out, OpError>> + Send;
+    fn view(&self, out: Self::Out) -> Self::View;
+    /// The answer a person reads.
+    fn text(&self, out: &Self::Out) -> String;
+    fn failure(&self, _out: &Self::Out) -> Option<Failure> {
+        None
+    }
+}
+
+/// An operation with its types erased, as the MCP server uses it.
+pub struct Entry {
+    pub meta: Meta,
+    pub input_schema: fn() -> Map<String, Value>,
+    pub output_schema: fn() -> Map<String, Value>,
+    /// Runs it with a tool call's arguments, and answers its `View`.
+    pub call: Call,
+}
+
+type Call = for<'a> fn(Map<String, Value>, &'a Cx<'a>) -> BoxFuture<'a, Result<Value, OpError>>;
+
+impl Entry {
+    const fn of<T: Op>() -> Self {
+        Self {
+            meta: T::META,
+            input_schema: schema::input::<T>,
+            output_schema: schema::output::<T::View>,
+            call: |arguments, cx| Box::pin(call::<T>(arguments, cx)),
+        }
+    }
+}
+
+async fn call<T: Op>(mut arguments: Map<String, Value>, cx: &Cx<'_>) -> Result<Value, OpError> {
+    // Clients send null for an optional argument they leave out.
+    arguments.retain(|_, value| !value.is_null());
+    let op: T = serde_json::from_value(Value::Object(arguments))
+        .map_err(|error| OpError::new("invalid_arguments", error.to_string()))?;
+    let out = op.run(cx).await?;
+    let mut view = serde_json::to_value(op.view(out))
+        .map_err(|error| OpError::new("internal", error.to_string()))?;
+    schema::without_nulls(&mut view);
+    Ok(view)
+}
+
+/// Every operation, in the order tool lists show them.
+pub static REGISTRY: &[Entry] = &[
+    Entry::of::<build::ShowBuild>(),
+    Entry::of::<build::DiagnoseBuild>(),
+    Entry::of::<build::WaitForBuild>(),
+];
+
+pub fn find(tool: &str) -> Option<&'static Entry> {
+    REGISTRY.iter().find(|entry| entry.meta.tool == tool)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Without `deny_unknown_fields` a misspelled argument is ignored, and
+    /// the answer is about something the agent did not ask for.
+    #[test]
+    fn every_tool_refuses_unknown_arguments() {
+        for entry in REGISTRY {
+            assert_eq!(
+                (entry.input_schema)().get("additionalProperties"),
+                Some(&Value::Bool(false)),
+                "{} needs #[serde(deny_unknown_fields)]",
+                entry.meta.tool
+            );
+        }
+    }
+
+    #[test]
+    fn every_argument_is_described() {
+        for entry in REGISTRY {
+            let schema = (entry.input_schema)();
+            for (name, property) in schema["properties"].as_object().unwrap() {
+                assert!(
+                    property.get("description").is_some(),
+                    "{} {name}",
+                    entry.meta.tool
+                );
+            }
+        }
+    }
+}

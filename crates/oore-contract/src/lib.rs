@@ -1359,6 +1359,7 @@ pub enum BuildStatus {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum RunnerPolicyBlockReason {
     InstancePaused,
@@ -1646,6 +1647,7 @@ pub struct TargetSizeBudget {
 /// Build approval state. Pending builds stay `queued` but no runner claims them.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum BuildApprovalState {
     Pending,
@@ -1661,6 +1663,7 @@ impl_string_enum!(BuildApprovalState, err = "build approval state", {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct BuildApproval {
     pub state: BuildApprovalState,
     pub requested_at: i64,
@@ -1907,6 +1910,7 @@ pub struct Build {
 /// show beside the build status.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum BuildReleaseOutcome {
     /// Uploaded; the store is still processing it.
@@ -1993,6 +1997,7 @@ impl BuildReleaseOutcome {
 /// Another build, by id and number.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct BuildReference {
     pub id: String,
     pub build_number: i64,
@@ -2251,6 +2256,7 @@ pub struct BuildRetention {
 /// each pipeline's median build time.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct BuildQueueEstimate {
     /// Queued builds that a runner takes first.
     pub ahead: i64,
@@ -2442,6 +2448,7 @@ pub struct BuildTrendsResponse {
 /// the likely cause.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct BuildFailureHint {
     /// The step whose log the line is in.
     #[serde(default, skip_serializing_if = "Option::is_none")]

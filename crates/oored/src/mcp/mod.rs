@@ -23,6 +23,7 @@ mod exposure;
 mod extras;
 pub(crate) mod logs;
 pub mod oauth;
+mod ops;
 mod shape;
 mod tools;
 
@@ -37,6 +38,7 @@ use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
+use oore_ops::{Effect, REGISTRY};
 use rmcp::ServerHandler;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, GetPromptRequestParams,
@@ -310,12 +312,12 @@ impl OoreMcp {
 
 /// Whether the caller sees a tool. The API checks every call again; this
 /// only keeps tools a caller can never use out of the list.
-fn visible(spec: &tools::ToolSpec, session: &SessionInfo) -> bool {
-    match spec.kind {
-        tools::Kind::Read | tools::Kind::Link => true,
-        tools::Kind::Build => session.role != "qa_viewer" && session.has_ability(Ability::Build),
-        tools::Kind::ReleaseOperate => chosen_ability(session, Ability::ReleaseOperate),
-        tools::Kind::ReleaseManage => chosen_ability(session, Ability::ReleaseManage),
+fn visible(effect: Effect, session: &SessionInfo) -> bool {
+    match effect {
+        Effect::Read | Effect::Link => true,
+        Effect::Build => session.role != "qa_viewer" && session.has_ability(Ability::Build),
+        Effect::ReleaseOperate => chosen_ability(session, Ability::ReleaseOperate),
+        Effect::ReleaseManage => chosen_ability(session, Ability::ReleaseManage),
     }
 }
 
@@ -354,11 +356,16 @@ impl ServerHandler for OoreMcp {
         let Some(caller) = Self::caller(&context) else {
             return Err(rmcp::ErrorData::internal_error("missing caller", None));
         };
-        let listed = tools::TOOLS
+        let session = &caller.session;
+        let shared = REGISTRY
             .iter()
-            .filter(|spec| visible(spec, &caller.session))
-            .map(tools::describe)
-            .collect();
+            .filter(|entry| visible(entry.meta.effect, session))
+            .map(ops::describe);
+        let own = tools::TOOLS
+            .iter()
+            .filter(|spec| visible(spec.kind, session))
+            .map(tools::describe);
+        let listed = shared.chain(own).collect();
         Ok(ListToolsResult::with_all_items(listed))
     }
 
@@ -370,19 +377,29 @@ impl ServerHandler for OoreMcp {
         let (Some(caller), Some(api)) = (Self::caller(&context), self.client(&context)) else {
             return Err(rmcp::ErrorData::internal_error("missing caller", None));
         };
-        let Some(spec) = tools::find(&request.name).filter(|spec| visible(spec, &caller.session))
-        else {
+        let session = &caller.session;
+        let shared =
+            oore_ops::find(&request.name).filter(|entry| visible(entry.meta.effect, session));
+        let own = tools::find(&request.name).filter(|spec| visible(spec.kind, session));
+        if shared.is_none() && own.is_none() {
             return Err(rmcp::ErrorData::invalid_params(
                 format!("Unknown tool: {}", request.name),
                 None,
             ));
-        };
-        if !self.admit(&caller.session) {
+        }
+        if !self.admit(session) {
             return Ok(tools::ToolError::rate_limited().into_result().into());
         }
         let arguments = request.arguments.unwrap_or_default();
-        let may_read_admin = chosen_ability(&caller.session, Ability::ReadAdmin);
-        let result = match tools::call(spec, &api, &arguments, &context.ct, may_read_admin).await {
+        let answer = match (shared, own) {
+            (Some(entry), _) => ops::call(entry, &api, arguments, &context.ct).await,
+            (None, Some(spec)) => {
+                let may_read_admin = chosen_ability(session, Ability::ReadAdmin);
+                tools::call(spec, &api, &arguments, may_read_admin).await
+            }
+            (None, None) => unreachable!("refused above"),
+        };
+        let result = match answer {
             Ok(value) => {
                 let mut result =
                     CallToolResult::success(vec![ContentBlock::text(value.to_string())]);

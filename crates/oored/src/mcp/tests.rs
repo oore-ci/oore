@@ -2,9 +2,9 @@
 
 use serde_json::{Value, json};
 
-struct Daemon {
+pub(super) struct Daemon {
     inner: crate::store::test_db::TestDaemon,
-    dev: String,
+    pub(super) dev: String,
     qa: String,
     outsider: String,
 }
@@ -16,7 +16,7 @@ impl std::ops::Deref for Daemon {
     }
 }
 
-async fn daemon() -> Daemon {
+pub(super) async fn daemon() -> Daemon {
     let inner = crate::store::test_db::TestDaemon::start(&[
         "INSERT INTO external_access_network_settings (id, public_url, allowed_origins_json, created_at, updated_at) \
          VALUES (1, 'https://ci.example.com', '[\"https://app.example.com\"]', 0, 0)",

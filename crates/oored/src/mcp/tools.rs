@@ -2,34 +2,16 @@
 //! through [`ApiClient`], so permissions, token limits and audit entries
 //! are the API's own.
 
-use std::time::Instant;
-
 use rmcp::model::{CallToolResult, ContentBlock, JsonObject, Tool, ToolAnnotations};
 use serde_json::{Value, json};
-use tokio_util::sync::CancellationToken;
+
+use oore_ops::{Effect as Kind, OpError};
 
 use super::arguments;
-use super::client::{ApiClient, ApiFailure, MAX_WAIT};
+use super::client::{ApiClient, ApiFailure};
 use super::data;
 use super::logs;
 use super::shape;
-
-/// What a tool may change, which decides how it is marked and who sees it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Kind {
-    /// Reads only.
-    Read,
-    /// Makes a link that lets anyone who has it download a build. Offered to
-    /// everyone who can read the build, but not marked read-only.
-    Link,
-    /// Starts, stops or changes builds, notes and tester shares.
-    Build,
-    /// Pauses or halts a store release. Needs `release_operate`.
-    ReleaseOperate,
-    /// Raises, resumes, completes, approves or promotes. Needs
-    /// `release_manage`.
-    ReleaseManage,
-}
 
 pub struct ToolSpec {
     pub name: &'static str,
@@ -143,15 +125,6 @@ pub const TOOLS: &[ToolSpec] = &[
         )
     ),
     tool!(
-        "get_build",
-        "Get a build",
-        "One build: status, steps with their results, commit, and store release outcome.",
-        Kind::Read,
-        false,
-        true,
-        build_id_schema
-    ),
-    tool!(
         "get_build_logs",
         "Read build logs",
         "Reads a build's log. Returns the last lines by default; narrow with step and search. \
@@ -166,22 +139,6 @@ pub const TOOLS: &[ToolSpec] = &[
                 "search": {"type": "string", "description": "Only lines that contain this text, ignoring case."},
                 "tail": {"type": "integer", "minimum": 1, "maximum": logs::MAX_TAIL, "default": logs::DEFAULT_TAIL, "description": "How many of the last matching lines to return."},
                 "after_sequence": {"type": "integer", "description": "Only lines after this sequence, to read on from an earlier call."},
-            }),
-            &["build_id"],
-        )
-    ),
-    tool!(
-        "diagnose_build",
-        "Explain a failed build",
-        "Why a build failed: the failed step and exit code, the likely cause and fix, \
-         the last lines of that step, and failed tests. Start here for any failed build.",
-        Kind::Read,
-        false,
-        true,
-        || object(
-            json!({
-                "build_id": {"type": "string", "description": BUILD_ID},
-                "tail": {"type": "integer", "minimum": 1, "maximum": 200, "default": 40, "description": "How many log lines of the failed step to include."},
             }),
             &["build_id"],
         )
@@ -342,22 +299,6 @@ pub const TOOLS: &[ToolSpec] = &[
                 "idempotency_key": {"type": "string", "description": IDEMPOTENCY},
             }),
             &["app", "pipeline"],
-        )
-    ),
-    tool!(
-        "wait_for_build",
-        "Wait for a build",
-        "Waits up to about 50 seconds for a build to finish, then answers with its status. \
-         If done is false, call it again after next_check_seconds. Builds take 10 to 40 minutes.",
-        Kind::Read,
-        false,
-        true,
-        || object(
-            json!({
-                "build_id": {"type": "string", "description": BUILD_ID},
-                "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 50, "default": 45},
-            }),
-            &["build_id"],
         )
     ),
     tool!(
@@ -569,7 +510,7 @@ pub fn describe(spec: &ToolSpec) -> Tool {
 /// Any call that acts may be held for a person's approval ("ask a person
 /// first"); its answer then has only the waiting fields, so none of the
 /// tool's own fields can be required.
-fn allow_waiting(output: &mut JsonObject) {
+pub(super) fn allow_waiting(output: &mut JsonObject) {
     if let Some(Value::Object(properties)) = output.get_mut("properties") {
         properties.insert(
             "waiting_for_approval".into(),
@@ -604,10 +545,6 @@ fn output_schema(name: &str) -> Option<Value> {
             json!({"builds": array("Builds, newest first."), "total": {"type": "integer"}}),
             &["builds"],
         ),
-        "get_build" => (
-            json!({"id": {"type": "string"}, "status": {"type": "string"}, "steps": array("Steps with status and exit code.")}),
-            &["id", "status"],
-        ),
         "get_build_logs" => (
             json!({
                 "lines": {"type": "array", "items": {"type": "string"}, "description": "Log lines, each starting with its sequence."},
@@ -618,19 +555,6 @@ fn output_schema(name: &str) -> Option<Value> {
                 "note": {"type": "string"},
             }),
             &["lines", "truncated"],
-        ),
-        "diagnose_build" => (
-            json!({
-                "build_id": {"type": "string"},
-                "status": {"type": "string"},
-                "failed_step": {"type": ["object", "null"]},
-                "hint": {"type": ["object", "null"], "description": "Likely cause and fix."},
-                "log_tail": {"type": "array", "items": {"type": "string"}},
-                "log_tail_truncated": {"type": "boolean"},
-                "failed_tests": array("Failed tests: name, message."),
-                "failed_tests_total": {"type": "integer"},
-            }),
-            &["status"],
         ),
         "list_artifacts" => (
             json!({"artifacts": array("Artifacts: id, name, artifact_type, file_size.")}),
@@ -667,16 +591,6 @@ fn output_schema(name: &str) -> Option<Value> {
         "run_build" | "rerun_build" | "retry_step" => (
             json!({"build": build, "next": {"type": "string"}}),
             &["build"],
-        ),
-        "wait_for_build" => (
-            json!({
-                "done": {"type": "boolean"},
-                "status": {"type": "string"},
-                "build": build,
-                "next_check_seconds": {"type": "integer", "description": "When done is false: wait this long, then call again."},
-                "next": {"type": "string"},
-            }),
-            &["done", "status"],
         ),
         "cancel_build" => (json!({"build": build}), &[]),
         "get_approval_request" => (
@@ -792,22 +706,28 @@ impl ToolError {
     }
 }
 
-impl From<ApiFailure> for ToolError {
-    fn from(failure: ApiFailure) -> Self {
-        let hint = failure.hint.or_else(|| match failure.status.as_u16() {
-            401 => Some(
+impl From<OpError> for ToolError {
+    fn from(error: OpError) -> Self {
+        let hint = error.hint.or_else(|| match error.status {
+            Some(401) => Some(
                 "The token is missing, expired or revoked. Create a new API token in Oore.".into(),
             ),
-            403 => Some("This token or its owner may not do this.".into()),
+            Some(403) => Some("This token or its owner may not do this.".into()),
             _ => None,
         });
         Self {
-            message: failure.message,
-            code: failure.code,
-            status: Some(failure.status.as_u16()),
+            message: error.message,
+            code: error.code,
+            status: error.status,
             hint,
-            approval: failure.approval,
+            approval: error.approval,
         }
+    }
+}
+
+impl From<ApiFailure> for ToolError {
+    fn from(failure: ApiFailure) -> Self {
+        OpError::from(failure).into()
     }
 }
 
@@ -1017,7 +937,6 @@ pub async fn call(
     spec: &ToolSpec,
     api: &ApiClient,
     arguments: &JsonObject,
-    cancel: &CancellationToken,
     may_read_admin: bool,
 ) -> ToolResult {
     arguments::check(&(spec.schema)(), arguments).map_err(ToolError::usage)?;
@@ -1112,18 +1031,6 @@ pub async fn call(
                 json!({"builds": builds, "total": found.get("total").cloned().unwrap_or(json!(builds.len()))}),
             )
         }
-        "get_build" => {
-            let detail = api
-                .get(&format!("/v1/builds/{}", enc(&args.str("build_id")?)))
-                .await?;
-            let mut build = shape::build_detail(detail.get("build").unwrap_or(&Value::Null));
-            for field in ["queue", "retryable_steps"] {
-                if let Some(value) = detail.get(field).filter(|v| !v.is_null()) {
-                    build[field] = value.clone();
-                }
-            }
-            Ok(build)
-        }
         "get_build_logs" => {
             let build_id = args.str("build_id")?;
             let lines = logs::read_all(api, &build_id).await?;
@@ -1141,13 +1048,6 @@ pub async fn call(
             );
             result["build_id"] = json!(build_id);
             Ok(result)
-        }
-        "diagnose_build" => {
-            let id = args.str("build_id")?;
-            let tail = args.limit("tail", 40, 200)?;
-            Ok(api
-                .get(&format!("/v1/builds/{}/diagnosis?tail={tail}", enc(&id)))
-                .await?)
         }
         "list_artifacts" => {
             let found = api
@@ -1273,10 +1173,6 @@ pub async fn call(
                 )
                 .await?;
             Ok(started(&created))
-        }
-        "wait_for_build" => {
-            let seconds = args.limit("timeout_seconds", 45, MAX_WAIT.as_secs() as i64)? as u64;
-            wait_for_build(api, &args.str("build_id")?, seconds, cancel).await
         }
         "pause_release" => release_action(api, &args, "pause").await,
         "halt_release" => release_action(api, &args, "halt").await,
@@ -1463,74 +1359,6 @@ fn started(created: &Value) -> Value {
         "build": shape::build_row(build),
         "next": "Call wait_for_build with this build's id to follow it.",
     })
-}
-
-/// Waits for a build to finish, for at most `seconds`.
-async fn wait_for_build(
-    api: &ApiClient,
-    build_id: &str,
-    seconds: u64,
-    cancel: &CancellationToken,
-) -> ToolResult {
-    let deadline = Instant::now() + std::time::Duration::from_secs(seconds);
-    let path = format!("/v1/builds/{}", enc(build_id));
-    let mut build = inner(api.get(&path).await?, "build");
-    loop {
-        let status = build
-            .get("status")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        if shape::is_terminal(status) {
-            let mut result =
-                json!({"done": true, "status": status, "build": shape::build_detail(&build)});
-            if matches!(status, "failed" | "timed_out") {
-                result["next"] = json!("Call diagnose_build to see why it failed.");
-            }
-            return Ok(result);
-        }
-        let now = Instant::now();
-        if now >= deadline {
-            break;
-        }
-        let remaining = deadline - now;
-        // A daemon that can hold the request answers when the build changes.
-        // Others answer at once, and the pause below paces the polling.
-        let updated = build.get("updated_at").and_then(Value::as_i64).unwrap_or(0);
-        let wait = remaining.as_secs().clamp(1, 50);
-        let asked = Instant::now();
-        let poll = format!("{path}?wait={wait}&since_updated_at={updated}");
-        let next: Value = tokio::select! {
-            next = api.get(&poll) => next?,
-            () = cancel.cancelled() => return Err(ToolError::usage("The wait was cancelled.")),
-        };
-        let next = inner(next, "build");
-        let unchanged = next.get("updated_at") == build.get("updated_at");
-        build = next;
-        if unchanged && asked.elapsed() < std::time::Duration::from_secs(1) {
-            let pause = remaining.min(std::time::Duration::from_secs(3));
-            tokio::select! {
-                () = tokio::time::sleep(pause) => {}
-                () = cancel.cancelled() => return Err(ToolError::usage("The wait was cancelled.")),
-            }
-        }
-    }
-    let status = build
-        .get("status")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    let next_check = if matches!(status.as_str(), "queued" | "scheduled") {
-        30
-    } else {
-        15
-    };
-    Ok(json!({
-        "done": false,
-        "status": status,
-        "build": shape::build_row(&build),
-        "next_check_seconds": next_check,
-        "next": "The build is still going. Call wait_for_build again.",
-    }))
 }
 
 /// What an agent is told when the API answers `status` with `body`, if the

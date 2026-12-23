@@ -2401,6 +2401,7 @@ dependencies = [
  "libc",
  "oore-cli-ui",
  "oore-contract",
+ "oore-ops",
  "oore-runner",
  "rand 0.8.7",
  "reqwest",
@@ -2431,6 +2432,7 @@ name = "oore-contract"
 version = "0.1.54"
 dependencies = [
  "hex",
+ "schemars 1.2.1",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -2452,6 +2454,21 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "oore-ops"
+version = "0.1.54"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "clap",
+ "oore-contract",
+ "schemars 1.2.1",
+ "serde",
+ "serde_json",
+ "tokio",
+ "urlencoding",
 ]
 
 [[package]]
@@ -2496,6 +2513,7 @@ dependencies = [
  "metrics-exporter-prometheus",
  "oore-contract",
  "oore-google-play",
+ "oore-ops",
  "openidconnect",
  "opentelemetry",
  "opentelemetry-otlp",
