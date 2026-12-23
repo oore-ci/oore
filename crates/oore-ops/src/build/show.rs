@@ -6,7 +6,7 @@ use super::{headline, view::BuildView};
 use crate::api::{OpError, Request};
 use crate::args::Id;
 use crate::text::{ago, short_sha};
-use crate::{Cx, Effect, Meta, Op};
+use crate::{Command, Cx, Effect, Meta, Op};
 
 #[derive(Debug, clap::Args, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -18,7 +18,7 @@ pub struct ShowBuild {
 impl Op for ShowBuild {
     const META: Meta = Meta {
         tool: "get_build",
-        command: "build show",
+        command: Command::Is("build show"),
         title: "Get a build",
         about: "Show one build: status, commit, version, steps and store release.",
         for_agents: "",

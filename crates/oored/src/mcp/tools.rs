@@ -10,7 +10,6 @@ use oore_ops::{Effect as Kind, OpError};
 use super::arguments;
 use super::client::{ApiClient, ApiFailure};
 use super::data;
-use super::logs;
 use super::shape;
 
 pub struct ToolSpec {
@@ -26,7 +25,6 @@ pub struct ToolSpec {
 }
 
 const APP: &str = "App ID or exact app name.";
-const PIPELINE: &str = "Pipeline ID, or its exact name within the app.";
 const BUILD_ID: &str = "Build ID, as list_builds or run_build returns it.";
 const RELEASE_ID: &str = "Store release ID, from list_releases.";
 const REASON: &str = "Why, in a sentence. Shown in the release history and audit log.";
@@ -53,13 +51,6 @@ fn release_schema(required: &[&str]) -> Value {
     )
 }
 
-fn build_id_schema() -> Value {
-    object(
-        json!({"build_id": {"type": "string", "description": BUILD_ID}}),
-        &["build_id"],
-    )
-}
-
 macro_rules! tool {
     ($name:expr, $title:expr, $desc:expr, $kind:expr, $destr:expr, $idem:expr, $schema:expr) => {
         ToolSpec {
@@ -75,95 +66,6 @@ macro_rules! tool {
 }
 
 pub const TOOLS: &[ToolSpec] = &[
-    tool!(
-        "list_apps",
-        "List apps",
-        "Lists the apps (Oore projects) you can see, with their IDs, platforms and repository.",
-        Kind::Read,
-        false,
-        true,
-        || object(
-            json!({
-                "search": {"type": "string", "description": "Only apps whose name contains this."},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 25},
-            }),
-            &[],
-        )
-    ),
-    tool!(
-        "list_pipelines",
-        "List pipelines",
-        "Lists an app's pipelines: what each builds and whether its .oore.yaml is usable.",
-        Kind::Read,
-        false,
-        true,
-        || object(
-            json!({
-                "app": {"type": "string", "description": APP},
-                "search": {"type": "string", "description": "Only pipelines whose name contains this."},
-            }),
-            &["app"],
-        )
-    ),
-    tool!(
-        "list_builds",
-        "List builds",
-        "Lists recent builds, newest first. Filter by app, pipeline, status, branch or commit.",
-        Kind::Read,
-        false,
-        true,
-        || object(
-            json!({
-                "app": {"type": "string", "description": APP},
-                "pipeline": {"type": "string", "description": PIPELINE},
-                "status": {"type": "string", "enum": ["queued", "scheduled", "assigned", "running", "succeeded", "failed", "canceled", "timed_out", "expired"]},
-                "branch": {"type": "string"},
-                "commit_sha": {"type": "string", "description": "Full commit SHA or a prefix of it."},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 10},
-            }),
-            &[],
-        )
-    ),
-    tool!(
-        "get_build_logs",
-        "Read build logs",
-        "Reads a build's log. Returns the last lines by default; narrow with step and search. \
-         Each line starts with its sequence number. Says when lines were left out.",
-        Kind::Read,
-        false,
-        true,
-        || object(
-            json!({
-                "build_id": {"type": "string", "description": BUILD_ID},
-                "step": {"type": "string", "description": "Only this step's lines, by its name as get_build lists it."},
-                "search": {"type": "string", "description": "Only lines that contain this text, ignoring case."},
-                "tail": {"type": "integer", "minimum": 1, "maximum": logs::MAX_TAIL, "default": logs::DEFAULT_TAIL, "description": "How many of the last matching lines to return."},
-                "after_sequence": {"type": "integer", "description": "Only lines after this sequence, to read on from an earlier call."},
-            }),
-            &["build_id"],
-        )
-    ),
-    tool!(
-        "list_artifacts",
-        "List build artifacts",
-        "The files a build produced (APK, AAB, IPA and others), with their IDs and sizes.",
-        Kind::Read,
-        false,
-        true,
-        build_id_schema
-    ),
-    tool!(
-        "get_install_link",
-        "Get an install link",
-        "A short-lived link that installs an artifact on a phone, and a direct download link.",
-        Kind::Link,
-        false,
-        false,
-        || object(
-            json!({"artifact_id": {"type": "string", "description": "Artifact ID, from list_artifacts."}}),
-            &["artifact_id"],
-        )
-    ),
     tool!(
         "list_releases",
         "List store releases",
@@ -189,52 +91,6 @@ pub const TOOLS: &[ToolSpec] = &[
         false,
         true,
         || object(json!({"release_id": {"type": "string"}}), &["release_id"])
-    ),
-    tool!(
-        "get_store_readiness",
-        "Check store readiness",
-        "Whether a pipeline is ready to publish to the stores, and what blocks it.",
-        Kind::Read,
-        false,
-        true,
-        || object(
-            json!({
-                "pipeline": {"type": "string", "description": PIPELINE},
-                "app": {"type": "string", "description": "App ID or name. Needed when pipeline is a name."},
-            }),
-            &["pipeline"],
-        )
-    ),
-    tool!(
-        "validate_pipeline_file",
-        "Check a pipeline file",
-        "Checks the text of an .oore.yaml file and lists its errors, without saving anything.",
-        Kind::Read,
-        false,
-        true,
-        || object(
-            json!({
-                "yaml": {"type": "string", "description": "The whole .oore.yaml file."},
-                "workflow": {"type": "string", "description": "Check this workflow of the file."},
-            }),
-            &["yaml"],
-        )
-    ),
-    tool!(
-        "list_workflows",
-        "List workflows",
-        "The workflows a build of this pipeline can run, read from its .oore.yaml at a branch, tag or commit.",
-        Kind::Read,
-        false,
-        true,
-        || object(
-            json!({
-                "pipeline": {"type": "string", "description": PIPELINE},
-                "app": {"type": "string", "description": "App ID or name. Needed when pipeline is a name."},
-                "ref": {"type": "string", "description": "Branch, tag or commit. Default: the default branch."},
-            }),
-            &["pipeline"],
-        )
     ),
     tool!(
         "list_tester_groups",
@@ -277,69 +133,6 @@ pub const TOOLS: &[ToolSpec] = &[
                 "path": {"type": "string", "description": "Only this part of the answer, such as build.config_snapshot or entries.0."},
             }),
             &["operation"],
-        )
-    ),
-    tool!(
-        "run_build",
-        "Start a build",
-        "Starts a build of a pipeline. Returns the new build at once; then call wait_for_build.",
-        Kind::Build,
-        false,
-        false,
-        || object(
-            json!({
-                "app": {"type": "string", "description": APP},
-                "pipeline": {"type": "string", "description": PIPELINE},
-                "branch": {"type": "string", "description": "Default: the app's default branch."},
-                "commit_sha": {"type": "string"},
-                "workflow": {"type": "string", "description": "Workflow from the .oore.yaml. Default: the pipeline's."},
-                "platforms": {"type": "array", "items": {"type": "string", "enum": ["android", "ios"]}, "description": "Build only these platforms."},
-                "changelog": {"type": "string", "description": "What changed, for testers."},
-                "store_notes": {"type": "string", "description": "What's new text for the stores."},
-                "idempotency_key": {"type": "string", "description": IDEMPOTENCY},
-            }),
-            &["app", "pipeline"],
-        )
-    ),
-    tool!(
-        "cancel_build",
-        "Cancel a build",
-        "Stops a queued or running build.",
-        Kind::Build,
-        true,
-        true,
-        build_id_schema
-    ),
-    tool!(
-        "rerun_build",
-        "Re-run a build",
-        "Starts a new build with the same commit and settings as an earlier one.",
-        Kind::Build,
-        false,
-        false,
-        || object(
-            json!({
-                "build_id": {"type": "string", "description": BUILD_ID},
-                "idempotency_key": {"type": "string", "description": IDEMPOTENCY},
-            }),
-            &["build_id"],
-        )
-    ),
-    tool!(
-        "retry_step",
-        "Retry from a step",
-        "Starts a new build that reuses an earlier build's results up to a step and runs from that step on, \
-         such as retrying only a failed store upload.",
-        Kind::Build,
-        false,
-        false,
-        || object(
-            json!({
-                "build_id": {"type": "string", "description": BUILD_ID},
-                "step": {"type": "string", "description": "Step name, from the build's retry_steps."},
-                "idempotency_key": {"type": "string", "description": IDEMPOTENCY},
-            }),
-            &["build_id", "step"],
         )
     ),
     tool!(
@@ -489,7 +282,7 @@ pub fn describe(spec: &ToolSpec) -> Tool {
         Value::Object(map) => map,
         _ => JsonObject::new(),
     };
-    let annotations = ToolAnnotations::with_title(spec.title)
+    let annotations = ToolAnnotations::new()
         .read_only(spec.kind == Kind::Read)
         .destructive(spec.destructive)
         .idempotent(spec.idempotent)
@@ -514,12 +307,9 @@ pub(super) fn allow_waiting(output: &mut JsonObject) {
     if let Some(Value::Object(properties)) = output.get_mut("properties") {
         properties.insert(
             "waiting_for_approval".into(),
-            json!({"type": "boolean", "description": "True when a person must approve the call first. Nothing was done yet."}),
+            json!({"type": "boolean", "description": "Nothing was done yet."}),
         );
-        properties.insert(
-            "approval_request".into(),
-            json!({"type": "object", "description": "The approval request: id, status, summary, ability, url, expires_at. Follow it with get_approval_request."}),
-        );
+        properties.insert("approval_request".into(), json!({"type": "object"}));
         properties
             .entry("next")
             .or_insert(json!({"type": "string"}));
@@ -531,39 +321,7 @@ pub(super) fn allow_waiting(output: &mut JsonObject) {
 /// typed, and the API may add more.
 fn output_schema(name: &str) -> Option<Value> {
     let array = |description: &str| json!({"type": "array", "description": description, "items": {"type": "object"}});
-    let build = json!({"type": "object", "description": "A build: id, build_number, status, branch, commit, steps."});
     let (properties, required): (Value, &[&str]) = match name {
-        "list_apps" => (
-            json!({"apps": array("Apps: id, name, platforms, repository."), "total": {"type": "integer"}}),
-            &["apps"],
-        ),
-        "list_pipelines" => (
-            json!({"app_id": {"type": "string"}, "pipelines": array("Pipelines: id, name, workflow, config_path, health.")}),
-            &["pipelines"],
-        ),
-        "list_builds" => (
-            json!({"builds": array("Builds, newest first."), "total": {"type": "integer"}}),
-            &["builds"],
-        ),
-        "get_build_logs" => (
-            json!({
-                "lines": {"type": "array", "items": {"type": "string"}, "description": "Log lines, each starting with its sequence."},
-                "returned": {"type": "integer"},
-                "matching_lines": {"type": "integer"},
-                "truncated": {"type": "boolean", "description": "True when matching lines were left out."},
-                "steps": {"type": "array", "items": {"type": "string"}},
-                "note": {"type": "string"},
-            }),
-            &["lines", "truncated"],
-        ),
-        "list_artifacts" => (
-            json!({"artifacts": array("Artifacts: id, name, artifact_type, file_size.")}),
-            &["artifacts"],
-        ),
-        "get_install_link" => (
-            json!({"install_url": {"type": "string"}, "download_url": {"type": "string"}, "expires_at": {"type": "integer"}}),
-            &["install_url"],
-        ),
         "list_releases" => (
             json!({"releases": array("Store releases."), "total": {"type": "integer"}}),
             &["releases"],
@@ -572,27 +330,10 @@ fn output_schema(name: &str) -> Option<Value> {
             json!({"id": {"type": "string"}, "state": {"type": "string"}, "allowed_actions": {"type": "array", "items": {"type": "string"}}}),
             &["id", "state"],
         ),
-        "get_store_readiness" => (
-            json!({"pipeline_id": {"type": "string"}, "items": array("Readiness checks.")}),
-            &[],
-        ),
-        "validate_pipeline_file" => (
-            json!({"valid": {"type": "boolean"}, "errors": {"type": "array", "items": {"type": "string"}}}),
-            &["valid", "errors"],
-        ),
-        "list_workflows" => (
-            json!({"workflows": array("Workflows in the file."), "errors": {"type": "array", "items": {"type": "string"}}}),
-            &[],
-        ),
         "list_tester_groups" => (
             json!({"groups": array("Groups: id, name, member_count.")}),
             &["groups"],
         ),
-        "run_build" | "rerun_build" | "retry_step" => (
-            json!({"build": build, "next": {"type": "string"}}),
-            &["build"],
-        ),
-        "cancel_build" => (json!({"build": build}), &[]),
         "get_approval_request" => (
             json!({"id": {"type": "string"}, "status": {"type": "string", "description": "pending, running, approved, failed, denied or expired."}, "result": {"type": "object"}, "next": {"type": "string"}}),
             &["id", "status"],
@@ -719,7 +460,7 @@ impl From<OpError> for ToolError {
             message: error.message,
             code: error.code,
             status: error.status,
-            hint,
+            hint: hint.map(|hint| oore_ops::name_operations(&hint, |meta| meta.tool.to_string())),
             approval: error.approval,
         }
     }
@@ -860,54 +601,6 @@ async fn resolve_app_id(api: &ApiClient, value: &str) -> Result<String, ToolErro
         .ok_or_else(|| ToolError::usage("The app has no ID"))
 }
 
-/// Finds a pipeline by ID, or by its exact name within an app.
-async fn resolve_pipeline(
-    api: &ApiClient,
-    value: &str,
-    app: Option<&str>,
-) -> Result<Value, ToolError> {
-    match api.get(&format!("/v1/pipelines/{}", enc(value))).await {
-        Ok(detail) => {
-            let pipeline = inner(detail, "pipeline");
-            if let Some(app) = app {
-                let app_id = resolve_app_id(api, app).await?;
-                if pipeline.get("project_id").and_then(Value::as_str) != Some(app_id.as_str()) {
-                    return Err(ToolError::not_found(
-                        format!("Pipeline {value:?} belongs to another app."),
-                        "Call list_pipelines for the app.",
-                    ));
-                }
-            }
-            return Ok(pipeline);
-        }
-        Err(failure) if failure.status.as_u16() == 404 => {}
-        Err(failure) => return Err(failure.into()),
-    }
-    let Some(app) = app else {
-        return Err(ToolError::not_found(
-            format!("No pipeline with the ID {value:?}."),
-            "To find a pipeline by name, also pass app.",
-        ));
-    };
-    let app_id = resolve_app_id(api, app).await?;
-    let found = api
-        .get(&format!(
-            "/v1/projects/{}/pipelines?search={}&limit=100",
-            enc(&app_id),
-            enc(value)
-        ))
-        .await?;
-    pick_unique_by_name(
-        &found,
-        "pipelines",
-        value,
-        format!("The app has no pipeline with the ID or name {value:?}."),
-        "Call list_pipelines to see the app's pipelines.",
-        format!("More than one pipeline is named {value:?}."),
-        "Pass the pipeline ID from list_pipelines.",
-    )
-}
-
 /// Single-item answers wrap the item, such as `{"build": {...}}`.
 fn inner(mut detail: Value, key: &str) -> Value {
     match detail.get_mut(key) {
@@ -963,117 +656,6 @@ pub async fn call(
             )
             .await
         }
-        "list_apps" => {
-            let limit = args.limit("limit", 25, 100)?;
-            let found = api
-                .get(&format!(
-                    "/v1/projects{}",
-                    query(&[
-                        ("search", args.opt_str("search")?),
-                        ("limit", Some(limit.to_string())),
-                    ])
-                ))
-                .await?;
-            let apps: Vec<Value> = list(&found, "projects").iter().map(shape::app).collect();
-            Ok(
-                json!({"apps": apps, "total": found.get("total").cloned().unwrap_or(json!(apps.len()))}),
-            )
-        }
-        "list_pipelines" => {
-            let app_id = resolve_app_id(api, &args.str("app")?).await?;
-            let found = api
-                .get(&format!(
-                    "/v1/projects/{}/pipelines{}",
-                    enc(&app_id),
-                    query(&[
-                        ("search", args.opt_str("search")?),
-                        ("limit", Some("100".into())),
-                    ])
-                ))
-                .await?;
-            let pipelines: Vec<Value> = list(&found, "pipelines")
-                .iter()
-                .map(shape::pipeline)
-                .collect();
-            Ok(json!({"app_id": app_id, "pipelines": pipelines}))
-        }
-        "list_builds" => {
-            let app = args.opt_str("app")?;
-            let app_id = match app.as_deref() {
-                Some(app) => Some(resolve_app_id(api, app).await?),
-                None => None,
-            };
-            let pipeline_id = match args.opt_str("pipeline")? {
-                Some(pipeline) => Some(id_of(
-                    &resolve_pipeline(api, &pipeline, app.as_deref()).await?,
-                )),
-                None => None,
-            };
-            let limit = args.limit("limit", 10, 50)?;
-            let found = api
-                .get(&format!(
-                    "/v1/builds{}",
-                    query(&[
-                        ("project_id", app_id),
-                        ("pipeline_id", pipeline_id),
-                        ("status", args.opt_str("status")?),
-                        ("branch", args.opt_str("branch")?),
-                        ("commit_sha", args.opt_str("commit_sha")?),
-                        ("limit", Some(limit.to_string())),
-                    ])
-                ))
-                .await?;
-            let builds: Vec<Value> = list(&found, "builds")
-                .iter()
-                .map(shape::build_row)
-                .collect();
-            Ok(
-                json!({"builds": builds, "total": found.get("total").cloned().unwrap_or(json!(builds.len()))}),
-            )
-        }
-        "get_build_logs" => {
-            let build_id = args.str("build_id")?;
-            let lines = logs::read_all(api, &build_id).await?;
-            let tail = args
-                .opt_int("tail")?
-                .map(|n| n.clamp(1, logs::MAX_TAIL as i64) as usize);
-            let mut result = logs::select(
-                &lines,
-                &logs::Filter {
-                    step: args.opt_str("step")?,
-                    search: args.opt_str("search")?,
-                    tail,
-                    after_sequence: args.opt_int("after_sequence")?,
-                },
-            );
-            result["build_id"] = json!(build_id);
-            Ok(result)
-        }
-        "list_artifacts" => {
-            let found = api
-                .get(&format!(
-                    "/v1/builds/{}/artifacts",
-                    enc(&args.str("build_id")?)
-                ))
-                .await?;
-            let artifacts: Vec<Value> = list(&found, "artifacts")
-                .iter()
-                .map(shape::artifact)
-                .collect();
-            Ok(json!({"artifacts": artifacts}))
-        }
-        "get_install_link" => {
-            let link = api
-                .post(
-                    &format!(
-                        "/v1/artifacts/{}/install-link",
-                        enc(&args.str("artifact_id")?)
-                    ),
-                    None,
-                )
-                .await?;
-            Ok(link)
-        }
         "list_releases" => {
             let app_id = match args.opt_str("app")? {
                 Some(app) => Some(resolve_app_id(api, &app).await?),
@@ -1110,34 +692,6 @@ pub async fn call(
             }
             Ok(result)
         }
-        "get_store_readiness" => {
-            let app = args.opt_str("app")?;
-            let pipeline = resolve_pipeline(api, &args.str("pipeline")?, app.as_deref()).await?;
-            Ok(api
-                .get(&format!(
-                    "/v1/pipelines/{}/publish/readiness",
-                    enc(&id_of(&pipeline))
-                ))
-                .await?)
-        }
-        "validate_pipeline_file" => {
-            let mut body = json!({"repository_yaml": args.str("yaml")?});
-            if let Some(workflow) = args.opt_str("workflow")? {
-                body["workflow"] = json!(workflow);
-            }
-            Ok(api.post("/v1/pipelines/validate", Some(body)).await?)
-        }
-        "list_workflows" => {
-            let app = args.opt_str("app")?;
-            let pipeline = resolve_pipeline(api, &args.str("pipeline")?, app.as_deref()).await?;
-            Ok(api
-                .get(&format!(
-                    "/v1/pipelines/{}/workflows{}",
-                    enc(&id_of(&pipeline)),
-                    query(&[("ref", args.opt_str("ref")?)])
-                ))
-                .await?)
-        }
         "list_tester_groups" => {
             let found = api.get("/v1/tester-groups").await?;
             let groups: Vec<Value> = list(&found, "groups")
@@ -1145,34 +699,6 @@ pub async fn call(
                 .map(shape::tester_group)
                 .collect();
             Ok(json!({"groups": groups}))
-        }
-        "run_build" => {
-            let app = args.str("app")?;
-            let app_id = resolve_app_id(api, &app).await?;
-            let pipeline = resolve_pipeline(api, &args.str("pipeline")?, Some(&app_id)).await?;
-            let mut body = json!({"pipeline_id": id_of(&pipeline)});
-            for field in [
-                "branch",
-                "commit_sha",
-                "workflow",
-                "changelog",
-                "store_notes",
-            ] {
-                if let Some(value) = args.opt_str(field)? {
-                    body[field] = json!(value);
-                }
-            }
-            if let Some(platforms) = args.raw("platforms") {
-                body["platforms"] = platforms.clone();
-            }
-            let created = api
-                .post_idempotent(
-                    &format!("/v1/projects/{}/builds", enc(&app_id)),
-                    Some(body),
-                    args.opt_str("idempotency_key")?.as_deref(),
-                )
-                .await?;
-            Ok(started(&created))
         }
         "pause_release" => release_action(api, &args, "pause").await,
         "halt_release" => release_action(api, &args, "halt").await,
@@ -1218,38 +744,6 @@ pub async fn call(
             Ok(
                 json!({"promotion": answer, "next": "Follow the release with get_release or list_releases."}),
             )
-        }
-        "cancel_build" => {
-            let answer = api
-                .post(
-                    &format!("/v1/builds/{}/cancel", enc(&args.str("build_id")?)),
-                    None,
-                )
-                .await?;
-            Ok(match answer.get("build") {
-                Some(build) => json!({"build": shape::build_row(build)}),
-                None => answer,
-            })
-        }
-        "rerun_build" => {
-            let created = api
-                .post_idempotent(
-                    &format!("/v1/builds/{}/rerun", enc(&args.str("build_id")?)),
-                    None,
-                    args.opt_str("idempotency_key")?.as_deref(),
-                )
-                .await?;
-            Ok(started(&created))
-        }
-        "retry_step" => {
-            let created = api
-                .post_idempotent(
-                    &format!("/v1/builds/{}/retry-step", enc(&args.str("build_id")?)),
-                    Some(json!({"step": args.str("step")?})),
-                    args.opt_str("idempotency_key")?.as_deref(),
-                )
-                .await?;
-            Ok(started(&created))
         }
         "set_release_notes" => {
             let app_id = resolve_app_id(api, &args.str("app")?).await?;
@@ -1351,14 +845,6 @@ async fn release_action(api: &ApiClient, args: &Args<'_>, action: &str) -> ToolR
         "release": shape::release(&answer),
         "next": "Check the release with get_release. The store can take a few minutes to show the change.",
     }))
-}
-
-fn started(created: &Value) -> Value {
-    let build = created.get("build").unwrap_or(created);
-    json!({
-        "build": shape::build_row(build),
-        "next": "Call wait_for_build with this build's id to follow it.",
-    })
 }
 
 /// What an agent is told when the API answers `status` with `body`, if the

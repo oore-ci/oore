@@ -8,7 +8,7 @@ use super::{is_failure, is_finished};
 use crate::api::{Api, OpError, Request};
 use crate::args::{Bounded, Id};
 use crate::logs::{LogFilter, fetch_chunks, log_lines};
-use crate::{Cx, Effect, Meta, Op};
+use crate::{Command, Cx, Effect, Meta, Op};
 
 #[derive(Debug, clap::Args, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -25,7 +25,7 @@ pub struct DiagnoseBuild {
 impl Op for DiagnoseBuild {
     const META: Meta = Meta {
         tool: "diagnose_build",
-        command: "build why",
+        command: Command::Is("build why"),
         title: "Explain a failed build",
         about: "Explain why a build failed: the step, the likely cause and fix, the failed tests \
                 and the last lines of the log.",
@@ -174,7 +174,7 @@ async fn diagnose_from_parts(
             })
             .collect();
     }
-    let chunks = fetch_chunks(api, build_id, None).await?;
+    let (chunks, _) = fetch_chunks(api, build_id, None, None).await?;
     let mut current = None;
     let step = diagnosis
         .failed_step

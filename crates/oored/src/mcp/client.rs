@@ -95,10 +95,6 @@ impl ApiClient {
         self.send(Method::GET, path, None, None).await
     }
 
-    pub async fn post(&self, path: &str, body: Option<Value>) -> Result<Value, ApiFailure> {
-        self.send(Method::POST, path, body, None).await
-    }
-
     pub async fn post_idempotent(
         &self,
         path: &str,

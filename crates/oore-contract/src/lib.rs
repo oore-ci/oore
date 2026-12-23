@@ -1344,6 +1344,7 @@ pub struct ListSourceRepositoriesResponse {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum BuildStatus {
     Queued,
@@ -3653,6 +3654,7 @@ pub struct ArtifactDownloadLinkResponse {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ArtifactInstallPlatform {
     Android,
@@ -4297,6 +4299,7 @@ pub struct ListProjectsResponse {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ProjectRole {
     Maintainer,
@@ -4385,12 +4388,23 @@ pub struct ListProjectMemberCandidatesResponse {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum BuildPlatform {
     #[default]
     Android,
     Ios,
     Macos,
+}
+
+impl BuildPlatform {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Android => "android",
+            Self::Ios => "ios",
+            Self::Macos => "macos",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -4525,6 +4539,7 @@ pub struct RepositoryWorkflowExecutionPreview {
 /// What Oore found at a pipeline's config path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum PipelineFileState {
     /// No file, so the pipeline's UI configuration applies.
@@ -4590,6 +4605,7 @@ pub struct PipelineWorkflowsResponse {
 /// branch, from the last time Oore read the repository.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum PipelineHealthState {
     /// The file exists and parses, and the pipeline's workflow is in it.
@@ -4608,6 +4624,7 @@ pub enum PipelineHealthState {
 /// listing.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct PipelineHealth {
     pub state: PipelineHealthState,
     /// What is wrong, in one line. Absent when `state` is `ok`.
@@ -5236,6 +5253,7 @@ pub struct ValidatePipelineRequest {
 
 #[derive(Debug, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ValidatePipelineResponse {
     pub valid: bool,
     pub errors: Vec<String>,
@@ -5730,6 +5748,7 @@ pub struct GooglePlayPublishConfig {
 /// What a failed pre-flight check does to the publish step.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum PublishPreflight {
     /// Warn until the pipeline has had a release accepted by the store,
@@ -7734,6 +7753,7 @@ pub struct StoreVitalsResponse {
 /// Store a release is published to.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ReleaseStore {
     GooglePlay,
@@ -8253,6 +8273,7 @@ pub struct StoreSyncResponse {
 /// How serious a store readiness finding is.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ReadinessLevel {
     Ok,
@@ -8265,6 +8286,7 @@ pub enum ReadinessLevel {
 /// One store readiness finding for a pipeline's publishing.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct StoreReadinessItem {
     pub store: ReleaseStore,
     /// Stable identifier, such as `age_rating` or `version_live`.
@@ -8284,6 +8306,7 @@ pub struct StoreReadinessItem {
 /// `GET /v1/pipelines/{pipeline_id}/publish/readiness`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct StoreReadinessResponse {
     pub pipeline_id: String,
     #[cfg_attr(feature = "openapi", schema(required = true))]

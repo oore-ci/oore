@@ -27,7 +27,12 @@ use oore_contract::{
     parse_repository_config,
 };
 use oore_ops::Op as _;
-use oore_ops::build::{DiagnoseBuild, ShowBuild, WaitForBuild};
+use oore_ops::app::ListApps;
+use oore_ops::build::{
+    CancelBuild, DiagnoseBuild, GetInstallLinks, ListArtifacts, ListBuilds, ReadBuildLog,
+    RerunBuild, RetryStep, RunBuild, ShowBuild, WaitForBuild,
+};
+use oore_ops::pipeline::{CheckStoreReadiness, ListPipelines, ListWorkflows};
 use oore_runner::RunnerConfig;
 use ring::aead::{self, AES_256_GCM, Aad, BoundKey, NONCE_LEN, Nonce, NonceSequence, UnboundKey};
 use ring::rand::{SecureRandom, SystemRandom};
@@ -55,7 +60,6 @@ mod mcp_bridge;
 mod notes_commands;
 mod ops;
 mod pipeline_credentials;
-mod project_commands;
 mod release_commands;
 mod secret_commands;
 mod setup_journey;
@@ -917,13 +921,15 @@ enum PipelineSubcommand {
     Plan(PipelinePlanArgs),
     /// Rewrite a version 1 pipeline file as version 2.
     Migrate(PipelineMigrateArgs),
-    /// List the workflows a build of a pipeline can name, read from its file.
-    Workflows(build_commands::PipelineWorkflowsArgs),
-    /// Check what would stop the pipeline's next store upload. Exits 2 when
-    /// something blocks it.
-    Readiness(build_commands::PipelineReadinessArgs),
-    /// List pipelines, of one app or of every app.
-    List(project_commands::PipelineListArgs),
+    #[command(about = ListWorkflows::META.about)]
+    Workflows(ops::OpArgs<ListWorkflows>),
+    #[command(
+        about = CheckStoreReadiness::META.about,
+        after_help = "Exits 2 when something blocks the upload."
+    )]
+    Readiness(ops::OpArgs<CheckStoreReadiness>),
+    #[command(about = ListPipelines::META.about)]
+    List(ops::OpArgs<ListPipelines>),
 }
 
 #[derive(Debug, Args)]
@@ -934,8 +940,8 @@ struct ProjectArgs {
 
 #[derive(Debug, Subcommand)]
 enum ProjectSubcommand {
-    /// List apps, with the ID first.
-    List(project_commands::ProjectListArgs),
+    #[command(about = ListApps::META.about)]
+    List(ops::OpArgs<ListApps>),
 }
 
 #[derive(Debug, Args)]
@@ -946,7 +952,7 @@ struct BuildArgs {
 
 #[derive(Debug, Subcommand)]
 enum BuildSubcommand {
-    /// Queue a build of a pipeline, optionally naming its workflow.
+    #[command(about = RunBuild::META.about)]
     Run(build_commands::BuildRunArgs),
     #[command(
         about = WaitForBuild::META.about,
@@ -954,24 +960,24 @@ enum BuildSubcommand {
                       blocks, rejects or fails its release."
     )]
     Watch(build_commands::BuildWatchArgs),
-    /// List builds, newest first, with the ID first.
-    List(build_commands::BuildListArgs),
+    #[command(about = ListBuilds::META.about)]
+    List(ops::OpArgs<ListBuilds>),
     #[command(about = ShowBuild::META.about)]
     Show(ops::OpArgs<ShowBuild>),
-    /// Print a build's log, or follow it with -f.
+    #[command(about = ReadBuildLog::META.about)]
     Logs(build_logs::BuildLogsArgs),
     #[command(about = DiagnoseBuild::META.about)]
     Why(build_logs::BuildWhyArgs),
-    /// Stop a queued or running build.
-    Cancel(build_commands::BuildIdArgs),
-    /// Start a new build of the same commit and settings.
-    Rerun(build_commands::BuildIdArgs),
-    /// Run one step of a finished build again, such as a store upload.
-    RetryStep(build_commands::BuildRetryStepArgs),
-    /// List the files a build made.
-    Artifacts(build_commands::BuildIdArgs),
-    /// Print a link to install the build on a phone.
-    InstallLink(build_commands::BuildInstallLinkArgs),
+    #[command(about = CancelBuild::META.about)]
+    Cancel(ops::OpArgs<CancelBuild>),
+    #[command(about = RerunBuild::META.about)]
+    Rerun(ops::OpArgs<RerunBuild>),
+    #[command(about = RetryStep::META.about)]
+    RetryStep(ops::OpArgs<RetryStep>),
+    #[command(about = ListArtifacts::META.about)]
+    Artifacts(ops::OpArgs<ListArtifacts>),
+    #[command(about = GetInstallLinks::META.about)]
+    InstallLink(ops::OpArgs<GetInstallLinks>),
     /// Send a build to a tester group by email.
     Share(tester_commands::BuildShareArgs),
 }
@@ -12930,15 +12936,9 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             PipelineSubcommand::Validate(args) => handle_pipeline_validate(args),
             PipelineSubcommand::Plan(args) => handle_pipeline_plan(args),
             PipelineSubcommand::Migrate(args) => handle_pipeline_migrate(args),
-            PipelineSubcommand::Workflows(args) => {
-                block_on(build_commands::handle_pipeline_workflows(args))
-            }
-            PipelineSubcommand::Readiness(args) => {
-                block_on(build_commands::handle_pipeline_readiness(args))
-            }
-            PipelineSubcommand::List(args) => {
-                block_on(project_commands::handle_pipeline_list(args))
-            }
+            PipelineSubcommand::Workflows(args) => block_on(ops::run(args)),
+            PipelineSubcommand::Readiness(args) => block_on(ops::run(args)),
+            PipelineSubcommand::List(args) => block_on(ops::run(args)),
         },
         Commands::Notes(args) => block_on(notes_commands::handle_notes(args)),
         Commands::Token(args) => admin_api::run(token_commands::handle(args)),
@@ -12951,25 +12951,19 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Commands::Build(build) => match build.command {
             BuildSubcommand::Run(args) => block_on(build_commands::handle_build_run(args)),
             BuildSubcommand::Watch(args) => block_on(build_commands::handle_build_watch(args)),
-            BuildSubcommand::List(args) => block_on(build_commands::handle_build_list(args)),
+            BuildSubcommand::List(args) => block_on(ops::run(args)),
             BuildSubcommand::Show(args) => block_on(ops::run(args)),
             BuildSubcommand::Logs(args) => block_on(build_logs::handle_build_logs(args)),
             BuildSubcommand::Why(args) => block_on(build_logs::handle_build_why(args)),
-            BuildSubcommand::Cancel(args) => block_on(build_commands::handle_build_cancel(args)),
-            BuildSubcommand::Rerun(args) => block_on(build_commands::handle_build_rerun(args)),
-            BuildSubcommand::RetryStep(args) => {
-                block_on(build_commands::handle_build_retry_step(args))
-            }
-            BuildSubcommand::Artifacts(args) => {
-                block_on(build_commands::handle_build_artifacts(args))
-            }
-            BuildSubcommand::InstallLink(args) => {
-                block_on(build_commands::handle_build_install_link(args))
-            }
+            BuildSubcommand::Cancel(args) => block_on(ops::run(args)),
+            BuildSubcommand::Rerun(args) => block_on(ops::run(args)),
+            BuildSubcommand::RetryStep(args) => block_on(ops::run(args)),
+            BuildSubcommand::Artifacts(args) => block_on(ops::run(args)),
+            BuildSubcommand::InstallLink(args) => block_on(ops::run(args)),
             BuildSubcommand::Share(args) => admin_api::run(tester_commands::share_build(args)),
         },
         Commands::Project(project) => match project.command {
-            ProjectSubcommand::List(args) => block_on(project_commands::handle_project_list(args)),
+            ProjectSubcommand::List(args) => block_on(ops::run(args)),
         },
         Commands::Artifact(artifact) => match artifact.command {
             build_commands::ArtifactSubcommand::Download(args) => {

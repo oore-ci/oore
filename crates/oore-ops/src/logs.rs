@@ -105,6 +105,10 @@ pub struct LogFilter {
 }
 
 impl LogFilter {
+    pub fn is_set(&self) -> bool {
+        self.step.is_some() || self.search.is_some() || self.tail.is_some()
+    }
+
     fn keeps(&self, line: &LogLine) -> bool {
         let step_ok = self.step.as_deref().is_none_or(|wanted| {
             line.step
@@ -134,19 +138,20 @@ impl LogFilter {
 }
 
 /// Every stored log chunk of a build, page by page. With `server_filter`,
-/// the daemon applies the step, tail and search filters.
+/// the daemon applies the step, tail and search filters. Also says how many
+/// chunks there are, before `tail` cut some.
 pub async fn fetch_chunks(
     api: &dyn Api,
     build_id: &str,
+    after_sequence: Option<i64>,
     server_filter: Option<&LogFilter>,
-) -> Result<Vec<BuildLogChunk>, OpError> {
+) -> Result<(Vec<BuildLogChunk>, usize), OpError> {
     let mut chunks: Vec<BuildLogChunk> = Vec::new();
     loop {
         let mut request =
             Request::get(&["v1", "builds", build_id, "logs"], "log lookup").query("limit", PAGE);
-        if let Some(last) = chunks.last() {
-            request = request.query("after_sequence", last.sequence);
-        }
+        let after = chunks.last().map(|last| last.sequence).or(after_sequence);
+        request = request.maybe("after_sequence", after);
         if let Some(filter) = server_filter {
             if let Some(step) = &filter.step {
                 request = request.query("step", step);
@@ -163,7 +168,7 @@ pub async fn fetch_chunks(
         chunks.extend(page.logs);
         // A filtered answer is one page.
         if !full || server_filter.is_some_and(|filter| filter.tail.is_some()) {
-            return Ok(chunks);
+            return Ok((chunks, usize::try_from(page.total).unwrap_or(0)));
         }
     }
 }

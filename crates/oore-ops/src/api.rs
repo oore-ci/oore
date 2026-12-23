@@ -48,6 +48,32 @@ impl Request {
         Self::new(Method::Get, segments, what)
     }
 
+    pub fn post(segments: &[&str], what: &'static str) -> Self {
+        Self::new(Method::Post, segments, what)
+    }
+
+    #[must_use]
+    pub fn body(mut self, body: &impl serde::Serialize) -> Self {
+        self.body = serde_json::to_value(body).ok();
+        self
+    }
+
+    /// Makes a retry of the same call run once.
+    #[must_use]
+    pub fn once(mut self, key: Option<&str>) -> Self {
+        self.idempotency_key = key.map(str::to_string);
+        self
+    }
+
+    /// Adds a query parameter when there is a value for it.
+    #[must_use]
+    pub fn maybe(self, name: &'static str, value: Option<impl ToString>) -> Self {
+        match value {
+            Some(value) => self.query(name, value),
+            None => self,
+        }
+    }
+
     #[must_use]
     pub fn query(mut self, name: &'static str, value: impl ToString) -> Self {
         self.query.push((name, value.to_string()));
@@ -91,6 +117,19 @@ impl OpError {
             approval: None,
             cause: None,
         }
+    }
+
+    /// Nothing has the name or ID that was given.
+    pub fn not_found(message: impl Into<String>) -> Self {
+        Self::new("not_found", message)
+    }
+
+    /// Says what to do about it. `[list_apps]` stands for that operation,
+    /// and reads as a command in the CLI and as a tool over MCP.
+    #[must_use]
+    pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
+        self.hint = Some(hint.into());
+        self
     }
 
     fn is_missing(&self) -> bool {

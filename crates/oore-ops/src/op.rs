@@ -6,7 +6,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 
 use crate::api::{Api, OpError};
-use crate::{BoxFuture, build, schema};
+use crate::{BoxFuture, app, build, pipeline, schema};
 
 /// What an operation may change, which decides who is offered it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,11 +25,19 @@ pub enum Effect {
     ReleaseManage,
 }
 
+/// The command that does the same.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Command {
+    /// What follows `oore`, such as `build show`.
+    Is(&'static str),
+    /// There is none, and why.
+    None(&'static str),
+}
+
 pub struct Meta {
     /// The MCP tool's name.
     pub tool: &'static str,
-    /// The command after `oore`, such as `build show`.
-    pub command: &'static str,
+    pub command: Command,
     /// A few words, for tool lists.
     pub title: &'static str,
     /// What it does, for people and agents.
@@ -101,6 +109,8 @@ pub struct Entry {
     pub meta: Meta,
     pub input_schema: fn() -> Map<String, Value>,
     pub output_schema: fn() -> Map<String, Value>,
+    /// The IDs of its command line arguments.
+    pub arguments: fn() -> Vec<clap::Id>,
     /// Runs it with a tool call's arguments, and answers its `View`.
     pub call: Call,
 }
@@ -113,6 +123,13 @@ impl Entry {
             meta: T::META,
             input_schema: schema::input::<T>,
             output_schema: schema::output::<T::View>,
+            arguments: || {
+                let command = T::augment_args(clap::Command::new(""));
+                command
+                    .get_arguments()
+                    .map(|arg| arg.get_id().clone())
+                    .collect()
+            },
             call: |arguments, cx| Box::pin(call::<T>(arguments, cx)),
         }
     }
@@ -132,10 +149,47 @@ async fn call<T: Op>(mut arguments: Map<String, Value>, cx: &Cx<'_>) -> Result<V
 
 /// Every operation, in the order tool lists show them.
 pub static REGISTRY: &[Entry] = &[
+    Entry::of::<app::ListApps>(),
+    Entry::of::<pipeline::ListPipelines>(),
+    Entry::of::<pipeline::ListWorkflows>(),
+    Entry::of::<pipeline::CheckPipelineFile>(),
+    Entry::of::<pipeline::CheckStoreReadiness>(),
+    Entry::of::<build::ListBuilds>(),
     Entry::of::<build::ShowBuild>(),
     Entry::of::<build::DiagnoseBuild>(),
+    Entry::of::<build::ReadBuildLog>(),
+    Entry::of::<build::ListArtifacts>(),
+    Entry::of::<build::GetInstallLinks>(),
+    Entry::of::<build::RunBuild>(),
     Entry::of::<build::WaitForBuild>(),
+    Entry::of::<build::CancelBuild>(),
+    Entry::of::<build::RerunBuild>(),
+    Entry::of::<build::RetryStep>(),
 ];
+
+/// Fills in the names of operations in a hint: `name` turns the operation
+/// that `[list_apps]` stands for into what the reader calls it.
+pub fn name_operations(hint: &str, name: impl Fn(&Meta) -> String) -> String {
+    let mut out = String::new();
+    let mut rest = hint;
+    while let Some((before, after)) = rest.split_once('[') {
+        out.push_str(before);
+        match after
+            .split_once(']')
+            .map(|(tool, after)| (find(tool), after))
+        {
+            Some((Some(entry), after)) => {
+                out.push_str(&name(&entry.meta));
+                rest = after;
+            }
+            _ => {
+                out.push('[');
+                rest = after;
+            }
+        }
+    }
+    out + rest
+}
 
 pub fn find(tool: &str) -> Option<&'static Entry> {
     REGISTRY.iter().find(|entry| entry.meta.tool == tool)
@@ -157,6 +211,15 @@ mod tests {
                 entry.meta.tool
             );
         }
+    }
+
+    #[test]
+    fn hints_name_operations_for_their_reader() {
+        let hint = "Use [get_build], not [that] or [";
+        assert_eq!(
+            name_operations(hint, |meta| meta.tool.to_uppercase()),
+            "Use GET_BUILD, not [that] or ["
+        );
     }
 
     #[test]

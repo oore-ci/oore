@@ -286,22 +286,24 @@ List the workflows a build of a pipeline can name, read from its file.
 
 | Flag | What it does |
 | --- | --- |
-| `<PIPELINE_ID>` | Pipeline whose file to read. Required. |
+| `<PIPELINE_ID>` | Pipeline whose file to read. Takes a name or an ID. Required. |
+| `--project <APP>` | App the pipeline belongs to, by name or ID, when its name is not unique. |
 | `--ref <REF>` | Branch, tag or commit to read the file at. Defaults to the project's default branch. |
 | `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
 | `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
-| `--json` | Print the daemon's response as JSON. |
+| `--json` | Print the answer as JSON. |
 
 ## `oore pipeline readiness`
 
-Check what would stop the pipeline's next store upload. Exits 2 when something blocks it.
+Check what would stop the pipeline's next store upload.
 
 | Flag | What it does |
 | --- | --- |
-| `<PIPELINE_ID>` | Pipeline whose next store upload to check. Required. |
+| `<PIPELINE_ID>` | Pipeline whose next store upload to check. Takes a name or an ID. Required. |
+| `--project <APP>` | App the pipeline belongs to, by name or ID, when its name is not unique. |
 | `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
 | `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
-| `--json` | Print the daemon's response as JSON. |
+| `--json` | Print the answer as JSON. |
 
 ## `oore pipeline list`
 
@@ -313,7 +315,7 @@ List pipelines, of one app or of every app.
 | `--search <SEARCH>` | Only pipelines whose name contains this text. |
 | `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
 | `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
-| `--json` | Print the pipelines as JSON. |
+| `--json` | Print the answer as JSON. |
 
 ## `oore build run`
 
@@ -327,8 +329,9 @@ Queue a build of a pipeline, optionally naming its workflow.
 | `--branch <BRANCH>` | Branch to build. Defaults to the project's default branch. |
 | `--commit <COMMIT>` | Exact commit to build. Overrides the branch head. |
 | `--platform <PLATFORM>` | Build only `android`, `ios` or `macos`. Repeat for several. |
-| `--notes <TEXT>` | Release notes for the app version this build makes. They become the version's notes, shared by its other builds and sent to testers, Google Play and the App Store, unless the repository's CHANGELOG.md already has them. `oore notes set` changes them later. |
+| `--notes <TEXT>` | Release notes for the app version this build makes. They become the version's notes, shared by its other builds and sent to testers, Google Play and the App Store, unless the repository's CHANGELOG.md already has them. |
 | `--rehearsal` | Rehearse the release: build and sign as usual, then ask Google Play and App Store Connect to check it. Nothing is submitted or released. |
+| `--idempotency-key <KEY>` | Send the same key when retrying the same request, so it runs once. |
 | `--wait` | Follow the build to its result, like `oore build watch`, with the same exit codes. When the token must ask a person first, also wait for their answer instead of exiting 2. |
 | `--store` | With --wait, also wait for the store's answer. |
 | `--interval <INTERVAL>` | With --wait, seconds between checks. Default `10`. |
@@ -366,7 +369,7 @@ List builds, newest first, with the ID first.
 | `--limit <LIMIT>` | How many builds to list, newest first. Default `20`. |
 | `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
 | `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
-| `--json` | Print the builds as JSON. |
+| `--json` | Print the answer as JSON. |
 
 ## `oore build show`
 
@@ -381,15 +384,16 @@ Show one build: status, commit, version, steps and store release.
 
 ## `oore build logs`
 
-Print a build's log, or follow it with -f.
+Read a build's log.
 
 | Flag | What it does |
 | --- | --- |
-| `<BUILD_ID>` | Build whose log to print. Required. |
-| `-f, --follow` | Keep printing new lines until the build finishes, then exit as `oore build watch` does. |
+| `<BUILD_ID>` | The build's ID. Required. |
 | `--step <STEP>` | Only the lines of this step, such as "Build Android". |
 | `--tail <N>` | Only the last N lines. |
 | `--search <SEARCH>` | Only lines that contain this text, ignoring case. |
+| `--after <SEQUENCE>` | Only lines after this sequence, to read on from an earlier answer. |
+| `-f, --follow` | Keep printing new lines until the build finishes, then exit as `oore build watch` does. |
 | `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
 | `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
 | `--json` | Print `{"build_id", "lines", "truncated"}`. With -f, one JSON line per log line instead. |
@@ -414,10 +418,10 @@ Stop a queued or running build.
 
 | Flag | What it does |
 | --- | --- |
-| `<BUILD_ID>` | The build. Required. |
+| `<BUILD_ID>` | The build's ID. Required. |
 | `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
 | `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
-| `--json` | Print the daemon's answer as JSON. |
+| `--json` | Print the answer as JSON. |
 
 ## `oore build rerun`
 
@@ -425,10 +429,11 @@ Start a new build of the same commit and settings.
 
 | Flag | What it does |
 | --- | --- |
-| `<BUILD_ID>` | The build. Required. |
+| `<BUILD_ID>` | The build's ID. Required. |
+| `--idempotency-key <KEY>` | Send the same key when retrying the same request, so it runs once. |
 | `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
 | `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
-| `--json` | Print the daemon's answer as JSON. |
+| `--json` | Print the answer as JSON. |
 
 ## `oore build retry-step`
 
@@ -438,9 +443,10 @@ Run one step of a finished build again, such as a store upload.
 | --- | --- |
 | `<BUILD_ID>` | The build whose step to run again. Required. |
 | `--step <STEP>` | Step to run again, such as publish-play or publish-app-store. Required. |
+| `--idempotency-key <KEY>` | Send the same key when retrying the same request, so it runs once. |
 | `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
 | `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
-| `--json` | Print the new build as JSON. |
+| `--json` | Print the answer as JSON. |
 
 ## `oore build artifacts`
 
@@ -448,14 +454,14 @@ List the files a build made.
 
 | Flag | What it does |
 | --- | --- |
-| `<BUILD_ID>` | The build. Required. |
+| `<BUILD_ID>` | The build's ID. Required. |
 | `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
 | `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
-| `--json` | Print the daemon's answer as JSON. |
+| `--json` | Print the answer as JSON. |
 
 ## `oore build install-link`
 
-Print a link to install the build on a phone.
+Make a link to install the build on a phone.
 
 | Flag | What it does |
 | --- | --- |
@@ -463,7 +469,7 @@ Print a link to install the build on a phone.
 | `--platform <PLATFORM>` | Which app to link to when the build made both. One of `android`, `ios`. |
 | `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
 | `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
-| `--json` | Print the links as JSON. |
+| `--json` | Print the answer as JSON. |
 
 ## `oore build share`
 
@@ -487,7 +493,7 @@ List apps, with the ID first.
 | `--search <SEARCH>` | Only apps whose name or repository contains this text. |
 | `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
 | `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
-| `--json` | Print the apps as JSON. |
+| `--json` | Print the answer as JSON. |
 
 ## `oore artifact download`
 
