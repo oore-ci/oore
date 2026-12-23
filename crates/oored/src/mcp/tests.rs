@@ -18,6 +18,8 @@ impl std::ops::Deref for Daemon {
 
 async fn daemon() -> Daemon {
     let inner = crate::store::test_db::TestDaemon::start(&[
+        "INSERT INTO external_access_network_settings (id, public_url, allowed_origins_json, created_at, updated_at) \
+         VALUES (1, 'https://ci.example.com', '[\"https://app.example.com\"]', 0, 0)",
         "INSERT INTO users (id, email, oidc_subject, display_name, role, created_at, updated_at) \
          VALUES ('dev', 'dev@example.com', 'dev', NULL, 'developer', 0, 0), \
                 ('qa', 'qa@example.com', 'qa', NULL, 'qa_viewer', 0, 0), \
@@ -155,23 +157,82 @@ async fn browsers_from_another_origin_are_refused() {
     let d = daemon().await;
     enable(&d.pool).await;
     let body = rpc("tools/list", json!({}));
-    let send = |origin: String| {
-        reqwest::Client::new()
+    let send = |origin: String, host: Option<&str>| {
+        let mut request = reqwest::Client::new()
             .post(format!("{}/mcp", d.base))
             .header("accept", "application/json, text/event-stream")
             .header("mcp-protocol-version", VERSION)
             .header("mcp-method", "tools/list")
             .header("origin", origin)
             .bearer_auth(&d.dev)
-            .json(&body)
-            .send()
+            .json(&body);
+        if let Some(host) = host {
+            request = request.header("host", host);
+        }
+        async move { request.send().await.unwrap().status().as_u16() }
     };
+    assert_eq!(send("https://evil.example".into(), None).await, 403);
+    assert_eq!(send("null".into(), None).await, 403);
+    // DNS rebinding: the page's own name now points at this daemon.
     assert_eq!(
-        send("https://evil.example".into()).await.unwrap().status(),
+        send("http://evil.example".into(), Some("evil.example")).await,
         403
     );
-    let same = d.base.clone();
-    assert_eq!(send(same).await.unwrap().status(), 200);
+    assert_eq!(send(d.base.clone(), None).await, 200);
+    assert_eq!(send("https://ci.example.com".into(), None).await, 200);
+    assert_eq!(send("https://app.example.com".into(), None).await, 200);
+}
+
+#[tokio::test]
+async fn wrong_arguments_are_refused_not_ignored() {
+    let d = daemon().await;
+    enable(&d.pool).await;
+    for (tool, arguments, expected) in [
+        (
+            "list_builds",
+            json!({"brunch": "main"}),
+            "There is no argument brunch",
+        ),
+        (
+            "list_builds",
+            json!({"status": "exploded"}),
+            "status must be one of queued",
+        ),
+        (
+            "list_builds",
+            json!({"limit": 5000}),
+            "limit must be at most 50",
+        ),
+        ("get_build", json!({}), "build_id is required"),
+    ] {
+        let result = call(&d, &d.dev, tool, arguments).await;
+        assert_eq!(result["isError"], true, "{result}");
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains(expected), "{text}");
+        assert!(text.contains("invalid_arguments"));
+    }
+    let prompt = rpc("prompts/get", json!({"name": "diagnose_build"}));
+    let reply = post(&d, Some(&d.dev), &prompt).await.text().await.unwrap();
+    assert!(reply.contains("build is required"), "{reply}");
+}
+
+#[tokio::test]
+async fn too_many_calls_are_refused_per_caller() {
+    let d = daemon().await;
+    enable(&d.pool).await;
+    for _ in 0..super::MAX_CALLS {
+        call(&d, &d.dev, "list_builds", json!({"limit": 0})).await;
+    }
+    let refused = call(&d, &d.dev, "get_build", json!({"build_id": "b1"})).await;
+    assert_eq!(refused["isError"], true);
+    let text = refused["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("rate_limited"), "{text}");
+    // Someone else is not held up, and neither is a token of the same person.
+    let other = call(&d, &d.qa, "get_build", json!({"build_id": "b1"})).await;
+    assert_eq!(other["structuredContent"]["id"], "b1");
+    let token = token_with(&d, &d.dev, json!(["read"])).await;
+    let other = call(&d, &token, "get_build", json!({"build_id": "b1"})).await;
+    assert_eq!(other["structuredContent"]["id"], "b1");
 }
 
 #[tokio::test]
@@ -246,6 +307,15 @@ async fn tools_are_listed_by_what_the_caller_may_do() {
         .unwrap()
         .clone();
     assert_eq!(cancel["annotations"]["destructiveHint"], true);
+    // It makes a link anyone can use, so it is not a read-only tool.
+    let link = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "get_install_link")
+        .unwrap()
+        .clone();
+    assert_eq!(link["annotations"]["readOnlyHint"], false);
 }
 
 #[tokio::test]

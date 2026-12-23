@@ -69,9 +69,13 @@ use crate::session::Ability;
 use crate::token::{generate_token, hash_token};
 use crate::util::{api_err, now_unix};
 
-use client_metadata::{ClientCache, is_loopback_url};
+use client_metadata::ClientCache;
+pub use client_metadata::is_loopback_url;
 
 pub const PROTECTED_RESOURCE_PATH: &str = "/.well-known/oauth-protected-resource";
+/// The least a chat client needs; it may ask for more, and the person
+/// decides on the consent page.
+pub const DEFAULT_SCOPES: &[&str] = &["read", "build"];
 const AUTHORIZE_PATH: &str = "/oauth/authorize";
 const TOKEN_PATH: &str = "/oauth/token";
 /// The consent page in the web app.
@@ -153,11 +157,15 @@ impl OAuthState {
 /// URL when one is set, otherwise `http://` and the `Host` the request came
 /// in on (for a daemon used on this computer or a private network). It is
 /// both the OAuth issuer and the base of the MCP resource URL.
+///
+/// `None` when that address is plain HTTP and not this computer: codes and
+/// tokens must not cross a network in the clear (OAuth 2.1 §1.5), so OAuth
+/// is not offered there. API tokens still work.
 pub async fn issuer(state: &AppState, headers: &HeaderMap) -> Option<String> {
     if let Some(public_url) = state.public_url.read().await.clone() {
         let trimmed = public_url.trim().trim_end_matches('/');
-        if Url::parse(trimmed).is_ok() {
-            return Some(trimmed.to_string());
+        if let Ok(url) = Url::parse(trimmed) {
+            return (url.scheme() == "https" || is_loopback_url(&url)).then(|| trimmed.to_string());
         }
     }
     let host = headers.get(header::HOST)?.to_str().ok()?;
@@ -166,7 +174,26 @@ pub async fn issuer(state: &AppState, headers: &HeaderMap) -> Option<String> {
         && host
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']'));
-    valid.then(|| format!("http://{}", host.to_ascii_lowercase()))
+    let issuer = format!("http://{}", host.to_ascii_lowercase());
+    (valid && Url::parse(&issuer).is_ok_and(|url| is_loopback_url(&url))).then_some(issuer)
+}
+
+/// Whether a client that registered `registered` may have the browser sent
+/// to `requested`. They must be equal, except that an app on this computer
+/// listens on whatever port is free (RFC 8252 §7.3).
+fn redirect_uri_matches(registered: &str, requested: &str) -> bool {
+    if registered == requested {
+        return true;
+    }
+    let without_port = |raw: &str| {
+        let mut url = Url::parse(raw).ok()?;
+        if url.scheme() != "http" || !is_loopback_url(&url) {
+            return None;
+        }
+        url.set_port(None).ok()?;
+        Some(url)
+    };
+    without_port(registered).is_some_and(|url| without_port(requested) == Some(url))
 }
 
 fn resource_for(issuer: &str) -> String {
@@ -296,9 +323,7 @@ async fn protected_resource_metadata(
         "resource": resource_for(&issuer),
         "authorization_servers": [issuer],
         "bearer_methods_supported": ["header"],
-        // The least a chat client needs; it may ask for more and the person
-        // decides on the consent page.
-        "scopes_supported": ["read", "build"],
+        "scopes_supported": DEFAULT_SCOPES,
         "resource_name": "Oore",
         "resource_documentation": DOCS_URL,
     }))
@@ -429,7 +454,11 @@ async fn authorize(
             return bad(&reason.0);
         }
     };
-    if !client.redirect_uris.iter().any(|uri| uri == redirect_uri) {
+    if !client
+        .redirect_uris
+        .iter()
+        .any(|uri| redirect_uri_matches(uri, redirect_uri))
+    {
         warn!(client_id = %client_id, "MCP sign-in redirect URI not in the client's metadata");
         return bad(&format!(
             "{} asked to send you back to an address its metadata document does not list.",
@@ -438,7 +467,9 @@ async fn authorize(
     }
 
     let Some(issuer) = issuer(&state, &headers).await else {
-        return bad("This Oore instance has no address to sign in at.");
+        return bad(
+            "Apps can sign in only over HTTPS. Set an HTTPS public URL in Settings, or connect the app with an API token.",
+        );
     };
     let client_state = param("state");
     let back = |error: &str, description: &str| {
