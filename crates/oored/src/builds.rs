@@ -230,7 +230,30 @@ pub async fn transition_build(
     actor: Option<&str>,
     reason: Option<&str>,
 ) -> Result<Build, ApiFailure> {
-    transition_build_with_results(pool, build_id, target_status, actor, reason, None).await
+    transition_build_with_results(pool, build_id, None, target_status, actor, reason, None).await
+}
+
+/// One runner's hold on a build. Each claim has its own signing grant, so a
+/// build that was requeued and claimed again no longer matches, even when the
+/// same runner has it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BuildClaim {
+    runner_id: Option<String>,
+    signing_token_hash: Option<String>,
+}
+
+impl BuildClaim {
+    /// Reads the claim from a `builds` row with both columns selected.
+    pub(crate) fn from_row(row: &sqlx::sqlite::SqliteRow) -> Self {
+        Self {
+            runner_id: row.get("runner_id"),
+            signing_token_hash: row.get("signing_token_hash"),
+        }
+    }
+
+    pub(crate) fn is_held_by(&self, runner_id: &str) -> bool {
+        self.runner_id.as_deref() == Some(runner_id)
+    }
 }
 
 /// Step results and exit code a runner reports with a status change.
@@ -245,9 +268,14 @@ pub(crate) struct RunnerResults<'a> {
 
 /// [`transition_build`], also storing the runner's results. The status
 /// change, its build event and the results commit together or not at all.
+///
+/// With `claim`, the change is refused once the build is no longer held under
+/// it. Reporting `running` again under the same claim succeeds and changes
+/// nothing, because a runner repeats the report when it never got the answer.
 pub(crate) async fn transition_build_with_results(
     pool: &sqlx::SqlitePool,
     build_id: &str,
+    claim: Option<&BuildClaim>,
     target_status: BuildStatus,
     actor: Option<&str>,
     reason: Option<&str>,
@@ -275,6 +303,19 @@ pub(crate) async fn transition_build_with_results(
             format!("Build has invalid status: {current_status_str}"),
         )
     })?;
+
+    let held = BuildClaim::from_row(&row);
+    if let Some(claim) = claim {
+        if held != *claim {
+            return Err(conflict(
+                "concurrent_modification",
+                "Build is no longer held under this claim",
+            ));
+        }
+        if current_status == BuildStatus::Running && target_status == BuildStatus::Running {
+            return Ok(row_to_build(&row));
+        }
+    }
 
     // Validate transition
     if !current_status.can_transition_to(target_status) {
@@ -308,10 +349,11 @@ pub(crate) async fn transition_build_with_results(
             ""
         };
 
-    // Optimistic locking: WHERE status = current_status
+    // Optimistic locking: the status and the claim must still be the ones read
+    // above, or a late report could change another runner's build.
     let query = format!(
         "UPDATE builds SET status = ?1, {started_at_update} {finished_at_update} {runner_revoke_update} updated_at = ?4 \
-         WHERE id = ?2 AND status = ?3"
+         WHERE id = ?2 AND status = ?3 AND runner_id IS ?5 AND signing_token_hash IS ?6"
     );
 
     // The UPDATE is the transaction's first statement, so SQLite takes the
@@ -325,6 +367,8 @@ pub(crate) async fn transition_build_with_results(
         .bind(build_id)
         .bind(&current_status_str)
         .bind(now)
+        .bind(&held.runner_id)
+        .bind(&held.signing_token_hash)
         .execute(&mut *tx)
         .await
         .map_err(store_error("Failed to update build"))?;
@@ -3416,6 +3460,7 @@ mod tests {
             transition_build_with_results(
                 &pool,
                 &build.id,
+                None,
                 status,
                 Some("runner:run1"),
                 None,

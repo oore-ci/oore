@@ -241,7 +241,7 @@ pub(crate) async fn requeue_expired_claims(
     now: i64,
 ) -> Result<Vec<String>, sqlx::Error> {
     let rows = sqlx::query(
-        "SELECT id, status FROM builds \
+        "SELECT id, status, runner_id, signing_token_hash FROM builds \
          WHERE (status = 'assigned' AND updated_at < ?1) \
             OR (status = 'scheduled' AND updated_at < ?2) \
          ORDER BY updated_at LIMIT ?3",
@@ -262,12 +262,14 @@ pub(crate) async fn requeue_expired_claims(
             "lease timeout"
         };
 
-        match crate::builds::transition_build(
+        match crate::builds::transition_build_with_results(
             pool,
             &build_id,
+            Some(&crate::builds::BuildClaim::from_row(&row)),
             BuildStatus::Queued,
             None,
             Some(reason),
+            None,
         )
         .await
         {
