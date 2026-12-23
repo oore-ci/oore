@@ -261,20 +261,6 @@ pub fn select(lines: &[Line], filter: &Filter) -> Value {
     result
 }
 
-/// The last `tail` lines of one step, for a diagnosis.
-pub fn step_tail(lines: &[Line], step: Option<&str>, tail: usize) -> (Vec<String>, bool) {
-    let matching: Vec<&Line> = lines
-        .iter()
-        .filter(|line| step.is_none_or(|name| line.step.as_deref() == Some(name)))
-        .collect();
-    let start = matching.len().saturating_sub(tail);
-    let rendered = matching[start..]
-        .iter()
-        .map(|line| line.text.chars().take(MAX_LINE_CHARS).collect())
-        .collect();
-    (rendered, start > 0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -373,19 +359,5 @@ mod tests {
         assert_eq!(result["truncated"], true);
         assert_eq!(result["lines_cut_at_chars"], MAX_LINE_CHARS);
         assert_eq!(result["last_sequence"], 1_999);
-    }
-
-    #[test]
-    fn step_tail_reads_only_that_step() {
-        let lines = sample();
-        let (tail, cut) = step_tail(&lines, Some("Build Android"), 2);
-        assert_eq!(
-            tail,
-            vec![
-                "FAILURE: Build failed".to_string(),
-                "== step ended: Build Android, failed, exit code 1".to_string()
-            ]
-        );
-        assert!(cut);
     }
 }

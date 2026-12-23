@@ -8,6 +8,7 @@ use rmcp::model::{CallToolResult, ContentBlock, JsonObject, Tool, ToolAnnotation
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
+use super::arguments;
 use super::client::{ApiClient, ApiFailure, MAX_WAIT};
 use super::logs;
 use super::shape;
@@ -17,6 +18,9 @@ use super::shape;
 pub enum Kind {
     /// Reads only.
     Read,
+    /// Makes a link that lets anyone who has it download a build. Offered to
+    /// everyone who can read the build, but not marked read-only.
+    Link,
     /// Starts, stops or changes builds, notes and tester shares.
     Build,
     /// Pauses or halts a store release. Needs `release_operate`.
@@ -194,7 +198,7 @@ pub const TOOLS: &[ToolSpec] = &[
         "get_install_link",
         "Get an install link",
         "A short-lived link that installs an artifact on a phone, and a direct download link.",
-        Kind::Read,
+        Kind::Link,
         false,
         false,
         || object(
@@ -692,6 +696,15 @@ impl ToolError {
         }
     }
 
+    pub fn rate_limited() -> Self {
+        Self::new(
+            "rate_limited",
+            "Too many tool calls in the last minute.",
+            Some(429),
+            Some("Wait a minute, then go on. To follow a build use wait_for_build."),
+        )
+    }
+
     fn not_found(message: impl Into<String>, hint: &str) -> Self {
         Self::new("not_found", message, Some(404), Some(hint))
     }
@@ -786,7 +799,6 @@ impl Args<'_> {
             None | Some(Value::Null) => Ok(None),
             Some(value) => value
                 .as_i64()
-                .or_else(|| value.as_str().and_then(|s| s.trim().parse().ok()))
                 .map(Some)
                 .ok_or_else(|| ToolError::usage(format!("{name} must be a whole number"))),
         }
@@ -950,6 +962,7 @@ pub async fn call(
     arguments: &JsonObject,
     cancel: &CancellationToken,
 ) -> ToolResult {
+    arguments::check(&(spec.schema)(), arguments).map_err(ToolError::usage)?;
     let args = Args(arguments);
     match spec.name {
         "list_apps" => {
@@ -1051,12 +1064,11 @@ pub async fn call(
             Ok(result)
         }
         "diagnose_build" => {
-            diagnose(
-                api,
-                &args.str("build_id")?,
-                args.limit("tail", 40, 200)? as usize,
-            )
-            .await
+            let id = args.str("build_id")?;
+            let tail = args.limit("tail", 40, 200)?;
+            Ok(api
+                .get(&format!("/v1/builds/{}/diagnosis?tail={tail}", enc(&id)))
+                .await?)
         }
         "list_artifacts" => {
             let found = api
@@ -1440,88 +1452,6 @@ async fn wait_for_build(
         "next_check_seconds": next_check,
         "next": "The build is still going. Call wait_for_build again.",
     }))
-}
-
-/// Why a build failed. Uses the daemon's diagnosis operation where it has
-/// one, and otherwise puts the same answer together from older operations.
-async fn diagnose(api: &ApiClient, build_id: &str, tail: usize) -> ToolResult {
-    let id = enc(build_id);
-    match api
-        .get(&format!("/v1/builds/{id}/diagnosis?tail={tail}"))
-        .await
-    {
-        Ok(diagnosis) => return Ok(diagnosis),
-        Err(failure) if failure.route_missing() => {}
-        Err(failure) => return Err(failure.into()),
-    }
-
-    let build = inner(api.get(&format!("/v1/builds/{id}")).await?, "build");
-    let status = build
-        .get("status")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    let failed_step = build
-        .get("step_results")
-        .and_then(Value::as_array)
-        .and_then(|steps| {
-            steps
-                .iter()
-                .find(|step| step.get("status").and_then(Value::as_str) == Some("failed"))
-        })
-        .cloned();
-    let mut result = json!({
-        "build_id": build.get("id"),
-        "build_number": build.get("build_number"),
-        "status": status,
-        "failed_step": failed_step.as_ref().map(|step| json!({
-            "name": step.get("name"),
-            "exit_code": step.get("exit_code"),
-        })),
-    });
-    if !matches!(status.as_str(), "failed" | "timed_out") {
-        result["note"] = json!("The build has not failed.");
-        return Ok(result);
-    }
-
-    let hint = api.get(&format!("/v1/builds/{id}/failure-hint")).await?;
-    result["hint"] = hint.get("hint").cloned().unwrap_or(Value::Null);
-
-    let lines = logs::read_all(api, build_id).await?;
-    let step_name = failed_step
-        .as_ref()
-        .and_then(|step| step.get("name"))
-        .and_then(Value::as_str);
-    let step_has_lines =
-        step_name.is_some_and(|name| lines.iter().any(|l| l.step.as_deref() == Some(name)));
-    let (log_tail, cut) = logs::step_tail(&lines, step_name.filter(|_| step_has_lines), tail);
-    result["log_tail"] = json!(log_tail);
-    result["log_tail_truncated"] = json!(cut);
-
-    match api.get(&format!("/v1/builds/{id}/tests")).await {
-        Ok(tests) => {
-            let failures = list(&tests, "failures");
-            let shown: Vec<Value> = failures
-                .iter()
-                .take(10)
-                .map(|test| {
-                    let message: Option<String> = test
-                        .get("message")
-                        .and_then(Value::as_str)
-                        .map(|m| m.chars().take(300).collect());
-                    json!({"name": test.get("name"), "message": message})
-                })
-                .collect();
-            result["failed_tests"] = json!(shown);
-            result["failed_tests_total"] = json!(failures.len());
-        }
-        Err(failure) if failure.status.as_u16() == 404 => {
-            result["failed_tests"] = json!([]);
-            result["failed_tests_total"] = json!(0);
-        }
-        Err(failure) => return Err(failure.into()),
-    }
-    Ok(result)
 }
 
 /// What an agent is told when the API answers `status` with `body`, if the

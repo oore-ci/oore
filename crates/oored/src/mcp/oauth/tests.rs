@@ -356,11 +356,17 @@ async fn metadata_documents_and_the_401_challenge() {
     assert!(asm.get("registration_endpoint").is_none());
 
     // No token, or a bad one: 401 naming the metadata.
-    let expected = format!(
-        "Bearer realm=\"oore\", resource_metadata=\"{}/.well-known/oauth-protected-resource/mcp\"",
+    let sign_in = format!(
+        "resource_metadata=\"{}/.well-known/oauth-protected-resource/mcp\", scope=\"read build\"",
         d.base
     );
-    for token in [None, Some("oore_not-a-token")] {
+    for (token, expected) in [
+        (None, format!("Bearer realm=\"oore\", {sign_in}")),
+        (
+            Some("oore_not-a-token"),
+            format!("Bearer realm=\"oore\", error=\"invalid_token\", {sign_in}"),
+        ),
+    ] {
         let response = d.mcp_tools(token).await;
         assert_eq!(response.status().as_u16(), 401);
         assert_eq!(
@@ -580,6 +586,62 @@ async fn unknown_clients_and_redirects_get_an_error_page_never_a_redirect() {
         .await
         .unwrap();
     assert_eq!(count, 0);
+}
+
+#[tokio::test]
+async fn an_app_on_this_computer_may_use_any_port() {
+    let d = daemon_with(json!({
+        "client_name": "Local agent",
+        "redirect_uris": ["http://localhost/callback", "http://127.0.0.1/callback", "https://chat.example.com/callback"],
+        "token_endpoint_auth_method": "none",
+    }))
+    .await;
+    for (uri, status) in [
+        ("http://localhost/callback", 302),
+        ("http://localhost:53211/callback", 302),
+        ("http://127.0.0.1:53211/callback", 302),
+        ("http://localhost:53211/other", 400),
+        ("http://localhost:53211/callback?x=1", 400),
+        ("http://user@localhost:53211/callback", 400),
+        ("https://localhost:53211/callback", 400),
+        ("http://localhost.evil.example:53211/callback", 400),
+    ] {
+        let response = d.authorize(&[("redirect_uri", Some(uri))]).await;
+        assert_eq!(response.status().as_u16(), status, "{uri}");
+    }
+    // Only on this computer: anywhere else the port must match.
+    let elsewhere = "https://chat.example.com:8443/callback";
+    let response = d.authorize(&[("redirect_uri", Some(elsewhere))]).await;
+    assert_eq!(response.status().as_u16(), 400);
+}
+
+#[tokio::test]
+async fn sign_in_is_not_offered_over_plain_http() {
+    let d = daemon().await;
+    let get = |path: &str| {
+        d.client
+            .get(format!("{}{path}", d.base))
+            .header("host", "ci.example.com")
+            .send()
+    };
+    for path in [
+        "/.well-known/oauth-protected-resource/mcp",
+        "/.well-known/oauth-authorization-server",
+    ] {
+        assert_eq!(get(path).await.unwrap().status().as_u16(), 404, "{path}");
+    }
+    let response = d
+        .client
+        .post(d.resource())
+        .header("host", "ci.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 401);
+    assert_eq!(
+        response.headers()["www-authenticate"],
+        "Bearer realm=\"oore\""
+    );
 }
 
 #[tokio::test]

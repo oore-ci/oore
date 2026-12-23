@@ -45,9 +45,6 @@ pub struct ApiFailure {
     pub code: String,
     pub message: String,
     pub hint: Option<String>,
-    /// Whether the body was an Oore API error. A bare 404 without one means
-    /// the route does not exist on this daemon.
-    pub from_api: bool,
     /// The call waits for a person: the API answered 202 with this
     /// approval request ("ask a person first").
     pub approval: Option<Value>,
@@ -60,15 +57,8 @@ impl ApiFailure {
             code: "mcp_internal".to_string(),
             message: message.into(),
             hint: None,
-            from_api: false,
             approval: None,
         }
-    }
-
-    /// The route is missing on this daemon, as opposed to the API answering
-    /// that the thing asked for does not exist.
-    pub fn route_missing(&self) -> bool {
-        !self.from_api && matches!(self.status.as_u16(), 404 | 405)
     }
 }
 
@@ -140,7 +130,6 @@ impl ApiClient {
                     code: "invalid_idempotency_key".to_string(),
                     message: "idempotency_key must be printable ASCII".to_string(),
                     hint: None,
-                    from_api: false,
                     approval: None,
                 })?;
                 headers.insert(HeaderName::from_static("idempotency-key"), value);
@@ -181,7 +170,6 @@ impl ApiClient {
                 code: "approval_required".to_string(),
                 message: "Waiting for a person to approve this call".to_string(),
                 hint: None,
-                from_api: true,
                 approval: Some(body),
             });
         }
@@ -202,11 +190,9 @@ impl ApiClient {
                 .and_then(Value::as_str)
                 .map(str::to_string)
         };
-        let code = field("code");
         Err(ApiFailure {
             status,
-            from_api: code.is_some(),
-            code: code.unwrap_or_else(|| default_code(status).to_string()),
+            code: field("code").unwrap_or_else(|| default_code(status).to_string()),
             message: field("error").unwrap_or_else(|| {
                 status
                     .canonical_reason()

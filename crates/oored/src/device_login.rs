@@ -15,6 +15,7 @@ use crate::util::ApiFailure;
 use crate::util::ApiResult;
 use crate::util::{bad_request, conflict, internal_err, not_found};
 use std::collections::{HashMap, VecDeque};
+use std::hash::Hash;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
@@ -93,9 +94,10 @@ pub(crate) fn prune(times: &mut VecDeque<i64>, cutoff: i64) {
     }
 }
 
-pub(crate) fn admit(
-    map: &mut HashMap<IpAddr, VecDeque<i64>>,
-    source: IpAddr,
+/// Whether `source` may make one more request, given `limit` per `window`.
+pub(crate) fn admit<K: Eq + Hash>(
+    map: &mut HashMap<K, VecDeque<i64>>,
+    source: K,
     now: i64,
     window: i64,
     limit: usize,
