@@ -2,8 +2,20 @@
 //! pipeline signing settings and the app's signing library, and the
 //! reminders they are owed.
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use axum::Json;
+use axum::extract::{Query, State};
+use oore_contract::{ExpiringSigning, ExpiringSigningKind, ListExpiringSigningResponse};
 use serde::Deserialize;
 use sqlx::{Row, SqlitePool};
+
+use crate::AppState;
+use crate::extractors::AuthUser;
+use crate::project_rbac::{ProjectPermission, resolve_effective_project_role, role_allows};
+use crate::session::current_has_ability;
+use crate::util::{ApiFailure, ApiResult, bad_request, map_store_error, now_unix};
 
 const DAY: i64 = 86_400;
 /// Reminders start this far ahead.
@@ -57,6 +69,19 @@ pub(crate) struct Expiry {
     pub expires_at: i64,
     /// Where to replace it in the web app.
     pub path: String,
+    /// The app a provisioning profile is for; None for a certificate.
+    pub bundle_id: Option<String>,
+    pub source: Source,
+    /// False while the pipeline that holds it does not sign with it.
+    pub in_use: bool,
+}
+
+/// What holds a file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Source {
+    Pipeline(String),
+    /// A signing identity in the app's library.
+    Library(String),
 }
 
 #[derive(Deserialize, Default)]
@@ -83,13 +108,16 @@ pub(crate) async fn expiring(
     let rows = sqlx::query(
         "SELECT 'pipeline-certificate:' || pl.id AS key, pl.id AS pipeline_id, pl.name AS holder, \
                 p.id AS project_id, p.name AS project_name, \
-                'Distribution certificate' AS what, s.p12_expires_at AS expires_at \
+                'Distribution certificate' AS what, NULL AS bundle_id, s.p12_expires_at AS expires_at, \
+                s.enabled = 1 AND s.mode <> 'api' AS in_use \
          FROM pipeline_ios_signing_settings s \
          JOIN pipelines pl ON pl.id = s.pipeline_id JOIN projects p ON p.id = pl.project_id \
          WHERE s.p12_expires_at BETWEEN ?1 AND ?2 AND s.identity_id IS NULL \
          UNION ALL \
          SELECT 'pipeline-profile:' || pp.id, pl.id, pl.name, p.id, p.name, \
-                'Profile for ' || pp.bundle_id, pp.expires_at \
+                'Profile for ' || pp.bundle_id, pp.bundle_id, pp.expires_at, \
+                EXISTS (SELECT 1 FROM pipeline_ios_signing_settings s \
+                        WHERE s.pipeline_id = pp.pipeline_id AND s.enabled = 1 AND s.mode <> 'api') \
          FROM pipeline_ios_provisioning_profiles pp \
          JOIN pipelines pl ON pl.id = pp.pipeline_id JOIN projects p ON p.id = pl.project_id \
          WHERE pp.expires_at BETWEEN ?1 AND ?2 \
@@ -111,6 +139,9 @@ pub(crate) async fn expiring(
             what: row.get("what"),
             holder: row.get("holder"),
             expires_at: row.get("expires_at"),
+            bundle_id: row.get("bundle_id"),
+            in_use: row.get("in_use"),
+            source: Source::Pipeline(pipeline_id),
         });
     }
 
@@ -135,6 +166,7 @@ pub(crate) async fn expiring(
                     format!("library-certificate:{id}"),
                     "Distribution certificate".to_string(),
                     at,
+                    None,
                 )
             })
             .into_iter()
@@ -144,10 +176,11 @@ pub(crate) async fn expiring(
                         format!("library-profile:{id}:{}", profile.bundle_id),
                         format!("Profile for {}", profile.bundle_id),
                         at,
+                        Some(profile.bundle_id),
                     )
                 })
             }));
-        for (key, what, expires_at) in dates {
+        for (key, what, expires_at, bundle_id) in dates {
             if (from..=until).contains(&expires_at) {
                 found.push(Expiry {
                     key,
@@ -157,6 +190,9 @@ pub(crate) async fn expiring(
                     holder: holder.clone(),
                     expires_at,
                     path: format!("/projects/{project_id}?tab=settings"),
+                    bundle_id,
+                    source: Source::Library(id.clone()),
+                    in_use: true,
                 });
             }
         }
@@ -167,6 +203,80 @@ pub(crate) async fn expiring(
             .then_with(|| a.key.cmp(&b.key))
     });
     Ok(found)
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ExpiringSigningQuery {
+    pub days: Option<i64>,
+}
+
+/// `GET /v1/signing/expiring` — signing files that expire soon or already
+/// have, in every app the caller may see.
+pub async fn list_expiring_signing(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Query(params): Query<ExpiringSigningQuery>,
+) -> ApiResult<ListExpiringSigningResponse> {
+    let days = params.days.unwrap_or(REMINDER_WINDOW / DAY);
+    if !(1..=365).contains(&days) {
+        return Err(bad_request(
+            "invalid_input",
+            "days must be between 1 and 365",
+        ));
+    }
+    let signing = expiring_for(&state.db, &auth, now_unix() + days * DAY).await?;
+    Ok(Json(ListExpiringSigningResponse { signing }))
+}
+
+async fn expiring_for(
+    pool: &SqlitePool,
+    auth: &AuthUser,
+    until: i64,
+) -> Result<Vec<ExpiringSigning>, ApiFailure> {
+    let found = expiring(pool, 0, until)
+        .await
+        .map_err(map_store_error("Failed to list expiring signing files"))?;
+    let mut roles = HashMap::new();
+    let mut signing = Vec::new();
+    for expiry in found.into_iter().filter(|expiry| expiry.in_use) {
+        if !roles.contains_key(&expiry.project_id) {
+            let role = resolve_effective_project_role(
+                pool,
+                &auth.0.user_id,
+                &auth.0.role,
+                &expiry.project_id,
+                &auth.0.auth_source,
+            )
+            .await?;
+            roles.insert(expiry.project_id.clone(), role);
+        }
+        // As the library's and the pipeline's own signing routes ask.
+        let (permission, identity_id, pipeline_id) = match expiry.source {
+            Source::Library(id) => (ProjectPermission::Read, Some(id), None),
+            Source::Pipeline(id) => (ProjectPermission::ManagePipelines, None, Some(id)),
+        };
+        if !role_allows(&roles[&expiry.project_id], permission)
+            || !current_has_ability(permission.ability())
+        {
+            continue;
+        }
+        signing.push(ExpiringSigning {
+            key: expiry.key,
+            project_id: expiry.project_id,
+            project_name: expiry.project_name,
+            kind: if expiry.bundle_id.is_some() {
+                ExpiringSigningKind::Profile
+            } else {
+                ExpiringSigningKind::Certificate
+            },
+            bundle_id: expiry.bundle_id,
+            name: expiry.holder,
+            identity_id,
+            pipeline_id,
+            expires_at: expiry.expires_at,
+        });
+    }
+    Ok(signing)
 }
 
 /// The certificate and profiles a pipeline signs its iOS builds with, from

@@ -2138,6 +2138,10 @@ pub async fn build_router_with_recovery(
             "/v1/users/{user_id}",
             axum::routing::delete(users::delete_user),
         )
+        .route(
+            "/v1/users/{user_id}/projects",
+            get(users::list_user_projects),
+        )
         .route("/v1/users/{user_id}/enable", post(users::re_enable_user))
         // Instance settings endpoints
         .route(
@@ -2345,6 +2349,10 @@ pub async fn build_router_with_recovery(
         .route(
             "/v1/pipelines/{pipeline_id}/workflow-settings/{workflow}",
             put(signing_identities::update_pipeline_workflow_settings),
+        )
+        .route(
+            "/v1/signing/expiring",
+            get(signing_expiry::list_expiring_signing),
         )
         .route(
             "/v1/projects/{project_id}/signing-identities",

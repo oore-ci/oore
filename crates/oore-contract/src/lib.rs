@@ -935,6 +935,29 @@ pub struct User {
     pub kind: UserKind,
     pub created_at: i64,
     pub updated_at: i64,
+    /// How many apps the user can open; for owners and admins that is every
+    /// app. Only in the user list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_count: Option<i64>,
+}
+
+/// An app a user can open.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct UserProject {
+    pub project_id: String,
+    pub project_name: String,
+    /// What the user can do in the app. A QA viewer is always a viewer.
+    pub role: ProjectRole,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct ListUserProjectsResponse {
+    /// An owner or admin opens every app, whatever `projects` says.
+    pub all_projects: bool,
+    /// The apps the user is a member of, by name.
+    pub projects: Vec<UserProject>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -2397,7 +2420,8 @@ pub struct BuildInsightsResponse {
     pub queue: BuildQueueSnapshot,
     /// Projects with finished builds in the window, most builds first.
     pub projects: Vec<ProjectBuildInsights>,
-    /// Up to five pipelines with the most failures in the window.
+    /// Pipelines with failures in the window, longest current streak first.
+    /// Up to `failing_limit`, five unless asked for more.
     pub failing_pipelines: Vec<FailingPipelineInsights>,
 }
 
@@ -4062,6 +4086,15 @@ pub struct Project {
     /// When the app's newest build started, for sorting by activity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_build_at: Option<i64>,
+    /// Outcome of the app's newest build that has finished. A build that is waiting or
+    /// running does not count, so this can belong to an older build than
+    /// `last_build_at`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "openapi", schema(value_type = Option<BuildStatus>))]
+    pub last_build_status: Option<String>,
+    /// When the build behind `last_build_status` finished.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_build_finished_at: Option<i64>,
     /// Platforms its pipelines build.
     #[serde(default)]
     #[cfg_attr(feature = "openapi", schema(required = true))]
@@ -6347,6 +6380,46 @@ pub struct ListSigningIdentitiesResponse {
     pub identities: Vec<SigningIdentity>,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ExpiringSigningKind {
+    /// A distribution certificate.
+    Certificate,
+    /// A provisioning profile.
+    Profile,
+}
+
+/// A certificate or provisioning profile that expires soon or already has.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct ExpiringSigning {
+    /// Stays the same for the same file.
+    pub key: String,
+    pub project_id: String,
+    pub project_name: String,
+    pub kind: ExpiringSigningKind,
+    /// The app a profile is for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_id: Option<String>,
+    /// Name of the signing identity or pipeline that holds the file.
+    pub name: String,
+    /// Set when the file is in the app's signing library.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_id: Option<String>,
+    /// Set when the file is kept on a pipeline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pipeline_id: Option<String>,
+    pub expires_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct ListExpiringSigningResponse {
+    /// Soonest first; what already expired comes before the rest.
+    pub signing: Vec<ExpiringSigning>,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct AndroidKeystoreInput {
@@ -7733,6 +7806,10 @@ pub struct StoreVitalPoint {
     pub label: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub value: Option<f64>,
+    /// People active that day, the number the rate is measured on. Rounded by
+    /// the store. Google Play only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub users: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -7750,6 +7827,49 @@ pub struct StoreVital {
     pub threshold: Option<f64>,
     /// Oldest first.
     pub points: Vec<StoreVitalPoint>,
+    /// The same 28-day rate, 28 days before `measured_through`. Google Play only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous: Option<f64>,
+    /// `YYYY-MM-DD` of the last day `value` covers. Google Play only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measured_through: Option<String>,
+    /// `YYYY-MM-DD` of the first day of the current unbroken stretch at or
+    /// over `threshold`, looking back 57 days. Google Play only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub over_since: Option<String>,
+}
+
+/// An app version a store names.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct StoreAppVersion {
+    pub version_code: i64,
+    /// Known when a build or release of the app has this version code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_name: Option<String>,
+}
+
+/// Store health of one app version on the newest day with data.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct StoreVersionVitals {
+    pub version_code: i64,
+    /// Known when a build or release of the app has this version code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_name: Option<String>,
+    /// 7-day user-weighted user-perceived crash rate, 0..1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crash_rate: Option<f64>,
+    /// 7-day user-weighted user-perceived ANR rate, 0..1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anr_rate: Option<f64>,
+    /// People who used this version that day, rounded by the store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub users: Option<i64>,
+    /// `users` as a part of everyone who used the app that day, 0..1. Someone
+    /// who updated counts in both versions, so shares need not add up to 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share: Option<f64>,
 }
 
 /// A grouped crash or ANR reported by the store.
@@ -7764,6 +7884,13 @@ pub struct StoreErrorIssue {
     pub users: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_reported_at: Option<i64>,
+    /// Oldest version with this issue in the last 28 days. Older reports are
+    /// not looked at, so this does not mean the issue is new.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_version: Option<StoreAppVersion>,
+    /// Newest version with this issue in the last 28 days.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_version: Option<StoreAppVersion>,
     /// The issue in the store's console.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
@@ -7779,8 +7906,13 @@ pub struct StoreAppVitals {
     /// Package name on Google Play, bundle id on the App Store.
     pub app_identifier: String,
     pub vitals: Vec<StoreVital>,
-    /// Most-reported issues of the last 28 days. Google Play only.
+    /// The issues that reached the most people in the last 28 days. Google
+    /// Play only.
     pub issues: Vec<StoreErrorIssue>,
+    /// Up to 20 app versions in use, newest version code first. Google Play
+    /// only; absent until the store has been read for them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub versions: Option<Vec<StoreVersionVitals>>,
     /// When Oore last read the store; absent until the first read finishes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refreshed_at: Option<i64>,
@@ -7793,6 +7925,34 @@ pub struct StoreAppVitals {
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct StoreVitalsResponse {
     pub apps: Vec<StoreAppVitals>,
+    /// What a refresh did. Only in the answer to a refresh.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh: Option<StoreVitalsRefresh>,
+}
+
+/// `POST /v1/store-vitals/refresh`: read the stores now.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct RefreshStoreVitalsRequest {
+    /// Only this project's apps. Omitted reads every app the caller can see.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+}
+
+/// How far a refresh got, counted in store entries: one app in one store.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct StoreVitalsRefresh {
+    /// Entries the refresh was asked for.
+    pub total: i64,
+    /// Entries read by this refresh or moments before it, also those the
+    /// store refused.
+    pub read: i64,
+    /// Entries of `read` the store refused; their `error` says why.
+    pub failed: i64,
+    /// Entries not read yet: `total` less `read`. They are read on their
+    /// schedule, or by asking again.
+    pub waiting: i64,
 }
 
 /// Store a release is published to.

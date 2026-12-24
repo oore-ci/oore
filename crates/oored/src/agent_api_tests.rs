@@ -324,3 +324,193 @@ async fn a_retried_rerun_with_the_same_key_starts_one_build() {
     let invalid = rerun("has space", "{}").await.unwrap();
     assert_eq!(invalid.status(), 400);
 }
+
+/// Expiring signing files of two apps: one in each library and one on a
+/// pipeline of each.
+async fn add_expiring_signing(daemon: &Daemon) {
+    let soon = crate::util::now_unix() + 5 * 86_400;
+    for (project, pipeline) in [("p1", "pl1"), ("p2", "pl2")] {
+        sqlx::query(
+            "INSERT INTO project_signing_identities (id, project_id, name, kind, summary, \
+             material_encrypted, created_at, updated_at) \
+             VALUES ('id-' || ?1, ?1, 'Acme', 'ios_distribution', ?2, 'x', 0, 0)",
+        )
+        .bind(project)
+        .bind(
+            serde_json::json!({
+                "expires_at": soon,
+                "profiles": [{ "bundle_id": "com.acme", "expires_at": soon + 60 * 86_400 }],
+            })
+            .to_string(),
+        )
+        .execute(&daemon.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO pipeline_ios_signing_settings (id, pipeline_id, enabled, p12_expires_at, \
+             created_at, updated_at) VALUES ('s-' || ?1, ?1, 1, 1, 0, 0)",
+        )
+        .bind(pipeline)
+        .execute(&daemon.pool)
+        .await
+        .unwrap();
+    }
+}
+
+async fn expiring_keys(daemon: &Daemon, token: &str, query: &str) -> Vec<String> {
+    let (status, body) = get(daemon, Some(token), &format!("/v1/signing/expiring{query}")).await;
+    assert_eq!(status, 200, "{body}");
+    body["signing"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["key"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn expiring_signing_shows_only_what_the_caller_may_see_in_each_app() {
+    let daemon = daemon().await;
+    add_expiring_signing(&daemon).await;
+
+    assert_eq!(
+        expiring_keys(&daemon, &daemon.owner, "").await,
+        [
+            "pipeline-certificate:pl1",
+            "pipeline-certificate:pl2",
+            "library-certificate:id-p1",
+            "library-certificate:id-p2",
+        ]
+    );
+    // A tester reads their app's library, not pipeline settings, and
+    // nothing of an app they are not in.
+    assert_eq!(
+        expiring_keys(&daemon, &daemon.member, "").await,
+        ["library-certificate:id-p1"]
+    );
+    sqlx::query("UPDATE project_members SET role = 'developer' WHERE user_id = 'dev'")
+        .execute(&daemon.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        expiring_keys(&daemon, &daemon.member, "").await,
+        ["pipeline-certificate:pl1", "library-certificate:id-p1"]
+    );
+
+    let (_, wide) = get(
+        &daemon,
+        Some(&daemon.member),
+        "/v1/signing/expiring?days=90",
+    )
+    .await;
+    let profile = &wide["signing"][2];
+    assert_eq!(profile["kind"], "profile");
+    assert_eq!(profile["bundle_id"], "com.acme");
+    assert_eq!(profile["identity_id"], "id-p1");
+    assert_eq!(profile["name"], "Acme");
+    assert!(profile.get("pipeline_id").is_none());
+
+    // Signing that is off is not a problem to solve.
+    sqlx::query("UPDATE pipeline_ios_signing_settings SET enabled = 0")
+        .execute(&daemon.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        expiring_keys(&daemon, &daemon.member, "").await,
+        ["library-certificate:id-p1"]
+    );
+
+    let (status, _) = get(&daemon, Some(&daemon.owner), "/v1/signing/expiring?days=0").await;
+    assert_eq!(status, 400);
+    let (status, _) = get(&daemon, None, "/v1/signing/expiring").await;
+    assert_eq!(status, 401);
+}
+
+#[tokio::test]
+async fn only_admins_read_which_apps_a_person_can_open() {
+    let daemon = daemon().await;
+    let path = "/v1/users/dev/projects";
+
+    let (status, apps) = get(&daemon, Some(&daemon.owner), path).await;
+    assert_eq!(status, 200, "{apps}");
+    assert_eq!(apps["all_projects"], false);
+    assert_eq!(
+        apps["projects"],
+        serde_json::json!([{ "project_id": "p1", "project_name": "Kite", "role": "viewer" }])
+    );
+    // A person's own apps are in /v1/projects; this route is for managing people.
+    for role in ["developer", "qa_viewer"] {
+        sqlx::query("UPDATE users SET role = ?1 WHERE id = 'dev'")
+            .bind(role)
+            .execute(&daemon.pool)
+            .await
+            .unwrap();
+        for path in [path, "/v1/users/owner/projects"] {
+            let (status, _) = get(&daemon, Some(&daemon.member), path).await;
+            assert_eq!(status, 403, "{role} {path}");
+        }
+    }
+    // A stale role above what a QA viewer may do is shown as what it gives.
+    sqlx::query("UPDATE project_members SET role = 'maintainer' WHERE user_id = 'dev'")
+        .execute(&daemon.pool)
+        .await
+        .unwrap();
+    let (_, apps) = get(&daemon, Some(&daemon.owner), path).await;
+    assert_eq!(apps["projects"][0]["role"], "viewer");
+
+    // A service account acts through tokens, which never administer an app.
+    sqlx::query("UPDATE users SET role = 'developer', kind = 'service' WHERE id = 'dev'")
+        .execute(&daemon.pool)
+        .await
+        .unwrap();
+    let (_, apps) = get(&daemon, Some(&daemon.owner), path).await;
+    assert_eq!(apps["projects"][0]["role"], "developer");
+
+    let (_, apps) = get(&daemon, Some(&daemon.owner), "/v1/users/owner/projects").await;
+    assert_eq!(apps["all_projects"], true);
+    let (status, _) = get(&daemon, Some(&daemon.owner), "/v1/users/nobody/projects").await;
+    assert_eq!(status, 404);
+
+    let (_, users) = get(
+        &daemon,
+        Some(&daemon.owner),
+        "/v1/users?sort=email&direction=asc",
+    )
+    .await;
+    let counts: Vec<_> = users["users"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|user| (user["id"].as_str().unwrap(), user["project_count"].as_i64()))
+        .collect();
+    assert_eq!(counts, [("dev", Some(1)), ("owner", Some(2))]);
+}
+
+#[tokio::test]
+async fn refreshing_one_apps_vitals_needs_access_to_it() {
+    let daemon = daemon().await;
+    let refresh = |token: String, body: Option<Value>| {
+        let daemon = &daemon;
+        async move {
+            daemon
+                .inner
+                .request("POST", Some(&token), "/v1/store-vitals/refresh", body)
+                .await
+        }
+    };
+    let nothing = serde_json::json!({ "total": 0, "read": 0, "failed": 0, "waiting": 0 });
+
+    let one = serde_json::json!({ "project_id": "p1" });
+    let (status, answer) = refresh(daemon.member.clone(), Some(one)).await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer["refresh"], nothing);
+    let other = serde_json::json!({ "project_id": "p2" });
+    let (status, _) = refresh(daemon.member.clone(), Some(other)).await;
+    assert_eq!(status, 404);
+    // As clients before this called it.
+    let (status, answer) = refresh(daemon.member.clone(), None).await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer["refresh"], nothing);
+    let (_, read) = get(&daemon, Some(&daemon.member), "/v1/store-vitals").await;
+    assert!(read.get("refresh").is_none());
+}
