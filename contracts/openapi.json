@@ -8311,6 +8311,33 @@
         ]
       }
     },
+    "/v1/project-logos": {
+      "get": {
+        "tags": [
+          "Projects"
+        ],
+        "summary": "List app logos",
+        "description": "The logo of every app the caller can see: the one a person uploaded,\nelse the app's own icon from its repository, else the picture of the\nrepository or its owner. An app without any is left out.",
+        "operationId": "list_project_logos",
+        "responses": {
+          "200": {
+            "description": "Logos",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListProjectLogosResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
     "/v1/projects": {
       "get": {
         "tags": [
@@ -9394,6 +9421,143 @@
         "responses": {
           "204": {
             "description": "Unpinned"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/projects/{project_id}/logo": {
+      "put": {
+        "tags": [
+          "Projects"
+        ],
+        "summary": "Upload an app's logo",
+        "description": "Takes a PNG, JPEG or WebP image of up to 5 MiB, which Oore keeps at\n192 by 192 pixels. It is shown to everyone in place of the one Oore\nfound.",
+        "operationId": "set_project_logo",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Project ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateProjectLogoRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Logo saved",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectLogo"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Not an image Oore can read",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Project not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Image larger than 5 MiB",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "Projects"
+        ],
+        "summary": "Remove an app's uploaded logo",
+        "description": "The app shows the logo Oore found in its repository again.",
+        "operationId": "remove_project_logo",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "Project ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Removed"
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Project not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -11666,6 +11830,49 @@
             "bearer_auth": []
           }
         ]
+      }
+    },
+    "/v1/public/project-logos/{key}": {
+      "get": {
+        "tags": [
+          "Projects"
+        ],
+        "summary": "Get a logo image",
+        "description": "Public, because an image tag carries no session. The key is random\nand is only given to people who can see the app.",
+        "operationId": "get_project_logo_image",
+        "parameters": [
+          {
+            "name": "key",
+            "in": "path",
+            "description": "Key from the logo's `url`",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Logo",
+            "content": {
+              "image/png": {
+                "schema": {
+                  "$ref": "#/components/schemas/BinaryPayload"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such logo",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/v1/public/setup-status": {
@@ -26472,6 +26679,26 @@
           }
         }
       },
+      "ListProjectLogosResponse": {
+        "type": "object",
+        "required": [
+          "logos",
+          "pending"
+        ],
+        "properties": {
+          "logos": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProjectLogo"
+            },
+            "description": "One for each app that has a logo."
+          },
+          "pending": {
+            "type": "boolean",
+            "description": "Oore has yet to look for the logo of some app."
+          }
+        }
+      },
       "ListProjectMemberCandidatesResponse": {
         "type": "object",
         "required": [
@@ -28702,6 +28929,35 @@
             "format": "int64"
           }
         }
+      },
+      "ProjectLogo": {
+        "type": "object",
+        "required": [
+          "project_id",
+          "source",
+          "url"
+        ],
+        "properties": {
+          "project_id": {
+            "type": "string"
+          },
+          "source": {
+            "$ref": "#/components/schemas/ProjectLogoSource"
+          },
+          "url": {
+            "type": "string",
+            "description": "Path of the image on this Oore. It needs no session, cannot be\nguessed, and is a new one whenever the picture changes."
+          }
+        }
+      },
+      "ProjectLogoSource": {
+        "type": "string",
+        "description": "Where an app's logo comes from.",
+        "enum": [
+          "custom",
+          "app",
+          "repository"
+        ]
       },
       "ProjectMember": {
         "type": "object",
@@ -33881,6 +34137,18 @@
           }
         },
         "additionalProperties": false
+      },
+      "UpdateProjectLogoRequest": {
+        "type": "object",
+        "required": [
+          "image_base64"
+        ],
+        "properties": {
+          "image_base64": {
+            "type": "string",
+            "description": "A PNG, JPEG or WebP image, base64 encoded, at most 5 MiB decoded."
+          }
+        }
       },
       "UpdateProjectMemberRequest": {
         "type": "object",

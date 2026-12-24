@@ -1025,9 +1025,10 @@ async fn finish_webhook(
     Ok(())
 }
 
-/// A branch push that may change the repository's config files refreshes
-/// their cache in the background. It never delays or fails the delivery.
-fn spawn_config_file_refresh(
+/// A branch push that may change the repository's config files or an app's
+/// icon has them read again in the background. It never delays or fails the
+/// delivery.
+fn spawn_source_refresh(
     pool: &sqlx::SqlitePool,
     encryption_key: &[u8],
     event: &NormalizedWebhookEvent,
@@ -1045,8 +1046,21 @@ fn spawn_config_file_refresh(
     if oore_contract::TriggerConfig::normalize_event(&event.event_type) != "push"
         || sha.is_empty()
         || sha.bytes().all(|byte| byte == b'0')
-        || !push_touches_config_files(event.changed_files.as_deref())
     {
+        return;
+    }
+    let changed_files = event.changed_files.as_deref();
+    if crate::project_logos::push_touches_icons(changed_files) {
+        crate::project_logos::spawn_push_refresh(
+            pool.clone(),
+            encryption_key.to_vec(),
+            event.integration_id.clone(),
+            repo.to_string(),
+            branch.to_string(),
+            sha.to_string(),
+        );
+    }
+    if !push_touches_config_files(changed_files) {
         return;
     }
     spawn_push_refresh(
@@ -1081,7 +1095,7 @@ async fn process_webhook_event(
         return Ok(());
     }
 
-    spawn_config_file_refresh(pool, encryption_key, event);
+    spawn_source_refresh(pool, encryption_key, event);
 
     if decision == WebhookTriggerDecision::Trigger
         && let Some(repo) = event.repository_full_name.as_deref()
