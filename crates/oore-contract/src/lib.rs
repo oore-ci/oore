@@ -4071,6 +4071,48 @@ pub struct Project {
     pub live_version: Option<String>,
 }
 
+/// Largest accepted logo after base64 decoding, in bytes.
+pub const PROJECT_LOGO_MAX_BYTES: usize = 5 * 1024 * 1024;
+
+/// Where an app's logo comes from.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectLogoSource {
+    /// A person uploaded it.
+    Custom,
+    /// The app's own icon, found in its repository.
+    App,
+    /// The picture of the repository or of who owns it.
+    Repository,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct ProjectLogo {
+    pub project_id: String,
+    pub source: ProjectLogoSource,
+    /// Path of the image on this Oore. It needs no session, cannot be
+    /// guessed, and is a new one whenever the picture changes.
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct ListProjectLogosResponse {
+    /// One for each app that has a logo.
+    pub logos: Vec<ProjectLogo>,
+    /// Oore has yet to look for the logo of some app.
+    pub pending: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct UpdateProjectLogoRequest {
+    /// A PNG, JPEG or WebP image, base64 encoded, at most 5 MiB decoded.
+    pub image_base64: String,
+}
+
 /// Which of their own builds a person hears about.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]

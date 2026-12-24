@@ -447,8 +447,14 @@ pub async fn create_project(
     let current_user_role = project_role_for_response(&effective)?;
 
     info!(project_id = %project_id, name = %name, "project created");
-    // Read the repository's config files so pipelines can be added from them.
+    // Read the repository's config files so pipelines can be added from them,
+    // and its icon.
     crate::repository_config_files::spawn_refresh(
+        pool.clone(),
+        state.encryption_key.to_vec(),
+        project_id.clone(),
+    );
+    crate::project_logos::spawn_refresh(
         pool.clone(),
         state.encryption_key.to_vec(),
         project_id.clone(),
@@ -812,7 +818,11 @@ pub async fn update_project(
 
     if source_changed {
         // Config files read from the old source no longer apply.
-        for table in ["repository_config_files", "repository_config_scans"] {
+        for table in [
+            "repository_config_files",
+            "repository_config_scans",
+            "project_logo_scans",
+        ] {
             sqlx::query(sqlx::AssertSqlSafe(format!(
                 "DELETE FROM {table} WHERE project_id = ?1"
             )))
@@ -823,6 +833,14 @@ pub async fn update_project(
                 "Failed to update project source",
             ))?;
         }
+        // A logo a person uploaded stays; one found in the old source goes.
+        sqlx::query("DELETE FROM project_logos WHERE project_id = ?1 AND source <> 'custom'")
+            .bind(&project_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(crate::util::map_store_error(
+                "Failed to update project source",
+            ))?;
         sqlx::query(
             "INSERT INTO build_events \
              (id, build_id, from_status, to_status, actor, reason, created_at) \
@@ -882,6 +900,11 @@ pub async fn update_project(
     info!(project_id = %project_id, "project updated");
     if source_changed || req.default_branch.is_some() {
         crate::repository_config_files::spawn_refresh(
+            pool.clone(),
+            state.encryption_key.to_vec(),
+            project_id.clone(),
+        );
+        crate::project_logos::spawn_refresh(
             pool.clone(),
             state.encryption_key.to_vec(),
             project_id.clone(),

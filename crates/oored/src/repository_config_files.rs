@@ -659,15 +659,14 @@ pub(crate) fn spawn_push_refresh(
     });
 }
 
-pub(crate) async fn refresh_after_push(
+/// The projects linked to a repository. A store error is logged and reads as
+/// none.
+pub(crate) async fn projects_of_repository(
     pool: &sqlx::SqlitePool,
-    encryption_key: &[u8],
     integration_id: &str,
     repo_full_name: &str,
-    branch: &str,
-    commit_sha: &str,
-) {
-    let projects: Vec<String> = match sqlx::query_scalar(
+) -> Vec<String> {
+    sqlx::query_scalar(
         "SELECT p.id FROM projects p \
          JOIN integration_repositories r ON r.id = p.repository_id \
          JOIN integration_installations i ON i.id = r.installation_id \
@@ -677,13 +676,21 @@ pub(crate) async fn refresh_after_push(
     .bind(repo_full_name)
     .fetch_all(pool)
     .await
-    {
-        Ok(projects) => projects,
-        Err(e) => {
-            warn!(error = %e, "failed to find projects for a repository config refresh");
-            return;
-        }
-    };
+    .unwrap_or_else(|e| {
+        warn!(error = %e, "failed to find the projects of a pushed repository");
+        Vec::new()
+    })
+}
+
+pub(crate) async fn refresh_after_push(
+    pool: &sqlx::SqlitePool,
+    encryption_key: &[u8],
+    integration_id: &str,
+    repo_full_name: &str,
+    branch: &str,
+    commit_sha: &str,
+) {
+    let projects = projects_of_repository(pool, integration_id, repo_full_name).await;
     for project_id in projects {
         if let Err((status, body)) = refresh(
             pool,

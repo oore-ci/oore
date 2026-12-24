@@ -175,6 +175,8 @@ pub const EXPOSURE: &[(&str, Exposure)] = &[
     ),
     ("stream_events", Never("an endless stream")),
     ("repository_avatar", Never("an image")),
+    ("get_project_logo_image", Never("an image")),
+    ("list_project_logos", Never("addresses of images")),
     ("github_callback", Never("browser page")),
     ("github_create_page", Never("browser page")),
     ("github_installed", Never("browser page")),

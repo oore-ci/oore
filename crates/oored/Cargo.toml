@@ -41,6 +41,7 @@ tracing-subscriber.workspace = true
 uuid.workspace = true
 ring.workspace = true
 base64.workspace = true
+image.workspace = true
 sqlx = { workspace = true, features = ["macros", "migrate"] }
 zeroize.workspace = true
 aws-sdk-s3.workspace = true
