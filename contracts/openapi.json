@@ -2707,7 +2707,7 @@
           {
             "name": "q",
             "in": "query",
-            "description": "Search builds, case-insensitively, by build number (with or without #), part of the branch, the start of the commit SHA, or part of the pipeline or project name. At most 200 characters.",
+            "description": "Search builds, case-insensitively, by build number (with or without #), part of the branch, the start of the commit SHA or app version, or part of the commit title, commit author, pipeline or project name. At most 200 characters.",
             "required": false,
             "schema": {
               "type": "string"
@@ -2860,6 +2860,16 @@
             "name": "utc_offset_minutes",
             "in": "query",
             "description": "Caller's UTC offset for daily buckets, -720 to 840 (default 0)",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "failing_limit",
+            "in": "query",
+            "description": "Most failing pipelines to list, 1 to 200 (default 5)",
             "required": false,
             "schema": {
               "type": "integer",
@@ -17895,13 +17905,62 @@
         ]
       }
     },
+    "/v1/signing/expiring": {
+      "get": {
+        "tags": [
+          "Projects"
+        ],
+        "summary": "List expiring signing files",
+        "description": "Certificates and provisioning profiles that expire soon or already\nhave, for every app the caller can read. Files kept on a pipeline are\nonly listed for callers who may edit the app's pipelines, and left out\nwhile the pipeline's iOS signing is off.",
+        "operationId": "list_expiring_signing",
+        "parameters": [
+          {
+            "name": "days",
+            "in": "query",
+            "description": "How many days ahead to look, 1 to 365 (default 30)",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Expiring files, soonest first",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListExpiringSigningResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid input",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
     "/v1/store-vitals": {
       "get": {
         "tags": [
           "Releases"
         ],
         "summary": "Get store vitals",
-        "description": "Google Play crash and ANR rates with top issues, and App Store hang\nrate and launch time, for every app the caller's projects released to a\nstore. The daemon reads the stores every few hours with the projects'\npublishing credentials and serves its latest copy.",
+        "description": "Google Play crash and ANR rates with top issues and rates per app\nversion, and App Store hang rate and launch time, for every app the caller's projects released to a\nstore. The daemon reads the stores every few hours with the projects'\npublishing credentials and serves its latest copy.",
         "operationId": "get_store_vitals",
         "responses": {
           "200": {
@@ -17928,8 +17987,25 @@
           "Releases"
         ],
         "summary": "Refresh store vitals",
-        "description": "Asks the daemon to read the stores now for the caller's apps, for\nexample right after granting a missing permission. Waits up to 20\nseconds for the reads and returns what has been read by then. Apps read\nin the last 30 seconds are not read again.",
+        "description": "Asks the daemon to read the stores now for the caller's apps, for\nexample right after granting a missing permission. Waits up to 20\nseconds for the reads and returns what has been read by then. Apps read\nin the last 30 seconds are not read again. One call reads up to 20 store\nentries; `refresh` in the answer says how many were read and how many wait.",
         "operationId": "refresh_store_vitals",
+        "requestBody": {
+          "description": "Optional app",
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/RefreshStoreVitalsRequest"
+                  }
+                ]
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "Store vitals after the refresh",
@@ -17937,6 +18013,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/StoreVitalsResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Project not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
                 }
               }
             }
@@ -18768,6 +18854,64 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ReEnableUserResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "User not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/users/{user_id}/projects": {
+      "get": {
+        "tags": [
+          "Users"
+        ],
+        "summary": "List the apps a person can open",
+        "description": "The apps they are a member of and what they can do in each. `all_projects` is true for an owner or admin, who opens every app. Requires `owner` or `admin`.",
+        "operationId": "list_user_projects",
+        "parameters": [
+          {
+            "name": "user_id",
+            "in": "path",
+            "description": "User ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The user's apps",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListUserProjectsResponse"
                 }
               }
             }
@@ -21932,7 +22076,7 @@
             "items": {
               "$ref": "#/components/schemas/FailingPipelineInsights"
             },
-            "description": "Up to five pipelines with the most failures in the window."
+            "description": "Pipelines with failures in the window, longest current streak first.\nUp to `failing_limit`, five unless asked for more."
           },
           "previous_duration": {
             "$ref": "#/components/schemas/DurationPercentiles",
@@ -24239,6 +24383,69 @@
           }
         }
       },
+      "ExpiringSigning": {
+        "type": "object",
+        "description": "A certificate or provisioning profile that expires soon or already has.",
+        "required": [
+          "key",
+          "project_id",
+          "project_name",
+          "kind",
+          "name",
+          "expires_at"
+        ],
+        "properties": {
+          "bundle_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The app a profile is for."
+          },
+          "expires_at": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "identity_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Set when the file is in the app's signing library."
+          },
+          "key": {
+            "type": "string",
+            "description": "Stays the same for the same file."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/ExpiringSigningKind"
+          },
+          "name": {
+            "type": "string",
+            "description": "Name of the signing identity or pipeline that holds the file."
+          },
+          "pipeline_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Set when the file is kept on a pipeline."
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "project_name": {
+            "type": "string"
+          }
+        }
+      },
+      "ExpiringSigningKind": {
+        "type": "string",
+        "enum": [
+          "certificate",
+          "profile"
+        ]
+      },
       "ExplainBuildRequest": {
         "type": "object",
         "description": "`POST /v1/builds/{build_id}/explanation`.",
@@ -26068,6 +26275,21 @@
           }
         }
       },
+      "ListExpiringSigningResponse": {
+        "type": "object",
+        "required": [
+          "signing"
+        ],
+        "properties": {
+          "signing": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ExpiringSigning"
+            },
+            "description": "Soonest first; what already expired comes before the rest."
+          }
+        }
+      },
       "ListInstallationsResponse": {
         "type": "object",
         "required": [
@@ -26469,6 +26691,26 @@
             "items": {
               "$ref": "#/components/schemas/TesterGroup"
             }
+          }
+        }
+      },
+      "ListUserProjectsResponse": {
+        "type": "object",
+        "required": [
+          "all_projects",
+          "projects"
+        ],
+        "properties": {
+          "all_projects": {
+            "type": "boolean",
+            "description": "An owner or admin opens every app, whatever `projects` says."
+          },
+          "projects": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UserProject"
+            },
+            "description": "The apps the user is a member of, by name."
           }
         }
       },
@@ -28126,6 +28368,25 @@
             "format": "int64",
             "description": "When the app's newest build started, for sorting by activity."
           },
+          "last_build_finished_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When the build behind `last_build_status` finished."
+          },
+          "last_build_status": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/BuildStatus",
+                "description": "Outcome of the app's newest build that has finished. A build that is waiting or\nrunning does not count, so this can belong to an older build than\n`last_build_at`."
+              }
+            ]
+          },
           "live_version": {
             "type": [
               "string",
@@ -28804,6 +29065,19 @@
           },
           "project_name": {
             "type": "string"
+          }
+        }
+      },
+      "RefreshStoreVitalsRequest": {
+        "type": "object",
+        "description": "`POST /v1/store-vitals/refresh`: read the stores now.",
+        "properties": {
+          "project_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Only this project's apps. Omitted reads every app the caller can see."
           }
         }
       },
@@ -32109,6 +32383,26 @@
           }
         }
       },
+      "StoreAppVersion": {
+        "type": "object",
+        "description": "An app version a store names.",
+        "required": [
+          "version_code"
+        ],
+        "properties": {
+          "version_code": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "version_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Known when a build or release of the app has this version code."
+          }
+        }
+      },
       "StoreAppVitals": {
         "type": "object",
         "description": "Store health of one app: a project shipped to one store under one package name or bundle id.",
@@ -32137,7 +32431,7 @@
             "items": {
               "$ref": "#/components/schemas/StoreErrorIssue"
             },
-            "description": "Most-reported issues of the last 28 days. Google Play only."
+            "description": "The issues that reached the most people in the last 28 days. Google\nPlay only."
           },
           "project_id": {
             "type": "string"
@@ -32155,6 +32449,16 @@
           },
           "store": {
             "$ref": "#/components/schemas/ReleaseStore"
+          },
+          "versions": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/StoreVersionVitals"
+            },
+            "description": "Up to 20 app versions in use, newest version code first. Google Play\nonly; absent until the store has been read for them."
           },
           "vitals": {
             "type": "array",
@@ -32178,6 +32482,17 @@
           "cause": {
             "type": "string"
           },
+          "first_version": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/StoreAppVersion",
+                "description": "Oldest version with this issue in the last 28 days. Older reports are\nnot looked at, so this does not mean the issue is new."
+              }
+            ]
+          },
           "kind": {
             "type": "string",
             "description": "`crash` or `anr`."
@@ -32188,6 +32503,17 @@
               "null"
             ],
             "format": "int64"
+          },
+          "last_version": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/StoreAppVersion",
+                "description": "Newest version with this issue in the last 28 days."
+              }
+            ]
           },
           "location": {
             "type": "string"
@@ -32320,6 +32646,58 @@
           }
         }
       },
+      "StoreVersionVitals": {
+        "type": "object",
+        "description": "Store health of one app version on the newest day with data.",
+        "required": [
+          "version_code"
+        ],
+        "properties": {
+          "anr_rate": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "7-day user-weighted user-perceived ANR rate, 0..1."
+          },
+          "crash_rate": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "7-day user-weighted user-perceived crash rate, 0..1."
+          },
+          "share": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "`users` as a part of everyone who used the app that day, 0..1. Someone\nwho updated counts in both versions, so shares need not add up to 1."
+          },
+          "users": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "People who used this version that day, rounded by the store."
+          },
+          "version_code": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "version_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Known when a build or release of the app has this version code."
+          }
+        }
+      },
       "StoreVital": {
         "type": "object",
         "required": [
@@ -32331,12 +32709,34 @@
           "kind": {
             "$ref": "#/components/schemas/StoreVitalKind"
           },
+          "measured_through": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`YYYY-MM-DD` of the last day `value` covers. Google Play only."
+          },
+          "over_since": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`YYYY-MM-DD` of the first day of the current unbroken stretch at or\nover `threshold`, looking back 57 days. Google Play only."
+          },
           "points": {
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/StoreVitalPoint"
             },
             "description": "Oldest first."
+          },
+          "previous": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "The same 28-day rate, 28 days before `measured_through`. Google Play only."
           },
           "threshold": {
             "type": [
@@ -32381,12 +32781,52 @@
             "type": "string",
             "description": "`YYYY-MM-DD` for Google Play, the app version for the App Store."
           },
+          "users": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "People active that day, the number the rate is measured on. Rounded by\nthe store. Google Play only."
+          },
           "value": {
             "type": [
               "number",
               "null"
             ],
             "format": "double"
+          }
+        }
+      },
+      "StoreVitalsRefresh": {
+        "type": "object",
+        "description": "How far a refresh got, counted in store entries: one app in one store.",
+        "required": [
+          "total",
+          "read",
+          "failed",
+          "waiting"
+        ],
+        "properties": {
+          "failed": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Entries of `read` the store refused; their `error` says why."
+          },
+          "read": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Entries read by this refresh or moments before it, also those the\nstore refused."
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Entries the refresh was asked for."
+          },
+          "waiting": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Entries not read yet: `total` less `read`. They are read on their\nschedule, or by asking again."
           }
         }
       },
@@ -32401,6 +32841,17 @@
             "items": {
               "$ref": "#/components/schemas/StoreAppVitals"
             }
+          },
+          "refresh": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/StoreVitalsRefresh",
+                "description": "What a refresh did. Only in the answer to a refresh."
+              }
+            ]
           }
         }
       },
@@ -33846,6 +34297,14 @@
             "$ref": "#/components/schemas/UserKind",
             "description": "A person, or a service account that cannot sign in."
           },
+          "project_count": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "How many apps the user can open; for owners and admins that is every\napp. Only in the user list."
+          },
           "role": {
             "$ref": "#/components/schemas/UserRole"
           },
@@ -33874,6 +34333,27 @@
         "properties": {
           "user": {
             "$ref": "#/components/schemas/User"
+          }
+        }
+      },
+      "UserProject": {
+        "type": "object",
+        "description": "An app a user can open.",
+        "required": [
+          "project_id",
+          "project_name",
+          "role"
+        ],
+        "properties": {
+          "project_id": {
+            "type": "string"
+          },
+          "project_name": {
+            "type": "string"
+          },
+          "role": {
+            "$ref": "#/components/schemas/ProjectRole",
+            "description": "What the user can do in the app. A QA viewer is always a viewer."
           }
         }
       },

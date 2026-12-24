@@ -73,6 +73,8 @@ fn row_to_project(
         auto_add_pipelines: row.try_get::<i64, _>("auto_add_pipelines").unwrap_or(0) != 0,
         is_favorite: false,
         last_build_at: None,
+        last_build_status: None,
+        last_build_finished_at: None,
         platforms: Vec::new(),
         live_version: None,
     })
@@ -471,6 +473,8 @@ pub async fn create_project(
         auto_add_pipelines,
         is_favorite: false,
         last_build_at: None,
+        last_build_status: None,
+        last_build_finished_at: None,
         platforms: Vec::new(),
         live_version: None,
     };

@@ -135,6 +135,9 @@ async fn code_payload(event: &str) -> Value {
             holder: "Release".to_string(),
             expires_at: 1_000,
             path: "/projects/p1".to_string(),
+            bundle_id: None,
+            source: crate::signing_expiry::Source::Pipeline("pl1".to_string()),
+            in_use: true,
         };
         return signing_notification_payload(&expiry, crate::signing_expiry::Band::Week, 0);
     }
