@@ -73,6 +73,8 @@ pub const EXPOSURE: &[(&str, Exposure)] = &[
     ("list_signing_identities", Read),
     ("list_expiring_signing", Read),
     ("get_project_stores", Read),
+    ("get_project_firebase", Read),
+    ("get_project_version_use", Read),
     ("list_release_events", Read),
     ("list_release_freezes", Read),
     ("get_release", Read),
@@ -294,6 +296,10 @@ mod tests {
             "a certificate fingerprint",
         ),
         ("Project.settings", "app settings every member sees"),
+        (
+            "ProjectFirebaseConnection.service_account_secret",
+            "the secret's name",
+        ),
         (
             "ProjectGooglePlayConnection.service_account_secret",
             "the secret's name",

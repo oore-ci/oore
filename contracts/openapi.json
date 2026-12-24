@@ -9430,6 +9430,196 @@
         ]
       }
     },
+    "/v1/projects/{project_id}/firebase": {
+      "get": {
+        "tags": [
+          "Firebase"
+        ],
+        "summary": "Get the app's Firebase connection",
+        "description": "The Firebase apps Oore reads Crashlytics for, when each was last read and why a read failed. Requires project read access.",
+        "operationId": "get_project_firebase",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "App ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Firebase connection",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectFirebaseResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "App not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      },
+      "put": {
+        "tags": [
+          "Firebase"
+        ],
+        "summary": "Connect Firebase",
+        "description": "Reads Crashlytics with the service account for each app ID, and saves the connection only if every read works. The service account needs the Firebase Crashlytics Viewer role, and the Firebase Crashlytics API must be on in the Firebase project. Requires the manage pipelines project permission.",
+        "operationId": "update_project_firebase",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "App ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateProjectFirebaseRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Firebase connection",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectFirebaseResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid app ID, or Crashlytics refused; the message says what to change",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "App not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Google did not answer",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "Firebase"
+        ],
+        "summary": "Disconnect Firebase",
+        "description": "Oore stops reading Crashlytics for the app. The days read so far are kept for a later connection of the same Firebase app. Requires the manage pipelines project permission.",
+        "operationId": "delete_project_firebase",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "App ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Firebase connection",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectFirebaseResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "App not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
     "/v1/projects/{project_id}/logo": {
       "put": {
         "tags": [
@@ -11810,6 +12000,54 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "App not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/projects/{project_id}/version-use": {
+      "get": {
+        "tags": [
+          "Firebase"
+        ],
+        "summary": "Get who has each version",
+        "description": "Devices, crash-free rate, new crashes and the daily share of devices for each build, as Crashlytics counts them. Oore reads Crashlytics twice an hour and serves its latest copy. Requires project read access.",
+        "operationId": "get_project_version_use",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "App ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Use of each version",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectVersionUseResponse"
                 }
               }
             }
@@ -28890,6 +29128,91 @@
           }
         }
       },
+      "ProjectFirebaseApp": {
+        "type": "object",
+        "required": [
+          "platform",
+          "app_id"
+        ],
+        "properties": {
+          "app_id": {
+            "type": "string",
+            "description": "Such as `1:1234567890:android:321abc456def7890`."
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the newest read failed."
+          },
+          "platform": {
+            "type": "string",
+            "description": "`android` or `ios`."
+          },
+          "read_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When Oore last read Crashlytics for it."
+          }
+        }
+      },
+      "ProjectFirebaseConnection": {
+        "type": "object",
+        "description": "The Firebase project an app reports its crashes to.",
+        "required": [
+          "service_account_secret",
+          "service_account_secret_present",
+          "apps",
+          "updated_at"
+        ],
+        "properties": {
+          "apps": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProjectFirebaseApp"
+            }
+          },
+          "service_account_secret": {
+            "type": "string",
+            "description": "The secret holding the service account JSON key."
+          },
+          "service_account_secret_present": {
+            "type": "boolean",
+            "description": "Whether the app can read a secret with that name."
+          },
+          "updated_at": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "ProjectFirebaseResponse": {
+        "type": "object",
+        "description": "`GET /v1/projects/{project_id}/firebase`",
+        "required": [
+          "project_id"
+        ],
+        "properties": {
+          "connection": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ProjectFirebaseConnection",
+                "description": "Absent until the app is connected to Firebase."
+              }
+            ]
+          },
+          "project_id": {
+            "type": "string"
+          }
+        }
+      },
       "ProjectGooglePlayConnection": {
         "type": "object",
         "description": "An app's Google Play connection: the service account key its pipelines\nupload with, and the app's package.",
@@ -29205,6 +29528,30 @@
           },
           "project_id": {
             "type": "string"
+          }
+        }
+      },
+      "ProjectVersionUseResponse": {
+        "type": "object",
+        "description": "`GET /v1/projects/{project_id}/version-use`",
+        "required": [
+          "project_id",
+          "connected",
+          "stores"
+        ],
+        "properties": {
+          "connected": {
+            "type": "boolean",
+            "description": "Whether the app is connected to Firebase, which counts all of this."
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "stores": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/StoreVersionUse"
+            }
           }
         }
       },
@@ -32913,6 +33260,49 @@
           }
         }
       },
+      "StoreVersionUse": {
+        "type": "object",
+        "description": "Who has each version of an app on one store.",
+        "required": [
+          "store",
+          "days",
+          "versions"
+        ],
+        "properties": {
+          "days": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The UTC days of every version's `shares`, oldest first. The last one is\ntoday, which is not over."
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the newest read failed; the numbers are then from `read_at`."
+          },
+          "read_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When Crashlytics said this. Absent until it was first read."
+          },
+          "store": {
+            "$ref": "#/components/schemas/ReleaseStore"
+          },
+          "versions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/VersionUse"
+            },
+            "description": "Newest version first."
+          }
+        }
+      },
       "StoreVersionVitals": {
         "type": "object",
         "description": "Store health of one app version on the newest day with data.",
@@ -34169,6 +34559,31 @@
           }
         }
       },
+      "UpdateProjectFirebaseRequest": {
+        "type": "object",
+        "description": "`PUT /v1/projects/{project_id}/firebase`. At least one app ID is needed.",
+        "required": [
+          "service_account_secret"
+        ],
+        "properties": {
+          "android_app_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ios_app_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "service_account_secret": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
       "UpdateProjectGooglePlayConnectionRequest": {
         "type": "object",
         "description": "`PUT /v1/projects/{project_id}/stores/google-play`",
@@ -34800,6 +35215,79 @@
           }
         }
       },
+      "VersionComparison": {
+        "type": "object",
+        "description": "An older version over the same days, so both rates mean the same.",
+        "required": [
+          "version_name",
+          "build",
+          "devices",
+          "crash_free"
+        ],
+        "properties": {
+          "build": {
+            "type": "string"
+          },
+          "crash_free": {
+            "type": "number",
+            "format": "double"
+          },
+          "devices": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "version_name": {
+            "type": "string"
+          }
+        }
+      },
+      "VersionIssue": {
+        "type": "object",
+        "description": "A crash or ANR Crashlytics grouped.",
+        "required": [
+          "id",
+          "kind",
+          "title",
+          "subtitle",
+          "regressed"
+        ],
+        "properties": {
+          "devices": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Devices it happened on in the last 7 days."
+          },
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "description": "`crash` or `anr`."
+          },
+          "regressed": {
+            "type": "boolean",
+            "description": "Closed in Crashlytics before, and back in this version."
+          },
+          "subtitle": {
+            "type": "string",
+            "description": "Usually the error."
+          },
+          "title": {
+            "type": "string",
+            "description": "Usually the file or method it happened in."
+          },
+          "url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The issue in the Firebase console."
+          }
+        }
+      },
       "VersionReleaseNotes": {
         "type": "object",
         "description": "The release notes of one app version (such as 2.5.1). Every build of the\nversion shows them, and every store upload and promotion of it sends\nthem: TestFlight \"What to Test\", App Store \"What's New\" and Google Play.",
@@ -34853,6 +35341,71 @@
               "null"
             ],
             "description": "Who last edited the notes in Oore."
+          },
+          "version_name": {
+            "type": "string"
+          }
+        }
+      },
+      "VersionUse": {
+        "type": "object",
+        "description": "Who has one build of an app and how it does for them. Crashlytics counts\ninstallations of the app that opened it, not everyone who has it.",
+        "required": [
+          "version_name",
+          "build"
+        ],
+        "properties": {
+          "build": {
+            "type": "string",
+            "description": "Android version code or iOS build number."
+          },
+          "compared": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/VersionComparison",
+                "description": "The older version most devices had, over the days this one is out."
+              }
+            ]
+          },
+          "crash_free": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "The part of those devices it never crashed on, 0..1."
+          },
+          "devices": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Devices that opened it in the last 7 days."
+          },
+          "new_issues": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/VersionIssue"
+            },
+            "description": "Crashes and ANRs first seen in it or back in it, most devices first,\nup to 10. Absent for versions that are not among the 3 newest."
+          },
+          "shares": {
+            "type": "array",
+            "items": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "format": "double"
+            },
+            "description": "Its part of the devices that opened the app, for each of the store's\n`days`, 0..1. A device that updated counts in both versions that day."
           },
           "version_name": {
             "type": "string"

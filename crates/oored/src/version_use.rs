@@ -1,0 +1,698 @@
+//! Who has each build of an app and how it does for them, as Crashlytics
+//! counts it. A monitor reads every connected Firebase app and keeps the
+//! latest answer, and each day's users for longer than Crashlytics does.
+
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Json;
+use axum::extract::{Path, State};
+use chrono::{DateTime, Days, NaiveDate, NaiveTime, Utc};
+use oore_contract::{
+    ProjectVersionUseResponse, ReleaseStore, StoreVersionUse, VersionComparison, VersionIssue,
+    VersionUse,
+};
+use oore_google_play::crashlytics::{
+    Crashlytics, CrashlyticsError, IssueReport, Span, VersionReport,
+};
+use sqlx::{FromRow, SqlitePool};
+use tokio::sync::Notify;
+use tracing::{error, warn};
+
+use crate::AppState;
+use crate::extractors::AuthUser;
+use crate::firebase::{IOS, Refusal, access_token};
+use crate::project_rbac::ProjectPermission;
+use crate::store_connections::require_project;
+use crate::util::{ApiResult, now_unix, store_error};
+
+const MONITOR_INTERVAL: Duration = Duration::from_secs(5 * 60);
+const READ_AFTER_SECS: i64 = 30 * 60;
+const READ_TIMEOUT: Duration = Duration::from_secs(60);
+/// The days Crashlytics remembers, today included.
+const HISTORY_DAYS: u64 = 90;
+/// Days a page shows.
+const SHOWN_DAYS: u64 = 14;
+const WEEK_DAYS: u64 = 7;
+/// The newest versions, whose crashes are looked into.
+const NEWEST: usize = 3;
+const MAX_ISSUES: usize = 10;
+
+static MONITOR_WAKE: Notify = Notify::const_new();
+
+/// Read what is due now.
+pub(crate) fn wake() {
+    MONITOR_WAKE.notify_one();
+}
+
+/// From midnight UTC, `days` days ago counting today as one.
+fn last_days(now: DateTime<Utc>, days: u64) -> Span {
+    Span {
+        start: midnight(now.date_naive() - Days::new(days - 1)),
+        end: now,
+    }
+}
+
+pub(crate) fn last_week(now: DateTime<Utc>) -> Span {
+    last_days(now, WEEK_DAYS)
+}
+
+fn midnight(day: NaiveDate) -> DateTime<Utc> {
+    day.and_time(NaiveTime::MIN).and_utc()
+}
+
+/// Name and build. An empty pair is the whole app.
+type VersionKey = (String, String);
+
+const fn whole_app() -> VersionKey {
+    (String::new(), String::new())
+}
+
+/// Orders versions as people do: 2.10.0 is newer than 2.9.0.
+fn age_order(name: &str, build: &str) -> (Vec<u64>, Vec<u64>) {
+    let numbers = |text: &str| {
+        text.split(|c: char| !c.is_ascii_digit())
+            .filter_map(|part| part.parse().ok())
+            .collect()
+    };
+    (numbers(name), numbers(build))
+}
+
+/// One Firebase app claimed for reading.
+#[derive(Debug, FromRow)]
+struct DueApp {
+    project_id: String,
+    platform: String,
+    app_id: String,
+    secret: String,
+}
+
+impl DueApp {
+    fn store(&self) -> ReleaseStore {
+        store_of(&self.platform)
+    }
+}
+
+fn store_of(platform: &str) -> ReleaseStore {
+    if platform == IOS {
+        ReleaseStore::AppStore
+    } else {
+        ReleaseStore::GooglePlay
+    }
+}
+
+/// The app read longest ago, put off so that a read that never ends does not
+/// hold the others up.
+async fn claim_due(pool: &SqlitePool, now: i64) -> sqlx::Result<Option<DueApp>> {
+    sqlx::query_as(
+        "UPDATE firebase_apps SET next_read_at = ?1 WHERE rowid = ( \
+           SELECT rowid FROM firebase_apps WHERE next_read_at <= ?2 \
+           ORDER BY next_read_at LIMIT 1) \
+         RETURNING project_id, platform, app_id, \
+           (SELECT service_account_secret FROM project_firebase f \
+            WHERE f.project_id = firebase_apps.project_id) AS secret",
+    )
+    .bind(now + READ_AFTER_SECS)
+    .bind(now)
+    .fetch_optional(pool)
+    .await
+}
+
+/// The builds Oore released. Crashlytics leaves test builds out of its list
+/// of versions, and these are the ones worth asking for.
+async fn released(pool: &SqlitePool, app: &DueApp) -> sqlx::Result<HashSet<VersionKey>> {
+    let rows: Vec<VersionKey> = sqlx::query_as(
+        "SELECT DISTINCT version_name, CAST(version_code AS TEXT) FROM releases \
+         WHERE project_id = ?1 AND store = ?2 \
+           AND version_name IS NOT NULL AND version_code IS NOT NULL",
+    )
+    .bind(&app.project_id)
+    .bind(app.store().to_string())
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().collect())
+}
+
+async fn newest_day(pool: &SqlitePool, app: &DueApp) -> sqlx::Result<Option<NaiveDate>> {
+    let day: Option<String> = sqlx::query_scalar(
+        "SELECT MAX(day) FROM firebase_days WHERE project_id = ?1 AND app_id = ?2",
+    )
+    .bind(&app.project_id)
+    .bind(&app.app_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(day.and_then(|day| day.parse().ok()))
+}
+
+/// The days to read: everything the first time, then from the day before the
+/// newest one kept, which had not settled when it was read.
+fn unread_days(now: DateTime<Utc>, newest: Option<NaiveDate>) -> Span {
+    let all = last_days(now, HISTORY_DAYS);
+    match newest {
+        Some(day) => Span {
+            start: all.start.max(midnight(day - Days::new(1))),
+            ..all
+        },
+        None => all,
+    }
+}
+
+async fn keep_days(
+    pool: &SqlitePool,
+    app: &DueApp,
+    days: &[(VersionKey, BTreeMap<NaiveDate, i64>)],
+) -> sqlx::Result<()> {
+    let mut tx = pool.begin().await?;
+    for ((name, build), users) in days {
+        for (day, users) in users {
+            sqlx::query(
+                "INSERT INTO firebase_days (project_id, app_id, version_name, build, day, users) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+                 ON CONFLICT DO UPDATE SET users = excluded.users",
+            )
+            .bind(&app.project_id)
+            .bind(&app.app_id)
+            .bind(name)
+            .bind(build)
+            .bind(day.to_string())
+            .bind(users)
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
+    tx.commit().await
+}
+
+/// The first day anyone used each version.
+async fn first_days(
+    pool: &SqlitePool,
+    app: &DueApp,
+) -> sqlx::Result<HashMap<VersionKey, NaiveDate>> {
+    let rows: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT version_name, build, MIN(day) FROM firebase_days \
+         WHERE project_id = ?1 AND app_id = ?2 AND users > 0 GROUP BY version_name, build",
+    )
+    .bind(&app.project_id)
+    .bind(&app.app_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(name, build, day)| Some(((name, build), day.parse().ok()?)))
+        .collect())
+}
+
+/// The versions people use and the released test builds among all versions,
+/// newest first.
+fn merge(
+    in_use: Vec<VersionReport>,
+    all: Vec<VersionReport>,
+    released: &HashSet<VersionKey>,
+) -> Vec<VersionReport> {
+    let known: HashSet<VersionKey> = in_use.iter().map(key).collect();
+    let tests = all
+        .into_iter()
+        .filter(|version| released.contains(&key(version)) && !known.contains(&key(version)));
+    let mut versions: Vec<_> = in_use.into_iter().chain(tests).collect();
+    versions.sort_by_cached_key(|version| Reverse(age_order(&version.name, &version.build)));
+    versions
+}
+
+fn key(version: &VersionReport) -> VersionKey {
+    (version.name.clone(), version.build.clone())
+}
+
+/// The older version most devices had, among versions counted over the same
+/// days as `own`.
+fn comparison(own: &VersionReport, same_days: &[VersionReport]) -> Option<VersionComparison> {
+    let order = age_order(&own.name, &own.build);
+    same_days
+        .iter()
+        .filter(|other| age_order(&other.name, &other.build) < order)
+        .filter_map(|other| {
+            Some(VersionComparison {
+                version_name: other.name.clone(),
+                build: other.build.clone(),
+                devices: other.users?,
+                crash_free: other.crash_free_users?,
+            })
+        })
+        .max_by_key(|other| other.devices)
+}
+
+/// The crashes and ANRs that are new in a version. Google marks far too many
+/// as fresh, so an issue counts when the version is the first it was seen in.
+fn new_issues(version: &VersionReport, issues: Vec<IssueReport>) -> Vec<VersionIssue> {
+    let full = format!("{} ({})", version.name, version.build);
+    let mut new: Vec<VersionIssue> = issues
+        .into_iter()
+        .filter(|issue| {
+            issue.regressed
+                || issue
+                    .first_seen_version
+                    .as_ref()
+                    .is_some_and(|first| *first == version.name || *first == full)
+        })
+        .map(|issue| VersionIssue {
+            id: issue.id,
+            kind: if issue.is_anr { "anr" } else { "crash" }.to_string(),
+            title: issue.title,
+            subtitle: issue.subtitle,
+            regressed: issue.regressed,
+            devices: issue.users,
+            url: issue.url,
+        })
+        .collect();
+    new.sort_by_key(|issue| Reverse(issue.devices));
+    new.truncate(MAX_ISSUES);
+    new
+}
+
+/// Why a read failed: Google's refusal, or Oore's own store.
+enum ReadError {
+    Refused(Refusal),
+    Store(anyhow::Error),
+}
+
+impl From<CrashlyticsError> for ReadError {
+    fn from(error: CrashlyticsError) -> Self {
+        Self::Refused(error.into())
+    }
+}
+
+impl From<sqlx::Error> for ReadError {
+    fn from(error: sqlx::Error) -> Self {
+        Self::Store(error.into())
+    }
+}
+
+async fn read(
+    state: &AppState,
+    http: &reqwest::Client,
+    app: &DueApp,
+) -> Result<Vec<VersionUse>, ReadError> {
+    let token = access_token(state, http, &app.project_id, &app.secret)
+        .await
+        .map_err(ReadError::Store)?
+        .map_err(ReadError::Refused)?;
+    let crashlytics = Crashlytics::new(http, &token, &app.app_id);
+    let now = Utc::now();
+    let week = last_week(now);
+    let unread = unread_days(now, newest_day(&state.db, app).await?);
+    let (in_use, all, version_days, app_days) = tokio::try_join!(
+        crashlytics.versions(week),
+        crashlytics.all_versions(week),
+        crashlytics.version_days(unread),
+        crashlytics.app_days(unread),
+    )?;
+    let mut days: Vec<_> = version_days
+        .into_iter()
+        .map(|version| ((version.name, version.build), version.users))
+        .collect();
+    days.push((whole_app(), app_days));
+    keep_days(&state.db, app, &days).await?;
+    let first_days = first_days(&state.db, app).await?;
+
+    let versions = merge(in_use, all, &released(&state.db, app).await?);
+    let mut uses = Vec::with_capacity(versions.len());
+    for (at, version) in versions.iter().enumerate() {
+        let mut of = VersionUse {
+            version_name: version.name.clone(),
+            build: version.build.clone(),
+            devices: version.users,
+            crash_free: version.crash_free_users,
+            ..VersionUse::default()
+        };
+        if at < NEWEST {
+            let name = format!("{} ({})", version.name, version.build);
+            of.new_issues = Some(new_issues(version, crashlytics.issues(week, &name).await?));
+            // A version out for two days compares with two days of another.
+            of.compared = match first_days.get(&key(version)).map(|day| midnight(*day)) {
+                None => None,
+                Some(start) if start <= week.start => comparison(version, &versions),
+                Some(start) => {
+                    let span = Span { start, ..week };
+                    comparison(version, &crashlytics.versions(span).await?)
+                }
+            };
+        }
+        uses.push(of);
+    }
+    Ok(uses)
+}
+
+/// Keep what a read found. A failed one leaves the last numbers and says why
+/// they are old. The connection may have changed during the read; then the
+/// app is not this one any more.
+async fn record(
+    pool: &SqlitePool,
+    app: &DueApp,
+    read: Result<Vec<VersionUse>, String>,
+    now: i64,
+) -> sqlx::Result<()> {
+    let (versions, error) = match read {
+        Ok(versions) => (serde_json::to_string(&versions).ok(), None),
+        Err(error) => (None, Some(error)),
+    };
+    sqlx::query(
+        "UPDATE firebase_apps SET versions_json = COALESCE(?1, versions_json), error = ?2, \
+           read_at = CASE WHEN ?2 IS NULL THEN ?3 ELSE read_at END \
+         WHERE project_id = ?4 AND app_id = ?5",
+    )
+    .bind(versions)
+    .bind(error)
+    .bind(now)
+    .bind(&app.project_id)
+    .bind(&app.app_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+async fn read_due(state: &AppState, http: &reqwest::Client) -> sqlx::Result<()> {
+    while let Some(app) = claim_due(&state.db, now_unix()).await? {
+        let found = read(state, http, &app).await.map_err(|error| match error {
+            ReadError::Refused(refusal) => {
+                warn!(project_id = %app.project_id, app = %app.app_id, error = %refusal.message, "Crashlytics could not be read");
+                refusal.message
+            }
+            ReadError::Store(error) => {
+                error!(project_id = %app.project_id, app = %app.app_id, %error, "failed to keep Crashlytics numbers");
+                "Oore could not keep the numbers. See the server log".to_string()
+            }
+        });
+        record(&state.db, &app, found, now_unix()).await?;
+    }
+    Ok(())
+}
+
+pub fn start_version_use_monitor(state: Arc<AppState>) {
+    tokio::spawn(async move {
+        let http = match reqwest::Client::builder().timeout(READ_TIMEOUT).build() {
+            Ok(http) => http,
+            Err(error) => {
+                error!(%error, "version use monitor could not build its HTTP client");
+                return;
+            }
+        };
+        loop {
+            if let Err(error) = read_due(&state, &http).await {
+                error!(%error, "version use: failed to read what is due");
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(MONITOR_INTERVAL) => {}
+                _ = MONITOR_WAKE.notified() => {}
+            }
+        }
+    });
+}
+
+#[derive(Debug, FromRow)]
+struct KeptApp {
+    platform: String,
+    app_id: String,
+    versions_json: Option<String>,
+    error: Option<String>,
+    read_at: Option<i64>,
+}
+
+async fn load_store(
+    pool: &SqlitePool,
+    project_id: &str,
+    app: KeptApp,
+    today: NaiveDate,
+) -> anyhow::Result<StoreVersionUse> {
+    let days: Vec<String> = (0..SHOWN_DAYS)
+        .rev()
+        .map(|ago| (today - Days::new(ago)).to_string())
+        .collect();
+    let rows: Vec<(String, String, String, i64)> = sqlx::query_as(
+        "SELECT version_name, build, day, users FROM firebase_days \
+         WHERE project_id = ?1 AND app_id = ?2 AND day >= ?3",
+    )
+    .bind(project_id)
+    .bind(&app.app_id)
+    .bind(&days[0])
+    .fetch_all(pool)
+    .await?;
+    let mut users: HashMap<VersionKey, HashMap<String, i64>> = HashMap::new();
+    for (name, build, day, count) in rows {
+        users.entry((name, build)).or_default().insert(day, count);
+    }
+    let whole = users.remove(&whole_app()).unwrap_or_default();
+    let mut versions: Vec<VersionUse> = match &app.versions_json {
+        Some(json) => serde_json::from_str(json)?,
+        None => Vec::new(),
+    };
+    for version in &mut versions {
+        let own = users.get(&(version.version_name.clone(), version.build.clone()));
+        version.shares = days
+            .iter()
+            .map(|day| {
+                let everyone = *whole.get(day).filter(|count| **count > 0)?;
+                let share = *own?.get(day)? as f64 / everyone as f64;
+                Some(share.min(1.0))
+            })
+            .collect();
+    }
+    Ok(StoreVersionUse {
+        store: store_of(&app.platform),
+        days,
+        versions,
+        read_at: app.read_at,
+        error: app.error,
+    })
+}
+
+async fn load(
+    pool: &SqlitePool,
+    project_id: &str,
+    today: NaiveDate,
+) -> anyhow::Result<ProjectVersionUseResponse> {
+    let apps: Vec<KeptApp> = sqlx::query_as(
+        "SELECT platform, app_id, versions_json, error, read_at FROM firebase_apps \
+         WHERE project_id = ?1 ORDER BY platform",
+    )
+    .bind(project_id)
+    .fetch_all(pool)
+    .await?;
+    let connected = !apps.is_empty();
+    let mut stores = Vec::with_capacity(apps.len());
+    for app in apps {
+        stores.push(load_store(pool, project_id, app, today).await?);
+    }
+    Ok(ProjectVersionUseResponse {
+        project_id: project_id.to_string(),
+        connected,
+        stores,
+    })
+}
+
+/// `GET /v1/projects/{project_id}/version-use`
+pub async fn get_project_version_use(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Path(project_id): Path<String>,
+) -> ApiResult<ProjectVersionUseResponse> {
+    require_project(&state, &auth, &project_id, ProjectPermission::Read).await?;
+    load(&state.db, &project_id, Utc::now().date_naive())
+        .await
+        .map(Json)
+        .map_err(|e| store_error("Failed to load who has each version", e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TODAY: &str = "2026-12-24";
+
+    fn day(text: &str) -> NaiveDate {
+        text.parse().unwrap()
+    }
+
+    fn noon() -> DateTime<Utc> {
+        "2026-12-24T12:00:00Z".parse().unwrap()
+    }
+
+    fn version(name: &str, build: &str, users: i64, crash_free: f64) -> VersionReport {
+        VersionReport {
+            name: name.into(),
+            build: build.into(),
+            users: Some(users),
+            sessions: None,
+            crash_free_users: Some(crash_free),
+        }
+    }
+
+    fn named(name: &str, build: &str) -> VersionKey {
+        (name.into(), build.into())
+    }
+
+    async fn pool() -> SqlitePool {
+        crate::store::test_db::pool_with_sql(&[
+            "INSERT INTO users (id, email, oidc_subject, role, created_at, updated_at) \
+             VALUES ('u1', 'lead@example.com', 'sub', 'owner', 0, 0)",
+            "INSERT INTO projects (id, name, created_by, created_at, updated_at) \
+             VALUES ('p1', 'Shop', 'u1', 0, 0)",
+            "INSERT INTO project_firebase \
+             (project_id, service_account_secret, created_at, updated_at) \
+             VALUES ('p1', 'PLAY_KEY', 0, 0)",
+            "INSERT INTO firebase_apps (project_id, platform, app_id, next_read_at) VALUES \
+             ('p1', 'android', '1:42:android:ab', 10), ('p1', 'ios', '1:42:ios:cd', 5)",
+        ])
+        .await
+    }
+
+    #[test]
+    fn released_test_builds_join_the_versions_in_use_newest_first() {
+        let found = merge(
+            vec![
+                version("2.9.0", "140", 900, 0.99),
+                version("2.10.0", "141", 100, 0.99),
+            ],
+            vec![
+                version("2.10.0", "141", 100, 0.99),
+                version("2.11.0", "145", 4, 1.0),
+                version("2.11.0", "146-debug", 1, 1.0),
+            ],
+            &HashSet::from([named("2.11.0", "145"), named("2.10.0", "141")]),
+        );
+        let builds: Vec<_> = found.iter().map(|each| each.build.as_str()).collect();
+        assert_eq!(builds, ["145", "141", "140"]);
+    }
+
+    #[test]
+    fn a_version_compares_with_the_older_one_most_devices_have() {
+        let versions = [
+            version("2.5.0", "150", 9000, 0.5),
+            version("2.4.0", "141", 1780, 0.991),
+            version("2.3.1", "140", 6510, 0.996),
+            version("2.3.0", "136", 900, 0.994),
+        ];
+        let against = comparison(&versions[1], &versions).unwrap();
+        assert_eq!((against.build.as_str(), against.devices), ("140", 6510));
+        assert_eq!(comparison(&versions[3], &versions), None);
+    }
+
+    #[test]
+    fn only_issues_first_seen_or_back_in_the_version_are_new_to_it() {
+        let issue = |id: &str, first: &str, regressed: bool, users: i64| IssueReport {
+            id: id.into(),
+            title: String::new(),
+            subtitle: String::new(),
+            is_anr: id == "anr",
+            first_seen_version: Some(first.into()),
+            regressed,
+            users: Some(users),
+            url: None,
+        };
+        let new = new_issues(
+            &version("2.4.0", "141", 1, 1.0),
+            vec![
+                issue("few", "2.4.0", false, 3),
+                issue("old", "2.3.1", false, 900),
+                issue("back", "2.1.0", true, 5),
+                issue("anr", "2.4.0 (141)", false, 9),
+                issue("other build", "2.4.0 (139)", false, 9),
+            ],
+        );
+        let found: Vec<_> = new
+            .iter()
+            .map(|each| (each.id.as_str(), each.kind.as_str()))
+            .collect();
+        assert_eq!(found, [("anr", "anr"), ("back", "crash"), ("few", "crash")]);
+    }
+
+    #[test]
+    fn a_later_read_starts_a_day_before_the_newest_one_kept() {
+        let start = |newest: Option<&str>| {
+            unread_days(noon(), newest.map(day))
+                .start
+                .date_naive()
+                .to_string()
+        };
+        assert_eq!(start(None), "2026-09-26");
+        assert_eq!(start(Some(TODAY)), "2026-12-23");
+        // The daemon was off for longer than Crashlytics remembers.
+        assert_eq!(start(Some("2026-01-01")), "2026-09-26");
+        assert_eq!(last_week(noon()).start, midnight(day("2026-12-18")));
+    }
+
+    #[tokio::test]
+    async fn an_app_is_read_once_then_waits() {
+        let pool = pool().await;
+        let first = claim_due(&pool, 100).await.unwrap().unwrap();
+        assert_eq!(
+            (first.platform.as_str(), first.secret.as_str()),
+            (IOS, "PLAY_KEY")
+        );
+        assert_eq!(
+            claim_due(&pool, 100).await.unwrap().unwrap().platform,
+            "android"
+        );
+        assert!(claim_due(&pool, 100).await.unwrap().is_none());
+        let later = 100 + READ_AFTER_SECS;
+        assert!(claim_due(&pool, later).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn shares_are_of_the_devices_that_opened_the_app_that_day() {
+        let pool = pool().await;
+        let app = claim_due(&pool, 5).await.unwrap().unwrap();
+        let users = |days: &[(&str, i64)]| {
+            days.iter()
+                .map(|(date, count)| (day(date), *count))
+                .collect::<BTreeMap<_, _>>()
+        };
+        let read = [
+            (
+                named("2.4.0", "141"),
+                users(&[("2026-12-23", 50), (TODAY, 10)]),
+            ),
+            (
+                whole_app(),
+                users(&[("2026-12-22", 900), ("2026-12-23", 1000), (TODAY, 40)]),
+            ),
+        ];
+        keep_days(&pool, &app, &read).await.unwrap();
+        // Today went on; the newest count stays.
+        keep_days(&pool, &app, &[(whole_app(), users(&[(TODAY, 100)]))])
+            .await
+            .unwrap();
+        assert_eq!(
+            first_days(&pool, &app).await.unwrap()[&named("2.4.0", "141")],
+            day("2026-12-23")
+        );
+        assert_eq!(newest_day(&pool, &app).await.unwrap(), Some(day(TODAY)));
+
+        let own = VersionUse {
+            version_name: "2.4.0".into(),
+            build: "141".into(),
+            devices: Some(55),
+            ..VersionUse::default()
+        };
+        record(&pool, &app, Ok(vec![own]), 70).await.unwrap();
+        record(&pool, &app, Err("The API is off".into()), 90)
+            .await
+            .unwrap();
+
+        let loaded = load(&pool, "p1", day(TODAY)).await.unwrap();
+        assert!(loaded.connected);
+        let ios = loaded
+            .stores
+            .iter()
+            .find(|each| each.store == ReleaseStore::AppStore)
+            .unwrap();
+        assert_eq!(ios.days.len(), 14);
+        assert_eq!(ios.days[13], TODAY);
+        assert_eq!(ios.versions[0].devices, Some(55));
+        assert_eq!(ios.versions[0].shares[11..], [None, Some(0.05), Some(0.1)]);
+        assert_eq!(ios.read_at, Some(70));
+        assert_eq!(ios.error.as_deref(), Some("The API is off"));
+
+        assert!(!load(&pool, "p2", day(TODAY)).await.unwrap().connected);
+    }
+}

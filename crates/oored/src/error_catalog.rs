@@ -281,6 +281,16 @@ pub(crate) const CATALOG: &[CodeAdvice] = &[
         "The store refused the request. Read `error` for its reason, fix it in the store or the pipeline, then try again.",
     ),
     advice(
+        "firebase_refused",
+        false,
+        "Do what `error` says in the Google Cloud or Firebase console, then connect again.",
+    ),
+    advice(
+        "firebase_unavailable",
+        true,
+        "Google did not answer. Try again in a few minutes.",
+    ),
+    advice(
         "build_not_terminal",
         false,
         "Wait until the build has finished, then try again.",

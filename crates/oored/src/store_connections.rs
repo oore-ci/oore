@@ -109,7 +109,7 @@ fn invalid(code: &'static str, message: impl Into<String>) -> ApiFailure {
     bad_request(code, message)
 }
 
-async fn require_project(
+pub(crate) async fn require_project(
     state: &AppState,
     auth: &AuthUser,
     project_id: &str,
