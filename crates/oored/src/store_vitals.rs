@@ -475,7 +475,10 @@ fn play_vital(kind: StoreVitalKind, rate: PlayVitalsRate, threshold: f64) -> Sto
 
 fn play_issue(issue: PlayErrorIssue) -> StoreErrorIssue {
     StoreErrorIssue {
-        kind: issue.kind.to_lowercase(),
+        kind: match issue.kind.as_str() {
+            "APPLICATION_NOT_RESPONDING" => "anr".to_string(),
+            kind => kind.to_lowercase(),
+        },
         cause: issue.cause,
         location: issue.location,
         reports: issue.reports,
@@ -520,8 +523,9 @@ async fn read_app_store(
 }
 
 /// Picks hang rate and launch time from Apple's Xcode metrics document: the
-/// iOS product, the all-iPhones dataset where there is one, the typical
-/// (50th percentile) user, one point per app version.
+/// iOS product, the typical (50th percentile) user, the all-iPhones dataset
+/// where there is one, one point per app version. A metric without a typical
+/// figure is left out rather than shown as something it is not.
 fn parse_xcode_metrics(document: &Value) -> Vec<StoreVital> {
     let Some(products) = document["productData"].as_array() else {
         return Vec::new();
@@ -563,12 +567,19 @@ fn parse_xcode_metrics(document: &Value) -> Vec<StoreVital> {
                 .unwrap_or_default()
                 .to_lowercase()
         };
-        let dataset = datasets.iter().max_by_key(|dataset| {
-            let device = criteria(dataset, "device");
-            let percentile = criteria(dataset, "percentile");
-            (device.contains("all") as u8) * 2
-                + (percentile.contains("50") || percentile.contains("typical")) as u8
-        })?;
+        let dataset = datasets
+            .iter()
+            .filter(|dataset| {
+                matches!(
+                    criteria(dataset, "percentile").trim_prefix("percentile."),
+                    "fifty" | ""
+                )
+            })
+            .min_by_key(|dataset| match criteria(dataset, "device").as_str() {
+                "all_iphones" => 0,
+                "all_ipads" => 1,
+                _ => 2,
+            })?;
         let points: Vec<StoreVitalPoint> = dataset["points"].as_array().map_or_default(|points| {
             points
                 .iter()
@@ -928,6 +939,49 @@ mod tests {
         // Not a project member.
         assert_eq!(mark_due(&pool, false, "u1", 200).await.unwrap(), 0);
         assert_eq!(mark_due(&pool, true, "u1", 200).await.unwrap(), 2);
+    }
+
+    /// Apple's own shape: each device group with a typical and a slowest-10%
+    /// dataset, in an order that puts the wrong ones last.
+    #[test]
+    fn xcode_metrics_never_show_the_slowest_iphones_or_ipads_as_the_typical_iphone() {
+        let dataset = |device: &str, percentile: &str, value: f64| {
+            serde_json::json!({
+                "filterCriteria": {
+                    "percentile": percentile,
+                    "device": device,
+                    "deviceMarketingName": "",
+                },
+                "points": [{"version": "1.4", "value": value, "goal": "good"}],
+            })
+        };
+        let launch = |datasets: Vec<Value>| {
+            serde_json::json!({"productData": [{
+                "platform": "iOS",
+                "metricCategories": [{"identifier": "LAUNCH", "metrics": [{
+                    "identifier": "launchTime",
+                    "unit": {"identifier": "ms", "displayName": "ms"},
+                    "datasets": datasets,
+                }]}],
+            }]})
+        };
+        let ipad_first = launch(vec![
+            dataset("all_ipads", "percentile.fifty", 500.0),
+            dataset("iPhone15,2", "percentile.fifty", 700.0),
+            dataset("all_iphones", "percentile.ninety", 2014.3),
+            dataset("all_iphones", "percentile.fifty", 997.8),
+            dataset("all_ipads", "percentile.ninety", 1500.0),
+        ]);
+        assert_eq!(parse_xcode_metrics(&ipad_first)[0].value, Some(997.8));
+
+        let ipad_only = launch(vec![
+            dataset("all_ipads", "percentile.fifty", 500.0),
+            dataset("all_ipads", "percentile.ninety", 1500.0),
+        ]);
+        assert_eq!(parse_xcode_metrics(&ipad_only)[0].value, Some(500.0));
+
+        let only_slowest = launch(vec![dataset("all_iphones", "percentile.ninety", 2014.3)]);
+        assert!(parse_xcode_metrics(&only_slowest).is_empty());
     }
 
     #[test]
