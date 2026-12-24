@@ -1,0 +1,96 @@
+name: Build and check rehearsal (temporary)
+on:
+  push:
+    branches: [claude/project-thread-jxitka]
+concurrency:
+  group: rehearsal-2
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  linux:
+    name: Linux CLI, both targets at once
+    runs-on: oore-linux
+    timeout-minutes: 20
+    env:
+      ZIG_VERSION: 0.14.1
+      ZIG_SHA256: 24aeeec8af16c381934a6cd7d95c807a8cb2cf7df9fa40d359aa884195c4716c
+      CARGO_ZIGBUILD_VERSION: 0.24.1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: 1.100.0
+          targets: x86_64-unknown-linux-musl, aarch64-unknown-linux-musl
+      - name: Install Zig and cargo-zigbuild
+        run: |
+          set -euo pipefail
+          tools="$RUNNER_TEMP/linux-cli-tools"
+          mkdir -p "$tools"
+          curl -fsSL -o "$tools/zig.tar.xz" \
+            "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
+          printf '%s  %s\n' "$ZIG_SHA256" "$tools/zig.tar.xz" | sha256sum --check --strict
+          tar -xJf "$tools/zig.tar.xz" -C "$tools"
+          echo "$tools/zig-x86_64-linux-${ZIG_VERSION}" >> "$GITHUB_PATH"
+          cargo install --locked --root "$tools/cargo" "cargo-zigbuild@${CARGO_ZIGBUILD_VERSION}"
+          echo "$tools/cargo/bin" >> "$GITHUB_PATH"
+      - name: Build Linux CLI
+        run: |
+          git checkout -q v0.1.54-alpha.18
+          uptime
+          s=$(date +%s)
+          set -euo pipefail
+          # One run builds both: each build has long stretches on one core.
+          cargo zigbuild --release -p oore --locked \
+            --target aarch64-unknown-linux-musl --target x86_64-unknown-linux-musl
+          for pair in arm64:aarch64-unknown-linux-musl x86_64:x86_64-unknown-linux-musl; do
+            arch="${pair%%:*}"
+            target="${pair#*:}"
+            binary="target/$target/release/oore"
+            file "$binary"
+            file "$binary" | grep -Eq 'static(ally|-pie) linked' || {
+              echo "The $arch Linux CLI is not statically linked." >&2
+              exit 1
+            }
+            mkdir -p "dist/rust-linux/$arch"
+            cp "$binary" "dist/rust-linux/$arch/oore"
+          done
+          # The runner is x86_64, so only that build can run here.
+          dist/rust-linux/x86_64/oore --help > /dev/null
+          echo "PROBE linux both $(( $(date +%s) - s ))s"
+          sha256sum dist/rust-linux/*/oore
+  checks:
+    name: Rust checks side by side
+    runs-on: oore-mac
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: 1.100.0
+          components: clippy
+      - name: One after the other, then side by side
+        run: |
+          export CARGO_TERM_COLOR=never CARGO_INCREMENTAL=0 A="$RUNNER_TEMP/probe-a" B="$RUNNER_TEMP/probe-b"
+          docs="$(mktemp -d)"; bash tools/checkout-docs.sh "$docs/site"; export OORE_DOCS_CONTENT="$docs/site/content/docs"
+          CARGO_BUILD_JOBS="$(getconf _NPROCESSORS_ONLN)"; export CARGO_BUILD_JOBS
+          row() { CARGO_TARGET_DIR="$A" make lint-rust-full check-openapi test-rust > "$RUNNER_TEMP/r.log" 2>&1 || tail -30 "$RUNNER_TEMP/r.log"; }
+          side() {
+            CARGO_TARGET_DIR="$B" make lint-rust-full check-openapi > "$RUNNER_TEMP/s.log" 2>&1 &
+            CARGO_TARGET_DIR="$A" make test-rust > "$RUNNER_TEMP/r.log" 2>&1 || tail -30 "$RUNNER_TEMP/r.log"
+            wait $! || tail -30 "$RUNNER_TEMP/s.log"
+          }
+          git checkout -q 38b50982
+          CARGO_TARGET_DIR="$A" make lint-rust-full check-openapi > /dev/null 2>&1; CARGO_TARGET_DIR="$A" cargo test --workspace --locked --lib --bins --tests --no-run > /dev/null 2>&1; cp -cR "$A" "$B"
+          for ref in e95dff64 653128cc; do
+            for how in row side; do
+              git checkout -q 38b50982; git checkout -q "$ref"
+              rm -rf "$A.x" "$B.x"; cp -cR "$A" "$A.x"; cp -cR "$B" "$B.x"
+              s=$(date +%s); A="$A.x" B="$B.x" $how; echo "PROBE $ref $how $(( $(date +%s) - s ))s"
+            done
+          done
+          rm -rf "$RUNNER_TEMP"/probe-* "$docs"
