@@ -592,16 +592,35 @@ jobs:
           rm -f "$source_file"
           printf '%s\n' "$RELEASE_COMMIT" > "$source_file"
 
-      - name: Upload unsigned release assets
+      # The signer reads and signs only the checksums, so they travel apart
+      # from the tarballs. The publish job checks the tarballs against them.
+      - name: Set the unsigned checksums apart
+        run: |
+          set -euo pipefail
+          mkdir -p dist/unsigned-checksums
+          mv "dist/releases/$RELEASE_TAG/oore_${RELEASE_TAG#v}_checksums.txt" \
+            "dist/releases/$RELEASE_TAG/SOURCE_COMMIT" dist/unsigned-checksums/
+
+      - name: Upload unsigned checksums
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: unsigned-release-assets-${{ needs.source.outputs.commit }}
+          name: unsigned-release-checksums-${{ needs.source.outputs.commit }}
+          path: dist/unsigned-checksums
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload release assets
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets-${{ needs.source.outputs.commit }}
           path: dist/releases/${{ env.RELEASE_TAG }}
+          # The tarballs are compressed already.
+          compression-level: 0
           if-no-files-found: error
           retention-days: 7
 
   sign-release-assets:
-    name: Sign release assets
+    name: Sign release checksums
     needs: [source, release]
     runs-on: ${{ vars.RUNNER_LINUX || 'oore-linux' }}
     timeout-minutes: 15
@@ -617,8 +636,8 @@ jobs:
           ref: ${{ github.workflow_sha }}
       - uses: ./.github/actions/sign-release-metadata
         with:
-          artifact-name: unsigned-release-assets-${{ needs.source.outputs.commit }}
-          output-artifact-name: signed-release-assets-${{ needs.source.outputs.commit }}
+          artifact-name: unsigned-release-checksums-${{ needs.source.outputs.commit }}
+          output-artifact-name: signed-release-checksums-${{ needs.source.outputs.commit }}
           release-commit: ${{ needs.source.outputs.commit }}
           release-tag: ${{ inputs.tag }}
           signing-kind: release-manifest
@@ -643,11 +662,35 @@ jobs:
           sparse-checkout-cone-mode: false
           path: trusted
 
-      - name: Download signed release assets
+      - name: Download release assets
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: signed-release-assets-${{ needs.source.outputs.commit }}
+          name: release-assets-${{ needs.source.outputs.commit }}
           path: dist/releases/${{ env.RELEASE_TAG }}
+
+      - name: Download signed checksums
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signed-release-checksums-${{ needs.source.outputs.commit }}
+          path: dist/releases/${{ env.RELEASE_TAG }}
+
+      # The tarballs never pass through the signer. Publish only the exact
+      # set of files that the signed checksums name.
+      - name: Check the assets against the signed checksums
+        run: |
+          set -euo pipefail
+          cd "dist/releases/$RELEASE_TAG"
+          checksums="oore_${RELEASE_TAG#v}_checksums.txt"
+          [[ -s "$checksums" && -s "$checksums.sig" ]] || {
+            echo 'The signed checksums are missing.' >&2
+            exit 1
+          }
+          sha256sum --check --strict "$checksums"
+          diff <(awk '{print $2}' "$checksums" | LC_ALL=C sort) \
+            <(printf '%s\n' *.tar.gz | LC_ALL=C sort) || {
+              echo 'The release assets are not the files the checksums name.' >&2
+              exit 1
+            }
 
       - name: Create GitHub Release
         env:
