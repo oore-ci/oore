@@ -749,32 +749,43 @@ pub struct PlayVitalsDay {
     /// `YYYY-MM-DD`.
     pub date: String,
     pub rate: Option<f64>,
+    /// 28-day user-weighted rate (0..1) up to and including this day, the
+    /// figure Play Console shows.
+    pub rate_28d: Option<f64>,
+    /// Distinct users that day. Must not be added up over days.
+    pub users: Option<i64>,
 }
 
-/// An app-wide Android vitals rate over the last 28 days.
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct PlayVitalsRate {
-    /// Latest 28-day user-weighted rate (0..1), the figure Play Console shows.
-    pub rate_28d: Option<f64>,
-    /// Daily rates, oldest first.
-    pub days: Vec<PlayVitalsDay>,
+/// One app version's rate on a day.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlayVersionRate {
+    pub version_code: i64,
+    /// 7-day user-weighted rate (0..1) up to and including the day.
+    pub rate_7d: Option<f64>,
+    /// Distinct users of the version that day.
+    pub users: Option<i64>,
 }
 
 /// A grouped crash or ANR from Android vitals.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlayErrorIssue {
-    /// `CRASH` or `ANR`.
+    /// `CRASH` or `APPLICATION_NOT_RESPONDING`.
     pub kind: String,
     pub cause: String,
     pub location: String,
     pub reports: i64,
     pub users: i64,
+    /// Oldest and newest version codes with the issue in the searched period.
+    pub first_version_code: Option<i64>,
+    pub last_version_code: Option<i64>,
     /// RFC 3339 start of the hour of the latest report.
     pub last_report_time: Option<String>,
     pub url: Option<String>,
 }
 
-const VITALS_LOOKBACK_DAYS: i64 = 27;
+/// Days of vitals to read: the last 28 to show, and before them enough to
+/// compare with the previous 28-day rate and to say since when a rate is high.
+const VITALS_LOOKBACK_DAYS: i64 = 57;
 
 async fn latest_daily_date(
     http: &reqwest::Client,
@@ -803,14 +814,14 @@ async fn latest_daily_date(
 }
 
 /// App-wide user-perceived crash rate (`crashRateMetricSet`) or ANR rate
-/// (`anrRateMetricSet`) for the last 28 days with data.
+/// (`anrRateMetricSet`) for the last 57 days with data, oldest first.
 pub async fn app_vitals_rate(
     http: &reqwest::Client,
     reporting_token: &str,
     package_name: &str,
     kind: PlayVitalsKind,
-) -> anyhow::Result<PlayVitalsRate> {
-    let (metric_set, daily, rolling) = kind.metrics();
+) -> anyhow::Result<Vec<PlayVitalsDay>> {
+    let (metric_set, daily, _, rolling) = kind.metrics();
     let Some(end) = latest_daily_date(
         http,
         reporting_token,
@@ -820,8 +831,9 @@ pub async fn app_vitals_rate(
     )
     .await?
     else {
-        return Ok(PlayVitalsRate::default());
+        return Ok(Vec::new());
     };
+    // The end of a timeline is exclusive.
     let start = end.days_before(VITALS_LOOKBACK_DAYS)?;
     let response: serde_json::Value = play_json(
         http.post(format!(
@@ -834,14 +846,54 @@ pub async fn app_vitals_rate(
                 "startTime": start.to_wire(),
                 "endTime": end.to_wire(),
             },
-            "metrics": [daily, rolling],
+            "metrics": [daily, rolling, DISTINCT_USERS],
             "pageSize": 100,
         })),
         "query vitals",
     )
     .await?;
-    Ok(parse_vitals_rate(&response, daily, rolling))
+    Ok(parse_vitals_days(&response, daily, rolling))
 }
+
+/// Each app version's rate on `day` (`YYYY-MM-DD`, a day of
+/// [`app_vitals_rate`]).
+pub async fn version_vitals_rates(
+    http: &reqwest::Client,
+    reporting_token: &str,
+    package_name: &str,
+    kind: PlayVitalsKind,
+    day: &str,
+) -> anyhow::Result<Vec<PlayVersionRate>> {
+    use chrono::Datelike;
+    let (metric_set, _, weekly, _) = kind.metrics();
+    let date = chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d").context("invalid vitals day")?;
+    let start = ReportingDate {
+        year: date.year(),
+        month: date.month(),
+        day: date.day(),
+    };
+    let response: serde_json::Value = play_json(
+        http.post(format!(
+            "{REPORTING_BASE}/{package_name}/{metric_set}:query"
+        ))
+        .bearer_auth(reporting_token)
+        .json(&serde_json::json!({
+            "timelineSpec": {
+                "aggregationPeriod": "DAILY",
+                "startTime": start.to_wire(),
+                "endTime": start.days_before(-1)?.to_wire(),
+            },
+            "dimensions": ["versionCode"],
+            "metrics": [weekly, DISTINCT_USERS],
+            "pageSize": 1000,
+        })),
+        "query vitals per version",
+    )
+    .await?;
+    Ok(parse_version_rates(&response, weekly))
+}
+
+const DISTINCT_USERS: &str = "distinctUsers";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlayVitalsKind {
@@ -850,16 +902,19 @@ pub enum PlayVitalsKind {
 }
 
 impl PlayVitalsKind {
-    fn metrics(self) -> (&'static str, &'static str, &'static str) {
+    /// The metric set, and its daily, 7-day and 28-day metrics.
+    fn metrics(self) -> (&'static str, &'static str, &'static str, &'static str) {
         match self {
             Self::CrashRate => (
                 "crashRateMetricSet",
                 "userPerceivedCrashRate",
+                "userPerceivedCrashRate7dUserWeighted",
                 "userPerceivedCrashRate28dUserWeighted",
             ),
             Self::AnrRate => (
                 "anrRateMetricSet",
                 "userPerceivedAnrRate",
+                "userPerceivedAnrRate7dUserWeighted",
                 "userPerceivedAnrRate28dUserWeighted",
             ),
         }
@@ -877,31 +932,61 @@ fn metric_value(row: &serde_json::Value, metric: &str) -> Option<f64> {
         .ok()
 }
 
-fn parse_vitals_rate(response: &serde_json::Value, daily: &str, rolling: &str) -> PlayVitalsRate {
-    let mut rows: Vec<(ReportingDate, Option<f64>, Option<f64>)> =
-        response["rows"].as_array().map_or_default(|rows| {
-            rows.iter()
-                .filter_map(|row| {
-                    let date: ReportingDate =
-                        serde_json::from_value(row["startTime"].clone()).ok()?;
-                    Some((date, metric_value(row, daily), metric_value(row, rolling)))
-                })
-                .collect()
-        });
-    rows.sort_by_key(|(date, _, _)| (date.year, date.month, date.day));
-    PlayVitalsRate {
-        rate_28d: rows.iter().rev().find_map(|(_, _, rolling)| *rolling),
-        days: rows
-            .into_iter()
-            .map(|(date, rate, _)| PlayVitalsDay {
-                date: format!("{:04}-{:02}-{:02}", date.year, date.month, date.day),
-                rate,
-            })
-            .collect(),
-    }
+/// The API writes 64-bit integers as strings.
+fn int64(value: &serde_json::Value) -> Option<i64> {
+    value
+        .as_str()
+        .and_then(|raw| raw.parse().ok())
+        .or_else(|| value.as_i64())
 }
 
-/// The most-reported user-perceived crashes and ANRs of the last 28 days.
+fn users_value(row: &serde_json::Value) -> Option<i64> {
+    metric_value(row, DISTINCT_USERS).map(|users| users.round() as i64)
+}
+
+fn parse_vitals_days(
+    response: &serde_json::Value,
+    daily: &str,
+    rolling: &str,
+) -> Vec<PlayVitalsDay> {
+    let mut days: Vec<PlayVitalsDay> = response["rows"].as_array().map_or_default(|rows| {
+        rows.iter()
+            .filter_map(|row| {
+                let date: ReportingDate = serde_json::from_value(row["startTime"].clone()).ok()?;
+                Some(PlayVitalsDay {
+                    date: format!("{:04}-{:02}-{:02}", date.year, date.month, date.day),
+                    rate: metric_value(row, daily),
+                    rate_28d: metric_value(row, rolling),
+                    users: users_value(row),
+                })
+            })
+            .collect()
+    });
+    days.sort_by(|a, b| a.date.cmp(&b.date));
+    days
+}
+
+fn parse_version_rates(response: &serde_json::Value, weekly: &str) -> Vec<PlayVersionRate> {
+    response["rows"].as_array().map_or_default(|rows| {
+        rows.iter()
+            .filter_map(|row| {
+                let version = row["dimensions"]
+                    .as_array()?
+                    .iter()
+                    .find(|dimension| dimension["dimension"] == "versionCode")?;
+                Some(PlayVersionRate {
+                    version_code: int64(&version["int64Value"])
+                        .or_else(|| int64(&version["stringValue"]))?,
+                    rate_7d: metric_value(row, weekly),
+                    users: users_value(row),
+                })
+            })
+            .collect()
+    })
+}
+
+/// The user-perceived crashes and ANRs of the last 28 days that reached the
+/// most people.
 pub async fn top_error_issues(
     http: &reqwest::Client,
     reporting_token: &str,
@@ -917,7 +1002,7 @@ pub async fn top_error_issues(
     let start = end - Duration::days(28);
     let mut query: Vec<(String, String)> = vec![
         ("pageSize".into(), limit.to_string()),
-        ("orderBy".into(), "errorReportCount desc".into()),
+        ("orderBy".into(), "distinctUsers desc".into()),
         (
             "filter".into(),
             "(errorIssueType = CRASH OR errorIssueType = ANR) AND isUserPerceived".into(),
@@ -948,13 +1033,7 @@ pub async fn top_error_issues(
 }
 
 fn parse_error_issues(response: &serde_json::Value) -> Vec<PlayErrorIssue> {
-    let count = |value: &serde_json::Value| {
-        value
-            .as_str()
-            .and_then(|raw| raw.parse::<i64>().ok())
-            .or_else(|| value.as_i64())
-            .unwrap_or(0)
-    };
+    let count = |value: &serde_json::Value| int64(value).unwrap_or(0);
     let text = |value: &serde_json::Value| value.as_str().unwrap_or_default().to_string();
     response["errorIssues"].as_array().map_or_default(|issues| {
         issues
@@ -965,6 +1044,8 @@ fn parse_error_issues(response: &serde_json::Value) -> Vec<PlayErrorIssue> {
                 location: text(&issue["location"]),
                 reports: count(&issue["errorReportCount"]),
                 users: count(&issue["distinctUsers"]),
+                first_version_code: int64(&issue["firstAppVersion"]["versionCode"]),
+                last_version_code: int64(&issue["lastAppVersion"]["versionCode"]),
                 last_report_time: issue["lastErrorReportTime"].as_str().map(str::to_string),
                 url: issue["issueUri"].as_str().map(str::to_string),
             })
@@ -1040,49 +1121,72 @@ mod tests {
     }
 
     #[test]
-    fn vitals_rate_keeps_days_in_order_and_the_latest_rolling_rate() {
-        let day = |d: u32, daily: &str, rolling: Option<&str>| {
-            let mut metrics = vec![serde_json::json!({
-                "metric": "userPerceivedCrashRate",
-                "decimalValue": {"value": daily}
-            })];
-            if let Some(rolling) = rolling {
-                metrics.push(serde_json::json!({
-                    "metric": "userPerceivedCrashRate28dUserWeighted",
-                    "decimalValue": {"value": rolling}
-                }));
-            }
+    fn vitals_days_come_in_order_with_rolling_rate_and_users() {
+        let day = |d: u32, metrics: &[(&str, &str)]| {
             serde_json::json!({
                 "startTime": {"year": 2026, "month": 10, "day": d},
-                "metrics": metrics
+                "metrics": metrics.iter().map(|(metric, value)| serde_json::json!({
+                    "metric": metric, "decimalValue": {"value": value}
+                })).collect::<Vec<_>>()
             })
         };
         let response = serde_json::json!({"rows": [
-            day(19, "0.02", Some("0.011")),
-            day(17, "0.01", Some("0.009")),
-            day(20, "0.015", None),
+            day(19, &[
+                ("userPerceivedCrashRate", "0.02"),
+                ("userPerceivedCrashRate28dUserWeighted", "0.011"),
+                ("distinctUsers", "5400"),
+            ]),
+            day(9, &[("userPerceivedCrashRate", "0.01")]),
         ]});
 
-        let rate = parse_vitals_rate(
+        let days = parse_vitals_days(
             &response,
             "userPerceivedCrashRate",
             "userPerceivedCrashRate28dUserWeighted",
         );
 
-        assert_eq!(rate.rate_28d, Some(0.011));
-        let days: Vec<_> = rate
-            .days
-            .iter()
-            .map(|d| (d.date.as_str(), d.rate))
-            .collect();
         assert_eq!(
             days,
             [
-                ("2026-10-17", Some(0.01)),
-                ("2026-10-19", Some(0.02)),
-                ("2026-10-20", Some(0.015))
+                PlayVitalsDay {
+                    date: "2026-10-09".to_string(),
+                    rate: Some(0.01),
+                    rate_28d: None,
+                    users: None,
+                },
+                PlayVitalsDay {
+                    date: "2026-10-19".to_string(),
+                    rate: Some(0.02),
+                    rate_28d: Some(0.011),
+                    users: Some(5400),
+                },
             ]
         );
+    }
+
+    #[test]
+    fn version_rates_read_both_spellings_of_the_version_code() {
+        let row = |dimension: serde_json::Value| {
+            serde_json::json!({
+                "startTime": {"year": 2026, "month": 10, "day": 19},
+                "dimensions": [dimension],
+                "metrics": [
+                    {"metric": "userPerceivedAnrRate7dUserWeighted", "decimalValue": {"value": "0.004"}},
+                    {"metric": "distinctUsers", "decimalValue": {"value": "310"}}
+                ]
+            })
+        };
+        let response = serde_json::json!({"rows": [
+            row(serde_json::json!({"dimension": "versionCode", "int64Value": "145"})),
+            row(serde_json::json!({"dimension": "versionCode", "stringValue": "141"})),
+            row(serde_json::json!({"dimension": "versionCode"})),
+        ]});
+
+        let rates = parse_version_rates(&response, "userPerceivedAnrRate7dUserWeighted");
+
+        let codes: Vec<_> = rates.iter().map(|rate| rate.version_code).collect();
+        assert_eq!(codes, [145, 141]);
+        assert_eq!((rates[0].rate_7d, rates[0].users), (Some(0.004), Some(310)));
     }
 
     #[test]
@@ -1093,6 +1197,8 @@ mod tests {
             "location": "com.example.CheckoutActivity",
             "errorReportCount": "412",
             "distinctUsers": "97",
+            "firstAppVersion": {"versionCode": "141"},
+            "lastAppVersion": {"versionCode": "145"},
             "lastErrorReportTime": "2026-10-21T08:00:00Z",
             "issueUri": "https://play.google.com/console/issue"
         }]});
@@ -1103,6 +1209,8 @@ mod tests {
         assert_eq!(issues[0].reports, 412);
         assert_eq!(issues[0].users, 97);
         assert_eq!(issues[0].kind, "CRASH");
+        assert_eq!(issues[0].first_version_code, Some(141));
+        assert_eq!(issues[0].last_version_code, Some(145));
     }
 
     #[test]

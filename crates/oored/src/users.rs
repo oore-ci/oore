@@ -1,5 +1,5 @@
 use crate::util::ApiFailure;
-use crate::util::{bad_request, conflict, forbidden, not_found};
+use crate::util::{bad_request, conflict, forbidden, internal_err, not_found};
 use std::sync::Arc;
 
 use axum::Json;
@@ -7,8 +7,9 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use oore_contract::{
     CreateServiceAccountRequest, CreateServiceAccountResponse, InviteUserRequest,
-    InviteUserResponse, ListUsersResponse, OkResponse, ReEnableUserResponse, UpdateUserRoleRequest,
-    UpdateUserRoleResponse, User, UserKind, UserProfileResponse,
+    InviteUserResponse, ListUserProjectsResponse, ListUsersResponse, OkResponse, ProjectRole,
+    ReEnableUserResponse, UpdateUserRoleRequest, UpdateUserRoleResponse, User, UserKind,
+    UserProfileResponse, UserProject,
 };
 use serde::Deserialize;
 use sqlx::{QueryBuilder, Row, Sqlite};
@@ -17,7 +18,9 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::extractors::AuthUser;
+use crate::project_rbac::effective_member_role;
 use crate::rbac::check_permission;
+use crate::session::AuthSource;
 use crate::util::{map_store_error, now_unix};
 
 use crate::util::ApiResult;
@@ -35,6 +38,7 @@ fn row_to_user(row: &sqlx::sqlite::SqliteRow) -> User {
         kind: UserKind::from_db(row.get::<String, _>("kind").as_str()),
         created_at: row.get("created_at"),
         updated_at: row.get("updated_at"),
+        project_count: None,
     }
 }
 
@@ -109,8 +113,16 @@ pub async fn list_users(
         .map_err(map_store_error("Failed to list users"))?;
 
     let mut query = QueryBuilder::<Sqlite>::new(
-        "SELECT id, email, display_name, role, status, avatar_url, kind, created_at, updated_at FROM users WHERE 1 = 1",
+        "SELECT id, email, display_name, role, status, avatar_url, kind, created_at, updated_at, \
+         (SELECT COUNT(*) FROM projects p WHERE (users.role IN ('owner', 'admin') \
+            OR EXISTS (SELECT 1 FROM project_members pm \
+              WHERE pm.project_id = p.id AND pm.user_id = users.id))",
     );
+    // An API token limited to chosen apps counts only those.
+    if let Some(limit) = crate::session::current_project_limit_sql("p.id") {
+        query.push(" AND ").push(limit);
+    }
+    query.push(") AS project_count FROM users WHERE 1 = 1");
     push_user_filters(&mut query, search, params.kind);
     query
         .push(" ORDER BY ")
@@ -128,9 +140,64 @@ pub async fn list_users(
         .await
         .map_err(map_store_error("Failed to list users"))?;
 
-    let users = rows.iter().map(row_to_user).collect();
+    let users = rows
+        .iter()
+        .map(|row| User {
+            project_count: Some(row.get("project_count")),
+            ..row_to_user(row)
+        })
+        .collect();
 
     Ok(Json(ListUsersResponse { users, total }))
+}
+
+/// `GET /v1/users/{user_id}/projects` — the apps a user can open (owner/admin
+/// only).
+pub async fn list_user_projects(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Path(user_id): Path<String>,
+) -> ApiResult<ListUserProjectsResponse> {
+    check_permission(&state.enforcer, &auth.0.role, "users", "read").await?;
+    let user = fetch_user_by_id(&state, &user_id).await?;
+
+    let mut query = QueryBuilder::<Sqlite>::new(
+        "SELECT p.id, p.name, pm.role FROM project_members pm \
+         JOIN projects p ON p.id = pm.project_id WHERE pm.user_id = ",
+    );
+    query.push_bind(&user_id);
+    // An API token limited to chosen apps names only those.
+    if let Some(limit) = crate::session::current_project_limit_sql("p.id") {
+        query.push(" AND ").push(limit);
+    }
+    query.push(" ORDER BY p.name COLLATE NOCASE, p.id");
+    let rows: Vec<(String, String, String)> = query
+        .build_query_as()
+        .fetch_all(&state.db)
+        .await
+        .map_err(map_store_error("Failed to list the user's apps"))?;
+    // A service account only ever acts through API tokens.
+    let acts_through = match user.kind {
+        UserKind::Service => AuthSource::ApiToken,
+        UserKind::Person => AuthSource::Session,
+    };
+    let projects = rows
+        .into_iter()
+        .map(|(project_id, project_name, stored_role)| {
+            let stored_role: ProjectRole = stored_role
+                .parse()
+                .map_err(|_| internal_err("data_error", "Invalid project role in database"))?;
+            Ok(UserProject {
+                project_id,
+                project_name,
+                role: effective_member_role(stored_role, &user.role, &acts_through),
+            })
+        })
+        .collect::<Result<Vec<_>, ApiFailure>>()?;
+    Ok(Json(ListUserProjectsResponse {
+        all_projects: matches!(user.role.as_str(), "owner" | "admin"),
+        projects,
+    }))
 }
 
 fn push_user_filters(
@@ -321,6 +388,7 @@ pub async fn invite_user(
         kind: UserKind::Person,
         created_at: now,
         updated_at: now,
+        project_count: None,
     };
 
     Ok((StatusCode::CREATED, Json(InviteUserResponse { user })))

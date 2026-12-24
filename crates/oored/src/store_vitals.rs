@@ -7,21 +7,24 @@
 //! the latest result so Home never waits on a store. Only the monitor reads
 //! stores; a manual refresh marks rows due and wakes it.
 
-use crate::util::internal_err;
-use std::sync::Arc;
+use crate::util::{ApiFailure, internal_err};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use anyhow::Context;
 use axum::Json;
 use axum::extract::State;
 use oore_contract::{
-    ReleaseStore, StoreAppVitals, StoreErrorIssue, StoreVital, StoreVitalKind, StoreVitalPoint,
+    RefreshStoreVitalsRequest, ReleaseStore, StoreAppVersion, StoreAppVitals, StoreErrorIssue,
+    StoreVersionVitals, StoreVital, StoreVitalKind, StoreVitalPoint, StoreVitalsRefresh,
     StoreVitalsResponse,
 };
-use oore_google_play::{PlayErrorIssue, PlayVitalsKind, PlayVitalsRate};
+use oore_google_play::{PlayErrorIssue, PlayVersionRate, PlayVitalsDay, PlayVitalsKind};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sqlx::{FromRow, SqlitePool};
-use tokio::sync::Notify;
+use sqlx::{FromRow, QueryBuilder, Sqlite, SqlitePool};
+use tokio::sync::{Notify, broadcast};
 use tracing::{error, warn};
 
 use crate::AppState;
@@ -49,13 +52,42 @@ const CLAIM_SECS: i64 = RETRY_AFTER_SECS;
 
 /// Wakes the monitor for rows a manual refresh marked due.
 static MONITOR_WAKE: Notify = Notify::const_new();
-/// Signalled each time the monitor has no due rows left.
-static MONITOR_IDLE: Notify = Notify::const_new();
+/// Tells waiting refreshes about each row the monitor has read.
+static READ_DONE: LazyLock<broadcast::Sender<FinishedRead>> =
+    LazyLock::new(|| broadcast::channel(256).0);
 const REFRESH_BATCH: i64 = 5;
 const TOP_ISSUES: u32 = 5;
+/// Days of daily points and between the two 28-day rates compared.
+const PLAY_PERIOD_DAYS: i64 = 28;
+const MAX_VERSIONS: usize = 20;
 /// Google Play's bad-behavior thresholds for user-perceived rates.
 const PLAY_CRASH_THRESHOLD: f64 = 0.0109;
 const PLAY_ANR_THRESHOLD: f64 = 0.0047;
+
+/// A store entry: project, store and app identifier.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, FromRow)]
+struct AppKey {
+    project_id: String,
+    store: String,
+    app_identifier: String,
+}
+
+#[derive(Debug, Clone)]
+struct FinishedRead {
+    app: AppKey,
+    started: i64,
+    failed: bool,
+}
+
+/// A vital as `vitals_json` keeps it. The app's versions travel with the
+/// crash rate, so rows written before versions existed still read.
+#[derive(Debug, Serialize, Deserialize)]
+struct StoredVital {
+    #[serde(flatten)]
+    vital: StoreVital,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    versions: Option<Vec<StoreVersionVitals>>,
+}
 
 #[derive(Debug, FromRow)]
 struct VitalsRow {
@@ -74,78 +106,162 @@ pub async fn get_store_vitals(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
 ) -> ApiResult<StoreVitalsResponse> {
-    load_vitals(&state, &auth).await
+    load_vitals(&state, &auth).await.map(Json)
 }
 
 /// `POST /v1/store-vitals/refresh` — read the stores now for the caller's
-/// apps, for example right after fixing a permission, instead of waiting for
-/// the next scheduled read.
+/// apps, or one of them, for example right after fixing a permission, instead
+/// of waiting for the next scheduled read.
 pub async fn refresh_store_vitals(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
+    body: Option<Json<RefreshStoreVitalsRequest>>,
 ) -> ApiResult<StoreVitalsResponse> {
+    let project_id = body.and_then(|Json(request)| request.project_id);
+    if let Some(project_id) = &project_id {
+        crate::project_rbac::require_project_access(
+            &state.db,
+            &auth.0,
+            project_id,
+            crate::project_rbac::ProjectPermission::Read,
+        )
+        .await?;
+    }
     let store_err = |e: sqlx::Error| {
         error!(error = %e, "failed to refresh store vitals");
         internal_err("store_error", "Failed to refresh store vitals")
     };
     let privileged = auth.0.role == "owner" || auth.0.role == "admin";
-    let marked = mark_due(&state.db, privileged, &auth.0.user_id, now_unix())
-        .await
-        .map_err(store_err)?;
-    if marked > 0 {
+    let scope = RefreshScope {
+        member_user_id: (!privileged).then_some(auth.0.user_id.as_str()),
+        project_id: project_id.as_deref(),
+    };
+    // Listen before marking, so no read is missed.
+    let mut reads = READ_DONE.subscribe();
+    let now = now_unix();
+    let marked = mark_due(&state.db, &scope, now).await.map_err(store_err)?;
+    let mut refresh = marked.progress;
+    if !marked.apps.is_empty() {
         MONITOR_WAKE.notify_one();
         // A slow store must not hold the request open; whatever is still
         // being read shows up on a later load.
-        let deadline = tokio::time::Instant::now() + MANUAL_REFRESH_WAIT;
-        loop {
-            // Listen before checking so an idle signal in between is kept.
-            let idle = MONITOR_IDLE.notified();
-            tokio::pin!(idle);
-            idle.as_mut().enable();
-            if !any_due(&state.db, now_unix()).await.map_err(store_err)?
-                || tokio::time::timeout_at(deadline, idle).await.is_err()
-            {
-                break;
+        let _ = tokio::time::timeout(
+            MANUAL_REFRESH_WAIT,
+            count_reads(&mut reads, marked.apps, now, &mut refresh),
+        )
+        .await;
+    }
+    let mut response = load_vitals(&state, &auth).await?;
+    response.refresh = Some(refresh);
+    Ok(Json(response))
+}
+
+/// Count reads of `apps` that began at or after `since`, until each is read.
+/// An earlier read says nothing about what was just fixed; its row stays due
+/// and is read again.
+async fn count_reads(
+    reads: &mut broadcast::Receiver<FinishedRead>,
+    mut apps: HashSet<AppKey>,
+    since: i64,
+    refresh: &mut StoreVitalsRefresh,
+) {
+    while !apps.is_empty() {
+        match reads.recv().await {
+            Ok(read) if read.started >= since && apps.remove(&read.app) => {
+                refresh.read += 1;
+                refresh.waiting -= 1;
+                refresh.failed += i64::from(read.failed);
             }
+            Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+            Err(broadcast::error::RecvError::Closed) => return,
         }
     }
-    load_vitals(&state, &auth).await
 }
 
-async fn any_due(pool: &SqlitePool, now: i64) -> sqlx::Result<bool> {
-    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM store_app_vitals WHERE next_refresh_at <= ?1)")
-        .bind(now)
-        .fetch_one(pool)
-        .await
+/// The apps a refresh is for.
+struct RefreshScope<'a> {
+    /// Only this user's apps; owners and admins refresh every app.
+    member_user_id: Option<&'a str>,
+    project_id: Option<&'a str>,
 }
 
-/// Mark the caller's apps due so the monitor reads them next, skipping rows
-/// read in the last few seconds. Returns how many rows were marked.
-async fn mark_due(
-    pool: &SqlitePool,
-    privileged: bool,
-    user_id: &str,
-    now: i64,
-) -> sqlx::Result<u64> {
+impl RefreshScope<'_> {
+    fn push_conditions(&self, query: &mut QueryBuilder<Sqlite>) {
+        if let Some(user_id) = self.member_user_id {
+            query
+                .push(
+                    " AND EXISTS (SELECT 1 FROM project_members pm \
+                     WHERE pm.project_id = v.project_id AND pm.user_id = ",
+                )
+                .push_bind(user_id.to_string())
+                .push(")");
+        }
+        if let Some(limit) = crate::session::current_project_limit_sql("v.project_id") {
+            query.push(" AND ").push(limit);
+        }
+        if let Some(project_id) = self.project_id {
+            query
+                .push(" AND v.project_id = ")
+                .push_bind(project_id.to_string());
+        }
+    }
+}
+
+struct Marked {
+    /// Rows the monitor reads next.
+    apps: HashSet<AppKey>,
+    /// Rows read moments ago already count as read.
+    progress: StoreVitalsRefresh,
+}
+
+/// Mark the scope's apps due so the monitor reads them next, skipping rows
+/// read in the last few seconds. The longest unread go first, so asking again
+/// moves on even while a store keeps refusing some of them.
+async fn mark_due(pool: &SqlitePool, scope: &RefreshScope<'_>, now: i64) -> sqlx::Result<Marked> {
     discover_apps(pool).await?;
-    let result = sqlx::query(
+    let fresh_since = now - MANUAL_REFRESH_COOLDOWN_SECS;
+    let mut query = QueryBuilder::<Sqlite>::new(
+        "SELECT COUNT(*), COUNT(CASE WHEN v.error IS NULL AND v.refreshed_at >= ",
+    );
+    query
+        .push_bind(fresh_since)
+        .push(" THEN 1 END) FROM store_app_vitals v WHERE 1 = 1");
+    scope.push_conditions(&mut query);
+    let (total, read): (i64, i64) = query.build_query_as().fetch_one(pool).await?;
+
+    let mut query = QueryBuilder::<Sqlite>::new(
         "UPDATE store_app_vitals SET next_refresh_at = 0 WHERE rowid IN ( \
-           SELECT rowid FROM store_app_vitals v \
-           WHERE (?1 OR EXISTS (SELECT 1 FROM project_members pm \
-             WHERE pm.project_id = v.project_id AND pm.user_id = ?2)) \
-             AND (refreshed_at IS NULL OR refreshed_at < ?3) \
-           ORDER BY next_refresh_at LIMIT ?4)",
-    )
-    .bind(privileged)
-    .bind(user_id)
-    .bind(now - MANUAL_REFRESH_COOLDOWN_SECS)
-    .bind(MANUAL_REFRESH_LIMIT)
-    .execute(pool)
-    .await?;
-    Ok(result.rows_affected())
+           SELECT v.rowid FROM store_app_vitals v \
+           WHERE (v.error IS NOT NULL OR v.refreshed_at IS NULL OR v.refreshed_at < ",
+    );
+    query.push_bind(fresh_since).push(")");
+    scope.push_conditions(&mut query);
+    query
+        .push(" ORDER BY v.next_refresh_at - CASE WHEN v.error IS NULL THEN ")
+        .push_bind(REFRESH_AFTER_SECS)
+        .push(" ELSE ")
+        .push_bind(RETRY_AFTER_SECS)
+        .push(" END, v.rowid LIMIT ")
+        .push_bind(MANUAL_REFRESH_LIMIT)
+        .push(") RETURNING project_id, store, app_identifier");
+    let apps = query
+        .build_query_as::<AppKey>()
+        .fetch_all(pool)
+        .await?
+        .into_iter()
+        .collect();
+    Ok(Marked {
+        apps,
+        progress: StoreVitalsRefresh {
+            total,
+            read,
+            failed: 0,
+            waiting: total - read,
+        },
+    })
 }
 
-async fn load_vitals(state: &AppState, auth: &AuthUser) -> ApiResult<StoreVitalsResponse> {
+async fn load_vitals(state: &AppState, auth: &AuthUser) -> Result<StoreVitalsResponse, ApiFailure> {
     let privileged = auth.0.role == "owner" || auth.0.role == "admin";
     let rows = sqlx::query_as::<_, VitalsRow>(
         "SELECT v.project_id, p.name AS project_name, v.store, v.app_identifier, v.vitals_json, \
@@ -169,15 +285,24 @@ async fn load_vitals(state: &AppState, auth: &AuthUser) -> ApiResult<StoreVitals
                 "app_store" => ReleaseStore::AppStore,
                 _ => return None,
             };
+            let mut versions = None;
+            let vitals = row
+                .vitals_json
+                .and_then(|raw| serde_json::from_str::<Vec<StoredVital>>(&raw).ok())
+                .unwrap_or_default()
+                .into_iter()
+                .map(|stored| {
+                    versions = versions.take().or(stored.versions);
+                    stored.vital
+                })
+                .collect();
             Some(StoreAppVitals {
                 project_id: row.project_id,
                 project_name: row.project_name,
                 store,
                 app_identifier: row.app_identifier,
-                vitals: row
-                    .vitals_json
-                    .and_then(|raw| serde_json::from_str(&raw).ok())
-                    .unwrap_or_default(),
+                vitals,
+                versions,
                 issues: row
                     .issues_json
                     .and_then(|raw| serde_json::from_str(&raw).ok())
@@ -187,7 +312,10 @@ async fn load_vitals(state: &AppState, auth: &AuthUser) -> ApiResult<StoreVitals
             })
         })
         .collect();
-    Ok(Json(StoreVitalsResponse { apps }))
+    Ok(StoreVitalsResponse {
+        apps,
+        refresh: None,
+    })
 }
 
 /// Google Play apps named by a pipeline's saved settings: the expected
@@ -307,6 +435,7 @@ pub(crate) async fn discover_apps(pool: &SqlitePool) -> sqlx::Result<()> {
 
 struct StoreRead {
     vitals: Vec<StoreVital>,
+    versions: Option<Vec<StoreVersionVitals>>,
     issues: Vec<StoreErrorIssue>,
     asc_app_id: Option<String>,
 }
@@ -354,9 +483,33 @@ async fn refresh_due(state: &AppState, http: &reqwest::Client) -> sqlx::Result<(
                 "google_play" => read_play(state, http, &row).await,
                 _ => read_app_store(state, http, &row).await,
             };
+            let failed = read.is_err();
             record_read(&state.db, &row, started, read).await?;
+            // No refresh may be waiting; then nobody hears it.
+            let _ = READ_DONE.send(FinishedRead {
+                app: AppKey {
+                    project_id: row.project_id,
+                    store: row.store,
+                    app_identifier: row.app_identifier,
+                },
+                started,
+                failed,
+            });
         }
     }
+}
+
+fn stored_vitals(
+    vitals: Vec<StoreVital>,
+    mut versions: Option<Vec<StoreVersionVitals>>,
+) -> Vec<StoredVital> {
+    vitals
+        .into_iter()
+        .map(|vital| StoredVital {
+            vital,
+            versions: versions.take(),
+        })
+        .collect()
 }
 
 /// Store a read's result. A read never overwrites numbers from a read that
@@ -369,7 +522,10 @@ async fn record_read(
 ) -> sqlx::Result<()> {
     let (vitals_json, issues_json, asc_app_id, error, next_refresh_at) = match read {
         Ok(read) => (
-            Some(serde_json::to_string(&read.vitals).unwrap_or_default()),
+            Some(
+                serde_json::to_string(&stored_vitals(read.vitals, read.versions))
+                    .unwrap_or_default(),
+            ),
             Some(serde_json::to_string(&read.issues).unwrap_or_default()),
             read.asc_app_id,
             None,
@@ -441,41 +597,206 @@ async fn read_play(
     )
     .await?;
     let package = &row.app_identifier;
-    let crash =
-        oore_google_play::app_vitals_rate(http, &token, package, PlayVitalsKind::CrashRate).await?;
-    let anr =
-        oore_google_play::app_vitals_rate(http, &token, package, PlayVitalsKind::AnrRate).await?;
-    let issues = oore_google_play::top_error_issues(http, &token, package, TOP_ISSUES).await?;
+    let (crash, anr, issues) = tokio::try_join!(
+        oore_google_play::app_vitals_rate(http, &token, package, PlayVitalsKind::CrashRate),
+        oore_google_play::app_vitals_rate(http, &token, package, PlayVitalsKind::AnrRate),
+        oore_google_play::top_error_issues(http, &token, package, TOP_ISSUES),
+    )?;
+    let names = version_names(&state.db, &row.project_id).await?;
+    // The app's own numbers stand without its versions.
+    let versions = match version_vitals(http, &token, package, &crash, &anr).await {
+        Ok(versions) => Some(
+            versions
+                .into_iter()
+                .map(|version| StoreVersionVitals {
+                    version_name: names.get(&version.version_code).cloned(),
+                    ..version
+                })
+                .collect(),
+        ),
+        Err(error) => {
+            warn!(%error, app = %package, "store vitals per version could not be read");
+            None
+        }
+    };
     Ok(StoreRead {
         vitals: vec![
-            play_vital(StoreVitalKind::CrashRate, crash, PLAY_CRASH_THRESHOLD),
-            play_vital(StoreVitalKind::AnrRate, anr, PLAY_ANR_THRESHOLD),
+            play_vital(StoreVitalKind::CrashRate, &crash, PLAY_CRASH_THRESHOLD),
+            play_vital(StoreVitalKind::AnrRate, &anr, PLAY_ANR_THRESHOLD),
         ],
-        issues: issues.into_iter().map(play_issue).collect(),
+        versions,
+        issues: issues
+            .into_iter()
+            .map(|issue| play_issue(issue, &names))
+            .collect(),
         asc_app_id: None,
     })
 }
 
-fn play_vital(kind: StoreVitalKind, rate: PlayVitalsRate, threshold: f64) -> StoreVital {
+/// Version names by version code, from the project's Google Play releases,
+/// else its builds; the newest one names a code used twice.
+async fn version_names(pool: &SqlitePool, project_id: &str) -> sqlx::Result<HashMap<i64, String>> {
+    let rows: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT version_code, version_name FROM ( \
+           SELECT version_code, version_name, created_at, 0 AS released FROM builds \
+           WHERE project_id = ?1 AND version_code IS NOT NULL AND version_name IS NOT NULL \
+           UNION ALL \
+           SELECT version_code, version_name, created_at, 1 FROM releases \
+           WHERE project_id = ?1 AND store = 'google_play' \
+             AND version_code IS NOT NULL AND version_name IS NOT NULL) \
+         ORDER BY released, created_at",
+    )
+    .bind(project_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().collect())
+}
+
+/// The rates of each version on the newest day of the app's own rates.
+async fn version_vitals(
+    http: &reqwest::Client,
+    token: &str,
+    package: &str,
+    crash: &[PlayVitalsDay],
+    anr: &[PlayVitalsDay],
+) -> anyhow::Result<Vec<StoreVersionVitals>> {
+    let crash_rates = match crash.last() {
+        Some(day) => {
+            oore_google_play::version_vitals_rates(
+                http,
+                token,
+                package,
+                PlayVitalsKind::CrashRate,
+                &day.date,
+            )
+            .await?
+        }
+        None => Vec::new(),
+    };
+    let anr_rates = match anr.last() {
+        Some(day) => {
+            oore_google_play::version_vitals_rates(
+                http,
+                token,
+                package,
+                PlayVitalsKind::AnrRate,
+                &day.date,
+            )
+            .await?
+        }
+        None => Vec::new(),
+    };
+    Ok(merge_versions(
+        crash_rates,
+        crash.last().and_then(|day| day.users),
+        anr_rates,
+        anr.last().and_then(|day| day.users),
+    ))
+}
+
+/// One entry per version, newest version code first. Keeps the most used
+/// versions and always the newest, which may have only just gone out.
+fn merge_versions(
+    crash: Vec<PlayVersionRate>,
+    crash_users: Option<i64>,
+    anr: Vec<PlayVersionRate>,
+    anr_users: Option<i64>,
+) -> Vec<StoreVersionVitals> {
+    let mut by_code: HashMap<i64, StoreVersionVitals> = HashMap::new();
+    for (rates, app_users, is_crash) in [(crash, crash_users, true), (anr, anr_users, false)] {
+        for rate in rates {
+            let version = by_code
+                .entry(rate.version_code)
+                .or_insert(StoreVersionVitals {
+                    version_code: rate.version_code,
+                    version_name: None,
+                    crash_rate: None,
+                    anr_rate: None,
+                    users: None,
+                    share: None,
+                });
+            if is_crash {
+                version.crash_rate = rate.rate_7d;
+            } else {
+                version.anr_rate = rate.rate_7d;
+            }
+            if version.users.is_none() {
+                version.users = rate.users;
+                version.share = match (rate.users, app_users) {
+                    // Both counts are rounded, so a version can pass the app.
+                    (Some(users), Some(all)) if all > 0 => {
+                        Some((users as f64 / all as f64).min(1.0))
+                    }
+                    _ => None,
+                };
+            }
+        }
+    }
+    let newest = by_code.keys().max().copied();
+    let mut versions: Vec<StoreVersionVitals> = by_code.into_values().collect();
+    versions.sort_by_key(|version| {
+        std::cmp::Reverse((
+            Some(version.version_code) == newest,
+            version.users,
+            version.version_code,
+        ))
+    });
+    versions.truncate(MAX_VERSIONS);
+    versions.sort_by_key(|version| std::cmp::Reverse(version.version_code));
+    versions
+}
+
+/// `days` come oldest first and reach back further than the points shown.
+fn play_vital(kind: StoreVitalKind, days: &[PlayVitalsDay], threshold: f64) -> StoreVital {
+    let latest = days.iter().rev().find(|day| day.rate_28d.is_some());
+    let period_before = |day: &PlayVitalsDay| {
+        let date = chrono::NaiveDate::parse_from_str(&day.date, "%Y-%m-%d").ok()?;
+        Some((date - chrono::Duration::days(PLAY_PERIOD_DAYS)).to_string())
+    };
+    // Google leaves out days without data, so go by date, not by count.
+    let period_start = days.last().and_then(period_before);
+    let previous_day = latest.and_then(period_before);
     StoreVital {
         kind,
-        value: rate.rate_28d,
+        value: latest.and_then(|day| day.rate_28d),
         unit: "ratio".to_string(),
         threshold: Some(threshold),
-        points: rate
-            .days
-            .into_iter()
+        points: days
+            .iter()
+            .filter(|day| Some(&day.date) > period_start.as_ref())
             .map(|day| StoreVitalPoint {
-                label: day.date,
+                label: day.date.clone(),
                 value: day.rate,
+                users: day.users,
             })
             .collect(),
+        previous: previous_day
+            .and_then(|date| days.iter().find(|day| day.date == date))
+            .and_then(|day| day.rate_28d),
+        measured_through: latest.map(|day| day.date.clone()),
+        // A day without a rolling rate does not end the stretch.
+        over_since: days
+            .iter()
+            .rev()
+            .filter_map(|day| day.rate_28d.map(|rate| (day, rate)))
+            .take_while(|(_, rate)| *rate >= threshold)
+            .last()
+            .map(|(day, _)| day.date.clone()),
     }
 }
 
-fn play_issue(issue: PlayErrorIssue) -> StoreErrorIssue {
+fn play_issue(issue: PlayErrorIssue, names: &HashMap<i64, String>) -> StoreErrorIssue {
+    let version = |code: Option<i64>| {
+        code.map(|version_code| StoreAppVersion {
+            version_code,
+            version_name: names.get(&version_code).cloned(),
+        })
+    };
     StoreErrorIssue {
-        kind: issue.kind.to_lowercase(),
+        kind: match issue.kind.as_str() {
+            "APPLICATION_NOT_RESPONDING" => "anr".to_string(),
+            kind => kind.to_lowercase(),
+        },
         cause: issue.cause,
         location: issue.location,
         reports: issue.reports,
@@ -484,6 +805,8 @@ fn play_issue(issue: PlayErrorIssue) -> StoreErrorIssue {
             .last_report_time
             .and_then(|time| chrono::DateTime::parse_from_rfc3339(&time).ok())
             .map(|time| time.timestamp()),
+        first_version: version(issue.first_version_code),
+        last_version: version(issue.last_version_code),
         url: issue.url,
     }
 }
@@ -514,14 +837,16 @@ async fn read_app_store(
         .map_err(|e| anyhow::anyhow!(e.0))?;
     Ok(StoreRead {
         vitals: parse_xcode_metrics(&metrics),
+        versions: None,
         issues: Vec::new(),
         asc_app_id: Some(app_id),
     })
 }
 
 /// Picks hang rate and launch time from Apple's Xcode metrics document: the
-/// iOS product, the all-iPhones dataset where there is one, the typical
-/// (50th percentile) user, one point per app version.
+/// iOS product, the typical (50th percentile) user, the all-iPhones dataset
+/// where there is one, one point per app version. A metric without a typical
+/// figure is left out rather than shown as something it is not.
 fn parse_xcode_metrics(document: &Value) -> Vec<StoreVital> {
     let Some(products) = document["productData"].as_array() else {
         return Vec::new();
@@ -563,18 +888,26 @@ fn parse_xcode_metrics(document: &Value) -> Vec<StoreVital> {
                 .unwrap_or_default()
                 .to_lowercase()
         };
-        let dataset = datasets.iter().max_by_key(|dataset| {
-            let device = criteria(dataset, "device");
-            let percentile = criteria(dataset, "percentile");
-            (device.contains("all") as u8) * 2
-                + (percentile.contains("50") || percentile.contains("typical")) as u8
-        })?;
+        let dataset = datasets
+            .iter()
+            .filter(|dataset| {
+                matches!(
+                    criteria(dataset, "percentile").trim_prefix("percentile."),
+                    "fifty" | ""
+                )
+            })
+            .min_by_key(|dataset| match criteria(dataset, "device").as_str() {
+                "all_iphones" => 0,
+                "all_ipads" => 1,
+                _ => 2,
+            })?;
         let points: Vec<StoreVitalPoint> = dataset["points"].as_array().map_or_default(|points| {
             points
                 .iter()
                 .map(|point| StoreVitalPoint {
                     label: point["version"].as_str().unwrap_or_default().to_string(),
                     value: point["value"].as_f64(),
+                    users: None,
                 })
                 .collect()
         });
@@ -588,6 +921,9 @@ fn parse_xcode_metrics(document: &Value) -> Vec<StoreVital> {
                 .to_string(),
             threshold: None,
             points,
+            previous: None,
+            measured_through: None,
+            over_since: None,
         })
     })
     .collect()
@@ -611,7 +947,6 @@ pub fn start_store_vitals_monitor(state: Arc<AppState>) {
             } else if let Err(error) = refresh_due(&state, &http).await {
                 error!(%error, "store vitals: failed to record a store read");
             }
-            MONITOR_IDLE.notify_waiters();
             tokio::select! {
                 _ = tokio::time::sleep(MONITOR_INTERVAL) => {}
                 _ = MONITOR_WAKE.notified() => {}
@@ -810,16 +1145,28 @@ mod tests {
         );
     }
 
+    const EVERY_APP: RefreshScope<'static> = RefreshScope {
+        member_user_id: None,
+        project_id: None,
+    };
+
+    fn day(date: &str, rate_28d: Option<f64>) -> PlayVitalsDay {
+        PlayVitalsDay {
+            date: date.to_string(),
+            rate: Some(0.01),
+            rate_28d,
+            users: Some(100),
+        }
+    }
+
     fn read(value: f64) -> anyhow::Result<StoreRead> {
         Ok(StoreRead {
             vitals: vec![play_vital(
                 StoreVitalKind::CrashRate,
-                PlayVitalsRate {
-                    rate_28d: Some(value),
-                    days: Vec::new(),
-                },
+                &[day("2026-12-21", Some(value))],
                 PLAY_CRASH_THRESHOLD,
             )],
+            versions: None,
             issues: Vec::new(),
             asc_app_id: None,
         })
@@ -845,7 +1192,10 @@ mod tests {
         assert!(claim_due(&pool, 100).await.unwrap().is_empty());
 
         // Someone asks for a refresh while the read is running.
-        assert_eq!(mark_due(&pool, true, "u1", 110).await.unwrap(), 2);
+        assert_eq!(
+            mark_due(&pool, &EVERY_APP, 110).await.unwrap().apps.len(),
+            2
+        );
         let play = claimed
             .iter()
             .find(|row| row.store == "google_play")
@@ -867,7 +1217,7 @@ mod tests {
             .into_iter()
             .find(|row| row.store == "google_play")
             .unwrap();
-        mark_due(&pool, true, "u1", 150).await.unwrap();
+        mark_due(&pool, &EVERY_APP, 150).await.unwrap();
         let fast = claim_due(&pool, 150)
             .await
             .unwrap()
@@ -896,7 +1246,7 @@ mod tests {
         let row = |rows: Vec<DueRow>| rows.into_iter().find(|r| r.store == "google_play").unwrap();
         let first = row(claim_due(&pool, 100).await.unwrap());
         record_read(&pool, &first, 100, read(0.002)).await.unwrap();
-        mark_due(&pool, true, "u1", 200).await.unwrap();
+        mark_due(&pool, &EVERY_APP, 200).await.unwrap();
         let second = row(claim_due(&pool, 200).await.unwrap());
 
         record_read(
@@ -924,10 +1274,335 @@ mod tests {
             record_read(&pool, &row, 100, read(0.002)).await.unwrap();
         }
 
-        assert_eq!(mark_due(&pool, true, "u1", 110).await.unwrap(), 0);
-        // Not a project member.
-        assert_eq!(mark_due(&pool, false, "u1", 200).await.unwrap(), 0);
-        assert_eq!(mark_due(&pool, true, "u1", 200).await.unwrap(), 2);
+        let recent = mark_due(&pool, &EVERY_APP, 110).await.unwrap();
+        assert!(recent.apps.is_empty());
+        assert_eq!(
+            recent.progress,
+            StoreVitalsRefresh {
+                total: 2,
+                read: 2,
+                failed: 0,
+                waiting: 0
+            }
+        );
+        let not_a_member = RefreshScope {
+            member_user_id: Some("u1"),
+            project_id: None,
+        };
+        let theirs = mark_due(&pool, &not_a_member, 200).await.unwrap();
+        assert!(theirs.apps.is_empty());
+        assert_eq!(theirs.progress, StoreVitalsRefresh::default());
+        assert_eq!(
+            mark_due(&pool, &EVERY_APP, 200).await.unwrap().apps.len(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refresh_of_one_project_leaves_the_others_and_counts_what_waits() {
+        let pool = pool().await;
+        sqlx::query(
+            "INSERT INTO projects (id, name, created_by, created_at, updated_at) \
+             VALUES ('p2', 'Many', 'u1', 0, 0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO pipelines (id, project_id, name, created_at, updated_at) \
+             VALUES ('many', 'p2', 'android', 0, 0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        for n in 0..25 {
+            sqlx::query(
+                "INSERT INTO builds (id, project_id, pipeline_id, build_number, status, \
+                 trigger_type, queued_at, created_at, updated_at) \
+                 VALUES (?1, 'p2', 'many', ?2, 'succeeded', 'manual', 0, 0, 0)",
+            )
+            .bind(format!("many-{n}"))
+            .bind(n)
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO releases (id, project_id, build_id, store, track, package_name, \
+                 state, created_at, updated_at) \
+                 VALUES (?1, 'p2', ?1, 'google_play', 'production', ?1, 'complete', 10, 10)",
+            )
+            .bind(format!("many-{n}"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let only = |project_id: &'static str| RefreshScope {
+            member_user_id: None,
+            project_id: Some(project_id),
+        };
+
+        let shop = mark_due(&pool, &only("p1"), 100).await.unwrap();
+        assert_eq!(shop.apps.len(), 2);
+        assert!(shop.apps.iter().all(|app| app.project_id == "p1"));
+        assert_eq!((shop.progress.total, shop.progress.waiting), (2, 2));
+
+        let many = mark_due(&pool, &only("p2"), 100).await.unwrap();
+        assert_eq!(many.apps.len(), 20);
+        assert_eq!((many.progress.total, many.progress.waiting), (25, 25));
+
+        // The store refuses all twenty. Asking again reads the other five
+        // before it tries those once more.
+        sqlx::query("UPDATE store_app_vitals SET refreshed_at = 90, next_refresh_at = ?1")
+            .bind(90 + REFRESH_AFTER_SECS)
+            .execute(&pool)
+            .await
+            .unwrap();
+        for app in &many.apps {
+            sqlx::query(
+                "UPDATE store_app_vitals SET error = 'no access', next_refresh_at = ?1 \
+                 WHERE app_identifier = ?2",
+            )
+            .bind(100 + RETRY_AFTER_SECS)
+            .bind(&app.app_identifier)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let again = mark_due(&pool, &only("p2"), 200).await.unwrap();
+        assert_eq!(again.apps.len(), 20);
+        assert_eq!(again.apps.difference(&many.apps).count(), 5);
+    }
+
+    #[tokio::test]
+    async fn a_refresh_counts_its_own_reads_and_says_what_still_waits() {
+        let app = |name: &str| AppKey {
+            project_id: "p1".to_string(),
+            store: "google_play".to_string(),
+            app_identifier: name.to_string(),
+        };
+        let (done, mut reads) = broadcast::channel(8);
+        let mut refresh = StoreVitalsRefresh {
+            total: 3,
+            read: 0,
+            failed: 0,
+            waiting: 3,
+        };
+        for (name, started, failed) in [
+            ("a", 99, false), // began before the refresh was asked for
+            ("someone-elses", 100, false),
+            ("a", 100, false),
+            ("b", 101, true),
+        ] {
+            let app = app(name);
+            done.send(FinishedRead {
+                app,
+                started,
+                failed,
+            })
+            .unwrap();
+        }
+
+        let apps = HashSet::from([app("a"), app("b"), app("slow")]);
+        let waited = tokio::time::timeout(
+            Duration::from_millis(50),
+            count_reads(&mut reads, apps, 100, &mut refresh),
+        )
+        .await;
+
+        assert!(waited.is_err(), "the slow store is still being read");
+        assert_eq!(
+            refresh,
+            StoreVitalsRefresh {
+                total: 3,
+                read: 2,
+                failed: 1,
+                waiting: 1
+            }
+        );
+    }
+
+    #[test]
+    fn a_play_rate_compares_with_the_previous_period_and_says_since_when_it_is_high() {
+        let start = chrono::NaiveDate::from_ymd_opt(2026, 10, 26).unwrap();
+        // 57 days to 21 December; over the limit since 10 December, with a
+        // short stretch over it before.
+        let days: Vec<PlayVitalsDay> = (0..57)
+            .map(|n| {
+                let date = (start + chrono::Duration::days(n)).to_string();
+                let rate = match date.as_str() {
+                    "2026-11-23" => Some(0.012),
+                    "2026-12-15" => None,
+                    date if date >= "2026-12-10" => Some(0.0109),
+                    _ => Some(0.004),
+                };
+                day(&date, rate)
+            })
+            .collect();
+
+        let vital = play_vital(StoreVitalKind::CrashRate, &days, PLAY_CRASH_THRESHOLD);
+
+        assert_eq!(vital.value, Some(0.0109));
+        assert_eq!(vital.measured_through.as_deref(), Some("2026-12-21"));
+        assert_eq!(vital.previous, Some(0.012));
+        assert_eq!(vital.over_since.as_deref(), Some("2026-12-10"));
+        assert_eq!(vital.points.len(), 28);
+        assert_eq!(vital.points[0].label, "2026-11-24");
+        assert_eq!(vital.points[27].users, Some(100));
+
+        let calm = play_vital(StoreVitalKind::CrashRate, &days[..20], PLAY_CRASH_THRESHOLD);
+        assert_eq!((calm.previous, calm.over_since), (None, None));
+        // Days Google left out do not pull older ones into the last 28.
+        let sparse = play_vital(
+            StoreVitalKind::CrashRate,
+            &[days[0].clone(), days[30].clone(), days[56].clone()],
+            PLAY_CRASH_THRESHOLD,
+        );
+        assert_eq!(sparse.points.len(), 2);
+        let empty = play_vital(StoreVitalKind::CrashRate, &[], PLAY_CRASH_THRESHOLD);
+        assert_eq!((empty.value, empty.measured_through), (None, None));
+    }
+
+    #[test]
+    fn versions_join_both_rates_and_keep_the_newest_and_most_used() {
+        let rate = |version_code, rate_7d, users| PlayVersionRate {
+            version_code,
+            rate_7d: Some(rate_7d),
+            users: Some(users),
+        };
+        let mut crash: Vec<_> = (100..130)
+            .map(|code| rate(code, 0.001, code * 10))
+            .collect();
+        crash.push(rate(145, 0.02, 5));
+
+        let versions = merge_versions(crash, Some(2_580), vec![rate(129, 0.003, 1_290)], None);
+
+        assert_eq!(versions.len(), MAX_VERSIONS);
+        assert_eq!(
+            (versions[0].version_code, versions[0].crash_rate),
+            (145, Some(0.02))
+        );
+        assert_eq!(
+            versions[1],
+            StoreVersionVitals {
+                version_code: 129,
+                version_name: None,
+                crash_rate: Some(0.001),
+                anr_rate: Some(0.003),
+                users: Some(1_290),
+                share: Some(0.5),
+            }
+        );
+        assert_eq!(versions.last().unwrap().version_code, 111);
+    }
+
+    #[test]
+    fn versions_are_kept_with_the_vitals_and_older_rows_still_read() {
+        let vital = play_vital(StoreVitalKind::CrashRate, &[], PLAY_CRASH_THRESHOLD);
+        let raw = serde_json::to_string(&stored_vitals(
+            vec![vital.clone(), vital.clone()],
+            Some(Vec::new()),
+        ))
+        .unwrap();
+        let stored: Vec<StoredVital> = serde_json::from_str(&raw).unwrap();
+        assert_eq!(stored[0].vital, vital);
+        assert_eq!(stored[0].versions, Some(Vec::new()));
+        assert_eq!(stored[1].versions, None);
+
+        let old: Vec<StoredVital> = serde_json::from_str(
+            r#"[{"kind":"crash_rate","value":0.004,"unit":"ratio","threshold":0.0109,
+                 "points":[{"label":"2026-12-21","value":0.004}]}]"#,
+        )
+        .unwrap();
+        assert_eq!(old[0].vital.value, Some(0.004));
+        assert_eq!(old[0].versions, None);
+    }
+
+    #[tokio::test]
+    async fn issues_name_their_versions_and_call_an_anr_an_anr() {
+        let pool = pool().await;
+        for statement in [
+            "UPDATE builds SET version_code = 141, version_name = '2.4.0-build' WHERE id = 'b1'",
+            "UPDATE builds SET version_code = 145, version_name = '2.5.0' WHERE id = 'b2'",
+            "UPDATE releases SET version_code = 141, version_name = '2.4.0' WHERE id = 'r1'",
+        ] {
+            sqlx::query(statement).execute(&pool).await.unwrap();
+        }
+        let names = version_names(&pool, "p1").await.unwrap();
+
+        let issue = play_issue(
+            PlayErrorIssue {
+                kind: "APPLICATION_NOT_RESPONDING".to_string(),
+                cause: "Input dispatching timed out".to_string(),
+                location: "MainActivity".to_string(),
+                reports: 10,
+                users: 9,
+                first_version_code: Some(141),
+                last_version_code: Some(150),
+                last_report_time: None,
+                url: None,
+            },
+            &names,
+        );
+
+        assert_eq!(names.get(&145).map(String::as_str), Some("2.5.0"));
+        assert_eq!(issue.kind, "anr");
+        assert_eq!(
+            issue.first_version,
+            Some(StoreAppVersion {
+                version_code: 141,
+                version_name: Some("2.4.0".to_string())
+            })
+        );
+        assert_eq!(
+            issue.last_version,
+            Some(StoreAppVersion {
+                version_code: 150,
+                version_name: None
+            })
+        );
+    }
+
+    /// Apple's own shape: each device group with a typical and a slowest-10%
+    /// dataset, in an order that puts the wrong ones last.
+    #[test]
+    fn xcode_metrics_never_show_the_slowest_iphones_or_ipads_as_the_typical_iphone() {
+        let dataset = |device: &str, percentile: &str, value: f64| {
+            serde_json::json!({
+                "filterCriteria": {
+                    "percentile": percentile,
+                    "device": device,
+                    "deviceMarketingName": "",
+                },
+                "points": [{"version": "1.4", "value": value, "goal": "good"}],
+            })
+        };
+        let launch = |datasets: Vec<Value>| {
+            serde_json::json!({"productData": [{
+                "platform": "iOS",
+                "metricCategories": [{"identifier": "LAUNCH", "metrics": [{
+                    "identifier": "launchTime",
+                    "unit": {"identifier": "ms", "displayName": "ms"},
+                    "datasets": datasets,
+                }]}],
+            }]})
+        };
+        let ipad_first = launch(vec![
+            dataset("all_ipads", "percentile.fifty", 500.0),
+            dataset("iPhone15,2", "percentile.fifty", 700.0),
+            dataset("all_iphones", "percentile.ninety", 2014.3),
+            dataset("all_iphones", "percentile.fifty", 997.8),
+            dataset("all_ipads", "percentile.ninety", 1500.0),
+        ]);
+        assert_eq!(parse_xcode_metrics(&ipad_first)[0].value, Some(997.8));
+
+        let ipad_only = launch(vec![
+            dataset("all_ipads", "percentile.fifty", 500.0),
+            dataset("all_ipads", "percentile.ninety", 1500.0),
+        ]);
+        assert_eq!(parse_xcode_metrics(&ipad_only)[0].value, Some(500.0));
+
+        let only_slowest = launch(vec![dataset("all_iphones", "percentile.ninety", 2014.3)]);
+        assert!(parse_xcode_metrics(&only_slowest).is_empty());
     }
 
     #[test]
