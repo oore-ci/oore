@@ -1,323 +1,194 @@
-name: Release rehearsal (temporary)
+name: Warm build rehearsal (temporary)
 'on':
   push:
     branches:
     - claude/project-thread-jxitka
 concurrency:
-  group: release-rehearsal
+  group: warm-rehearsal
   cancel-in-progress: true
-env:
-  RELEASE_TAG: v0.1.54-alpha.18
 permissions:
-  actions: read
   contents: read
 jobs:
-  web-launchers:
-    name: Build web launchers
+  rust-linux:
+    name: Build Linux CLI
+    runs-on: oore-linux
+    timeout-minutes: 60
     env:
-      WEB_DIST: dist/web-production
-    runs-on: ${{ vars.RUNNER_MACOS || 'oore-mac' }}
-    timeout-minutes: 15
-    steps:
-    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      with:
-        ref: 471dc774dec3c7d2c8cca4f10addf1b1a71460d9
-    - name: Setup Bun
-      uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
-      with:
-        bun-version: 1.4.4
-    - name: Install dependencies
-      run: bun install --frozen-lockfile
-    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-      with:
-        name: release-web-dist-471dc774dec3c7d2c8cca4f10addf1b1a71460d9
-        path: ${{ env.WEB_DIST }}
-        run-id: '51629306131'
-        github-token: ${{ github.token }}
-    - name: Compile standalone web server
-      run: make compile-web-release-launchers WEB_RELEASE_OUTPUT=dist
-    - name: Validate standalone web server
-      run: |
-        set -euo pipefail
-        case "$(uname -m)" in
-          arm64) launcher=dist/oore-web-arm64 ;;
-          x86_64) launcher=dist/oore-web-x86_64 ;;
-          *) echo "Unsupported release runner architecture: $(uname -m)" >&2; exit 1 ;;
-        esac
-        bash tools/validate-standalone-web.sh "$launcher"
-    - name: Check the installed layout
-      run: |
-        set -euo pipefail
-        root="$RUNNER_TEMP/installed-layout"
-        rm -rf "$root"
-        mkdir -p "$root/bin"
-        install -m 0755 "dist/oore-web-$(uname -m)" "$root/bin/oore-web"
-        cp -R "$WEB_DIST" "$root/web-dist"
-        env -u OORE_WEB_DIST_DIR "$root/bin/oore-web" validate-config \
-          --listen 127.0.0.1:4173 --backend-url http://127.0.0.1:8787
-        rm -rf "$root"
-    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-      with:
-        name: web-launchers-471dc774dec3c7d2c8cca4f10addf1b1a71460d9
-        path: dist/oore-web-*
-        if-no-files-found: error
-    permissions:
-      actions: read
-      contents: read
-  release:
-    name: Build release assets
-    needs:
-    - web-launchers
-    env:
-      WEB_DIST: dist/web-production
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    permissions:
-      actions: read
-      contents: read
+      ZIG_VERSION: 0.14.1
+      ZIG_SHA256: 24aeeec8af16c381934a6cd7d95c807a8cb2cf7df9fa40d359aa884195c4716c
+      CARGO_ZIGBUILD_VERSION: 0.24.1
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         fetch-depth: 0
-        ref: 471dc774dec3c7d2c8cca4f10addf1b1a71460d9
-    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+    - name: Read pinned Rust toolchain
+      id: rust-toolchain
+      run: echo "channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+    - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
       with:
-        name: rust-arm64-471dc774dec3c7d2c8cca4f10addf1b1a71460d9
-        path: dist/rust/arm64
-        run-id: '51629306131'
-        github-token: ${{ github.token }}
-    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-      with:
-        name: rust-x86_64-471dc774dec3c7d2c8cca4f10addf1b1a71460d9
-        path: dist/rust/x86_64
-        run-id: '51629306131'
-        github-token: ${{ github.token }}
-    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-      with:
-        name: rust-linux-arm64-471dc774dec3c7d2c8cca4f10addf1b1a71460d9
-        path: dist/rust/linux-arm64
-        run-id: '51629306131'
-        github-token: ${{ github.token }}
-    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-      with:
-        name: rust-linux-x86_64-471dc774dec3c7d2c8cca4f10addf1b1a71460d9
-        path: dist/rust/linux-x86_64
-        run-id: '51629306131'
-        github-token: ${{ github.token }}
-    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-      with:
-        name: web-launchers-471dc774dec3c7d2c8cca4f10addf1b1a71460d9
-        path: dist
-    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-      with:
-        name: release-web-dist-471dc774dec3c7d2c8cca4f10addf1b1a71460d9
-        path: ${{ env.WEB_DIST }}
-        run-id: '51629306131'
-        github-token: ${{ github.token }}
-    - name: Check out the trusted packaging script
-      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      with:
-        persist-credentials: false
-        ref: ${{ github.workflow_sha }}
-        sparse-checkout: tools/package-release-assets.sh
-        sparse-checkout-cone-mode: false
-        path: trusted
-    - name: Use the trusted packaging script
-      run: cp trusted/tools/package-release-assets.sh tools/package-release-assets.sh
-    - name: Package release tarballs
+        toolchain: ${{ steps.rust-toolchain.outputs.channel }}
+        targets: x86_64-unknown-linux-musl, aarch64-unknown-linux-musl
+    - name: Install Zig and cargo-zigbuild
       run: |
         set -euo pipefail
-        tag="${RELEASE_TAG}"
-        ver="${tag#v}"
-        mkdir -p "dist/releases/$tag"
-
-        stage_bundle() {
-          local dir="$1" web="$2" spec
-          shift 2
-          rm -rf "$dir"
-          mkdir -p "$dir/bin"
-          for spec in "$@"; do
-            install -m 0755 "${spec%%:*}" "$dir/bin/${spec#*:}"
-          done
-          [[ "$web" == true ]] && cp -R "$WEB_DIST" "$dir/web-dist"
-          cp LICENSE "$dir/LICENSE"
-          printf '%s\n' "$ver" > "$dir/VERSION"
-        }
-
-        for arch in arm64 x86_64; do
-          stage_bundle "dist/stage-$arch" true \
-            "dist/rust/$arch/oored:oored" "dist/rust/$arch/oore:oore" "dist/oore-web-$arch:oore-web"
-          stage_bundle "dist/stage-cli-darwin-$arch" false "dist/rust/$arch/oore:oore"
-          stage_bundle "dist/stage-web-darwin-$arch" true "dist/oore-web-$arch:oore-web"
-          stage_bundle "dist/stage-web-linux-$arch" true "dist/oore-web-linux-$arch:oore-web"
-          stage_bundle "dist/stage-cli-linux-$arch" false "dist/rust/linux-$arch/oore:oore"
-          [[ -x "dist/stage-$arch/bin/oore" && -x "dist/stage-$arch/bin/oored" && -x "dist/stage-$arch/bin/oore-web" ]]
+        tools="$RUNNER_TEMP/linux-cli-tools"
+        mkdir -p "$tools"
+        curl -fsSL -o "$tools/zig.tar.xz" \
+          "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
+        printf '%s  %s\n' "$ZIG_SHA256" "$tools/zig.tar.xz" | sha256sum --check --strict
+        tar -xJf "$tools/zig.tar.xz" -C "$tools"
+        echo "$tools/zig-x86_64-linux-${ZIG_VERSION}" >> "$GITHUB_PATH"
+        cargo install --locked --root "$tools/cargo" "cargo-zigbuild@${CARGO_ZIGBUILD_VERSION}"
+        echo "$tools/cargo/bin" >> "$GITHUB_PATH"
+    - name: Take v0.1.54-alpha.16
+      run: git checkout -q --force v0.1.54-alpha.16
+    - name: Reuse at v0.1.54-alpha.16
+      if: runner.environment == 'self-hosted' && true
+      run: |
+        set -euo pipefail
+        target_dir="$HOME/.cache/oore-ci/probe-target/linux-musl"
+        mkdir -p "$target_dir"
+        # Start over when old versions of dependencies have piled up.
+        if (( $(du -sk "$target_dir" | cut -f1) > 10 * 1024 * 1024 )); then
+          rm -rf "$target_dir"
+          mkdir -p "$target_dir"
+        fi
+        export CARGO_TARGET_DIR="$target_dir"
+        echo "CARGO_TARGET_DIR=$target_dir" >> "$GITHUB_ENV"
+        for crate in crates/*/Cargo.toml; do
+          cargo clean --release --locked -p "$(basename "$(dirname "$crate")")" --target aarch64-unknown-linux-musl --target x86_64-unknown-linux-musl
         done
-
-        # The Mac checked its own launchers; this machine can run one more.
-        env -u OORE_WEB_DIST_DIR dist/stage-web-linux-x86_64/bin/oore-web validate-config \
-          --listen 127.0.0.1:4173 --backend-url http://127.0.0.1:8787
-
-        make package-release-assets \
-          RELEASE_TAG="$tag" \
-          RELEASE_OUTPUT="dist/releases/$tag" \
-          RELEASE_FULL_ARM64_STAGE="dist/stage-arm64" \
-          RELEASE_FULL_X86_64_STAGE="dist/stage-x86_64" \
-          RELEASE_CLI_ARM64_STAGE="dist/stage-cli-darwin-arm64" \
-          RELEASE_CLI_X86_64_STAGE="dist/stage-cli-darwin-x86_64" \
-          RELEASE_WEB_DARWIN_ARM64_STAGE="dist/stage-web-darwin-arm64" \
-          RELEASE_WEB_DARWIN_X86_64_STAGE="dist/stage-web-darwin-x86_64" \
-          RELEASE_WEB_LINUX_ARM64_STAGE="dist/stage-web-linux-arm64" \
-          RELEASE_WEB_LINUX_X86_64_STAGE="dist/stage-web-linux-x86_64" \
-          RELEASE_CLI_LINUX_ARM64_STAGE="dist/stage-cli-linux-arm64" \
-          RELEASE_CLI_LINUX_X86_64_STAGE="dist/stage-cli-linux-x86_64"
-    - name: Generate release notes
-      env:
-        RELEASE_COMMIT: 471dc774dec3c7d2c8cca4f10addf1b1a71460d9
+    - name: Build v0.1.54-alpha.16
       run: |
         set -euo pipefail
-        tag="${RELEASE_TAG}"
-
-        channel="prod"
-        if echo "$tag" | grep -q -- '-alpha\.'; then
-          channel="alpha"
-        elif echo "$tag" | grep -q -- '-beta\.'; then
-          channel="beta"
-        fi
-
-        # Compare against the closest earlier tag on the channel. Tags can be
-        # cut ahead of their releases (a queued train), so the newest tag is
-        # not always older than this one.
-        tags=""
-        if [ "$channel" = "alpha" ]; then
-          tags="$(git tag -l 'v*-alpha.*')"
-        elif [ "$channel" = "beta" ]; then
-          tags="$(git tag -l 'v*-beta.*')"
-        else
-          tags="$(git tag -l 'v*' | grep -v -- '-' || true)"
-        fi
-        prev="$(printf '%s\n' "$tags" | tools/previous-release-tag.sh "$tag")"
-
-        repo="${GITHUB_REPOSITORY}"
-        out="dist/releases/$tag/RELEASE_NOTES.md"
-
-        {
-          echo "# $tag"
-          echo
-
-          if [ -n "$prev" ]; then
-            echo "Changes since $prev:"
-            echo
-            git log --no-merges --pretty=format:'- %s (%h)' "refs/tags/$prev..$RELEASE_COMMIT" | grep -v '^- chore(release): bump version to ' || true
-            echo
-            echo "**Full Changelog**: https://github.com/$repo/compare/$prev...$tag"
-          else
-            echo "Changes:"
-            echo
-            git log --no-merges --pretty=format:'- %s (%h)' "$RELEASE_COMMIT" | grep -v '^- chore(release): bump version to ' || true
-            echo
-            echo "**Full Changelog**: https://github.com/$repo/releases/tag/$tag"
-          fi
-          echo
-        } > "$out"
-    - name: Record release source
-      env:
-        RELEASE_COMMIT: 471dc774dec3c7d2c8cca4f10addf1b1a71460d9
-      run: |
-        source_file="dist/releases/$RELEASE_TAG/SOURCE_COMMIT"
-        rm -f "$source_file"
-        printf '%s\n' "$RELEASE_COMMIT" > "$source_file"
-    - name: Set the unsigned checksums apart
-      run: |
-        set -euo pipefail
-        mkdir -p dist/unsigned-checksums
-        mv "dist/releases/$RELEASE_TAG/oore_${RELEASE_TAG#v}_checksums.txt" \
-          "dist/releases/$RELEASE_TAG/SOURCE_COMMIT" dist/unsigned-checksums/
-    - name: Upload unsigned checksums
-      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-      with:
-        name: unsigned-release-checksums-471dc774dec3c7d2c8cca4f10addf1b1a71460d9
-        path: dist/unsigned-checksums
-        if-no-files-found: error
-        retention-days: 7
-    - name: Upload release assets
-      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-      with:
-        name: release-assets-471dc774dec3c7d2c8cca4f10addf1b1a71460d9
-        path: dist/releases/${{ env.RELEASE_TAG }}
-        compression-level: 0
-        if-no-files-found: error
-        retention-days: 7
-  sign-release-assets:
-    name: Sign release checksums
-    needs:
-    - release
-    runs-on: ${{ vars.RUNNER_LINUX || 'oore-linux' }}
-    timeout-minutes: 15
-    permissions:
-      actions: read
-      contents: read
-    steps:
-    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-      with:
-        name: unsigned-release-checksums-471dc774dec3c7d2c8cca4f10addf1b1a71460d9
-        path: payload
-    - name: Sign with a throwaway key
-      run: |
-        set -e
-        rm payload/SOURCE_COMMIT
-        ssh-keygen -q -t ed25519 -N "" -f "$RUNNER_TEMP/k"
-        ssh-keygen -Y sign -f "$RUNNER_TEMP/k" -n rehearsal payload/*_checksums.txt
-        rm -f "$RUNNER_TEMP"/k*
-        ls -la payload
-    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-      with:
-        name: signed-release-checksums-471dc774dec3c7d2c8cca4f10addf1b1a71460d9
-        path: payload
-  publish-release:
-    name: Publish GitHub Release
-    needs:
-    - sign-release-assets
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    permissions:
-      actions: read
-      contents: read
-    steps:
-    - name: Check out the trusted release tools
-      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      with:
-        persist-credentials: false
-        ref: ${{ github.workflow_sha }}
-        sparse-checkout: tools/resolve-tag-commit.sh
-        sparse-checkout-cone-mode: false
-        path: trusted
-    - name: Download release assets
-      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-      with:
-        name: release-assets-471dc774dec3c7d2c8cca4f10addf1b1a71460d9
-        path: dist/releases/${{ env.RELEASE_TAG }}
-    - name: Download signed checksums
-      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-      with:
-        name: signed-release-checksums-471dc774dec3c7d2c8cca4f10addf1b1a71460d9
-        path: dist/releases/${{ env.RELEASE_TAG }}
-    - name: Check the assets against the signed checksums
-      run: |
-        set -euo pipefail
-        cd "dist/releases/$RELEASE_TAG"
-        checksums="oore_${RELEASE_TAG#v}_checksums.txt"
-        [[ -s "$checksums" && -s "$checksums.sig" ]] || {
-          echo 'The signed checksums are missing.' >&2
-          exit 1
-        }
-        sha256sum --check --strict "$checksums"
-        diff <(awk '{print $2}' "$checksums" | LC_ALL=C sort) \
-          <(printf '%s\n' *.tar.gz | LC_ALL=C sort) || {
-            echo 'The release assets are not the files the checksums name.' >&2
+        for pair in arm64:aarch64-unknown-linux-musl x86_64:x86_64-unknown-linux-musl; do
+          arch="${pair%%:*}"
+          target="${pair#*:}"
+          cargo zigbuild --release -p oore --target "$target" --locked
+          binary="${CARGO_TARGET_DIR:-target}/$target/release/oore"
+          file "$binary"
+          file "$binary" | grep -Eq 'static(ally|-pie) linked' || {
+            echo "The $arch Linux CLI is not statically linked." >&2
             exit 1
           }
-    - name: Stop before publishing
+          mkdir -p "dist/rust-linux/$arch"
+          cp "$binary" "dist/rust-linux/$arch/oore"
+        done
+        # The runner is x86_64, so only that build can run here.
+        dist/rust-linux/x86_64/oore --help > /dev/null
+    - name: Take v0.1.54-alpha.17
+      run: git checkout -q --force v0.1.54-alpha.17
+    - name: Reuse at v0.1.54-alpha.17
+      if: runner.environment == 'self-hosted' && true
       run: |
-        ls -la "dist/releases/$RELEASE_TAG"
-        cd "dist/releases/$RELEASE_TAG"; mkdir x; for a in arm64 x86_64; do tar xzf oore_*_darwin_$a.tar.gz -C x; tar tvzf oore_*_darwin_$a.tar.gz | grep -v web-dist/; sha256sum x/bin/*; done
+        set -euo pipefail
+        target_dir="$HOME/.cache/oore-ci/probe-target/linux-musl"
+        mkdir -p "$target_dir"
+        # Start over when old versions of dependencies have piled up.
+        if (( $(du -sk "$target_dir" | cut -f1) > 10 * 1024 * 1024 )); then
+          rm -rf "$target_dir"
+          mkdir -p "$target_dir"
+        fi
+        export CARGO_TARGET_DIR="$target_dir"
+        echo "CARGO_TARGET_DIR=$target_dir" >> "$GITHUB_ENV"
+        for crate in crates/*/Cargo.toml; do
+          cargo clean --release --locked -p "$(basename "$(dirname "$crate")")" --target aarch64-unknown-linux-musl --target x86_64-unknown-linux-musl
+        done
+    - name: Build v0.1.54-alpha.17
+      run: |
+        set -euo pipefail
+        for pair in arm64:aarch64-unknown-linux-musl x86_64:x86_64-unknown-linux-musl; do
+          arch="${pair%%:*}"
+          target="${pair#*:}"
+          cargo zigbuild --release -p oore --target "$target" --locked
+          binary="${CARGO_TARGET_DIR:-target}/$target/release/oore"
+          file "$binary"
+          file "$binary" | grep -Eq 'static(ally|-pie) linked' || {
+            echo "The $arch Linux CLI is not statically linked." >&2
+            exit 1
+          }
+          mkdir -p "dist/rust-linux/$arch"
+          cp "$binary" "dist/rust-linux/$arch/oore"
+        done
+        # The runner is x86_64, so only that build can run here.
+        dist/rust-linux/x86_64/oore --help > /dev/null
+    - name: Clean up
+      if: always()
+      run: du -sh "$CARGO_TARGET_DIR"; rm -rf "$HOME/.cache/oore-ci/probe-target/"*
+  rust:
+    name: Build Rust (macOS)
+    runs-on: oore-mac
+    timeout-minutes: 45
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        fetch-depth: 0
+    - name: Read pinned Rust toolchain
+      id: rust-toolchain
+      run: echo "channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+    - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+      with:
+        toolchain: ${{ steps.rust-toolchain.outputs.channel }}
+        targets: aarch64-apple-darwin, x86_64-apple-darwin
+    - name: Take v0.1.54-alpha.16
+      run: git checkout -q --force v0.1.54-alpha.16
+    - name: Reuse at v0.1.54-alpha.16
+      if: runner.environment == 'self-hosted' && true
+      run: |
+        set -euo pipefail
+        target_dir="$HOME/.cache/oore-ci/probe-target/darwin"
+        mkdir -p "$target_dir"
+        # Start over when old versions of dependencies have piled up.
+        if (( $(du -sk "$target_dir" | cut -f1) > 10 * 1024 * 1024 )); then
+          rm -rf "$target_dir"
+          mkdir -p "$target_dir"
+        fi
+        export CARGO_TARGET_DIR="$target_dir"
+        echo "CARGO_TARGET_DIR=$target_dir" >> "$GITHUB_ENV"
+        for crate in crates/*/Cargo.toml; do
+          cargo clean --release --locked -p "$(basename "$(dirname "$crate")")" --target aarch64-apple-darwin --target x86_64-apple-darwin
+        done
+    - name: Build v0.1.54-alpha.16
+      run: |
+        set -euo pipefail
+        cargo build --release -p oored -p oore --locked \
+          --target aarch64-apple-darwin --target x86_64-apple-darwin
+        for pair in arm64:aarch64-apple-darwin x86_64:x86_64-apple-darwin; do
+          arch="${pair%%:*}"
+          built="${CARGO_TARGET_DIR:-target}/${pair#*:}/release"
+          mkdir -p "dist/rust/$arch"
+          cp "$built/oored" "$built/oore" "dist/rust/$arch/"
+        done
+    - name: Take v0.1.54-alpha.17
+      run: git checkout -q --force v0.1.54-alpha.17
+    - name: Reuse at v0.1.54-alpha.17
+      if: runner.environment == 'self-hosted' && true
+      run: |
+        set -euo pipefail
+        target_dir="$HOME/.cache/oore-ci/probe-target/darwin"
+        mkdir -p "$target_dir"
+        # Start over when old versions of dependencies have piled up.
+        if (( $(du -sk "$target_dir" | cut -f1) > 10 * 1024 * 1024 )); then
+          rm -rf "$target_dir"
+          mkdir -p "$target_dir"
+        fi
+        export CARGO_TARGET_DIR="$target_dir"
+        echo "CARGO_TARGET_DIR=$target_dir" >> "$GITHUB_ENV"
+        for crate in crates/*/Cargo.toml; do
+          cargo clean --release --locked -p "$(basename "$(dirname "$crate")")" --target aarch64-apple-darwin --target x86_64-apple-darwin
+        done
+    - name: Build v0.1.54-alpha.17
+      run: |
+        set -euo pipefail
+        cargo build --release -p oored -p oore --locked \
+          --target aarch64-apple-darwin --target x86_64-apple-darwin
+        for pair in arm64:aarch64-apple-darwin x86_64:x86_64-apple-darwin; do
+          arch="${pair%%:*}"
+          built="${CARGO_TARGET_DIR:-target}/${pair#*:}/release"
+          mkdir -p "dist/rust/$arch"
+          cp "$built/oored" "$built/oore" "dist/rust/$arch/"
+        done
+    - name: Clean up
+      if: always()
+      run: du -sh "$CARGO_TARGET_DIR"; rm -rf "$HOME/.cache/oore-ci/probe-target/"*
+    needs: rust-linux
