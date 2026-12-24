@@ -9433,7 +9433,7 @@
     "/v1/projects/{project_id}/firebase": {
       "get": {
         "tags": [
-          "Firebase"
+          "App Stores"
         ],
         "summary": "Get the app's Firebase connection",
         "description": "The Firebase apps Oore reads Crashlytics for, when each was last read and why a read failed. Requires project read access.",
@@ -9479,7 +9479,7 @@
       },
       "put": {
         "tags": [
-          "Firebase"
+          "App Stores"
         ],
         "summary": "Connect Firebase",
         "description": "Reads Crashlytics with the service account for each app ID, and saves the connection only if every read works. The service account needs the Firebase Crashlytics Viewer role, and the Firebase Crashlytics API must be on in the Firebase project. Requires the manage pipelines project permission.",
@@ -9565,7 +9565,7 @@
       },
       "delete": {
         "tags": [
-          "Firebase"
+          "App Stores"
         ],
         "summary": "Disconnect Firebase",
         "description": "Oore stops reading Crashlytics for the app. The days read so far are kept for a later connection of the same Firebase app. Requires the manage pipelines project permission.",
@@ -12025,7 +12025,7 @@
     "/v1/projects/{project_id}/version-use": {
       "get": {
         "tags": [
-          "Firebase"
+          "App Stores"
         ],
         "summary": "Get who has each version",
         "description": "Devices, crash-free rate, new crashes and the daily share of devices for each build, as Crashlytics counts them. Oore reads Crashlytics twice an hour and serves its latest copy. Requires project read access.",
@@ -35574,7 +35574,7 @@
     },
     {
       "name": "App Stores",
-      "description": "Google Play and App Store Connect, connected once per app. The app's pipelines upload with these connections and only pick a track."
+      "description": "Google Play and App Store Connect, connected once per app. The app's pipelines upload with these connections and only pick a track. Firebase, whose Crashlytics says who has each build."
     },
     {
       "name": "Store Credentials",

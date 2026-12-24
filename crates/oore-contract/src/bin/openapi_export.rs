@@ -479,7 +479,7 @@ define_api! {
         (name = "Project Members", description = "Per-project role assignments for granular RBAC."),
         (name = "Pipelines", description = "Pipeline configuration — build platforms, commands, triggers, concurrency."),
         (name = "Pipeline Publishing", description = "Store publishing settings. The runner uploads from its own host after a successful build."),
-        (name = "App Stores", description = "Google Play and App Store Connect, connected once per app. The app's pipelines upload with these connections and only pick a track."),
+        (name = "App Stores", description = "Google Play and App Store Connect, connected once per app. The app's pipelines upload with these connections and only pick a track. Firebase, whose Crashlytics says who has each build."),
         (name = "Store Credentials", description = "App Store Connect API keys shared by every pipeline of the instance. Private keys are encrypted at rest and never returned."),
         (name = "Secrets", description = "Write-only secrets scoped to the instance, a project or a pipeline. Values are encrypted at rest, referenced as ${{ secrets.NAME }} and never returned."),
         (name = "Pipeline Signing", description = "Code signing configuration — Android keystores, iOS certificates/profiles."),
@@ -970,8 +970,6 @@ define_api! {
                 params = [app_id],
                 body = UpdateProjectAppStoreConnectionRequest,
                 res = [(200, AppStoreConnectionTestResponse, "Check result"), e400_req, e403, e404_app];
-        }
-        tag "Firebase" {
             get get_project_firebase "/v1/projects/{project_id}/firebase" => "Get the app's Firebase connection" | "The Firebase apps Oore reads Crashlytics for, when each was last read and why a read failed. Requires project read access.",
                 params = [app_id],
                 res = [(200, ProjectFirebaseResponse, "Firebase connection"), e404_app];
