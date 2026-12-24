@@ -479,7 +479,7 @@ define_api! {
         (name = "Project Members", description = "Per-project role assignments for granular RBAC."),
         (name = "Pipelines", description = "Pipeline configuration — build platforms, commands, triggers, concurrency."),
         (name = "Pipeline Publishing", description = "Store publishing settings. The runner uploads from its own host after a successful build."),
-        (name = "App Stores", description = "Google Play and App Store Connect, connected once per app. The app's pipelines upload with these connections and only pick a track."),
+        (name = "App Stores", description = "Google Play and App Store Connect, connected once per app. The app's pipelines upload with these connections and only pick a track. Firebase, whose Crashlytics says who has each build."),
         (name = "Store Credentials", description = "App Store Connect API keys shared by every pipeline of the instance. Private keys are encrypted at rest and never returned."),
         (name = "Secrets", description = "Write-only secrets scoped to the instance, a project or a pipeline. Values are encrypted at rest, referenced as ${{ secrets.NAME }} and never returned."),
         (name = "Pipeline Signing", description = "Code signing configuration — Android keystores, iOS certificates/profiles."),
@@ -970,6 +970,19 @@ define_api! {
                 params = [app_id],
                 body = UpdateProjectAppStoreConnectionRequest,
                 res = [(200, AppStoreConnectionTestResponse, "Check result"), e400_req, e403, e404_app];
+            get get_project_firebase "/v1/projects/{project_id}/firebase" => "Get the app's Firebase connection" | "The Firebase apps Oore reads Crashlytics for, when each was last read and why a read failed. Requires project read access.",
+                params = [app_id],
+                res = [(200, ProjectFirebaseResponse, "Firebase connection"), e404_app];
+            put update_project_firebase "/v1/projects/{project_id}/firebase" => "Connect Firebase" | "Reads Crashlytics with the service account for each app ID, and saves the connection only if every read works. The service account needs the Firebase Crashlytics Viewer role, and the Firebase Crashlytics API must be on in the Firebase project. Requires the manage pipelines project permission.",
+                params = [app_id],
+                body = UpdateProjectFirebaseRequest,
+                res = [(200, ProjectFirebaseResponse, "Firebase connection"), err(400, "Invalid app ID, or Crashlytics refused; the message says what to change"), e403, e404_app, err(502, "Google did not answer")];
+            delete delete_project_firebase "/v1/projects/{project_id}/firebase" => "Disconnect Firebase" | "Oore stops reading Crashlytics for the app. The days read so far are kept for a later connection of the same Firebase app. Requires the manage pipelines project permission.",
+                params = [app_id],
+                res = [(200, ProjectFirebaseResponse, "Firebase connection"), e403, e404_app];
+            get get_project_version_use "/v1/projects/{project_id}/version-use" => "Get who has each version" | "Devices, crash-free rate, new crashes and the daily share of devices for each build, as Crashlytics counts them. Oore reads Crashlytics twice an hour and serves its latest copy. Requires project read access.",
+                params = [app_id],
+                res = [(200, ProjectVersionUseResponse, "Use of each version"), e404_app];
         }
         tag "Store Credentials" {
             get list_app_store_connect_keys "/v1/app-store-connect-keys" => "List shared App Store Connect keys" | "Returns key names, IDs and how many pipelines use each. Private keys are never returned. Requires pipeline read access.",

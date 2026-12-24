@@ -30,6 +30,7 @@ pub mod environments;
 pub mod error_catalog;
 pub mod events;
 pub mod extractors;
+pub mod firebase;
 pub mod frontend_pairing;
 pub mod idempotency;
 pub mod incidents;
@@ -84,10 +85,12 @@ pub mod store_sync;
 pub mod store_vitals;
 pub mod test_results;
 pub mod testers;
+pub mod testflight_usage;
 pub mod token;
 pub mod users;
 pub mod util;
 pub mod version_notes;
+pub mod version_use;
 pub mod web_push;
 
 use std::net::{IpAddr, SocketAddr};
@@ -1927,6 +1930,7 @@ pub async fn build_router_with_recovery(
         app_store_publish::start_release_monitor(shared_state.clone());
         background::start_release_rollout_monitor(shared_state.clone());
         store_vitals::start_store_vitals_monitor(shared_state.clone());
+        version_use::start_version_use_monitor(shared_state.clone());
         store_sync::start_store_sync(shared_state.clone());
         pipeline_schedules::start_schedule_monitor(shared_state.clone());
         ai_explain::start_auto_explain_monitor(shared_state.clone());
@@ -2442,6 +2446,16 @@ pub async fn build_router_with_recovery(
         .route(
             "/v1/projects/{project_id}/stores/app-store/test",
             post(store_connections::test_project_app_store_connection),
+        )
+        .route(
+            "/v1/projects/{project_id}/firebase",
+            get(firebase::get_project_firebase)
+                .put(firebase::update_project_firebase)
+                .delete(firebase::delete_project_firebase),
+        )
+        .route(
+            "/v1/projects/{project_id}/version-use",
+            get(version_use::get_project_version_use),
         )
         .route(
             "/v1/app-store-connect-keys",

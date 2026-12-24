@@ -6921,6 +6921,141 @@ pub struct ProjectStoresResponse {
     pub overrides: Vec<ProjectStoreOverride>,
 }
 
+/// `GET /v1/projects/{project_id}/firebase`
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct ProjectFirebaseResponse {
+    pub project_id: String,
+    /// Absent until the app is connected to Firebase.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection: Option<ProjectFirebaseConnection>,
+}
+
+/// The Firebase project an app reports its crashes to.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct ProjectFirebaseConnection {
+    /// The secret holding the service account JSON key.
+    pub service_account_secret: String,
+    /// Whether the app can read a secret with that name.
+    pub service_account_secret_present: bool,
+    pub apps: Vec<ProjectFirebaseApp>,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct ProjectFirebaseApp {
+    /// `android` or `ios`.
+    pub platform: String,
+    /// Such as `1:1234567890:android:321abc456def7890`.
+    pub app_id: String,
+    /// When Oore last read Crashlytics for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_at: Option<i64>,
+    /// Why the newest read failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// `PUT /v1/projects/{project_id}/firebase`. At least one app ID is needed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct UpdateProjectFirebaseRequest {
+    pub service_account_secret: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub android_app_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ios_app_id: Option<String>,
+}
+
+/// `GET /v1/projects/{project_id}/version-use`
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct ProjectVersionUseResponse {
+    pub project_id: String,
+    /// Whether the app is connected to Firebase, which counts all of this.
+    pub connected: bool,
+    pub stores: Vec<StoreVersionUse>,
+}
+
+/// Who has each version of an app on one store.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct StoreVersionUse {
+    pub store: ReleaseStore,
+    /// The UTC days of every version's `shares`, oldest first. The last one is
+    /// today, which is not over.
+    pub days: Vec<String>,
+    /// Newest version first.
+    pub versions: Vec<VersionUse>,
+    /// When Crashlytics said this. Absent until it was first read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_at: Option<i64>,
+    /// Why the newest read failed; the numbers are then from `read_at`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Who has one build of an app and how it does for them. Crashlytics counts
+/// installations of the app that opened it, not everyone who has it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct VersionUse {
+    pub version_name: String,
+    /// Android version code or iOS build number.
+    pub build: String,
+    /// Devices that opened it in the last 7 days.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub devices: Option<i64>,
+    /// The part of those devices it never crashed on, 0..1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crash_free: Option<f64>,
+    /// Its part of the devices that opened the app, for each of the store's
+    /// `days`, 0..1. A device that updated counts in both versions that day.
+    #[serde(default)]
+    pub shares: Vec<Option<f64>>,
+    /// The older version most devices had, over the days this one is out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compared: Option<VersionComparison>,
+    /// Crashes and ANRs first seen in it or back in it, most devices first,
+    /// up to 10. Absent for versions that are not among the 3 newest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_issues: Option<Vec<VersionIssue>>,
+}
+
+/// An older version over the same days, so both rates mean the same.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct VersionComparison {
+    pub version_name: String,
+    pub build: String,
+    pub devices: i64,
+    pub crash_free: f64,
+}
+
+/// A crash or ANR Crashlytics grouped.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct VersionIssue {
+    pub id: String,
+    /// `crash` or `anr`.
+    pub kind: String,
+    /// Usually the file or method it happened in.
+    pub title: String,
+    /// Usually the error.
+    pub subtitle: String,
+    /// Closed in Crashlytics before, and back in this version.
+    pub regressed: bool,
+    /// Devices it happened on in the last 7 days.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub devices: Option<i64>,
+    /// The issue in the Firebase console.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
 /// `PUT /v1/projects/{project_id}/stores/google-play`
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
@@ -8350,6 +8485,10 @@ pub struct Release {
     /// until the app has finished two reviews.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub typical_review_seconds: Option<i64>,
+    /// What testers did with the build, on TestFlight releases Oore
+    /// uploaded. Absent until Apple has numbers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub testflight_usage: Option<TestflightUsage>,
     /// Why the release is in its state, in the store's words where there
     /// are some: the reason of its latest history entry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -8364,6 +8503,19 @@ pub struct Release {
     pub auto_rollout: bool,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+/// TestFlight's counts for one build, over all the tester groups that have it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct TestflightUsage {
+    pub installs: i64,
+    pub invites: i64,
+    pub sessions: i64,
+    pub crashes: i64,
+    pub feedback: i64,
+    /// When Oore read the counts.
+    pub read_at: i64,
 }
 
 /// Whether Oore uploaded a release or found it in the store.
