@@ -29,6 +29,7 @@ jobs:
     timeout-minutes: 10
     outputs:
       commit: ${{ steps.source.outputs.commit }}
+      rust-checked: ${{ steps.rust-checks.outputs.already-ran }}
     steps:
       # The Linux release jobs run on our own runners. Fail here, before any
       # build starts, if one of them lacks a tool the later jobs call.
@@ -75,37 +76,46 @@ jobs:
           commit="$(bash trusted/tools/resolve-tag-commit.sh "$REQUESTED_RELEASE_TAG")"
           printf 'commit=%s\n' "$commit" >> "$GITHUB_OUTPUT"
 
+      # Alpha only moves through a pull request that passed "Required
+      # validation", which already ran the Rust checks on the same tree.
+      # An alpha tag on alpha skips the repeat. Stable, beta, and an alpha
+      # tag anywhere else run it.
+      - name: Decide whether the Rust checks already ran
+        id: rust-checks
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_COMMIT: ${{ steps.source.outputs.commit }}
+        run: |
+          set -euo pipefail
+          already_ran=false
+          if [[ "$RELEASE_TAG" == *-alpha.* ]]; then
+            # `behind` means that alpha contains the commit.
+            status="$(gh api "repos/$GITHUB_REPOSITORY/compare/alpha...$RELEASE_COMMIT" --jq .status)"
+            if [[ "$status" == identical || "$status" == behind ]]; then
+              already_ran=true
+              echo 'Alpha release: Required validation on the alpha pull request covered the Rust checks.'
+            fi
+          fi
+          echo "already-ran=$already_ran" >> "$GITHUB_OUTPUT"
+
   # Runs beside the Rust builds instead of before them. Nothing is signed or
   # published until it passes, because the release job needs it.
   acceptance:
     name: Hermetic release acceptance
     needs: source
-    runs-on: ${{ vars.RUNNER_MACOS || 'oore-mac' }}
+    # With the Rust checks done, only the version check is left. Keep it off
+    # the two Macs, which the Rust builds need at this moment.
+    runs-on: ${{ needs.source.outputs.rust-checked == 'true' && (vars.RUNNER_LINUX || 'oore-linux') || vars.RUNNER_MACOS || 'oore-mac' }}
     timeout-minutes: 60
+    env:
+      SKIP_RUST_ACCEPTANCE: ${{ needs.source.outputs.rust-checked }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
           ref: ${{ needs.source.outputs.commit }}
 
       - name: Validate release version
         run: bash tools/validate-release-tag.sh "$RELEASE_TAG"
-
-      # Alpha only moves through a pull request that passed "Required
-      # validation", which already ran these Rust checks on the same tree.
-      # An alpha tag on alpha skips the repeat. Stable, beta, and an alpha
-      # tag anywhere else run it.
-      - name: Decide whether the Rust checks already ran
-        env:
-          RELEASE_COMMIT: ${{ needs.source.outputs.commit }}
-        run: |
-          set -euo pipefail
-          skip=false
-          if [[ "$RELEASE_TAG" == *-alpha.* ]] && git merge-base --is-ancestor "$RELEASE_COMMIT" origin/alpha; then
-            skip=true
-            echo 'Alpha release: Required validation on the alpha pull request covered the Rust checks.'
-          fi
-          echo "SKIP_RUST_ACCEPTANCE=$skip" >> "$GITHUB_ENV"
 
       - name: Read pinned Rust toolchain
         id: rust-toolchain
