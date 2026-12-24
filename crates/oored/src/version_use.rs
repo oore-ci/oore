@@ -244,23 +244,29 @@ fn comparison(own: &VersionReport, same_days: &[VersionReport]) -> Option<Versio
 
 /// The crashes and ANRs that are new in a version. Google marks far too many
 /// as fresh, so an issue counts when the version is the first it was seen in.
-fn new_issues(version: &VersionReport, issues: Vec<IssueReport>) -> Vec<VersionIssue> {
+/// `returned` are the ones that were closed before and are back.
+fn new_issues(
+    version: &VersionReport,
+    issues: Vec<IssueReport>,
+    returned: Vec<IssueReport>,
+) -> Vec<VersionIssue> {
     let full = format!("{} ({})", version.name, version.build);
-    let mut new: Vec<VersionIssue> = issues
-        .into_iter()
-        .filter(|issue| {
-            issue.regressed
-                || issue
-                    .first_seen_version
-                    .as_ref()
-                    .is_some_and(|first| *first == version.name || *first == full)
-        })
+    let back: HashSet<String> = returned.iter().map(|issue| issue.id.clone()).collect();
+    let first_seen = issues.into_iter().filter(|issue| {
+        !back.contains(&issue.id)
+            && issue
+                .first_seen_version
+                .as_ref()
+                .is_some_and(|first| *first == version.name || *first == full)
+    });
+    let mut new: Vec<VersionIssue> = first_seen
+        .chain(returned)
         .map(|issue| VersionIssue {
+            regressed: back.contains(&issue.id),
             id: issue.id,
             kind: if issue.is_anr { "anr" } else { "crash" }.to_string(),
             title: issue.title,
             subtitle: issue.subtitle,
-            regressed: issue.regressed,
             devices: issue.users,
             url: issue.url,
         })
@@ -327,7 +333,11 @@ async fn read(
         };
         if at < NEWEST {
             let name = format!("{} ({})", version.name, version.build);
-            of.new_issues = Some(new_issues(version, crashlytics.issues(week, &name).await?));
+            let (issues, returned) = tokio::try_join!(
+                crashlytics.issues(week, &name, false),
+                crashlytics.issues(week, &name, true),
+            )?;
+            of.new_issues = Some(new_issues(version, issues, returned));
             // A version out for two days compares with two days of another.
             of.compared = match first_days.get(&key(version)).map(|day| midnight(*day)) {
                 None => None,
@@ -579,31 +589,32 @@ mod tests {
 
     #[test]
     fn only_issues_first_seen_or_back_in_the_version_are_new_to_it() {
-        let issue = |id: &str, first: &str, regressed: bool, users: i64| IssueReport {
+        let issue = |id: &str, first: &str, users: i64| IssueReport {
             id: id.into(),
             title: String::new(),
             subtitle: String::new(),
             is_anr: id == "anr",
             first_seen_version: Some(first.into()),
-            regressed,
             users: Some(users),
             url: None,
         };
         let new = new_issues(
             &version("2.4.0", "141", 1, 1.0),
             vec![
-                issue("few", "2.4.0", false, 3),
-                issue("old", "2.3.1", false, 900),
-                issue("back", "2.1.0", true, 5),
-                issue("anr", "2.4.0 (141)", false, 9),
-                issue("other build", "2.4.0 (139)", false, 9),
+                issue("few", "2.4.0", 3),
+                issue("old", "2.3.1", 900),
+                issue("back", "2.1.0", 5),
+                issue("anr", "2.4.0 (141)", 9),
+                issue("other build", "2.4.0 (139)", 9),
             ],
+            vec![issue("back", "2.1.0", 5)],
         );
         let found: Vec<_> = new
             .iter()
             .map(|each| (each.id.as_str(), each.kind.as_str()))
             .collect();
         assert_eq!(found, [("anr", "anr"), ("back", "crash"), ("few", "crash")]);
+        assert!(new.iter().all(|each| each.regressed == (each.id == "back")));
     }
 
     #[test]

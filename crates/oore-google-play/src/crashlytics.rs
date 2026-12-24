@@ -125,8 +125,6 @@ pub struct IssueReport {
     pub is_anr: bool,
     /// The version name it was first seen in.
     pub first_seen_version: Option<String>,
-    /// Closed before, and back.
-    pub regressed: bool,
     pub users: Option<i64>,
     pub url: Option<String>,
 }
@@ -260,18 +258,23 @@ impl<'a> Crashlytics<'a> {
     }
 
     /// The crashes and ANRs of a version, such as `2.4.0 (141)`, up to 100.
-    pub async fn issues(&self, span: Span, version: &str) -> CrashlyticsResult<Vec<IssueReport>> {
-        let report = self
-            .report(
-                "topIssues",
-                span,
-                &[
-                    ("filter.version.displayNames", version),
-                    ("filter.issue.errorTypes", "FATAL"),
-                    ("filter.issue.errorTypes", "ANR"),
-                ],
-            )
-            .await?;
+    /// `returned` asks only for those closed before and back, which
+    /// Crashlytics does not say on the issues themselves.
+    pub async fn issues(
+        &self,
+        span: Span,
+        version: &str,
+        returned: bool,
+    ) -> CrashlyticsResult<Vec<IssueReport>> {
+        let mut query = vec![
+            ("filter.version.displayNames", version),
+            ("filter.issue.errorTypes", "FATAL"),
+            ("filter.issue.errorTypes", "ANR"),
+        ];
+        if returned {
+            query.push(("filter.issue.signals", "SIGNAL_REGRESSED"));
+        }
+        let report = self.report("topIssues", span, &query).await?;
         Ok(parse_issues(&report))
     }
 }
@@ -334,11 +337,6 @@ fn parse_issues(report: &Value) -> Vec<IssueReport> {
         .iter()
         .filter_map(|group| {
             let issue = &group["issue"];
-            let regressed = issue["signals"].as_array().is_some_and(|signals| {
-                signals
-                    .iter()
-                    .any(|each| each["signal"] == "SIGNAL_REGRESSED")
-            });
             let of = metrics(group).into_iter().next().unwrap_or_default();
             Some(IssueReport {
                 id: issue["id"].as_str()?.to_string(),
@@ -346,7 +344,6 @@ fn parse_issues(report: &Value) -> Vec<IssueReport> {
                 subtitle: text(&issue["subtitle"]),
                 is_anr: issue["errorType"] == "ANR",
                 first_seen_version: issue["firstSeenVersion"].as_str().map(str::to_string),
-                regressed,
                 users: int64(&of.impacted_users_count),
                 url: issue["uri"].as_str().map(str::to_string),
             })
@@ -466,21 +463,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_issue_says_where_it_was_first_seen_and_whether_it_came_back() {
-        let (base, _) = answer(
+    async fn an_issue_says_where_it_was_first_seen() {
+        let (base, asked) = answer(
             "200 OK",
             json!({"groups": [
                 {"issue": {"id": "a", "title": "main.dart", "subtitle": "StateError",
                            "errorType": "FATAL", "firstSeenVersion": "2.4.0"},
                  "metrics": [{"impactedUsersCount": "9"}]},
-                {"issue": {"id": "b", "errorType": "ANR", "firstSeenVersion": "2.1.0",
-                           "signals": [{"signal": "SIGNAL_REGRESSED"}]}},
+                {"issue": {"id": "b", "errorType": "ANR", "firstSeenVersion": "2.1.0"}},
             ]}),
         )
         .await;
         let http = reqwest::Client::new();
         let issues = app(&http, &base)
-            .issues(span(), "2.4.0 (141)")
+            .issues(span(), "2.4.0 (141)", true)
             .await
             .unwrap();
         let found: Vec<_> = issues
@@ -488,7 +484,6 @@ mod tests {
             .map(|issue| {
                 (
                     issue.first_seen_version.as_deref(),
-                    issue.regressed,
                     issue.is_anr,
                     issue.users,
                 )
@@ -496,11 +491,9 @@ mod tests {
             .collect();
         assert_eq!(
             found,
-            [
-                (Some("2.4.0"), false, false, Some(9)),
-                (Some("2.1.0"), true, true, None),
-            ]
+            [(Some("2.4.0"), false, Some(9)), (Some("2.1.0"), true, None),]
         );
+        assert!(asked.await.unwrap().contains("signals=SIGNAL_REGRESSED"));
     }
 
     #[tokio::test]
