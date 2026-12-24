@@ -1,0 +1,15 @@
+name: Hosted Mac queue probe (temporary)
+on:
+  push:
+    branches: [claude/project-thread-jxitka]
+permissions: {}
+jobs:
+  wait:
+    strategy:
+      fail-fast: false
+      matrix:
+        label: [macos-latest, macos-14, macos-15, macos-26, macos-15-intel]
+    runs-on: ${{ matrix.label }}
+    timeout-minutes: 3
+    steps:
+      - run: sw_vers
