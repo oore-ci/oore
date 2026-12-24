@@ -94,3 +94,27 @@ jobs:
             done
           done
           rm -rf "$RUNNER_TEMP"/probe-* "$docs"
+  mac:
+    name: macOS release build, one job
+    needs: checks
+    if: always()
+    runs-on: oore-mac
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: 1.100.0
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - run: |
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/probe-mac" CARGO_TERM_COLOR=never
+          for ref in 15 16 17 18; do
+            git checkout -q "v0.1.54-alpha.$ref"
+            s=$(date +%s)
+            cargo build --release -p oored -p oore --locked --target aarch64-apple-darwin --target x86_64-apple-darwin 2>&1 | tail -1
+            echo "PROBE one job alpha.$ref $(( $(date +%s) - s ))s"
+          done
+          cd "$CARGO_TARGET_DIR"; shasum -a 256 */release/oore */release/oored
+          du -sh .; rm -rf "$CARGO_TARGET_DIR"
