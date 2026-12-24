@@ -575,7 +575,7 @@ macro_rules! release_columns {
         "p.name AS project_name, b.build_number AS build_number, \
          au.email AS approved_by_email, env.name AS environment_name, \
          asl.last_error AS store_error, asl.failing_since AS store_error_since, asl.store_status, \
-         asl.asc_app_id AS asc_app_id, \
+         asl.asc_app_id AS asc_app_id, asl.beta_usage_json, \
          (SELECT h.reason FROM release_history h WHERE h.release_id = r.id \
           ORDER BY h.at DESC, h.rowid DESC LIMIT 1) AS state_reason, \
          CASE WHEN r.state = 'in_review' THEN ( \
@@ -622,6 +622,7 @@ pub(crate) fn row_to_release(row: &SqliteRow) -> Result<Release, ReleaseError> {
     let track: String = row.get("track");
     let package_name: Option<String> = row.get("package_name");
     let asc_app_id: Option<String> = row.opt("asc_app_id");
+    let beta_usage: Option<String> = row.opt("beta_usage_json");
     let mut release = Release {
         id: row.get("id"),
         project_id: row.get("project_id"),
@@ -663,6 +664,7 @@ pub(crate) fn row_to_release(row: &SqliteRow) -> Result<Release, ReleaseError> {
         store_status: row.opt("store_status"),
         state_reason: row.opt("state_reason"),
         typical_review_seconds: row.opt("typical_review_seconds"),
+        testflight_usage: beta_usage.and_then(|raw| serde_json::from_str(&raw).ok()),
         auto_rollout: row.flag("auto_rollout"),
         created_at: row.get("created_at"),
         updated_at: row.get("updated_at"),
@@ -2968,6 +2970,7 @@ pub(crate) mod tests {
             origin: ReleaseOrigin::Oore,
             state_reason: None,
             typical_review_seconds: None,
+            testflight_usage: None,
             console_url: None,
             auto_rollout: true,
             created_at: 0,

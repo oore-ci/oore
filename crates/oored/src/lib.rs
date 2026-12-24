@@ -84,6 +84,7 @@ pub mod store_sync;
 pub mod store_vitals;
 pub mod test_results;
 pub mod testers;
+pub mod testflight_usage;
 pub mod token;
 pub mod users;
 pub mod util;

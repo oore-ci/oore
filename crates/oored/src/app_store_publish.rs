@@ -1831,6 +1831,7 @@ pub fn start_release_monitor(state: Arc<AppState>) {
         let client = app_store_http_client();
         loop {
             poll_releases(&state, &client).await;
+            crate::testflight_usage::refresh_due(&state, &client).await;
             tokio::time::sleep(MONITOR_INTERVAL).await;
         }
     });

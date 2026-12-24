@@ -10,6 +10,7 @@ use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 
 mod aab;
+pub mod crashlytics;
 
 pub use aab::{AabManifest, read_aab_manifest};
 

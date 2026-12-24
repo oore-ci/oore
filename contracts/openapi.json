@@ -29681,6 +29681,17 @@
             ],
             "description": "The store's own status for the release, such as App Store Connect's\n`WAITING_FOR_REVIEW` or `IN_REVIEW`, which the release state groups\ntogether. App Store releases only."
           },
+          "testflight_usage": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/TestflightUsage",
+                "description": "What testers did with the build, on TestFlight releases Oore\nuploaded. Absent until Apple has numbers."
+              }
+            ]
+          },
           "track": {
             "type": "string",
             "description": "Play track, or TestFlight group / `app_store`."
@@ -33367,6 +33378,45 @@
           "name": {
             "type": "string",
             "description": "1 to 80 characters, unique on the instance."
+          }
+        }
+      },
+      "TestflightUsage": {
+        "type": "object",
+        "description": "TestFlight's counts for one build, over all the tester groups that have it.",
+        "required": [
+          "installs",
+          "invites",
+          "sessions",
+          "crashes",
+          "feedback",
+          "read_at"
+        ],
+        "properties": {
+          "crashes": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "feedback": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "installs": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "invites": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "read_at": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When Oore read the counts."
+          },
+          "sessions": {
+            "type": "integer",
+            "format": "int64"
           }
         }
       },

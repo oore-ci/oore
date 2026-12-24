@@ -8350,6 +8350,10 @@ pub struct Release {
     /// until the app has finished two reviews.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub typical_review_seconds: Option<i64>,
+    /// What testers did with the build, on TestFlight releases Oore
+    /// uploaded. Absent until Apple has numbers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub testflight_usage: Option<TestflightUsage>,
     /// Why the release is in its state, in the store's words where there
     /// are some: the reason of its latest history entry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -8364,6 +8368,19 @@ pub struct Release {
     pub auto_rollout: bool,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+/// TestFlight's counts for one build, over all the tester groups that have it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct TestflightUsage {
+    pub installs: i64,
+    pub invites: i64,
+    pub sessions: i64,
+    pub crashes: i64,
+    pub feedback: i64,
+    /// When Oore read the counts.
+    pub read_at: i64,
 }
 
 /// Whether Oore uploaded a release or found it in the store.

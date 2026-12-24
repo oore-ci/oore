@@ -2,6 +2,7 @@
 //! hand it to TestFlight or an App Store version, submit it for review and
 //! drive Apple's phased release. Provisioning calls live in `apple_api`.
 
+use oore_contract::TestflightUsage;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -197,6 +198,31 @@ fn listed_versions(document: &Value) -> Vec<AscListedVersion> {
             })
         })
         .collect()
+}
+
+/// The counts of a `betaBuildUsages` document, added up over its periods.
+fn beta_usage(document: &Value, now: i64) -> Option<TestflightUsage> {
+    let periods: Vec<&Value> = document["data"]
+        .as_array()?
+        .iter()
+        .filter_map(|metric| metric["dataPoints"].as_array())
+        .flatten()
+        .map(|point| &point["values"])
+        .collect();
+    let total = |name: &str| {
+        periods
+            .iter()
+            .filter_map(|values| values[name].as_i64())
+            .sum()
+    };
+    (!periods.is_empty()).then(|| TestflightUsage {
+        installs: total("installCount"),
+        invites: total("inviteCount"),
+        sessions: total("sessionCount"),
+        crashes: total("crashCount"),
+        feedback: total("feedbackCount"),
+        read_at: now,
+    })
 }
 
 /// Age rating questions with no answer, in words. Overrides, the Korea
@@ -398,6 +424,22 @@ impl<'a> AppStoreConnect<'a> {
                 "Power and performance metrics returned an invalid response: {error}"
             ))
         })
+    }
+
+    /// What TestFlight counts for a build, or `None` while it has nothing.
+    pub async fn beta_build_usage(
+        &self,
+        build_id: &str,
+        now: i64,
+    ) -> AscResult<Option<TestflightUsage>> {
+        let document: Value = self
+            .get(
+                "TestFlight usage",
+                &format!("/v1/builds/{build_id}/metrics/betaBuildUsages"),
+                &[],
+            )
+            .await?;
+        Ok(beta_usage(&document, now))
     }
 
     /// Finds the build uploaded for `version` (CFBundleShortVersionString) and
@@ -1424,6 +1466,31 @@ mod tests {
             BuildProcessing::Processing
         );
         assert_eq!(parse_processing(None), BuildProcessing::Processing);
+    }
+
+    #[test]
+    fn beta_usage_adds_up_periods_and_is_absent_without_any() {
+        let point = |installs: i64, crashes: i64| {
+            json!({"start": "2026-10-05", "end": "2026-12-05", "values": {
+                "installCount": installs, "crashCount": crashes, "sessionCount": 10,
+                "inviteCount": 4, "feedbackCount": 1
+            }})
+        };
+        let document =
+            |points: Value| json!({"data": [{"type": "betaBuildUsages", "dataPoints": points}]});
+        assert_eq!(
+            beta_usage(&document(json!([point(2, 0), point(3, 1)])), 7),
+            Some(TestflightUsage {
+                installs: 5,
+                invites: 8,
+                sessions: 20,
+                crashes: 1,
+                feedback: 2,
+                read_at: 7,
+            })
+        );
+        assert_eq!(beta_usage(&document(json!([])), 7), None);
+        assert_eq!(beta_usage(&json!({"data": []}), 7), None);
     }
 
     #[test]
