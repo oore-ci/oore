@@ -19,6 +19,7 @@ use serde::Deserialize;
 use sqlx::Row;
 
 use crate::AppState;
+use crate::app_icon::RepositoryFile;
 use crate::crypto;
 use crate::extractors::AuthUser;
 use crate::project_rbac::ProjectPermission;
@@ -38,7 +39,7 @@ pub struct DiscoverRepositoryWorkflowsQuery {
 }
 
 pub(crate) struct ProjectSource {
-    repository_id: String,
+    pub(crate) repository_id: String,
     pub(crate) provider: ScmProvider,
     integration_id: String,
     installation_external_id: String,
@@ -456,17 +457,24 @@ async fn github_get(
     raw: bool,
 ) -> Result<reqwest::Response, ApiFailure> {
     let url = github_contents_url(&source.full_name, path, reference);
+    let accept = if raw {
+        "application/vnd.github.raw+json"
+    } else {
+        "application/vnd.github+json"
+    };
+    github_request(client, token, url, accept).await
+}
+
+async fn github_request(
+    client: &reqwest::Client,
+    token: &str,
+    url: url::Url,
+    accept: &str,
+) -> Result<reqwest::Response, ApiFailure> {
     client
         .get(url)
         .header("Authorization", format!("Bearer {token}"))
-        .header(
-            "Accept",
-            if raw {
-                "application/vnd.github.raw+json"
-            } else {
-                "application/vnd.github+json"
-            },
-        )
+        .header("Accept", accept)
         .header("X-GitHub-Api-Version", "2022-11-28")
         .header("User-Agent", "oore-ci")
         .send()
@@ -858,7 +866,8 @@ pub(crate) fn config_path_candidates(config_path: &str) -> Vec<String> {
     }
 }
 
-/// Read one repository file at `reference`. `Ok(None)` when it does not exist.
+/// Read one repository text file at `reference`. `Ok(None)` when it does not
+/// exist.
 async fn read_repository_file(
     pool: &sqlx::SqlitePool,
     encryption_key: &[u8],
@@ -866,6 +875,33 @@ async fn read_repository_file(
     path: &str,
     reference: &str,
 ) -> Result<Option<String>, ApiFailure> {
+    let body = read_repository_bytes(
+        pool,
+        encryption_key,
+        source,
+        path,
+        reference,
+        MAX_WORKFLOW_BYTES,
+    )
+    .await?;
+    body.map(String::from_utf8).transpose().map_err(|_| {
+        bad_gateway(
+            "invalid_workflow_encoding",
+            format!("{path} must be UTF-8 text"),
+        )
+    })
+}
+
+/// Read one repository file of at most `max_bytes` at `reference`. `Ok(None)`
+/// when it does not exist.
+pub(crate) async fn read_repository_bytes(
+    pool: &sqlx::SqlitePool,
+    encryption_key: &[u8],
+    source: &ProjectSource,
+    path: &str,
+    reference: &str,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, ApiFailure> {
     let body = match source.provider {
         ScmProvider::Github => {
             let client = source_client()?;
@@ -884,7 +920,7 @@ async fn read_repository_file(
             if !response.status().is_success() {
                 return Err(provider_error("GitHub", response.status()));
             }
-            response_bytes(response, MAX_WORKFLOW_BYTES).await?
+            response_bytes(response, max_bytes).await?
         }
         ScmProvider::Gitlab => {
             let token = gitlab_token(pool, encryption_key, source).await?;
@@ -907,7 +943,7 @@ async fn read_repository_file(
             if !response.status().is_success() {
                 return Err(provider_error("GitLab", response.status()));
             }
-            response_bytes(response, MAX_WORKFLOW_BYTES).await?
+            response_bytes(response, max_bytes).await?
         }
         ScmProvider::LocalGit => {
             let repo_path = source.local_path.clone().unwrap_or_default();
@@ -915,7 +951,7 @@ async fn read_repository_file(
             let body = tokio::task::spawn_blocking(move || {
                 let mut cat = Command::new("git");
                 cat.args(["-C", repo_path.as_str(), "cat-file", "blob", &object]);
-                read_limited_stdout(cat, MAX_WORKFLOW_BYTES)
+                read_limited_stdout(cat, max_bytes)
             })
             .await
             .map_err(log_internal_err(
@@ -926,7 +962,7 @@ async fn read_repository_file(
                 api_err(
                     StatusCode::PAYLOAD_TOO_LARGE,
                     "workflow_too_large",
-                    format!("{path} exceeds the {MAX_WORKFLOW_BYTES} byte limit"),
+                    format!("{path} exceeds the {max_bytes} byte limit"),
                 )
             })?;
             match body {
@@ -935,12 +971,249 @@ async fn read_repository_file(
             }
         }
     };
-    String::from_utf8(body).map(Some).map_err(|_| {
-        bad_gateway(
-            "invalid_workflow_encoding",
-            format!("{path} must be UTF-8 text"),
+    Ok(Some(body))
+}
+
+/// The most a provider's list of a repository's files may weigh.
+const MAX_TREE_BYTES: usize = 24 * 1024 * 1024;
+/// GitLab lists 100 files a time, so a large repository is read in part: the
+/// platform folders first, then this many pages of the rest.
+const MAX_TREE_PAGES: usize = 20;
+
+/// The files of a repository at commit `sha`. GitHub and GitLab cut the list
+/// of a very large repository short.
+pub(crate) async fn list_repository_files(
+    pool: &sqlx::SqlitePool,
+    encryption_key: &[u8],
+    source: &ProjectSource,
+    sha: &str,
+) -> Result<Vec<RepositoryFile>, ApiFailure> {
+    match source.provider {
+        ScmProvider::Github => {
+            #[derive(Deserialize)]
+            struct Tree {
+                tree: Vec<Entry>,
+            }
+            #[derive(Deserialize)]
+            struct Entry {
+                path: String,
+                sha: String,
+                #[serde(rename = "type")]
+                kind: String,
+            }
+            let client = source_client()?;
+            let token = crate::integrations::github::load_installation_access_token(
+                client,
+                pool,
+                encryption_key,
+                &source.integration_id,
+                &source.installation_external_id,
+            )
+            .await?;
+            let mut url = url::Url::parse("https://api.github.com").expect("static GitHub API URL");
+            url.path_segments_mut()
+                .expect("GitHub API URL supports path segments")
+                .extend(["repos"])
+                .extend(source.full_name.split('/'))
+                .extend(["git", "trees", sha]);
+            url.query_pairs_mut().append_pair("recursive", "1");
+            let response =
+                github_request(client, &token, url, "application/vnd.github+json").await?;
+            if !response.status().is_success() {
+                return Err(provider_error("GitHub", response.status()));
+            }
+            let body = response_bytes(response, MAX_TREE_BYTES).await?;
+            let tree = serde_json::from_slice::<Tree>(&body).map_err(log_bad_gateway(
+                "source_parse_error",
+                "Failed to parse the GitHub repository tree",
+            ))?;
+            Ok(tree
+                .tree
+                .into_iter()
+                .filter(|entry| entry.kind == "blob")
+                .map(|entry| RepositoryFile {
+                    path: entry.path,
+                    blob: entry.sha,
+                })
+                .collect())
+        }
+        ScmProvider::Gitlab => {
+            let token = gitlab_token(pool, encryption_key, source).await?;
+            let mut files = Vec::new();
+            for folder in ["ios", "android", "macos", ""] {
+                gitlab_folder_files(source, &token, sha, folder, &mut files).await?;
+            }
+            files.sort_by(|a, b| a.path.cmp(&b.path));
+            files.dedup();
+            Ok(files)
+        }
+        ScmProvider::LocalGit => {
+            let repo_path = source.local_path.clone().unwrap_or_default();
+            let sha = sha.to_string();
+            let output = tokio::task::spawn_blocking(move || {
+                let mut tree = Command::new("git");
+                tree.args(["-C", repo_path.as_str(), "ls-tree", "-r", "-z", &sha]);
+                read_limited_stdout(tree, MAX_TREE_BYTES)
+            })
+            .await
+            .map_err(log_internal_err(
+                "git_error",
+                "Failed to inspect the local repository",
+            ))?
+            .map_err(log_internal_err(
+                "git_error",
+                "Failed to inspect the local repository",
+            ))?
+            .ok_or_else(|| internal_err("git_error", "Failed to inspect the local repository"))?;
+            Ok(git_tree_files(&output))
+        }
+    }
+}
+
+/// Files in `git ls-tree -r -z` output: `mode type blob<TAB>path<NUL>`.
+fn git_tree_files(output: &[u8]) -> Vec<RepositoryFile> {
+    String::from_utf8_lossy(output)
+        .split('\0')
+        .filter_map(|line| {
+            let (about, path) = line.split_once('\t')?;
+            let mut about = about.split(' ').skip(1);
+            (about.next()? == "blob").then_some(())?;
+            Some(RepositoryFile {
+                path: path.to_string(),
+                blob: about.next()?.to_string(),
+            })
+        })
+        .collect()
+}
+
+/// Adds the files below `folder`, up to [`MAX_TREE_PAGES`] pages of them. A
+/// folder that is not there adds none.
+async fn gitlab_folder_files(
+    source: &ProjectSource,
+    token: &str,
+    sha: &str,
+    folder: &str,
+    files: &mut Vec<RepositoryFile>,
+) -> Result<(), ApiFailure> {
+    #[derive(Deserialize)]
+    struct Entry {
+        id: String,
+        path: String,
+        #[serde(rename = "type")]
+        kind: String,
+    }
+    for page in 1..=MAX_TREE_PAGES {
+        let mut url = gitlab_api_url(
+            &source.host_url,
+            &[
+                "projects",
+                &source.repository_external_id,
+                "repository",
+                "tree",
+            ],
+        )?;
+        url.query_pairs_mut()
+            .append_pair("path", folder)
+            .append_pair("ref", sha)
+            .append_pair("recursive", "true")
+            .append_pair("per_page", "100")
+            .append_pair("page", &page.to_string());
+        let response = gitlab_request(source_client()?, source, token, url).await?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(());
+        }
+        if !response.status().is_success() {
+            return Err(provider_error("GitLab", response.status()));
+        }
+        let more = response
+            .headers()
+            .get("x-next-page")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| !value.is_empty());
+        let body = response_bytes(response, MAX_DIRECTORY_RESPONSE_BYTES).await?;
+        let entries = serde_json::from_slice::<Vec<Entry>>(&body).map_err(log_bad_gateway(
+            "source_parse_error",
+            "Failed to parse the GitLab repository tree",
+        ))?;
+        files.extend(
+            entries
+                .into_iter()
+                .filter(|entry| entry.kind == "blob")
+                .map(|entry| RepositoryFile {
+                    path: entry.path,
+                    blob: entry.id,
+                }),
+        );
+        if !more {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// The repository's own picture, or its owner's, as the provider gives it.
+/// `Ok(None)` when it has none.
+pub(crate) async fn read_repository_picture(
+    pool: &sqlx::SqlitePool,
+    encryption_key: &[u8],
+    source: &ProjectSource,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, ApiFailure> {
+    let address: Option<String> =
+        sqlx::query_scalar("SELECT avatar_url FROM integration_repositories WHERE id = ?1")
+            .bind(&source.repository_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(map_store_error("Failed to load the repository picture"))?
+            .flatten();
+    let Some(address) = address.filter(|address| !address.trim().is_empty()) else {
+        return Ok(None);
+    };
+    match source.provider {
+        ScmProvider::Github => {
+            let Some(url) = github_picture_url(&address) else {
+                return Ok(None);
+            };
+            let response = source_client()?
+                .get(url)
+                .header("User-Agent", "oore-ci")
+                .send()
+                .await
+                .map_err(log_bad_gateway(
+                    "source_api_error",
+                    "Failed to communicate with GitHub",
+                ))?;
+            if response.status() == StatusCode::NOT_FOUND {
+                return Ok(None);
+            }
+            if !response.status().is_success() {
+                return Err(provider_error("GitHub", response.status()));
+            }
+            response_bytes(response, max_bytes).await.map(Some)
+        }
+        ScmProvider::Gitlab => crate::integrations::gitlab::fetch_repository_avatar(
+            pool,
+            encryption_key,
+            &source.integration_id,
+            &source.host_url,
+            &source.auth_mode,
+            &source.repository_external_id,
+            &address,
         )
-    })
+        .await
+        .map(|(_, bytes)| Some(bytes)),
+        ScmProvider::LocalGit => Ok(None),
+    }
+}
+
+/// Only GitHub's own picture host is asked, whatever the stored address says.
+fn github_picture_url(address: &str) -> Option<url::Url> {
+    let mut url = url::Url::parse(address).ok()?;
+    if url.scheme() != "https" || url.host_str() != Some("avatars.githubusercontent.com") {
+        return None;
+    }
+    url.query_pairs_mut().append_pair("s", "192");
+    Some(url)
 }
 
 /// A pipeline's repository file as the runner would find it at `reference`.
@@ -1192,6 +1465,29 @@ pub async fn detect_project_app(
         platforms,
         config_files,
     }))
+}
+
+#[cfg(test)]
+mod file_tests {
+    use super::{git_tree_files, github_picture_url};
+
+    #[test]
+    fn a_git_tree_lists_files_and_not_submodules() {
+        let files = git_tree_files(
+            b"100644 blob aa11\tios/My App/icon.png\x00160000 commit bb22\tlib/sub\x00",
+        );
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "ios/My App/icon.png");
+        assert_eq!(files[0].blob, "aa11");
+    }
+
+    #[test]
+    fn pictures_come_from_github_only() {
+        let url = github_picture_url("https://avatars.githubusercontent.com/u/9919?v=4").unwrap();
+        assert_eq!(url.query(), Some("v=4&s=192"));
+        assert!(github_picture_url("http://avatars.githubusercontent.com/u/1").is_none());
+        assert!(github_picture_url("https://169.254.169.254/latest").is_none());
+    }
 }
 
 #[cfg(test)]

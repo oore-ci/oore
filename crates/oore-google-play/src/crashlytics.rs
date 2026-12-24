@@ -1,0 +1,545 @@
+//! Reads what Crashlytics counts for each version of an app.
+//!
+//! Google marks this API as alpha: every number is optional here, and counts
+//! of users and sessions are approximate. A user is one installation of the
+//! app, so an app reinstalled on a device counts again.
+
+use std::collections::BTreeMap;
+
+use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
+use serde::Deserialize;
+use serde_json::Value;
+
+use crate::{google_error_message, int64};
+
+const BASE: &str = "https://firebasecrashlytics.googleapis.com/v1alpha";
+pub const CRASHLYTICS_SCOPE: &str = "https://www.googleapis.com/auth/cloud-platform";
+/// The most groups Crashlytics answers with at once.
+const PAGE: &str = "100";
+const BY_DAY: (&str, &str) = ("granularity", "TIME_GRANULARITY_DAY");
+
+/// Why Crashlytics did not answer, so whoever connects it knows what to do.
+#[derive(Debug)]
+pub enum CrashlyticsError {
+    /// The API is not switched on in the app's Google Cloud project.
+    ApiOff { project: String },
+    /// The service account may not read the app.
+    NotAllowed(String),
+    /// Firebase has no app with this ID.
+    NoSuchApp,
+    /// The text is no Firebase app ID.
+    InvalidAppId,
+    /// Google refused the request for another reason.
+    Refused(String),
+    /// Google could not be reached or was busy; a later read may work.
+    Unavailable(String),
+}
+
+impl CrashlyticsError {
+    /// Whether the same request may work later without a change.
+    pub fn is_transient(&self) -> bool {
+        matches!(self, Self::Unavailable(_))
+    }
+}
+
+impl std::error::Error for CrashlyticsError {}
+
+impl std::fmt::Display for CrashlyticsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ApiOff { project } => write!(
+                f,
+                "The Firebase Crashlytics API is off in this Firebase project. Turn it on at \
+                 https://console.cloud.google.com/apis/library/firebasecrashlytics.googleapis.com?project={project} \
+                 and try again a few minutes later"
+            ),
+            Self::NotAllowed(reason) => write!(
+                f,
+                "The service account may not read Crashlytics. Give it the Firebase Crashlytics \
+                 Viewer role in the app's Firebase project. Google says: {reason}"
+            ),
+            Self::NoSuchApp => f.write_str("Firebase has no app with this ID"),
+            Self::InvalidAppId => f.write_str(
+                "This is not a Firebase app ID, such as 1:1234567890:android:321abc456def7890",
+            ),
+            Self::Refused(reason) => write!(f, "Crashlytics refused the request: {reason}"),
+            Self::Unavailable(reason) => write!(f, "Crashlytics did not answer: {reason}"),
+        }
+    }
+}
+
+pub type CrashlyticsResult<T> = Result<T, CrashlyticsError>;
+
+/// The parts of a Firebase app ID, `1:<project number>:<platform>:<hash>`.
+fn parse_app_id(app_id: &str) -> Option<(&str, &str)> {
+    let mut parts = app_id.split(':');
+    let (_, project, platform, hash) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    let known = digits(project)
+        && matches!(platform, "android" | "ios")
+        && !hash.is_empty()
+        && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        && parts.next().is_none();
+    known.then_some((project, platform))
+}
+
+/// `android` or `ios` for a Firebase app ID, `None` for any other text.
+pub fn app_platform(app_id: &str) -> Option<&str> {
+    parse_app_id(app_id).map(|(_, platform)| platform)
+}
+
+/// A time to count over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Span {
+    pub start: DateTime<Utc>,
+    pub end: DateTime<Utc>,
+}
+
+/// A version of the app and how it did over the asked time.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VersionReport {
+    /// Version name, such as `2.4.0`.
+    pub name: String,
+    /// Android version code or iOS build number.
+    pub build: String,
+    pub users: Option<i64>,
+    pub sessions: Option<i64>,
+    /// 0..1.
+    pub crash_free_users: Option<f64>,
+}
+
+/// A version's users on each day, in UTC.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VersionDays {
+    pub name: String,
+    pub build: String,
+    pub users: BTreeMap<NaiveDate, i64>,
+}
+
+/// A crash or ANR of a version.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IssueReport {
+    pub id: String,
+    pub title: String,
+    pub subtitle: String,
+    pub is_anr: bool,
+    /// The version name it was first seen in.
+    pub first_seen_version: Option<String>,
+    pub users: Option<i64>,
+    pub url: Option<String>,
+}
+
+/// One Firebase app.
+pub struct Crashlytics<'a> {
+    http: &'a reqwest::Client,
+    token: &'a str,
+    app_id: &'a str,
+    base: &'a str,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct Metrics {
+    start_time: Option<DateTime<Utc>>,
+    end_time: Option<DateTime<Utc>>,
+    total_users_count: Value,
+    total_sessions_count: Value,
+    impacted_users_count: Value,
+    crash_free_users_percentage: Option<f64>,
+}
+
+/// One entry for the whole time, or one for each day.
+fn metrics(group: &Value) -> Vec<Metrics> {
+    group["metrics"].as_array().map_or_default(|all| {
+        all.iter()
+            .filter_map(|each| serde_json::from_value(each.clone()).ok())
+            .collect()
+    })
+}
+
+fn groups(report: &Value) -> &[Value] {
+    report["groups"].as_array().map_or(&[], Vec::as_slice)
+}
+
+fn text(value: &Value) -> String {
+    value.as_str().unwrap_or_default().to_string()
+}
+
+fn refusal(status: reqwest::StatusCode, body: &str, project: &str) -> CrashlyticsError {
+    let reason = google_error_message(body);
+    let api_off = body.contains("SERVICE_DISABLED") || reason.contains("has not been used");
+    match status.as_u16() {
+        403 if api_off => CrashlyticsError::ApiOff {
+            project: project.to_string(),
+        },
+        401 | 403 => CrashlyticsError::NotAllowed(reason),
+        404 => CrashlyticsError::NoSuchApp,
+        408 | 429 | 500..=599 => CrashlyticsError::Unavailable(format!("{status}: {reason}")),
+        _ => CrashlyticsError::Refused(reason),
+    }
+}
+
+impl<'a> Crashlytics<'a> {
+    pub fn new(http: &'a reqwest::Client, token: &'a str, app_id: &'a str) -> Self {
+        Self {
+            http,
+            token,
+            app_id,
+            base: BASE,
+        }
+    }
+
+    async fn report(
+        &self,
+        name: &str,
+        span: Span,
+        query: &[(&str, &str)],
+    ) -> CrashlyticsResult<Value> {
+        let (project, _) = parse_app_id(self.app_id).ok_or(CrashlyticsError::InvalidAppId)?;
+        let unavailable =
+            |error: reqwest::Error| CrashlyticsError::Unavailable(error.without_url().to_string());
+        let time = |at: DateTime<Utc>| at.to_rfc3339_opts(SecondsFormat::Secs, true);
+        let response = self
+            .http
+            .get(format!(
+                "{}/projects/{project}/apps/{}/reports/{name}",
+                self.base, self.app_id
+            ))
+            // Google refuses a start without an end.
+            .query(&[
+                ("pageSize", PAGE),
+                ("filter.interval.startTime", &time(span.start)),
+                ("filter.interval.endTime", &time(span.end)),
+            ])
+            .query(query)
+            .bearer_auth(self.token)
+            .send()
+            .await
+            .map_err(unavailable)?;
+        let status = response.status();
+        let body = response.text().await.map_err(unavailable)?;
+        if !status.is_success() {
+            return Err(refusal(status, &body, project));
+        }
+        serde_json::from_str(&body)
+            .map_err(|error| CrashlyticsError::Refused(format!("unexpected answer: {error}")))
+    }
+
+    /// The up to 20 newest versions people use. Test builds are left out: on
+    /// Android these are the versions on the production track, else the ones
+    /// with at least 500 users or 1% of them in the last 2 days. Crash-free
+    /// rates of two versions compare only over the same time.
+    pub async fn versions(&self, span: Span) -> CrashlyticsResult<Vec<VersionReport>> {
+        let report = self.report("releaseVersions", span, &[]).await?;
+        Ok(parse_versions(&report))
+    }
+
+    /// Every version with crashes or users, test builds too, up to 100 with
+    /// the most events first.
+    pub async fn all_versions(&self, span: Span) -> CrashlyticsResult<Vec<VersionReport>> {
+        let report = self.report("topVersions", span, &[]).await?;
+        Ok(parse_versions(&report))
+    }
+
+    /// The users of the same versions, a day at a time.
+    pub async fn version_days(&self, span: Span) -> CrashlyticsResult<Vec<VersionDays>> {
+        let report = self.report("releaseVersions", span, &[BY_DAY]).await?;
+        Ok(parse_version_days(&report))
+    }
+
+    /// The users of the whole app, a day at a time. Someone who updates
+    /// counts in both versions that day, so versions add up to more.
+    pub async fn app_days(&self, span: Span) -> CrashlyticsResult<BTreeMap<NaiveDate, i64>> {
+        let report = self.report("appSummary", span, &[BY_DAY]).await?;
+        Ok(groups(&report)
+            .first()
+            .map(users_by_day)
+            .unwrap_or_default())
+    }
+
+    /// The crashes and ANRs of a version, such as `2.4.0 (141)`, up to 100.
+    /// `returned` asks only for those closed before and back, which
+    /// Crashlytics does not say on the issues themselves.
+    pub async fn issues(
+        &self,
+        span: Span,
+        version: &str,
+        returned: bool,
+    ) -> CrashlyticsResult<Vec<IssueReport>> {
+        let mut query = vec![
+            ("filter.version.displayNames", version),
+            ("filter.issue.errorTypes", "FATAL"),
+            ("filter.issue.errorTypes", "ANR"),
+        ];
+        if returned {
+            query.push(("filter.issue.signals", "SIGNAL_REGRESSED"));
+        }
+        let report = self.report("topIssues", span, &query).await?;
+        Ok(parse_issues(&report))
+    }
+}
+
+fn version_of(group: &Value) -> Option<(String, String)> {
+    let version = &group["version"];
+    Some((
+        version["displayVersion"].as_str()?.to_string(),
+        version["buildVersion"].as_str()?.to_string(),
+    ))
+}
+
+fn parse_versions(report: &Value) -> Vec<VersionReport> {
+    groups(report)
+        .iter()
+        .filter_map(|group| {
+            let (name, build) = version_of(group)?;
+            let of = metrics(group).into_iter().next().unwrap_or_default();
+            Some(VersionReport {
+                name,
+                build,
+                users: int64(&of.total_users_count),
+                sessions: int64(&of.total_sessions_count),
+                crash_free_users: of.crash_free_users_percentage.map(|part| part / 100.0),
+            })
+        })
+        .collect()
+}
+
+/// Answers by day start with an entry for the whole time, which is no day.
+fn users_by_day(group: &Value) -> BTreeMap<NaiveDate, i64> {
+    metrics(group)
+        .into_iter()
+        .filter_map(|of| {
+            let start = of.start_time?;
+            if of.end_time? - start > chrono::Duration::days(1) {
+                return None;
+            }
+            Some((start.date_naive(), int64(&of.total_users_count)?))
+        })
+        .collect()
+}
+
+fn parse_version_days(report: &Value) -> Vec<VersionDays> {
+    groups(report)
+        .iter()
+        .filter_map(|group| {
+            let (name, build) = version_of(group)?;
+            Some(VersionDays {
+                name,
+                build,
+                users: users_by_day(group),
+            })
+        })
+        .collect()
+}
+
+fn parse_issues(report: &Value) -> Vec<IssueReport> {
+    groups(report)
+        .iter()
+        .filter_map(|group| {
+            let issue = &group["issue"];
+            let of = metrics(group).into_iter().next().unwrap_or_default();
+            Some(IssueReport {
+                id: issue["id"].as_str()?.to_string(),
+                title: text(&issue["title"]),
+                subtitle: text(&issue["subtitle"]),
+                is_anr: issue["errorType"] == "ANR",
+                first_seen_version: issue["firstSeenVersion"].as_str().map(str::to_string),
+                users: int64(&of.impacted_users_count),
+                url: issue["uri"].as_str().map(str::to_string),
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Answers one request with `body` and gives back its request line.
+    async fn answer(status: &str, body: Value) -> (String, tokio::task::JoinHandle<String>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let reply = format!(
+            "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.to_string().len()
+        );
+        let asked = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buffer = vec![0; 8192];
+            let read = socket.read(&mut buffer).await.unwrap();
+            socket.write_all(reply.as_bytes()).await.unwrap();
+            String::from_utf8_lossy(&buffer[..read])
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .to_string()
+        });
+        (base, asked)
+    }
+
+    fn app<'a>(http: &'a reqwest::Client, base: &'a str) -> Crashlytics<'a> {
+        Crashlytics {
+            http,
+            token: "token",
+            app_id: "1:42:android:abc",
+            base,
+        }
+    }
+
+    fn span() -> Span {
+        Span {
+            start: "2026-12-22T00:00:00Z".parse().unwrap(),
+            end: "2026-12-24T11:00:00Z".parse().unwrap(),
+        }
+    }
+
+    #[tokio::test]
+    async fn versions_carry_their_exact_build_and_missing_numbers_stay_missing() {
+        let (base, asked) = answer(
+            "200 OK",
+            json!({"groups": [
+                {"version": {"displayVersion": "2.4.0", "buildVersion": "141"},
+                 "metrics": [{"totalUsersCount": "1780", "totalSessionsCount": "5210",
+                              "crashFreeUsersPercentage": 99.5}]},
+                {"version": {"displayVersion": "2.5.0", "buildVersion": "145"}},
+                {"device": {"displayName": "Pixel"}}
+            ]}),
+        )
+        .await;
+        let http = reqwest::Client::new();
+        let versions = app(&http, &base).versions(span()).await.unwrap();
+        let version = |name: &str, build: &str| VersionReport {
+            name: name.into(),
+            build: build.into(),
+            users: None,
+            sessions: None,
+            crash_free_users: None,
+        };
+        assert_eq!(
+            versions,
+            [
+                VersionReport {
+                    users: Some(1780),
+                    sessions: Some(5210),
+                    crash_free_users: Some(0.995),
+                    ..version("2.4.0", "141")
+                },
+                version("2.5.0", "145"),
+            ]
+        );
+        let asked = asked.await.unwrap();
+        assert!(
+            asked.starts_with("GET /projects/42/apps/1:42:android:abc/reports/releaseVersions?"),
+            "{asked}"
+        );
+        assert!(asked.contains("interval.startTime") && asked.contains("interval.endTime"));
+    }
+
+    #[tokio::test]
+    async fn the_entry_for_the_whole_time_is_no_day() {
+        let entry = |start: &str, end: &str, users: Value| json!({"startTime": start, "endTime": end, "totalUsersCount": users});
+        let (base, _) = answer(
+            "200 OK",
+            json!({"groups": [{
+                "version": {"displayVersion": "2.4.0", "buildVersion": "141"},
+                "metrics": [
+                    entry("2026-12-22T00:00:00Z", "2026-12-24T11:00:00Z", json!("900")),
+                    entry("2026-12-22T00:00:00Z", "2026-12-23T00:00:00Z", json!("300")),
+                    entry("2026-12-23T00:00:00Z", "2026-12-24T00:00:00Z", Value::Null),
+                    entry("2026-12-24T00:00:00Z", "2026-12-24T11:00:00Z", json!("700")),
+                ]
+            }]}),
+        )
+        .await;
+        let http = reqwest::Client::new();
+        let versions = app(&http, &base).version_days(span()).await.unwrap();
+        let day = |text: &str| text.parse::<NaiveDate>().unwrap();
+        assert_eq!(
+            versions[0].users,
+            BTreeMap::from([(day("2026-12-22"), 300), (day("2026-12-24"), 700)])
+        );
+    }
+
+    #[tokio::test]
+    async fn an_issue_says_where_it_was_first_seen() {
+        let (base, asked) = answer(
+            "200 OK",
+            json!({"groups": [
+                {"issue": {"id": "a", "title": "main.dart", "subtitle": "StateError",
+                           "errorType": "FATAL", "firstSeenVersion": "2.4.0"},
+                 "metrics": [{"impactedUsersCount": "9"}]},
+                {"issue": {"id": "b", "errorType": "ANR", "firstSeenVersion": "2.1.0"}},
+            ]}),
+        )
+        .await;
+        let http = reqwest::Client::new();
+        let issues = app(&http, &base)
+            .issues(span(), "2.4.0 (141)", true)
+            .await
+            .unwrap();
+        let found: Vec<_> = issues
+            .iter()
+            .map(|issue| {
+                (
+                    issue.first_seen_version.as_deref(),
+                    issue.is_anr,
+                    issue.users,
+                )
+            })
+            .collect();
+        assert_eq!(
+            found,
+            [(Some("2.4.0"), false, Some(9)), (Some("2.1.0"), true, None),]
+        );
+        assert!(asked.await.unwrap().contains("signals=SIGNAL_REGRESSED"));
+    }
+
+    #[tokio::test]
+    async fn a_refusal_says_what_to_do() {
+        let cases = [
+            (
+                "403 Forbidden",
+                "Firebase Crashlytics API has not been used in project 42 before or it is disabled.",
+                "Turn it on at https://console.cloud.google.com/apis/library/firebasecrashlytics.googleapis.com?project=42",
+            ),
+            (
+                "403 Forbidden",
+                "The caller does not have permission",
+                "Firebase Crashlytics Viewer role",
+            ),
+            (
+                "404 Not Found",
+                "Requested entity was not found.",
+                "no app with this ID",
+            ),
+        ];
+        for (status, reason, expected) in cases {
+            let (base, _) = answer(status, json!({"error": {"message": reason}})).await;
+            let http = reqwest::Client::new();
+            let error = app(&http, &base).versions(span()).await.unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+            assert!(!error.is_transient());
+        }
+        let (base, _) = answer("503 Service Unavailable", json!({})).await;
+        let http = reqwest::Client::new();
+        let error = app(&http, &base).versions(span()).await.unwrap_err();
+        assert!(error.is_transient());
+    }
+
+    #[test]
+    fn only_firebase_mobile_app_ids_name_a_platform() {
+        assert_eq!(app_platform("1:42:android:0a1b"), Some("android"));
+        assert_eq!(app_platform("1:42:ios:0a1b"), Some("ios"));
+        for wrong in [
+            "1:42:web:0a1b",
+            "com.example.app",
+            "1:x:ios:0a1b",
+            "1:42:ios:a/b",
+            "1:42:ios:a:b",
+        ] {
+            assert_eq!(app_platform(wrong), None, "{wrong}");
+        }
+    }
+}

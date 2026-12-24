@@ -2,6 +2,7 @@
 mod agent_api_tests;
 pub mod ai_explain;
 pub mod api_tokens;
+mod app_icon;
 pub mod app_store_connect;
 pub mod app_store_connect_keys;
 pub mod app_store_publish;
@@ -29,6 +30,7 @@ pub mod environments;
 pub mod error_catalog;
 pub mod events;
 pub mod extractors;
+pub mod firebase;
 pub mod frontend_pairing;
 pub mod idempotency;
 pub mod incidents;
@@ -50,6 +52,7 @@ pub mod pipeline_publish;
 pub mod pipeline_schedules;
 pub mod pipeline_signing;
 pub mod pipelines;
+pub mod project_logos;
 pub mod project_members;
 pub mod project_rbac;
 pub mod projects;
@@ -82,10 +85,12 @@ pub mod store_sync;
 pub mod store_vitals;
 pub mod test_results;
 pub mod testers;
+pub mod testflight_usage;
 pub mod token;
 pub mod users;
 pub mod util;
 pub mod version_notes;
+pub mod version_use;
 pub mod web_push;
 
 use std::net::{IpAddr, SocketAddr};
@@ -1925,9 +1930,11 @@ pub async fn build_router_with_recovery(
         app_store_publish::start_release_monitor(shared_state.clone());
         background::start_release_rollout_monitor(shared_state.clone());
         store_vitals::start_store_vitals_monitor(shared_state.clone());
+        version_use::start_version_use_monitor(shared_state.clone());
         store_sync::start_store_sync(shared_state.clone());
         pipeline_schedules::start_schedule_monitor(shared_state.clone());
         ai_explain::start_auto_explain_monitor(shared_state.clone());
+        project_logos::start_logo_monitor(shared_state.clone());
     }
 
     let allowed_origins_for_cors = allowed_origins_state.clone();
@@ -2283,6 +2290,17 @@ pub async fn build_router_with_recovery(
                 .patch(projects::update_project)
                 .delete(projects::delete_project),
         )
+        .route("/v1/project-logos", get(project_logos::list_project_logos))
+        .route(
+            "/v1/public/project-logos/{key}",
+            get(project_logos::get_project_logo_image),
+        )
+        .route(
+            "/v1/projects/{project_id}/logo",
+            axum::routing::put(project_logos::set_project_logo)
+                .delete(project_logos::remove_project_logo)
+                .layer(DefaultBodyLimit::max(project_logos::MAX_LOGO_REQUEST_BYTES)),
+        )
         .route(
             "/v1/projects/{project_id}/repository-workflows",
             get(repository_workflows::discover_repository_workflows),
@@ -2428,6 +2446,16 @@ pub async fn build_router_with_recovery(
         .route(
             "/v1/projects/{project_id}/stores/app-store/test",
             post(store_connections::test_project_app_store_connection),
+        )
+        .route(
+            "/v1/projects/{project_id}/firebase",
+            get(firebase::get_project_firebase)
+                .put(firebase::update_project_firebase)
+                .delete(firebase::delete_project_firebase),
+        )
+        .route(
+            "/v1/projects/{project_id}/version-use",
+            get(version_use::get_project_version_use),
         )
         .route(
             "/v1/app-store-connect-keys",

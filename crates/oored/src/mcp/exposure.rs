@@ -73,6 +73,8 @@ pub const EXPOSURE: &[(&str, Exposure)] = &[
     ("list_signing_identities", Read),
     ("list_expiring_signing", Read),
     ("get_project_stores", Read),
+    ("get_project_firebase", Read),
+    ("get_project_version_use", Read),
     ("list_release_events", Read),
     ("list_release_freezes", Read),
     ("get_release", Read),
@@ -177,6 +179,8 @@ pub const EXPOSURE: &[(&str, Exposure)] = &[
     ),
     ("stream_events", Never("an endless stream")),
     ("repository_avatar", Never("an image")),
+    ("get_project_logo_image", Never("an image")),
+    ("list_project_logos", Never("addresses of images")),
     ("github_callback", Never("browser page")),
     ("github_create_page", Never("browser page")),
     ("github_installed", Never("browser page")),
@@ -292,6 +296,10 @@ mod tests {
             "a certificate fingerprint",
         ),
         ("Project.settings", "app settings every member sees"),
+        (
+            "ProjectFirebaseConnection.service_account_secret",
+            "the secret's name",
+        ),
         (
             "ProjectGooglePlayConnection.service_account_secret",
             "the secret's name",
