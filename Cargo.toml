@@ -91,3 +91,8 @@ debug = "line-tables-only"
 
 [profile.test]
 debug = "line-tables-only"
+
+# Without this, release binaries carry the build machine's home folder in every
+# panic location.
+[profile.release]
+trim-paths = "object"
