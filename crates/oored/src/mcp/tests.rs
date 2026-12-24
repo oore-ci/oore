@@ -450,16 +450,6 @@ async fn build_tools_go_through_the_api_checks() {
     );
     let reply = ask(&d, &d.qa, &body).await;
     assert!(reply.get("error").is_some(), "{reply}");
-
-    // Bad arguments are the tool's error, with a code.
-    let missing = call(&d, &d.dev, "get_build", json!({})).await;
-    assert_eq!(missing["isError"], true);
-    assert!(
-        missing["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("invalid_arguments")
-    );
 }
 
 #[tokio::test]

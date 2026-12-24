@@ -5956,6 +5956,8 @@ const RELEASE_READ_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const RELEASE_METADATA_TIMEOUT: Duration = Duration::from_secs(120);
 const RELEASE_ARCHIVE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const RELEASE_DOWNLOAD_ATTEMPTS: u32 = 3;
+const RELEASE_DOWNLOAD_FIRST_DELAY: Duration =
+    Duration::from_millis(if cfg!(test) { 10 } else { 2000 });
 
 /// The client for release index, signature and archive downloads. Unlike the
 /// loopback daemon client, it never waits forever on a stalled network.
@@ -6131,7 +6133,7 @@ async fn download_release_bytes(
                 )));
             }
             Err(ReleaseDownloadError::Retryable(error)) => {
-                let delay = Duration::from_secs(2u64.pow(attempt));
+                let delay = RELEASE_DOWNLOAD_FIRST_DELAY * 2u32.pow(attempt - 1);
                 eprintln!(
                     "Warning: {error:#}; retrying in {} seconds ({}/{RELEASE_DOWNLOAD_ATTEMPTS})...",
                     delay.as_secs(),
@@ -13663,6 +13665,8 @@ mod tests {
         let shield = InterruptShield::engage().unwrap();
         // SAFETY: SIGINT is ignored while the shield is engaged.
         assert_eq!(unsafe { libc::raise(libc::SIGINT) }, 0);
+        let (signal, before) = shield.previous[0];
+        assert_eq!(signal, libc::SIGINT);
         drop(shield);
         // SAFETY: Reads the current action without changing it.
         let restored = unsafe {
@@ -13670,7 +13674,8 @@ mod tests {
             libc::sigaction(libc::SIGINT, std::ptr::null(), &mut action);
             action.sa_sigaction
         };
-        assert_ne!(restored, libc::SIG_IGN);
+        // Not a fixed value: a background job starts with SIGINT ignored.
+        assert_eq!(restored, before.sa_sigaction);
     }
 
     #[test]

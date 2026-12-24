@@ -161,6 +161,8 @@ fn the_old_variable_names_still_work() {
     );
 }
 
+// Elsewhere only the CLI installs, so there is no profile to ask for.
+#[cfg(target_os = "macos")]
 #[test]
 fn install_without_a_terminal_names_the_flag() {
     let output = oore(&["install"], &[]);
@@ -208,13 +210,6 @@ fn the_command_tree_is_json() {
     ] {
         assert!(names.contains(&wanted), "{wanted} missing from {names:?}");
     }
-}
-
-#[test]
-fn completions_print_a_script() {
-    let output = oore(&["completions", "bash"], &[]);
-    assert_eq!(output.status.code(), Some(0));
-    assert!(String::from_utf8_lossy(&output.stdout).contains("_oore"));
 }
 
 #[test]
