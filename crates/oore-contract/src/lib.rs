@@ -5296,6 +5296,22 @@ pub struct PlanPipelineResponse {
     pub plan: Option<PipelinePlanPreview>,
 }
 
+/// `GET /v1/pipelines/{pipeline_id}/plan`: what a build would run at a ref.
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct PipelineRefPlanResponse {
+    pub pipeline_id: String,
+    /// The branch, tag or commit that was read. Left out when none was asked
+    /// for and the app has no default branch.
+    #[serde(rename = "ref", default, skip_serializing_if = "Option::is_none")]
+    pub reference: Option<String>,
+    /// The repository file that was planned. Left out when there is none, and
+    /// the pipeline's own settings were planned instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    pub result: PlanPipelineResponse,
+}
+
 /// The pipeline settings to write out as a `version: 2` `.oore.yaml`.
 #[derive(Debug, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]

@@ -2359,6 +2359,10 @@ pub async fn build_router_with_recovery(
                 .delete(pipelines::delete_pipeline),
         )
         .route(
+            "/v1/pipelines/{pipeline_id}/plan",
+            get(pipelines::plan_pipeline_ref),
+        )
+        .route(
             "/v1/pipelines/{pipeline_id}/workflows",
             get(pipelines::list_pipeline_workflows),
         )
