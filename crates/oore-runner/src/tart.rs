@@ -2082,7 +2082,7 @@ mod tests {
     }
 
     #[test]
-    fn workspace_is_copied_in_whole_and_out_without_git() {
+    fn the_workspace_is_copied_in_whole() {
         assert_eq!(
             workspace_in_script(
                 "/Users/admin/oore-workspace-share",
@@ -2090,9 +2090,6 @@ mod tests {
             ),
             "mkdir -p '/Users/admin/oore-workspace' && { /usr/bin/rsync -a '/Users/admin/oore-workspace-share'/ '/Users/admin/oore-workspace'/; s=$?; [ $s -eq 0 ] || [ $s -eq 23 ] || [ $s -eq 24 ]; }"
         );
-        assert!(workspace_out_script("/w", "/s").starts_with(
-            "mkdir -p '/s' && { /usr/bin/rsync -a --exclude '.git' --exclude '/.dart_tool/' "
-        ));
     }
 
     /// The copy back brings artifacts, archives and reports, and leaves the

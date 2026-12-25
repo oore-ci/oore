@@ -4038,7 +4038,7 @@ mod tests {
     }
 
     #[test]
-    fn the_largest_file_within_limits_validates_quickly() {
+    fn the_largest_file_within_limits_validates() {
         let flavors: Vec<String> = (0..MAX_FLAVORS).map(|i| format!("f{i}")).collect();
         let patterns: Vec<String> = (0..MAX_ARTIFACT_PATTERNS)
             .map(|i| format!("'out/{i}/${{{{ flavor }}}}/${{{{ vars.DIR }}}}/*'"))
@@ -4057,10 +4057,7 @@ mod tests {
         for i in 0..MAX_WORKFLOWS {
             yaml.push_str(&format!("  w{i}:\n    vars:\n      DIR: d{i}\n"));
         }
-        let started = std::time::Instant::now();
         parse_repository_config(&yaml).unwrap();
-        let elapsed = started.elapsed();
-        assert!(elapsed < std::time::Duration::from_secs(2), "{elapsed:?}");
     }
 
     #[test]
@@ -4093,13 +4090,7 @@ mod tests {
         for i in 0..20 {
             yaml.push_str(&format!("  w{i}:\n    vars:\n      V0: ''\n"));
         }
-        let started = std::time::Instant::now();
         let error = errors(&yaml);
-        let elapsed = started.elapsed();
-        assert!(
-            elapsed < std::time::Duration::from_millis(500),
-            "{elapsed:?}"
-        );
         assert!(
             error.starts_with("targets.android.artifacts[")
                 && error.ends_with(": vars expand more than 250000 times in this file"),

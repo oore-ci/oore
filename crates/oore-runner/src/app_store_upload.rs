@@ -1043,8 +1043,9 @@ mod tests {
             Path::new("/tmp/Runner.ipa"),
             &credentials(),
             &key_dir,
-            // Long enough for a busy host to start the script and record its pid.
-            Duration::from_secs(3),
+            // Usually long enough to start the script and record its pid; the
+            // check below allows for a host too busy for that.
+            Duration::from_secs(1),
             Duration::ZERO,
         )
         .await

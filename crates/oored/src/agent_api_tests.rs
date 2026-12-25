@@ -289,6 +289,19 @@ async fn invalid_bodies_name_the_rejected_field() {
 #[tokio::test]
 async fn a_retried_rerun_with_the_same_key_starts_one_build() {
     let daemon = daemon().await;
+    // A rerun needs the source the build came from.
+    for statement in [
+        "INSERT INTO integrations (id, provider, host_url, auth_mode, created_by, created_at, updated_at) \
+         VALUES ('i1', 'github', 'https://github.com', 'github_app', 'owner', 0, 0)",
+        "INSERT INTO integration_installations (id, integration_id, external_id, account_name, created_at, updated_at) \
+         VALUES ('inst1', 'i1', '99', 'acme', 0, 0)",
+        "INSERT INTO integration_repositories (id, installation_id, external_id, full_name, created_at, updated_at) \
+         VALUES ('r1', 'inst1', '7', 'acme/app', 0, 0)",
+        "UPDATE projects SET repository_id = 'r1' WHERE id = 'p1'",
+        "UPDATE builds SET config_snapshot = '{\"repository_id\":\"r1\"}' WHERE id = 'b1'",
+    ] {
+        sqlx::query(statement).execute(&daemon.pool).await.unwrap();
+    }
     let client = reqwest::Client::new();
     let rerun = |key: &'static str, body: &'static str| {
         client
@@ -303,6 +316,7 @@ async fn a_retried_rerun_with_the_same_key_starts_one_build() {
     let first_status = first.status();
     assert!(first.headers().get("idempotent-replayed").is_none());
     let first_body: Value = first.json().await.unwrap();
+    assert_eq!(first_status, 201, "{first_body}");
 
     let second = rerun("retry-1", "{}").await.unwrap();
     assert_eq!(second.status(), first_status);
@@ -314,7 +328,7 @@ async fn a_retried_rerun_with_the_same_key_starts_one_build() {
         .fetch_one(&daemon.pool)
         .await
         .unwrap();
-    assert!(builds <= 3, "the retry started another build");
+    assert_eq!(builds, 3, "the fixture has two; the retry adds none");
 
     let reused = rerun("retry-1", "{\"other\":true}").await.unwrap();
     assert_eq!(reused.status(), 409);

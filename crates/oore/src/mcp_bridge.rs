@@ -27,7 +27,8 @@ use crate::build_commands::{Api, ApiConnectionArgs};
 const MCP_OFF: &str = "MCP is turned off on this Oore instance. An owner turns it on in Settings > General > MCP, then agents can connect.";
 
 /// How long answers already on their way may take once standard input ends.
-const DRAIN: Duration = Duration::from_secs(5);
+/// Debug builds wait less, for the tests in `tests/mcp_bridge.rs`.
+const DRAIN: Duration = Duration::from_secs(if cfg!(debug_assertions) { 1 } else { 5 });
 
 const PARSE_ERROR: i64 = -32700;
 const INVALID_REQUEST: i64 = -32600;
