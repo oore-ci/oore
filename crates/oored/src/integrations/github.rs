@@ -1400,6 +1400,32 @@ pub(crate) async fn compare_commits(
         ))
 }
 
+/// Reads the answer to a call that reports a build: whether GitHub limits
+/// requests, and whether it turned the token down.
+async fn check_report_response(
+    response: reqwest::Response,
+) -> anyhow::Result<(reqwest::Response, bool)> {
+    let header = |name: &str| -> Option<i64> {
+        let value = response.headers().get(name)?;
+        value.to_str().ok()?.trim().parse().ok()
+    };
+    let wait_secs = header("retry-after").or_else(|| {
+        header("x-ratelimit-reset")
+            .filter(|_| header("x-ratelimit-remaining") == Some(0))
+            .map(|reset| reset - now_unix())
+    });
+    let (response, turned_down) = turned_token_down(response).await;
+    let limited = match response.status() {
+        StatusCode::TOO_MANY_REQUESTS => true,
+        StatusCode::FORBIDDEN => !turned_down,
+        _ => false,
+    };
+    if limited {
+        return Err(crate::commit_checks::RateLimited { wait_secs }.into());
+    }
+    Ok((response, turned_down))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn upsert_github_resource(
     client: &reqwest::Client,
@@ -1428,7 +1454,7 @@ async fn upsert_github_resource(
         if response.status().is_success() {
             return Ok(response.json::<IdResponse>().await?.id.to_string());
         }
-        let (response, turned_down) = turned_token_down(response).await;
+        let (response, turned_down) = check_report_response(response).await?;
         let retryable = response.status() == reqwest::StatusCode::NOT_FOUND
             || (retry_on_unprocessable
                 && response.status() == reqwest::StatusCode::UNPROCESSABLE_ENTITY);
@@ -1448,7 +1474,7 @@ async fn upsert_github_resource(
     }
 
     let response = send(client.post(post_url), post_body).await?;
-    let (response, turned_down) = turned_token_down(response).await;
+    let (response, turned_down) = check_report_response(response).await?;
     if response.status() == reqwest::StatusCode::FORBIDDEN {
         let error = crate::commit_checks::Refused(refused_msg).into();
         return Err(refused_call(error, turned_down));
@@ -1527,6 +1553,108 @@ pub(crate) async fn upsert_pr_comment(
         "GitHub refused the pull request comment; the app installation needs write access to pull requests",
     )
     .await
+}
+
+/// The items GitHub lists at `url`. None when it will not say, so that the
+/// caller goes on as if there were none.
+async fn list_reported<T: serde::de::DeserializeOwned>(
+    client: &reqwest::Client,
+    token: &str,
+    url: String,
+    query: &[(&str, &str)],
+) -> anyhow::Result<Option<T>> {
+    let response = github_request(client.get(url), Some(&format!("Bearer {token}")))
+        .query(query)
+        .send()
+        .await?;
+    let (response, turned_down) = check_report_response(response).await?;
+    match response.status() {
+        status if status.is_success() => Ok(Some(response.json().await?)),
+        StatusCode::FORBIDDEN | StatusCode::NOT_FOUND | StatusCode::UNPROCESSABLE_ENTITY => {
+            Ok(None)
+        }
+        status => Err(refused_call(
+            anyhow::anyhow!("GitHub returned {status} looking up an earlier report"),
+            turned_down,
+        )),
+    }
+}
+
+/// The id of the commit's newest check run named `name` that was made for one
+/// of `builds`.
+pub(crate) async fn find_check_run(
+    client: &reqwest::Client,
+    api_base_url: &str,
+    token: &str,
+    full_name: &str,
+    commit_sha: &str,
+    name: &str,
+    builds: &[Option<&str>],
+) -> anyhow::Result<Option<String>> {
+    #[derive(Deserialize)]
+    struct CheckRuns {
+        check_runs: Vec<CheckRun>,
+    }
+    #[derive(Deserialize)]
+    struct CheckRun {
+        id: u64,
+        external_id: Option<String>,
+    }
+
+    let found: Option<CheckRuns> = list_reported(
+        client,
+        token,
+        format!("{api_base_url}/repos/{full_name}/commits/{commit_sha}/check-runs"),
+        &[("check_name", name), ("filter", "all"), ("per_page", "100")],
+    )
+    .await?;
+    Ok(found
+        .map_or_default(|found| found.check_runs)
+        .into_iter()
+        .filter(|run| run.external_id.is_some() && builds.contains(&run.external_id.as_deref()))
+        .map(|run| run.id)
+        .max()
+        .map(|id| id.to_string()))
+}
+
+/// The id of the pull request's comment that starts with `marker`, made after
+/// about `asked_at`.
+pub(crate) async fn find_pr_comment(
+    client: &reqwest::Client,
+    api_base_url: &str,
+    token: &str,
+    full_name: &str,
+    pr_number: i64,
+    marker: &str,
+    asked_at: i64,
+) -> anyhow::Result<Option<String>> {
+    #[derive(Deserialize)]
+    struct Comment {
+        id: u64,
+        body: Option<String>,
+    }
+
+    // An hour of slack for clocks that differ.
+    let since = chrono::DateTime::from_timestamp(asked_at - 60 * 60, 0)
+        .unwrap_or_default()
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let found: Option<Vec<Comment>> = list_reported(
+        client,
+        token,
+        format!("{api_base_url}/repos/{full_name}/issues/{pr_number}/comments"),
+        &[("since", &since), ("per_page", "100")],
+    )
+    .await?;
+    Ok(found
+        .unwrap_or_default()
+        .into_iter()
+        .find(|comment| {
+            comment
+                .body
+                .as_ref()
+                .is_some_and(|body| body.starts_with(marker))
+        })
+        .map(|comment| comment.id.to_string()))
 }
 
 /// Fetch every GitHub App installation page before using the result for cleanup.
