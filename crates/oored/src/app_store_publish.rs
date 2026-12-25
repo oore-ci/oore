@@ -479,6 +479,11 @@ pub(crate) async fn record_upload(
     {
         review.apply(&mut config);
     }
+    if let Some(answer) =
+        crate::signing_identities::job_export_compliance(deps.pool, build_id).await?
+    {
+        config.uses_non_exempt_encryption = answer;
+    }
     // Notes the runner read from `release_notes_dir` win; otherwise the
     // version's release notes replace the pipeline's saved ones.
     let version_notes = if reported
@@ -3065,12 +3070,22 @@ mod tests {
     #[tokio::test]
     async fn an_upload_records_the_groups_the_runner_reports() {
         let ctx = MonitorCtx::upload().await;
+        sqlx::query(
+            "UPDATE builds SET config_snapshot = \
+             json_set(COALESCE(config_snapshot, '{}'), '$.export_compliance', json('true')) \
+             WHERE id = 'b1'",
+        )
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
         record_upload(ctx.deps(), "b1", &reported("Beta", Some(&["Beta"])))
             .await
             .unwrap()
             .unwrap();
         let (track, config) = recorded(&ctx.pool).await;
         assert_eq!(track, "Beta");
+        // The file's export compliance answer reaches TestFlight uploads too.
+        assert!(config.uses_non_exempt_encryption);
         assert_eq!(config.destination, AppStoreDestination::Testflight);
         assert_eq!(config.testflight_groups, vec!["Beta"]);
     }
