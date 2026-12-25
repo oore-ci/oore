@@ -8,16 +8,23 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use oore_contract::BuildStatus;
 use sqlx::sqlite::SqliteRow;
 use sqlx::{Row, SqlitePool};
 use tokio::sync::Mutex;
 use tokio_stream::StreamExt;
+use tracing::warn;
+
+use crate::AppState;
+use crate::util::now_unix;
 
 const DAY: i64 = 86_400;
 /// Two windows of 90 days, and a day for the caller's UTC offset.
 const KEEP_SECONDS: i64 = 181 * DAY;
+/// How often the copy catches up when nobody asks for it.
+const WARM_INTERVAL: Duration = Duration::from_secs(60);
 
 const COLUMNS: &str = "SELECT id, project_id, pipeline_id, build_number, \
      COALESCE(expired_from, status) AS outcome, \
@@ -121,8 +128,8 @@ impl History {
 }
 
 struct Kept {
-    /// The newest change it includes.
-    seq: i64,
+    /// The newest change it includes and its build, or zero and no build.
+    last_change: (i64, String),
     /// Builds that started and finished before this are left out.
     from: i64,
     history: Arc<History>,
@@ -156,28 +163,42 @@ impl BuildHistory {
     }
 }
 
+/// Reads the history when the daemon starts and keeps up with it, so nobody
+/// waits for all of it to be read: not the first to ask, nor the first after a
+/// cleanup changed more builds than the list holds.
+pub(crate) fn start_warming(state: Arc<AppState>) {
+    tokio::spawn(async move {
+        loop {
+            if let Err(error) = state.build_history.read(&state.db, now_unix()).await {
+                warn!(%error, "failed to read build history");
+            }
+            tokio::time::sleep(WARM_INTERVAL).await;
+        }
+    });
+}
+
 /// Applies the changes since the last read. False when the list no longer
 /// reaches back that far.
 async fn catch_up(pool: &SqlitePool, kept: &mut Kept, from: i64) -> Result<bool, sqlx::Error> {
     // The row of the last read is asked for too: it is there unless later ones
-    // pushed it out.
+    // pushed it out, or the database was replaced by a backup.
     let changes: Vec<(i64, String)> = sqlx::query_as(
         "SELECT seq, build_id FROM build_history_changes WHERE seq >= ?1 ORDER BY seq",
     )
-    .bind(kept.seq)
+    .bind(kept.last_change.0)
     .fetch_all(pool)
     .await?;
     // An empty list starts at one.
     let reaches_back = match changes.first() {
-        Some((seq, _)) => *seq == kept.seq || (kept.seq, *seq) == (0, 1),
-        None => kept.seq == 0,
+        Some(change) => *change == kept.last_change || (kept.last_change.0, change.0) == (0, 1),
+        None => kept.last_change.0 == 0,
     };
     if !reaches_back {
         return Ok(false);
     }
     let changed: HashSet<&str> = changes
         .iter()
-        .filter(|(seq, _)| *seq > kept.seq)
+        .filter(|(seq, _)| *seq > kept.last_change.0)
         .map(|(_, id)| id.as_str())
         .collect();
     let rows = if changed.is_empty() {
@@ -205,8 +226,8 @@ async fn catch_up(pool: &SqlitePool, kept: &mut Kept, from: i64) -> Result<bool,
         }
         history.sort();
     }
-    if let Some((seq, _)) = changes.last() {
-        kept.seq = *seq;
+    if let Some(change) = changes.last() {
+        kept.last_change = change.clone();
     }
     Ok(true)
 }
@@ -214,9 +235,11 @@ async fn catch_up(pool: &SqlitePool, kept: &mut Kept, from: i64) -> Result<bool,
 async fn load(pool: &SqlitePool, from: i64) -> Result<Kept, sqlx::Error> {
     // Read before the builds: a change in between is then applied twice, never
     // missed.
-    let seq = sqlx::query_scalar("SELECT COALESCE(MAX(seq), 0) FROM build_history_changes")
-        .fetch_one(pool)
-        .await?;
+    let last_change =
+        sqlx::query_as("SELECT seq, build_id FROM build_history_changes ORDER BY seq DESC LIMIT 1")
+            .fetch_optional(pool)
+            .await?
+            .unwrap_or_default();
     let mut history = History::default();
     let mut rows = sqlx::query(sqlx::AssertSqlSafe(load_sql()))
         .bind(from)
@@ -228,7 +251,7 @@ async fn load(pool: &SqlitePool, from: i64) -> Result<Kept, sqlx::Error> {
     history.sort();
     history.builds.shrink_to_fit();
     Ok(Kept {
-        seq,
+        last_change,
         from,
         history: Arc::new(history),
     })
@@ -285,5 +308,40 @@ mod tests {
         let changed = plan(changed_sql()).await;
         assert!(changed.contains("SEARCH builds"), "{changed}");
         assert!(!changed.contains("SCAN builds"), "{changed}");
+    }
+
+    /// A migration that rebuilds `builds` drops its triggers, and one that adds
+    /// a column the history reads must add it to the update trigger.
+    #[tokio::test]
+    async fn triggers_cover_every_column_the_history_reads() {
+        let pool = crate::store::test_db::pool().await;
+        let triggers: Vec<String> = sqlx::query_scalar(
+            "SELECT sql FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = 'builds' \
+             AND sql LIKE '%INTO build_history_changes%' ORDER BY name",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let [delete, insert, update] = &triggers[..] else {
+            panic!("{triggers:#?}");
+        };
+        assert!(delete.contains("AFTER DELETE") && insert.contains("AFTER INSERT"));
+        let words = |sql: &str| -> HashSet<String> {
+            sql.split(|c: char| !c.is_alphanumeric() && c != '_')
+                .map(str::to_string)
+                .collect()
+        };
+        let (read, watched) = (words(COLUMNS), words(update.split(" ON ").next().unwrap()));
+        let columns: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM pragma_table_info('builds')")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        for column in columns {
+            // The id of a build never changes.
+            if column != "id" && read.contains(&column) {
+                assert!(watched.contains(&column), "{column} is not watched");
+            }
+        }
     }
 }

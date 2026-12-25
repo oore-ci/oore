@@ -1726,6 +1726,7 @@ pub async fn build_router_with_recovery(
             sched.clone(),
             shared_state.storage.clone(),
         );
+        build_history::start_warming(shared_state.clone());
         events::start_change_watcher(pool.clone(), sched.clone(), shared_state.events.clone());
         commit_checks::start_commit_check_reporter(
             pool.clone(),
