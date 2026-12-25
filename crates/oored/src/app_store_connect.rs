@@ -29,6 +29,11 @@ impl AscError {
     pub fn is_refusal(&self) -> bool {
         self.1
     }
+
+    /// Whether App Store Connect turned the call down with a 429.
+    pub fn is_rate_limited(&self) -> bool {
+        self.0.contains(" failed (429 ")
+    }
 }
 
 impl std::fmt::Display for AscError {
