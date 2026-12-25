@@ -2025,7 +2025,7 @@ pub struct ReleaseNotesDraftResponse {
     pub since_version: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct BuildContext {
     #[serde(skip_serializing_if = "Option::is_none")]

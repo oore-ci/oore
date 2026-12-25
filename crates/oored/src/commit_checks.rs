@@ -23,6 +23,7 @@ use crate::artifact_sizes::{
     load_size_report,
 };
 use crate::build_analysis::load_analysis_report;
+use crate::build_diagnosis::{RUNNER_STEP_LABELS, numbered_step};
 use crate::instance_settings::{
     DEFAULT_ALLOWED_ORIGINS, load_effective_external_access_network_settings,
 };
@@ -1072,32 +1073,10 @@ fn analysis_section(response: &BuildAnalysisResponse, base: Option<&Url>) -> Opt
     Some(section)
 }
 
-/// Steps the runner adds around any configuration's own steps.
-const RUNNER_STEPS: &[&str] = &[
-    "checkout",
-    "vm-start",
-    "flutter-version",
-    "android-sign",
-    "ios-sign",
-    "analyze",
-    "artifacts",
-    "publish-play",
-    "publish-app-store",
-];
 /// At most this many steps are listed, to stay well inside the check
 /// summary limit.
 const MAX_LISTED_STEPS: usize = 50;
 const MAX_TITLE_STEP_CHARS: usize = 60;
-
-/// A name the v1 file gives its unnamed commands, such as `pre_build-1`.
-fn is_v1_step_name(name: &str) -> bool {
-    ["pre_build-", "build-", "post_build-"]
-        .iter()
-        .any(|prefix| {
-            name.strip_prefix(prefix)
-                .is_some_and(|index| !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit()))
-        })
-}
 
 /// Whether the build ran a `.oore.yaml` v2 plan, whose steps have names worth
 /// showing. A pipeline that picks a workflow builds v2. Otherwise the runner's
@@ -1105,11 +1084,15 @@ fn is_v1_step_name(name: &str) -> bool {
 /// file. Builds that stopped in the runner's own steps keep the v1 output.
 fn has_named_steps(ctx: &BuildContext) -> bool {
     ctx.workflow.is_some()
-        || (!ctx.steps.iter().any(|step| is_v1_step_name(&step.name))
-            && ctx
-                .steps
-                .iter()
-                .any(|step| !RUNNER_STEPS.contains(&step.name.as_str())))
+        || (!ctx
+            .steps
+            .iter()
+            .any(|step| numbered_step(&step.name).is_some())
+            && ctx.steps.iter().any(|step| {
+                !RUNNER_STEP_LABELS
+                    .iter()
+                    .any(|(name, _)| *name == step.name)
+            }))
 }
 
 /// The step a failed build stopped at.
@@ -1894,6 +1877,13 @@ mod tests {
         .unwrap();
     }
 
+    async fn reported_status(pool: &SqlitePool) -> Option<String> {
+        sqlx::query_scalar("SELECT scm_reported_status FROM builds WHERE id = 'b1'")
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
     async fn report_github_build(pool: &SqlitePool, base: &str, build_id: &str) {
         let ctx = load_context(pool, build_id).await.unwrap().unwrap();
         let url = frontend_base_url(pool).await;
@@ -2153,7 +2143,7 @@ mod tests {
     #[test]
     fn v1_step_names_are_told_from_v2_names() {
         for name in ["pre_build-1", "build-2", "post_build-10"] {
-            assert!(is_v1_step_name(name), "{name}");
+            assert!(numbered_step(name).is_some(), "{name}");
         }
         for name in [
             "build",
@@ -2163,7 +2153,7 @@ mod tests {
             "Run tests",
             "checkout",
         ] {
-            assert!(!is_v1_step_name(name), "{name}");
+            assert!(numbered_step(name).is_none(), "{name}");
         }
     }
 
@@ -2206,27 +2196,14 @@ mod tests {
     async fn github_summary_shows_app_size_change_from_the_base_branch() {
         let (base, received) = capture_server().await;
         let pool = seeded_pool("github", "https://github.com").await;
-        sqlx::query("UPDATE projects SET default_branch = 'main'")
-            .execute(&pool)
-            .await
-            .unwrap();
-        for (build, number, bytes) in [("b1", 1, 20_000_000_i64), ("b2", 2, 21_258_291)] {
-            insert_build(&pool, build, number, number * 100).await;
-            set_commit(&pool, build, &format!("sha-{build}")).await;
-            set_status(&pool, build, "succeeded").await;
-            let artifact_id = format!("{build}-aab");
-            sqlx::query(
-                "INSERT INTO artifacts (id, build_id, name, artifact_type, file_path, file_size, created_at) \
-                 VALUES (?1, ?2, 'app-release.aab', 'generic', 'k', ?3, 0)",
-            )
-            .bind(&artifact_id)
-            .bind(build)
-            .bind(bytes)
-            .execute(&pool)
-            .await
-            .unwrap();
-            crate::artifact_sizes::record_artifact_size(&pool, &artifact_id).await;
-        }
+        sized_builds(
+            &pool,
+            &[
+                ("b1", 1, &[("app-release.aab", "generic", 20_000_000)]),
+                ("b2", 2, &[("app-release.aab", "generic", 21_258_291)]),
+            ],
+        )
+        .await;
 
         report_github_build(&pool, &base, "b2").await;
         let calls = received.lock().unwrap();
@@ -2313,12 +2290,7 @@ mod tests {
             "https://oore.example.com/builds/b1"
         );
 
-        let reported: Option<String> =
-            sqlx::query_scalar("SELECT scm_reported_status FROM builds WHERE id = 'b1'")
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-        assert_eq!(reported.as_deref(), Some("failed"));
+        assert_eq!(reported_status(&pool).await.as_deref(), Some("failed"));
     }
 
     #[tokio::test]
@@ -2354,12 +2326,7 @@ mod tests {
         report_due_builds(&pool, &key, &base).await.unwrap();
 
         assert_eq!(received.lock().unwrap().len(), 2);
-        let reported: Option<String> =
-            sqlx::query_scalar("SELECT scm_reported_status FROM builds WHERE id = 'b1'")
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-        assert_eq!(reported.as_deref(), Some("expired"));
+        assert_eq!(reported_status(&pool).await.as_deref(), Some("expired"));
     }
 
     #[tokio::test]
@@ -2379,12 +2346,7 @@ mod tests {
         let states = gitlab_states(&received);
         assert_eq!(states.len(), 4, "{states:?}");
         assert_eq!(states[2..], [succeeded.clone(), succeeded]);
-        let reported: Option<String> =
-            sqlx::query_scalar("SELECT scm_reported_status FROM builds WHERE id = 'b1'")
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-        assert_eq!(reported.as_deref(), Some("failed"));
+        assert_eq!(reported_status(&pool).await.as_deref(), Some("failed"));
     }
 
     /// Answers every request with the status in `status` and counts them.
@@ -2756,12 +2718,7 @@ mod tests {
         status.store(201, SeqCst);
         retry_now().await;
         assert_eq!(calls.load(SeqCst), 2, "one call per platform");
-        let reported: Option<String> =
-            sqlx::query_scalar("SELECT scm_reported_status FROM builds WHERE id = 'b1'")
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-        assert_eq!(reported.as_deref(), Some("succeeded"));
+        assert_eq!(reported_status(&pool).await.as_deref(), Some("succeeded"));
     }
 
     const MB: i64 = 1024 * 1024;
