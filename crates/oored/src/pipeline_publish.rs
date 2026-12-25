@@ -172,6 +172,42 @@ pub(crate) async fn job_environment(
     }
 }
 
+/// The file's defaults with the app's Google Play connection. The service
+/// account is empty when the app has none.
+async fn google_play_from_connection(
+    pool: &SqlitePool,
+    pipeline_id: &str,
+) -> anyhow::Result<GooglePlayPublishConfig> {
+    let mut config = GooglePlayPublishConfig::from_file_defaults();
+    if let Some(connection) =
+        crate::store_connections::pipeline_google_play_connection(pool, pipeline_id).await?
+    {
+        config.service_account_secret = connection.service_account_secret;
+        config.package_name = connection.package_name;
+    }
+    Ok(config)
+}
+
+/// Google Play settings for a build's own upload: what the pipeline saved,
+/// or the app's connection when the build's file asks for the upload.
+async fn job_google_play(
+    pool: &SqlitePool,
+    job_id: &str,
+    pipeline_id: &str,
+) -> anyhow::Result<Option<GooglePlayPublishConfig>> {
+    if let Some((config, _)) = load_google_play(pool, pipeline_id)
+        .await?
+        .filter(|(config, _)| config.enabled)
+    {
+        return Ok(Some(config));
+    }
+    if !crate::signing_identities::job_play_upload(pool, job_id).await? {
+        return Ok(None);
+    }
+    Ok(Some(google_play_from_connection(pool, pipeline_id).await?)
+        .filter(|config| !config.service_account_secret.trim().is_empty()))
+}
+
 /// Google Play settings for an upload to `environment`: its track and
 /// rollout policy over the pipeline's Google Play settings, or the file
 /// defaults with the app's Google Play connection. `None` without a service
@@ -183,16 +219,7 @@ pub(crate) async fn environment_google_play(
 ) -> anyhow::Result<Option<GooglePlayPublishConfig>> {
     let mut config = match load_google_play(pool, pipeline_id).await? {
         Some((config, _)) => config,
-        None => {
-            let mut config = GooglePlayPublishConfig::from_file_defaults();
-            if let Some(connection) =
-                crate::store_connections::pipeline_google_play_connection(pool, pipeline_id).await?
-            {
-                config.service_account_secret = connection.service_account_secret;
-                config.package_name = connection.package_name;
-            }
-            config
-        }
+        None => google_play_from_connection(pool, pipeline_id).await?,
     };
     if config.service_account_secret.trim().is_empty() {
         return Ok(None);
@@ -261,11 +288,9 @@ pub async fn get_job_publish_plan(
             .await
             .map_err(|e| store_error("Failed to load publish settings", e))?,
         Some(None) => None,
-        None => load_google_play(&state.db, &pipeline_id)
+        None => job_google_play(&state.db, &job_id, &pipeline_id)
             .await
-            .map_err(|e| store_error("Failed to load publish settings", e))?
-            .map(|(config, _)| config)
-            .filter(|config| config.enabled),
+            .map_err(|e| store_error("Failed to load publish settings", e))?,
     };
 
     let mut job_app_store = crate::signing_identities::job_app_store(&state.db, &job_id)
@@ -601,6 +626,37 @@ mod tests {
         assert_eq!(config.track, "internal");
         assert_eq!(config.package_name.as_deref(), Some("com.example.app"));
         assert_eq!(updated_at, 7);
+    }
+
+    #[tokio::test]
+    async fn an_upload_the_file_names_takes_the_apps_connection() {
+        let pool = pool().await;
+        sqlx::raw_sql(
+            "INSERT INTO project_store_connections \
+               (id, project_id, store, service_account_secret, app_identifier, created_at, updated_at) \
+             SELECT 'c1', project_id, 'google_play', 'PLAY_TEAM', 'com.example.app', 0, 0 \
+             FROM pipelines WHERE id = 'pl1'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        // The build's file asks for no upload.
+        assert!(job_google_play(&pool, "b1", "pl1").await.unwrap().is_none());
+        sqlx::raw_sql(
+            "UPDATE builds SET config_snapshot = '{\"play_upload\":true}' WHERE id = 'b1'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let config = job_google_play(&pool, "b1", "pl1").await.unwrap().unwrap();
+        assert_eq!(config.service_account_secret, "PLAY_TEAM");
+        assert_eq!(config.package_name.as_deref(), Some("com.example.app"));
+        // Without a connection the runner says what the file is missing.
+        sqlx::raw_sql("DELETE FROM project_store_connections")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(job_google_play(&pool, "b1", "pl1").await.unwrap().is_none());
     }
 
     #[tokio::test]

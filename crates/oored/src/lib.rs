@@ -26,6 +26,7 @@ mod build_list_tests;
 pub mod build_trends;
 pub mod builds;
 pub mod commit_checks;
+pub mod credentials;
 pub mod crypto;
 pub mod device_login;
 pub mod device_registration;
@@ -2346,6 +2347,14 @@ pub async fn build_router_with_recovery(
             "/v1/app-store-connect-keys/{id}",
             axum::routing::put(app_store_connect_keys::update_app_store_connect_key)
                 .delete(app_store_connect_keys::delete_app_store_connect_key),
+        )
+        .route(
+            "/v1/credentials",
+            get(credentials::list_instance_credentials),
+        )
+        .route(
+            "/v1/projects/{project_id}/credentials",
+            get(credentials::list_project_credentials),
         )
         // Secret endpoints (write-only; values are never returned)
         .route(

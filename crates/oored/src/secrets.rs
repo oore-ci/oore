@@ -6,7 +6,7 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use oore_contract::{
-    CreateSecretRequest, ListSecretsResponse, MAX_SECRET_VALUE_BYTES, OkResponse,
+    CreateSecretRequest, CredentialUse, ListSecretsResponse, MAX_SECRET_VALUE_BYTES, OkResponse,
     RotateSecretRequest, RunnerJobSecret, RunnerJobSecretsResponse, SecretResponse, SecretScope,
     SecretSummary, validate_secret_name,
 };
@@ -16,6 +16,7 @@ use tracing::{error, info};
 use uuid::Uuid;
 
 use crate::AppState;
+use crate::credentials::{name_uses, needs_secret};
 use crate::crypto;
 use crate::extractors::AuthUser;
 use crate::project_rbac::{ProjectPermission, require_pipeline_project_permission};
@@ -266,76 +267,19 @@ async fn rotate_for_target(
 
 #[derive(Debug, Default, Deserialize)]
 pub struct DeleteSecretQuery {
-    /// Delete even when Google Play publishing uses the secret.
+    /// Delete even when Google Play or Firebase uses the secret.
     #[serde(default)]
     pub force: bool,
 }
 
-/// Names of pipelines whose Google Play settings resolve their service
-/// account to this secret, so deleting it would break their publishing,
-/// rollout controls and store vitals. A pipeline with a narrower secret of
-/// the same name does not depend on it, and neither does one with a wider
-/// secret of the same name, which takes over once this one is gone.
-async fn google_play_dependents(
-    pool: &SqlitePool,
-    target: &SecretTarget,
-    name: &str,
-) -> sqlx::Result<Vec<String>> {
-    sqlx::query_scalar(
-        "SELECT p.name FROM pipeline_publish_targets t \
-         JOIN pipelines p ON p.id = t.pipeline_id \
-         WHERE t.store = 'google_play' \
-           AND COALESCE( \
-                 NULLIF(trim(json_extract(t.config, '$.service_account_secret')), ''), \
-                 (SELECT c.service_account_secret FROM project_store_connections c \
-                  WHERE c.project_id = p.project_id AND c.store = 'google_play') \
-               ) = ?4 \
-           AND CASE ?1 \
-                 WHEN 'instance' THEN 1 \
-                 WHEN 'project' THEN p.project_id = ?2 \
-                 ELSE p.id = ?3 \
-               END \
-           AND (?1 = 'pipeline' OR NOT EXISTS ( \
-                 SELECT 1 FROM secrets s WHERE s.name = ?4 AND s.scope = 'pipeline' \
-                   AND s.pipeline_id = p.id)) \
-           AND (?1 != 'instance' OR NOT EXISTS ( \
-                 SELECT 1 FROM secrets s WHERE s.name = ?4 AND s.scope = 'project' \
-                   AND s.project_id = p.project_id)) \
-           AND (?1 != 'pipeline' OR NOT EXISTS ( \
-                 SELECT 1 FROM secrets s WHERE s.name = ?4 AND s.scope = 'project' \
-                   AND s.project_id = p.project_id)) \
-           AND (?1 = 'instance' OR NOT EXISTS ( \
-                 SELECT 1 FROM secrets s WHERE s.name = ?4 AND s.scope = 'instance')) \
-         ORDER BY p.name",
-    )
-    .bind(target.scope.as_str())
-    .bind(&target.project_id)
-    .bind(&target.pipeline_id)
-    .bind(name)
-    .fetch_all(pool)
-    .await
-}
-
-fn secret_in_use_message(name: &str, pipelines: &[String]) -> String {
-    const SHOWN: usize = 3;
-    let mut listed = pipelines
-        .iter()
-        .take(SHOWN)
-        .cloned()
-        .collect::<Vec<_>>()
-        .join(", ");
-    if pipelines.len() > SHOWN {
-        listed.push_str(&format!(" and {} more", pipelines.len() - SHOWN));
-    }
-    let subject = if pipelines.len() == 1 {
-        "1 pipeline uses".to_string()
-    } else {
-        format!("{} pipelines use", pipelines.len())
-    };
-    format!(
-        "{subject} {name} as the Google Play service account ({listed}). Point them at another \
-         secret before deleting it, or they will fail to publish and their rollouts can't be \
-         managed."
+fn secret_in_use(name: &str, uses: &[CredentialUse]) -> ApiFailure {
+    conflict(
+        "secret_in_use",
+        format!(
+            "{name} is the Google service account for {}. Pick another one there first, or \
+             delete it anyway with `force`: they stop working until they have a new one.",
+            name_uses(uses)
+        ),
     )
 }
 
@@ -347,14 +291,17 @@ async fn delete_for_target(
     query: DeleteSecretQuery,
 ) -> ApiResult<OkResponse> {
     if !query.force {
-        let dependents = google_play_dependents(&state.db, &target, &name)
-            .await
-            .map_err(|e| store_error("Failed to check where the secret is used", e))?;
-        if !dependents.is_empty() {
-            return Err(conflict(
-                "secret_in_use",
-                secret_in_use_message(&name, &dependents),
-            ));
+        let uses = needs_secret(
+            &state.db,
+            target.scope,
+            target.project_id.as_deref(),
+            target.pipeline_id.as_deref(),
+            &name,
+        )
+        .await
+        .map_err(|e| store_error("Failed to check where the secret is used", e))?;
+        if !uses.is_empty() {
+            return Err(secret_in_use(&name, &uses));
         }
     }
     let result = sqlx::query(
@@ -897,7 +844,20 @@ mod tests {
 
         let dependents = |target: SecretTarget, name: &'static str| {
             let pool = pool.clone();
-            async move { google_play_dependents(&pool, &target, name).await.unwrap() }
+            async move {
+                needs_secret(
+                    &pool,
+                    target.scope,
+                    target.project_id.as_deref(),
+                    target.pipeline_id.as_deref(),
+                    name,
+                )
+                .await
+                .unwrap()
+                .into_iter()
+                .filter_map(|using| using.pipeline_name)
+                .collect::<Vec<_>>()
+            }
         };
         // Without a wider fallback, deleting the secret a pipeline resolves to
         // breaks it.
@@ -958,10 +918,6 @@ mod tests {
                 .await
                 .is_empty()
         );
-
-        let message = secret_in_use_message("PLAY", &["Android".to_string()]);
-        assert!(message.starts_with("1 pipeline uses PLAY"));
-        assert!(message.contains("(Android)"));
     }
 
     #[tokio::test]

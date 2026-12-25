@@ -547,7 +547,7 @@
           "Store Credentials"
         ],
         "summary": "List shared App Store Connect keys",
-        "description": "Returns key names, IDs and how many pipelines use each. Private keys are never returned. Requires pipeline read access.",
+        "description": "Returns names and IDs of the keys every app can use, and how many pipelines use each. Keys that belong to one app are in the app's credentials. Private keys are never returned. Requires pipeline read access.",
         "operationId": "list_app_store_connect_keys",
         "responses": {
           "200": {
@@ -581,8 +581,8 @@
         "tags": [
           "Store Credentials"
         ],
-        "summary": "Create shared App Store Connect key",
-        "description": "Stores the `.p8` private key encrypted. Requires instance settings write access.",
+        "summary": "Create App Store Connect key",
+        "description": "Stores the `.p8` private key encrypted. With `project_id` the key belongs to that app and requires the manage pipelines project permission. Without it every app can use the key, which requires instance settings write access.",
         "operationId": "create_app_store_connect_key",
         "requestBody": {
           "content": {
@@ -648,14 +648,14 @@
         "tags": [
           "Store Credentials"
         ],
-        "summary": "Update shared App Store Connect key",
-        "description": "Renames or replaces the key. Pipelines using it pick up the change on their next build. Requires instance settings write access.",
+        "summary": "Update App Store Connect key",
+        "description": "Renames or replaces the key. Pipelines using it pick up the change on their next build. Requires instance settings write access, or for an app's own key the manage pipelines project permission.",
         "operationId": "update_app_store_connect_key",
         "parameters": [
           {
             "name": "id",
             "in": "path",
-            "description": "Shared key ID",
+            "description": "Key ID",
             "required": true,
             "schema": {
               "type": "string"
@@ -734,17 +734,26 @@
         "tags": [
           "Store Credentials"
         ],
-        "summary": "Delete shared App Store Connect key",
-        "description": "Refused while any pipeline uses the key. Requires instance settings write access.",
+        "summary": "Delete App Store Connect key",
+        "description": "Refused while an app or a pipeline uses the key, unless `force` is set. Then those apps are disconnected from App Store Connect, and pipelines that sign with the key stop signing. Requires instance settings write access, or for an app's own key the manage pipelines project permission.",
         "operationId": "delete_app_store_connect_key",
         "parameters": [
           {
             "name": "id",
             "in": "path",
-            "description": "Shared key ID",
+            "description": "Key ID",
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "name": "force",
+            "in": "query",
+            "description": "Delete it even when apps or pipelines use it",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           }
         ],
@@ -780,7 +789,7 @@
             }
           },
           "409": {
-            "description": "Pipelines still use this key",
+            "description": "Apps or pipelines still use this key",
             "content": {
               "application/json": {
                 "schema": {
@@ -4612,6 +4621,43 @@
         ]
       }
     },
+    "/v1/credentials": {
+      "get": {
+        "tags": [
+          "Secrets"
+        ],
+        "summary": "List the organization's credentials",
+        "description": "Returns the secrets and App Store Connect keys that every app can use, with the apps and pipelines that use each. Values are never returned. Requires instance settings read access.",
+        "operationId": "list_instance_credentials",
+        "responses": {
+          "200": {
+            "description": "Credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListCredentialsResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
     "/v1/device-registrations/{registration_id}": {
       "get": {
         "tags": [
@@ -7544,7 +7590,7 @@
           {
             "name": "force",
             "in": "query",
-            "description": "Delete even when Google Play publishing uses the secret",
+            "description": "Delete even when Google Play or Firebase uses the secret",
             "required": false,
             "schema": {
               "type": "boolean"
@@ -7583,7 +7629,7 @@
             }
           },
           "409": {
-            "description": "A pipeline uses the secret as its Google Play service account",
+            "description": "Google Play or Firebase uses the secret as its service account",
             "content": {
               "application/json": {
                 "schema": {
@@ -8444,6 +8490,64 @@
           },
           "404": {
             "description": "Project or pipeline not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/projects/{project_id}/credentials": {
+      "get": {
+        "tags": [
+          "Secrets"
+        ],
+        "summary": "List an app's credentials",
+        "description": "Returns the secrets, App Store Connect keys and signing identities of the app and its pipelines, and the organization's credentials the app can use, with what uses each in this app. Values are never returned. Requires the manage pipelines project permission.",
+        "operationId": "list_project_credentials",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "App ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListCredentialsResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "App not found",
             "content": {
               "application/json": {
                 "schema": {
@@ -10740,7 +10844,7 @@
           {
             "name": "force",
             "in": "query",
-            "description": "Delete even when Google Play publishing uses the secret",
+            "description": "Delete even when Google Play or Firebase uses the secret",
             "required": false,
             "schema": {
               "type": "boolean"
@@ -10779,7 +10883,7 @@
             }
           },
           "409": {
-            "description": "A pipeline uses the secret as its Google Play service account",
+            "description": "Google Play or Firebase uses the secret as its service account",
             "content": {
               "application/json": {
                 "schema": {
@@ -10906,7 +11010,7 @@
           "Projects"
         ],
         "summary": "Delete a signing identity",
-        "description": "Refused while a pipeline's workflow settings pick it.",
+        "description": "Refused while a pipeline or its workflow settings pick it, unless `force` is set. Then signing is turned off in those pipelines.",
         "operationId": "delete_signing_identity",
         "parameters": [
           {
@@ -10925,6 +11029,15 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "name": "force",
+            "in": "query",
+            "description": "Delete it even when pipelines sign with it",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           }
         ],
@@ -16073,7 +16186,7 @@
           {
             "name": "force",
             "in": "query",
-            "description": "Delete even when Google Play publishing uses the secret",
+            "description": "Delete even when Google Play or Firebase uses the secret",
             "required": false,
             "schema": {
               "type": "boolean"
@@ -16112,7 +16225,7 @@
             }
           },
           "409": {
-            "description": "A pipeline uses the secret as its Google Play service account",
+            "description": "Google Play or Firebase uses the secret as its service account",
             "content": {
               "application/json": {
                 "schema": {
@@ -19943,6 +20056,13 @@
             "format": "int64",
             "description": "Pipelines whose iOS signing uses this key."
           },
+          "project_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The app the key belongs to. Absent for a key every app can use."
+          },
           "updated_at": {
             "type": "integer",
             "format": "int64"
@@ -23125,6 +23245,13 @@
           "private_key_base64": {
             "type": "string",
             "description": "Base64 of the `.p8` file downloaded from App Store Connect."
+          },
+          "project_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The app that owns the key. Without it, every app can use the key."
           }
         },
         "additionalProperties": false
@@ -23872,6 +23999,147 @@
           },
           "name": {
             "type": "string"
+          }
+        }
+      },
+      "Credential": {
+        "type": "object",
+        "description": "A stored credential. Its value is never returned.",
+        "required": [
+          "id",
+          "kind",
+          "scope",
+          "name",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What tells it apart: the service account's email, the App Store\nConnect key ID, the key alias or the Apple team."
+          },
+          "expires_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When the certificate or the first of its profiles expires."
+          },
+          "id": {
+            "type": "string"
+          },
+          "issuer_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The issuer ID of an App Store Connect key."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/CredentialKind"
+          },
+          "name": {
+            "type": "string",
+            "description": "Unique among the secrets, keys or signing identities of its scope."
+          },
+          "overridden": {
+            "type": "boolean",
+            "description": "The app has a secret of the same name, which wins over this one."
+          },
+          "pipeline_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pipeline_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "project_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "scope": {
+            "$ref": "#/components/schemas/SecretScope",
+            "description": "`instance` belongs to the organization and every app can use it."
+          },
+          "updated_at": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "used_by": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CredentialUse"
+            },
+            "description": "Connections and pipeline settings that use it. Pipeline files and\ncommands that name it are not listed."
+          }
+        }
+      },
+      "CredentialKind": {
+        "type": "string",
+        "description": "What a stored credential is.",
+        "enum": [
+          "secret",
+          "google_service_account",
+          "app_store_connect_key",
+          "android_keystore",
+          "ios_distribution"
+        ]
+      },
+      "CredentialPurpose": {
+        "type": "string",
+        "description": "What a stored credential is used for.",
+        "enum": [
+          "google_play",
+          "firebase",
+          "app_store",
+          "signing"
+        ]
+      },
+      "CredentialUse": {
+        "type": "object",
+        "description": "One use of a stored credential: an app's connection, or a pipeline.",
+        "required": [
+          "purpose",
+          "project_id",
+          "project_name"
+        ],
+        "properties": {
+          "pipeline_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The pipeline, when its own settings pick the credential."
+          },
+          "pipeline_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "project_name": {
+            "type": "string"
+          },
+          "purpose": {
+            "$ref": "#/components/schemas/CredentialPurpose"
           }
         }
       },
@@ -26208,6 +26476,20 @@
           "total": {
             "type": "integer",
             "format": "int64"
+          }
+        }
+      },
+      "ListCredentialsResponse": {
+        "type": "object",
+        "required": [
+          "credentials"
+        ],
+        "properties": {
+          "credentials": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Credential"
+            }
           }
         }
       },
