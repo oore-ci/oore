@@ -11,11 +11,11 @@ use oore_contract::{
     ImportedPlayPublish, ListAllPipelinesResponse, ListPipelinesResponse,
     MAX_BUILD_TIMEOUT_MINUTES, MAX_PLAN_REPOSITORY_YAML_BYTES, OkResponse, Pipeline,
     PipelineDetailResponse, PipelineExecutionConfig, PipelineFileState, PipelineListing,
-    PipelinePlanPreview, PipelineWorkflowSummary, PipelineWorkflowsResponse, PlanPipelineRequest,
-    PlanPipelineResponse, PlanRequest, RepositoryConfig, SigningSpec, SizeBudget, TriggerConfig,
-    TriggerSpec, UpdatePipelineRequest, ValidatePipelineRequest, ValidatePipelineResponse,
-    is_valid_pipeline_env_key, is_valid_workflow_name, normalize_runner_labels,
-    parse_repository_config,
+    PipelinePlanPreview, PipelineRefPlanResponse, PipelineWorkflowSummary,
+    PipelineWorkflowsResponse, PlanPipelineRequest, PlanPipelineResponse, PlanRequest,
+    RepositoryConfig, SigningSpec, SizeBudget, TriggerConfig, TriggerSpec, UpdatePipelineRequest,
+    ValidatePipelineRequest, ValidatePipelineResponse, is_valid_pipeline_env_key,
+    is_valid_workflow_name, normalize_runner_labels, parse_repository_config,
     pipeline_config::select_v1_platforms,
     pipeline_export::{FormSettings, export_form_settings},
     pipeline_import::{ImportContext, import_form_settings},
@@ -1664,6 +1664,114 @@ pub async fn plan_pipeline(
     Ok(Json(plan_request(req)?))
 }
 
+#[derive(Debug, Deserialize)]
+pub struct PipelineRefPlanQuery {
+    #[serde(rename = "ref")]
+    reference: Option<String>,
+    workflow: Option<String>,
+    platform: Option<BuildPlatform>,
+}
+
+/// `GET /v1/pipelines/{pipeline_id}/plan` — what a build of this pipeline
+/// would run at a branch, tag or commit. Without a repository file there, the
+/// pipeline's own settings are planned, as the runner does.
+pub async fn plan_pipeline_ref(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Path(pipeline_id): Path<String>,
+    Query(query): Query<PipelineRefPlanQuery>,
+) -> ApiResult<PipelineRefPlanResponse> {
+    use crate::repository_workflows::{
+        PipelineFile, load_pipeline_file, project_default_reference,
+    };
+    let pool = &state.db;
+    let row = sqlx::query("SELECT * FROM pipelines WHERE id = ?1")
+        .bind(&pipeline_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(map_store_error("Failed to fetch pipeline"))?
+        .ok_or_else(|| not_found("not_found", "Pipeline not found"))?;
+    let pipeline = row_to_pipeline(&row);
+    crate::project_rbac::require_project_access(
+        pool,
+        &auth.0,
+        &pipeline.project_id,
+        ProjectPermission::Read,
+    )
+    .await?;
+
+    let asked = |value: Option<String>| {
+        value
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    };
+    let reference = match asked(query.reference) {
+        Some(reference) => Some(reference),
+        None => project_default_reference(pool, &pipeline.project_id).await?,
+    };
+    let file = match &reference {
+        Some(reference) => {
+            load_pipeline_file(
+                pool,
+                &state.encryption_key,
+                &pipeline.project_id,
+                &pipeline.config_path,
+                Some(reference),
+            )
+            .await?
+        }
+        None => None,
+    };
+    let build_play_bundle = crate::pipeline_publish::load_google_play(pool, &pipeline_id)
+        .await
+        .map_err(map_store_error("Failed to load Google Play settings"))?
+        .is_some_and(|(config, _)| config.enabled);
+    let workflow = asked(query.workflow);
+    let selected = query.platform.as_ref().map(std::slice::from_ref);
+    let (path, result) = match file {
+        Some(PipelineFile::Parsed { path, config }) => {
+            // A default workflow the file no longer has must not hide the plan
+            // of the ones it does have.
+            let default = pipeline.workflow.filter(|name| {
+                config
+                    .workflow_names()
+                    .into_iter()
+                    .any(|known| known == name.as_str())
+            });
+            let workflow = workflow.or(default);
+            let plan =
+                plan_repository_config(&config, workflow.as_deref(), selected, build_play_bundle);
+            (Some(path), plan)
+        }
+        Some(PipelineFile::Invalid { path, error }) => {
+            (Some(path), invalid_plan(error_lines(&error)))
+        }
+        Some(PipelineFile::Missing) | None => {
+            let mut plan = plan_form_config(
+                pipeline.execution_config,
+                workflow.as_deref(),
+                selected,
+                build_play_bundle,
+            );
+            // Providers answer the same for a missing file and a missing ref,
+            // so a mistyped branch must not pass for one without a file.
+            if let Some(reference) = &reference {
+                plan.notices.push(format!(
+                    "No repository file was found at '{reference}', or it does not exist. \
+                     This is the plan of the pipeline's own settings."
+                ));
+            }
+            (None, plan)
+        }
+    };
+    Ok(Json(PipelineRefPlanResponse {
+        pipeline_id,
+        reference,
+        path,
+        result,
+    }))
+}
+
 /// `POST /v1/pipelines/export-yaml` — the pipeline's form settings as a
 /// `version: 2` `.oore.yaml`, checked to plan the same as the settings.
 pub async fn export_pipeline_yaml(
@@ -1886,10 +1994,18 @@ fn plan_repository_yaml(
     selected: Option<&[BuildPlatform]>,
     build_play_bundle: bool,
 ) -> PlanPipelineResponse {
-    let config = match parse_repository_config(raw) {
-        Ok(config) => config,
-        Err(error) => return invalid_plan(error_lines(&error)),
-    };
+    match parse_repository_config(raw) {
+        Ok(config) => plan_repository_config(&config, workflow, selected, build_play_bundle),
+        Err(error) => invalid_plan(error_lines(&error)),
+    }
+}
+
+fn plan_repository_config(
+    config: &RepositoryConfig,
+    workflow: Option<&str>,
+    selected: Option<&[BuildPlatform]>,
+    build_play_bundle: bool,
+) -> PlanPipelineResponse {
     let workflows: Vec<String> = config
         .workflow_names()
         .into_iter()
@@ -2679,5 +2795,141 @@ mod delete_tests {
             .await
             .unwrap();
         assert_eq!(pipelines, 0);
+    }
+}
+
+#[cfg(test)]
+mod ref_plan_tests {
+    use serde_json::Value;
+
+    fn git(repo: &std::path::Path, args: &[&str]) {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["-c", "user.name=Oore", "-c", "user.email=oore@example.com"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+
+    fn commit(repo: &std::path::Path, yaml: &str) {
+        std::fs::write(repo.join(".oore.yaml"), yaml).unwrap();
+        git(repo, &["add", "-A"]);
+        git(repo, &["commit", "-q", "-m", "change"]);
+    }
+
+    fn commands(answer: &Value) -> Vec<&str> {
+        answer["result"]["plan"]["steps"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|step| step["run"].as_str().unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_pipeline_is_planned_as_its_file_is_at_the_asked_branch() {
+        let repo = tempfile::tempdir().unwrap();
+        git(repo.path(), &["init", "-q", "-b", "empty"]);
+        git(
+            repo.path(),
+            &["commit", "-q", "--allow-empty", "-m", "start"],
+        );
+        git(repo.path(), &["checkout", "-q", "-b", "main"]);
+        commit(
+            repo.path(),
+            "version: 2\ntargets:\n  android:\n    build: flutter build apk --flavor main\n\
+             workflows:\n  adhoc: {}\n  release: {}\n",
+        );
+        git(repo.path(), &["checkout", "-q", "-b", "feature"]);
+        commit(
+            repo.path(),
+            "version: 2\nenv:\n  API: hush-hush\ntargets:\n  android:\n    build: flutter build apk --flavor feature\n\
+             workflows:\n  nightly: {}\n",
+        );
+        git(repo.path(), &["checkout", "-q", "-b", "broken"]);
+        commit(repo.path(), "version: 2\nnonsense: true\n");
+
+        let daemon = crate::store::test_db::TestDaemon::start(&[
+            "INSERT INTO users (id, email, oidc_subject, role, created_at, updated_at) \
+             VALUES ('u1', 'lead@example.com', 'u1', 'owner', 0, 0), \
+                    ('out', 'out@example.com', 'out', 'developer', 0, 0)",
+            "INSERT INTO integrations (id, provider, host_url, auth_mode, created_by, created_at, updated_at) \
+             VALUES ('i1', 'local_git', 'local://filesystem', 'local_path', 'u1', 0, 0)",
+            "INSERT INTO integration_installations (id, integration_id, external_id, account_name, created_at, updated_at) \
+             VALUES ('inst1', 'i1', 'x', 'local', 0, 0)",
+            "INSERT INTO integration_repositories (id, installation_id, external_id, full_name, default_branch, html_url, created_at, updated_at) \
+             VALUES ('r1', 'inst1', 'x', 'app', 'main', 'x', 0, 0)",
+            "INSERT INTO projects (id, name, repository_id, created_by, created_at, updated_at) \
+             VALUES ('p1', 'App', 'r1', 'u1', 0, 0)",
+            "INSERT INTO pipelines (id, project_id, name, config_path, workflow, execution_config, created_at, updated_at) \
+             VALUES ('pl1', 'p1', 'App', '.oore.yaml', 'release', '{\"platforms\":[\"android\"]}', 0, 0)",
+        ])
+        .await;
+        sqlx::query("UPDATE integration_repositories SET external_id = ?1, html_url = ?1")
+            .bind(repo.path().to_str().unwrap())
+            .execute(&daemon.pool)
+            .await
+            .unwrap();
+        let get = async |user: &str, query: &str| {
+            let response = daemon
+                .client
+                .get(format!("{}/v1/pipelines/pl1/plan{query}", daemon.base))
+                .bearer_auth(daemon.session(user).await)
+                .send()
+                .await
+                .unwrap();
+            let status = response.status().as_u16();
+            (status, response.json::<Value>().await.unwrap())
+        };
+
+        // The default branch and the pipeline's default workflow.
+        let (status, main) = get("u1", "").await;
+        assert_eq!(status, 200, "{main}");
+        assert_eq!(main["ref"], "main");
+        assert_eq!(main["path"], ".oore.yaml");
+        assert_eq!(main["result"]["plan"]["workflow"], "release");
+        assert!(
+            commands(&main).contains(&"flutter build apk --flavor main"),
+            "{main}"
+        );
+
+        // Another branch, which no longer has that workflow.
+        let (_, feature) = get("u1", "?ref=feature").await;
+        assert_eq!(
+            feature["result"]["plan"]["workflow"], "nightly",
+            "{feature}"
+        );
+        assert!(commands(&feature).contains(&"flutter build apk --flavor feature"));
+        assert_eq!(
+            feature["result"]["plan"]["env_keys"],
+            serde_json::json!(["API"])
+        );
+        assert!(!feature.to_string().contains("hush-hush"));
+
+        // Asked for by name, a missing workflow or platform is an error.
+        for query in ["?ref=feature&workflow=release", "?platform=ios"] {
+            let (status, answer) = get("u1", query).await;
+            assert_eq!(status, 200, "{answer}");
+            assert_eq!(answer["result"]["valid"], false, "{query}: {answer}");
+        }
+
+        let (_, broken) = get("u1", "?ref=broken").await;
+        assert_eq!(broken["path"], ".oore.yaml");
+        assert_eq!(broken["result"]["valid"], false);
+
+        // No file there: the pipeline's own settings, and it says so.
+        for reference in ["empty", "mistyped"] {
+            let (_, form) = get("u1", &format!("?ref={reference}")).await;
+            assert_eq!(form.get("path"), None);
+            assert_eq!(form["result"]["valid"], true, "{form}");
+            let notice = form["result"]["notices"][0].as_str().unwrap();
+            assert!(notice.contains(reference), "{notice}");
+        }
+
+        assert_eq!(get("u1", "?ref=--all").await.0, 400);
+        let (status, _) = get("out", "").await;
+        assert!(matches!(status, 403 | 404), "{status}");
     }
 }

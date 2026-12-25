@@ -7,7 +7,6 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use oore_contract::WebhookResponse;
 use ring::hmac;
-use serde::Serialize;
 use sha2::{Digest, Sha256};
 use sqlx::Row;
 use tokio::sync::mpsc;
@@ -38,7 +37,6 @@ struct CachedWebhookSecret {
     integration_id: String,
     repository_id: Option<String>,
     repository_external_id: Option<String>,
-    repository_full_name: Option<String>,
     secret: Vec<u8>,
 }
 
@@ -118,7 +116,7 @@ async fn get_webhook_secrets(
     let query = match provider {
         WebhookProvider::Github => {
             "SELECT i.id AS integration_id, NULL AS repository_id, \
-                    NULL AS repository_external_id, NULL AS repository_full_name, \
+                    NULL AS repository_external_id, \
                     c.encrypted_value AS encrypted_secret \
              FROM integrations i \
              JOIN integration_credentials c ON c.integration_id = i.id \
@@ -128,7 +126,6 @@ async fn get_webhook_secrets(
         WebhookProvider::Gitlab => {
             "SELECT i.id AS integration_id, r.id AS repository_id, \
                     r.external_id AS repository_external_id, \
-                    r.full_name AS repository_full_name, \
                     s.encrypted_secret \
              FROM integration_repository_webhook_secrets s \
              JOIN integration_repositories r ON r.id = s.repository_id \
@@ -158,7 +155,6 @@ async fn get_webhook_secrets(
             integration_id,
             repository_id: row.get("repository_id"),
             repository_external_id: row.get("repository_external_id"),
-            repository_full_name: row.get("repository_full_name"),
             secret: secret.into_bytes(),
         });
     }
@@ -182,14 +178,11 @@ async fn match_webhook_secret(
         return Ok(Some(found.clone()));
     }
     let refreshed = get_webhook_secrets(pool, encryption_key, provider, true).await?;
-    if Arc::ptr_eq(&secrets, &refreshed) {
-        return Ok(None);
-    }
     Ok(refreshed.iter().find(|c| predicate(c)).cloned())
 }
 
 /// Normalized webhook event for downstream processing.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct NormalizedWebhookEvent {
     pub provider: String,
     pub event_type: String,
@@ -374,8 +367,6 @@ fn json_non_empty_string(value: Option<&serde_json::Value>) -> Option<String> {
         .map(str::to_string)
 }
 
-// ── GitHub webhook handler ──────────────────────────────────────
-
 /// `POST /v1/webhooks/github` — GitHub webhook receiver.
 ///
 /// No auth middleware, no CORS — called directly by GitHub.
@@ -410,6 +401,10 @@ pub async fn github_webhook(
             warn!("GitHub webhook signature verification failed for all integrations");
             unauthorized("invalid_signature", "Webhook signature verification failed")
         })?;
+    // Its permissions, repositories or suspension changed.
+    if event_type.starts_with("installation") {
+        super::github::forget_installation_tokens(&integration_id);
+    }
 
     if !delivery_id.is_empty() && is_duplicate_delivery(&pool, &integration_id, delivery_id).await?
     {
@@ -445,7 +440,6 @@ pub async fn github_webhook(
     }))
 }
 
-/// Verify GitHub HMAC-SHA256 signature.
 fn verify_github_signature(signature_header: &str, body: &[u8], secret: &[u8]) -> bool {
     let Some(expected) = signature_header.strip_prefix("sha256=") else {
         return false;
@@ -538,8 +532,6 @@ fn normalize_github_event(
     }
 }
 
-// ── GitLab webhook handler ──────────────────────────────────────
-
 /// `POST /v1/webhooks/gitlab` — GitLab webhook receiver.
 ///
 /// No auth middleware, no CORS — called directly by GitLab.
@@ -585,7 +577,6 @@ pub async fn gitlab_webhook(
     })?;
     let integration_id = matched.integration_id;
     let repository_id = matched.repository_id.ok_or_else(invalid_token)?;
-    matched.repository_full_name.ok_or_else(invalid_token)?;
 
     if event_uuid.is_empty() {
         let mut hasher = Sha256::new();
@@ -703,38 +694,12 @@ fn normalize_gitlab_event(
     }
 }
 
-// ── Webhook event processing ────────────────────────────────────
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WebhookTriggerDecision {
     Trigger,
     Ignore(&'static str),
     NotActionable,
 }
-
-struct ChangeRequestPolicyMessages {
-    incomplete_revision: &'static str,
-    incomplete_repository: &'static str,
-    ambiguous_target: &'static str,
-    external_fork: &'static str,
-    missing_target_name: &'static str,
-}
-
-const PR_POLICY_MESSAGES: ChangeRequestPolicyMessages = ChangeRequestPolicyMessages {
-    incomplete_revision: "pull request revision identity is incomplete",
-    incomplete_repository: "pull request repository identity is incomplete",
-    ambiguous_target: "pull request target repository is ambiguous",
-    external_fork: "external-fork pull request revisions are blocked by policy",
-    missing_target_name: "pull request target repository name is missing",
-};
-
-const MR_POLICY_MESSAGES: ChangeRequestPolicyMessages = ChangeRequestPolicyMessages {
-    incomplete_revision: "merge request revision identity is incomplete",
-    incomplete_repository: "merge request repository identity is incomplete",
-    ambiguous_target: "merge request target repository is ambiguous",
-    external_fork: "external-fork merge request revisions are blocked by policy",
-    missing_target_name: "merge request target repository name is missing",
-};
 
 async fn registered_target_repository_matches(
     pool: &sqlx::SqlitePool,
@@ -759,26 +724,35 @@ async fn registered_target_repository_matches(
 async fn verify_change_request_target(
     pool: &sqlx::SqlitePool,
     event: &NormalizedWebhookEvent,
-    msgs: &ChangeRequestPolicyMessages,
 ) -> anyhow::Result<WebhookTriggerDecision> {
     if event.change_number.is_none() || event.commit_sha.as_deref().is_none_or(str::is_empty) {
-        return Ok(WebhookTriggerDecision::Ignore(msgs.incomplete_revision));
+        return Ok(WebhookTriggerDecision::Ignore(
+            "pull or merge request revision identity is incomplete",
+        ));
     }
     let (Some(repository_id), Some(source_id), Some(target_id)) = (
         event.repository_external_id.as_deref(),
         event.source_repository_external_id.as_deref(),
         event.target_repository_external_id.as_deref(),
     ) else {
-        return Ok(WebhookTriggerDecision::Ignore(msgs.incomplete_repository));
+        return Ok(WebhookTriggerDecision::Ignore(
+            "pull or merge request repository identity is incomplete",
+        ));
     };
     if repository_id != target_id {
-        return Ok(WebhookTriggerDecision::Ignore(msgs.ambiguous_target));
+        return Ok(WebhookTriggerDecision::Ignore(
+            "pull or merge request target repository is ambiguous",
+        ));
     }
     if source_id != target_id {
-        return Ok(WebhookTriggerDecision::Ignore(msgs.external_fork));
+        return Ok(WebhookTriggerDecision::Ignore(
+            "external-fork pull or merge request revisions are blocked by policy",
+        ));
     }
     let Some(repository_full_name) = event.repository_full_name.as_deref() else {
-        return Ok(WebhookTriggerDecision::Ignore(msgs.missing_target_name));
+        return Ok(WebhookTriggerDecision::Ignore(
+            "pull or merge request target repository name is missing",
+        ));
     };
     if !registered_target_repository_matches(
         pool,
@@ -848,7 +822,7 @@ async fn webhook_trigger_decision(
                     "pull request action does not introduce a revision",
                 ));
             }
-            verify_change_request_target(pool, event, &PR_POLICY_MESSAGES).await
+            verify_change_request_target(pool, event).await
         }
         "Merge Request Hook" => {
             let revision_action = match event.action.as_deref() {
@@ -868,7 +842,7 @@ async fn webhook_trigger_decision(
                     "merge request action does not prove a new revision",
                 ));
             }
-            verify_change_request_target(pool, event, &MR_POLICY_MESSAGES).await
+            verify_change_request_target(pool, event).await
         }
         _ => Ok(WebhookTriggerDecision::NotActionable),
     }
@@ -915,7 +889,6 @@ async fn fail_exhausted_webhook_leases(pool: &sqlx::SqlitePool) -> Result<u64, s
     Ok(result.rows_affected())
 }
 
-/// Load and process one claimed webhook event.
 async fn process_claimed_webhook(
     pool: &sqlx::SqlitePool,
     encryption_key: &[u8],
@@ -1031,11 +1004,7 @@ fn spawn_source_refresh(
     ) else {
         return;
     };
-    // A deleted branch reports an all-zero commit.
-    if oore_contract::TriggerConfig::normalize_event(&event.event_type) != "push"
-        || sha.is_empty()
-        || sha.bytes().all(|byte| byte == b'0')
-    {
+    if oore_contract::TriggerConfig::normalize_event(&event.event_type) != "push" {
         return;
     }
     let changed_files = event.changed_files.as_deref();

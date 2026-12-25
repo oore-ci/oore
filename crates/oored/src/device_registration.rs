@@ -371,13 +371,12 @@ pub async fn callback(
         &pipeline_id,
         &device.udid,
         &name,
-        "IOS",
         &user_id,
         &email,
     )
     .await
     {
-        Ok(_) => {
+        Ok(()) => {
             info!(registration_id = %id, %pipeline_id, "iPhone registered from the install page");
             finish(&state.db, &id, "registered", Some(&device.udid), None).await;
             crate::store::audit_event(

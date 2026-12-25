@@ -6,6 +6,9 @@
 //! any build workspace and contain no symlinks, so VM isolation can share them
 //! into a guest unchanged (see [`RunnerCaches::mounts`]).
 //!
+//! VM builds of a project share one set of directories that no other project
+//! and no host build uses (see [`CacheScope`]).
+//!
 //! Lockfile hashes decide whether a build is a hit: a key that a previous
 //! successful build recorded means the same dependency set is already on disk.
 //! After each build the runner measures the caches and evicts the least
@@ -14,7 +17,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{ErrorKind, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use anyhow::Context;
@@ -57,18 +60,76 @@ pub(crate) struct CacheMount {
 struct CacheDirSpec {
     name: &'static str,
     env: Option<&'static str>,
-    /// Subtrees whose entries at the given depth are evicted as one unit.
+    /// Subtrees whose entries at the given depth are evicted as one unit; depth
+    /// 0 is the subtree itself.
     /// Anything outside them is counted but never evicted.
     units: &'static [(&'static str, usize)],
-    stops_gradle: bool,
+    users: CacheUsers,
 }
 
-const CACHE_DIRS: [CacheDirSpec; 6] = [
+/// Which builds get a cache directory for their steps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CacheUsers {
+    AllBuilds,
+    /// Host builds keep these where the tool itself does.
+    VmBuilds,
+    /// The runner keeps it to itself, so it is never shared into a VM.
+    Runner,
+}
+
+/// Holds one folder per project whose builds run in a VM.
+const VM_CACHES: &str = "vm";
+
+/// The builds that share one set of cache directories. A guest can write
+/// anything into its shares, so each project's VM builds have their own.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct CacheScope {
+    /// The project's folder name under [`VM_CACHES`]; `None` for host builds.
+    vm_project: Option<String>,
+}
+
+impl CacheScope {
+    /// Every host build on this runner.
+    pub(crate) const HOST: Self = Self { vm_project: None };
+
+    /// The VM builds of one project.
+    pub(crate) fn vm(project_id: &str) -> Self {
+        Self {
+            vm_project: Some(hex::encode(&Sha256::digest(project_id.as_bytes())[..16])),
+        }
+    }
+
+    /// The key of `name` in the runner's cache state.
+    fn state_key(&self, name: &str) -> String {
+        match &self.vm_project {
+            Some(project) => format!("{VM_CACHES}/{project}/{name}"),
+            None => name.to_string(),
+        }
+    }
+
+    /// The caches that live in this scope.
+    fn specs(&self) -> impl Iterator<Item = &'static CacheDirSpec> {
+        let vm = self.vm_project.is_some();
+        CACHE_DIRS.iter().filter(move |spec| match spec.users {
+            CacheUsers::AllBuilds => true,
+            CacheUsers::VmBuilds => vm,
+            CacheUsers::Runner => !vm,
+        })
+    }
+}
+
+/// Holds one bare clone per project and repository (see
+/// [`RunnerCaches::source_dir`]).
+const SOURCE_CACHE: &str = "source";
+
+const DERIVED_DATA: &str = "derived-data";
+
+const CACHE_DIRS: [CacheDirSpec; 7] = [
     CacheDirSpec {
         name: "pub",
         env: Some("PUB_CACHE"),
         units: &[("hosted", 2), ("hosted-hashes", 2), ("git", 1)],
-        stops_gradle: false,
+        users: CacheUsers::AllBuilds,
     },
     CacheDirSpec {
         name: "gradle",
@@ -80,25 +141,25 @@ const CACHE_DIRS: [CacheDirSpec; 6] = [
             ("daemon", 1),
             ("native", 1),
         ],
-        stops_gradle: true,
+        users: CacheUsers::AllBuilds,
     },
     CacheDirSpec {
         name: "cocoapods",
         env: Some("CP_CACHE_DIR"),
         units: &[("Pods", 2)],
-        stops_gradle: false,
+        users: CacheUsers::AllBuilds,
     },
     CacheDirSpec {
         name: "cocoapods-specs",
         env: Some("CP_HOME_DIR"),
         units: &[("repos", 1)],
-        stops_gradle: false,
+        users: CacheUsers::AllBuilds,
     },
     CacheDirSpec {
-        name: "derived-data",
+        name: DERIVED_DATA,
         env: None,
-        units: &[(".", 1)],
-        stops_gradle: false,
+        units: &[("", 0)],
+        users: CacheUsers::VmBuilds,
     },
     // Android SDK packages VM builds installed; a host build installs into
     // the host's SDK, which persists on its own.
@@ -111,7 +172,13 @@ const CACHE_DIRS: [CacheDirSpec; 6] = [
             ("ndk", 1),
             ("cmake", 1),
         ],
-        stops_gradle: false,
+        users: CacheUsers::VmBuilds,
+    },
+    CacheDirSpec {
+        name: SOURCE_CACHE,
+        env: None,
+        units: &[(".", 1)],
+        users: CacheUsers::Runner,
     },
 ];
 
@@ -186,9 +253,10 @@ struct CacheState {
     stats: Option<CacheStats>,
 }
 
-/// The lockfile keys of one build, captured right after checkout.
+/// The lockfile keys of one build, captured before its steps run.
 #[derive(Debug, Default)]
 pub(crate) struct CacheObservation {
+    scope: CacheScope,
     keys: Vec<(LockKind, String)>,
     pub_packages: Vec<(String, String)>,
     /// Lines for the build log, one per cache.
@@ -263,37 +331,89 @@ impl RunnerCaches {
             "runner cache root {} is not a directory",
             root.display()
         );
-        for spec in &CACHE_DIRS {
-            create_private_dir_all(&root.join(spec.name))?;
-        }
-        Ok(Self {
+        let caches = Self {
             root,
             max_bytes,
             xcode_derived_data,
             host_gradle_home: None,
             workspace_marker: format!("/{workspace_prefix}"),
-        })
+        };
+        caches.create_scope_dirs(&CacheScope::HOST)?;
+        if let Err(error) = caches.move_shared_vm_caches() {
+            eprintln!("Warning: could not move the VM caches of an older runner: {error}");
+        }
+        Ok(caches)
+    }
+
+    /// Runners up to 0.1.54-alpha.21 kept every project's VM DerivedData in one
+    /// folder, by the same project names, and shared one set of Android SDK
+    /// packages between all projects.
+    fn move_shared_vm_caches(&self) -> std::io::Result<()> {
+        let shared = self.root.join(DERIVED_DATA);
+        if let Ok(projects) = fs::read_dir(&shared) {
+            for project in projects.flatten() {
+                let own = self.root.join(VM_CACHES).join(project.file_name());
+                let target = own.join(DERIVED_DATA);
+                if project.file_type()?.is_dir() && !target.exists() {
+                    create_private_dir_all(&own)?;
+                    fs::rename(project.path(), target)?;
+                }
+            }
+        }
+        remove_path(&shared)?;
+        remove_path(&self.root.join("android-sdk"))
+    }
+
+    /// Where `scope` keeps its cache directories.
+    fn scope_root(&self, scope: &CacheScope) -> PathBuf {
+        match &scope.vm_project {
+            Some(project) => self.root.join(VM_CACHES).join(project),
+            None => self.root.clone(),
+        }
+    }
+
+    fn create_scope_dirs(&self, scope: &CacheScope) -> std::io::Result<()> {
+        let root = self.scope_root(scope);
+        for spec in scope.specs() {
+            create_private_dir_all(&root.join(spec.name))?;
+        }
+        Ok(())
+    }
+
+    /// The host scope and one scope for every project with VM caches.
+    fn scopes(&self) -> Vec<CacheScope> {
+        let mut scopes = vec![CacheScope::HOST];
+        if let Ok(projects) = fs::read_dir(self.root.join(VM_CACHES)) {
+            scopes.extend(projects.flatten().filter_map(|project| {
+                project.file_type().ok()?.is_dir().then_some(CacheScope {
+                    vm_project: Some(project.file_name().to_str()?.to_string()),
+                })
+            }));
+        }
+        scopes
     }
 
     pub(crate) fn root(&self) -> &Path {
         &self.root
     }
 
-    /// Every cache directory, for sharing into a VM.
-    pub(crate) fn mounts(&self) -> Vec<CacheMount> {
-        CACHE_DIRS
-            .iter()
+    /// Every cache directory the build steps of `scope` use.
+    pub(crate) fn mounts(&self, scope: &CacheScope) -> Vec<CacheMount> {
+        let root = self.scope_root(scope);
+        scope
+            .specs()
+            .filter(|spec| spec.users != CacheUsers::Runner)
             .map(|spec| CacheMount {
                 name: spec.name,
                 env: spec.env,
-                host_dir: self.root.join(spec.name),
+                host_dir: root.join(spec.name),
             })
             .collect()
     }
 
     /// The environment that points build steps at the host cache directories.
     pub(crate) fn step_env(&self) -> Vec<(String, String)> {
-        self.mounts()
+        self.mounts(&CacheScope::HOST)
             .into_iter()
             .filter_map(|mount| {
                 mount.env.map(|env| {
@@ -306,6 +426,19 @@ impl RunnerCaches {
             .collect()
     }
 
+    /// Where the runner keeps its clone of `repo_url` for one project. Projects
+    /// never share a clone, even of the same repository, so a build cannot see
+    /// objects that only another project's credentials could fetch.
+    pub(crate) fn source_dir(&self, project_id: &str, repo_url: &str) -> std::io::Result<PathBuf> {
+        let digest = Sha256::digest(format!("{project_id}\0{repo_url}"));
+        let dir = self
+            .root
+            .join(SOURCE_CACHE)
+            .join(hex::encode(&digest[..16]));
+        create_private_dir_all(&dir)?;
+        Ok(dir)
+    }
+
     /// The last measurement, so a restarted runner reports sizes at once.
     pub(crate) fn last_stats(&self) -> Option<CacheStats> {
         self.load_state().stats
@@ -315,10 +448,13 @@ impl RunnerCaches {
         self.load_state().purged_at
     }
 
-    /// Hashes the workspace lockfiles and describes each cache as a hit or miss.
-    pub(crate) fn observe(&self, workspace: &Path) -> CacheObservation {
+    /// Hashes the workspace lockfiles and describes each cache of `scope` as a
+    /// hit or miss.
+    pub(crate) fn observe(&self, scope: CacheScope, workspace: &Path) -> CacheObservation {
         let state = self.load_state();
         let lockfiles = find_lockfiles(workspace);
+        let root = self.scope_root(&scope);
+        let gradle = root.join("gradle");
         let mut observation = CacheObservation::default();
         let size = state.stats.as_ref().map_or_default(|stats| {
             format!(
@@ -327,16 +463,20 @@ impl RunnerCaches {
                 format_bytes(self.max_bytes)
             )
         });
-        observation.lines.push(format!(
-            "Dependency caches at {}{size}",
-            self.root.display()
-        ));
-        if let Err(error) = self.remove_gradle_init_scripts() {
+        observation
+            .lines
+            .push(format!("Dependency caches at {}{size}", root.display()));
+        if let Err(error) = self.create_scope_dirs(&scope) {
+            observation
+                .lines
+                .push(format!("  could not create the cache directories: {error}"));
+        }
+        if let Err(error) = self.remove_gradle_init_scripts(&gradle) {
             observation.lines.push(format!(
                 "  gradle: could not remove init scripts of earlier builds: {error}"
             ));
         }
-        match self.sync_host_gradle_properties() {
+        match self.sync_host_gradle_properties(&gradle) {
             Ok(Some(source)) => observation.lines.push(format!(
                 "  gradle: using settings from {}",
                 source.display()
@@ -363,7 +503,7 @@ impl RunnerCaches {
             let key = lockfile_key(&files);
             let hit = state
                 .keys
-                .get(kind.name())
+                .get(&scope.state_key(kind.name()))
                 .is_some_and(|keys| keys.contains_key(&key));
             let short = &key[..12];
             observation.lines.push(if hit {
@@ -403,21 +543,20 @@ impl RunnerCaches {
                 }
             ));
         }
+        observation.scope = scope;
         observation
     }
 
     /// Removes the init scripts an earlier build left in the runner's Gradle
     /// home: Gradle runs them in every later build. The user's own Gradle home
     /// is never touched, even when the runner's one points at it.
-    fn remove_gradle_init_scripts(&self) -> std::io::Result<()> {
-        let managed = self.root.join("gradle");
-        if !fs::symlink_metadata(&managed)?.is_dir() {
+    fn remove_gradle_init_scripts(&self, managed: &Path) -> std::io::Result<()> {
+        if !fs::symlink_metadata(managed)?.is_dir() {
             return Ok(());
         }
         if let Some(host) = &self.host_gradle_home
-            && fs::canonicalize(host).is_ok_and(|host| {
-                fs::canonicalize(&managed).map_or(true, |managed| managed == host)
-            })
+            && fs::canonicalize(host)
+                .is_ok_and(|host| fs::canonicalize(managed).map_or(true, |managed| managed == host))
         {
             return Ok(());
         }
@@ -437,8 +576,8 @@ impl RunnerCaches {
     /// Copies the host's `gradle.properties` into the runner's Gradle home so
     /// proxy (`systemProp.*`) and JVM settings still apply. A copy, not a
     /// symlink, so the directory stays self-contained for VM mounts.
-    fn sync_host_gradle_properties(&self) -> std::io::Result<Option<PathBuf>> {
-        let target = self.root.join("gradle/gradle.properties");
+    fn sync_host_gradle_properties(&self, managed: &Path) -> std::io::Result<Option<PathBuf>> {
+        let target = managed.join("gradle.properties");
         let source = self
             .host_gradle_home
             .as_ref()
@@ -453,7 +592,7 @@ impl RunnerCaches {
             }
         };
         if fs::read(&target).ok().as_deref() != Some(content.as_slice()) {
-            let temporary = self.root.join("gradle/gradle.properties.tmp");
+            let temporary = managed.join("gradle.properties.tmp");
             let mut options = fs::OpenOptions::new();
             options.write(true).create(true).truncate(true);
             #[cfg(unix)]
@@ -477,7 +616,10 @@ impl RunnerCaches {
         }
         let mut state = self.load_state();
         for (kind, key) in &observation.keys {
-            let keys = state.keys.entry(kind.name().to_string()).or_default();
+            let keys = state
+                .keys
+                .entry(observation.scope.state_key(kind.name()))
+                .or_default();
             keys.insert(key.clone(), now);
             while keys.len() > KEYS_PER_KIND {
                 let Some(oldest) = keys
@@ -495,13 +637,16 @@ impl RunnerCaches {
         }
         // Package directories are the eviction units of the pub cache; mark the
         // ones this build used so eviction sees them as recent.
-        let pub_root = self.root.join("pub/hosted");
-        if let Ok(hosts) = fs::read_dir(&pub_root) {
+        let pub_root = real_subdir(&self.scope_root(&observation.scope), "pub/hosted");
+        if let Some(hosts) = pub_root.and_then(|root| fs::read_dir(root).ok()) {
             let used_now = fs::FileTimes::new().set_modified(std::time::SystemTime::now());
             for host in hosts.flatten() {
                 for (name, version) in &observation.pub_packages {
-                    let dir = host.path().join(format!("{name}-{version}"));
-                    let _ = fs::set_times(&dir, used_now);
+                    if host.file_type().is_ok_and(|file_type| file_type.is_dir())
+                        && let Some(dir) = real_subdir(&host.path(), &format!("{name}-{version}"))
+                    {
+                        let _ = fs::set_times(&dir, used_now);
+                    }
                 }
             }
         }
@@ -511,24 +656,36 @@ impl RunnerCaches {
     /// and stores the result.
     pub(crate) fn maintain(&self, now: i64) -> CacheStats {
         let mut units = Vec::new();
-        let mut kinds = Vec::new();
-        let mut total = 0u64;
-        for spec in &CACHE_DIRS {
-            let dir = self.root.join(spec.name);
-            let (bytes, kind_units) = measure_cache_dir(&dir, spec.units);
-            total += bytes;
-            kinds.push(CacheUsage {
+        let mut kinds: Vec<CacheUsage> = CACHE_DIRS
+            .iter()
+            .map(|spec| CacheUsage {
                 name: spec.name.to_string(),
-                bytes,
-            });
-            units.extend(kind_units.into_iter().map(|unit| (spec, unit)));
+                bytes: 0,
+            })
+            .collect();
+        let mut total = 0u64;
+        for scope in self.scopes() {
+            let root = self.scope_root(&scope);
+            for spec in scope.specs() {
+                let (bytes, kind_units) = measure_cache_dir(&root.join(spec.name), spec.units);
+                total += bytes;
+                if let Some(kind) = kinds.iter_mut().find(|kind| kind.name == spec.name) {
+                    kind.bytes += bytes;
+                }
+                units.extend(
+                    kind_units
+                        .into_iter()
+                        .map(|unit| (spec.name, scope.clone(), unit)),
+                );
+            }
         }
         let mut xcode_bytes = 0;
         for (folder, _) in self.owned_xcode_derived_data() {
             let usage = measure(&folder);
             xcode_bytes += usage.bytes;
             units.push((
-                &CACHE_DIRS[4],
+                DERIVED_DATA,
+                CacheScope::HOST,
                 Unit {
                     path: folder,
                     bytes: usage.bytes,
@@ -536,7 +693,7 @@ impl RunnerCaches {
                 },
             ));
         }
-        if let Some(derived) = kinds.iter_mut().find(|kind| kind.name == "derived-data") {
+        if let Some(derived) = kinds.iter_mut().find(|kind| kind.name == DERIVED_DATA) {
             derived.bytes += xcode_bytes;
         }
         total += xcode_bytes;
@@ -545,21 +702,22 @@ impl RunnerCaches {
         let mut evicted_kinds = std::collections::HashSet::new();
         if total > self.max_bytes {
             let target = self.max_bytes / 100 * EVICTION_TARGET_PERCENT;
-            units.sort_by_key(|(_, unit)| unit.last_used);
+            units.sort_by_key(|(_, _, unit)| unit.last_used);
             let mut gradle_stopped = false;
-            for (spec, unit) in units {
+            for (name, scope, unit) in units {
                 if total <= target {
                     break;
                 }
-                if spec.stops_gradle && !gradle_stopped {
+                // A VM's daemons end with the VM.
+                if name == "gradle" && scope == CacheScope::HOST && !gradle_stopped {
                     stop_gradle_daemons(&self.root.join("gradle"));
                     gradle_stopped = true;
                 }
                 if remove_path(&unit.path).is_ok() {
                     total = total.saturating_sub(unit.bytes);
                     evicted += unit.bytes;
-                    evicted_kinds.insert(spec.name);
-                    if let Some(kind) = kinds.iter_mut().find(|kind| kind.name == spec.name) {
+                    evicted_kinds.insert(scope.state_key(name));
+                    if let Some(kind) = kinds.iter_mut().find(|kind| kind.name == name) {
                         kind.bytes = kind.bytes.saturating_sub(unit.bytes);
                     }
                 }
@@ -590,10 +748,10 @@ impl RunnerCaches {
     pub(crate) fn purge(&self, requested_at: i64, now: i64) -> anyhow::Result<CacheStats> {
         stop_gradle_daemons(&self.root.join("gradle"));
         for spec in &CACHE_DIRS {
-            let dir = self.root.join(spec.name);
-            remove_path(&dir)?;
-            create_private_dir_all(&dir)?;
+            remove_path(&self.root.join(spec.name))?;
         }
+        remove_path(&self.root.join(VM_CACHES))?;
+        self.create_scope_dirs(&CacheScope::HOST)?;
         for (folder, _) in self.owned_xcode_derived_data() {
             remove_path(&folder)?;
         }
@@ -668,7 +826,7 @@ fn create_private_dir_all(path: &Path) -> std::io::Result<()> {
     builder.create(path)
 }
 
-fn remove_path(path: &Path) -> std::io::Result<()> {
+pub(crate) fn remove_path(path: &Path) -> std::io::Result<()> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
@@ -846,12 +1004,40 @@ fn measure(path: &Path) -> Usage {
 fn measure_cache_dir(dir: &Path, unit_roots: &[(&str, usize)]) -> (u64, Vec<Unit>) {
     let mut units = Vec::new();
     for (relative, depth) in unit_roots {
-        collect_units(&dir.join(relative), *depth, &mut units);
+        if let Some(root) = real_subdir(dir, relative) {
+            collect_units(&root, *depth, &mut units);
+        }
     }
     (measure(dir).bytes, units)
 }
 
+/// `relative` under `dir`, if every step down is a real directory. Builds write
+/// these trees, and a link in one must not lead the runner out of it.
+fn real_subdir(dir: &Path, relative: &str) -> Option<PathBuf> {
+    let mut path = dir.to_path_buf();
+    for component in Path::new(relative).components() {
+        match component {
+            Component::CurDir => continue,
+            Component::Normal(name) => path.push(name),
+            _ => return None,
+        }
+        if !fs::symlink_metadata(&path).ok()?.is_dir() {
+            return None;
+        }
+    }
+    Some(path)
+}
+
 fn collect_units(dir: &Path, depth: usize, units: &mut Vec<Unit>) {
+    if depth == 0 {
+        let usage = measure(dir);
+        units.push(Unit {
+            path: dir.to_path_buf(),
+            bytes: usage.bytes,
+            last_used: usage.newest,
+        });
+        return;
+    }
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -974,7 +1160,7 @@ mod tests {
         assert_eq!(env.len(), 4);
         assert!(
             caches
-                .mounts()
+                .mounts(&CacheScope::HOST)
                 .iter()
                 .all(|mount| mount.host_dir.is_dir() && mount.host_dir.starts_with(&root))
         );
@@ -992,7 +1178,7 @@ mod tests {
             b"distributionUrl=gradle-8.10-all.zip\n",
         );
 
-        let first = caches.observe(&workspace);
+        let first = caches.observe(CacheScope::HOST, &workspace);
         assert!(
             first
                 .lines
@@ -1013,7 +1199,7 @@ mod tests {
         );
 
         caches.record(&first, false, 10);
-        let after_failure = caches.observe(&workspace);
+        let after_failure = caches.observe(CacheScope::HOST, &workspace);
         assert!(
             after_failure
                 .lines
@@ -1022,7 +1208,7 @@ mod tests {
         );
 
         caches.record(&after_failure, true, 20);
-        let second = caches.observe(&workspace);
+        let second = caches.observe(CacheScope::HOST, &workspace);
         assert!(
             second
                 .lines
@@ -1037,7 +1223,7 @@ mod tests {
         );
 
         write(&workspace.join("pubspec.lock"), b"packages:\n  args:\n");
-        let changed = caches.observe(&workspace);
+        let changed = caches.observe(CacheScope::HOST, &workspace);
         assert!(
             changed
                 .lines
@@ -1145,12 +1331,166 @@ sdks:
     }
 
     #[test]
+    fn source_clones_are_private_to_a_project_and_to_the_runner() {
+        let dir = temp_dir("source");
+        let caches = caches(&dir, GIB);
+        let url = "https://github.com/acme/app.git";
+        let clone = caches.source_dir("p1", url).unwrap();
+        assert_eq!(clone, caches.source_dir("p1", url).unwrap());
+        assert_ne!(clone, caches.source_dir("p2", url).unwrap());
+        assert_ne!(clone, caches.source_dir("p1", "https://x/y.git").unwrap());
+        // Never shared into a VM, where every project's source would be readable.
+        assert!(
+            caches
+                .mounts(&CacheScope::vm("p1"))
+                .iter()
+                .all(|mount| !clone.starts_with(&mount.host_dir))
+        );
+
+        write(&clone.join("repo.git/pack"), &vec![1u8; 1024 * 1024]);
+        let stats = caches.maintain(1);
+        let source = stats.kinds.iter().find(|kind| kind.name == "source");
+        assert!(source.unwrap().bytes >= 1024 * 1024);
+        caches.purge(2, 3).unwrap();
+        assert!(!clone.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn vm_builds_share_caches_only_within_their_project() {
+        let dir = temp_dir("vm-scope");
+        let caches = caches(&dir, GIB);
+        let workspace = dir.join("workspace");
+        write(&workspace.join("pubspec.lock"), b"packages:\n");
+        let [one, two] = ["p1", "p2"].map(CacheScope::vm);
+        let host = caches.mounts(&CacheScope::HOST);
+        let first = caches.mounts(&one);
+        let second = caches.mounts(&two);
+        assert_eq!(first, caches.mounts(&CacheScope::vm("p1")));
+        assert_eq!(first.len(), 6);
+        for mount in &first {
+            assert!(
+                host.iter()
+                    .chain(&second)
+                    .all(|other| !mount.host_dir.starts_with(&other.host_dir)
+                        && !other.host_dir.starts_with(&mount.host_dir)),
+                "{mount:?} is shared"
+            );
+        }
+
+        let is_hit = |scope: &CacheScope| {
+            caches
+                .observe(scope.clone(), &workspace)
+                .lines
+                .iter()
+                .any(|line| line.starts_with("  pub: hit"))
+        };
+        caches.record(&caches.observe(one.clone(), &workspace), true, 1);
+        assert!(is_hit(&one));
+        assert!(!is_hit(&two));
+        assert!(!is_hit(&CacheScope::HOST));
+
+        let gradle = |scope: &CacheScope| caches.scope_root(scope).join("gradle");
+        write(&gradle(&one).join("init.d/a.gradle"), b"");
+        write(&gradle(&one).join("caches/modules-2/a.jar"), &[1; 1 << 20]);
+        caches.observe(one.clone(), &workspace);
+        assert!(!gradle(&one).join("init.d").exists());
+        let stats = caches.maintain(2);
+        let usage = stats.kinds.iter().find(|kind| kind.name == "gradle");
+        assert!(usage.unwrap().bytes >= 1 << 20);
+
+        caches.purge(3, 4).unwrap();
+        assert!(!gradle(&one).exists());
+        assert!(!is_hit(&one));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn eviction_counts_every_project_and_forgets_only_what_it_trimmed() {
+        let dir = temp_dir("vm-evict");
+        let caches = caches(&dir, 3 << 19);
+        let workspace = dir.join("workspace");
+        write(&workspace.join("pubspec.lock"), b"packages:\n");
+        let [old, fresh] = ["old", "fresh"].map(CacheScope::vm);
+        let package = |scope: &CacheScope| {
+            caches
+                .scope_root(scope)
+                .join("pub/hosted/pub.dev/args-2.5.0")
+        };
+        for scope in [&old, &fresh] {
+            caches.record(&caches.observe(scope.clone(), &workspace), true, 1);
+            write(&package(scope).join("lib.dart"), &[1; 1 << 20]);
+        }
+        let past = std::time::SystemTime::now() - std::time::Duration::from_secs(86_400);
+        for path in [package(&old).join("lib.dart"), package(&old)] {
+            fs::File::open(&path).unwrap().set_modified(past).unwrap();
+        }
+
+        caches.maintain(2);
+        assert!(!package(&old).exists());
+        assert!(package(&fresh).exists());
+        let keys = caches.load_state().keys;
+        assert!(!keys.contains_key(&old.state_key("pub")));
+        assert!(keys.contains_key(&fresh.state_key("pub")));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn eviction_stays_inside_the_caches() {
+        let dir = temp_dir("evict-link");
+        let caches = caches(&dir, 1);
+        let outside = dir.join("outside");
+        write(&outside.join("dists/keep"), &[1; 4096]);
+        let scope = CacheScope::vm("p1");
+        caches.create_scope_dirs(&scope).unwrap();
+        let gradle = caches.scope_root(&scope).join("gradle");
+        std::os::unix::fs::symlink(&outside, gradle.join("wrapper")).unwrap();
+        std::os::unix::fs::symlink(outside.join("dists"), gradle.join("caches")).unwrap();
+
+        caches.maintain(1);
+        assert!(outside.join("dists/keep").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn vm_caches_of_an_older_runner_move_to_their_project() {
+        let dir = temp_dir("vm-move");
+        let scope = CacheScope::vm("p1");
+        let project = scope.vm_project.clone().unwrap();
+        let root = dir.join("caches");
+        write(&root.join("derived-data").join(project).join("a/x"), b"x");
+        write(&root.join("android-sdk/ndk/28/clang"), b"x");
+        write(&root.join("pub/hosted/pub.dev/args-2.5.0/lib.dart"), b"x");
+
+        let caches = caches(&dir, GIB);
+        let own = caches.scope_root(&scope);
+        assert!(own.join("derived-data/a/x").exists());
+        assert!(!root.join("derived-data").exists());
+        assert!(!root.join("android-sdk").exists());
+        assert!(!own.join("pub").exists());
+        assert!(root.join("pub/hosted/pub.dev/args-2.5.0/lib.dart").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn eviction_drops_a_source_clone_as_a_whole() {
+        let dir = temp_dir("source-evict");
+        let caches = caches(&dir, 1024 * 1024);
+        let clone = caches.source_dir("p1", "https://x/y.git").unwrap();
+        write(&clone.join("repo.git/pack"), &vec![1u8; 2 * 1024 * 1024]);
+        assert!(caches.maintain(1).evicted_bytes >= 2 * 1024 * 1024);
+        assert!(!clone.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn purge_clears_caches_keys_and_owned_derived_data() {
         let dir = temp_dir("purge");
         let caches = caches(&dir, GIB);
         let workspace = dir.join("oore-build-0123456789abcdef-aaaa");
         write(&workspace.join("pubspec.lock"), b"packages:\n");
-        let observation = caches.observe(&workspace);
+        let observation = caches.observe(CacheScope::HOST, &workspace);
         caches.record(&observation, true, 1);
         write(&dir.join("caches/gradle/caches/modules-2/a.jar"), b"jar");
 
@@ -1176,7 +1516,7 @@ sdks:
         assert!(dir.join("caches/gradle").is_dir());
         assert!(!ours.exists());
         assert!(theirs.exists());
-        let after = caches.observe(&workspace);
+        let after = caches.observe(CacheScope::HOST, &workspace);
         assert!(
             after
                 .lines
@@ -1198,7 +1538,7 @@ sdks:
 
         let props = b"systemProp.https.proxyHost=proxy.office\nsystemProp.https.proxyPort=3128\n";
         write(&host.join("gradle.properties"), props);
-        let observation = caches.observe(&workspace);
+        let observation = caches.observe(CacheScope::HOST, &workspace);
         assert_eq!(fs::read(&mirrored).unwrap(), props);
         assert!(
             observation
@@ -1214,7 +1554,7 @@ sdks:
         );
 
         fs::remove_file(host.join("gradle.properties")).unwrap();
-        caches.observe(&workspace);
+        caches.observe(CacheScope::HOST, &workspace);
         assert!(!mirrored.exists());
         fs::remove_dir_all(dir).unwrap();
     }
@@ -1237,7 +1577,7 @@ sdks:
         caches.host_gradle_home = Some(host.clone());
         plant(&host);
         plant(&managed);
-        caches.observe(&workspace);
+        caches.observe(CacheScope::HOST, &workspace);
         for name in ["init.d", "init.gradle", "init.gradle.kts"] {
             assert!(!managed.join(name).exists(), "{name} survived");
             assert!(host.join(name).exists(), "{name} removed from the host");
@@ -1247,14 +1587,14 @@ sdks:
         // The user's own Gradle home is left alone, named directly or linked.
         caches.host_gradle_home = Some(managed.clone());
         plant(&managed);
-        caches.observe(&workspace);
+        caches.observe(CacheScope::HOST, &workspace);
         assert!(managed.join("init.gradle").exists());
         #[cfg(unix)]
         {
             caches.host_gradle_home = None;
             fs::remove_dir_all(&managed).unwrap();
             std::os::unix::fs::symlink(&host, &managed).unwrap();
-            caches.observe(&workspace);
+            caches.observe(CacheScope::HOST, &workspace);
             assert!(host.join("init.gradle").exists());
         }
         fs::remove_dir_all(dir).unwrap();

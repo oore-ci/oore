@@ -541,14 +541,9 @@ mod tests {
             ),
             (
                 "when does the iOS certificate expire",
-                "get_pipeline_ios_signing",
+                "list_expiring_signing",
             ),
-            ("android keystore", "get_pipeline_android_signing"),
-            ("which devices are registered", "list_pipeline_ios_devices"),
-            (
-                "google play settings of a pipeline",
-                "get_pipeline_google_play_publish",
-            ),
+            ("android keystore", "list_signing_identities"),
             ("where are notifications sent", "list_notification_channels"),
             (
                 "is an update of Oore available",

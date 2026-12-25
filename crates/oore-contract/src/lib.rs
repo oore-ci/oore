@@ -2025,7 +2025,7 @@ pub struct ReleaseNotesDraftResponse {
     pub since_version: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct BuildContext {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -5296,6 +5296,22 @@ pub struct PlanPipelineResponse {
     pub plan: Option<PipelinePlanPreview>,
 }
 
+/// `GET /v1/pipelines/{pipeline_id}/plan`: what a build would run at a ref.
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct PipelineRefPlanResponse {
+    pub pipeline_id: String,
+    /// The branch, tag or commit that was read. Left out when none was asked
+    /// for and the app has no default branch.
+    #[serde(rename = "ref", default, skip_serializing_if = "Option::is_none")]
+    pub reference: Option<String>,
+    /// The repository file that was planned. Left out when there is none, and
+    /// the pipeline's own settings were planned instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    pub result: PlanPipelineResponse,
+}
+
 /// The pipeline settings to write out as a `version: 2` `.oore.yaml`.
 #[derive(Debug, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
@@ -5446,6 +5462,88 @@ pub struct SecretSummary {
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ListSecretsResponse {
     pub secrets: Vec<SecretSummary>,
+}
+
+/// What a stored credential is.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum CredentialKind {
+    /// A secret that pipeline files and commands read by name.
+    Secret,
+    /// A secret whose value is a Google service account JSON key.
+    GoogleServiceAccount,
+    AppStoreConnectKey,
+    AndroidKeystore,
+    IosDistribution,
+}
+
+/// What a stored credential is used for.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum CredentialPurpose {
+    GooglePlay,
+    Firebase,
+    AppStore,
+    Signing,
+}
+
+/// One use of a stored credential: an app's connection, or a pipeline.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct CredentialUse {
+    pub purpose: CredentialPurpose,
+    pub project_id: String,
+    pub project_name: String,
+    /// The pipeline, when its own settings pick the credential.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pipeline_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pipeline_name: Option<String>,
+}
+
+/// A stored credential. Its value is never returned.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct Credential {
+    pub id: String,
+    pub kind: CredentialKind,
+    /// `instance` belongs to the organization and every app can use it.
+    pub scope: SecretScope,
+    /// Unique among the secrets, keys or signing identities of its scope.
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pipeline_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pipeline_name: Option<String>,
+    /// What tells it apart: the service account's email, the App Store
+    /// Connect key ID, the key alias or the Apple team.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// The issuer ID of an App Store Connect key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer_id: Option<String>,
+    /// When the certificate or the first of its profiles expires.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+    /// The app has a secret of the same name, which wins over this one.
+    #[serde(default)]
+    pub overridden: bool,
+    /// Connections and pipeline settings that use it. Pipeline files and
+    /// commands that name it are not listed.
+    #[serde(default)]
+    pub used_by: Vec<CredentialUse>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct ListCredentialsResponse {
+    pub credentials: Vec<Credential>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -5808,36 +5906,6 @@ pub fn validate_google_play_publish_config(config: &GooglePlayPublishConfig) -> 
     errors
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "openapi", derive(ToSchema))]
-pub struct PipelineGooglePlayPublishResponse {
-    pub pipeline_id: String,
-    /// Absent until publish settings are saved.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub config: Option<GooglePlayPublishConfig>,
-    /// Whether the referenced service account secret exists in a visible scope.
-    pub service_account_secret_present: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub updated_at: Option<i64>,
-    /// The latest credentials check, while the key it checked is still the
-    /// one its secret name resolves to.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_credentials_check: Option<GooglePlayCredentialsTestResponse>,
-}
-
-/// Which service account key to check against Google Play. The values come
-/// from the form, so a key can be checked before the settings are saved.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "openapi", derive(ToSchema))]
-pub struct GooglePlayCredentialsTestRequest {
-    /// Name of the secret holding the service account JSON key.
-    pub service_account_secret: String,
-    /// The app to open. When omitted, the saved expected package is used,
-    /// then the package of the pipeline's latest Google Play release.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub package_name: Option<String>,
-}
-
 /// Outcome of a Google Play credentials check. A failed check is a normal
 /// answer, with Google's reason in `message`, not an HTTP error.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -6049,68 +6117,6 @@ pub struct RunnerPublishResult {
 pub enum AndroidSigningBuildType {
     Debug,
     Release,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[cfg_attr(feature = "openapi", derive(ToSchema))]
-pub struct AndroidSigningProfileInput {
-    #[serde(default)]
-    pub enabled: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub keystore_filename: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub keystore_base64: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub store_password: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub key_alias: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub key_password: Option<String>,
-    /// Sign with this identity from the app's signing library. Omit to keep
-    /// the current choice; an empty string clears it. A keystore upload
-    /// replaces the choice and is added to the library.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub identity_id: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[cfg_attr(feature = "openapi", derive(ToSchema))]
-pub struct UpdatePipelineAndroidSigningRequest {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub debug: Option<AndroidSigningProfileInput>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub release: Option<AndroidSigningProfileInput>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "openapi", derive(ToSchema))]
-pub struct AndroidSigningProfile {
-    pub build_type: AndroidSigningBuildType,
-    pub enabled: bool,
-    pub has_keystore: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub keystore_filename: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub keystore_checksum: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub key_alias: Option<String>,
-    pub has_store_password: bool,
-    pub has_key_password: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub updated_at: Option<i64>,
-    /// The signing library identity this build type signs with.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub identity_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub identity_name: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "openapi", derive(ToSchema))]
-pub struct PipelineAndroidSigningResponse {
-    pub pipeline_id: String,
-    pub debug: AndroidSigningProfile,
-    pub release: AndroidSigningProfile,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -6416,138 +6422,6 @@ impl IosExportMethod {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize, Default)]
-#[cfg_attr(feature = "openapi", derive(ToSchema))]
-pub struct IosCertificateInput {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub p12_filename: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub p12_base64: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub p12_password: Option<String>,
-}
-
-impl_redacted_debug!(IosCertificateInput { p12_filename, redacted p12_base64, redacted p12_password });
-
-#[derive(Clone, Serialize, Deserialize, Default)]
-#[cfg_attr(feature = "openapi", derive(ToSchema))]
-pub struct IosProvisioningProfileInput {
-    pub bundle_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub profile_filename: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub profile_base64: Option<String>,
-}
-
-impl_redacted_debug!(IosProvisioningProfileInput { bundle_id, profile_filename, redacted profile_base64 });
-
-#[derive(Clone, Serialize, Deserialize, Default)]
-#[cfg_attr(feature = "openapi", derive(ToSchema))]
-pub struct IosApiCredentialInput {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub key_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub issuer_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub private_key_base64: Option<String>,
-}
-
-impl_redacted_debug!(IosApiCredentialInput { key_id, issuer_id, redacted private_key_base64 });
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[cfg_attr(feature = "openapi", derive(ToSchema))]
-pub struct UpdatePipelineIosSigningRequest {
-    #[serde(default)]
-    pub enabled: bool,
-    pub mode: IosSigningMode,
-    /// Omit to keep the stored export method. Changing it discards stored
-    /// provisioning profiles because ad hoc and App Store profiles differ.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub export_method: Option<IosExportMethod>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub team_id: Option<String>,
-    #[serde(default)]
-    pub bundle_ids: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub certificate: Option<IosCertificateInput>,
-    #[serde(default)]
-    pub provisioning_profiles: Vec<IosProvisioningProfileInput>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub api_credentials: Option<IosApiCredentialInput>,
-    /// Use a shared App Store Connect key instead of the pipeline's own.
-    /// Omit to keep the current choice; an empty string switches back to the
-    /// pipeline's own key.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub shared_api_key_id: Option<String>,
-    /// Manual mode: sign with this identity from the app's signing library,
-    /// which then sets the team, export method and bundle IDs. Omit to keep
-    /// the current choice; an empty string clears it. A certificate upload
-    /// replaces the choice and is added to the library.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub identity_id: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "openapi", derive(ToSchema))]
-pub struct IosProvisioningProfileSummary {
-    pub bundle_id: String,
-    pub has_profile: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub profile_filename: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub profile_uuid: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub profile_name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub team_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub expires_at: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub checksum: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[cfg_attr(feature = "openapi", derive(ToSchema))]
-pub struct PipelineIosSigningResponse {
-    pub pipeline_id: String,
-    pub enabled: bool,
-    pub mode: IosSigningMode,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub team_id: Option<String>,
-    pub export_method: IosExportMethod,
-    #[serde(default)]
-    #[cfg_attr(feature = "openapi", schema(required = true))]
-    pub bundle_ids: Vec<String>,
-    pub has_p12: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub p12_filename: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub p12_fingerprint: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub p12_expires_at: Option<i64>,
-    pub has_p12_password: bool,
-    /// Whether the pipeline stores its own App Store Connect API key.
-    pub has_api_key: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub api_key_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub api_issuer_id: Option<String>,
-    /// The shared App Store Connect key in use. When set it takes the place of
-    /// the pipeline's own key, which stays stored for switching back.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub shared_api_key: Option<AppStoreConnectKeySummary>,
-    #[serde(default)]
-    #[cfg_attr(feature = "openapi", schema(required = true))]
-    pub provisioning_profiles: Vec<IosProvisioningProfileSummary>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub updated_at: Option<i64>,
-    /// Manual mode: the signing library identity iOS builds sign with.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub identity_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub identity_name: Option<String>,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct RunnerIosProvisioningProfile {
@@ -6581,61 +6455,6 @@ pub struct RunnerIosSigningResponse {
     pub bundle: Option<RunnerIosSigningBundle>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "openapi", derive(ToSchema))]
-pub struct RegisteredIosDevice {
-    pub id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub device_id: Option<String>,
-    pub udid: String,
-    pub name: String,
-    pub platform: String,
-    pub status: String,
-    pub added_at: i64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub last_synced_at: Option<i64>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "openapi", derive(ToSchema))]
-pub struct ListPipelineIosDevicesResponse {
-    pub pipeline_id: String,
-    #[serde(default)]
-    #[cfg_attr(feature = "openapi", schema(required = true))]
-    pub devices: Vec<RegisteredIosDevice>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "openapi", derive(ToSchema))]
-pub struct RegisterIosDeviceRequest {
-    pub udid: String,
-    pub name: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub platform: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "openapi", derive(ToSchema))]
-pub struct RegisterIosDeviceResponse {
-    pub pipeline_id: String,
-    pub device: RegisteredIosDevice,
-    pub profile_sync_triggered: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "openapi", derive(ToSchema))]
-pub struct SyncPipelineIosSigningResponse {
-    pub pipeline_id: String,
-    pub ok: bool,
-    pub updated_profiles: usize,
-    #[serde(default)]
-    #[cfg_attr(feature = "openapi", schema(required = true))]
-    pub synced_bundle_ids: Vec<String>,
-    #[serde(default)]
-    #[cfg_attr(feature = "openapi", schema(required = true))]
-    pub warnings: Vec<String>,
-}
-
 /// An App Store Connect API key stored once for the instance. Pipelines that
 /// sign or publish for the same Apple team can use it instead of their own key.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -6645,6 +6464,9 @@ pub struct AppStoreConnectKeySummary {
     pub name: String,
     pub key_id: String,
     pub issuer_id: String,
+    /// The app the key belongs to. Absent for a key every app can use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
     /// Pipelines whose iOS signing uses this key.
     pub pipeline_count: i64,
     pub created_at: i64,
@@ -6672,9 +6494,12 @@ pub struct CreateAppStoreConnectKeyRequest {
     pub issuer_id: String,
     /// Base64 of the `.p8` file downloaded from App Store Connect.
     pub private_key_base64: String,
+    /// The app that owns the key. Without it, every app can use the key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
 }
 
-impl_redacted_debug!(CreateAppStoreConnectKeyRequest { name, key_id, issuer_id, redacted private_key_base64 });
+impl_redacted_debug!(CreateAppStoreConnectKeyRequest { name, key_id, issuer_id, project_id, redacted private_key_base64 });
 
 /// Rename a shared key or replace it. Omitted fields keep their stored value;
 /// a new `key_id` requires a new private key.
@@ -6970,7 +6795,7 @@ pub struct AppStoreListing {
 /// publish target. Uploads use the app's App Store Connect connection (or,
 /// without one or with `upload_with_signing_key`, the API key from the
 /// pipeline's iOS signing settings) and require the `app_store` export method.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct AppStorePublishConfig {
     pub enabled: bool,
@@ -6993,6 +6818,10 @@ pub struct AppStorePublishConfig {
     /// Release the approved version with Apple's seven-day phased release.
     #[serde(default)]
     pub phased_release: bool,
+    /// With `phased_release`: release to everyone early when the version is
+    /// healthy. Omitted means never. An environment's rollout policy replaces it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phased_release_policy: Option<PhasedReleasePolicy>,
     /// When Apple releases an approved version. App Store destination only.
     #[serde(default)]
     pub release_type: AppStoreReleaseType,
@@ -7066,22 +6895,6 @@ impl AppStoreReleaseType {
             Self::Scheduled => "SCHEDULED",
         }
     }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "openapi", derive(ToSchema))]
-pub struct PipelineAppStorePublishResponse {
-    pub pipeline_id: String,
-    pub config: AppStorePublishConfig,
-    /// Whether the pipeline's iOS signing has an App Store Connect API key,
-    /// its own or a shared one.
-    pub has_api_key: bool,
-    /// Whether builds can export App Store IPAs: the pipeline's iOS signing
-    /// does, or the app's signing library has an App Store distribution
-    /// identity a workflow can use.
-    pub app_store_export: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub updated_at: Option<i64>,
 }
 
 /// App Store Connect API key handed to the runner for `altool` upload.
@@ -8110,6 +7923,51 @@ pub struct ReleasePolicy {
     pub crash_rate_threshold: Option<f64>,
     #[serde(default)]
     pub approval: ReleaseApprovalGate,
+    /// App Store only: release to everyone before Apple's seven days are over
+    /// when the version is healthy. Omitted means never.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phased_release_policy: Option<PhasedReleasePolicy>,
+}
+
+/// When Oore completes an App Store phased release early: from `min_day` on,
+/// once Apple's figures for the version being rolled out are within both
+/// limits. Missing figures, or figures of another version, never count as
+/// healthy. Apple reports no crash rate, so none is checked.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct PhasedReleasePolicy {
+    /// First day of Apple's phased release, 2 to 6, on which Oore may complete it.
+    #[serde(default = "default_phased_min_day")]
+    pub min_day: i64,
+    /// Highest healthy hang rate, in seconds of hang per hour of use, for the
+    /// typical iPhone user.
+    pub max_hang_rate: f64,
+    /// Highest healthy time to first frame at launch, in milliseconds, for
+    /// the typical iPhone user.
+    pub max_launch_time_ms: f64,
+}
+
+fn default_phased_min_day() -> i64 {
+    3
+}
+
+impl PhasedReleasePolicy {
+    pub fn validate(&self) -> Result<(), String> {
+        if !(2..=6).contains(&self.min_day) {
+            return Err("phased_release_policy.min_day must be from 2 to 6".into());
+        }
+        for (name, limit) in [
+            ("max_hang_rate", self.max_hang_rate),
+            ("max_launch_time_ms", self.max_launch_time_ms),
+        ] {
+            if !limit.is_finite() || limit <= 0.0 {
+                return Err(format!(
+                    "phased_release_policy.{name} must be greater than zero"
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 fn default_release_steps() -> Vec<f64> {
@@ -8127,6 +7985,7 @@ impl Default for ReleasePolicy {
             interval_hours: default_release_interval_hours(),
             crash_rate_threshold: None,
             approval: ReleaseApprovalGate::None,
+            phased_release_policy: None,
         }
     }
 }
@@ -8157,6 +8016,11 @@ impl ReleasePolicy {
             .is_some_and(|limit| !limit.is_finite() || limit <= 0.0 || limit > 1.0)
         {
             return Err("policy.crash_rate_threshold must be a fraction in (0, 1]".into());
+        }
+        if let Some(phased) = &self.phased_release_policy {
+            phased
+                .validate()
+                .map_err(|message| format!("policy.{message}"))?;
         }
         Ok(())
     }
@@ -8260,6 +8124,10 @@ pub struct Release {
     /// until the app has finished two reviews.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub typical_review_seconds: Option<i64>,
+    /// Where Apple's seven-day phased release stands. Only on App Store
+    /// releases that are rolling out or paused in one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phased_release: Option<PhasedReleaseStatus>,
     /// What testers did with the build, on TestFlight releases Oore
     /// uploaded. Absent until Apple has numbers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -8276,8 +8144,138 @@ pub struct Release {
     /// Off for a release found in the store until a schedule is attached.
     #[serde(default = "default_true")]
     pub auto_rollout: bool,
+    /// App Store: the submission for review someone scheduled, while it
+    /// waits, runs, or has failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submission_schedule: Option<SubmissionSchedule>,
+    /// Whether the caller may schedule this version's submission for review
+    /// now, or move the time it has.
+    #[serde(default)]
+    pub can_schedule_submission: bool,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+/// Where a scheduled submission for App Review stands.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum SubmissionScheduleStatus {
+    /// Waiting for its time.
+    Scheduled,
+    /// Oore is submitting the version now.
+    Submitting,
+    /// The version is with App Review.
+    Submitted,
+    /// The version was not submitted; someone has to act.
+    Failed,
+    Canceled,
+}
+
+impl_string_enum!(SubmissionScheduleStatus, err = "submission schedule status", {
+    Scheduled => "scheduled",
+    Submitting => "submitting",
+    Submitted => "submitted",
+    Failed => "failed",
+    Canceled => "canceled",
+});
+
+/// An App Store version's submission for review at a set time.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct SubmissionSchedule {
+    pub id: String,
+    /// When Oore submits the version, in unix seconds (UTC).
+    pub submit_at: i64,
+    pub status: SubmissionScheduleStatus,
+    /// Why the submission failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Who chose the time. The submission needs their permission when it runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by_email: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct ScheduleSubmissionRequest {
+    /// When to submit, in unix seconds (UTC). In the future, at most a year
+    /// ahead.
+    pub submit_at: i64,
+}
+
+/// What a release calendar entry marks.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ReleaseCalendarKind {
+    /// A scheduled submission for App Review.
+    Submission,
+    /// The date Apple releases an approved version on.
+    StoreRelease,
+    /// The next step of a Google Play rollout.
+    RolloutStep,
+    /// The release first reached users on the store.
+    Live,
+}
+
+/// One dated thing on the release calendar.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct ReleaseCalendarEntry {
+    pub kind: ReleaseCalendarKind,
+    /// Unix seconds (UTC).
+    pub at: i64,
+    pub project_id: String,
+    pub project_name: String,
+    pub release_id: String,
+    pub store: ReleaseStore,
+    pub track: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_name: Option<String>,
+    pub release_state: ReleaseState,
+    /// On `submission` entries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submission_status: Option<SubmissionScheduleStatus>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct ReleaseCalendarResponse {
+    /// Oldest first.
+    pub entries: Vec<ReleaseCalendarEntry>,
+}
+
+/// Apple's phased release of one App Store version, as Oore last read it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct PhasedReleaseStatus {
+    pub state: PhasedReleaseState,
+    /// Day of the phased release, 1 to 7. Absent before it starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub day: Option<i64>,
+    /// Share of users with automatic updates Apple offers the version to on
+    /// that day: 1, 2, 5, 10, 20, 50 or 100.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub percent: Option<i64>,
+    /// When Oore read it.
+    pub read_at: i64,
+    /// Why `policy.phased_release_policy` has not completed it early. Absent
+    /// without a policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_note: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum PhasedReleaseState {
+    /// The version is live and the phased release has not started.
+    Waiting,
+    Active,
+    Paused,
 }
 
 /// TestFlight's counts for one build, over all the tester groups that have it.
@@ -8516,6 +8514,10 @@ pub struct ProjectEnvironment {
     /// someone to submit it in App Store Connect.
     #[serde(default)]
     pub submit_for_review: bool,
+    /// The channel that gets this environment's release and promotion
+    /// events. Only shown to people who may see notification channels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notification_channel: Option<EnvironmentNotificationChannel>,
     /// The newest release in this environment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_release: Option<Release>,
@@ -8523,6 +8525,17 @@ pub struct ProjectEnvironment {
     pub promotable: bool,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+/// The notification channel an environment names.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct EnvironmentNotificationChannel {
+    pub id: String,
+    pub name: String,
+    /// While a channel is off, the environment's events go to the other
+    /// matching channels.
+    pub enabled: bool,
 }
 
 /// The lowest project role that may approve promotions into an environment.
@@ -8674,6 +8687,13 @@ pub struct CreateProjectEnvironmentRequest {
     /// Who may approve promotions. Defaults to any project maintainer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approvers: Option<EnvironmentApproversInput>,
+    /// Send this environment's release and promotion events to this channel
+    /// instead of every matching one. It must be for every app or for this
+    /// one, and its event filter still applies: events it leaves out go to
+    /// the other matching channels. Choosing one takes the right to change
+    /// notification channels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notification_channel_id: Option<String>,
 }
 
 /// Changes to an environment. The key and store are fixed once created.
@@ -8696,6 +8716,11 @@ pub struct UpdateProjectEnvironmentRequest {
     /// them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approvers: Option<EnvironmentApproversInput>,
+    /// Replaces the notification channel; an empty string removes it. Leave
+    /// out (or send null) to keep it. Changing it takes the right to change
+    /// notification channels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notification_channel_id: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -9780,6 +9805,7 @@ pub(crate) mod publish_test_helpers {
             uses_non_exempt_encryption: false,
             submit_for_review: false,
             phased_release: false,
+            phased_release_policy: None,
             release_type: AppStoreReleaseType::default(),
             earliest_release_date: None,
             release_notes_dir: None,

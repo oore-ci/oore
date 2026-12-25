@@ -12,10 +12,10 @@ use std::sync::{Arc, LazyLock, Mutex, Weak};
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use oore_contract::{
-    CreateReleaseRequest, ListReleaseActivityResponse, ListReleasesResponse, ProjectRole, Release,
-    ReleaseAction, ReleaseActionRequest, ReleaseActivityEvent, ReleaseApprovalGate,
-    ReleaseDetailResponse, ReleaseHealth, ReleaseHistoryEntry, ReleaseOrigin, ReleasePolicy,
-    ReleaseState, ReleaseStore,
+    CreateReleaseRequest, ListReleaseActivityResponse, ListReleasesResponse, PhasedReleaseState,
+    PhasedReleaseStatus, ProjectRole, Release, ReleaseAction, ReleaseActionRequest,
+    ReleaseActivityEvent, ReleaseApprovalGate, ReleaseDetailResponse, ReleaseHealth,
+    ReleaseHistoryEntry, ReleaseOrigin, ReleasePolicy, ReleaseState, ReleaseStore,
 };
 use serde::Deserialize;
 use sqlx::sqlite::SqliteRow;
@@ -24,6 +24,7 @@ use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use crate::AppState;
+use crate::app_store_connect::phased_release_fraction;
 use crate::extractors::AuthUser;
 use crate::project_rbac::{
     EffectiveProjectRole, ProjectPermission, check_project_permission, effective_member_role,
@@ -41,16 +42,23 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub(crate) const HEALTH_CHECK_INTERVAL_SECS: i64 = 15 * 60;
 pub(crate) const MAX_REASON_LEN: usize = 500;
 
-// ── Store seam ──────────────────────────────────────────────────
-
 /// A change the store must apply before Oore records it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum StoreChange {
-    Rollout { fraction: f64 },
+    Rollout {
+        fraction: f64,
+    },
     Pause,
-    Resume { fraction: f64 },
+    Resume {
+        fraction: f64,
+    },
     Halt,
     Complete,
+    /// App Store: complete the phased release only while Apple still shows it
+    /// running and on `min_day` or later.
+    CompletePhasedEarly {
+        min_day: i64,
+    },
 }
 
 /// A request to the store that changes no rollout: the App Store review
@@ -81,6 +89,17 @@ pub enum StoreObservation {
     Other,
 }
 
+/// Where the store has a version Oore is about to submit for review.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoreSubmission {
+    /// It can be submitted.
+    Ready,
+    /// It is with the store's review, or past it.
+    Submitted,
+    /// It cannot be submitted, and why.
+    Unavailable(String),
+}
+
 /// Outbound store calls made from the daemon host.
 pub trait ReleaseStoreClient: Send + Sync {
     /// The release as the store has it now. `None` when the store is not read.
@@ -105,6 +124,15 @@ pub trait ReleaseStoreClient: Send + Sync {
         action: StoreAction,
     ) -> BoxFuture<'a, anyhow::Result<()>> {
         Box::pin(async move { anyhow::bail!("this store does not support {action:?}") })
+    }
+
+    /// Whether the release's version was submitted for review, as the store
+    /// has it now. Changes nothing.
+    fn submission<'a>(
+        &'a self,
+        _release: &'a Release,
+    ) -> BoxFuture<'a, anyhow::Result<StoreSubmission>> {
+        Box::pin(async { anyhow::bail!("this store has no review submissions") })
     }
 
     /// Current crash rate (0..1) for the release, if the store reports one.
@@ -187,8 +215,6 @@ impl<'a> From<&'a AppState> for ReleaseDeps<'a> {
         }
     }
 }
-
-// ── Domain ──────────────────────────────────────────────────────
 
 /// Who made a change. `System` is the daemon or a store callback.
 #[derive(Debug, Clone)]
@@ -326,23 +352,27 @@ pub struct ReleaseChange {
     /// The store already made this change and Oore only records it: nothing
     /// is sent to the store, and an approval gate does not block it.
     pub from_store: bool,
+    /// Set when the phased release policy completes an App Store release: the
+    /// store re-checks Apple's state and this day before it changes anything.
+    pub phased_min_day: Option<i64>,
 }
 
 impl ReleaseChange {
-    fn new(to_state: ReleaseState, audit_action: &'static str) -> Self {
+    pub(crate) fn new(to_state: ReleaseState, audit_action: &'static str) -> Self {
         Self {
             to_state,
             to_fraction: None,
             audit_action,
             expect: None,
             from_store: false,
+            phased_min_day: None,
         }
     }
 }
 
 /// One lock per release, held from the read through the store call to the
 /// row update, so two changes to one release never interleave.
-fn release_lock(release_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+pub(crate) fn release_lock(release_id: &str) -> Arc<tokio::sync::Mutex<()>> {
     static LOCKS: LazyLock<Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>> =
         LazyLock::new(Mutex::default);
     let mut locks = LOCKS
@@ -520,6 +550,14 @@ pub(crate) fn allowed_actions(
     actions
 }
 
+/// Fill in what a caller with `role` may do with `release` right now.
+pub(crate) fn set_allowed_actions(role: &EffectiveProjectRole, release: &mut Release) {
+    release.allowed_actions = allowed_actions(role, release);
+    release.can_schedule_submission =
+        check_project_permission(role, ProjectPermission::ManageReleases)
+            && crate::submission_schedule::is_submittable(release);
+}
+
 /// The store console page for a release: its App Store Connect version or
 /// TestFlight build list, or the app in Play Console.
 pub(crate) fn console_url(
@@ -551,6 +589,10 @@ macro_rules! release_columns {
          au.email AS approved_by_email, env.name AS environment_name, \
          asl.last_error AS store_error, asl.failing_since AS store_error_since, asl.store_status, \
          asl.asc_app_id AS asc_app_id, asl.beta_usage_json, \
+         sub.id AS submission_id, sub.submit_at AS submission_at, \
+         sub.status AS submission_status, sub.error AS submission_error, \
+         su.email AS submission_by_email, \
+         asl.phased_state, asl.phased_day, asl.phased_read_at, asl.phased_policy_note, \
          (SELECT h.reason FROM release_history h WHERE h.release_id = r.id \
           ORDER BY h.at DESC, h.rowid DESC LIMIT 1) AS state_reason, \
          CASE WHEN r.state = 'in_review' THEN ( \
@@ -574,6 +616,10 @@ macro_rules! release_joins {
          LEFT JOIN projects p ON p.id = r.project_id \
          LEFT JOIN builds b ON b.id = r.build_id \
          LEFT JOIN users au ON au.id = r.approved_by \
+         LEFT JOIN submission_schedules sub ON sub.id = (SELECT s2.id FROM submission_schedules s2 \
+             WHERE s2.release_id = r.id ORDER BY s2.created_at DESC, s2.rowid DESC LIMIT 1) \
+             AND sub.status IN ('scheduled', 'submitting', 'failed') \
+         LEFT JOIN users su ON su.id = sub.created_by \
          LEFT JOIN project_environments env ON env.id = r.environment_id"
     };
 }
@@ -584,6 +630,29 @@ pub(crate) const RELEASE_SELECT: &str = concat!(
     " FROM releases r ",
     release_joins!()
 );
+
+/// Apple's phased release as last read, while the release is still in it.
+fn phased_release_status(row: &SqliteRow, state: ReleaseState) -> Option<PhasedReleaseStatus> {
+    if !matches!(state, ReleaseState::Rolling | ReleaseState::Paused) {
+        return None;
+    }
+    let phased = match row.get::<Option<&str>, _>("phased_state")? {
+        "ACTIVE" => PhasedReleaseState::Active,
+        "PAUSED" => PhasedReleaseState::Paused,
+        "INACTIVE" => PhasedReleaseState::Waiting,
+        _ => return None,
+    };
+    let day = row
+        .get::<Option<i64>, _>("phased_day")
+        .filter(|day| phased != PhasedReleaseState::Waiting && (1..=7).contains(day));
+    Some(PhasedReleaseStatus {
+        state: phased,
+        day,
+        percent: day.map(|day| (phased_release_fraction(Some(day)) * 100.0).round() as i64),
+        read_at: row.get::<Option<i64>, _>("phased_read_at")?,
+        policy_note: row.get("phased_policy_note"),
+    })
+}
 
 pub(crate) fn row_to_release(row: &SqliteRow) -> Result<Release, ReleaseError> {
     let parse_err = |message: String| ReleaseError::Db(anyhow::anyhow!(message));
@@ -638,8 +707,12 @@ pub(crate) fn row_to_release(row: &SqliteRow) -> Result<Release, ReleaseError> {
         store_status: row.get("store_status"),
         state_reason: row.get("state_reason"),
         typical_review_seconds: row.get("typical_review_seconds"),
+        phased_release: phased_release_status(row, state),
         testflight_usage: beta_usage.and_then(|raw| serde_json::from_str(&raw).ok()),
         auto_rollout: row.flag("auto_rollout"),
+        submission_schedule: crate::submission_schedule::from_release_row(row)
+            .map_err(parse_err)?,
+        can_schedule_submission: false,
         created_at: row.get("created_at"),
         updated_at: row.get("updated_at"),
     };
@@ -664,7 +737,7 @@ pub(crate) async fn load_release<'e>(
     row_to_release(&row)
 }
 
-fn publish(
+pub(crate) fn publish(
     scheduler: &Scheduler,
     release: &Release,
     kind: ReleaseEventKind,
@@ -689,7 +762,7 @@ fn publish(
     });
 }
 
-async fn audit(
+pub(crate) async fn audit(
     pool: &SqlitePool,
     action: &str,
     release_id: &str,
@@ -984,6 +1057,10 @@ pub async fn transition_release(
     if !change.from_store
         && let Some(store_change) = store_change(from, to, to_fraction)
     {
+        let store_change = match change.phased_min_day {
+            Some(min_day) => StoreChange::CompletePhasedEarly { min_day },
+            None => store_change,
+        };
         deps.store
             .apply(&current, store_change)
             .await
@@ -1139,8 +1216,6 @@ pub async fn approve_release(
     Ok(release)
 }
 
-// ── Store sync ──────────────────────────────────────────────────
-
 /// The changes that bring a release in line with what the store reports.
 /// Oore's pause does not touch Play, so a paused release that Play still
 /// rolls out is left alone.
@@ -1211,6 +1286,7 @@ pub(crate) async fn sync_release_with_store(
                 expect: expect.take(),
                 // The store already holds this state; record it without calling back.
                 from_store: true,
+                phased_min_day: None,
             },
             &ReleaseActor::System,
             Some(&reason),
@@ -1223,10 +1299,8 @@ pub(crate) async fn sync_release_with_store(
         .map_err(|error| anyhow::anyhow!("{error:?}"))
 }
 
-// ── Rollout schedule ────────────────────────────────────────────
-
 /// A history note that the schedule is held or continues, without a change.
-async fn note_rollout_hold(
+pub(crate) async fn note_rollout_hold(
     pool: &SqlitePool,
     release: &Release,
     reason: &str,
@@ -1457,8 +1531,6 @@ pub(crate) async fn run_rollout_tick(
     Ok(())
 }
 
-// ── HTTP handlers ───────────────────────────────────────────────
-
 pub(crate) fn user_actor(auth: &AuthUser) -> ReleaseActor {
     ReleaseActor::User {
         user_id: auth.0.user_id.clone(),
@@ -1513,7 +1585,7 @@ fn parse_limit(limit: Option<i64>) -> Result<i64, ApiFailure> {
     Ok(limit)
 }
 
-async fn load_readable_release(
+pub(crate) async fn load_readable_release(
     state: &AppState,
     auth: &AuthUser,
     release_id: &str,
@@ -1628,7 +1700,7 @@ pub async fn list_releases(
     let mut releases = Vec::with_capacity(rows.len());
     for row in &rows {
         let mut release = row_to_release(row).map_err(ReleaseError::into_api)?;
-        release.allowed_actions = allowed_actions(&row_role(&auth, row), &release);
+        set_allowed_actions(&row_role(&auth, row), &mut release);
         releases.push(release);
     }
     Ok(Json(ListReleasesResponse { releases, total }))
@@ -1658,7 +1730,7 @@ pub async fn get_release(
     Path(release_id): Path<String>,
 ) -> ApiResult<ReleaseDetailResponse> {
     let (mut release, role) = load_readable_release(&state, &auth, &release_id).await?;
-    release.allowed_actions = allowed_actions(&role, &release);
+    set_allowed_actions(&role, &mut release);
     let history =
         sqlx::query("SELECT * FROM release_history WHERE release_id = ?1 ORDER BY at, rowid")
             .bind(&release_id)
@@ -1744,7 +1816,7 @@ pub async fn create_release_handler(
     )
     .await
     .map_err(ReleaseError::into_api)?;
-    release.allowed_actions = allowed_actions(&role, &release);
+    set_allowed_actions(&role, &mut release);
     Ok(Json(release))
 }
 
@@ -1959,7 +2031,7 @@ pub async fn release_action(
             release
         }
     };
-    release.allowed_actions = allowed_actions(&role, &release);
+    set_allowed_actions(&role, &mut release);
     Ok(Json(release))
 }
 
@@ -2981,9 +3053,12 @@ pub(crate) mod tests {
             origin: ReleaseOrigin::Oore,
             state_reason: None,
             typical_review_seconds: None,
+            phased_release: None,
             testflight_usage: None,
             console_url: None,
             auto_rollout: true,
+            submission_schedule: None,
+            can_schedule_submission: false,
             created_at: 0,
             updated_at: 0,
         };

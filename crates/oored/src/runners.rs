@@ -1,4 +1,6 @@
+use std::pin::pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Json;
 use axum::extract::{FromRequestParts, Path, Query, State};
@@ -14,6 +16,8 @@ use oore_contract::{
 };
 use serde::Deserialize;
 use sqlx::{QueryBuilder, Row, Sqlite};
+use tokio::sync::{Mutex, Notify};
+use tokio::time::Instant;
 use tracing::{info, warn};
 use uuid::Uuid;
 
@@ -777,10 +781,7 @@ pub(crate) async fn release_runner_builds_except(
                 if target == BuildStatus::Failed {
                     scheduler.publish_event(crate::scheduler::BuildStateEvent {
                         build_id: build_id.clone(),
-                        from_status: Some(from_status),
                         to_status: target.to_string(),
-                        actor: Some("system".to_string()),
-                        reason: Some(reason.to_string()),
                         timestamp: now_unix(),
                     });
                     failed.push(build_id);
@@ -795,11 +796,46 @@ pub(crate) async fn release_runner_builds_except(
     Ok(failed)
 }
 
+/// Longest an empty claim is held open. Keep it well under proxy timeouts.
+const MAX_CLAIM_HOLD: Duration = Duration::from_secs(10);
+
+/// Wakes held claims to look at the queue again.
+static CLAIM_WAKE: Notify = Notify::const_new();
+/// Runners look for a build one at a time, so a build that wakes all of them
+/// is claimed once and the others only read.
+static CLAIM_TURN: Mutex<()> = Mutex::const_new(());
+
+/// Call after committing a change that may let a runner claim a build: one
+/// was queued or approved, or one ended and freed its pipeline's slot. A
+/// change that does not call this is seen by each runner's next claim.
+pub(crate) fn wake_held_claims() {
+    CLAIM_WAKE.notify_waiters();
+}
+
+/// How long the runner lets an empty claim wait for a build, from
+/// `Prefer: wait=<seconds>` (RFC 7240). Older runners do not send it and get
+/// their answer at once.
+fn claim_hold(headers: &HeaderMap) -> Duration {
+    headers
+        .get("prefer")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| {
+            value
+                .split(',')
+                .find_map(|preference| preference.trim().strip_prefix("wait="))
+        })
+        .and_then(|seconds| seconds.parse().ok())
+        .map_or(Duration::ZERO, Duration::from_secs)
+        .min(MAX_CLAIM_HOLD)
+}
+
 /// `POST /v1/runners/{runner_id}/claim` — runner claims next available build.
+/// With nothing to claim, the answer waits as long as the runner prefers.
 pub async fn claim_job(
     State(state): State<Arc<AppState>>,
     Path(runner_id): Path<String>,
     runner_auth: RunnerAuth,
+    headers: HeaderMap,
     Json(req): Json<ClaimJobRequest>,
 ) -> ApiResult<ClaimJobResponse> {
     runner_auth.require(&runner_id)?;
@@ -830,13 +866,35 @@ pub async fn claim_job(
 
     fail_credential_blocked_builds(pool).await?;
 
-    let build_row = next_eligible_build(pool, &runner_id)
-        .await
-        .map_err(map_store_error("Failed to query builds"))?;
+    // The wait holds no database connection and no turn.
+    let deadline = Instant::now() + claim_hold(&headers);
+    loop {
+        // Listen before looking, so a build queued in between still wakes it.
+        let mut wake = pin!(CLAIM_WAKE.notified());
+        wake.as_mut().enable();
+        let job = {
+            let _turn = CLAIM_TURN.lock().await;
+            claim_next_build(pool, &runner_id).await?
+        };
+        if job.is_some()
+            || Instant::now() >= deadline
+            || tokio::time::timeout_at(deadline, wake).await.is_err()
+        {
+            return Ok(Json(ClaimJobResponse { job }));
+        }
+    }
+}
 
-    let build_row = match build_row {
-        Some(row) => row,
-        None => return Ok(Json(ClaimJobResponse { job: None })),
+/// Assigns the oldest build the runner may take, if there is one.
+async fn claim_next_build(
+    pool: &sqlx::SqlitePool,
+    runner_id: &str,
+) -> Result<Option<ClaimedJob>, ApiFailure> {
+    let Some(build_row) = next_eligible_build(pool, runner_id)
+        .await
+        .map_err(map_store_error("Failed to query builds"))?
+    else {
+        return Ok(None);
     };
 
     let build_id: String = build_row.get("id");
@@ -882,7 +940,7 @@ pub async fn claim_job(
     // scheduler only sees the pipeline's.
     let runner_labels: Option<String> =
         sqlx::query_scalar("SELECT labels FROM runners WHERE id = ?1")
-            .bind(&runner_id)
+            .bind(runner_id)
             .fetch_optional(pool)
             .await
             .map_err(crate::util::map_store_error("Failed to claim build"))?;
@@ -908,13 +966,13 @@ pub async fn claim_job(
     if !claim_eligible_direct_runner_build(
         pool,
         &build_id,
-        &runner_id,
+        runner_id,
         &actor_str,
         &signing_token_hash,
     )
     .await?
     {
-        return Ok(Json(ClaimJobResponse { job: None }));
+        return Ok(None);
     }
 
     let now = now_unix();
@@ -927,19 +985,17 @@ pub async fn claim_job(
         "build claimed by runner"
     );
 
-    Ok(Json(ClaimJobResponse {
-        job: Some(ClaimedJob {
-            build_id,
-            project_id,
-            pipeline_id,
-            build_number,
-            config_snapshot,
-            commit_sha,
-            branch,
-            lease_expires_at,
-            signing_token,
-            retry_steps,
-        }),
+    Ok(Some(ClaimedJob {
+        build_id,
+        project_id,
+        pipeline_id,
+        build_number,
+        config_snapshot,
+        commit_sha,
+        branch,
+        lease_expires_at,
+        signing_token,
+        retry_steps,
     }))
 }
 
@@ -1029,10 +1085,7 @@ pub async fn update_job_status(
             .scheduler
             .publish_event(crate::scheduler::BuildStateEvent {
                 build_id: job_id.clone(),
-                from_status: None,
                 to_status: target_status.to_string(),
-                actor: Some(actor_str.clone()),
-                reason: Some(reason.to_string()),
                 timestamp: crate::util::now_unix(),
             });
     }
@@ -1599,6 +1652,8 @@ fn checked_file_size_budgets(
     kept
 }
 
+#[cfg(test)]
+mod held_claim_tests;
 #[cfg(test)]
 mod tests {
     use super::*;

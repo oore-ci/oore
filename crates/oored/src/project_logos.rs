@@ -785,10 +785,8 @@ mod tests {
                 get(|| async { Json(serde_json::json!({ "id": "abc123" })) }),
             )
             .route("/api/v4/projects/7/avatar", get(picture));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        address
+        let port = crate::store::test_db::serve(app).await;
+        format!("http://127.0.0.1:{port}")
     }
 
     async fn gitlab_pool(host: &str) -> SqlitePool {

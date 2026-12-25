@@ -72,10 +72,7 @@ async fn build_payload(event_type: &str, to_status: &str) -> Value {
     .unwrap();
     let event = BuildStateEvent {
         build_id: "b1".to_string(),
-        from_status: None,
         to_status: to_status.to_string(),
-        actor: None,
-        reason: None,
         timestamp: 0,
     };
     build_notification(&pool, &event, event_type)
@@ -165,6 +162,9 @@ async fn code_payload(event: &str) -> Value {
         };
         return approval_notification_payload(&approval);
     }
+    if event == "promotion.requested" {
+        return promotion_payload(PromotionEvent::Requested);
+    }
     if let Some(status) = event.strip_prefix("runner.") {
         return runner_notification_payload(&RunnerStateEvent {
             runner_id: "r1".to_string(),
@@ -175,6 +175,56 @@ async fn code_payload(event: &str) -> Value {
         });
     }
     panic!("the docs show an event the test cannot build: {event}");
+}
+
+fn promotion_payload(event: PromotionEvent) -> Value {
+    let promotion = serde_json::from_value(serde_json::json!({
+        "id": "pr1", "project_id": "p1", "build_id": "b1", "environment_id": "e1",
+        "environment_name": "Production", "source_release_id": "r1", "source_track": "internal",
+        "version_name": "2.4.0", "version_code": 142, "state": "pending", "reason": "QA *signed* off",
+        "requested_by_email": "dev@example.com", "decided_by_email": "lead@example.com",
+        "decision_reason": "Not on a Friday", "can_decide": false, "created_at": 1, "updated_at": 1,
+    }))
+    .unwrap();
+    let environment = serde_json::from_value(serde_json::json!({
+        "id": "e1", "project_id": "p1", "key": "production", "name": "Production", "position": 0,
+        "store": "google_play", "track": "production", "approval_required": true,
+        "approvers": { "users": [] }, "rollout_policy": {}, "promotable": true,
+        "created_at": 0, "updated_at": 0,
+    }))
+    .unwrap();
+    promotion_notification_payload(event, &promotion, &environment, Some("FlutterShop"))
+}
+
+#[test]
+fn promotion_messages_say_who_decided_and_link_to_the_app() {
+    let link = "https://ci.example.com/apps/p1?tab=releases";
+    let requested = promotion_payload(PromotionEvent::Requested);
+    let slack = slack_message(PROMOTION_CATEGORY, &requested, Some(link), Some("<@U1>"));
+    assert_eq!(
+        slack["blocks"][0]["text"]["text"],
+        ":raising_hand: *FlutterShop 2.4.0 (142)* is *waiting for approval* to go to Production, \
+         requested by dev@example.com\nRequested by <@U1>"
+    );
+    assert_eq!(
+        slack["blocks"][1]["elements"][0]["text"],
+        "Reason: QA *signed* off"
+    );
+    assert_eq!(slack["blocks"][2]["elements"][0]["url"], link);
+
+    let rejected = promotion_payload(PromotionEvent::Rejected);
+    let text = promotion_mattermost_payload(&rejected, Some(link))["text"].to_string();
+    assert!(
+        text.contains("**rejected** for Production by lead"),
+        "{text}"
+    );
+    assert!(text.contains("Reason: Not on a Friday"), "{text}");
+    let (subject, html) = promotion_email_html(&promotion_payload(PromotionEvent::Approved), None);
+    assert_eq!(
+        subject,
+        "FlutterShop 2.4.0 (142) was approved for Production by lead@example.com"
+    );
+    assert!(html.contains("Not on a Friday"));
 }
 
 #[tokio::test]
@@ -190,6 +240,7 @@ async fn webhook_docs_examples_match_the_payloads_sent() {
         "release.",
         "signing.",
         "approval.",
+        "promotion.",
         "runner.",
     ] {
         assert!(

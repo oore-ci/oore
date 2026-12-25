@@ -150,7 +150,10 @@ async fn the_migration_connects_each_app_once_and_keeps_disagreeing_pipelines() 
     migrator.run_to(100, &pool).await.unwrap();
 
     // Google Play: the enabled pipeline's secret and package.
-    let play = google_play_connection(&pool, "p1").await.unwrap().unwrap();
+    let play = pipeline_google_play_connection(&pool, "a2")
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(play.service_account_secret, "PLAY");
     assert_eq!(play.package_name.as_deref(), Some("com.shop"));
     let migrated_from: String = sqlx::query_scalar(
@@ -173,7 +176,12 @@ async fn the_migration_connects_each_app_once_and_keeps_disagreeing_pipelines() 
     let a1 = config_of(&pool, "a1", "google_play").await;
     assert_eq!(a1["service_account_secret"], "PLAY_OLD");
     // An app with no publishing gets no connection.
-    assert!(google_play_connection(&pool, "p3").await.unwrap().is_none());
+    assert!(
+        pipeline_google_play_connection(&pool, "c1")
+            .await
+            .unwrap()
+            .is_none()
+    );
 
     // App Store Connect: own keys were copied into stored keys, once each.
     let keys_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM app_store_connect_keys")

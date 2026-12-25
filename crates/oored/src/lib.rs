@@ -19,10 +19,14 @@ pub mod build_analysis;
 pub mod build_diagnosis;
 pub mod build_failure_hint;
 pub mod build_feedback;
+pub mod build_history;
 pub mod build_insights;
+#[cfg(test)]
+mod build_list_tests;
 pub mod build_trends;
 pub mod builds;
 pub mod commit_checks;
+pub mod credentials;
 pub mod crypto;
 pub mod device_login;
 pub mod device_registration;
@@ -32,6 +36,7 @@ pub mod events;
 pub mod extractors;
 pub mod firebase;
 pub mod frontend_pairing;
+mod google_tokens;
 pub mod idempotency;
 pub mod incidents;
 pub mod instance_settings;
@@ -47,6 +52,7 @@ pub mod observability;
 pub mod oidc;
 pub mod operator;
 pub mod personal;
+pub mod phased_release;
 pub mod pipeline_ios_signing;
 pub mod pipeline_publish;
 pub mod pipeline_schedules;
@@ -83,6 +89,7 @@ pub mod store_connections;
 pub mod store_readiness;
 pub mod store_sync;
 pub mod store_vitals;
+pub mod submission_schedule;
 pub mod test_results;
 pub mod testers;
 pub mod testflight_usage;
@@ -125,14 +132,12 @@ use crate::auth::{
 };
 use crate::session::SessionStore;
 use crate::store::SetupStore;
-use crate::token::{generate_session_token, hash_token};
+use crate::token::{generate_token, hash_token};
 use crate::util::{
     ApiFailure, ApiResult, api_err, bad_request, conflict, extract_bearer, forbidden, internal_err,
     local_subject_for_email, log_bad_request, map_store_error, now_unix,
     trusted_proxy_subject_for_email, unauthorized,
 };
-
-// ── Shared application state ─────────────────────────────────────
 
 pub struct AppState {
     pub store: Mutex<SetupStore>,
@@ -158,6 +163,8 @@ pub struct AppState {
     pub stream_tokens: logs::StreamTokenStore,
     /// Live build, runner and release events for `GET /v1/events`.
     pub events: Arc<events::EventHub>,
+    /// Recent builds in memory, for the numbers every open page asks for.
+    pub build_history: build_history::BuildHistory,
     /// Origins allowed for redirect URIs and CORS.
     pub allowed_origins: Arc<RwLock<Vec<String>>>,
     /// Effective public base URL for externally reachable callbacks/download links.
@@ -176,8 +183,6 @@ pub struct AppState {
     /// Rate limits and client metadata cache for MCP sign-in with OAuth.
     pub mcp_oauth: mcp::oauth::OAuthState,
 }
-
-// ── Constants ────────────────────────────────────────────────────
 
 const SETUP_SESSION_TTL_SECS: i64 = 30 * 60;
 
@@ -235,17 +240,6 @@ impl BootstrapFailureBudget {
     }
 }
 
-// ── Helpers ──────────────────────────────────────────────────────
-
-/// Validate a redirect_uri against the allowed origins list.
-///
-/// Rules:
-/// 1. Must be a valid URL with no embedded credentials.
-/// 2. Local-network callback hosts (localhost, .local, private/link-local IPs)
-///    may use `http` or `https`.
-/// 3. Public callback hosts must use `https` scheme.
-/// 4. Path must be exactly `/auth/callback` (the single unified callback route).
-/// 5. Public callback origins must appear in `allowed_origins`.
 pub fn is_loopback_host(host: &str) -> bool {
     let host = without_brackets(host);
     if host.eq_ignore_ascii_case("localhost") {
@@ -263,10 +257,6 @@ fn without_brackets(host: &str) -> &str {
     host.strip_prefix('[')
         .and_then(|host| host.strip_suffix(']'))
         .unwrap_or(host)
-}
-
-pub fn is_loopback_client(peer_addr: SocketAddr) -> bool {
-    peer_addr.ip().is_loopback()
 }
 
 /// The loopback address that reaches a daemon listening on `listen`.
@@ -439,6 +429,15 @@ fn is_local_network_host(host: &str) -> bool {
     }
 }
 
+/// Validate a redirect_uri against the allowed origins list.
+///
+/// Rules:
+/// 1. Must be a valid URL with no embedded credentials.
+/// 2. Local-network callback hosts (localhost, .local, private/link-local IPs)
+///    may use `http` or `https`.
+/// 3. Public callback hosts must use `https` scheme.
+/// 4. Path must be exactly `/auth/callback` (the single unified callback route).
+/// 5. Public callback origins must appear in `allowed_origins`.
 pub fn validate_redirect_uri(uri: &str, allowed_origins: &[String]) -> Result<(), ApiFailure> {
     let parsed = url::Url::parse(uri)
         .map_err(|_| bad_request("invalid_redirect_uri", "redirect_uri is not a valid URL"))?;
@@ -512,7 +511,7 @@ fn validate_session_hash(
 ) -> Result<(), ApiFailure> {
     let session = state_file
         .setup_session
-        .as_ref()
+        .as_mut()
         .ok_or_else(|| unauthorized("no_session", "No active setup session"))?;
 
     if expected_hash != session.hash {
@@ -524,9 +523,7 @@ fn validate_session_hash(
     }
 
     // Sliding window: bump session expiry on each successful validation
-    if let Some(ref mut session) = state_file.setup_session {
-        session.expires_at = now_unix() + SETUP_SESSION_TTL_SECS;
-    }
+    session.expires_at = now_unix() + SETUP_SESSION_TTL_SECS;
 
     Ok(())
 }
@@ -543,6 +540,29 @@ async fn load_setup_state(store: &SetupStore) -> Result<SetupStateFile, ApiFailu
         .load()
         .await
         .map_err(map_store_error("Failed to load setup state"))
+}
+
+async fn save_setup_state(store: &SetupStore, sf: &SetupStateFile) -> Result<(), ApiFailure> {
+    store
+        .save(sf)
+        .await
+        .map_err(map_store_error("Failed to save setup state"))
+}
+
+fn require_oidc_configurable(sf: &SetupStateFile) -> Result<(), ApiFailure> {
+    if !matches!(
+        sf.setup_state,
+        SetupState::BootstrapPending | SetupState::IdpConfigured
+    ) {
+        return Err(conflict(
+            "invalid_state",
+            format!(
+                "OIDC can only be configured in bootstrap_pending or idp_configured state, current: {}",
+                sf.setup_state
+            ),
+        ));
+    }
+    Ok(())
 }
 
 fn require_setup_not_ready(sf: &SetupStateFile) -> Result<(), ApiFailure> {
@@ -587,9 +607,7 @@ fn validate_setup_oidc_authorization(
     Ok(())
 }
 
-async fn load_setup_oidc_modes(
-    state: &AppState,
-) -> Result<(RuntimeMode, RemoteAuthMode), ApiFailure> {
+async fn load_setup_modes(state: &AppState) -> Result<(RuntimeMode, RemoteAuthMode), ApiFailure> {
     let runtime_mode = crate::instance_settings::load_runtime_mode(&state.db)
         .await
         .map_err(map_store_error("Failed to determine runtime mode"))?;
@@ -617,7 +635,7 @@ async fn commit_setup_oidc_pending(
 
     let store = state.store.lock().await;
     let mut sf = load_setup_state(&store).await?;
-    let (runtime_mode, remote_auth_mode) = load_setup_oidc_modes(state).await?;
+    let (runtime_mode, remote_auth_mode) = load_setup_modes(state).await?;
     let generation = state
         .pending_auth
         .lock()
@@ -633,10 +651,7 @@ async fn commit_setup_oidc_pending(
         &pending_auth.redirect_uri,
     )?;
 
-    store
-        .save(&sf)
-        .await
-        .map_err(map_store_error("Failed to save setup state"))?;
+    save_setup_state(&store, &sf).await?;
 
     let now = pending_auth.created_at;
     state
@@ -663,7 +678,7 @@ async fn validate_setup_oidc_callback(
 
     let store = state.store.lock().await;
     let mut sf = load_setup_state(&store).await?;
-    let (runtime_mode, remote_auth_mode) = load_setup_oidc_modes(state).await?;
+    let (runtime_mode, remote_auth_mode) = load_setup_modes(state).await?;
     let generation = state
         .pending_auth
         .lock()
@@ -680,10 +695,7 @@ async fn validate_setup_oidc_callback(
     )?;
     let oidc_config = oidc_config_from_state_file(&sf, &state.encryption_key)?;
 
-    store
-        .save(&sf)
-        .await
-        .map_err(map_store_error("Failed to save setup state"))?;
+    save_setup_state(&store, &sf).await?;
 
     Ok(oidc_config)
 }
@@ -700,7 +712,7 @@ async fn commit_setup_oidc_owner(
 
     let store = state.store.lock().await;
     let mut sf = load_setup_state(&store).await?;
-    let (runtime_mode, remote_auth_mode) = load_setup_oidc_modes(state).await?;
+    let (runtime_mode, remote_auth_mode) = load_setup_modes(state).await?;
     let generation = state
         .pending_auth
         .lock()
@@ -725,16 +737,11 @@ async fn commit_setup_oidc_owner(
     sf.setup_state = SetupState::OwnerCreated;
     sf.updated_at = now;
 
-    store
-        .save(&sf)
-        .await
-        .map_err(map_store_error("Failed to save setup state"))?;
+    save_setup_state(&store, &sf).await?;
     state.pending_auth.lock().await.invalidate_setup();
 
     Ok(sf.setup_session.as_ref().map(|session| session.expires_at))
 }
-
-// ── Handlers ─────────────────────────────────────────────────────
 
 pub(crate) fn installed_runtime_metadata() -> HealthResponse {
     let install_root = std::env::var_os("OORE_INSTALL_ROOT")
@@ -799,12 +806,7 @@ async fn setup_status(State(state): State<Arc<AppState>>) -> ApiResult<SetupStat
         load_setup_state(&store).await?
     };
 
-    let runtime_mode = crate::instance_settings::load_runtime_mode(&state.db)
-        .await
-        .map_err(map_store_error("Failed to load runtime mode"))?;
-    let remote_auth_mode = crate::instance_settings::load_remote_auth_mode(&state.db)
-        .await
-        .map_err(map_store_error("Failed to load remote auth mode"))?;
+    let (runtime_mode, remote_auth_mode) = load_setup_modes(&state).await?;
 
     Ok(Json(SetupStatus::from_state(
         sf.instance_id,
@@ -821,18 +823,15 @@ async fn verify_bootstrap_token(
     let store = state.store.lock().await;
     let mut sf = load_setup_state(&store).await?;
 
-    // Setup must not be complete — all setup endpoints are disabled after ready
     require_setup_not_ready(&sf)?;
 
-    // Bootstrap token record must exist
-    let bt = sf.bootstrap_token.as_ref().ok_or_else(|| {
+    let bt = sf.bootstrap_token.as_mut().ok_or_else(|| {
         internal_err(
             "no_bootstrap_token",
             "No bootstrap token has been generated",
         )
     })?;
 
-    // Must not already be consumed
     if bt.consumed_at.is_some() {
         return Err(api_err(
             StatusCode::GONE,
@@ -841,7 +840,6 @@ async fn verify_bootstrap_token(
         ));
     }
 
-    // Must not be expired
     if now_unix() > bt.expires_at {
         return Err(api_err(
             StatusCode::GONE,
@@ -868,14 +866,10 @@ async fn verify_bootstrap_token(
     failures.clear();
     drop(failures);
 
-    // Mark token as consumed
     let now = now_unix();
-    if let Some(ref mut bt_mut) = sf.bootstrap_token {
-        bt_mut.consumed_at = Some(now);
-    }
+    bt.consumed_at = Some(now);
 
-    // Generate session token and store its hash with sliding TTL
-    let session_token = generate_session_token();
+    let session_token = generate_token();
     let session_expires_at = now + SETUP_SESSION_TTL_SECS;
     sf.setup_session = Some(SetupSessionRecord {
         hash: hash_token(&session_token),
@@ -884,10 +878,7 @@ async fn verify_bootstrap_token(
 
     sf.updated_at = now;
 
-    store
-        .save(&sf)
-        .await
-        .map_err(map_store_error("Failed to save setup state"))?;
+    save_setup_state(&store, &sf).await?;
 
     Ok(Json(BootstrapTokenVerifyResponse {
         session_token,
@@ -900,7 +891,6 @@ async fn configure_oidc(
     headers: HeaderMap,
     Json(req): Json<OidcConfigureRequest>,
 ) -> ApiResult<OidcConfigureResponse> {
-    // M7: Validate input
     if req.issuer_url.is_empty() || req.issuer_url.len() > 2048 {
         return Err(bad_request(
             "invalid_input",
@@ -944,18 +934,7 @@ async fn configure_oidc(
     // State gates first — deterministic 409 regardless of session state
     require_setup_not_ready(&sf)?;
 
-    if !matches!(
-        sf.setup_state,
-        SetupState::BootstrapPending | SetupState::IdpConfigured
-    ) {
-        return Err(conflict(
-            "invalid_state",
-            format!(
-                "OIDC can only be configured in bootstrap_pending or idp_configured state, current: {}",
-                sf.setup_state
-            ),
-        ));
-    }
+    require_oidc_configurable(&sf)?;
 
     validate_session(&mut sf, &headers)?;
     drop(store);
@@ -982,15 +961,7 @@ async fn configure_oidc(
     let mut sf = load_setup_state(&store).await?;
     require_setup_not_ready(&sf)?;
     let is_reconfigure = sf.setup_state == SetupState::IdpConfigured;
-    if sf.setup_state != SetupState::BootstrapPending && !is_reconfigure {
-        return Err(conflict(
-            "invalid_state",
-            format!(
-                "OIDC can only be configured in bootstrap_pending or idp_configured state, current: {}",
-                sf.setup_state
-            ),
-        ));
-    }
+    require_oidc_configurable(&sf)?;
     validate_session(&mut sf, &headers)?;
 
     let credential_identity_changed = sf
@@ -1011,8 +982,6 @@ async fn configure_oidc(
     if req.clear_client_secret {
         sf.oidc_secret = None;
     } else if let Some(secret) = req.client_secret {
-        // C2: secret will be dropped (and zeroized if using Zeroizing wrapper)
-        // at end of scope naturally. The encryption key is already Zeroizing.
         let encrypted = crypto::encrypt_api(
             &secret,
             &state.encryption_key,
@@ -1041,10 +1010,7 @@ async fn configure_oidc(
     sf.setup_state = SetupState::IdpConfigured;
     sf.updated_at = now;
 
-    store
-        .save(&sf)
-        .await
-        .map_err(map_store_error("Failed to save setup state"))?;
+    save_setup_state(&store, &sf).await?;
     state.pending_auth.lock().await.invalidate_setup();
     if is_reconfigure {
         info!("cleared pending OIDC auth requests after OIDC reconfiguration");
@@ -1211,12 +1177,7 @@ async fn setup_trusted_proxy_configure(
 
     validate_session(&mut sf, &headers)?;
 
-    let runtime_mode = crate::instance_settings::load_runtime_mode(&state.db)
-        .await
-        .map_err(map_store_error("Failed to determine runtime mode"))?;
-    let remote_auth_mode = crate::instance_settings::load_remote_auth_mode(&state.db)
-        .await
-        .map_err(map_store_error("Failed to determine remote auth mode"))?;
+    let (runtime_mode, remote_auth_mode) = load_setup_modes(&state).await?;
     if runtime_mode != RuntimeMode::Remote || remote_auth_mode != RemoteAuthMode::TrustedProxy {
         return Err(forbidden(
             "mode_restricted",
@@ -1232,26 +1193,14 @@ async fn setup_trusted_proxy_configure(
     let trusted_proxy_cidrs_json = serde_json::to_string(&trusted_proxy_cidrs)
         .map_err(map_store_error("Failed to save trusted proxy settings"))?;
 
-    let encrypted_shared_secret = if let Some(secret) = req.shared_secret {
-        let trimmed = secret.trim();
-        if trimmed.is_empty() {
-            None
-        } else {
-            if trimmed.len() > 1024 {
-                return Err(bad_request(
-                    "invalid_input",
-                    "shared_secret must be 1024 characters or fewer",
-                ));
-            }
-            Some(crypto::encrypt_api(
-                trimmed,
-                &state.encryption_key,
-                "Failed to save trusted proxy shared secret",
-            )?)
-        }
-    } else {
-        None
-    };
+    let encrypted_shared_secret = crate::instance_settings::update_optional_secret(
+        req.shared_secret,
+        None,
+        1024,
+        "shared_secret",
+        &state.encryption_key,
+        "Failed to save trusted proxy shared secret",
+    )?;
 
     let now = now_unix();
     sqlx::query(
@@ -1275,10 +1224,7 @@ async fn setup_trusted_proxy_configure(
 
     sf.setup_state = SetupState::IdpConfigured;
     sf.updated_at = now;
-    store
-        .save(&sf)
-        .await
-        .map_err(map_store_error("Failed to save setup state"))?;
+    save_setup_state(&store, &sf).await?;
     state.pending_auth.lock().await.invalidate_setup();
 
     Ok(Json(SetupTrustedProxyConfigureResponse {
@@ -1315,12 +1261,7 @@ async fn setup_owner_claim_trusted_proxy(
 
     validate_session(&mut sf, &headers)?;
 
-    let runtime_mode = crate::instance_settings::load_runtime_mode(&state.db)
-        .await
-        .map_err(map_store_error("Failed to determine runtime mode"))?;
-    let remote_auth_mode = crate::instance_settings::load_remote_auth_mode(&state.db)
-        .await
-        .map_err(map_store_error("Failed to determine remote auth mode"))?;
+    let (runtime_mode, remote_auth_mode) = load_setup_modes(&state).await?;
     if runtime_mode != RuntimeMode::Remote || remote_auth_mode != RemoteAuthMode::TrustedProxy {
         return Err(forbidden(
             "mode_restricted",
@@ -1369,10 +1310,7 @@ async fn setup_owner_claim_trusted_proxy(
     sf.setup_state = SetupState::OwnerCreated;
     sf.updated_at = now;
 
-    store
-        .save(&sf)
-        .await
-        .map_err(map_store_error("Failed to save setup state"))?;
+    save_setup_state(&store, &sf).await?;
 
     Ok(Json(SetupTrustedProxyClaimOwnerResponse {
         state: sf.setup_state,
@@ -1393,7 +1331,6 @@ async fn setup_oidc_start(
     headers: HeaderMap,
     Json(req): Json<SetupOidcStartRequest>,
 ) -> ApiResult<SetupOidcStartResponse> {
-    // H5: Validate redirect_uri
     let allowed_origins = state.allowed_origins.read().await.clone();
     validate_redirect_uri(&req.redirect_uri, &allowed_origins)?;
 
@@ -1422,7 +1359,7 @@ async fn setup_oidc_start(
             .map(|session| session.hash.clone())
             .ok_or_else(|| unauthorized("no_session", "No active setup session"))?;
 
-        let (runtime_mode, remote_auth_mode) = load_setup_oidc_modes(&state).await?;
+        let (runtime_mode, remote_auth_mode) = load_setup_modes(&state).await?;
         if runtime_mode != RuntimeMode::Remote || remote_auth_mode != RemoteAuthMode::Oidc {
             return Err(forbidden(
                 "mode_restricted",
@@ -1446,10 +1383,7 @@ async fn setup_oidc_start(
         .ok_or_else(|| conflict("oidc_not_configured", "OIDC configuration is missing"))?;
 
         // Persist the bumped session expiry
-        store
-            .save(&sf)
-            .await
-            .map_err(map_store_error("Failed to save setup state"))?;
+        save_setup_state(&store, &sf).await?;
         (setup_authorization, oidc_config)
     };
 
@@ -1598,10 +1532,7 @@ async fn setup_local_owner_create(
     sf.setup_state = SetupState::OwnerCreated;
     sf.updated_at = now;
 
-    store
-        .save(&sf)
-        .await
-        .map_err(map_store_error("Failed to save setup state"))?;
+    save_setup_state(&store, &sf).await?;
 
     Ok(Json(SetupLocalOwnerCreateResponse {
         state: SetupState::OwnerCreated,
@@ -1632,12 +1563,7 @@ async fn complete_setup(
 
     validate_session(&mut sf, &headers)?;
 
-    let runtime_mode = crate::instance_settings::load_runtime_mode(&state.db)
-        .await
-        .map_err(map_store_error("Failed to determine runtime mode"))?;
-    let remote_auth_mode = crate::instance_settings::load_remote_auth_mode(&state.db)
-        .await
-        .map_err(map_store_error("Failed to determine remote auth mode"))?;
+    let (runtime_mode, remote_auth_mode) = load_setup_modes(&state).await?;
 
     if runtime_mode == RuntimeMode::Remote {
         match remote_auth_mode {
@@ -1736,10 +1662,7 @@ async fn complete_setup(
     sf.setup_session = None; // Clear session on completion
     sf.updated_at = now;
 
-    store
-        .save(&sf)
-        .await
-        .map_err(map_store_error("Failed to save setup state"))?;
+    save_setup_state(&store, &sf).await?;
 
     Ok(Json(SetupCompleteResponse {
         state: SetupState::Ready,
@@ -1761,10 +1684,7 @@ async fn setup_summary(
     validate_session(&mut sf, &headers)?;
 
     // Persist the bumped session expiry
-    store
-        .save(&sf)
-        .await
-        .map_err(map_store_error("Failed to save setup state"))?;
+    save_setup_state(&store, &sf).await?;
 
     let has_client_secret = sf.oidc_secret.is_some();
     Ok(Json(SetupSummaryResponse {
@@ -1777,24 +1697,8 @@ async fn setup_summary(
     }))
 }
 
-// ── Router builder ──────────────────────────────────────────────
-
 /// Build the Axum router with all setup and auth endpoints, given a `SetupStore`,
 /// the AES-256 encryption key for secrets at rest, and a Prometheus metrics handle.
-pub async fn build_router(
-    store: SetupStore,
-    encryption_key: Vec<u8>,
-    metrics_handle: PrometheusHandle,
-) -> anyhow::Result<Router> {
-    build_router_with_recovery(
-        store,
-        encryption_key,
-        metrics_handle,
-        local_recovery::RecoveryCapabilityStore::default(),
-    )
-    .await
-}
-
 pub async fn build_router_with_recovery(
     store: SetupStore,
     encryption_key: Vec<u8>,
@@ -1861,7 +1765,6 @@ pub async fn build_router_with_recovery(
         Arc::new(RwLock::new(external_access_network.allowed_origins.clone()));
     let public_url_state = Arc::new(RwLock::new(external_access_network.public_url.clone()));
 
-    // Initialize artifact storage backend from DB settings.
     let storage_backend = storage::load_backend(
         store.pool(),
         &encryption_key,
@@ -1903,6 +1806,7 @@ pub async fn build_router_with_recovery(
         storage: Arc::new(RwLock::new(storage_backend)),
         stream_tokens: logs::StreamTokenStore::new(),
         events: Arc::new(events::EventHub::new()),
+        build_history: build_history::BuildHistory::default(),
         allowed_origins: allowed_origins_state.clone(),
         public_url: public_url_state,
         runtime_update: runtime_updates::new_state(),
@@ -1942,6 +1846,7 @@ pub async fn build_router_with_recovery(
         integrations::gitlab::start_credential_health_monitor(shared_state.clone());
         app_store_publish::start_release_monitor(shared_state.clone());
         background::start_release_rollout_monitor(shared_state.clone());
+        submission_schedule::start_submission_monitor(shared_state.clone());
         store_vitals::start_store_vitals_monitor(shared_state.clone());
         version_use::start_version_use_monitor(shared_state.clone());
         store_sync::start_store_sync(shared_state.clone());
@@ -2356,6 +2261,10 @@ pub async fn build_router_with_recovery(
                 .delete(pipelines::delete_pipeline),
         )
         .route(
+            "/v1/pipelines/{pipeline_id}/plan",
+            get(pipelines::plan_pipeline_ref),
+        )
+        .route(
             "/v1/pipelines/{pipeline_id}/workflows",
             get(pipelines::list_pipeline_workflows),
         )
@@ -2393,49 +2302,8 @@ pub async fn build_router_with_recovery(
             post(pipelines::import_pipeline_yaml),
         )
         .route(
-            "/v1/pipelines/{pipeline_id}/android-signing",
-            get(pipeline_signing::get_pipeline_android_signing)
-                .put(pipeline_signing::update_pipeline_android_signing),
-        )
-        .route(
-            "/v1/pipelines/{pipeline_id}/ios-signing",
-            get(pipeline_ios_signing::get_pipeline_ios_signing)
-                .put(pipeline_ios_signing::update_pipeline_ios_signing)
-                .layer(DefaultBodyLimit::max(
-                    pipeline_ios_signing::MAX_IOS_SIGNING_REQUEST_BYTES,
-                )),
-        )
-        .route(
-            "/v1/pipelines/{pipeline_id}/publish/app-store",
-            get(app_store_publish::get_pipeline_app_store_publish)
-                .put(app_store_publish::update_pipeline_app_store_publish),
-        )
-        .route(
-            "/v1/pipelines/{pipeline_id}/ios-signing/sync",
-            post(pipeline_ios_signing::sync_pipeline_ios_signing).layer(DefaultBodyLimit::max(
-                pipeline_ios_signing::MAX_IOS_SIGNING_REQUEST_BYTES,
-            )),
-        )
-        .route(
-            "/v1/pipelines/{pipeline_id}/ios-signing/devices",
-            get(pipeline_ios_signing::list_pipeline_ios_devices),
-        )
-        .route(
-            "/v1/pipelines/{pipeline_id}/ios-signing/devices/register",
-            post(pipeline_ios_signing::register_pipeline_ios_device),
-        )
-        .route(
-            "/v1/pipelines/{pipeline_id}/publish/google-play",
-            get(pipeline_publish::get_pipeline_google_play_publish)
-                .put(pipeline_publish::update_pipeline_google_play_publish),
-        )
-        .route(
             "/v1/pipelines/{pipeline_id}/publish/readiness",
             get(store_readiness::get_pipeline_publish_readiness),
-        )
-        .route(
-            "/v1/pipelines/{pipeline_id}/publish/google-play/test-credentials",
-            post(pipeline_publish::test_pipeline_google_play_credentials),
         )
         // Shared App Store Connect API keys (private keys are never returned)
         .route(
@@ -2479,6 +2347,14 @@ pub async fn build_router_with_recovery(
             "/v1/app-store-connect-keys/{id}",
             axum::routing::put(app_store_connect_keys::update_app_store_connect_key)
                 .delete(app_store_connect_keys::delete_app_store_connect_key),
+        )
+        .route(
+            "/v1/credentials",
+            get(credentials::list_instance_credentials),
+        )
+        .route(
+            "/v1/projects/{project_id}/credentials",
+            get(credentials::list_project_credentials),
         )
         // Secret endpoints (write-only; values are never returned)
         .route(
@@ -2614,6 +2490,15 @@ pub async fn build_router_with_recovery(
         .route(
             "/v1/releases/{release_id}/{action}",
             post(releases::release_action).layer(idem()),
+        )
+        .route(
+            "/v1/releases/{release_id}/submission-schedule",
+            axum::routing::put(submission_schedule::schedule_submission)
+                .delete(submission_schedule::cancel_submission),
+        )
+        .route(
+            "/v1/release-calendar",
+            get(submission_schedule::get_release_calendar),
         )
         .route("/v1/release-events", get(releases::list_release_activity))
         .route(
@@ -2807,7 +2692,6 @@ pub async fn build_router_with_recovery(
             "/v1/artifacts/local-download/{token}",
             get(artifacts::download_local_artifact),
         )
-        // ── Scoped download tokens (OOR-140) ──────────────────
         .route(
             "/v1/artifacts/{artifact_id}/scoped-token",
             post(artifact_tokens::create_scoped_token_handler),
@@ -2855,7 +2739,6 @@ pub async fn build_router_with_recovery(
             "/install/download/{token}",
             get(artifacts::download_local_artifact),
         )
-        // ── Retention policy ────────────────────────────────────
         .route(
             "/v1/settings/retention",
             get(retention::get_retention_policy).put(retention::update_retention_policy),

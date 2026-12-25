@@ -29,6 +29,11 @@ impl AscError {
     pub fn is_refusal(&self) -> bool {
         self.1
     }
+
+    /// Whether App Store Connect turned the call down with a 429.
+    pub fn is_rate_limited(&self) -> bool {
+        self.0.contains(" failed (429 ")
+    }
 }
 
 impl std::fmt::Display for AscError {
@@ -36,6 +41,8 @@ impl std::fmt::Display for AscError {
         f.write_str(&self.0)
     }
 }
+
+impl std::error::Error for AscError {}
 
 pub(crate) type AscResult<T> = Result<T, AscError>;
 
@@ -164,6 +171,11 @@ fn has_other_items(items: &Value, version_id: Option<&str>) -> bool {
         })
 }
 
+/// What `submit_for_review` fails with after it canceled another submission
+/// and before it submitted this version.
+pub(crate) const CANCELED_PREVIOUS_SUBMISSION: &str =
+    "Canceled the previous review submission in App Store Connect; submitting this version next";
+
 /// Review submissions Oore adds its version to: the open draft, or a rejected
 /// one that is submitted again.
 const OPEN_SUBMISSION_STATES: &str = "READY_FOR_REVIEW,UNRESOLVED_ISSUES";
@@ -281,7 +293,7 @@ fn words_of(key: &str) -> String {
     words
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AscPhasedRelease {
     pub id: String,
     pub state: String,
@@ -407,34 +419,6 @@ impl<'a> AppStoreConnect<'a> {
     ) -> AscResult<()> {
         let body = json!({ "data": { "type": kind, "id": id, "attributes": attributes } });
         self.patch(scope, &format!("/v1/{kind}/{id}"), body).await
-    }
-
-    /// Hang and launch metrics for the app's recent versions, in Apple's
-    /// Xcode metrics format.
-    pub async fn perf_power_metrics(&self, app_id: &str) -> AscResult<Value> {
-        let body = self
-            .send(
-                "Power and performance metrics",
-                self.client
-                    .get(apple_api::endpoint(&format!(
-                        "/v1/apps/{app_id}/perfPowerMetrics"
-                    )))
-                    .query(&[
-                        ("filter[metricType]", "HANG,LAUNCH"),
-                        ("filter[platform]", "IOS"),
-                    ])
-                    .header(
-                        reqwest::header::ACCEPT,
-                        "application/vnd.apple.xcode-metrics+json",
-                    ),
-            )
-            .await?
-            .unwrap_or_default();
-        serde_json::from_str(if body.is_empty() { "{}" } else { &body }).map_err(|error| {
-            AscError::new(format!(
-                "Power and performance metrics returned an invalid response: {error}"
-            ))
-        })
     }
 
     /// What TestFlight counts for a build, or `None` while it has nothing.
@@ -577,35 +561,6 @@ impl<'a> AppStoreConnect<'a> {
         )
         .await
         .map(|_| ())
-    }
-
-    pub async fn phased_release(&self, version_id: &str) -> AscResult<Option<AscPhasedRelease>> {
-        let phased: OptionalEnvelope = self
-            .get(
-                "Phased release lookup",
-                &format!("/v1/appStoreVersions/{version_id}/appStoreVersionPhasedRelease"),
-                &[],
-            )
-            .await?;
-        Ok(phased.data.map(|phased| AscPhasedRelease {
-            state: attr_str(&phased, "phasedReleaseState").unwrap_or_default(),
-            current_day_number: phased
-                .attributes
-                .get("currentDayNumber")
-                .and_then(Value::as_i64),
-            id: phased.id,
-        }))
-    }
-
-    /// Sets the phased release to `ACTIVE`, `PAUSED` or `COMPLETE`.
-    pub async fn set_phased_release_state(&self, phased_id: &str, state: &str) -> AscResult<()> {
-        self.patch_attributes(
-            "Phased release update",
-            "appStoreVersionPhasedReleases",
-            phased_id,
-            json!({ "phasedReleaseState": state }),
-        )
-        .await
     }
 
     /// The id of the build attached to the version, if any.
@@ -880,6 +835,14 @@ pub(crate) trait AscApi {
     ) -> AscResult<()>;
     async fn version_state(&self, version_id: &str) -> AscResult<String>;
     async fn version_build_id(&self, version_id: &str) -> AscResult<Option<String>>;
+    async fn phased_release(&self, version_id: &str) -> AscResult<Option<AscPhasedRelease>>;
+    /// Sets the phased release to `ACTIVE`, `PAUSED` or `COMPLETE`.
+    async fn set_phased_release_state(&self, phased_id: &str, state: &str) -> AscResult<()>;
+    /// The version's string and state.
+    async fn version_by_id(&self, version_id: &str) -> AscResult<AscVersion>;
+    /// Hang and launch metrics for the app's recent versions, in Apple's
+    /// Xcode metrics format.
+    async fn perf_power_metrics(&self, app_id: &str) -> AscResult<Value>;
 }
 
 impl AscApi for AppStoreConnect<'_> {
@@ -889,6 +852,74 @@ impl AscApi for AppStoreConnect<'_> {
 
     async fn version_build_id(&self, version_id: &str) -> AscResult<Option<String>> {
         AppStoreConnect::version_build_id(self, version_id).await
+    }
+
+    async fn perf_power_metrics(&self, app_id: &str) -> AscResult<Value> {
+        let body = self
+            .send(
+                "Power and performance metrics",
+                self.client
+                    .get(apple_api::endpoint(&format!(
+                        "/v1/apps/{app_id}/perfPowerMetrics"
+                    )))
+                    .query(&[
+                        ("filter[metricType]", "HANG,LAUNCH"),
+                        ("filter[platform]", "IOS"),
+                    ])
+                    .header(
+                        reqwest::header::ACCEPT,
+                        "application/vnd.apple.xcode-metrics+json",
+                    ),
+            )
+            .await?
+            .unwrap_or_default();
+        serde_json::from_str(if body.is_empty() { "{}" } else { &body }).map_err(|error| {
+            AscError::new(format!(
+                "Power and performance metrics returned an invalid response: {error}"
+            ))
+        })
+    }
+
+    async fn phased_release(&self, version_id: &str) -> AscResult<Option<AscPhasedRelease>> {
+        let phased: OptionalEnvelope = self
+            .get(
+                "Phased release lookup",
+                &format!("/v1/appStoreVersions/{version_id}/appStoreVersionPhasedRelease"),
+                &[],
+            )
+            .await?;
+        Ok(phased.data.map(|phased| AscPhasedRelease {
+            state: attr_str(&phased, "phasedReleaseState").unwrap_or_default(),
+            current_day_number: phased
+                .attributes
+                .get("currentDayNumber")
+                .and_then(Value::as_i64),
+            id: phased.id,
+        }))
+    }
+
+    async fn set_phased_release_state(&self, phased_id: &str, state: &str) -> AscResult<()> {
+        self.patch_attributes(
+            "Phased release update",
+            "appStoreVersionPhasedReleases",
+            phased_id,
+            json!({ "phasedReleaseState": state }),
+        )
+        .await
+    }
+
+    async fn version_by_id(&self, version_id: &str) -> AscResult<AscVersion> {
+        let version: OneEnvelope = self
+            .get(
+                "App Store version lookup",
+                &format!("/v1/appStoreVersions/{version_id}"),
+                &[(
+                    "fields[appStoreVersions]",
+                    "versionString,appStoreState,appVersionState",
+                )],
+            )
+            .await?;
+        Ok(AscVersion::from_resource(version.data))
     }
 
     async fn find_app_id(&self, bundle_id: &str) -> AscResult<Option<String>> {
@@ -1283,9 +1314,7 @@ impl AscApi for AppStoreConnect<'_> {
                 json!({ "canceled": true }),
             )
             .await?;
-            return Err(AscError::new(
-                "Canceled the previous review submission in App Store Connect; submitting this version next",
-            ));
+            return Err(AscError::new(CANCELED_PREVIOUS_SUBMISSION));
         }
         if item_versions.is_empty() {
             self.post(

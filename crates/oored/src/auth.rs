@@ -474,7 +474,6 @@ pub(crate) fn oidc_config_from_state_file(
         .as_ref()
         .ok_or_else(|| conflict("oidc_not_configured", "OIDC configuration is missing"))?;
 
-    // C2: Decrypt client secret; the decrypted value is used briefly and dropped
     let secret = if let Some(s) = state_file.oidc_secret.as_ref() {
         let decrypted = crate::crypto::decrypt_api(
             &s.encrypted_client_secret,

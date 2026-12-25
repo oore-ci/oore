@@ -12,10 +12,7 @@ use tracing::{info, warn};
 #[derive(Debug, Clone)]
 pub struct BuildStateEvent {
     pub build_id: String,
-    pub from_status: Option<String>,
     pub to_status: String,
-    pub actor: Option<String>,
-    pub reason: Option<String>,
     pub timestamp: i64,
 }
 

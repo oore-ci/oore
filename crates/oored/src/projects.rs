@@ -959,6 +959,10 @@ pub async fn delete_project(
     .await
     .map_err(map_store_error("Failed to delete project"))?;
 
+    crate::credentials::release_all_of_project(&mut tx, &project_id)
+        .await
+        .map_err(map_store_error("Failed to delete project"))?;
+
     sqlx::query("DELETE FROM projects WHERE id = ?1")
         .bind(&project_id)
         .execute(&mut *tx)

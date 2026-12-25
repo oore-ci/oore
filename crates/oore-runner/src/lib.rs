@@ -15,7 +15,7 @@ pub mod store_version;
 
 use anyhow::Context;
 use base64::Engine as _;
-use caches::{CacheObservation, CacheStats, RunnerCaches};
+use caches::{CacheObservation, CacheScope, CacheStats, RunnerCaches};
 use oore_contract::{
     AndroidSigningBuildType, BuildIsolation, BuildPlatform, BuildStatus, ClaimJobRequest,
     ClaimJobResponse, ClaimedJob, CompleteArtifactRequest, CompleteArtifactResponse,
@@ -40,8 +40,10 @@ mod analyzer;
 mod app_store_preflight;
 mod app_store_upload;
 mod caches;
+mod checkout_cache;
 mod devices;
 mod ios_entitlements;
+mod log_upload;
 mod metrics;
 mod publish;
 mod repository_notes;
@@ -51,6 +53,7 @@ mod toolchain;
 pub use toolchain::android_sdk_root;
 
 use ios_entitlements::{Entitlements, ProjectSettings};
+use log_upload::{LogUpload, LogWriter};
 
 const AUTO_CONFIG_PATHS: [&str; 2] = [".oore.yaml", ".oore.yml"];
 const OORE_ANDROID_KEYSTORE_PATH_ENV: &str = "OORE_ANDROID_KEYSTORE_PATH";
@@ -98,8 +101,18 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const READ_TIMEOUT: Duration = Duration::from_secs(120);
 /// Whole-request bound for the small JSON calls to the backend.
 const CONTROL_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Time from one empty claim to the next. The backend may hold a claim open
+/// this long until a build is ready; one that answers at once, such as an
+/// older backend, is asked again only when it has passed. Proxies cut idle
+/// requests after 10 seconds or more, so keep it below that.
+const CLAIM_INTERVAL: Duration = Duration::from_secs(5);
+/// Wait before the next claim once claims keep failing.
+const CLAIM_RETRY_DELAY: Duration = Duration::from_secs(15);
 /// How long the runner keeps trying to deliver a build's final status.
 const FINAL_REPORT_WINDOW: Duration = Duration::from_secs(600);
+/// How much of `FINAL_REPORT_WINDOW` the build's last log lines may take. The
+/// backend refuses them once the build has its final status.
+const FINAL_LOG_WINDOW: Duration = Duration::from_secs(300);
 /// How long it keeps trying to say a claimed build started. Shorter than the
 /// backend's 5 minute lease, after which the build is queued again.
 const RUNNING_REPORT_WINDOW: Duration = Duration::from_secs(120);
@@ -3745,7 +3758,50 @@ pub async fn run_runner_forever(
     let mut active_build_ids: Vec<String> = Vec::new();
     // Eviction waits until no build uses the caches.
     let mut caches_need_maintenance = false;
+    // At most one claim is open. It is never dropped early, or a build
+    // assigned at that moment would wait for the next claim to free it.
+    let mut open_claim = None;
+    let mut last_claim_failed = false;
+    let mut next_claim_at = tokio::time::Instant::now();
     loop {
+        if open_claim.is_none() && tokio::time::Instant::now() >= next_claim_at {
+            // Crash recovery, eviction, purges, VM sweeps and updates touch
+            // state that running builds use, so they wait until every slot is
+            // free.
+            if builds.is_empty() {
+                if runner_should_retire(&mut release_watch) {
+                    println!(
+                        "A committed runner update is ready; no build is active, exiting for a clean restart"
+                    );
+                    return Ok(());
+                }
+                if let Err(error) = reconcile_stale_runner_mutations() {
+                    eprintln!(
+                        "Refusing to claim work until stale runner state is cleaned: {error:#}"
+                    );
+                    next_claim_at = tokio::time::Instant::now() + CLAIM_RETRY_DELAY;
+                    continue;
+                }
+                if let Some(caches) = &caches {
+                    if std::mem::take(&mut caches_need_maintenance) {
+                        run_cache_maintenance(caches.clone(), cache_report.clone()).await;
+                    }
+                    purge_caches_if_requested(caches, &cache_report).await;
+                }
+                if let Some(upkeep) = vm_upkeep.as_mut() {
+                    upkeep.run(&config.runner_id, &cache_report).await;
+                }
+            }
+            next_claim_at = tokio::time::Instant::now() + CLAIM_INTERVAL;
+            if builds.len() < build_slots.load(Ordering::Relaxed).max(1) as usize {
+                let active = active_build_ids.clone();
+                let (client, daemon_url, config) = (&client, &daemon_url, &config);
+                open_claim = Some(Box::pin(async move {
+                    claim_job(client, daemon_url, config, &active).await
+                }));
+            }
+        }
+
         tokio::select! {
             fatal = fatal_rx.recv() => {
                 match fatal {
@@ -3772,57 +3828,43 @@ pub async fn run_runner_forever(
                     Err(error) if terminal_runner_error(&error) => return Err(error),
                     Err(error) => eprintln!("Error during build {}: {error:#}", finished.build_id),
                 }
+                next_claim_at = tokio::time::Instant::now();
             }
-            _ = tokio::time::sleep(Duration::from_secs(5)) => {}
-        }
-
-        // Crash recovery, eviction, purges, VM sweeps and updates touch state
-        // that running builds use, so they wait until every slot is free.
-        if builds.is_empty() {
-            if runner_should_retire(&mut release_watch) {
-                println!(
-                    "A committed runner update is ready; no build is active, exiting for a clean restart"
-                );
-                return Ok(());
-            }
-            if let Err(error) = reconcile_stale_runner_mutations() {
-                eprintln!("Refusing to claim work until stale runner state is cleaned: {error:#}");
-                tokio::time::sleep(Duration::from_secs(10)).await;
-                continue;
-            }
-            if let Some(caches) = &caches {
-                if std::mem::take(&mut caches_need_maintenance) {
-                    run_cache_maintenance(caches.clone(), cache_report.clone()).await;
+            claimed = async {
+                match open_claim.as_mut() {
+                    Some(claim) => claim.await,
+                    None => std::future::pending().await,
                 }
-                purge_caches_if_requested(caches, &cache_report).await;
-            }
-            if let Some(upkeep) = vm_upkeep.as_mut() {
-                upkeep.run(&config.runner_id, &cache_report).await;
-            }
-        }
-
-        while builds.len() < build_slots.load(Ordering::Relaxed).max(1) as usize {
-            match claim_job(&client, &daemon_url, &config, &active_build_ids).await {
-                Ok(Some(job)) => {
-                    active_build_ids.push(job.build_id.clone());
-                    builds.spawn(run_claimed_job(
-                        job,
-                        client.clone(),
-                        daemon_url.clone(),
-                        config.clone(),
-                        caches.clone(),
-                    ));
-                }
-                Ok(None) => break,
-                Err(error) if terminal_runner_error(&error) => return Err(error),
-                Err(error) => {
-                    eprintln!("Error during claim: {error:#}");
-                    if builds.is_empty() {
-                        tokio::time::sleep(Duration::from_secs(10)).await;
+            } => {
+                open_claim = None;
+                let failed = claimed.is_err();
+                match claimed {
+                    Ok(Some(job)) => {
+                        active_build_ids.push(job.build_id.clone());
+                        builds.spawn(run_claimed_job(
+                            job,
+                            client.clone(),
+                            daemon_url.clone(),
+                            config.clone(),
+                            caches.clone(),
+                        ));
+                        // Fill the other slots.
+                        next_claim_at = tokio::time::Instant::now();
                     }
-                    break;
+                    Ok(None) => {}
+                    Err(error) if terminal_runner_error(&error) => return Err(error),
+                    Err(error) => {
+                        eprintln!("Error during claim: {error:#}");
+                        // A backend restart cuts the open claim, so the first
+                        // failure keeps the normal pace.
+                        if last_claim_failed && builds.is_empty() {
+                            next_claim_at = tokio::time::Instant::now() + CLAIM_RETRY_DELAY;
+                        }
+                    }
                 }
+                last_claim_failed = failed;
             }
+            _ = tokio::time::sleep_until(next_claim_at), if open_claim.is_none() => {}
         }
     }
 }
@@ -3972,8 +4014,9 @@ struct FinishedBuild {
     result: anyhow::Result<()>,
 }
 
-/// Claims the next build. `active_build_ids` are the builds the other slots
-/// are still running, which the backend must not release.
+/// Claims the next build, letting the backend wait up to `CLAIM_INTERVAL` for
+/// one. `active_build_ids` are the builds the other slots are still running,
+/// which the backend must not release.
 async fn claim_job(
     client: &reqwest::Client,
     daemon_url: &str,
@@ -3990,6 +4033,7 @@ async fn claim_job(
             protocol_version: RUNNER_PROTOCOL_VERSION,
             active_build_ids: active_build_ids.to_vec(),
         })
+        .header("prefer", format!("wait={}", CLAIM_INTERVAL.as_secs()))
         .timeout(CONTROL_REQUEST_TIMEOUT)
         .send()
         .await?;
@@ -4063,10 +4107,12 @@ async fn execute_claimed_job(
 
     let mut cache_observation = None;
     let mut file_size_budgets = None;
+    let mut log_seq = BuildLogCursor::default();
     let (steps, result) = execute_build(
         job,
         rjob,
         caches,
+        &mut log_seq,
         &mut cache_observation,
         &mut file_size_budgets,
     )
@@ -4110,7 +4156,10 @@ async fn execute_claimed_job(
     };
     let reported = match &final_report {
         Some(report) => {
-            rjob.report_status_with_retry(report, RetryPolicy::within(FINAL_REPORT_WINDOW))
+            let finished = Instant::now();
+            log_seq.upload.finish(rjob, FINAL_LOG_WINDOW).await;
+            let window = FINAL_REPORT_WINDOW.saturating_sub(finished.elapsed());
+            rjob.report_status_with_retry(report, RetryPolicy::within(window))
                 .await
         }
         None => Ok(()),
@@ -4373,10 +4422,10 @@ fn mask_oore_api_tokens(text: &str) -> String {
     out
 }
 
-/// Log sequence position plus the masker applied to every uploaded line.
+/// The build's log upload plus the masker applied to every uploaded line.
 #[derive(Default)]
 struct BuildLogCursor {
-    seq: i64,
+    upload: LogUpload,
     masker: SecretMasker,
 }
 
@@ -4790,7 +4839,10 @@ fn is_transient_authority_status(status: reqwest::StatusCode) -> bool {
 #[derive(Debug, Clone)]
 struct CheckoutInvocation {
     preview_command: String,
-    shell_script: String,
+    /// Downloads the source into an empty workspace.
+    fetch_script: &'static str,
+    /// Everything after the download: the working tree and submodules.
+    finish_script: String,
     env: Vec<(String, String)>,
 }
 
@@ -4812,7 +4864,7 @@ if ! git submodule update --init --recursive; then
   exit 92
 fi
 "#;
-    let (preview_prefix, script_prefix, extra_env) = if let Some(sha) = commit_sha {
+    let (preview_prefix, fetch_script, checkout_script, extra_env) = if let Some(sha) = commit_sha {
         anyhow::ensure!(
             matches!(sha.len(), 40 | 64) && sha.bytes().all(|byte| byte.is_ascii_hexdigit()),
             "Build commit is not a full commit SHA (40 or 64 hexadecimal characters) — cannot checkout source"
@@ -4820,11 +4872,10 @@ fi
         let sha = sha.to_ascii_lowercase();
         (
             format!("git fetch --depth 1 <repo> {sha} && git checkout FETCH_HEAD"),
-            // FETCH_HEAD, not HEAD: an annotated tag's SHA is not its commit's.
-            r#"set -eu
-git init
-git fetch --depth 1 -- "$OORE_REPO" "$OORE_SHA"
-if [ "$(git rev-parse --verify FETCH_HEAD)" != "$OORE_SHA" ]; then
+            "git init\ngit fetch --depth 1 -- \"$OORE_REPO\" \"$OORE_SHA\"\n",
+            // Also after a fetch through the source cache. FETCH_HEAD, not
+            // HEAD: an annotated tag's SHA is not its commit's.
+            r#"if [ "$(git rev-parse --verify FETCH_HEAD)" != "$OORE_SHA" ]; then
   echo "[oore-checkout] the repository returned a different commit than $OORE_SHA" >&2
   exit 93
 fi
@@ -4835,7 +4886,8 @@ git checkout FETCH_HEAD
     } else if let Some(branch) = branch {
         (
             format!("git clone --depth 1 --branch {branch} <repo> ."),
-            "set -eu\ngit clone --depth 1 --branch \"$OORE_BRANCH\" -- \"$OORE_REPO\" .\n",
+            "git clone --depth 1 --branch \"$OORE_BRANCH\" -- \"$OORE_REPO\" .\n",
+            "",
             ("OORE_BRANCH", branch.to_string()),
         )
     } else {
@@ -4843,7 +4895,8 @@ git checkout FETCH_HEAD
     };
     Ok(CheckoutInvocation {
         preview_command: format!("{preview_prefix} && {SUBMODULE_PREVIEW}"),
-        shell_script: format!("{script_prefix}{SUBMODULE_SCRIPT}"),
+        fetch_script,
+        finish_script: format!("{checkout_script}{SUBMODULE_SCRIPT}"),
         env: vec![
             ("OORE_REPO".to_string(), repo_url.to_string()),
             (extra_env.0.to_string(), extra_env.1),
@@ -4893,17 +4946,17 @@ async fn execute_build(
     job: &ClaimedJob,
     rjob: RunnerJob<'_>,
     caches: Option<&RunnerCaches>,
+    log_seq: &mut BuildLogCursor,
     cache_observation: &mut Option<CacheObservation>,
     file_size_budgets: &mut Option<Vec<TargetSizeBudget>>,
 ) -> (Vec<StepResult>, anyhow::Result<()>) {
-    let mut log_seq = BuildLogCursor::default();
     let mut build_vm = None;
     let (steps, result) = execute_build_steps(
         job,
         rjob,
         caches,
         cache_observation,
-        &mut log_seq,
+        log_seq,
         &mut build_vm,
         file_size_budgets,
     )
@@ -4916,7 +4969,7 @@ async fn execute_build(
             .as_ref()
             .err()
             .is_some_and(|error| error.downcast_ref::<BuildTerminated>().is_some());
-        shutdown_build_vm(vm, !terminated, false, rjob, &mut log_seq).await;
+        shutdown_build_vm(vm, !terminated, false, rjob, log_seq).await;
     }
     // Error text reaches the build record and the runner log, so mask it too.
     let result = result.map_err(|error| {
@@ -5066,7 +5119,7 @@ async fn execute_step_retry(
                 play.release_notes == oore_contract::GooglePlayReleaseNotesSource::RepoFiles
             }));
     if needs_source {
-        run_checkout(job, rjob, log_seq, workspace, authority, steps).await?;
+        run_checkout(job, rjob, None, log_seq, workspace, authority, steps).await?;
     }
     let file_publish = if publish_from_file {
         resolve_execution_plan(workspace, &job.config_snapshot, false)
@@ -5191,10 +5244,12 @@ async fn spawn_step_command(
     Ok(cmd.spawn()?)
 }
 
-/// Clones the build's commit into `workspace` as the `checkout` step.
+/// Clones the build's commit into `workspace` as the `checkout` step. With
+/// `caches`, only what changed since this project's last builds is downloaded.
 async fn run_checkout(
     job: &ClaimedJob,
     rjob: RunnerJob<'_>,
+    caches: Option<&RunnerCaches>,
     log_seq: &mut BuildLogCursor,
     workspace: &Path,
     authority: &Arc<BuildAuthorityState>,
@@ -5236,8 +5291,29 @@ async fn run_checkout(
     rjob.stdout(log_seq, &format!("$ {}", checkout.preview_command))
         .await;
 
-    let child = spawn_step_command(None, &checkout.shell_script, workspace, &checkout.env).await?;
-    let clone_status = rjob.run_streamed(child, log_seq, authority).await;
+    // Keyed by the repository's own address: a proxied one differs per build.
+    let source_dir = job
+        .commit_sha
+        .as_deref()
+        .filter(|sha| checkout_cache::can_cache(repo_url, sha))
+        .and_then(|_| caches?.source_dir(&job.project_id, repo_url).ok());
+    let cached = match source_dir {
+        Some(dir) => {
+            checkout_cache::fetch(rjob, log_seq, &dir, workspace, &checkout.env, authority).await
+        }
+        None => checkout_cache::Fetch::NotUsed,
+    };
+    let clone_status = if let checkout_cache::Fetch::Terminated = cached {
+        None
+    } else {
+        let fetch_script = match cached {
+            checkout_cache::Fetch::Fetched => "",
+            _ => checkout.fetch_script,
+        };
+        let script = format!("set -eu\n{fetch_script}{}", checkout.finish_script);
+        let child = spawn_step_command(None, &script, workspace, &checkout.env).await?;
+        rjob.run_streamed(child, log_seq, authority).await
+    };
 
     let finished = now_unix();
     match clone_status {
@@ -5365,16 +5441,12 @@ async fn execute_build_steps(
     };
     log_seq.masker = SecretMasker::new(secrets.values().map(String::as_str));
 
-    if let Err(error) = run_checkout(job, rjob, log_seq, &workspace, &authority, &mut steps).await {
+    if let Err(error) = run_checkout(
+        job, rjob, caches, log_seq, &workspace, &authority, &mut steps,
+    )
+    .await
+    {
         return (steps, Err(error));
-    }
-
-    if let Some(caches) = caches {
-        let observation = caches.observe(&workspace);
-        for line in &observation.lines {
-            rjob.stdout(log_seq, line).await;
-        }
-        *cache_observation = Some(observation);
     }
 
     // A failed lookup here is not fatal: the publish step reloads the plan
@@ -5543,8 +5615,19 @@ async fn execute_build_steps(
         ("BUILD_NUMBER".to_string(), job.build_number.to_string()),
         ("OORE_VERSION_CODE".to_string(), version_code.to_string()),
     ];
-    // Before pipeline env, so a pipeline can still point a tool elsewhere.
     if let Some(caches) = caches {
+        let observation = caches.observe(
+            match execution_plan.isolation {
+                BuildIsolation::Host => CacheScope::HOST,
+                BuildIsolation::Vm => CacheScope::vm(&job.project_id),
+            },
+            &workspace,
+        );
+        for line in &observation.lines {
+            rjob.stdout(log_seq, line).await;
+        }
+        *cache_observation = Some(observation);
+        // Before pipeline env, so a pipeline can still point a tool elsewhere.
         step_env.extend(caches.step_env());
     }
     println!(
@@ -5657,21 +5740,12 @@ async fn execute_build_steps(
             .await;
             let shares = caches.map_or_default(|caches| {
                 caches
-                    .mounts()
+                    .mounts(&CacheScope::vm(&job.project_id))
                     .into_iter()
                     .map(|mount| tart::HostShare {
                         name: mount.name,
                         env: mount.env,
-                        // Every VM build runs from the same guest path, so
-                        // Xcode names DerivedData the same for every
-                        // project; keep one saved copy per project.
-                        host_dir: if mount.name == "derived-data" {
-                            mount.host_dir.join(hex::encode(
-                                &Sha256::digest(job.project_id.as_bytes())[..16],
-                            ))
-                        } else {
-                            mount.host_dir
-                        },
+                        host_dir: mount.host_dir,
                     })
                     .collect::<Vec<_>>()
             });
@@ -8442,24 +8516,9 @@ impl<'a> RunnerJob<'a> {
         }
     }
 
-    async fn log(self, cursor: &mut BuildLogCursor, stream: &str, content: &str) {
-        let body = serde_json::json!({
-            "chunks": [{
-                "sequence": cursor.seq,
-                "content": cursor.masker.mask(content),
-                "stream": stream,
-            }],
-        });
-        if let Ok(resp) = self
-            .post("logs")
-            .json(&body)
-            .timeout(CONTROL_REQUEST_TIMEOUT)
-            .send()
-            .await
-            && resp.status().is_success()
-        {
-            cursor.seq += 1;
-        }
+    async fn log(self, cursor: &mut BuildLogCursor, stream: &'static str, content: &str) {
+        let line = cursor.masker.mask(content);
+        cursor.upload.writer(self).push_now(line, stream);
     }
 
     async fn stdout(self, cursor: &mut BuildLogCursor, content: &str) {
@@ -8550,27 +8609,27 @@ impl<'a> RunnerJob<'a> {
         fn spawn_reader<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
             stream: Option<R>,
             label: &'static str,
-            tx: &tokio::sync::mpsc::Sender<(String, &'static str)>,
+            log: &LogWriter,
+            masker: &SecretMasker,
             opened: Instant,
             last_line_ms: &Arc<AtomicU64>,
             readers: &mut Vec<tokio::task::JoinHandle<()>>,
         ) {
             let Some(stream) = stream else { return };
-            let tx = tx.clone();
+            let log = log.clone();
+            let masker = masker.clone();
             let last_line_ms = last_line_ms.clone();
             readers.push(tokio::spawn(async move {
                 let mut lines = tokio::io::BufReader::new(stream).split(b'\n');
                 while let Ok(Some(line)) = lines.next_segment().await {
-                    let line = String::from_utf8_lossy(line.trim_suffix(b"\r")).into_owned();
+                    let line = String::from_utf8_lossy(line.trim_suffix(b"\r"));
                     last_line_ms.fetch_max(opened.elapsed().as_millis() as u64, Ordering::Relaxed);
-                    if tx.send((line, label)).await.is_err() {
-                        break;
-                    }
+                    log.push(masker.mask(&line), label);
                 }
             }));
         }
 
-        let (line_tx, mut line_rx) = tokio::sync::mpsc::channel::<(String, &'static str)>(256);
+        let log = cursor.upload.writer(self);
         let mut readers = Vec::new();
         // When each reader last saw a line, in milliseconds since `opened`.
         let opened = Instant::now();
@@ -8578,7 +8637,8 @@ impl<'a> RunnerJob<'a> {
         spawn_reader(
             child.stdout.take(),
             "stdout",
-            &line_tx,
+            &log,
+            &cursor.masker,
             opened,
             &last_line_ms,
             &mut readers,
@@ -8586,63 +8646,12 @@ impl<'a> RunnerJob<'a> {
         spawn_reader(
             child.stderr.take(),
             "stderr",
-            &line_tx,
+            &log,
+            &cursor.masker,
             opened,
             &last_line_ms,
             &mut readers,
         );
-        drop(line_tx);
-
-        let upload_client = self.client.clone();
-        let upload_url = self.url("logs");
-        let upload_token = self.config.runner_token.clone();
-        let seq_start = cursor.seq;
-        let masker = cursor.masker.clone();
-        let upload_handle = tokio::spawn(async move {
-            let mut local_seq = seq_start;
-            let mut batch = Vec::new();
-            let mut interval = tokio::time::interval(Duration::from_millis(500));
-            let flush = |batch: &mut Vec<serde_json::Value>| {
-                let chunks = std::mem::take(batch);
-                let client = upload_client.clone();
-                let url = upload_url.clone();
-                let token = upload_token.clone();
-                async move {
-                    if chunks.is_empty() {
-                        return;
-                    }
-                    let _ = client
-                        .post(&url)
-                        .bearer_auth(&token)
-                        .json(&serde_json::json!({ "chunks": chunks }))
-                        .timeout(CONTROL_REQUEST_TIMEOUT)
-                        .send()
-                        .await;
-                }
-            };
-            loop {
-                tokio::select! {
-                    line = line_rx.recv() => match line {
-                        Some((content, stream)) => {
-                            batch.push(serde_json::json!({
-                                "sequence": local_seq,
-                                "content": masker.mask(&content),
-                                "stream": stream,
-                            }));
-                            local_seq += 1;
-                            if batch.len() >= 50 {
-                                flush(&mut batch).await;
-                            }
-                        }
-                        None => {
-                            flush(&mut batch).await;
-                            return local_seq;
-                        }
-                    },
-                    _ = interval.tick() => flush(&mut batch).await,
-                }
-            }
-        });
 
         let status = tokio::select! {
             result = child.wait() => result.ok(),
@@ -8674,10 +8683,6 @@ impl<'a> RunnerJob<'a> {
                 }
                 break;
             }
-        }
-
-        if let Ok(final_seq) = upload_handle.await {
-            cursor.seq = final_seq;
         }
         status
     }
@@ -9739,7 +9744,13 @@ mod tests {
         let workspace = dir.join(name);
         std::fs::create_dir_all(&workspace)?;
         Ok(std::process::Command::new("sh")
-            .args(["-c", &checkout.shell_script])
+            .args([
+                "-c",
+                &format!(
+                    "set -eu\n{}{}",
+                    checkout.fetch_script, checkout.finish_script
+                ),
+            ])
             .envs(checkout.env)
             .current_dir(workspace)
             .output()?)
@@ -10833,6 +10844,65 @@ mod artifact_reservation_tests {
 }
 
 #[cfg(test)]
+mod claim_tests {
+    use super::test_support::{claimed_job, mock_http_replies, runner_config};
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn a_claim_asks_the_backend_to_wait_for_a_build() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let backend = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = String::new();
+            while !request.ends_with('}') {
+                let mut buf = [0u8; 1024];
+                let read = socket.read(&mut buf).await.unwrap();
+                assert_ne!(read, 0, "request ended early: {request}");
+                request.push_str(std::str::from_utf8(&buf[..read]).unwrap());
+            }
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 12\r\n\r\n{\"job\":null}")
+                .await
+                .unwrap();
+            request
+        });
+        let client = runner_http_client().unwrap();
+        let job = claim_job(&client, &url, &runner_config(&url), &[]).await;
+        assert!(job.unwrap().is_none());
+        let request = backend.await.unwrap();
+        assert!(request.contains("\r\nprefer: wait=5\r\n"), "{request}");
+        // The body is the one older backends know.
+        let body = request.split("\r\n\r\n").nth(1).unwrap();
+        assert_eq!(
+            body,
+            format!("{{\"protocol_version\":{RUNNER_PROTOCOL_VERSION}}}")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_claim_returns_the_build_or_the_refusal() {
+        let job = claimed_job("b1", serde_json::json!({}), None);
+        let (url, server) = mock_http_replies(vec![
+            (200, serde_json::json!({ "job": job }).to_string()),
+            (502, "{}".to_string()),
+            (401, "{}".to_string()),
+        ])
+        .await;
+        let client = runner_http_client().unwrap();
+        let config = runner_config(&url);
+        let claimed = claim_job(&client, &url, &config, &[]).await.unwrap();
+        assert_eq!(claimed.unwrap().build_id, "b1");
+        let cut = claim_job(&client, &url, &config, &[]).await.unwrap_err();
+        assert!(!terminal_runner_error(&cut));
+        let refused = claim_job(&client, &url, &config, &[]).await.unwrap_err();
+        assert!(terminal_runner_error(&refused));
+        assert_eq!(server.await.len(), 3);
+    }
+}
+
+#[cfg(test)]
 mod file_publish_tests {
     use super::test_support::{TempDir, claimed_job, mock_http, runner_config};
     use super::*;
@@ -10953,10 +11023,12 @@ mod file_publish_tests {
         let config = runner_config(url);
         let client = reqwest::Client::new();
         let authority = Arc::new(BuildAuthorityState::with_grace(Duration::from_secs(60)));
+        let rjob = RunnerJob::new(&client, url, &config, "b1", "signing");
+        let mut log_seq = BuildLogCursor::default();
         let mut steps = Vec::new();
         let result = run_publish_steps(
-            RunnerJob::new(&client, url, &config, "b1", "signing"),
-            &mut BuildLogCursor::default(),
+            rjob,
+            &mut log_seq,
             PublishInputs {
                 workspace: dir,
                 signing_workspace: dir,
@@ -10971,6 +11043,7 @@ mod file_publish_tests {
             &mut steps,
         )
         .await;
+        log_seq.upload.finish(rjob, Duration::from_secs(5)).await;
         (steps, result)
     }
 
@@ -10984,9 +11057,7 @@ mod file_publish_tests {
         let message = format!("{:#}", result.unwrap_err());
         assert!(message.starts_with("publish-play failed: "), "{message}");
         assert!(
-            message.contains(
-                "targets.android.publish.play publishes with the pipeline's Google Play settings, which are off"
-            ),
+            message.contains("targets.android.publish.play names no Google Play service account"),
             "{message}"
         );
         assert_eq!(steps.len(), 1);

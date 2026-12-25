@@ -1,24 +1,22 @@
 //! Build health for the Home dashboard: outcomes, run time, queue wait and
 //! trends over a window of days.
 
-use crate::util::bad_request;
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::{Query, State};
 use oore_contract::{
-    BuildInsightsDay, BuildInsightsResponse, BuildOutcomeTotals, BuildQueueSnapshot,
+    BuildInsightsDay, BuildInsightsResponse, BuildOutcomeTotals, BuildQueueSnapshot, BuildStatus,
     DurationPercentiles, FailingPipelineInsights, ProjectBuildInsights,
 };
 use serde::Deserialize;
 use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool};
 
 use crate::AppState;
+use crate::build_history::{BuildHistory, History, HistoryBuild};
 use crate::extractors::AuthUser;
-use crate::util::{map_store_error, now_unix};
-
-use crate::util::ApiResult;
+use crate::util::{ApiResult, bad_request, map_store_error, now_unix};
 
 const DAY: i64 = 86_400;
 const WINDOWS: [i64; 4] = [7, 14, 30, 90];
@@ -41,52 +39,43 @@ struct Scope<'a> {
 }
 
 impl Scope<'_> {
-    fn push_conditions(&self, query: &mut QueryBuilder<Sqlite>) {
+    fn push_conditions(&self, query: &mut QueryBuilder<Sqlite>, project_column: &str) {
         if let Some(user_id) = self.member_user_id {
-            query.push(
-                " AND EXISTS (SELECT 1 FROM project_members pm \
-                 WHERE pm.project_id = builds.project_id AND pm.user_id = ",
-            );
-            query.push_bind(user_id.to_string());
-            query.push(")");
+            query
+                .push(" AND EXISTS (SELECT 1 FROM project_members pm WHERE pm.project_id = ")
+                .push(project_column)
+                .push(" AND pm.user_id = ")
+                .push_bind(user_id.to_string())
+                .push(")");
         }
-        if let Some(limit) = crate::session::current_project_limit_sql("builds.project_id") {
+        if let Some(limit) = crate::session::current_project_limit_sql(project_column) {
             query.push(" AND ").push(limit);
         }
         if let Some(project_id) = self.project_id {
-            // `+` keeps the time range, not a project's whole history, as the
-            // index SQLite searches.
-            query.push(" AND +builds.project_id = ");
-            query.push_bind(project_id.to_string());
+            // `+` keeps SQLite from reading a project's whole history when it
+            // looks for the builds in the queue.
+            query
+                .push(" AND +")
+                .push(project_column)
+                .push(" = ")
+                .push_bind(project_id.to_string());
         }
     }
 }
 
-struct FinishedBuild {
-    id: String,
-    status: String,
-    project_id: String,
-    project_name: String,
-    pipeline_id: String,
-    pipeline_name: String,
-    build_number: i64,
-    run_seconds: Option<i64>,
-    finished_at: i64,
-}
-
-impl FinishedBuild {
+impl HistoryBuild {
     fn is_failure(&self) -> bool {
-        matches!(self.status.as_str(), "failed" | "timed_out")
+        matches!(self.outcome, BuildStatus::Failed | BuildStatus::TimedOut)
     }
 
     fn has_verdict(&self) -> bool {
-        self.is_failure() || self.status == "succeeded"
+        self.is_failure() || self.outcome == BuildStatus::Succeeded
     }
 
     /// Run time counts only succeeded builds, so a crash a minute in does not
     /// drag the median down.
     fn success_seconds(&self) -> Option<i64> {
-        (self.status == "succeeded")
+        (self.outcome == BuildStatus::Succeeded)
             .then_some(self.run_seconds)
             .flatten()
     }
@@ -123,6 +112,7 @@ pub async fn get_build_insights(
     };
     load_build_insights(
         &state.db,
+        &state.build_history,
         &scope,
         days,
         offset_minutes,
@@ -143,6 +133,7 @@ fn local_day_start(now: i64, offset_minutes: i64) -> i64 {
 
 async fn load_build_insights(
     pool: &SqlitePool,
+    build_history: &BuildHistory,
     scope: &Scope<'_>,
     days: i64,
     offset_minutes: i64,
@@ -152,49 +143,29 @@ async fn load_build_insights(
     let since = local_day_start(now, offset_minutes) - (days - 1) * DAY;
     let previous_since = since - days * DAY;
 
-    let finished: Vec<FinishedBuild> = finished_query(scope, previous_since)
-        .build()
-        .fetch_all(pool)
-        .await?
-        .iter()
-        .map(|row| {
-            let started_at: Option<i64> = row.get("started_at");
-            let finished_at: i64 = row.get("finished_at");
-            let project_id: String = row.get("project_id");
-            let pipeline_id: String = row.get("pipeline_id");
-            FinishedBuild {
-                id: row.get("id"),
-                status: row.get("status"),
-                project_name: row
-                    .get::<Option<String>, _>("project_name")
-                    .unwrap_or_else(|| project_id.clone()),
-                pipeline_name: row
-                    .get::<Option<String>, _>("pipeline_name")
-                    .unwrap_or_else(|| pipeline_id.clone()),
-                project_id,
-                pipeline_id,
-                build_number: row.get("build_number"),
-                run_seconds: started_at.map(|start| (finished_at - start).max(0)),
-                finished_at,
-            }
-        })
-        .collect();
-    let (previous, current): (Vec<&FinishedBuild>, Vec<&FinishedBuild>) =
-        finished.iter().partition(|build| build.finished_at < since);
-
-    let waits: Vec<i64> = wait_query(scope, since)
-        .build()
-        .fetch_all(pool)
-        .await?
-        .iter()
-        .map(|row| row.get::<i64, _>("wait").max(0))
+    let history = build_history.read(pool, now).await?;
+    // The history covers every app. Which of them this person may see, and
+    // what they are called, is asked each time.
+    let project_names = visible_projects(pool, scope, &history).await?;
+    let visible = || {
+        history
+            .builds
+            .iter()
+            .filter(|build| project_names[build.project as usize].is_some())
+    };
+    let (previous, current): (Vec<&HistoryBuild>, Vec<&HistoryBuild>) = visible()
+        .filter(|build| build.finished_at >= previous_since)
+        .partition(|build| build.finished_at < since);
+    let waits = visible()
+        .filter(|build| build.started_at >= since)
+        .map(|build| build.wait_seconds)
         .collect();
 
     let mut query: QueryBuilder<Sqlite> = QueryBuilder::new(
         "SELECT builds.status, builds.approval_state, builds.queued_at FROM builds \
          WHERE builds.status IN ('queued', 'scheduled', 'assigned', 'running')",
     );
-    scope.push_conditions(&mut query);
+    scope.push_conditions(&mut query, "builds.project_id");
     let mut queue = BuildQueueSnapshot::default();
     for row in query.build().fetch_all(pool).await? {
         let status: String = row.get("status");
@@ -229,54 +200,47 @@ async fn load_build_insights(
         queue_wait: percentiles(waits),
         daily: daily(&current, since, days),
         queue,
-        projects: projects(&current),
-        failing_pipelines: failing_pipelines(&current, failing_limit),
+        projects: projects(&history, &project_names, &current),
+        failing_pipelines: failing_pipelines(
+            pool,
+            &history,
+            &project_names,
+            &current,
+            failing_limit,
+        )
+        .await?,
     })
 }
 
-/// Builds that finished in the current or previous window.
-fn finished_query(scope: &Scope<'_>, previous_since: i64) -> QueryBuilder<Sqlite> {
-    let mut query = QueryBuilder::new(
-        "SELECT builds.id, COALESCE(builds.expired_from, builds.status) AS status, builds.project_id, builds.pipeline_id, builds.build_number, \
-         builds.started_at, builds.finished_at, projects.name AS project_name, pipelines.name AS pipeline_name \
-         FROM builds \
-         LEFT JOIN projects ON projects.id = builds.project_id \
-         LEFT JOIN pipelines ON pipelines.id = builds.pipeline_id \
-         WHERE builds.finished_at >= ",
-    );
-    query.push_bind(previous_since);
-    // The unary `+` keeps SQLite from using the status index: nearly every
-    // build is terminal, so the finished_at range is what narrows the scan.
-    query
-        .push(" AND +builds.status IN ('succeeded', 'failed', 'timed_out', 'canceled', 'expired')");
-    scope.push_conditions(&mut query);
-    query.push(" ORDER BY builds.finished_at ASC, builds.build_number ASC");
-    query
+/// The name of each app of the history that is in scope, by its number there.
+async fn visible_projects(
+    pool: &SqlitePool,
+    scope: &Scope<'_>,
+    history: &History,
+) -> Result<Vec<Option<String>>, sqlx::Error> {
+    let mut query =
+        QueryBuilder::new("SELECT projects.id, projects.name FROM projects WHERE 1 = 1");
+    scope.push_conditions(&mut query, "projects.id");
+    let mut names = vec![None; history.projects.len()];
+    for row in query.build().fetch_all(pool).await? {
+        if let Some(project) = history.projects.find(row.get("id")) {
+            names[project as usize] = Some(row.get("name"));
+        }
+    }
+    Ok(names)
 }
 
-/// How long builds that started in the window waited for a runner.
-fn wait_query(scope: &Scope<'_>, since: i64) -> QueryBuilder<Sqlite> {
-    // Approval time is a maintainer's wait, not the queue's.
-    let mut query = QueryBuilder::new(
-        "SELECT builds.started_at - COALESCE(builds.approval_decided_at, builds.queued_at) AS wait \
-         FROM builds WHERE builds.started_at >= ",
-    );
-    query.push_bind(since);
-    scope.push_conditions(&mut query);
-    query
-}
-
-fn totals(builds: &[&FinishedBuild]) -> BuildOutcomeTotals {
+fn totals(builds: &[&HistoryBuild]) -> BuildOutcomeTotals {
     let mut totals = BuildOutcomeTotals {
         finished: builds.len() as i64,
         ..BuildOutcomeTotals::default()
     };
     for build in builds {
-        match build.status.as_str() {
-            "succeeded" => totals.succeeded += 1,
-            "failed" => totals.failed += 1,
-            "timed_out" => totals.timed_out += 1,
-            "canceled" => totals.canceled += 1,
+        match build.outcome {
+            BuildStatus::Succeeded => totals.succeeded += 1,
+            BuildStatus::Failed => totals.failed += 1,
+            BuildStatus::TimedOut => totals.timed_out += 1,
+            BuildStatus::Canceled => totals.canceled += 1,
             _ => totals.expired += 1,
         }
     }
@@ -299,7 +263,7 @@ fn percentiles(mut seconds: Vec<i64>) -> DurationPercentiles {
     }
 }
 
-fn daily(builds: &[&FinishedBuild], since: i64, days: i64) -> Vec<BuildInsightsDay> {
+fn daily(builds: &[&HistoryBuild], since: i64, days: i64) -> Vec<BuildInsightsDay> {
     let mut buckets: Vec<(BuildInsightsDay, Vec<i64>)> = (0..days)
         .map(|day| {
             let bucket = BuildInsightsDay {
@@ -317,7 +281,7 @@ fn daily(builds: &[&FinishedBuild], since: i64, days: i64) -> Vec<BuildInsightsD
         let Some((bucket, durations)) = buckets.get_mut(index) else {
             continue;
         };
-        if build.status == "succeeded" {
+        if build.outcome == BuildStatus::Succeeded {
             bucket.succeeded += 1;
         } else if build.is_failure() {
             bucket.failed += 1;
@@ -335,83 +299,148 @@ fn daily(builds: &[&FinishedBuild], since: i64, days: i64) -> Vec<BuildInsightsD
         .collect()
 }
 
-fn projects(builds: &[&FinishedBuild]) -> Vec<ProjectBuildInsights> {
-    let mut by_project: HashMap<&str, Vec<&FinishedBuild>> = HashMap::new();
+/// `builds` in groups by a number below `count`, in the order they came.
+fn group_by<'a>(
+    builds: &[&'a HistoryBuild],
+    count: usize,
+    number: impl Fn(&HistoryBuild) -> u32,
+) -> impl Iterator<Item = Vec<&'a HistoryBuild>> {
+    let mut groups = vec![Vec::new(); count];
     for build in builds {
-        by_project.entry(&build.project_id).or_default().push(build);
+        groups[number(build) as usize].push(*build);
     }
-    let mut projects: Vec<ProjectBuildInsights> = by_project
-        .into_values()
-        .map(|builds| {
-            // Builds arrive oldest first.
-            let last = builds[builds.len() - 1];
-            ProjectBuildInsights {
-                project_id: last.project_id.clone(),
-                project_name: last.project_name.clone(),
-                totals: totals(&builds),
-                duration: percentiles(builds.iter().filter_map(|b| b.success_seconds()).collect()),
-                last_status: last.status.clone(),
-                last_finished_at: last.finished_at,
-            }
-        })
-        .collect();
+    groups.into_iter().filter(|group| !group.is_empty())
+}
+
+fn projects(
+    history: &History,
+    names: &[Option<String>],
+    builds: &[&HistoryBuild],
+) -> Vec<ProjectBuildInsights> {
+    let mut projects: Vec<ProjectBuildInsights> =
+        group_by(builds, history.projects.len(), |build| build.project)
+            .map(|builds| {
+                // Builds arrive oldest first.
+                let last = builds[builds.len() - 1];
+                ProjectBuildInsights {
+                    project_id: history.projects.id(last.project).to_string(),
+                    project_name: names[last.project as usize].clone().unwrap_or_default(),
+                    totals: totals(&builds),
+                    duration: percentiles(
+                        builds.iter().filter_map(|b| b.success_seconds()).collect(),
+                    ),
+                    last_status: last.outcome.to_string(),
+                    last_finished_at: last.finished_at,
+                }
+            })
+            .collect();
     projects.sort_by(|a, b| {
         b.totals
             .finished
             .cmp(&a.totals.finished)
             .then_with(|| a.project_name.cmp(&b.project_name))
+            .then_with(|| a.project_id.cmp(&b.project_id))
     });
     projects.truncate(MAX_PROJECTS);
     projects
 }
 
-fn failing_pipelines(builds: &[&FinishedBuild], limit: usize) -> Vec<FailingPipelineInsights> {
-    let mut by_pipeline: HashMap<&str, Vec<&FinishedBuild>> = HashMap::new();
-    for build in builds {
-        by_pipeline
-            .entry(&build.pipeline_id)
-            .or_default()
-            .push(build);
-    }
-    let mut pipelines: Vec<FailingPipelineInsights> = by_pipeline
-        .into_values()
-        .filter_map(|builds| {
-            let last_failed = builds.iter().rev().find(|b| b.is_failure())?;
-            let current_streak = builds
-                .iter()
-                .rev()
-                .filter(|b| b.has_verdict())
-                .take_while(|b| b.is_failure())
-                .count() as i64;
-            Some(FailingPipelineInsights {
-                pipeline_id: last_failed.pipeline_id.clone(),
-                pipeline_name: last_failed.pipeline_name.clone(),
-                project_id: last_failed.project_id.clone(),
-                project_name: last_failed.project_name.clone(),
-                failures: builds.iter().filter(|b| b.is_failure()).count() as i64,
-                finished: builds.len() as i64,
-                current_streak,
-                last_failed_build_id: last_failed.id.clone(),
-                last_failed_build_number: last_failed.build_number,
-                last_failed_at: last_failed.finished_at,
+async fn failing_pipelines(
+    pool: &SqlitePool,
+    history: &History,
+    project_names: &[Option<String>],
+    builds: &[&HistoryBuild],
+    limit: usize,
+) -> Result<Vec<FailingPipelineInsights>, sqlx::Error> {
+    let mut pipelines: Vec<FailingPipelineInsights> =
+        group_by(builds, history.pipelines.len(), |build| build.pipeline)
+            .filter_map(|builds| {
+                let last_failed = builds.iter().rev().find(|b| b.is_failure())?;
+                let current_streak = builds
+                    .iter()
+                    .rev()
+                    .filter(|b| b.has_verdict())
+                    .take_while(|b| b.is_failure())
+                    .count() as i64;
+                let pipeline_id = history.pipelines.id(last_failed.pipeline);
+                let project = last_failed.project;
+                Some(FailingPipelineInsights {
+                    pipeline_id: pipeline_id.to_string(),
+                    // Filled in below for those that make the list.
+                    pipeline_name: pipeline_id.to_string(),
+                    project_id: history.projects.id(project).to_string(),
+                    project_name: project_names[project as usize].clone().unwrap_or_default(),
+                    failures: builds.iter().filter(|b| b.is_failure()).count() as i64,
+                    finished: builds.len() as i64,
+                    current_streak,
+                    last_failed_build_id: last_failed.id.to_string(),
+                    last_failed_build_number: last_failed.build_number,
+                    last_failed_at: last_failed.finished_at,
+                })
             })
-        })
-        .collect();
+            .collect();
     pipelines.sort_by(|a, b| {
         b.current_streak
             .cmp(&a.current_streak)
             .then_with(|| b.failures.cmp(&a.failures))
             .then_with(|| b.last_failed_at.cmp(&a.last_failed_at))
+            .then_with(|| a.pipeline_id.cmp(&b.pipeline_id))
     });
     pipelines.truncate(limit);
-    pipelines
+    if pipelines.is_empty() {
+        return Ok(pipelines);
+    }
+
+    let mut query = QueryBuilder::new("SELECT id, name FROM pipelines WHERE id IN (");
+    let mut ids = query.separated(", ");
+    for pipeline in &pipelines {
+        ids.push_bind(pipeline.pipeline_id.clone());
+    }
+    query.push(")");
+    let mut names: HashMap<String, String> = query
+        .build_query_as()
+        .fetch_all(pool)
+        .await?
+        .into_iter()
+        .collect();
+    for pipeline in &mut pipelines {
+        if let Some(name) = names.remove(&pipeline.pipeline_id) {
+            pipeline.pipeline_name = name;
+        }
+    }
+    Ok(pipelines)
 }
+
+#[cfg(test)]
+mod kept_history_tests;
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const NOW: i64 = 1_760_000_000;
+
+    /// The answer of a daemon that has just started.
+    async fn load_build_insights(
+        pool: &SqlitePool,
+        scope: &Scope<'_>,
+        days: i64,
+        offset_minutes: i64,
+        failing_limit: usize,
+        now: i64,
+    ) -> Result<BuildInsightsResponse, sqlx::Error> {
+        let history = BuildHistory::default();
+        super::load_build_insights(
+            pool,
+            &history,
+            scope,
+            days,
+            offset_minutes,
+            failing_limit,
+            now,
+        )
+        .await
+    }
 
     async fn pool() -> SqlitePool {
         crate::store::test_db::pool_with_sql(&[
@@ -685,40 +714,5 @@ mod tests {
         assert_eq!(insights.totals.finished, 1);
         assert_eq!(insights.totals.succeeded, 1);
         assert!(insights.failing_pipelines.is_empty());
-    }
-
-    async fn query_plan(pool: &SqlitePool, query: QueryBuilder<Sqlite>) -> String {
-        let sql = format!("EXPLAIN QUERY PLAN {}", query.sql().as_str());
-        sqlx::query(sqlx::AssertSqlSafe(sql))
-            .fetch_all(pool)
-            .await
-            .unwrap()
-            .iter()
-            .map(|row| row.get::<String, _>("detail"))
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-
-    #[tokio::test]
-    async fn window_queries_search_by_time_instead_of_scanning_history() {
-        let pool = pool().await;
-
-        let project = Scope {
-            member_user_id: Some("u2"),
-            project_id: Some("p1"),
-        };
-        for scope in [&OWNER, &project] {
-            let finished = query_plan(&pool, finished_query(scope, NOW)).await;
-            assert!(
-                finished
-                    .contains("SEARCH builds USING INDEX idx_builds_finished_at (finished_at>?)"),
-                "{finished}"
-            );
-        }
-        let waits = query_plan(&pool, wait_query(&OWNER, NOW)).await;
-        assert!(
-            waits.contains("SEARCH builds USING INDEX idx_builds_started_at (started_at>?)"),
-            "{waits}"
-        );
     }
 }

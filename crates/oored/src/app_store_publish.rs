@@ -10,12 +10,10 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::Json;
-use axum::extract::{Path, State};
 use oore_contract::{
-    AppStoreDestination, AppStorePublishConfig, AppStoreReleaseNote, IosExportMethod,
-    PipelineAppStorePublishResponse, Release, ReleaseState, ReleaseStore,
-    RunnerAppStorePublishPlan, RunnerAppStoreUploadCredentials, RunnerPublishResult,
+    AppStoreDestination, AppStorePublishConfig, AppStoreReleaseNote, IosExportMethod, Release,
+    ReleasePolicy, ReleaseState, ReleaseStore, RunnerAppStorePublishPlan,
+    RunnerAppStoreUploadCredentials, RunnerPublishResult,
 };
 use serde_json::Value;
 use sqlx::{FromRow, SqlitePool};
@@ -23,20 +21,19 @@ use tracing::{error, info, warn};
 
 use crate::AppState;
 use crate::app_store_connect::{
-    AppStoreConnect, AscApi, AscBetaDetail, AscError, BuildProcessing, phased_release_fraction,
-    version_is_editable,
+    AppStoreConnect, AscApi, AscBetaDetail, AscError, BuildProcessing,
+    CANCELED_PREVIOUS_SUBMISSION, phased_release_fraction, version_is_editable,
 };
 use crate::apple_api::AppleApiCredentials;
 use crate::crypto;
-use crate::extractors::AuthUser;
-use crate::project_rbac::{ProjectPermission, require_pipeline_project_permission};
+use crate::phased_release;
 use crate::releases::{
     self, BoxFuture, NewRelease, Promoted, PromotionRefused, PromotionTarget, ReleaseActor,
-    ReleaseChange, ReleaseDeps, ReleaseError, ReleaseStoreClient, StoreChange,
+    ReleaseChange, ReleaseDeps, ReleaseError, ReleaseStoreClient, StoreChange, StoreSubmission,
 };
 use crate::signing_identities::JobAppStore;
 use crate::store_readiness;
-use crate::util::{ApiResult, bad_request, map_store_error, now_unix};
+use crate::util::now_unix;
 
 const STORE: &str = "app_store";
 const MAX_GROUPS: usize = 20;
@@ -179,6 +176,14 @@ pub(crate) fn normalize_config(
         config.submit_for_review = false;
         config.phased_release = false;
     }
+    if !config.phased_release {
+        config.phased_release_policy = None;
+    }
+    if let Some(policy) = &config.phased_release_policy
+        && let Err(error) = policy.validate()
+    {
+        errors.push(error);
+    }
 
     if errors.is_empty() {
         Ok(config)
@@ -274,19 +279,6 @@ async fn load_signing_key_row_as(
     .await
 }
 
-/// Whether the pipeline's app holds an iOS identity with App Store profiles.
-async fn app_has_app_store_identity(pool: &SqlitePool, pipeline_id: &str) -> sqlx::Result<bool> {
-    sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM project_signing_identities i \
-         JOIN pipelines p ON p.project_id = i.project_id \
-         WHERE p.id = ?1 AND i.kind = 'ios_distribution' \
-           AND json_extract(i.summary, '$.export_method') = 'app_store')",
-    )
-    .bind(pipeline_id)
-    .fetch_one(pool)
-    .await
-}
-
 fn decrypt_credentials(
     row: &SigningKeyRow,
     encryption_key: &[u8],
@@ -303,148 +295,6 @@ fn decrypt_credentials(
         issuer_id,
         private_key_pem: crypto::decrypt(encrypted, encryption_key)?,
     }))
-}
-
-async fn build_response(
-    pool: &SqlitePool,
-    pipeline_id: &str,
-) -> sqlx::Result<PipelineAppStorePublishResponse> {
-    let stored = load_config(pool, pipeline_id).await?;
-    let signing = load_signing_key_row(pool, pipeline_id).await?;
-    let (config, updated_at) = match stored {
-        Some((config, updated_at)) => (config, Some(updated_at)),
-        None => (AppStorePublishConfig::default(), None),
-    };
-    // A workflow can sign with an App Store identity from the app's library
-    // even when the pipeline's own iOS signing is ad hoc.
-    let app_store_export = signing.as_ref().is_some_and(|row| {
-        row.enabled != 0
-            && IosExportMethod::from_stored(&row.export_method) == IosExportMethod::AppStore
-    }) || app_has_app_store_identity(pool, pipeline_id).await?;
-    Ok(PipelineAppStorePublishResponse {
-        pipeline_id: pipeline_id.to_string(),
-        config,
-        has_api_key: signing
-            .as_ref()
-            .is_some_and(|row| row.api_private_key_encrypted.is_some()),
-        app_store_export,
-        updated_at,
-    })
-}
-
-pub async fn get_pipeline_app_store_publish(
-    State(state): State<Arc<AppState>>,
-    auth: AuthUser,
-    Path(pipeline_id): Path<String>,
-) -> ApiResult<PipelineAppStorePublishResponse> {
-    require_pipeline_project_permission(&state.db, &auth.0, &pipeline_id, ProjectPermission::Read)
-        .await?;
-    Ok(Json(
-        build_response(&state.db, &pipeline_id)
-            .await
-            .map_err(map_store_error("Failed to load App Store publish settings"))?,
-    ))
-}
-
-pub async fn update_pipeline_app_store_publish(
-    State(state): State<Arc<AppState>>,
-    auth: AuthUser,
-    Path(pipeline_id): Path<String>,
-    Json(request): Json<AppStorePublishConfig>,
-) -> ApiResult<PipelineAppStorePublishResponse> {
-    require_pipeline_project_permission(
-        &state.db,
-        &auth.0,
-        &pipeline_id,
-        ProjectPermission::ManagePipelines,
-    )
-    .await?;
-
-    let config = normalize_config(request)
-        .map_err(|errors| bad_request("invalid_publish_config", errors.join("; ")))?;
-    if config.enabled {
-        let signing = load_signing_key_row_as(
-            &state.db,
-            &pipeline_id,
-            Some(config.upload_with_signing_key),
-        )
-        .await
-        .map_err(map_store_error("Failed to load App Store publish settings"))?;
-        let pipeline_exports = signing.as_ref().is_some_and(|row| {
-            row.enabled != 0
-                && IosExportMethod::from_stored(&row.export_method) == IosExportMethod::AppStore
-        });
-        // Workflows can sign with an App Store identity from the app's
-        // signing library while the pipeline's own iOS signing stays ad hoc.
-        if !pipeline_exports
-            && !app_has_app_store_identity(&state.db, &pipeline_id)
-                .await
-                .map_err(map_store_error("Failed to load App Store publish settings"))?
-        {
-            return Err(bad_request(
-                "invalid_publish_config",
-                "Sign iOS builds with App Store profiles before publishing to App Store Connect: set the pipeline's iOS export method to App Store, or add an App Store identity to the app's signing library for a workflow to use",
-            ));
-        }
-        if signing
-            .as_ref()
-            .is_none_or(|row| row.api_private_key_encrypted.is_none())
-        {
-            return Err(bad_request(
-                "invalid_publish_config",
-                "Connect App Store Connect in the app's Stores, or add an API key in iOS signing, before publishing",
-            ));
-        }
-    }
-
-    let now = now_unix();
-    let config_json = serde_json::to_string(&config)
-        .map_err(map_store_error("Failed to save App Store publish settings"))?;
-    sqlx::query(
-        "INSERT INTO pipeline_publish_targets (
-            id, pipeline_id, store, enabled, config, created_by, updated_by, created_at, updated_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?7)
-         ON CONFLICT(pipeline_id, store) DO UPDATE SET
-            enabled = excluded.enabled,
-            config = excluded.config,
-            updated_by = excluded.updated_by,
-            updated_at = excluded.updated_at",
-    )
-    .bind(uuid::Uuid::new_v4().to_string())
-    .bind(&pipeline_id)
-    .bind(STORE)
-    .bind(i64::from(config.enabled))
-    .bind(&config_json)
-    .bind(&auth.0.user_id)
-    .bind(now)
-    .execute(&state.db)
-    .await
-    .map_err(map_store_error("Failed to save App Store publish settings"))?;
-
-    let details = serde_json::json!({
-        "pipeline_id": &pipeline_id,
-        "enabled": config.enabled,
-        "destination": config.destination.as_str(),
-        "testflight_groups": &config.testflight_groups,
-        "submit_for_review": config.submit_for_review,
-        "phased_release": config.phased_release,
-    })
-    .to_string();
-    crate::store::audit_event(
-        &state.db,
-        Some(&auth.0.user_id),
-        "pipeline_app_store_publish_updated",
-        "pipeline",
-        Some(&pipeline_id),
-        Some(&details),
-    )
-    .await;
-
-    Ok(Json(
-        build_response(&state.db, &pipeline_id)
-            .await
-            .map_err(map_store_error("Failed to load App Store publish settings"))?,
-    ))
 }
 
 /// The App Store settings a build uploads with, or `None` when it should not
@@ -675,6 +525,14 @@ pub(crate) async fn record_upload(
             state: ReleaseState::Processing,
             rollout_fraction: 0.0,
             environment_id: environment.map(|environment| environment.id),
+            // Of the policy, only this part applies to the App Store.
+            policy: ReleasePolicy {
+                phased_release_policy: config
+                    .phased_release_policy
+                    .clone()
+                    .filter(|_| config.phased_release),
+                ..ReleasePolicy::default()
+            },
             ..NewRelease::uploaded(project_id, build_id.to_string())
         },
         &ReleaseActor::System,
@@ -913,6 +771,33 @@ pub(crate) fn review_outcome(version_state: &str, version: &str) -> Option<(Rele
     }
 }
 
+/// What an App Store version's state says about submitting `build_id`.
+fn submission_from(state: &str, build_id: Option<&str>, attached: Option<&str>) -> StoreSubmission {
+    if build_id.is_some() && attached != build_id {
+        return StoreSubmission::Unavailable(
+            "Another build, or none, is attached to this version in App Store Connect now".into(),
+        );
+    }
+    match state {
+        "READY_FOR_REVIEW" => StoreSubmission::Ready,
+        _ if version_is_editable(state) => StoreSubmission::Ready,
+        "WAITING_FOR_REVIEW"
+        | "IN_REVIEW"
+        | "WAITING_FOR_EXPORT_COMPLIANCE"
+        | "ACCEPTED"
+        | "PENDING_DEVELOPER_RELEASE"
+        | "PENDING_APPLE_RELEASE"
+        | "PROCESSING_FOR_DISTRIBUTION"
+        | "PROCESSING_FOR_APP_STORE"
+        | "READY_FOR_SALE"
+        | "READY_FOR_DISTRIBUTION"
+        | "PREORDER_READY_FOR_SALE" => StoreSubmission::Submitted,
+        _ => {
+            StoreSubmission::Unavailable(format!("App Store Connect shows the version as {state}"))
+        }
+    }
+}
+
 /// Release state implied by a live version's phased release.
 fn live_outcome(phased_state: Option<&str>, day: Option<i64>) -> (ReleaseState, f64, &'static str) {
     match phased_state {
@@ -1022,6 +907,9 @@ struct LinkRow {
     failing_since: Option<i64>,
     /// NULL until the first poll with the v0.1.51 state mapping.
     remapped_at: Option<i64>,
+    /// Someone chose when to submit this release, so the monitor no longer
+    /// submits it on its own, even after that schedule failed or was canceled.
+    submission_scheduled: bool,
 }
 
 /// What one monitor pass decided for a release.
@@ -1038,6 +926,8 @@ struct Step {
     /// App Store Connect's state for the version or build, such as
     /// `WAITING_FOR_REVIEW`. Kept until a later poll reads another.
     store_status: Option<String>,
+    /// Apple's phased release state and day, when this pass read them.
+    phased: Option<(Option<String>, Option<i64>)>,
 }
 
 impl Step {
@@ -1173,6 +1063,10 @@ async fn advance(asc: &AppStoreConnect<'_>, link: &LinkRow) -> Result<Step, AscE
                 step.stage = Some(Stage::Done);
             }
             step.transition = Some((state, Some(fraction), reason.to_string()));
+            step.phased = Some(match phased {
+                Some(phased) => (Some(phased.state), phased.current_day_number),
+                None => (None, None),
+            });
             Ok(step)
         }
         Stage::Done => Ok(Step::wait(POLL_LIVE_SECS)),
@@ -1213,6 +1107,7 @@ async fn follow_review(
     // Oore submits the version itself: a version still waiting for a
     // submission means the last one did not go through.
     if config.submit_for_review
+        && !link.submission_scheduled
         && matches!(
             version_state.as_str(),
             "PREPARE_FOR_SUBMISSION" | "READY_FOR_REVIEW"
@@ -1522,6 +1417,7 @@ async fn apply_step(deps: ReleaseDeps<'_>, link: &LinkRow, step: Step) -> anyhow
                     audit_action: "app_store_release_updated",
                     expect: expect.take(),
                     from_store: true,
+                    phased_min_day: None,
                 },
                 &ReleaseActor::System,
                 Some(&reason),
@@ -1541,6 +1437,9 @@ async fn apply_step(deps: ReleaseDeps<'_>, link: &LinkRow, step: Step) -> anyhow
                 }
             }
         }
+    }
+    if let Some((state, day)) = &step.phased {
+        phased_release::save_reading(deps.pool, &link.release_id, state.as_deref(), *day).await?;
     }
     let now = now_unix();
     sqlx::query(
@@ -1652,6 +1551,7 @@ async fn try_record_poll_error(
                 audit_action: "app_store_release_updated",
                 expect: Some((release.state, release.rollout_fraction)),
                 from_store: true,
+                phased_min_day: None,
             },
             &ReleaseActor::System,
             Some(&reason),
@@ -1728,7 +1628,9 @@ async fn due_links(pool: &SqlitePool) -> sqlx::Result<Vec<LinkRow>> {
     sqlx::query_as::<_, LinkRow>(
         "SELECT l.release_id, l.pipeline_id, l.bundle_id, l.version, l.build_number, l.config,
                 l.stage, l.asc_app_id, l.asc_build_id, l.asc_version_id, l.created_at,
-                r.state AS release_state, r.rollout_fraction, l.failing_since, l.remapped_at
+                r.state AS release_state, r.rollout_fraction, l.failing_since, l.remapped_at,
+                EXISTS (SELECT 1 FROM submission_schedules s WHERE s.release_id = l.release_id)
+                    AS submission_scheduled
          FROM app_store_release_links l
          JOIN releases r ON r.id = l.release_id
          WHERE l.stage <> 'done'
@@ -1747,6 +1649,33 @@ async fn release_position(pool: &SqlitePool, release_id: &str) -> sqlx::Result<(
         .bind(release_id)
         .fetch_one(pool)
         .await
+}
+
+/// Applies the phased release policy after a poll that left the version live.
+async fn consider_early_completion(
+    deps: ReleaseDeps<'_>,
+    asc: &impl AscApi,
+    link: &LinkRow,
+    next_stage: Option<Stage>,
+    (app_id, _, version_id): (Option<String>, Option<String>, Option<String>),
+) {
+    if next_stage.unwrap_or_else(|| Stage::parse(&link.stage)) != Stage::Live {
+        return;
+    }
+    let (Some(app_id), Some(version_id)) = (
+        app_id.as_ref().or(link.asc_app_id.as_ref()),
+        version_id.as_ref().or(link.asc_version_id.as_ref()),
+    ) else {
+        return;
+    };
+    let at_apple = phased_release::PhasedVersion {
+        app_id,
+        version_id,
+        version: &link.version,
+    };
+    if let Err(error) = phased_release::consider(deps, asc, &link.release_id, at_apple).await {
+        warn!(%error, release_id = %link.release_id, "phased release policy check failed");
+    }
 }
 
 /// One monitor pass over every due `app_store` release.
@@ -1796,6 +1725,7 @@ pub(crate) async fn poll_releases(state: &AppState, client: &reqwest::Client) {
                         break;
                     }
                     if !immediate {
+                        consider_early_completion(deps, &asc, &current, next_stage, asc_ids).await;
                         break;
                     }
                     if let Some(stage) = next_stage {
@@ -1903,8 +1833,19 @@ impl AppStoreReleaseClient {
             match action {
                 releases::StoreAction::ReleaseNow => asc.release_version(&version_id).await,
                 releases::StoreAction::Resubmit => {
-                    asc.submit_for_review(&app_id, &version_id, config.cancel_previous_submission)
+                    let cancel_previous = config.cancel_previous_submission;
+                    match asc
+                        .submit_for_review(&app_id, &version_id, cancel_previous)
                         .await
+                    {
+                        // The other submission is out of the way; nothing
+                        // was submitted yet.
+                        Err(error) if error.0 == CANCELED_PREVIOUS_SUBMISSION => {
+                            asc.submit_for_review(&app_id, &version_id, cancel_previous)
+                                .await
+                        }
+                        result => result,
+                    }
                 }
                 releases::StoreAction::PullFromReview => {
                     asc.cancel_review(&app_id, &version_id).await
@@ -1930,13 +1871,37 @@ impl AppStoreReleaseClient {
         Ok(())
     }
 
+    /// Where Apple has the release's version, and that the release's build is
+    /// still the one attached to it.
+    async fn submission(&self, release: &Release) -> anyhow::Result<StoreSubmission> {
+        let link: Option<(String, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT pipeline_id, asc_build_id, asc_version_id FROM app_store_release_links
+             WHERE release_id = ?1",
+        )
+        .bind(&release.id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some((pipeline_id, build_id, Some(version_id))) = link else {
+            anyhow::bail!("This release has no App Store version yet");
+        };
+        let creds = self.credentials_for(&pipeline_id, "pipeline").await?;
+        let asc = AppStoreConnect::new(&self.client, &creds);
+        let attached = asc.version_build_id(&version_id).await?;
+        let state = asc.version_state(&version_id).await?;
+        Ok(submission_from(
+            &state,
+            build_id.as_deref(),
+            attached.as_deref(),
+        ))
+    }
+
     async fn apply_change(&self, release: &Release, change: StoreChange) -> anyhow::Result<()> {
         let target = match change {
             // Apple's schedule decides the percentage.
             StoreChange::Rollout { .. } => return Ok(()),
             StoreChange::Pause => "PAUSED",
             StoreChange::Resume { .. } => "ACTIVE",
-            StoreChange::Complete => "COMPLETE",
+            StoreChange::Complete | StoreChange::CompletePhasedEarly { .. } => "COMPLETE",
             StoreChange::Halt => anyhow::bail!(
                 "App Store releases cannot be halted from Oore; pause the phased release or remove the version from sale in App Store Connect"
             ),
@@ -1950,14 +1915,27 @@ impl AppStoreReleaseClient {
         .await?;
         // TestFlight releases and versions that are not live have no phased
         // release; the change mirrors what Apple already reported.
+        let early = matches!(change, StoreChange::CompletePhasedEarly { .. });
         let Some((pipeline_id, stage, Some(version_id))) = link else {
+            anyhow::ensure!(!early, "This release has no App Store version");
             return Ok(());
         };
         if !matches!(Stage::parse(&stage), Stage::Live | Stage::Done) {
+            anyhow::ensure!(!early, "This App Store version is not live");
             return Ok(());
         }
         let creds = self.credentials_for(&pipeline_id, "pipeline").await?;
         let asc = AppStoreConnect::new(&self.client, &creds);
+        if let StoreChange::CompletePhasedEarly { min_day } = change {
+            return phased_release::complete_at_apple(
+                &self.pool,
+                &asc,
+                release,
+                &version_id,
+                min_day,
+            )
+            .await;
+        }
         let Some(phased) = asc.phased_release(&version_id).await.map_err(asc_failed)? else {
             if target == "COMPLETE" {
                 return Ok(());
@@ -2369,6 +2347,17 @@ impl ReleaseStoreClient for StoreRouter {
         }
     }
 
+    fn submission<'a>(
+        &'a self,
+        release: &'a Release,
+    ) -> BoxFuture<'a, anyhow::Result<StoreSubmission>> {
+        if release.store == ReleaseStore::AppStore {
+            Box::pin(self.app_store.submission(release))
+        } else {
+            self.other.submission(release)
+        }
+    }
+
     fn crash_rate<'a>(
         &'a self,
         release: &'a Release,
@@ -2403,7 +2392,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::app_store_connect::{AscBetaGroup, AscResult, AscVersion};
+    use crate::app_store_connect::{AscBetaGroup, AscPhasedRelease, AscResult, AscVersion};
     use crate::app_store_connect_keys::tests::{insert_shared_key, insert_signing, signing_pool};
     use crate::environments::{self, EnvironmentError};
     use crate::project_rbac::EffectiveProjectRole;
@@ -2504,6 +2493,7 @@ mod tests {
                 rollout_fraction: fraction,
                 failing_since: None,
                 remapped_at: Some(0),
+                submission_scheduled: false,
             };
             (release, link)
         }
@@ -2609,7 +2599,7 @@ mod tests {
         assert_eq!(ctx.load(&release.id).await.state, ReleaseState::Failed);
         let event = events.try_recv().unwrap();
         assert_eq!(
-            crate::notification_dispatch::release_event_type_name(event.kind),
+            crate::notification_dispatch::release_event_type(event.kind),
             Some("release_failed")
         );
         assert!(event.reason.unwrap().contains("within six hours"));
@@ -2667,6 +2657,7 @@ mod tests {
                 audit_action: "release_paused",
                 expect: None,
                 from_store: false,
+                phased_min_day: None,
             },
             &ReleaseActor::System,
             None,
@@ -2770,6 +2761,24 @@ mod tests {
         .unwrap();
         assert_eq!(notes, 1);
         assert!(ctx.store.changes.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_version_is_submitted_only_with_its_own_build_and_from_a_known_state() {
+        let from = |state| submission_from(state, Some("b1"), Some("b1"));
+        for state in ["PREPARE_FOR_SUBMISSION", "READY_FOR_REVIEW", "REJECTED"] {
+            assert_eq!(from(state), StoreSubmission::Ready, "{state}");
+        }
+        for state in ["WAITING_FOR_REVIEW", "IN_REVIEW", "READY_FOR_SALE"] {
+            assert_eq!(from(state), StoreSubmission::Submitted, "{state}");
+        }
+        assert_matches!(from("SOMETHING_NEW"), StoreSubmission::Unavailable(_));
+        for attached in [None, Some("b2")] {
+            assert_matches!(
+                submission_from("PREPARE_FOR_SUBMISSION", Some("b1"), attached),
+                StoreSubmission::Unavailable(_)
+            );
+        }
     }
 
     #[tokio::test]
@@ -3165,6 +3174,11 @@ mod tests {
         editable: Mutex<Option<AscVersion>>,
         attach_fails: Mutex<bool>,
         attached: Mutex<Option<String>>,
+        /// Successive answers about the phased release; the last one stays.
+        phased: Mutex<Vec<(&'static str, Option<i64>)>>,
+        /// `None` fails the read.
+        metrics: Mutex<Option<Value>>,
+        complete_refused: Mutex<bool>,
     }
 
     impl FakeAsc {
@@ -3299,6 +3313,37 @@ mod tests {
             self.record(format!("get release type {version_id} {release_type}"));
             Ok(())
         }
+        async fn phased_release(&self, version_id: &str) -> AscResult<Option<AscPhasedRelease>> {
+            self.record(format!("get phased {version_id}"));
+            tokio::task::yield_now().await;
+            let mut answers = self.phased.lock().unwrap();
+            let answer = if answers.len() > 1 {
+                Some(answers.remove(0))
+            } else {
+                answers.first().copied()
+            };
+            Ok(answer.map(|(state, current_day_number)| AscPhasedRelease {
+                id: "ph1".into(),
+                state: state.into(),
+                current_day_number,
+            }))
+        }
+        async fn set_phased_release_state(&self, phased_id: &str, state: &str) -> AscResult<()> {
+            if *self.complete_refused.lock().unwrap() {
+                return Err(AscError::refused("Phased release update failed (409): no"));
+            }
+            self.record(format!("phased {phased_id} {state}"));
+            Ok(())
+        }
+        async fn version_by_id(&self, version_id: &str) -> AscResult<AscVersion> {
+            self.record(format!("get version {version_id}"));
+            Ok(self.version.lock().unwrap().clone().unwrap())
+        }
+        async fn perf_power_metrics(&self, app_id: &str) -> AscResult<Value> {
+            self.record(format!("get metrics {app_id}"));
+            let metrics = self.metrics.lock().unwrap().clone();
+            metrics.ok_or_else(|| AscError::new("Power and performance metrics failed (500)"))
+        }
     }
 
     struct AscStore {
@@ -3309,10 +3354,18 @@ mod tests {
     impl ReleaseStoreClient for AscStore {
         fn apply<'a>(
             &'a self,
-            _: &'a Release,
-            _: StoreChange,
+            release: &'a Release,
+            change: StoreChange,
         ) -> BoxFuture<'a, anyhow::Result<()>> {
-            Box::pin(async { Ok(()) })
+            Box::pin(async move {
+                if let StoreChange::CompletePhasedEarly { min_day } = change {
+                    return phased_release::complete_at_apple(
+                        &self.pool, &self.asc, release, "v1", min_day,
+                    )
+                    .await;
+                }
+                Ok(())
+            })
         }
         fn crash_rate<'a>(&'a self, _: &'a Release) -> BoxFuture<'a, anyhow::Result<Option<f64>>> {
             Box::pin(async { Ok(None) })
@@ -3518,6 +3571,7 @@ mod tests {
             }),
             submit_for_review,
             approvers: None,
+            notification_channel_id: None,
         }
     }
 
@@ -4004,6 +4058,345 @@ mod tests {
             )
             .await,
             Err(EnvironmentError::Invalid(_))
+        );
+    }
+
+    fn metrics(version: &str, hang: Value, launch: Value) -> Value {
+        let metric = |category: &str, id: &str, unit: &str, value: Value| {
+            serde_json::json!({"identifier": category, "metrics": [{
+                "identifier": id,
+                "unit": {"identifier": unit, "displayName": unit},
+                "datasets": [
+                    {"filterCriteria": {"device": "all_ipads", "percentile": "percentile.fifty"},
+                     "points": [{"version": version, "value": 0.1}]},
+                    {"filterCriteria": {"device": "all_iphones", "percentile": "percentile.fifty"},
+                     "points": [{"version": "1.1.0", "value": 0.1}, {"version": version, "value": value}]},
+                ],
+            }]})
+        };
+        serde_json::json!({"productData": [{"platform": "iOS", "metricCategories": [
+            metric("HANG", "hangRate", "s/hr", hang),
+            metric("LAUNCH", "launchTime", "ms", launch),
+        ]}]})
+    }
+
+    fn healthy() -> Value {
+        metrics("1.2.0", serde_json::json!(1.5), serde_json::json!(600.0))
+    }
+
+    /// A live 1.2.0 on day 4, healthy, with a policy unless `policy` is false.
+    async fn phased(policy: bool) -> (PromoCtx, Release) {
+        let ctx = PromoCtx::new().await;
+        *ctx.store.asc.version.lock().unwrap() =
+            Some(asc_version("v1", "1.2.0", "READY_FOR_DISTRIBUTION"));
+        *ctx.store.asc.phased.lock().unwrap() = vec![("ACTIVE", Some(4))];
+        *ctx.store.asc.metrics.lock().unwrap() = Some(healthy());
+        let policy = ReleasePolicy {
+            phased_release_policy: policy.then_some(oore_contract::PhasedReleasePolicy {
+                min_day: 3,
+                max_hang_rate: 2.0,
+                max_launch_time_ms: 800.0,
+            }),
+            ..Default::default()
+        };
+        let release = releases::create_release(
+            ctx.deps(),
+            NewRelease {
+                store: ReleaseStore::AppStore,
+                state: ReleaseState::Rolling,
+                rollout_fraction: 0.1,
+                ..releases::tests::new_release("app_store", policy)
+            },
+            &ReleaseActor::System,
+            None,
+        )
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO app_store_release_links (release_id, pipeline_id, bundle_id, version, \
+             build_number, config, stage, asc_app_id, asc_version_id, next_poll_at, created_at, updated_at) \
+             VALUES (?1, 'pl1', 'com.example.app', '1.2.0', '120', '{}', 'live', 'app1', 'v1', 0, 0, 0)",
+        )
+        .bind(&release.id)
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+        phased_release::save_reading(&ctx.pool, &release.id, Some("ACTIVE"), Some(4))
+            .await
+            .unwrap();
+        (ctx, release)
+    }
+
+    async fn consider(ctx: &PromoCtx, release: &Release) -> bool {
+        phased_release::consider(
+            ctx.deps(),
+            &ctx.store.asc,
+            &release.id,
+            phased_release::PhasedVersion {
+                app_id: "app1",
+                version_id: "v1",
+                version: "1.2.0",
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    /// Nothing changed at Apple or in Oore, and the release says why.
+    async fn assert_held(ctx: &PromoCtx, release: &Release, why: &str) {
+        assert!(!consider(ctx, release).await, "{why}");
+        assert!(ctx.store.asc.changes().is_empty(), "{why}");
+        let loaded = ctx.load(&release.id).await;
+        assert_eq!(loaded.state, ReleaseState::Rolling, "{why}");
+        let note = loaded.phased_release.unwrap().policy_note.unwrap();
+        assert!(note.contains(why), "{note:?} does not say {why:?}");
+    }
+
+    #[tokio::test]
+    async fn phased_policy_is_off_by_default_and_the_release_shows_day_and_percent() {
+        let (ctx, release) = phased(false).await;
+        assert!(!consider(&ctx, &release).await);
+        assert!(ctx.store.asc.calls().is_empty());
+        let loaded = ctx.load(&release.id).await;
+        assert_eq!(loaded.state, ReleaseState::Rolling);
+        let status = loaded.phased_release.unwrap();
+        assert_eq!((status.day, status.percent), (Some(4), Some(10)));
+        assert_eq!(status.policy_note, None);
+
+        for (day, percent) in [(1, 1), (2, 2), (3, 5), (4, 10), (5, 20), (6, 50), (7, 100)] {
+            phased_release::save_reading(&ctx.pool, &release.id, Some("ACTIVE"), Some(day))
+                .await
+                .unwrap();
+            let status = ctx.load(&release.id).await.phased_release.unwrap();
+            assert_eq!(status.percent, Some(percent), "day {day}");
+        }
+    }
+
+    #[tokio::test]
+    async fn phased_policy_completes_a_healthy_version_once_with_audit_and_event() {
+        let (ctx, release) = phased(true).await;
+        let mut events = ctx.scheduler.subscribe_release_events();
+        let (first, second) = tokio::join!(consider(&ctx, &release), consider(&ctx, &release));
+        assert!(first ^ second);
+        assert!(!consider(&ctx, &release).await);
+        assert_eq!(ctx.store.asc.changes(), vec!["phased ph1 COMPLETE"]);
+        let loaded = ctx.load(&release.id).await;
+        assert_eq!(loaded.state, ReleaseState::Complete);
+        assert_eq!(loaded.phased_release, None);
+        assert!(loaded.state_reason.unwrap().contains("early on day 4"));
+        let event = events.try_recv().unwrap();
+        assert_eq!(
+            event.kind,
+            crate::scheduler::ReleaseEventKind::RolloutCompleted
+        );
+        assert!(events.try_recv().is_err());
+        let audits: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_logs WHERE action = 'release_phased_completed_early'",
+        )
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+        assert_eq!(audits, 1);
+    }
+
+    #[tokio::test]
+    async fn phased_policy_never_takes_missing_or_foreign_metrics_for_healthy() {
+        let (ctx, release) = phased(true).await;
+        let number = |value: f64| serde_json::json!(value);
+        let edit = |change: &dyn Fn(&mut Value)| {
+            let mut document = healthy();
+            change(&mut document);
+            document
+        };
+        let hang = "/productData/0/metricCategories/0/metrics/0";
+        let cases: Vec<(&str, Option<Value>, &str)> = vec![
+            ("read failed", None, "could not be read"),
+            ("empty", Some(serde_json::json!({})), "no hang rate"),
+            (
+                "older version only",
+                Some(metrics("1.1.9", number(0.1), number(1.0))),
+                "no hang rate for version 1.2.0",
+            ),
+            (
+                "similar version",
+                Some(metrics("1.2.0 (119)", number(0.1), number(1.0))),
+                "no hang rate for version 1.2.0",
+            ),
+            (
+                "null value",
+                Some(metrics("1.2.0", Value::Null, number(1.0))),
+                "no hang rate",
+            ),
+            (
+                "text value",
+                Some(metrics("1.2.0", number(1.0), serde_json::json!("600"))),
+                "no launch time",
+            ),
+            (
+                "launch missing",
+                Some(edit(&|d| {
+                    d["productData"][0]["metricCategories"]
+                        .as_array_mut()
+                        .unwrap()
+                        .truncate(1);
+                })),
+                "no launch time",
+            ),
+            (
+                "ipads only",
+                Some(edit(&|d| {
+                    d.pointer_mut(hang).unwrap()["datasets"]
+                        .as_array_mut()
+                        .unwrap()
+                        .truncate(1);
+                })),
+                "no hang rate",
+            ),
+            (
+                "another platform",
+                Some(edit(&|d| {
+                    d["productData"][0]["platform"] = "tvOS".into();
+                })),
+                "no hang rate",
+            ),
+            (
+                "unknown unit",
+                Some(edit(&|d| {
+                    d.pointer_mut(hang).unwrap()["unit"] =
+                        serde_json::json!({"identifier": "min/day", "displayName": "min/day"});
+                })),
+                "unit Oore does not know",
+            ),
+            (
+                "hangs too much",
+                Some(metrics("1.2.0", number(2.1), number(600.0))),
+                "over the limit",
+            ),
+            (
+                "launches too slowly",
+                Some(metrics("1.2.0", number(1.0), number(801.0))),
+                "over the limit",
+            ),
+            (
+                "uncertain",
+                Some(edit(&|d| {
+                    d.pointer_mut(hang).unwrap()["datasets"][1]["points"][1]["errorMargin"] =
+                        serde_json::json!(0.8);
+                })),
+                "over the limit",
+            ),
+        ];
+        for (name, document, why) in cases {
+            eprintln!("case: {name}");
+            *ctx.store.asc.metrics.lock().unwrap() = document;
+            assert_held(&ctx, &release, why).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn phased_policy_leaves_paused_early_and_unknown_phases_alone() {
+        let (ctx, release) = phased(true).await;
+        for (answers, why) in [
+            (vec![("PAUSED", Some(5))], "paused"),
+            // Paused at Apple between the check and the change.
+            (vec![("ACTIVE", Some(5)), ("PAUSED", Some(5))], "paused"),
+            (vec![("ACTIVE", Some(2))], "waits until day 3"),
+            (vec![("ACTIVE", None)], "which day"),
+            (vec![("INACTIVE", None)], "not started"),
+            (vec![("SOMETHING", Some(5))], "does not know"),
+            (vec![], "does not use phased release"),
+        ] {
+            *ctx.store.asc.phased.lock().unwrap() = answers;
+            assert_held(&ctx, &release, why).await;
+        }
+        *ctx.store.asc.phased.lock().unwrap() = vec![("ACTIVE", Some(5))];
+        for version in [
+            asc_version("v1", "1.1.0", "READY_FOR_SALE"),
+            asc_version("v1", "1.2.0", "REPLACED_WITH_NEW_VERSION"),
+        ] {
+            *ctx.store.asc.version.lock().unwrap() = Some(version);
+            assert_held(&ctx, &release, "does not show 1.2.0 as the live version").await;
+        }
+    }
+
+    #[tokio::test]
+    async fn phased_policy_leaves_a_release_paused_in_oore_alone() {
+        let (ctx, release) = phased(true).await;
+        releases::transition_release(
+            ctx.deps(),
+            &release.id,
+            ReleaseChange::new(ReleaseState::Paused, "release_paused"),
+            &ReleaseActor::System,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(!consider(&ctx, &release).await);
+        assert!(ctx.store.asc.calls().is_empty());
+        assert_eq!(ctx.load(&release.id).await.state, ReleaseState::Paused);
+    }
+
+    #[tokio::test]
+    async fn phased_policy_waits_out_a_freeze_and_survives_a_refusal() {
+        let (ctx, release) = phased(true).await;
+        sqlx::query(
+            "INSERT INTO release_freezes (id, project_id, scope, reason, created_at) \
+             VALUES ('f1', 'p1', 'p1', 'Holidays', 0)",
+        )
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+        assert_held(&ctx, &release, "frozen: Holidays").await;
+        sqlx::query("DELETE FROM release_freezes")
+            .execute(&ctx.pool)
+            .await
+            .unwrap();
+
+        *ctx.store.asc.complete_refused.lock().unwrap() = true;
+        assert_held(&ctx, &release, "Phased release update failed (409)").await;
+        *ctx.store.asc.complete_refused.lock().unwrap() = false;
+        assert!(consider(&ctx, &release).await);
+    }
+
+    #[tokio::test]
+    async fn an_upload_takes_the_phased_policy_only_with_a_phased_release() {
+        for phased_release in [true, false] {
+            let ctx = MonitorCtx::upload().await;
+            let policy = oore_contract::PhasedReleasePolicy {
+                min_day: 3,
+                max_hang_rate: 2.0,
+                max_launch_time_ms: 800.0,
+            };
+            let config = AppStorePublishConfig {
+                destination: AppStoreDestination::AppStore,
+                phased_release,
+                phased_release_policy: Some(policy.clone()),
+                ..testflight(&[])
+            };
+            sqlx::query("UPDATE pipeline_publish_targets SET config = ?1")
+                .bind(serde_json::to_string(&config).unwrap())
+                .execute(&ctx.pool)
+                .await
+                .unwrap();
+            let id = record_upload(ctx.deps(), "b1", &reported("app_store", None))
+                .await
+                .unwrap()
+                .unwrap();
+            let stored = ctx.load(&id).await.policy.phased_release_policy;
+            assert_eq!(stored, phased_release.then_some(policy));
+        }
+        assert!(
+            normalize_config(AppStorePublishConfig {
+                destination: AppStoreDestination::AppStore,
+                phased_release: true,
+                phased_release_policy: Some(oore_contract::PhasedReleasePolicy {
+                    min_day: 1,
+                    max_hang_rate: 2.0,
+                    max_launch_time_ms: 800.0,
+                }),
+                ..testflight(&[])
+            })
+            .is_err()
         );
     }
 }

@@ -494,7 +494,7 @@ impl PlanPublish {
                             ..GooglePlayPublishConfig::from_file_defaults()
                         })),
                         None => Err(format!(
-                            "{} publishes with the pipeline's Google Play settings, which are off. Name the service account secret with `service_account`, or in the pipeline's Publish settings turn on Google Play's \"Upload after each build\" and set its service account secret; the file's track, rollout and draft replace the settings' own",
+                            "{} names no Google Play service account and the app has none connected. Connect Google Play on the app's Stores tab, or add `service_account` with the name of the secret that holds the key",
                             play.source
                         )),
                     },
@@ -1241,8 +1241,8 @@ pub struct PlayPublishSpec {
     /// Left out, the pipeline's Google Play settings decide.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft: Option<bool>,
-    /// Name of the secret holding the service account JSON key. Set, the
-    /// upload needs no pipeline Google Play settings.
+    /// Name of the secret holding the service account JSON key. Left out, the
+    /// app's Google Play connection decides.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_account: Option<String>,
     /// What a failed pre-flight check does: auto, block, warn or off.
@@ -2176,7 +2176,7 @@ impl ConfigV2 {
         });
         if declares_publish {
             notices.push(
-                "`publish` replaces the pipeline's Publish settings for the stores it names: the file sets the Google Play track, rollout, draft and service account, and the App Store Connect destination and groups; a Google Play upload without `service_account` still needs Google Play turned on in the pipeline's Publish settings, and an App Store Connect upload needs the app's App Store Connect connection and iOS signing with App Store profiles, or the publish step fails"
+                "`publish` replaces the pipeline's Publish settings for the stores it names: the file sets the Google Play track, rollout, draft and service account, and the App Store Connect destination and groups; a Google Play upload needs `service_account` unless the pipeline has saved Google Play settings, and an App Store Connect upload needs the app's App Store Connect connection and iOS signing with App Store profiles, or the publish step fails"
                     .to_string(),
             );
             notices.extend(self.publish_notices());
@@ -4954,12 +4954,13 @@ mod tests {
         let effective = publish_of(PUBLISHING, None).apply(settings);
         let play = effective.google_play.unwrap_err();
         assert!(
-            play.starts_with(
-                "targets.android.publish.play publishes with the pipeline's Google Play settings, which are off"
-            ),
+            play.starts_with("targets.android.publish.play names no Google Play service account"),
             "{play}"
         );
-        assert!(play.contains("\"Upload after each build\""), "{play}");
+        assert!(
+            play.contains("Connect Google Play on the app's Stores tab"),
+            "{play}"
+        );
         let app_store = effective.app_store.unwrap_err();
         assert!(
             app_store.contains("Connect App Store Connect in the app's Stores")

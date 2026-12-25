@@ -1,19 +1,21 @@
-//! App Store Connect API keys shared across the instance.
+//! App Store Connect API keys, of the organization or of one app.
 //!
-//! A company with several apps under one Apple team uploads its key once here,
-//! and each pipeline's iOS signing points at it instead of storing a copy. A
+//! A company with several apps under one Apple team uploads its key once, and
+//! every app can connect with it. A key added for one app is only that app's.
+//! A pipeline's iOS signing points at a key instead of storing a copy. A
 //! pipeline can still keep its own key, which wins when no shared key is set.
 
 use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use base64::Engine;
 use jsonwebtoken::EncodingKey;
 use oore_contract::{
     AppStoreConnectKeyResponse, AppStoreConnectKeySummary, CreateAppStoreConnectKeyRequest,
-    ListAppStoreConnectKeysResponse, OkResponse, UpdateAppStoreConnectKeyRequest,
+    Credential, CredentialKind, CredentialPurpose, CredentialUse, ListAppStoreConnectKeysResponse,
+    OkResponse, SecretScope, UpdateAppStoreConnectKeyRequest,
 };
 use sqlx::{FromRow, SqlitePool};
 use tracing::info;
@@ -21,12 +23,15 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::apple_api::AppleApiCredentials;
+use crate::credentials::name_uses;
 use crate::crypto;
 use crate::extractors::AuthUser;
+use crate::project_rbac::ProjectPermission;
 use crate::rbac::check_permission;
+use crate::signing_identities::ForceQuery;
 use crate::util::{
     ApiFailure, ApiResult, bad_request, conflict, is_foreign_key_violation, is_unique_violation,
-    log_internal_err, not_found, now_unix, store_error,
+    log_internal_err, not_found, now_unix, store_error, trim_opt,
 };
 
 const MAX_NAME_LEN: usize = 64;
@@ -50,7 +55,7 @@ macro_rules! uses_key {
 macro_rules! summary_query {
     ($tail:literal) => {
         concat!(
-            "SELECT k.id, k.name, k.key_id, k.issuer_id, k.created_at, k.updated_at, ",
+            "SELECT k.id, k.name, k.key_id, k.issuer_id, k.project_id, k.created_at, k.updated_at, ",
             "(SELECT COUNT(*) FROM pipeline_ios_signing_settings s WHERE ",
             uses_key!(),
             ") AS pipeline_count ",
@@ -66,6 +71,7 @@ struct KeyRow {
     name: String,
     key_id: String,
     issuer_id: String,
+    project_id: Option<String>,
     created_at: i64,
     updated_at: i64,
     pipeline_count: i64,
@@ -78,6 +84,7 @@ impl From<KeyRow> for AppStoreConnectKeySummary {
             name: row.name,
             key_id: row.key_id,
             issuer_id: row.issuer_id,
+            project_id: row.project_id,
             pipeline_count: row.pipeline_count,
             created_at: row.created_at,
             updated_at: row.updated_at,
@@ -96,16 +103,18 @@ fn name_taken(name: &str) -> ApiFailure {
     )
 }
 
-fn key_in_use(pipeline_count: i64) -> ApiFailure {
-    let pipelines = match pipeline_count {
-        // A pipeline started using the key while it was being deleted.
-        0 | 1 => "A pipeline uses".to_string(),
-        count => format!("{count} pipelines use"),
+fn key_in_use(uses: &[CredentialUse]) -> ApiFailure {
+    let by = if uses.is_empty() {
+        // Something started using the key while it was being deleted.
+        "An app or a pipeline".to_string()
+    } else {
+        name_uses(uses)
     };
     conflict(
         "key_in_use",
         format!(
-            "{pipelines} this key. Switch their iOS signing to another key before deleting it."
+            "This key is in use: {by}. Pick another key there first, or delete it anyway with \
+             `force`: they stop working until they have a new one."
         ),
     )
 }
@@ -127,6 +136,154 @@ pub(crate) async fn load_summary(
         .fetch_optional(pool)
         .await?;
     Ok(row.map(Into::into))
+}
+
+#[derive(Debug, FromRow)]
+struct KeyUseRow {
+    key: String,
+    signing: bool,
+    project_id: String,
+    project_name: String,
+    pipeline_id: Option<String>,
+    pipeline_name: Option<String>,
+}
+
+/// The apps connected with a key and the pipelines that use it, of one key
+/// or all, in one app or everywhere.
+async fn uses(
+    pool: &SqlitePool,
+    key_id: Option<&str>,
+    project_id: Option<&str>,
+) -> sqlx::Result<Vec<(String, CredentialUse)>> {
+    let rows: Vec<KeyUseRow> = sqlx::query_as(concat!(
+        "SELECT * FROM ( ",
+        "SELECT c.app_store_connect_key_id AS key, 0 AS signing, c.project_id, ",
+        "pr.name AS project_name, NULL AS pipeline_id, NULL AS pipeline_name ",
+        "FROM project_store_connections c JOIN projects pr ON pr.id = c.project_id ",
+        "WHERE c.app_store_connect_key_id IS NOT NULL ",
+        "UNION ALL ",
+        "SELECT k.id, 1, p.project_id, pr.name, p.id, p.name ",
+        "FROM app_store_connect_keys k JOIN pipeline_ios_signing_settings s ON ",
+        uses_key!(),
+        " JOIN pipelines p ON p.id = s.pipeline_id JOIN projects pr ON pr.id = p.project_id ",
+        ") WHERE (?1 IS NULL OR key = ?1) AND (?2 IS NULL OR project_id = ?2) ",
+        "ORDER BY project_name, project_id, signing, pipeline_name"
+    ))
+    .bind(key_id)
+    .bind(project_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            let purpose = if row.signing {
+                CredentialPurpose::Signing
+            } else {
+                CredentialPurpose::AppStore
+            };
+            (
+                row.key,
+                CredentialUse {
+                    purpose,
+                    project_id: row.project_id,
+                    project_name: row.project_name,
+                    pipeline_id: row.pipeline_id,
+                    pipeline_name: row.pipeline_name,
+                },
+            )
+        })
+        .collect())
+}
+
+/// The keys an app can use, or with no app the ones every app can use.
+pub(crate) async fn credentials(
+    pool: &SqlitePool,
+    project_id: Option<&str>,
+) -> sqlx::Result<Vec<Credential>> {
+    let rows = sqlx::query_as::<_, KeyRow>(summary_query!(
+        "WHERE k.project_id IS NULL OR k.project_id = ?1 ORDER BY k.name COLLATE NOCASE"
+    ))
+    .bind(project_id)
+    .fetch_all(pool)
+    .await?;
+    let uses = uses(pool, None, project_id).await?;
+    Ok(rows
+        .into_iter()
+        .map(|key| Credential {
+            used_by: uses
+                .iter()
+                .filter(|(used, _)| *used == key.id)
+                .map(|(_, using)| using.clone())
+                .collect(),
+            id: key.id,
+            kind: CredentialKind::AppStoreConnectKey,
+            scope: match key.project_id {
+                Some(_) => SecretScope::Project,
+                None => SecretScope::Instance,
+            },
+            name: key.name,
+            project_id: key.project_id,
+            pipeline_id: None,
+            pipeline_name: None,
+            detail: Some(key.key_id),
+            issuer_id: Some(key.issuer_id),
+            expires_at: None,
+            overridden: false,
+            created_at: key.created_at,
+            updated_at: key.updated_at,
+        })
+        .collect())
+}
+
+/// Whether an app may use the key: its own, or one of the organization.
+pub(crate) async fn usable_in_project(
+    pool: &SqlitePool,
+    id: &str,
+    project_id: &str,
+) -> sqlx::Result<bool> {
+    Ok(load_summary(pool, id)
+        .await?
+        .is_some_and(|key| key.project_id.is_none_or(|owner| owner == project_id)))
+}
+
+/// Who may change a key: an app's own by those who manage its pipelines,
+/// any other by those who change the instance's settings.
+async fn require_owner(
+    state: &AppState,
+    auth: &AuthUser,
+    project_id: Option<&str>,
+) -> Result<(), ApiFailure> {
+    match project_id {
+        Some(project_id) => {
+            crate::store_connections::require_project(
+                state,
+                auth,
+                project_id,
+                ProjectPermission::ManagePipelines,
+            )
+            .await
+        }
+        None => check_permission(&state.enforcer, &auth.0.role, "instance_settings", "write").await,
+    }
+}
+
+/// Loads a key someone wants to change. A key of an app they cannot see is
+/// not found, as the app is.
+async fn load_owned(
+    state: &AppState,
+    auth: &AuthUser,
+    id: &str,
+) -> Result<AppStoreConnectKeySummary, ApiFailure> {
+    let existing = load_summary(&state.db, id)
+        .await
+        .map_err(|e| store_error("Failed to load the App Store Connect key", e))?;
+    require_owner(
+        state,
+        auth,
+        existing.as_ref().and_then(|key| key.project_id.as_deref()),
+    )
+    .await?;
+    existing.ok_or_else(|| not_found("not_found", "App Store Connect key not found"))
 }
 
 /// Decrypted credentials of a shared key, or `None` when it no longer exists.
@@ -211,10 +368,12 @@ pub async fn list_app_store_connect_keys(
     auth: AuthUser,
 ) -> ApiResult<ListAppStoreConnectKeysResponse> {
     check_permission(&state.enforcer, &auth.0.role, "pipelines", "read").await?;
-    let rows = sqlx::query_as::<_, KeyRow>(summary_query!("ORDER BY k.name COLLATE NOCASE"))
-        .fetch_all(&state.db)
-        .await
-        .map_err(|e| store_error("Failed to list App Store Connect keys", e))?;
+    let rows = sqlx::query_as::<_, KeyRow>(summary_query!(
+        "WHERE k.project_id IS NULL ORDER BY k.name COLLATE NOCASE"
+    ))
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| store_error("Failed to list App Store Connect keys", e))?;
     Ok(Json(ListAppStoreConnectKeysResponse {
         keys: rows.into_iter().map(Into::into).collect(),
     }))
@@ -226,7 +385,8 @@ pub async fn create_app_store_connect_key(
     auth: AuthUser,
     Json(req): Json<CreateAppStoreConnectKeyRequest>,
 ) -> Result<(StatusCode, Json<AppStoreConnectKeyResponse>), ApiFailure> {
-    check_permission(&state.enforcer, &auth.0.role, "instance_settings", "write").await?;
+    let project_id = trim_opt(req.project_id);
+    require_owner(&state, &auth, project_id.as_deref()).await?;
     let name = normalize_name(&req.name)?;
     let key_id = normalize_identifier(&req.key_id, "Key ID")?;
     let issuer_id = normalize_identifier(&req.issuer_id, "Issuer ID")?;
@@ -242,8 +402,8 @@ pub async fn create_app_store_connect_key(
     sqlx::query(
         "INSERT INTO app_store_connect_keys (
             id, name, key_id, issuer_id, private_key_encrypted,
-            created_by, updated_by, created_at, updated_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?7)",
+            created_by, updated_by, created_at, updated_at, project_id
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?7, ?8)",
     )
     .bind(&id)
     .bind(&name)
@@ -252,6 +412,7 @@ pub async fn create_app_store_connect_key(
     .bind(encrypted)
     .bind(&auth.0.user_id)
     .bind(now)
+    .bind(&project_id)
     .execute(&state.db)
     .await
     .map_err(|e| save_error(&name, e))?;
@@ -289,11 +450,7 @@ pub async fn update_app_store_connect_key(
     Path(id): Path<String>,
     Json(req): Json<UpdateAppStoreConnectKeyRequest>,
 ) -> ApiResult<AppStoreConnectKeyResponse> {
-    check_permission(&state.enforcer, &auth.0.role, "instance_settings", "write").await?;
-    let existing = load_summary(&state.db, &id)
-        .await
-        .map_err(|e| store_error("Failed to load the App Store Connect key", e))?
-        .ok_or_else(|| not_found("not_found", "Shared key not found"))?;
+    let existing = load_owned(&state, &auth, &id).await?;
 
     let name = match req.name.as_deref() {
         Some(raw) => normalize_name(raw)?,
@@ -355,26 +512,31 @@ pub async fn update_app_store_connect_key(
     let key = load_summary(&state.db, &id)
         .await
         .map_err(|e| store_error("Failed to load the App Store Connect key", e))?
-        .ok_or_else(|| not_found("not_found", "Shared key not found"))?;
+        .ok_or_else(|| not_found("not_found", "App Store Connect key not found"))?;
     Ok(Json(AppStoreConnectKeyResponse { key }))
 }
 
-/// `DELETE /v1/app-store-connect-keys/{id}` — remove a shared key that no
-/// pipeline uses.
+/// `DELETE /v1/app-store-connect-keys/{id}` — remove a key. One in use needs
+/// `force`.
 pub async fn delete_app_store_connect_key(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
     Path(id): Path<String>,
+    Query(query): Query<ForceQuery>,
 ) -> ApiResult<OkResponse> {
-    check_permission(&state.enforcer, &auth.0.role, "instance_settings", "write").await?;
-    let existing = load_summary(&state.db, &id)
-        .await
-        .map_err(|e| store_error("Failed to load the App Store Connect key", e))?
-        .ok_or_else(|| not_found("not_found", "Shared key not found"))?;
-    if existing.pipeline_count > 0 {
-        return Err(key_in_use(existing.pipeline_count));
+    let existing = load_owned(&state, &auth, &id).await?;
+    if !query.force {
+        let uses: Vec<CredentialUse> = uses(&state.db, Some(&id), None)
+            .await
+            .map_err(|e| store_error("Failed to check where the key is used", e))?
+            .into_iter()
+            .map(|(_, using)| using)
+            .collect();
+        if !uses.is_empty() {
+            return Err(key_in_use(&uses));
+        }
     }
-    delete_unused_key(&state.db, &id).await?;
+    delete_key(&state.db, &id, query.force).await?;
 
     audit(
         &state.db,
@@ -388,11 +550,29 @@ pub async fn delete_app_store_connect_key(
     Ok(Json(OkResponse { ok: true }))
 }
 
-/// Deletes a key no pipeline uses, first clearing it from pipelines that only
-/// keep it as their choice for later.
-async fn delete_unused_key(pool: &SqlitePool, id: &str) -> Result<(), ApiFailure> {
+/// Deletes a key, first clearing it from pipelines that only keep it as their
+/// choice for later. With `force` it is also taken from what uses it: apps
+/// are disconnected and pipelines stop signing with it.
+pub(crate) async fn delete_key(pool: &SqlitePool, id: &str, force: bool) -> Result<(), ApiFailure> {
     let delete_error = |e| store_error("Failed to delete the App Store Connect key", e);
     let mut transaction = pool.begin().await.map_err(delete_error)?;
+    if force {
+        for sql in [
+            "DELETE FROM project_store_connections WHERE app_store_connect_key_id = ?1",
+            // Signing that needs the key stops; a pipeline that only uploads
+            // with it keeps signing with its own files.
+            "UPDATE pipeline_ios_signing_settings SET enabled = 0 \
+             WHERE shared_api_key_id = ?1 AND mode IN ('api', 'hybrid')",
+            "UPDATE pipeline_ios_signing_settings SET shared_api_key_id = NULL \
+             WHERE shared_api_key_id = ?1",
+        ] {
+            sqlx::query(sql)
+                .bind(id)
+                .execute(&mut *transaction)
+                .await
+                .map_err(delete_error)?;
+        }
+    }
     sqlx::query(concat!(
         "UPDATE pipeline_ios_signing_settings AS s SET shared_api_key_id = NULL ",
         "WHERE s.shared_api_key_id = ?1 AND NOT EXISTS ",
@@ -410,7 +590,7 @@ async fn delete_unused_key(pool: &SqlitePool, id: &str) -> Result<(), ApiFailure
         .await
         .map_err(|e| {
             if is_foreign_key_violation(&e) {
-                key_in_use(0)
+                key_in_use(&[])
             } else {
                 delete_error(e)
             }
@@ -449,6 +629,7 @@ u7FtNIKhMcPaYJ6YVeHr1zsO6PJMj5yCh1gv5ufc+cP0Yj4BubQIax4E
             include_str!("../migrations/043_pipeline_publish.sql"),
             include_str!("../migrations/055_app_store_connect_keys.sql"),
             include_str!("../migrations/100_project_store_connections.sql"),
+            include_str!("../migrations/130_app_store_key_owner.sql"),
             "INSERT INTO projects VALUES ('p1', 'App')",
             // From 101, without the signing library it points at.
             "ALTER TABLE pipeline_ios_signing_settings ADD COLUMN identity_id TEXT",
@@ -580,7 +761,7 @@ u7FtNIKhMcPaYJ6YVeHr1zsO6PJMj5yCh1gv5ufc+cP0Yj4BubQIax4E
             .await
             .unwrap();
 
-        delete_unused_key(&pool, "team").await.unwrap();
+        delete_key(&pool, "team", false).await.unwrap();
         assert!(load_summary(&pool, "team").await.unwrap().is_none());
         let remaining: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM pipeline_ios_signing_settings WHERE shared_api_key_id IS NOT NULL",
@@ -599,7 +780,7 @@ u7FtNIKhMcPaYJ6YVeHr1zsO6PJMj5yCh1gv5ufc+cP0Yj4BubQIax4E
         // Attached after the handler's count found no pipelines.
         insert_signing(&pool, &encryption_key, "pl1", Some("team")).await;
 
-        let (status, Json(error)) = delete_unused_key(&pool, "team").await.unwrap_err();
+        let (status, Json(error)) = delete_key(&pool, "team", false).await.unwrap_err();
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(error.code, "key_in_use");
         assert!(load_summary(&pool, "team").await.unwrap().is_some());

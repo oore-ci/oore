@@ -24,7 +24,7 @@ use crate::util::{
     now_unix,
 };
 
-fn channel_type(row: &sqlx::sqlite::SqliteRow) -> NotificationChannelType {
+pub(crate) fn channel_type(row: &sqlx::sqlite::SqliteRow) -> NotificationChannelType {
     row.get::<String, _>("channel_type")
         .parse()
         .unwrap_or(NotificationChannelType::Webhook)
@@ -137,6 +137,9 @@ const VALID_EVENTS: &[&str] = &[
     "qa_feedback",
     "signing_expiring",
     "approval_requested",
+    "promotion_requested",
+    "promotion_approved",
+    "promotion_rejected",
 ];
 
 fn validate_events(events: &[String]) -> Result<(), ApiFailure> {

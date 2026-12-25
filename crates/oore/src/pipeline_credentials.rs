@@ -169,7 +169,7 @@ pub(crate) fn render_credentials(config: &RepositoryConfig, plan: &PipelinePlan)
                 secret.name, secret.field
             ),
             None => format!(
-                "google play: the service account secret in the pipeline's Google Play settings ({} sets no service_account)",
+                "google play: the service account of the app's Google Play connection ({} sets no service_account)",
                 play.source
             ),
         });
@@ -313,7 +313,7 @@ pub(crate) fn check_credentials(
                 push_once(
                     &mut outcome.errors,
                     format!(
-                        "{} names signing identity '{}', which project {project_id} does not have; add it under Project settings > Signing",
+                        "{} names signing identity '{}', which project {project_id} does not have; add it under Signing and stores on the app's Stores tab",
                         named.field, named.name
                     ),
                 );
@@ -690,7 +690,7 @@ workflows:
             "  signing:\n\
              \x20   android: the pipeline's Android signing settings\n\
              \x20 store credentials:\n\
-             \x20   google play: the service account secret in the pipeline's Google Play settings (targets.android.publish.play sets no service_account)\n"
+             \x20   google play: the service account of the app's Google Play connection (targets.android.publish.play sets no service_account)\n"
         );
     }
 
@@ -758,7 +758,7 @@ workflows:
             vec![
                 // Inherited by both workflows, reported once.
                 "signing.android names 'upload-key', which is an iOS distribution identity; android signing needs an Android keystore identity".to_string(),
-                "workflows.adhoc.signing.ios names signing identity 'coin-adhoc', which project proj-1 does not have; add it under Project settings > Signing".to_string(),
+                "workflows.adhoc.signing.ios names signing identity 'coin-adhoc', which project proj-1 does not have; add it under Signing and stores on the app's Stores tab".to_string(),
                 "workflow release uploads to App Store Connect, but workflows.release.signing.ios names 'coin-store', which holds ad hoc profiles; use an identity with App Store profiles".to_string(),
                 "workflows.release.targets.android.publish.play.service_account names secret 'PLAY_RELEASE', which is not a project, pipeline or instance secret".to_string(),
             ]
