@@ -207,11 +207,17 @@ async fn the_first_file_that_fails_gives_the_error() {
         .unwrap();
     assert!(body.0.error.contains("GitHub returned 502"), "{body:?}");
 
+    // Giving up on a read can close its connection, and with it a database in
+    // memory, so each step starts with a new one.
+    let (pool, integration) = github_pool().await;
+    let source = self::source(integration);
     // Detection still names the app and its platforms.
     let detected = detect(&pool, &source, "one-fails").await.unwrap();
     assert_eq!(detected[1], serde_json::json!(["android", "ios"]));
     assert!(detected[2]["Err"].is_string());
 
+    let (pool, integration) = github_pool().await;
+    let source = self::source(integration);
     let limited = detect(&pool, &source, "limited").await.unwrap_err();
     assert!(limited.contains("GitHub returned 403"), "{limited}");
     // Reads given up on above may still arrive, so count this branch's only.
