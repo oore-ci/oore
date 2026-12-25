@@ -9,6 +9,7 @@ use std::sync::Arc;
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
+use futures_util::{StreamExt, TryStreamExt, stream};
 use oore_contract::{
     BuildPlatform, DiscoverRepositoryWorkflowsResponse, PipelineExecutionConfig, PlanRequest,
     ProjectAppDetection, RepositoryConfig, RepositoryWorkflowExecutionPreview,
@@ -29,6 +30,9 @@ use crate::util::ApiResult;
 const MAX_WORKFLOW_FILES: usize = 16;
 const MAX_WORKFLOW_BYTES: usize = 128 * 1024;
 const MAX_DIRECTORY_RESPONSE_BYTES: usize = 512 * 1024;
+/// Files read from GitHub at a time. GitHub allows an app 100 requests at
+/// once, shared by everything the daemon does.
+const MAX_PARALLEL_READS: usize = 8;
 
 #[derive(Debug, Deserialize)]
 pub struct DiscoverRepositoryWorkflowsQuery {
@@ -421,9 +425,9 @@ async fn discover_gitlab(
 }
 
 async fn github_get(
-    client: &reqwest::Client,
+    pool: &sqlx::SqlitePool,
+    encryption_key: &[u8],
     source: &ProjectSource,
-    token: &str,
     path: &str,
     reference: &str,
     raw: bool,
@@ -434,31 +438,43 @@ async fn github_get(
     } else {
         "application/vnd.github+json"
     };
-    github_request(client, token, url, accept).await
+    github_request(pool, encryption_key, source, url, accept).await
 }
 
 async fn github_request(
-    client: &reqwest::Client,
-    token: &str,
+    pool: &sqlx::SqlitePool,
+    encryption_key: &[u8],
+    source: &ProjectSource,
     url: url::Url,
     accept: &str,
 ) -> Result<reqwest::Response, ApiFailure> {
-    client
-        .get(url)
-        .header("Authorization", format!("Bearer {token}"))
-        .header("Accept", accept)
-        .header("X-GitHub-Api-Version", "2022-11-28")
-        .header("User-Agent", "oore-ci")
-        .send()
-        .await
-        .map_err(log_bad_gateway(
-            "source_api_error",
-            "Failed to communicate with GitHub",
-        ))
+    crate::integrations::github::send_as_installation(
+        pool,
+        encryption_key,
+        &source.integration_id,
+        &source.installation_external_id,
+        |client, token| {
+            client
+                .get(url.clone())
+                .header("Authorization", format!("Bearer {token}"))
+                .header("Accept", accept)
+                .header("X-GitHub-Api-Version", "2022-11-28")
+                .header("User-Agent", "oore-ci")
+        },
+    )
+    .await?
+    .map_err(log_bad_gateway(
+        "source_api_error",
+        "Failed to communicate with GitHub",
+    ))
+}
+
+fn github_api_url() -> url::Url {
+    url::Url::parse(&crate::integrations::github::api_base_url()).expect("static GitHub API URL")
 }
 
 fn github_contents_url(full_name: &str, path: &str, reference: &str) -> url::Url {
-    let mut url = url::Url::parse("https://api.github.com").expect("static GitHub API URL");
+    let mut url = github_api_url();
     url.path_segments_mut()
         .expect("GitHub API URL supports path segments")
         .extend(["repos"])
@@ -471,9 +487,9 @@ fn github_contents_url(full_name: &str, path: &str, reference: &str) -> url::Url
 
 /// Root `.oore.*.yaml` files, best effort like [`gitlab_root_config_paths`].
 async fn github_root_config_paths(
-    client: &reqwest::Client,
+    pool: &sqlx::SqlitePool,
+    encryption_key: &[u8],
     source: &ProjectSource,
-    token: &str,
     reference: &str,
 ) -> Vec<String> {
     #[derive(Deserialize)]
@@ -482,7 +498,7 @@ async fn github_root_config_paths(
         #[serde(rename = "type")]
         kind: String,
     }
-    let Ok(response) = github_get(client, source, token, "", reference, false).await else {
+    let Ok(response) = github_get(pool, encryption_key, source, "", reference, false).await else {
         return Vec::new();
     };
     if !response.status().is_success() {
@@ -500,23 +516,14 @@ async fn github_root_config_paths(
     )
 }
 
-async fn discover_github(
+/// Config files in the root and in `.oore`, listed one directory at a time.
+async fn list_github_config_paths(
     pool: &sqlx::SqlitePool,
     encryption_key: &[u8],
     source: &ProjectSource,
     reference: &str,
-    explicit_path: Option<&str>,
-) -> Result<(Vec<RepositoryWorkflowPreview>, bool), ApiFailure> {
-    let client = source_client()?;
-    let token = crate::integrations::github::load_installation_access_token(
-        client,
-        pool,
-        encryption_key,
-        &source.integration_id,
-        &source.installation_external_id,
-    )
-    .await?;
-    let tree_response = github_get(client, source, &token, ".oore", reference, false).await?;
+) -> Result<(Vec<String>, bool), ApiFailure> {
+    let tree_response = github_get(pool, encryption_key, source, ".oore", reference, false).await?;
     let mut skipped_directories = false;
     let directory_paths = if tree_response.status() == StatusCode::NOT_FOUND {
         Vec::new()
@@ -548,7 +555,8 @@ async fn discover_github(
         skipped_directories = directories.len() > MAX_CONFIG_SUBDIRECTORIES;
         for directory in directories.into_iter().take(MAX_CONFIG_SUBDIRECTORIES) {
             let path = format!(".oore/{directory}");
-            let Ok(response) = github_get(client, source, &token, &path, reference, false).await
+            let Ok(response) =
+                github_get(pool, encryption_key, source, &path, reference, false).await
             else {
                 continue;
             };
@@ -571,28 +579,164 @@ async fn discover_github(
         return Err(provider_error("GitHub", tree_response.status()));
     };
 
-    let root_paths = github_root_config_paths(client, source, &token, reference).await;
-    let (paths, truncated) =
-        workflow_candidates(explicit_path, root_paths.into_iter().chain(directory_paths))?;
-    let mut workflows = Vec::new();
-    for path in paths {
-        let response = github_get(client, source, &token, &path, reference, true).await?;
-        if response.status() == StatusCode::NOT_FOUND {
-            continue;
-        }
-        if !response.status().is_success() {
-            return Err(provider_error("GitHub", response.status()));
-        }
-        let body = response_bytes(response, MAX_WORKFLOW_BYTES).await?;
-        let raw = std::str::from_utf8(&body).map_err(|_| {
-            bad_gateway(
-                "invalid_workflow_encoding",
-                format!("{path} must be UTF-8 text"),
-            )
-        })?;
-        workflows.push(preview(path, raw));
+    let mut paths = github_root_config_paths(pool, encryption_key, source, reference).await;
+    paths.extend(directory_paths);
+    Ok((paths, skipped_directories))
+}
+
+#[derive(Deserialize)]
+struct GithubTree {
+    tree: Vec<GithubTreeEntry>,
+    #[serde(default)]
+    truncated: bool,
+}
+
+#[derive(Deserialize)]
+struct GithubTreeEntry {
+    path: String,
+    sha: String,
+    #[serde(default)]
+    mode: String,
+    #[serde(rename = "type")]
+    kind: String,
+}
+
+impl GithubTree {
+    fn has_file(&self, path: &str) -> bool {
+        self.tree
+            .iter()
+            .any(|entry| entry.kind == "blob" && entry.path == path)
     }
-    Ok((workflows, truncated || skipped_directories))
+
+    /// The same files, in the same order, as [`list_github_config_paths`].
+    fn config_paths(&self) -> (Vec<String>, bool) {
+        const SYMLINK_MODE: &str = "120000";
+        let mut directories = self
+            .tree
+            .iter()
+            .filter(|entry| entry.kind == "tree")
+            .filter_map(|entry| entry.path.strip_prefix(".oore/"))
+            .filter(|directory| !directory.contains('/'))
+            .collect::<Vec<_>>();
+        directories.sort();
+        let skipped_directories = directories.len() > MAX_CONFIG_SUBDIRECTORIES;
+        directories.truncate(MAX_CONFIG_SUBDIRECTORIES);
+        let files = || {
+            self.tree
+                .iter()
+                .filter(|entry| entry.kind == "blob" && entry.mode != SYMLINK_MODE)
+                .map(|entry| entry.path.as_str())
+        };
+        let mut paths = root_config_paths(files());
+        paths.extend(directory_config_paths(
+            files()
+                .filter_map(|path| path.strip_prefix(".oore/"))
+                .filter(|path| {
+                    path.split_once('/')
+                        .is_none_or(|(directory, _)| directories.contains(&directory))
+                }),
+        ));
+        (paths, skipped_directories)
+    }
+}
+
+/// GitHub's list of all files at `reference`: a commit, branch or tag.
+async fn github_tree_response(
+    pool: &sqlx::SqlitePool,
+    encryption_key: &[u8],
+    source: &ProjectSource,
+    reference: &str,
+) -> Result<reqwest::Response, ApiFailure> {
+    let mut url = github_api_url();
+    url.path_segments_mut()
+        .expect("GitHub API URL supports path segments")
+        .extend(["repos"])
+        .extend(source.full_name.split('/'))
+        .extend(["git", "trees", reference]);
+    url.query_pairs_mut().append_pair("recursive", "1");
+    github_request(
+        pool,
+        encryption_key,
+        source,
+        url,
+        "application/vnd.github+json",
+    )
+    .await
+}
+
+/// All files at `reference`, or `None` when GitHub cannot list them in one
+/// reasonable answer and they have to be looked up one by one.
+async fn complete_github_tree(
+    pool: &sqlx::SqlitePool,
+    encryption_key: &[u8],
+    source: &ProjectSource,
+    reference: &str,
+) -> Result<Option<GithubTree>, ApiFailure> {
+    /// Over ten thousand files. A longer list takes more time to download
+    /// than the single reads it saves.
+    const MAX_BYTES: usize = 4 * 1024 * 1024;
+
+    let response = github_tree_response(pool, encryption_key, source, reference).await?;
+    // The single reads would get the same answer.
+    if matches!(
+        response.status(),
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS
+    ) {
+        return Err(provider_error("GitHub", response.status()));
+    }
+    if !response.status().is_success() {
+        return Ok(None);
+    }
+    let Ok(body) = response_bytes(response, MAX_BYTES).await else {
+        return Ok(None);
+    };
+    Ok(serde_json::from_slice::<GithubTree>(&body)
+        .ok()
+        .filter(|tree| !tree.truncated))
+}
+
+/// `Ok(None)` when the file does not exist, or no longer does.
+async fn read_github_workflow(
+    pool: &sqlx::SqlitePool,
+    encryption_key: &[u8],
+    source: &ProjectSource,
+    path: String,
+    reference: &str,
+) -> Result<Option<RepositoryWorkflowPreview>, ApiFailure> {
+    let raw = read_repository_file(pool, encryption_key, source, &path, reference).await?;
+    Ok(raw.map(|raw| preview(path, &raw)))
+}
+
+/// `tree` is the complete list of files, when there is one.
+async fn discover_github(
+    pool: &sqlx::SqlitePool,
+    encryption_key: &[u8],
+    source: &ProjectSource,
+    reference: &str,
+    explicit_path: Option<&str>,
+    tree: Option<&GithubTree>,
+) -> Result<(Vec<RepositoryWorkflowPreview>, bool), ApiFailure> {
+    let (listed, skipped_directories) = match tree {
+        Some(tree) => tree.config_paths(),
+        None => list_github_config_paths(pool, encryption_key, source, reference).await?,
+    };
+    let (mut paths, truncated) = workflow_candidates(explicit_path, listed)?;
+    if let Some(tree) = tree {
+        paths.retain(|path| explicit_path == Some(path.as_str()) || tree.has_file(path));
+    }
+    let reads = paths
+        .into_iter()
+        .map(|path| read_github_workflow(pool, encryption_key, source, path, reference))
+        .collect::<Vec<_>>();
+    // In order, so the first error is the one reading one by one would give.
+    let workflows = stream::iter(reads)
+        .buffered(MAX_PARALLEL_READS)
+        .try_collect::<Vec<_>>()
+        .await?;
+    Ok((
+        workflows.into_iter().flatten().collect(),
+        truncated || skipped_directories,
+    ))
 }
 
 fn read_limited_stdout(
@@ -802,7 +946,16 @@ pub(crate) async fn discover_at(
 ) -> Result<(Vec<RepositoryWorkflowPreview>, bool), ApiFailure> {
     match source.provider {
         ScmProvider::Github => {
-            discover_github(pool, encryption_key, source, reference, explicit_path).await
+            let tree = complete_github_tree(pool, encryption_key, source, reference).await?;
+            discover_github(
+                pool,
+                encryption_key,
+                source,
+                reference,
+                explicit_path,
+                tree.as_ref(),
+            )
+            .await
         }
         ScmProvider::Gitlab => {
             discover_gitlab(pool, encryption_key, source, reference, explicit_path).await
@@ -881,16 +1034,7 @@ pub(crate) async fn read_repository_bytes(
 ) -> Result<Option<Vec<u8>>, ApiFailure> {
     let body = match source.provider {
         ScmProvider::Github => {
-            let client = source_client()?;
-            let token = crate::integrations::github::load_installation_access_token(
-                client,
-                pool,
-                encryption_key,
-                &source.integration_id,
-                &source.installation_external_id,
-            )
-            .await?;
-            let response = github_get(client, source, &token, path, reference, true).await?;
+            let response = github_get(pool, encryption_key, source, path, reference, true).await?;
             if response.status() == StatusCode::NOT_FOUND {
                 return Ok(None);
             }
@@ -972,40 +1116,12 @@ pub(crate) async fn list_repository_files(
 ) -> Result<Vec<RepositoryFile>, ApiFailure> {
     match source.provider {
         ScmProvider::Github => {
-            #[derive(Deserialize)]
-            struct Tree {
-                tree: Vec<Entry>,
-            }
-            #[derive(Deserialize)]
-            struct Entry {
-                path: String,
-                sha: String,
-                #[serde(rename = "type")]
-                kind: String,
-            }
-            let client = source_client()?;
-            let token = crate::integrations::github::load_installation_access_token(
-                client,
-                pool,
-                encryption_key,
-                &source.integration_id,
-                &source.installation_external_id,
-            )
-            .await?;
-            let mut url = url::Url::parse("https://api.github.com").expect("static GitHub API URL");
-            url.path_segments_mut()
-                .expect("GitHub API URL supports path segments")
-                .extend(["repos"])
-                .extend(source.full_name.split('/'))
-                .extend(["git", "trees", sha]);
-            url.query_pairs_mut().append_pair("recursive", "1");
-            let response =
-                github_request(client, &token, url, "application/vnd.github+json").await?;
+            let response = github_tree_response(pool, encryption_key, source, sha).await?;
             if !response.status().is_success() {
                 return Err(provider_error("GitHub", response.status()));
             }
             let body = response_bytes(response, MAX_TREE_BYTES).await?;
-            let tree = serde_json::from_slice::<Tree>(&body).map_err(log_bad_gateway(
+            let tree = serde_json::from_slice::<GithubTree>(&body).map_err(log_bad_gateway(
                 "source_parse_error",
                 "Failed to parse the GitHub repository tree",
             ))?;
@@ -1369,6 +1485,15 @@ fn file_is_unreadable((status, error): &ApiFailure) -> bool {
         )
 }
 
+/// Detection goes on without a pubspec it cannot read.
+fn unreadable_is_absent(error: ApiFailure) -> Result<Option<String>, ApiFailure> {
+    if file_is_unreadable(&error) {
+        Ok(None)
+    } else {
+        Err(error)
+    }
+}
+
 /// Whether `path` exists at `reference`, also when it cannot be read as text.
 async fn repository_file_exists(
     pool: &sqlx::SqlitePool,
@@ -1398,6 +1523,66 @@ pub(crate) fn read_pubspec(raw: &str) -> (Option<String>, bool) {
     (name, flutter)
 }
 
+type FoundApp = (Option<String>, Vec<BuildPlatform>);
+type Discovered = Result<(Vec<RepositoryWorkflowPreview>, bool), ApiFailure>;
+
+/// The text of `pubspec.yaml` and the platforms with an app, looked up one
+/// file at a time.
+async fn find_app(
+    pool: &sqlx::SqlitePool,
+    key: &[u8],
+    source: &ProjectSource,
+    reference: &str,
+) -> Result<FoundApp, ApiFailure> {
+    let pubspec = read_repository_file(pool, key, source, "pubspec.yaml", reference)
+        .await
+        .or_else(unreadable_is_absent)?;
+    let mut platforms = Vec::new();
+    for (platform, markers) in PLATFORM_MARKERS {
+        for marker in markers {
+            if repository_file_exists(pool, key, source, marker, reference).await? {
+                platforms.push(platform);
+                break;
+            }
+        }
+    }
+    Ok((pubspec, platforms))
+}
+
+/// [`find_app`] and the config files, from one list of the repository's files
+/// when GitHub gives a complete one.
+async fn detect_github_app(
+    pool: &sqlx::SqlitePool,
+    key: &[u8],
+    source: &ProjectSource,
+    reference: &str,
+) -> Result<(FoundApp, Discovered), ApiFailure> {
+    let Some(tree) = complete_github_tree(pool, key, source, reference).await? else {
+        let found = find_app(pool, key, source, reference).await?;
+        let workflows = discover_github(pool, key, source, reference, None, None).await;
+        return Ok((found, workflows));
+    };
+    let platforms = PLATFORM_MARKERS
+        .into_iter()
+        .filter(|(_, markers)| markers.iter().any(|marker| tree.has_file(marker)))
+        .map(|(platform, _)| platform)
+        .collect();
+    let pubspec = async {
+        if tree.has_file("pubspec.yaml") {
+            read_repository_file(pool, key, source, "pubspec.yaml", reference)
+                .await
+                .or_else(unreadable_is_absent)
+        } else {
+            Ok(None)
+        }
+    };
+    let (pubspec, workflows) = tokio::join!(
+        pubspec,
+        discover_github(pool, key, source, reference, None, Some(&tree)),
+    );
+    Ok(((pubspec?, platforms), workflows))
+}
+
 /// `GET /v1/projects/{project_id}/app-detection` — what app the repository
 /// holds, to propose its first pipelines.
 pub async fn detect_project_app(
@@ -1424,36 +1609,23 @@ pub async fn detect_project_app(
     let reference = validate_reference(&reference)?;
     let key = &state.encryption_key;
 
-    let pubspec = read_repository_file(&pool, key, &source, "pubspec.yaml", &reference)
-        .await
-        .or_else(|error| {
-            if file_is_unreadable(&error) {
-                Ok(None)
-            } else {
-                Err(error)
-            }
-        })?;
+    let detected = match source.provider {
+        ScmProvider::Github => detect_github_app(&pool, key, &source, &reference).await?,
+        ScmProvider::Gitlab | ScmProvider::LocalGit => {
+            let found = find_app(&pool, key, &source, &reference).await?;
+            let workflows = discover_at(&pool, key, &source, &reference, None).await;
+            (found, workflows)
+        }
+    };
+    let ((pubspec, platforms), workflows) = detected;
     let (app_name, flutter) = pubspec
         .as_deref()
         .map(read_pubspec)
         .unwrap_or((None, false));
-
-    let mut platforms = Vec::new();
-    for (platform, markers) in PLATFORM_MARKERS {
-        for marker in markers {
-            if repository_file_exists(&pool, key, &source, marker, &reference).await? {
-                platforms.push(platform);
-                break;
-            }
-        }
-    }
-
-    let (workflows, _) = discover_at(&pool, key, &source, &reference, None)
-        .await
-        .unwrap_or_else(|(status, error)| {
-            tracing::warn!(%project_id, %status, error = %error.error, "app detection could not read the config files");
-            Default::default()
-        });
+    let (workflows, _) = workflows.unwrap_or_else(|(status, error)| {
+        tracing::warn!(%project_id, %status, error = %error.error, "app detection could not read the config files");
+        Default::default()
+    });
     let config_files = workflows
         .into_iter()
         .filter(|workflow| workflow.valid)
@@ -1627,3 +1799,7 @@ mod preview_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "repository_workflows_github_tests.rs"]
+mod github_tests;
