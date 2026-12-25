@@ -510,7 +510,7 @@ mod tests {
                 mcp_only: false,
             };
             let pool = pool.clone();
-            crate::session::scope_request_grant(Some(Arc::new(grant)), async move {
+            crate::session::scope_request(Some(Arc::new(grant)), Arc::default(), async move {
                 load_build_trends(&pool, user, 30, NOW).await.unwrap()
             })
         };
