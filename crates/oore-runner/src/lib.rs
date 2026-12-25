@@ -106,6 +106,9 @@ const CONTROL_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const CLAIM_INTERVAL: Duration = Duration::from_secs(5);
 /// Wait before the next claim once claims keep failing.
 const CLAIM_RETRY_DELAY: Duration = Duration::from_secs(15);
+/// Claims made without a wait once a proxy turned out to cut the ones that
+/// wait: about ten minutes, then the runner tries again.
+const UNHELD_CLAIMS: u32 = 120;
 /// How long the runner keeps trying to deliver a build's final status.
 const FINAL_REPORT_WINDOW: Duration = Duration::from_secs(600);
 /// How much of `FINAL_REPORT_WINDOW` the build's last log lines may take. The
@@ -3525,6 +3528,7 @@ pub async fn run_runner_forever(
     // At most one claim is open. It is never dropped early, or a build
     // assigned at that moment would wait for the next claim to free it.
     let mut open_claim = None;
+    let mut claim_hold = ClaimHold::default();
     let mut last_claim_failed = false;
     let mut next_claim_at = tokio::time::Instant::now();
     loop {
@@ -3560,8 +3564,9 @@ pub async fn run_runner_forever(
             if builds.len() < build_slots.load(Ordering::Relaxed).max(1) as usize {
                 let active = active_build_ids.clone();
                 let (client, daemon_url, config) = (&client, &daemon_url, &config);
+                let hold = claim_hold.next();
                 open_claim = Some(Box::pin(async move {
-                    claim_job(client, daemon_url, config, &active).await
+                    claim_job(client, daemon_url, config, &active, hold).await
                 }));
             }
         }
@@ -3602,6 +3607,12 @@ pub async fn run_runner_forever(
             } => {
                 open_claim = None;
                 let failed = claimed.is_err();
+                if claim_hold.finished(failed) {
+                    eprintln!(
+                        "Something between the runner and the backend cuts requests that wait, so the runner asks for builds every {} seconds instead",
+                        CLAIM_INTERVAL.as_secs()
+                    );
+                }
                 match claimed {
                     Ok(Some(job)) => {
                         active_build_ids.push(job.build_id.clone());
@@ -3778,16 +3789,56 @@ struct FinishedBuild {
     result: anyhow::Result<()>,
 }
 
-/// Claims the next build, letting the backend wait up to `CLAIM_INTERVAL` for
-/// one. `active_build_ids` are the builds the other slots are still running,
+/// Whether the next claim lets the backend wait for a build. A proxy with a
+/// short timeout cuts such claims. A backend restart cuts one as well, so the
+/// runner claims once without the wait and then tries again: only waits that
+/// fail twice in a row while plain claims work are given up.
+#[derive(Debug, Default)]
+struct ClaimHold {
+    held: bool,
+    cut: u32,
+    unheld_left: u32,
+}
+
+impl ClaimHold {
+    fn next(&mut self) -> Duration {
+        self.held = self.unheld_left == 0;
+        if self.held {
+            return CLAIM_INTERVAL;
+        }
+        self.unheld_left -= 1;
+        Duration::ZERO
+    }
+
+    /// Notes the outcome of the claim. True when waiting was just given up.
+    fn finished(&mut self, failed: bool) -> bool {
+        match (self.held, failed) {
+            (true, true) => {
+                self.cut += 1;
+                self.unheld_left = if self.cut > 1 { UNHELD_CLAIMS } else { 1 };
+                self.cut == 2
+            }
+            (false, false) => false,
+            // Waiting works, or it is not what makes claims fail.
+            _ => {
+                *self = Self::default();
+                false
+            }
+        }
+    }
+}
+
+/// Claims the next build, letting the backend wait up to `hold` for one.
+/// `active_build_ids` are the builds the other slots are still running,
 /// which the backend must not release.
 async fn claim_job(
     client: &reqwest::Client,
     daemon_url: &str,
     config: &RunnerConfig,
     active_build_ids: &[String],
+    hold: Duration,
 ) -> anyhow::Result<Option<ClaimedJob>> {
-    let resp = client
+    let mut request = client
         .post(format!(
             "{}/v1/runners/{}/claim",
             daemon_url, config.runner_id
@@ -3797,10 +3848,11 @@ async fn claim_job(
             protocol_version: RUNNER_PROTOCOL_VERSION,
             active_build_ids: active_build_ids.to_vec(),
         })
-        .header("prefer", format!("wait={}", CLAIM_INTERVAL.as_secs()))
-        .timeout(CONTROL_REQUEST_TIMEOUT)
-        .send()
-        .await?;
+        .timeout(CONTROL_REQUEST_TIMEOUT);
+    if !hold.is_zero() {
+        request = request.header("prefer", format!("wait={}", hold.as_secs()));
+    }
+    let resp = request.send().await?;
 
     if !resp.status().is_success() {
         let status = resp.status();
@@ -10615,7 +10667,7 @@ mod claim_tests {
             request
         });
         let client = runner_http_client().unwrap();
-        let job = claim_job(&client, &url, &runner_config(&url), &[]).await;
+        let job = claim_job(&client, &url, &runner_config(&url), &[], CLAIM_INTERVAL).await;
         assert!(job.unwrap().is_none());
         let request = backend.await.unwrap();
         assert!(request.contains("\r\nprefer: wait=5\r\n"), "{request}");
@@ -10638,13 +10690,41 @@ mod claim_tests {
         .await;
         let client = runner_http_client().unwrap();
         let config = runner_config(&url);
-        let claimed = claim_job(&client, &url, &config, &[]).await.unwrap();
+        let claim = async || claim_job(&client, &url, &config, &[], Duration::ZERO).await;
+        let claimed = claim().await.unwrap();
         assert_eq!(claimed.unwrap().build_id, "b1");
-        let cut = claim_job(&client, &url, &config, &[]).await.unwrap_err();
+        let cut = claim().await.unwrap_err();
         assert!(!terminal_runner_error(&cut));
-        let refused = claim_job(&client, &url, &config, &[]).await.unwrap_err();
+        let refused = claim().await.unwrap_err();
         assert!(terminal_runner_error(&refused));
         assert_eq!(server.await.len(), 3);
+    }
+
+    /// Makes claims, of which the ones that wait fail if `held` and the others
+    /// if `plain`. Returns a `w` for each that waited and a `-` for the rest.
+    fn claims(hold: &mut ClaimHold, count: u32, held: bool, plain: bool) -> String {
+        (0..count)
+            .map(|_| {
+                let waits = !hold.next().is_zero();
+                hold.finished(if waits { held } else { plain });
+                if waits { 'w' } else { '-' }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn claims_stop_waiting_only_when_waiting_is_what_fails() {
+        // A restart cuts one, and later ones wait again.
+        let mut hold = ClaimHold::default();
+        assert_eq!(claims(&mut hold, 1, true, true), "w");
+        assert_eq!(claims(&mut hold, 4, false, false), "-www");
+        // While the backend is away, no kind of claim works.
+        assert_eq!(claims(&mut hold, 6, true, true), "w-w-w-");
+        assert_eq!(claims(&mut hold, 2, false, false), "ww");
+        // A proxy cuts the ones that wait: two attempts, then ten minutes.
+        assert_eq!(claims(&mut hold, 5, true, false), "w-w--");
+        let left = claims(&mut hold, 2 * UNHELD_CLAIMS, true, false);
+        assert_eq!(left.matches('w').count(), 2);
     }
 }
 
