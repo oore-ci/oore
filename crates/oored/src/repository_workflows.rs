@@ -1485,7 +1485,6 @@ fn file_is_unreadable((status, error): &ApiFailure) -> bool {
         )
 }
 
-/// Whether `path` exists at `reference`, also when it cannot be read as text.
 /// Detection goes on without a pubspec it cannot read.
 fn unreadable_is_absent(error: ApiFailure) -> Result<Option<String>, ApiFailure> {
     if file_is_unreadable(&error) {
@@ -1495,6 +1494,7 @@ fn unreadable_is_absent(error: ApiFailure) -> Result<Option<String>, ApiFailure>
     }
 }
 
+/// Whether `path` exists at `reference`, also when it cannot be read as text.
 async fn repository_file_exists(
     pool: &sqlx::SqlitePool,
     encryption_key: &[u8],
