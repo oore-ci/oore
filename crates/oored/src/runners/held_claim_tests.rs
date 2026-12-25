@@ -5,7 +5,7 @@ use oore_contract::{BuildApprovalState, BuildStatus};
 use serde_json::{Value, json};
 use tokio::task::JoinSet;
 
-use super::{MAX_CLAIM_HOLD, claim_hold};
+use super::{MAX_CLAIM_HOLD, claim_hold, claim_next_build, requeue_unconfirmed_claim};
 use crate::builds::{record_build_approval, transition_build};
 use crate::store::test_db::TestDaemon;
 use crate::token::hash_token;
@@ -181,4 +181,62 @@ async fn many_held_claims_take_each_build_once() {
         .collect();
     claimed.sort();
     assert_eq!(claimed, ["b1", "b2", "b3"]);
+}
+
+#[tokio::test]
+async fn a_build_its_runner_does_not_confirm_goes_to_the_next_one() {
+    let daemon = TestDaemon::start(SEED).await;
+    for runner in ["gone", "mac"] {
+        add_runner(&daemon, runner).await;
+    }
+    insert_build(&daemon, "b1", 1, "'queued', NULL").await;
+    let grant = async || {
+        sqlx::query_scalar::<_, String>("SELECT signing_token_hash FROM builds WHERE id = 'b1'")
+            .fetch_one(&daemon.pool)
+            .await
+            .unwrap()
+    };
+    let start = async |runner: &str| {
+        daemon
+            .client
+            .post(format!(
+                "{}/v1/runners/{runner}/jobs/b1/status",
+                daemon.base
+            ))
+            .bearer_auth(runner)
+            .json(&json!({ "status": "running" }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+    };
+
+    // The first runner goes away with the answer.
+    assert_eq!(claim(&daemon, "gone", 5).await["build_id"], "b1");
+    let first = grant().await;
+    let held = tokio::spawn(claim(&daemon, "mac", 10));
+    let_claims_open().await;
+    requeue_unconfirmed_claim(&daemon.pool, "b1", &first).await;
+    assert_eq!(held.await.unwrap()["build_id"], "b1");
+    // It comes back late and must not start the build a second time.
+    assert_eq!(start("gone").await, 403);
+
+    // Nor may a runner that still has the build from an earlier claim get it
+    // for another of its slots.
+    requeue_unconfirmed_claim(&daemon.pool, "b1", &grant().await).await;
+    let still_running = ["b1".to_string()];
+    let next = claim_next_build(&daemon.pool, "gone", &still_running).await;
+    assert!(next.unwrap().is_none());
+    assert_eq!(claim(&daemon, "mac", 0).await["build_id"], "b1");
+
+    // The check for the first claim leaves the second alone, and a confirmed
+    // build stays where it is.
+    requeue_unconfirmed_claim(&daemon.pool, "b1", &first).await;
+    assert_eq!(start("mac").await, 200);
+    requeue_unconfirmed_claim(&daemon.pool, "b1", &grant().await).await;
+    let status: String = sqlx::query_scalar("SELECT status FROM builds WHERE id = 'b1'")
+        .fetch_one(&daemon.pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "running");
 }

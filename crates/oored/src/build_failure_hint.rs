@@ -187,10 +187,15 @@ fn hint(
 }
 
 pub(crate) fn step_started(line: &str) -> Option<String> {
+    step_marker(line).and_then(|(started, name)| started.then_some(name))
+}
+
+/// The step that starts (true) or ends (false) with this log line.
+pub(crate) fn step_marker(line: &str) -> Option<(bool, String)> {
     let json = line.trim().strip_prefix(STEP_MARKER)?;
     let value: serde_json::Value = serde_json::from_str(json).ok()?;
-    (value.get("event")?.as_str()? == "start")
-        .then(|| value.get("name")?.as_str().map(str::to_string))?
+    let name = value.get("name")?.as_str()?.to_string();
+    Some((value.get("event")?.as_str()? == "start", name))
 }
 
 /// A Dart compile error: `lib/main.dart:12:5: Error: ...`.

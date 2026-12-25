@@ -104,8 +104,16 @@ const CONTROL_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// older backend, is asked again only when it has passed. Proxies cut idle
 /// requests after 10 seconds or more, so keep it below that.
 const CLAIM_INTERVAL: Duration = Duration::from_secs(5);
+/// Longest time between two passes over the caches while the runner is idle, so
+/// source that is too old goes even if nothing builds.
+const CACHE_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+/// How long builds that follow each other may put off the pass over the caches.
+const CACHE_MAINTENANCE_MAX_DELAY: Duration = Duration::from_secs(30 * 60);
 /// Wait before the next claim once claims keep failing.
 const CLAIM_RETRY_DELAY: Duration = Duration::from_secs(15);
+/// Claims made without a wait once a proxy turned out to cut the ones that
+/// wait: about ten minutes, then the runner tries again.
+const UNHELD_CLAIMS: u32 = 120;
 /// How long the runner keeps trying to deliver a build's final status.
 const FINAL_REPORT_WINDOW: Duration = Duration::from_secs(600);
 /// How much of `FINAL_REPORT_WINDOW` the build's last log lines may take. The
@@ -3514,17 +3522,16 @@ pub async fn run_runner_forever(
         }
     });
 
-    if let Some(caches) = &caches {
-        run_cache_maintenance(caches.clone(), cache_report.clone()).await;
-    }
-
     let mut builds = tokio::task::JoinSet::new();
     let mut active_build_ids: Vec<String> = Vec::new();
-    // Eviction waits until no build uses the caches.
-    let mut caches_need_maintenance = false;
+    // Eviction waits until no build uses the caches or is about to.
+    let mut caches_need_maintenance = true;
+    let mut queue_empty = false;
+    let mut caches_maintained_at = tokio::time::Instant::now();
     // At most one claim is open. It is never dropped early, or a build
     // assigned at that moment would wait for the next claim to free it.
     let mut open_claim = None;
+    let mut claim_hold = ClaimHold::default();
     let mut last_claim_failed = false;
     let mut next_claim_at = tokio::time::Instant::now();
     loop {
@@ -3547,7 +3554,14 @@ pub async fn run_runner_forever(
                     continue;
                 }
                 if let Some(caches) = &caches {
-                    if std::mem::take(&mut caches_need_maintenance) {
+                    if cache_maintenance_due(
+                        caches_need_maintenance,
+                        queue_empty,
+                        metrics::disk_is_low(caches.root()),
+                        caches_maintained_at.elapsed(),
+                    ) {
+                        caches_need_maintenance = false;
+                        caches_maintained_at = tokio::time::Instant::now();
                         run_cache_maintenance(caches.clone(), cache_report.clone()).await;
                     }
                     purge_caches_if_requested(caches, &cache_report).await;
@@ -3560,8 +3574,9 @@ pub async fn run_runner_forever(
             if builds.len() < build_slots.load(Ordering::Relaxed).max(1) as usize {
                 let active = active_build_ids.clone();
                 let (client, daemon_url, config) = (&client, &daemon_url, &config);
+                let hold = claim_hold.next();
                 open_claim = Some(Box::pin(async move {
-                    claim_job(client, daemon_url, config, &active).await
+                    claim_job(client, daemon_url, config, &active, hold).await
                 }));
             }
         }
@@ -3601,7 +3616,14 @@ pub async fn run_runner_forever(
                 }
             } => {
                 open_claim = None;
+                queue_empty = !matches!(claimed, Ok(Some(_)));
                 let failed = claimed.is_err();
+                if claim_hold.finished(failed) {
+                    eprintln!(
+                        "Something between the runner and the backend cuts requests that wait, so the runner asks for builds every {} seconds instead",
+                        CLAIM_INTERVAL.as_secs()
+                    );
+                }
                 match claimed {
                     Ok(Some(job)) => {
                         active_build_ids.push(job.build_id.clone());
@@ -3722,6 +3744,19 @@ async fn record_cache_use(
     }
 }
 
+/// Whether to pass over the caches before the next claim. The pass reads every
+/// cached file, so after a build the runner first asks whether another one waits.
+/// It does not put the pass off while the disk is nearly full.
+fn cache_maintenance_due(
+    needed: bool,
+    queue_empty: bool,
+    disk_low: bool,
+    since_last: Duration,
+) -> bool {
+    needed && (queue_empty || disk_low || since_last >= CACHE_MAINTENANCE_MAX_DELAY)
+        || since_last >= CACHE_MAINTENANCE_INTERVAL
+}
+
 /// Measures the caches and evicts above the cap. It runs only while no build
 /// is active, because eviction must never delete from a cache a build is
 /// using.
@@ -3778,16 +3813,56 @@ struct FinishedBuild {
     result: anyhow::Result<()>,
 }
 
-/// Claims the next build, letting the backend wait up to `CLAIM_INTERVAL` for
-/// one. `active_build_ids` are the builds the other slots are still running,
+/// Whether the next claim lets the backend wait for a build. A proxy with a
+/// short timeout cuts such claims. A backend restart cuts one as well, so the
+/// runner claims once without the wait and then tries again: only waits that
+/// fail twice in a row while plain claims work are given up.
+#[derive(Debug, Default)]
+struct ClaimHold {
+    held: bool,
+    cut: u32,
+    unheld_left: u32,
+}
+
+impl ClaimHold {
+    fn next(&mut self) -> Duration {
+        self.held = self.unheld_left == 0;
+        if self.held {
+            return CLAIM_INTERVAL;
+        }
+        self.unheld_left -= 1;
+        Duration::ZERO
+    }
+
+    /// Notes the outcome of the claim. True when waiting was just given up.
+    fn finished(&mut self, failed: bool) -> bool {
+        match (self.held, failed) {
+            (true, true) => {
+                self.cut += 1;
+                self.unheld_left = if self.cut > 1 { UNHELD_CLAIMS } else { 1 };
+                self.cut == 2
+            }
+            (false, false) => false,
+            // Waiting works, or it is not what makes claims fail.
+            _ => {
+                *self = Self::default();
+                false
+            }
+        }
+    }
+}
+
+/// Claims the next build, letting the backend wait up to `hold` for one.
+/// `active_build_ids` are the builds the other slots are still running,
 /// which the backend must not release.
 async fn claim_job(
     client: &reqwest::Client,
     daemon_url: &str,
     config: &RunnerConfig,
     active_build_ids: &[String],
+    hold: Duration,
 ) -> anyhow::Result<Option<ClaimedJob>> {
-    let resp = client
+    let mut request = client
         .post(format!(
             "{}/v1/runners/{}/claim",
             daemon_url, config.runner_id
@@ -3797,10 +3872,11 @@ async fn claim_job(
             protocol_version: RUNNER_PROTOCOL_VERSION,
             active_build_ids: active_build_ids.to_vec(),
         })
-        .header("prefer", format!("wait={}", CLAIM_INTERVAL.as_secs()))
-        .timeout(CONTROL_REQUEST_TIMEOUT)
-        .send()
-        .await?;
+        .timeout(CONTROL_REQUEST_TIMEOUT);
+    if !hold.is_zero() {
+        request = request.header("prefer", format!("wait={}", hold.as_secs()));
+    }
+    let resp = request.send().await?;
 
     if !resp.status().is_success() {
         let status = resp.status();
@@ -3866,13 +3942,14 @@ async fn execute_claimed_job(
             size_budgets: None,
         },
         RetryPolicy::within(RUNNING_REPORT_WINDOW),
+        None,
     )
     .await?;
 
     let mut cache_observation = None;
     let mut file_size_budgets = None;
     let mut log_seq = BuildLogCursor::default();
-    let (steps, result) = execute_build(
+    let (steps, result, build_output) = execute_build(
         job,
         rjob,
         caches,
@@ -3920,10 +3997,8 @@ async fn execute_claimed_job(
     };
     let reported = match &final_report {
         Some(report) => {
-            let finished = Instant::now();
-            log_seq.upload.finish(rjob, FINAL_LOG_WINDOW).await;
-            let window = FINAL_REPORT_WINDOW.saturating_sub(finished.elapsed());
-            rjob.report_status_with_retry(report, RetryPolicy::within(window))
+            let policy = RetryPolicy::within(FINAL_REPORT_WINDOW);
+            rjob.report_status_with_retry(report, policy, Some(&log_seq.upload))
                 .await
         }
         None => Ok(()),
@@ -3939,11 +4014,109 @@ async fn execute_claimed_job(
             );
         }
     }
+    // Before the build gives up its slot, so the next one has the disk space.
+    let _ = tokio::task::spawn_blocking(move || drop(build_output)).await;
     reported
 }
 
+/// Folders the build tools fill. They hold most of a workspace's files.
+const BUILD_OUTPUT_DIRS: [&str; 6] = [
+    ".dart_tool",
+    ".gradle",
+    "build",
+    "DerivedData",
+    "node_modules",
+    "Pods",
+];
+const BUILD_OUTPUT_SCAN_DEPTH: usize = 5;
+
+/// Whether a file in a build output folder may hold a key or an environment
+/// file, going by its name.
+fn may_hold_secret(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    let (stem, extension) = name.rsplit_once('.').unwrap_or((&name, ""));
+    matches!(
+        extension,
+        "env"
+            | "jks"
+            | "key"
+            | "keychain-db"
+            | "keystore"
+            | "mobileprovision"
+            | "p12"
+            | "p8"
+            | "pem"
+            | "properties"
+            | "provisionprofile"
+    ) || name.contains(".env")
+        || [
+            "signing",
+            "credential",
+            "secret",
+            "service-account",
+            "service_account",
+            "serviceaccount",
+        ]
+        .iter()
+        .any(|word| stem.contains(word))
+}
+
+fn remove_possible_secrets(dir: &Path) -> std::io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            remove_possible_secrets(&entry.path())?;
+        } else if may_hold_secret(&entry.file_name().to_string_lossy()) {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+/// Deletes a build's workspace when dropped.
 struct WorkspaceCleanup {
     path: PathBuf,
+}
+
+impl WorkspaceCleanup {
+    /// Deletes the workspace now, except for the build output, which the
+    /// returned value deletes: that takes seconds, and the build's result need
+    /// not wait for it. Files in the output that may hold a secret go now too.
+    /// The output waits in a workspace of its own, so the runner deletes it at
+    /// the next start if it stops before.
+    fn delete_all_but_output(self, runner_id: &str) -> Option<WorkspaceCleanup> {
+        if self.path.join(IOS_CLEANUP_JOURNAL).exists() {
+            return None;
+        }
+        let output = WorkspaceCleanup {
+            path: create_private_workspace_in(self.path.parent()?, runner_id).ok()?,
+        };
+        try_mark_no_spotlight_index(&output.path);
+        let mut moved = 0;
+        let mut pending = vec![(self.path.clone(), 0)];
+        while let Some((dir, depth)) = pending.pop() {
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                if !entry.file_type().is_ok_and(|file_type| file_type.is_dir()) {
+                    continue;
+                }
+                let name = entry.file_name();
+                if BUILD_OUTPUT_DIRS.iter().any(|output| name == *output) {
+                    // What cannot be moved is deleted with the workspace.
+                    if fs::rename(entry.path(), output.path.join(moved.to_string())).is_ok() {
+                        moved += 1;
+                    }
+                } else if depth < BUILD_OUTPUT_SCAN_DEPTH {
+                    pending.push((entry.path(), depth + 1));
+                }
+            }
+        }
+        drop(self);
+        // When in doubt, all of it goes now.
+        remove_possible_secrets(&output.path).ok().map(|()| output)
+    }
 }
 
 impl Drop for WorkspaceCleanup {
@@ -4592,6 +4765,17 @@ fn authority_loss(status: reqwest::StatusCode) -> anyhow::Error {
     BuildTerminated { status }.into()
 }
 
+/// Whether the daemon answered with an error of its own. A proxy answers in its
+/// place, and not in JSON, while the daemon is away.
+fn is_daemon_error(response: &reqwest::Response) -> bool {
+    response.status() == reqwest::StatusCode::INTERNAL_SERVER_ERROR
+        || response.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE
+            && response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .is_some_and(|value| value.as_bytes().starts_with(b"application/json"))
+}
+
 fn is_transient_authority_status(status: reqwest::StatusCode) -> bool {
     status.is_server_error()
         || matches!(
@@ -4713,8 +4897,13 @@ async fn execute_build(
     log_seq: &mut BuildLogCursor,
     cache_observation: &mut Option<CacheObservation>,
     file_size_budgets: &mut Option<Vec<TargetSizeBudget>>,
-) -> (Vec<StepResult>, anyhow::Result<()>) {
+) -> (
+    Vec<StepResult>,
+    anyhow::Result<()>,
+    Option<WorkspaceCleanup>,
+) {
     let mut build_vm = None;
+    let mut cleanup = None;
     let (steps, result) = execute_build_steps(
         job,
         rjob,
@@ -4722,9 +4911,12 @@ async fn execute_build(
         cache_observation,
         log_seq,
         &mut build_vm,
+        &mut cleanup,
         file_size_budgets,
     )
     .await;
+    let build_output =
+        cleanup.and_then(|cleanup| cleanup.delete_all_but_output(&rjob.config.runner_id));
     // A build that ended before its last step still has its VM. A canceled
     // or timed-out build may have stopped tools mid-write, so its caches are
     // not saved.
@@ -4743,7 +4935,7 @@ async fn execute_build(
             anyhow::anyhow!(log_seq.masker.mask(&format!("{error:#}")))
         }
     });
-    (steps, result)
+    (steps, result, build_output)
 }
 
 /// Where a reused artifact goes in the workspace: where a build leaves it, so
@@ -5059,7 +5251,7 @@ async fn run_checkout(
         .commit_sha
         .as_deref()
         .filter(|sha| checkout_cache::can_cache(repo_url, sha))
-        .and_then(|_| caches?.source_dir(&job.project_id, repo_url).ok());
+        .and_then(|_| caches?.source_dir(&job.project_id, repo_url));
     let cached = match source_dir {
         Some(dir) => {
             checkout_cache::fetch(rjob, log_seq, &dir, workspace, &checkout.env, authority).await
@@ -5109,6 +5301,7 @@ async fn run_checkout(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_build_steps(
     job: &ClaimedJob,
     rjob: RunnerJob<'_>,
@@ -5116,6 +5309,7 @@ async fn execute_build_steps(
     cache_observation: &mut Option<CacheObservation>,
     log_seq: &mut BuildLogCursor,
     build_vm: &mut Option<BuildVm>,
+    cleanup: &mut Option<WorkspaceCleanup>,
     file_size_budgets: &mut Option<Vec<TargetSizeBudget>>,
 ) -> (Vec<StepResult>, anyhow::Result<()>) {
     // Pin signer executables before any repository-controlled checkout or build stage runs.
@@ -5133,9 +5327,9 @@ async fn execute_build_steps(
         Err(error) => return (vec![], Err(error.into())),
     };
     try_mark_no_spotlight_index(&workspace);
-    let _cleanup = WorkspaceCleanup {
+    *cleanup = Some(WorkspaceCleanup {
         path: workspace.clone(),
-    };
+    });
     let signing_workspace =
         match create_private_workspace_in(&runner_workspace_root, &rjob.config.runner_id) {
             Ok(workspace) => workspace,
@@ -5214,12 +5408,8 @@ async fn execute_build_steps(
 
     // A failed lookup here is not fatal: the publish step reloads the plan
     // and reports the error where the user looks for it.
-    let fetch_plan = || rjob.fetch_signed::<RunnerPublishPlan>("publish", "publish settings");
-    let mut publish_plan = fetch_plan().await;
-    if publish_plan.is_err() {
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        publish_plan = fetch_plan().await;
-    }
+    let publish_plan: anyhow::Result<RunnerPublishPlan> =
+        rjob.fetch_signed("publish", "publish settings").await;
     let build_play_bundle = match publish_plan {
         Ok(plan) => plan.google_play.is_some(),
         Err(error) => {
@@ -6821,10 +7011,11 @@ struct WarmImage {
     created: i64,
 }
 
-/// With `keep_warm`, keeps the VM as its project's warm image. Otherwise, or
-/// when it cannot be kept, saves the VM's caches back to the host unless
-/// `save_caches` is false and deletes the VM. Only then frees its slot. Every
-/// step is bounded.
+/// Saves the VM's caches back to the host unless `save_caches` is false. A VM
+/// from a warm image has none to save: one from the plain image does, and the
+/// next build that starts from the plain image gets them. Then keeps the VM as
+/// its project's warm image with `keep_warm`, or deletes it if it cannot be
+/// kept. Only then frees its slot. Every step is bounded.
 async fn shutdown_build_vm(
     build_vm: BuildVm,
     save_caches: bool,
@@ -6837,6 +7028,16 @@ async fn shutdown_build_vm(
         warm,
         _slot: slot,
     } = build_vm;
+    if save_caches && vm.has_cache_saves() {
+        rjob.stdout(
+            log_seq,
+            &format!("Saving caches from VM {} to this runner", vm.name()),
+        )
+        .await;
+        for line in vm.save_caches().await {
+            rjob.stdout(log_seq, &line).await;
+        }
+    }
     if keep_warm && let Some(warm) = warm {
         let started = Instant::now();
         let ready = match vm.prepare_for_reuse().await {
@@ -6881,16 +7082,6 @@ async fn shutdown_build_vm(
                 )
                 .await;
             }
-        }
-    }
-    if save_caches && vm.has_cache_saves() {
-        rjob.stdout(
-            log_seq,
-            &format!("Saving caches from VM {} to this runner", vm.name()),
-        )
-        .await;
-        for line in vm.save_caches().await {
-            rjob.stdout(log_seq, &line).await;
         }
     }
     let name = vm.name().to_string();
@@ -8130,12 +8321,43 @@ impl<'a> RunnerJob<'a> {
             .header("x-oore-signing-token", self.signing_token)
     }
 
+    /// Asks again while the backend is away, for as long as a step may go on
+    /// without it. An error it reports itself is seldom worth a wait, so it gets
+    /// a few seconds.
+    async fn get_signed_with_retry(self, suffix: &str) -> reqwest::Result<reqwest::Response> {
+        let started = Instant::now();
+        let mut delay = Duration::from_secs(1);
+        loop {
+            let answer = self
+                .get_signed(suffix)
+                .timeout(CONTROL_REQUEST_TIMEOUT)
+                .send()
+                .await;
+            let window = match &answer {
+                Ok(response) if !is_transient_authority_status(response.status()) => return answer,
+                // An error of the daemon itself, not of a proxy whose daemon is away.
+                Ok(response) if is_daemon_error(response) => Duration::from_secs(3),
+                _ => CONTROLLER_GRACE,
+            };
+            if started.elapsed() + delay > window {
+                return answer;
+            }
+            eprintln!(
+                "Could not load {suffix} for build {}; retrying in {}s",
+                self.build_id,
+                delay.as_secs()
+            );
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(Duration::from_secs(10));
+        }
+    }
+
     async fn fetch_signed<T: serde::de::DeserializeOwned>(
         self,
         suffix: &str,
         label: &str,
     ) -> anyhow::Result<T> {
-        let resp = self.get_signed(suffix).send().await?;
+        let resp = self.get_signed_with_retry(suffix).await?;
         let status = resp.status();
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
@@ -8303,17 +8525,33 @@ impl<'a> RunnerJob<'a> {
 
     /// Sends a status report until the backend takes it, the backend refuses
     /// it, or `policy.window` runs out. A lost final report would leave the build
-    /// running until it timed out.
+    /// running until it timed out. The lines of `log` go before a final status:
+    /// a backend that takes neither, for example because its disk is full, gets
+    /// both once it recovers.
     async fn report_status_with_retry(
         self,
         report: &StatusReport<'_>,
         policy: RetryPolicy,
+        log: Option<&log_upload::LogUpload>,
     ) -> anyhow::Result<()> {
         let started = Instant::now();
         let mut delay = policy.first_delay;
         loop {
+            if let Some(log) = log {
+                let window = FINAL_LOG_WINDOW.saturating_sub(started.elapsed());
+                log.finish(self, window).await;
+            }
+            let unsent = log.map_or_default(|log| log.unsent());
             let error = match self.report_status(report).await {
-                Ok(()) => return Ok(()),
+                Ok(()) => {
+                    if unsent > 0 {
+                        eprintln!(
+                            "Gave up sending the last {unsent} log lines of build {}",
+                            self.build_id
+                        );
+                    }
+                    return Ok(());
+                }
                 Err(error) if error.downcast_ref::<StatusReportRejected>().is_some() => {
                     return Err(error);
                 }
@@ -10269,10 +10507,81 @@ mod build_lifecycle_tests {
         let config = test_config(&url);
         let client = runner_http_client().unwrap();
         RunnerJob::new(&client, &url, &config, "b1", "")
-            .report_status_with_retry(&succeeded(), quick_retries())
+            .report_status_with_retry(&succeeded(), quick_retries(), None)
             .await
             .unwrap();
         assert_eq!(server.await.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn signed_settings_are_asked_for_again_while_the_backend_is_away() {
+        #[derive(serde::Deserialize)]
+        struct Settings {
+            status: String,
+        }
+        // 0 closes the connection without an answer.
+        let (url, server) = backend(&[0, 200, 403, 200]).await;
+        let config = test_config(&url);
+        let client = runner_http_client().unwrap();
+        let rjob = RunnerJob::new(&client, &url, &config, "b1", "");
+        let settings: Settings = rjob
+            .fetch_signed("publish", "publish settings")
+            .await
+            .unwrap();
+        assert_eq!(settings.status, "running");
+        // A refusal stands.
+        let refused = rjob.fetch_signed::<Settings>("publish", "publish settings");
+        assert!(refused.await.is_err());
+        assert_eq!(server.await.len(), 3);
+    }
+
+    /// The requests of a build that ends with a line to deliver, to a backend
+    /// that fails the first `logs` uploads and the first `statuses` reports:
+    /// `L` for lines, `S` for the status, lower case if refused.
+    async fn end_of_build(logs: usize, statuses: usize) -> String {
+        let answers = Arc::new(std::sync::Mutex::new(String::new()));
+        let seen = answers.clone();
+        let (url, server) = test_support::mock_http(move |_, request| {
+            let mut seen = seen.lock().unwrap();
+            let mut answer = |refused: char, taken: char, failures: usize| {
+                let fails = seen.matches(refused).count() < failures;
+                seen.push(if fails { refused } else { taken });
+                Some((if fails { 500 } else { 200 }, "{}".to_string()))
+            };
+            if request.line.contains("/logs") {
+                answer('l', 'L', logs)
+            } else if request.line.contains("/status") {
+                answer('s', 'S', statuses)
+            } else {
+                Some((200, "{}".to_string()))
+            }
+        })
+        .await;
+        let config = test_config(&url);
+        let client = runner_http_client().unwrap();
+        let rjob = RunnerJob::new(&client, &url, &config, "b1", "");
+        let mut upload = log_upload::LogUpload::default();
+        upload.writer(rjob).push_now("last".to_string(), "stdout");
+        rjob.report_status_with_retry(&succeeded(), quick_retries(), Some(&upload))
+            .await
+            .unwrap();
+        drop(upload);
+        server.await;
+        let answers = answers.lock().unwrap();
+        answers.split_inclusive('S').next().unwrap().to_string()
+    }
+
+    #[tokio::test]
+    async fn the_last_lines_are_given_up_only_if_the_backend_takes_the_status() {
+        // A few failures cost no line.
+        assert_eq!(end_of_build(3, 0).await, "lllLS");
+        // Lines it can never store do not keep the result back.
+        let never = end_of_build(usize::MAX, 0).await;
+        assert!(never.starts_with("lllll"), "{never}");
+        // A backend that can store nothing gets the lines first once it can.
+        let both = end_of_build(6, 1).await;
+        assert!(both.contains('s'), "{both}");
+        assert!(both.ends_with("LS"), "{both}");
     }
 
     #[tokio::test]
@@ -10281,7 +10590,7 @@ mod build_lifecycle_tests {
         let config = test_config(&url);
         let client = runner_http_client().unwrap();
         let error = RunnerJob::new(&client, &url, &config, "b1", "")
-            .report_status_with_retry(&succeeded(), quick_retries())
+            .report_status_with_retry(&succeeded(), quick_retries(), None)
             .await
             .unwrap_err();
         assert!(error.downcast_ref::<StatusReportRejected>().is_some());
@@ -10590,6 +10899,125 @@ mod artifact_reservation_tests {
 }
 
 #[cfg(test)]
+mod workspace_cleanup_tests {
+    use super::test_support::TempDir;
+    use super::*;
+
+    fn write(path: &Path, name: &str) {
+        let path = path.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, name).unwrap();
+    }
+
+    fn files(dir: &Path) -> Vec<String> {
+        let mut names = Vec::new();
+        for entry in fs::read_dir(dir).unwrap().flatten() {
+            if entry.file_type().unwrap().is_dir() {
+                names.extend(files(&entry.path()));
+            } else {
+                names.push(entry.file_name().into_string().unwrap());
+            }
+        }
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn only_build_output_without_secrets_outlives_the_build() {
+        let root = TempDir::new("oore-workspace-output");
+        let elsewhere = TempDir::new("oore-workspace-elsewhere");
+        write(elsewhere.path(), "kept.key");
+        let workspace = create_project_workspace_in(root.path(), "r1", "p1").unwrap();
+        for name in [
+            ".env",
+            "android/key.properties",
+            "lib/main.dart",
+            "build/app/a.class",
+            "build/app/assets/.env",
+            "build/app/assets/.env.production",
+            "build/app/intermediates/signing_config_data/signing-config-data.json",
+            "ios/Pods/Pod.h",
+            "ios/Pods/dist.p12",
+            "apps/two/node_modules/x/index.js",
+            "apps/two/node_modules/x/upload.JKS",
+        ] {
+            write(&workspace, name);
+        }
+        // A link is deleted, never followed.
+        std::os::unix::fs::symlink(elsewhere.path(), workspace.join("android/build")).unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), workspace.join("build/link")).unwrap();
+
+        let cleanup = WorkspaceCleanup {
+            path: workspace.clone(),
+        };
+        let output = cleanup.delete_all_but_output("r1").unwrap();
+        assert_eq!(
+            files(&output.path),
+            [
+                SPOTLIGHT_NO_INDEX_SENTINEL,
+                "Pod.h",
+                "a.class",
+                "index.js",
+                "link"
+            ]
+        );
+        // The next build of the project gets the same, empty path.
+        let next = create_project_workspace_in(root.path(), "r1", "p1").unwrap();
+        assert_eq!(next, workspace);
+        assert!(files(&next).is_empty());
+
+        // A runner that stopped here deletes the output at its next start.
+        reconcile_stale_workspaces_with(root.path(), |_, _| Ok(())).unwrap();
+        assert!(!output.path.exists());
+        drop(output);
+        assert_eq!(files(elsewhere.path()), ["kept.key"]);
+    }
+
+    #[test]
+    fn dropping_the_output_deletes_it() {
+        let root = TempDir::new("oore-workspace-drop");
+        let path = create_project_workspace_in(root.path(), "r1", "p1").unwrap();
+        write(&path, "build/a.class");
+        let output = WorkspaceCleanup { path }.delete_all_but_output("r1");
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+        drop(output);
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_workspace_with_a_signing_journal_stays_whole() {
+        let root = TempDir::new("oore-workspace-journal");
+        let path = create_project_workspace_in(root.path(), "r1", "p1").unwrap();
+        write(&path, IOS_CLEANUP_JOURNAL);
+        write(&path, "build/a.class");
+        let cleanup = WorkspaceCleanup { path: path.clone() };
+        assert!(cleanup.delete_all_but_output("r1").is_none());
+        assert_eq!(files(&path).len(), 2);
+    }
+
+    #[test]
+    fn the_caches_are_measured_once_no_build_waits() {
+        let soon = Duration::from_secs(60);
+        for (needed, queue_empty, disk_low, since_last, due) in [
+            (true, false, false, soon, false),
+            (true, true, false, soon, true),
+            (true, false, true, soon, true),
+            (false, false, true, soon, false),
+            // Builds that follow each other cannot put it off for good.
+            (true, false, false, CACHE_MAINTENANCE_MAX_DELAY, true),
+            (false, true, false, CACHE_MAINTENANCE_MAX_DELAY, false),
+            (false, false, false, CACHE_MAINTENANCE_INTERVAL, true),
+        ] {
+            assert_eq!(
+                cache_maintenance_due(needed, queue_empty, disk_low, since_last),
+                due,
+                "{needed} {queue_empty} {disk_low} {since_last:?}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
 mod claim_tests {
     use super::test_support::{claimed_job, mock_http_replies, runner_config};
     use super::*;
@@ -10615,7 +11043,7 @@ mod claim_tests {
             request
         });
         let client = runner_http_client().unwrap();
-        let job = claim_job(&client, &url, &runner_config(&url), &[]).await;
+        let job = claim_job(&client, &url, &runner_config(&url), &[], CLAIM_INTERVAL).await;
         assert!(job.unwrap().is_none());
         let request = backend.await.unwrap();
         assert!(request.contains("\r\nprefer: wait=5\r\n"), "{request}");
@@ -10638,13 +11066,41 @@ mod claim_tests {
         .await;
         let client = runner_http_client().unwrap();
         let config = runner_config(&url);
-        let claimed = claim_job(&client, &url, &config, &[]).await.unwrap();
+        let claim = async || claim_job(&client, &url, &config, &[], Duration::ZERO).await;
+        let claimed = claim().await.unwrap();
         assert_eq!(claimed.unwrap().build_id, "b1");
-        let cut = claim_job(&client, &url, &config, &[]).await.unwrap_err();
+        let cut = claim().await.unwrap_err();
         assert!(!terminal_runner_error(&cut));
-        let refused = claim_job(&client, &url, &config, &[]).await.unwrap_err();
+        let refused = claim().await.unwrap_err();
         assert!(terminal_runner_error(&refused));
         assert_eq!(server.await.len(), 3);
+    }
+
+    /// Makes claims, of which the ones that wait fail if `held` and the others
+    /// if `plain`. Returns a `w` for each that waited and a `-` for the rest.
+    fn claims(hold: &mut ClaimHold, count: u32, held: bool, plain: bool) -> String {
+        (0..count)
+            .map(|_| {
+                let waits = !hold.next().is_zero();
+                hold.finished(if waits { held } else { plain });
+                if waits { 'w' } else { '-' }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn claims_stop_waiting_only_when_waiting_is_what_fails() {
+        // A restart cuts one, and later ones wait again.
+        let mut hold = ClaimHold::default();
+        assert_eq!(claims(&mut hold, 1, true, true), "w");
+        assert_eq!(claims(&mut hold, 4, false, false), "-www");
+        // While the backend is away, no kind of claim works.
+        assert_eq!(claims(&mut hold, 6, true, true), "w-w-w-");
+        assert_eq!(claims(&mut hold, 2, false, false), "ww");
+        // A proxy cuts the ones that wait: two attempts, then ten minutes.
+        assert_eq!(claims(&mut hold, 5, true, false), "w-w--");
+        let left = claims(&mut hold, 2 * UNHELD_CLAIMS, true, false);
+        assert_eq!(left.matches('w').count(), 2);
     }
 }
 

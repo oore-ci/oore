@@ -3,20 +3,19 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use axum::Json;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use oore_contract::{
-    CreateSecretRequest, CredentialUse, ListSecretsResponse, MAX_SECRET_VALUE_BYTES, OkResponse,
+    CreateSecretRequest, ListSecretsResponse, MAX_SECRET_VALUE_BYTES, OkResponse,
     RotateSecretRequest, RunnerJobSecret, RunnerJobSecretsResponse, SecretResponse, SecretScope,
     SecretSummary, validate_secret_name,
 };
-use serde::Deserialize;
 use sqlx::{Row, SqlitePool};
 use tracing::{error, info};
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::credentials::{name_uses, needs_secret};
+use crate::credentials::Stored;
 use crate::crypto;
 use crate::extractors::AuthUser;
 use crate::project_rbac::{ProjectPermission, require_pipeline_project_permission};
@@ -29,14 +28,14 @@ use crate::util::{
 
 /// The scope a request addresses, resolved from its route.
 #[derive(Debug, Clone)]
-struct SecretTarget {
-    scope: SecretScope,
-    project_id: Option<String>,
-    pipeline_id: Option<String>,
+pub(crate) struct SecretTarget {
+    pub scope: SecretScope,
+    pub project_id: Option<String>,
+    pub pipeline_id: Option<String>,
 }
 
 impl SecretTarget {
-    fn instance() -> Self {
+    pub(crate) fn instance() -> Self {
         Self {
             scope: SecretScope::Instance,
             project_id: None,
@@ -53,14 +52,14 @@ impl SecretTarget {
     }
 }
 
-fn secret_exists(name: &str) -> ApiFailure {
+pub(crate) fn secret_exists(name: &str) -> ApiFailure {
     conflict(
         "secret_exists",
-        format!("Secret '{name}' already exists in this scope; rotate it instead"),
+        format!("Secret '{name}' already exists there; change its value instead"),
     )
 }
 
-fn parse_scope(raw: &str) -> SecretScope {
+pub(crate) fn parse_scope(raw: &str) -> SecretScope {
     match raw {
         "project" => SecretScope::Project,
         "pipeline" => SecretScope::Pipeline,
@@ -134,7 +133,7 @@ async fn list_for_target(
     }))
 }
 
-async fn audit(
+pub(crate) async fn audit(
     pool: &SqlitePool,
     auth: &AuthUser,
     action: &str,
@@ -265,62 +264,25 @@ async fn rotate_for_target(
     Ok(Json(SecretResponse { secret }))
 }
 
-#[derive(Debug, Default, Deserialize)]
-pub struct DeleteSecretQuery {
-    /// Delete even when Google Play or Firebase uses the secret.
-    #[serde(default)]
-    pub force: bool,
-}
-
-fn secret_in_use(name: &str, uses: &[CredentialUse]) -> ApiFailure {
-    conflict(
-        "secret_in_use",
-        format!(
-            "{name} is the Google service account for {}. Pick another one there first, or \
-             delete it anyway with `force`: they stop working until they have a new one.",
-            name_uses(uses)
-        ),
-    )
-}
-
 async fn delete_for_target(
     state: &AppState,
     auth: &AuthUser,
     target: SecretTarget,
     name: String,
-    query: DeleteSecretQuery,
 ) -> ApiResult<OkResponse> {
-    if !query.force {
-        let uses = needs_secret(
-            &state.db,
-            target.scope,
-            target.project_id.as_deref(),
-            target.pipeline_id.as_deref(),
-            &name,
-        )
-        .await
-        .map_err(|e| store_error("Failed to check where the secret is used", e))?;
-        if !uses.is_empty() {
-            return Err(secret_in_use(&name, &uses));
-        }
-    }
-    let result = sqlx::query(
-        "DELETE FROM secrets WHERE scope = ?1 AND project_id IS ?2 AND pipeline_id IS ?3 AND name = ?4",
+    let id: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM secrets \
+         WHERE scope = ?1 AND project_id IS ?2 AND pipeline_id IS ?3 AND name = ?4",
     )
-        .bind(target.scope.as_str())
-        .bind(&target.project_id)
-        .bind(&target.pipeline_id)
-        .bind(&name)
-        .execute(&state.db)
-        .await
-        .map_err(|e| store_error("Failed to delete secret", e))?;
-    if result.rows_affected() == 0 {
-        return Err(not_found("not_found", "Secret not found"));
-    }
-
-    audit(&state.db, auth, "secret_deleted", &target, &name).await;
-    info!(name = %name, scope = target.scope.as_str(), actor = %auth.0.email, "deleted secret");
-    Ok(Json(OkResponse { ok: true }))
+    .bind(target.scope.as_str())
+    .bind(&target.project_id)
+    .bind(&target.pipeline_id)
+    .bind(&name)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| store_error("Failed to load secret", e))?;
+    let id = id.ok_or_else(|| not_found("not_found", "Secret not found"))?;
+    crate::credentials::release(state, auth, &Stored::Secret { id, name, target }).await
 }
 
 async fn project_target(
@@ -389,10 +351,9 @@ pub async fn delete_instance_secret(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
     Path(name): Path<String>,
-    Query(query): Query<DeleteSecretQuery>,
 ) -> ApiResult<OkResponse> {
     check_permission(&state.enforcer, &auth.0.role, "instance_settings", "write").await?;
-    delete_for_target(&state, &auth, SecretTarget::instance(), name, query).await
+    delete_for_target(&state, &auth, SecretTarget::instance(), name).await
 }
 
 /// `GET /v1/projects/{project_id}/secrets` — list project secret names.
@@ -444,7 +405,6 @@ pub async fn delete_project_secret(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
     Path((project_id, name)): Path<(String, String)>,
-    Query(query): Query<DeleteSecretQuery>,
 ) -> ApiResult<OkResponse> {
     let target = project_target(
         &state,
@@ -453,7 +413,7 @@ pub async fn delete_project_secret(
         ProjectPermission::ManagePipelines,
     )
     .await?;
-    delete_for_target(&state, &auth, target, name, query).await
+    delete_for_target(&state, &auth, target, name).await
 }
 
 /// `GET /v1/pipelines/{pipeline_id}/secrets` — list pipeline secret names.
@@ -505,7 +465,6 @@ pub async fn delete_pipeline_secret(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
     Path((pipeline_id, name)): Path<(String, String)>,
-    Query(query): Query<DeleteSecretQuery>,
 ) -> ApiResult<OkResponse> {
     let target = pipeline_target(
         &state,
@@ -514,7 +473,7 @@ pub async fn delete_pipeline_secret(
         ProjectPermission::ManagePipelines,
     )
     .await?;
-    delete_for_target(&state, &auth, target, name, query).await
+    delete_for_target(&state, &auth, target, name).await
 }
 
 fn scope_rank(scope: SecretScope) -> u8 {
@@ -845,18 +804,27 @@ mod tests {
         let dependents = |target: SecretTarget, name: &'static str| {
             let pool = pool.clone();
             async move {
-                needs_secret(
-                    &pool,
-                    target.scope,
-                    target.project_id.as_deref(),
-                    target.pipeline_id.as_deref(),
-                    name,
+                let id: Option<String> = sqlx::query_scalar(
+                    "SELECT id FROM secrets WHERE scope = ?1 AND project_id IS ?2 \
+                     AND pipeline_id IS ?3 AND name = ?4",
                 )
+                .bind(target.scope.as_str())
+                .bind(&target.project_id)
+                .bind(&target.pipeline_id)
+                .bind(name)
+                .fetch_optional(&pool)
                 .await
-                .unwrap()
-                .into_iter()
-                .filter_map(|using| using.pipeline_name)
-                .collect::<Vec<_>>()
+                .unwrap();
+                let Some(id) = id else {
+                    return Vec::new();
+                };
+                let name = name.to_string();
+                crate::credentials::uses_of(&pool, &Stored::Secret { id, name, target })
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .filter_map(|using| using.pipeline_name)
+                    .collect::<Vec<_>>()
             }
         };
         // Without a wider fallback, deleting the secret a pipeline resolves to

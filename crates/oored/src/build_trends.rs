@@ -67,11 +67,7 @@ pub(crate) async fn load_build_trends(
     })
 }
 
-async fn flaky_tests(
-    pool: &SqlitePool,
-    member_user_id: Option<&str>,
-    since: i64,
-) -> sqlx::Result<Vec<FlakyTest>> {
+fn flaky_tests_query(member_user_id: Option<&str>, since: i64) -> QueryBuilder<Sqlite> {
     // A rerun is newer than the failure it follows, so the window holds both.
     // Read it once: looking reruns up in `builds` walks the whole pipeline for
     // every failure. The CROSS JOIN keeps SQLite from starting at the failures.
@@ -103,7 +99,18 @@ async fn flaky_tests(
          LEFT JOIN pipelines pl ON pl.id = b.pipeline_id \
          ORDER BY b.created_at, b.id",
     );
-    let rows = query.build().fetch_all(pool).await?;
+    query
+}
+
+async fn flaky_tests(
+    pool: &SqlitePool,
+    member_user_id: Option<&str>,
+    since: i64,
+) -> sqlx::Result<Vec<FlakyTest>> {
+    let rows = flaky_tests_query(member_user_id, since)
+        .build()
+        .fetch_all(pool)
+        .await?;
 
     let mut by_test: HashMap<(String, String), FlakyTest> = HashMap::new();
     for row in rows {
@@ -164,13 +171,7 @@ struct StepTimes {
     after: Vec<i64>,
 }
 
-async fn slower_steps(
-    pool: &SqlitePool,
-    member_user_id: Option<&str>,
-    since: i64,
-    now: i64,
-) -> sqlx::Result<Vec<SlowerStep>> {
-    let midpoint = since + (now - since) / 2;
+fn slower_steps_query(member_user_id: Option<&str>, since: i64) -> QueryBuilder<Sqlite> {
     // `+b.status` keeps SQLite off the status indexes, which hold every build
     // that ever succeeded, and on the one for `finished_at`.
     let mut query = QueryBuilder::<Sqlite>::new(
@@ -186,7 +187,20 @@ async fn slower_steps(
     // Builds that finished in the same second need a fixed order at the limit.
     query.push(" ORDER BY b.finished_at DESC, b.started_at, b.rowid LIMIT ");
     query.push_bind(MAX_BUILDS_SCANNED);
-    let rows = query.build().fetch_all(pool).await?;
+    query
+}
+
+async fn slower_steps(
+    pool: &SqlitePool,
+    member_user_id: Option<&str>,
+    since: i64,
+    now: i64,
+) -> sqlx::Result<Vec<SlowerStep>> {
+    let midpoint = since + (now - since) / 2;
+    let rows = slower_steps_query(member_user_id, since)
+        .build()
+        .fetch_all(pool)
+        .await?;
 
     let mut times: HashMap<(String, String), StepTimes> = HashMap::new();
     for row in rows {
@@ -507,5 +521,39 @@ mod tests {
             seen(limited(Some("u2")).await),
             (String::new(), String::new())
         );
+    }
+
+    #[tokio::test]
+    async fn trends_search_the_window_by_time_and_look_up_the_rest() {
+        let pool = pool().await;
+        for (query, window) in [
+            (
+                flaky_tests_query as fn(_, _) -> _,
+                "SEARCH b USING INDEX idx_builds_created_at (created_at>?)",
+            ),
+            (
+                slower_steps_query,
+                "SEARCH b USING INDEX idx_builds_finished_at (finished_at>?)",
+            ),
+        ] {
+            for member in [None, Some("u2")] {
+                let query: QueryBuilder<Sqlite> = query(member, 0);
+                let plan: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "EXPLAIN QUERY PLAN {}",
+                    query.sql().as_str()
+                )))
+                .fetch_all(&pool)
+                .await
+                .unwrap()
+                .iter()
+                .map(|row| row.get("detail"))
+                .collect();
+                assert!(plan.iter().any(|step| step == window), "{plan:#?}");
+                // The flaky query walks what it read of the window, once.
+                let scans = plan.iter().filter(|step| step.starts_with("SCAN")).count();
+                let read_once = plan.iter().any(|step| step == "MATERIALIZE recent");
+                assert_eq!(scans, usize::from(read_once), "{plan:#?}");
+            }
+        }
     }
 }

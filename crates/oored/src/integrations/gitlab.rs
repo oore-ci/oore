@@ -619,7 +619,7 @@ pub(crate) async fn access_token(
     let expires_at: Option<i64> = row.get("expires_at");
     if auth_mode == "oauth_app"
         && expires_at.is_none_or(|expiry| expiry <= now_unix() + 60)
-        && let Err(error) = refresh_oauth_access_token(pool, encryption_key, integration_id).await
+        && let Err(error) = renew_oauth_access_token(pool, encryption_key, integration_id).await
     {
         if refresh_may_work_later(&error) {
             warn!(%error, integration_id, "GitLab OAuth credential not refreshed; will retry");
@@ -659,6 +659,24 @@ pub(crate) async fn access_token(
         "encryption_error",
         "Failed to decrypt source credentials",
     ))
+}
+
+/// Refreshes to the end even if the caller goes away, such as a request whose
+/// browser left: GitLab has then replaced the refresh token, and the new pair
+/// must be stored.
+async fn renew_oauth_access_token(
+    pool: &sqlx::SqlitePool,
+    encryption_key: &[u8],
+    integration_id: &str,
+) -> anyhow::Result<()> {
+    let pool = pool.clone();
+    let encryption_key = Zeroizing::new(encryption_key.to_vec());
+    let integration_id = integration_id.to_string();
+    tokio::spawn(async move {
+        refresh_oauth_access_token(&pool, &encryption_key, &integration_id).await
+    })
+    .await
+    .context("GitLab OAuth refresh stopped")?
 }
 
 async fn refresh_oauth_access_token(
@@ -1060,7 +1078,10 @@ pub(crate) async fn set_commit_status(
     if http_status == reqwest::StatusCode::TOO_MANY_REQUESTS {
         return Err(crate::commit_checks::RateLimited { wait_secs }.into());
     }
-    anyhow::bail!("GitLab returned {http_status} setting a commit status")
+    Err(crate::commit_checks::failed_report(
+        http_status,
+        format!("GitLab returned {http_status} setting a commit status"),
+    ))
 }
 
 pub(crate) async fn compare_commits(

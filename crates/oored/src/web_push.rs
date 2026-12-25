@@ -5,6 +5,7 @@
 //! Messages are encrypted per RFC 8291 (`aes128gcm`) and signed with the
 //! instance's VAPID key (RFC 8292), which is created on first use.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,18 +14,22 @@ use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use futures_util::{StreamExt, stream};
 use oore_contract::{WebPushConfig, WebPushSubscriptionRequest, WebPushUnsubscribeRequest};
 use ring::rand::SystemRandom;
 use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
 use ring::{aead, agreement, hkdf};
 use serde::Deserialize;
-use sqlx::{Row, SqlitePool};
+use sqlx::{FromRow, Row, SqlitePool};
+use tokio::sync::broadcast::{Receiver, error::RecvError};
+use tokio::task::JoinSet;
 use tracing::{debug, warn};
 use uuid::Uuid;
 
 use crate::AppState;
 use crate::crypto;
 use crate::extractors::AuthUser;
+use crate::scheduler::{BuildStateEvent, Scheduler};
 use crate::util::{
     ApiFailure, ApiResult, bad_gateway, bad_request, log_internal_err,
     map_store_error as store_error, now_unix,
@@ -32,7 +37,19 @@ use crate::util::{
 
 const RECORD_SIZE: u32 = 4096;
 const PUSH_TTL_SECS: u32 = 24 * 60 * 60;
+/// How often finished builds are looked for. A build that succeeds is
+/// announced at once.
 const NOTIFIER_INTERVAL: Duration = Duration::from_secs(30);
+/// Looks for finished builds under way at once, and builds that one of them
+/// announces at once. A build that succeeds while a push service hangs gets a
+/// look of its own.
+const PASSES_AT_ONCE: usize = 4;
+const BUILDS_AT_ONCE: usize = 2;
+/// Messages of one announcement on their way to one push service, such as
+/// Apple's or Google's, and services sent to at once. Each service has its own
+/// places, so that one that hangs holds back none of the others.
+const SENDS_PER_SERVICE: usize = 16;
+const SERVICES_AT_ONCE: usize = 4;
 /// Builds that finished longer ago than this are not announced, so turning
 /// the feature on does not replay history.
 const ANNOUNCE_WINDOW_SECS: i64 = 60 * 60;
@@ -199,6 +216,68 @@ fn audience(endpoint: &str) -> Option<String> {
     Some(url.origin().ascii_serialization())
 }
 
+#[derive(FromRow)]
+struct Subscription {
+    id: String,
+    endpoint: String,
+    p256dh: String,
+    auth: String,
+}
+
+enum Sent {
+    Delivered,
+    /// The browser unsubscribed, or its keys cannot be used.
+    Gone,
+    Failed,
+}
+
+async fn send(
+    client: &reqwest::Client,
+    key: &VapidKey,
+    audience: &str,
+    subscription: &Subscription,
+    payload: &[u8],
+    now: i64,
+) -> anyhow::Result<Sent> {
+    let body = match encrypt(payload, &subscription.p256dh, &subscription.auth) {
+        Ok(body) => body,
+        Err(error) => {
+            warn!(%error, "dropping a web push subscription with unusable keys");
+            return Ok(Sent::Gone);
+        }
+    };
+    let response = client
+        .post(&subscription.endpoint)
+        .header("Authorization", vapid_authorization(key, audience, now)?)
+        .header("Content-Encoding", "aes128gcm")
+        .header("Content-Type", "application/octet-stream")
+        .header("TTL", PUSH_TTL_SECS.to_string())
+        .header("Urgency", "normal")
+        .body(body)
+        .send()
+        .await;
+    Ok(match response {
+        Ok(response) if response.status().is_success() => Sent::Delivered,
+        Ok(response)
+            if matches!(
+                response.status(),
+                reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::GONE
+            ) =>
+        {
+            debug!("web push subscription expired; removing it");
+            Sent::Gone
+        }
+        Ok(response) => {
+            warn!(status = %response.status(), "push service refused a notification");
+            Sent::Failed
+        }
+        Err(error) => {
+            warn!(%error, "failed to reach a push service");
+            Sent::Failed
+        }
+    })
+}
+
 async fn send_to_users(
     pool: &SqlitePool,
     encryption_key: &[u8],
@@ -208,82 +287,67 @@ async fn send_to_users(
     if user_ids.is_empty() {
         return Ok(0);
     }
-    let key = vapid_key(pool, encryption_key).await?;
-    let payload = serde_json::to_vec(message)?;
-    let client = reqwest::Client::builder()
+    let key = &vapid_key(pool, encryption_key).await?;
+    let payload = &*serde_json::to_vec(message)?;
+    let client = &reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
         .build()?;
     let now = now_unix();
-    let mut delivered = 0;
-    for user_id in user_ids {
-        let subscriptions = sqlx::query(
-            "SELECT id, endpoint, p256dh, auth FROM web_push_subscriptions WHERE user_id = ?1",
-        )
-        .bind(user_id)
-        .fetch_all(pool)
-        .await?;
-        for subscription in subscriptions {
-            let id: String = subscription.get("id");
-            let endpoint: String = subscription.get("endpoint");
-            let Some(audience) = audience(&endpoint) else {
-                continue;
-            };
-            let body = match encrypt(
-                &payload,
-                &subscription.get::<String, _>("p256dh"),
-                &subscription.get::<String, _>("auth"),
-            ) {
-                Ok(body) => body,
-                Err(error) => {
-                    warn!(%error, "dropping a web push subscription with unusable keys");
-                    let _ = sqlx::query("DELETE FROM web_push_subscriptions WHERE id = ?1")
-                        .bind(&id)
-                        .execute(pool)
-                        .await;
-                    continue;
-                }
-            };
-            let response = client
-                .post(&endpoint)
-                .header("Authorization", vapid_authorization(&key, &audience, now)?)
-                .header("Content-Encoding", "aes128gcm")
-                .header("Content-Type", "application/octet-stream")
-                .header("TTL", PUSH_TTL_SECS.to_string())
-                .header("Urgency", "normal")
-                .body(body)
-                .send()
-                .await;
-            match response {
-                Ok(response) if response.status().is_success() => {
-                    delivered += 1;
-                    let _ = sqlx::query(
-                        "UPDATE web_push_subscriptions SET last_success_at = ?1 WHERE id = ?2",
-                    )
-                    .bind(now)
+    let subscriptions: Vec<Subscription> = sqlx::query_as(
+        "SELECT id, endpoint, p256dh, auth FROM web_push_subscriptions \
+         WHERE user_id IN (SELECT value FROM json_each(?1))",
+    )
+    .bind(serde_json::to_string(user_ids)?)
+    .fetch_all(pool)
+    .await?;
+    let mut services: HashMap<String, Vec<Subscription>> = HashMap::new();
+    for subscription in subscriptions {
+        if let Some(audience) = audience(&subscription.endpoint) {
+            services.entry(audience).or_default().push(subscription);
+        }
+    }
+
+    // Sends hold no database connection, and the results are written here one
+    // after the other, so a big team never takes the pool from the requests.
+    let mut sends = stream::iter(services)
+        .map(|(audience, subscriptions)| {
+            let audience: Arc<str> = audience.into();
+            stream::iter(subscriptions)
+                .map(move |subscription| {
+                    let audience = Arc::clone(&audience);
+                    async move {
+                        let sent = send(client, key, &audience, &subscription, payload, now).await;
+                        (subscription.id, sent)
+                    }
+                })
+                .buffer_unordered(SENDS_PER_SERVICE)
+        })
+        .flatten_unordered(SERVICES_AT_ONCE);
+    let mut delivered = Vec::new();
+    while let Some((id, sent)) = sends.next().await {
+        match sent {
+            Ok(Sent::Delivered) => delivered.push(id),
+            Ok(Sent::Gone) => {
+                let _ = sqlx::query("DELETE FROM web_push_subscriptions WHERE id = ?1")
                     .bind(&id)
                     .execute(pool)
                     .await;
-                }
-                Ok(response)
-                    if matches!(
-                        response.status(),
-                        reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::GONE
-                    ) =>
-                {
-                    debug!("web push subscription expired; removing it");
-                    let _ = sqlx::query("DELETE FROM web_push_subscriptions WHERE id = ?1")
-                        .bind(&id)
-                        .execute(pool)
-                        .await;
-                }
-                Ok(response) => {
-                    warn!(status = %response.status(), "push service refused a notification");
-                }
-                Err(error) => warn!(%error, "failed to reach a push service"),
             }
+            Ok(Sent::Failed) => {}
+            Err(error) => warn!(%error, "failed to send a notification"),
         }
     }
-    Ok(delivered)
+    if !delivered.is_empty() {
+        let _ = sqlx::query(
+            "UPDATE web_push_subscriptions SET last_success_at = ?1 \
+             WHERE id IN (SELECT value FROM json_each(?2))",
+        )
+        .bind(now)
+        .bind(serde_json::to_string(&delivered)?)
+        .execute(pool)
+        .await;
+    }
+    Ok(delivered.len())
 }
 
 /// Push `message` to every browser these people subscribed, and wait.
@@ -341,55 +405,98 @@ const NEW_BUILDS_SQL: &str = "SELECT b.id, b.project_id, b.build_number, b.versi
 /// Tell subscribed testers about builds that just succeeded with something
 /// to install.
 async fn announce_new_builds(pool: &SqlitePool, encryption_key: &[u8]) -> anyhow::Result<()> {
-    let now = now_unix();
     let rows = sqlx::query(NEW_BUILDS_SQL)
-        .bind(now - ANNOUNCE_WINDOW_SECS)
+        .bind(now_unix() - ANNOUNCE_WINDOW_SECS)
         .fetch_all(pool)
         .await?;
-    for row in rows {
-        let build_id: String = row.get("id");
-        let marked = sqlx::query(
-            "UPDATE builds SET tester_pushed_at = ?1 WHERE id = ?2 AND tester_pushed_at IS NULL",
-        )
-        .bind(now)
-        .bind(&build_id)
-        .execute(pool)
-        .await?
-        .rows_affected();
-        if marked == 0 {
-            continue;
-        }
-        let users = subscribers_for_project(pool, &row.get::<String, _>("project_id")).await?;
-        if users.is_empty() {
-            continue;
-        }
-        let project_name: String = row.get("project_name");
-        let version: Option<String> = row.get("version_name");
-        let branch: Option<String> = row.get("branch");
-        let message = PushMessage {
-            title: format!(
-                "{project_name} {} is ready to test",
-                version.unwrap_or_else(|| format!("#{}", row.get::<i64, _>("build_number")))
-            ),
-            body: branch
-                .map(|branch| format!("Build #{} from {branch}", row.get::<i64, _>("build_number")))
-                .unwrap_or_else(|| format!("Build #{}", row.get::<i64, _>("build_number"))),
-            url: format!("/builds/{build_id}"),
-        };
-        send_to_users(pool, encryption_key, &users, &message).await?;
-    }
+    stream::iter(rows)
+        .for_each_concurrent(BUILDS_AT_ONCE, |row| async move {
+            if let Err(error) = announce_build(pool, encryption_key, &row).await {
+                warn!(%error, "failed to announce a new build to testers");
+            }
+        })
+        .await;
     Ok(())
 }
 
-pub fn start_web_push_notifier(pool: SqlitePool, encryption_key: Vec<u8>) {
+/// Marks the build before anything is sent, so that no tester hears about it
+/// twice: not from another pass, nor after a stop half way.
+async fn announce_build(
+    pool: &SqlitePool,
+    encryption_key: &[u8],
+    row: &sqlx::sqlite::SqliteRow,
+) -> anyhow::Result<()> {
+    let build_id: String = row.get("id");
+    let marked = sqlx::query(
+        "UPDATE builds SET tester_pushed_at = ?1 WHERE id = ?2 AND tester_pushed_at IS NULL",
+    )
+    .bind(now_unix())
+    .bind(&build_id)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    if marked == 0 {
+        return Ok(());
+    }
+    let users = subscribers_for_project(pool, &row.get::<String, _>("project_id")).await?;
+    if users.is_empty() {
+        return Ok(());
+    }
+    let project_name: String = row.get("project_name");
+    let version: Option<String> = row.get("version_name");
+    let branch: Option<String> = row.get("branch");
+    let message = PushMessage {
+        title: format!(
+            "{project_name} {} is ready to test",
+            version.unwrap_or_else(|| format!("#{}", row.get::<i64, _>("build_number")))
+        ),
+        body: branch
+            .map(|branch| format!("Build #{} from {branch}", row.get::<i64, _>("build_number")))
+            .unwrap_or_else(|| format!("Build #{}", row.get::<i64, _>("build_number"))),
+        url: format!("/builds/{build_id}"),
+    };
+    send_to_users(pool, encryption_key, &users, &message).await?;
+    Ok(())
+}
+
+/// Waits until a build succeeds. Its artifacts are ready by then: the runner
+/// uploads them before it reports the build finished.
+async fn build_succeeded(events: &mut Receiver<BuildStateEvent>) {
+    loop {
+        match events.recv().await {
+            Ok(event) if event.to_status != "succeeded" => {}
+            Ok(_) | Err(RecvError::Lagged(_)) => return,
+            Err(RecvError::Closed) => std::future::pending().await,
+        }
+    }
+}
+
+pub fn start_web_push_notifier(pool: SqlitePool, scheduler: &Scheduler, encryption_key: Vec<u8>) {
+    let mut events = scheduler.subscribe_events();
+    let encryption_key: Arc<[u8]> = encryption_key.into();
     tokio::spawn(async move {
+        let mut passes = JoinSet::new();
+        let mut missed = false;
         let mut interval = tokio::time::interval(NOTIFIER_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
-            interval.tick().await;
-            if let Err(error) = announce_new_builds(&pool, &encryption_key).await {
-                warn!(%error, "failed to announce new builds to testers");
+            tokio::select! {
+                _ = interval.tick() => {}
+                () = build_succeeded(&mut events) => {}
+                Some(_) = passes.join_next(), if missed => {}
             }
+            while passes.try_join_next().is_some() {}
+            // Without a free place, look as soon as there is one.
+            missed = passes.len() >= PASSES_AT_ONCE;
+            if missed {
+                continue;
+            }
+            let (pool, encryption_key) = (pool.clone(), Arc::clone(&encryption_key));
+            passes.spawn(async move {
+                if let Err(error) = announce_new_builds(&pool, &encryption_key).await {
+                    warn!(%error, "failed to announce new builds to testers");
+                }
+            });
         }
     });
 }
@@ -715,5 +822,272 @@ mod tests {
         let ids = |from: i64| -> Vec<String> { (from..=52).map(|n| format!("b{n:02}")).collect() };
         assert_eq!(announced(&pool).await, ids(3));
         assert_eq!(announced(&pool).await, ids(1));
+    }
+}
+
+#[cfg(test)]
+mod send_tests {
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    use axum::Router;
+
+    use super::*;
+
+    const KEY: [u8; 32] = [7u8; 32];
+
+    /// A push service that counts what each device gets. It answers a path
+    /// under `/gone` with 410, one under `/busy` with 503, one under `/slow`
+    /// after a while, and one under `/hangs` never.
+    #[derive(Default)]
+    struct Service {
+        got: Mutex<BTreeMap<String, usize>>,
+        open: Mutex<(usize, usize)>,
+        heard: tokio::sync::Notify,
+    }
+
+    impl Service {
+        async fn start() -> (Arc<Self>, String) {
+            let service = Arc::new(Self::default());
+            let app = Router::new()
+                .fallback(answer)
+                .with_state(Arc::clone(&service));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            (service, base)
+        }
+
+        fn got(&self) -> BTreeMap<String, usize> {
+            self.got.lock().unwrap().clone()
+        }
+
+        /// Waits until `devices` of them got a message.
+        async fn reached(&self, devices: usize) {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while self.got.lock().unwrap().len() < devices {
+                    self.heard.notified().await;
+                }
+            })
+            .await
+            .expect("the messages did not arrive");
+        }
+    }
+
+    async fn answer(State(service): State<Arc<Service>>, uri: axum::http::Uri) -> StatusCode {
+        *service
+            .got
+            .lock()
+            .unwrap()
+            .entry(uri.path().to_string())
+            .or_default() += 1;
+        {
+            let mut open = service.open.lock().unwrap();
+            open.0 += 1;
+            open.1 = open.1.max(open.0);
+        }
+        service.heard.notify_one();
+        if uri.path().starts_with("/hangs") {
+            std::future::pending::<()>().await;
+        }
+        let slow = uri.path().starts_with("/slow");
+        tokio::time::sleep(Duration::from_millis(if slow { 200 } else { 5 })).await;
+        service.open.lock().unwrap().0 -= 1;
+        match uri.path() {
+            path if path.starts_with("/gone") => StatusCode::GONE,
+            path if path.starts_with("/busy") => StatusCode::SERVICE_UNAVAILABLE,
+            _ => StatusCode::CREATED,
+        }
+    }
+
+    /// `u1` owns the instance, `u2` is a developer outside the project.
+    async fn pool() -> SqlitePool {
+        crate::store::test_db::pool_with_sql(&[
+            "INSERT INTO users (id, email, oidc_subject, role, created_at, updated_at) VALUES \
+             ('u1', 'lead@example.com', 'sub1', 'owner', 0, 0), \
+             ('u2', 'dev@example.com', 'sub2', 'developer', 0, 0)",
+            "INSERT INTO projects (id, name, created_by, created_at, updated_at) \
+             VALUES ('p1', 'Kite', 'u1', 0, 0)",
+            "INSERT INTO pipelines (id, project_id, name, created_at, updated_at) \
+             VALUES ('pl1', 'p1', 'Android', 0, 0)",
+        ])
+        .await
+    }
+
+    async fn device(pool: &SqlitePool, user: &str, endpoint: String) {
+        let private =
+            agreement::EphemeralPrivateKey::generate(&agreement::ECDH_P256, &SystemRandom::new())
+                .unwrap();
+        let public = private.compute_public_key().unwrap();
+        sqlx::query(
+            "INSERT INTO web_push_subscriptions (id, user_id, endpoint, p256dh, auth, created_at) \
+             VALUES (?1, ?2, ?1, ?3, ?4, 0)",
+        )
+        .bind(endpoint)
+        .bind(user)
+        .bind(URL_SAFE_NO_PAD.encode(public.as_ref()))
+        .bind(URL_SAFE_NO_PAD.encode([1u8; 16]))
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn new_build(pool: &SqlitePool, id: &str) {
+        sqlx::query(
+            "INSERT INTO builds (id, project_id, pipeline_id, build_number, status, trigger_type, \
+                 config_snapshot, queued_at, finished_at, created_at, updated_at) \
+             VALUES (?1, 'p1', 'pl1', (SELECT COUNT(*) + 1 FROM builds), 'succeeded', 'manual', \
+                 '{}', 0, ?2, 0, 0)",
+        )
+        .bind(id)
+        .bind(now_unix())
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO artifacts (id, build_id, name, artifact_type, file_path, created_at, state) \
+             VALUES ('art-' || ?1, ?1, 'app', 'apk', 'k', 0, 'available')",
+        )
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    /// The paths of the devices that still are subscribed, and of those a
+    /// message was delivered to.
+    async fn subscribed(pool: &SqlitePool, base: &str) -> (Vec<String>, Vec<String>) {
+        let rows: Vec<(String, Option<i64>)> =
+            sqlx::query_as("SELECT id, last_success_at FROM web_push_subscriptions ORDER BY id")
+                .fetch_all(pool)
+                .await
+                .unwrap();
+        let paths = |rows: Vec<&(String, Option<i64>)>| {
+            let path = |(id, _): &(String, _)| id.strip_prefix(base).unwrap().to_string();
+            rows.into_iter().map(path).collect::<Vec<_>>()
+        };
+        (
+            paths(rows.iter().collect()),
+            paths(rows.iter().filter(|(_, at)| at.is_some()).collect()),
+        )
+    }
+
+    #[tokio::test]
+    async fn two_passes_at_once_tell_every_device_once_and_a_few_at_a_time() {
+        let (service, base) = Service::start().await;
+        let pool = pool().await;
+        for n in 0..50 {
+            device(&pool, "u1", format!("{base}/ok/{n}")).await;
+        }
+        device(&pool, "u2", format!("{base}/outsider")).await;
+        new_build(&pool, "b1").await;
+        let (one, two) = tokio::join!(
+            announce_new_builds(&pool, &KEY),
+            announce_new_builds(&pool, &KEY)
+        );
+        one.unwrap();
+        two.unwrap();
+        announce_new_builds(&pool, &KEY).await.unwrap();
+
+        let got = service.got();
+        assert_eq!(got.len(), 50);
+        assert!(got.values().all(|&times| times == 1), "{got:?}");
+        assert!(!got.contains_key("/outsider"));
+        assert!(service.open.lock().unwrap().1 <= SENDS_PER_SERVICE);
+    }
+
+    #[tokio::test]
+    async fn gone_devices_are_removed_and_a_refused_message_is_not_sent_again() {
+        let (service, base) = Service::start().await;
+        let pool = pool().await;
+        for path in ["/busy/1", "/gone/1", "/ok/1"] {
+            device(&pool, "u1", format!("{base}{path}")).await;
+        }
+        device(&pool, "u1", format!("{base}/unusable-keys")).await;
+        sqlx::query("UPDATE web_push_subscriptions SET p256dh = 'AAAA' WHERE id LIKE '%unusable%'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        new_build(&pool, "b1").await;
+        announce_new_builds(&pool, &KEY).await.unwrap();
+        announce_new_builds(&pool, &KEY).await.unwrap();
+
+        let (left, delivered) = subscribed(&pool, &base).await;
+        assert_eq!(left, ["/busy/1", "/ok/1"]);
+        assert_eq!(delivered, ["/ok/1"]);
+        assert_eq!(service.got().into_values().collect::<Vec<_>>(), [1, 1, 1]);
+    }
+
+    #[tokio::test]
+    async fn a_service_that_hangs_holds_back_neither_the_others_nor_a_stop() {
+        let (hanging, hanging_base) = Service::start().await;
+        let (service, base) = Service::start().await;
+        let pool = pool().await;
+        for n in 0..40 {
+            device(&pool, "u1", format!("{hanging_base}/hangs/{n}")).await;
+            device(&pool, "u1", format!("{base}/ok/{n}")).await;
+        }
+        new_build(&pool, "b1").await;
+        // Stopped half way: the working service was served, the other was not.
+        tokio::select! {
+            _ = announce_new_builds(&pool, &KEY) => panic!("the hanging service answered"),
+            () = async { tokio::join!(service.reached(40), hanging.reached(16)); } => {}
+        }
+        let before = (hanging.got(), service.got());
+        assert_eq!(before.0.len(), SENDS_PER_SERVICE);
+        // What starts after the stop tells no one a second time.
+        announce_new_builds(&pool, &KEY).await.unwrap();
+        assert_eq!((hanging.got(), service.got()), before);
+        assert!(before.1.values().all(|&times| times == 1));
+    }
+
+    #[tokio::test]
+    async fn a_build_that_succeeds_is_announced_without_waiting_for_the_next_look() {
+        let (service, base) = Service::start().await;
+        let pool = pool().await;
+        device(&pool, "u1", format!("{base}/ok/1")).await;
+        // Its first message is still open when the second build succeeds.
+        device(&pool, "u1", format!("{base}/hangs/1")).await;
+        new_build(&pool, "first").await;
+        let scheduler = Scheduler::new(16);
+        start_web_push_notifier(pool.clone(), &scheduler, KEY.to_vec());
+        // The first look is at start; the next is half a minute later, after
+        // `reached` gives up.
+        service.reached(2).await;
+        device(&pool, "u1", format!("{base}/ok/2")).await;
+        new_build(&pool, "second").await;
+        for status in ["failed", "succeeded"] {
+            scheduler.publish_event(BuildStateEvent {
+                build_id: "second".to_string(),
+                to_status: status.to_string(),
+                timestamp: now_unix(),
+            });
+        }
+        service.reached(3).await;
+    }
+
+    #[tokio::test]
+    async fn a_burst_of_builds_waits_for_a_free_place_not_for_the_next_look() {
+        let (service, base) = Service::start().await;
+        let pool = pool().await;
+        device(&pool, "u1", format!("{base}/slow/1")).await;
+        let scheduler = Scheduler::new(16);
+        start_web_push_notifier(pool.clone(), &scheduler, KEY.to_vec());
+        for build in 0..3 * PASSES_AT_ONCE {
+            new_build(&pool, &format!("b{build}")).await;
+            scheduler.publish_event(BuildStateEvent {
+                build_id: format!("b{build}"),
+                to_status: "succeeded".to_string(),
+                timestamp: now_unix(),
+            });
+            tokio::task::yield_now().await;
+        }
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while service.got().values().sum::<usize>() < 3 * PASSES_AT_ONCE {
+                service.heard.notified().await;
+            }
+        })
+        .await
+        .expect("some builds waited for the next look");
     }
 }
