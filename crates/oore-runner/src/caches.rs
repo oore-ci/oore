@@ -186,6 +186,9 @@ const CACHE_DIRS: [CacheDirSpec; 7] = [
     },
 ];
 
+/// The Gradle property that turns on its build cache.
+const GRADLE_CACHING: &str = "org.gradle.caching";
+
 /// The lockfiles that key each dependency cache.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LockKind {
@@ -265,6 +268,8 @@ pub(crate) struct CacheObservation {
     pub_packages: Vec<(String, String)>,
     /// Lines for the build log, one per cache.
     pub lines: Vec<String>,
+    /// Whether the build should turn on Gradle's build cache.
+    pub gradle_build_cache: bool,
     /// Whether the host's DerivedData has this project. Only logged for host
     /// builds: a VM build restores its own copy.
     pub derived_data_line: Option<String>,
@@ -560,6 +565,12 @@ impl RunnerCaches {
                 }
             }
             observation.keys.push((kind, key));
+            if kind == LockKind::Gradle && !sets_gradle_caching(&gradle, &files) {
+                observation.gradle_build_cache = true;
+                observation.lines.push(format!(
+                    "  gradle: reusing compiled code of earlier builds ({GRADLE_CACHING}=false in gradle.properties turns this off)"
+                ));
+            }
         }
 
         let derived_data_hit = self
@@ -906,6 +917,53 @@ fn find_lockfiles(workspace: &Path) -> Vec<(String, PathBuf)> {
     }
     found.sort();
     found
+}
+
+/// Whether the Gradle home or one of the project's builds has its own say on
+/// Gradle's build cache.
+fn sets_gradle_caching(gradle_home: &Path, files: &[&(String, PathBuf)]) -> bool {
+    let builds = files.iter().filter_map(|(relative, path)| {
+        // `gradle/wrapper/gradle-wrapper.properties` and
+        // `gradle/libs.versions.toml` sit below the build's folder.
+        let above = match file_name_of(relative) {
+            "gradle-wrapper.properties" => 3,
+            "libs.versions.toml" => 2,
+            _ => 1,
+        };
+        path.ancestors().nth(above)
+    });
+    builds.chain([gradle_home]).any(|dir| {
+        fs::read_to_string(dir.join("gradle.properties")).is_ok_and(|content| {
+            content
+                .lines()
+                .any(|line| line.trim_start().starts_with(GRADLE_CACHING))
+        })
+    })
+}
+
+/// Turns on Gradle's build cache in a build's environment, unless `GRADLE_OPTS`
+/// has its own say. Every build starts from a fresh checkout, so without it
+/// Gradle compiles everything again. It is passed as a system property, which
+/// reaches only this build and leaves its files alone.
+pub(crate) fn add_gradle_build_cache(env: &mut Vec<(String, String)>, inherited: Option<String>) {
+    let current = env
+        .iter_mut()
+        .rev()
+        .find_map(|(key, value)| (key == "GRADLE_OPTS").then_some(value));
+    let options = match &current {
+        Some(value) => value.as_str(),
+        None => inherited.as_deref().unwrap_or_default(),
+    };
+    if options.contains(GRADLE_CACHING) {
+        return;
+    }
+    let options = format!("{options} -D{GRADLE_CACHING}=true")
+        .trim_start()
+        .to_string();
+    match current {
+        Some(value) => *value = options,
+        None => env.push(("GRADLE_OPTS".to_string(), options)),
+    }
 }
 
 fn lockfile_key(files: &[&(String, PathBuf)]) -> String {
@@ -1271,6 +1329,71 @@ mod tests {
                 .any(|line| line.starts_with("  gradle: hit"))
         );
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn gradle_reuses_outputs_unless_the_app_or_the_host_decides() {
+        let dir = temp_dir("gradle-cache");
+        let caches = caches(&dir, GIB);
+        let workspace = dir.join("workspace");
+        let turned_on = || {
+            caches
+                .observe(CacheScope::HOST, &workspace)
+                .gradle_build_cache
+        };
+        write(&workspace.join("pubspec.lock"), b"packages:\n");
+        assert!(!turned_on(), "no Gradle build");
+
+        let wrapper = workspace.join("app/android/gradle/wrapper/gradle-wrapper.properties");
+        write(&wrapper, b"distributionUrl=gradle-9.5.0-all.zip\n");
+        let properties = workspace.join("app/android/gradle.properties");
+        write(&properties, b"# org.gradle.caching=false\n");
+        assert!(turned_on());
+        for value in ["org.gradle.caching=false", "  org.gradle.caching = true"] {
+            write(&properties, format!("a=b\n{value}\n").as_bytes());
+            assert!(!turned_on(), "{value}");
+        }
+
+        // Also when only its settings file or its version catalog is found.
+        fs::remove_file(&wrapper).unwrap();
+        for file in ["settings.gradle.kts", "gradle/libs.versions.toml"] {
+            let file = workspace.join("app/android").join(file);
+            write(&file, b"");
+            assert!(!turned_on(), "{}", file.display());
+            fs::remove_file(&properties).unwrap();
+            assert!(turned_on(), "{}", file.display());
+            write(&properties, b"org.gradle.caching=false\n");
+            fs::remove_file(&file).unwrap();
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_gradle_build_cache_joins_the_options_a_build_already_has() {
+        let env = |pairs: &[(&str, &str)], inherited: Option<&str>| {
+            let mut env: Vec<_> = pairs
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect();
+            add_gradle_build_cache(&mut env, inherited.map(String::from));
+            env.into_iter()
+                .collect::<BTreeMap<_, _>>()
+                .remove("GRADLE_OPTS")
+        };
+        let on = "-Dorg.gradle.caching=true";
+        assert_eq!(env(&[], None).as_deref(), Some(on));
+        assert_eq!(
+            env(&[], Some("-Xmx1g")).unwrap(),
+            format!("-Xmx1g {on}"),
+            "the runner's own"
+        );
+        assert_eq!(
+            env(&[("GRADLE_OPTS", "-Xmx2g")], Some("-Xmx1g")).unwrap(),
+            format!("-Xmx2g {on}")
+        );
+        let off = "-Dorg.gradle.caching=false";
+        assert_eq!(env(&[("GRADLE_OPTS", off)], None).unwrap(), off);
+        assert_eq!(env(&[], Some(off)), None, "still inherited");
     }
 
     #[test]

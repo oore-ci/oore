@@ -5563,6 +5563,7 @@ async fn execute_build_steps(
         ("BUILD_NUMBER".to_string(), job.build_number.to_string()),
         ("OORE_VERSION_CODE".to_string(), version_code.to_string()),
     ];
+    let mut gradle_build_cache = false;
     if let Some(caches) = caches {
         let observation = caches.observe(
             match execution_plan.isolation {
@@ -5574,6 +5575,7 @@ async fn execute_build_steps(
         for line in &observation.lines {
             rjob.stdout(log_seq, line).await;
         }
+        gradle_build_cache = observation.gradle_build_cache;
         *cache_observation = Some(observation);
         // Before pipeline env, so a pipeline can still point a tool elsewhere.
         step_env.extend(caches.step_env());
@@ -5599,6 +5601,14 @@ async fn execute_build_steps(
     }
     if execution_plan.env.iter().all(|pair| pair.key != "CI") {
         step_env.push(("CI".to_string(), "true".to_string()));
+    }
+    if gradle_build_cache {
+        // A host build's steps also get the runner's own environment.
+        let inherited = match execution_plan.isolation {
+            BuildIsolation::Host => std::env::var("GRADLE_OPTS").ok(),
+            BuildIsolation::Vm => None,
+        };
+        caches::add_gradle_build_cache(&mut step_env, inherited);
     }
 
     if let (Some(source), Some(variant), Some(_)) =
