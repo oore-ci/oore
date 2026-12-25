@@ -430,6 +430,9 @@ pub(crate) async fn transition_build_with_results(
     tx.commit()
         .await
         .map_err(store_error("Failed to update build"))?;
+    if target_status.is_terminal() || target_status == BuildStatus::Queued {
+        crate::runners::wake_held_claims();
+    }
 
     Ok(row_to_build(&updated_row))
 }
@@ -642,6 +645,8 @@ async fn record_initial_event_and_notify(
     if approval_required {
         announce_pending_approval(pool, encryption_key, build_id, actor_user_id).await;
     }
+    // Only now, so the build's first event comes before the claim's.
+    crate::runners::wake_held_claims();
     Ok(())
 }
 
@@ -2451,6 +2456,7 @@ pub(crate) async fn record_build_approval(
     tx.commit()
         .await
         .map_err(map_store_error("Failed to record approval"))?;
+    crate::runners::wake_held_claims();
     Ok((to_status, event_reason))
 }
 
