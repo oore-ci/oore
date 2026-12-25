@@ -568,12 +568,8 @@ mod tests {
                 ),
             )
             .with_state(received.clone());
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let hook = format!(
-            "http://localhost:{}/hook",
-            listener.local_addr().unwrap().port()
-        );
-        tokio::spawn(async move { axum::serve(listener, capture).await.unwrap() });
+        let port = crate::store::test_db::serve(capture).await;
+        let hook = format!("http://localhost:{port}/hook");
 
         let storage_dir = dir.path().join("artifacts");
         for (statement, binds) in [

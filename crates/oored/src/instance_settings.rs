@@ -790,7 +790,7 @@ async fn require_owner_loopback_if_local(
     Ok(runtime_mode)
 }
 
-fn update_optional_secret(
+pub(crate) fn update_optional_secret(
     requested: Option<String>,
     existing: Option<String>,
     max_len: usize,

@@ -72,10 +72,7 @@ async fn build_payload(event_type: &str, to_status: &str) -> Value {
     .unwrap();
     let event = BuildStateEvent {
         build_id: "b1".to_string(),
-        from_status: None,
         to_status: to_status.to_string(),
-        actor: None,
-        reason: None,
         timestamp: 0,
     };
     build_notification(&pool, &event, event_type)

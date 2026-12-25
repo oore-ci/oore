@@ -781,10 +781,7 @@ pub(crate) async fn release_runner_builds_except(
                 if target == BuildStatus::Failed {
                     scheduler.publish_event(crate::scheduler::BuildStateEvent {
                         build_id: build_id.clone(),
-                        from_status: Some(from_status),
                         to_status: target.to_string(),
-                        actor: Some("system".to_string()),
-                        reason: Some(reason.to_string()),
                         timestamp: now_unix(),
                     });
                     failed.push(build_id);
@@ -1088,10 +1085,7 @@ pub async fn update_job_status(
             .scheduler
             .publish_event(crate::scheduler::BuildStateEvent {
                 build_id: job_id.clone(),
-                from_status: None,
                 to_status: target_status.to_string(),
-                actor: Some(actor_str.clone()),
-                reason: Some(reason.to_string()),
                 timestamp: crate::util::now_unix(),
             });
     }
