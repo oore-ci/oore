@@ -146,14 +146,8 @@ async fn notification_http_client(url: &url::Url) -> anyhow::Result<reqwest::Cli
         .map_err(|_| anyhow::anyhow!("failed to initialize notification HTTP client"))
 }
 
-/// The channel event a release event sends, if any.
-#[cfg(test)]
-pub(crate) fn release_event_type_name(kind: ReleaseEventKind) -> Option<&'static str> {
-    release_event_type(kind)
-}
-
 /// Release kinds that notify, mapped to their event filter names.
-fn release_event_type(kind: ReleaseEventKind) -> Option<&'static str> {
+pub(crate) fn release_event_type(kind: ReleaseEventKind) -> Option<&'static str> {
     match kind {
         ReleaseEventKind::Uploaded => Some("release_uploaded"),
         ReleaseEventKind::Blocked => Some("release_blocked"),
@@ -270,7 +264,6 @@ pub fn start_notification_dispatcher(
         }
     });
 
-    // Runner event dispatcher
     let runner_pool = pool.clone();
     let runner_key = encryption_key.clone();
     let mut runner_rx = scheduler.subscribe_runner_events();
@@ -374,10 +367,7 @@ pub async fn dispatch_build_approval_needed(
 ) -> anyhow::Result<()> {
     let event = BuildStateEvent {
         build_id: build_id.to_string(),
-        from_status: None,
         to_status: APPROVAL_NEEDED_STATUS.to_string(),
-        actor: None,
-        reason: None,
         timestamp: now_unix(),
     };
     let Some(notification) = build_notification(pool, &event, "build_approval_needed").await?
@@ -460,10 +450,7 @@ pub async fn dispatch_build_feedback(
     };
     let event = BuildStateEvent {
         build_id: feedback.build_id.clone(),
-        from_status: None,
         to_status: status,
-        actor: None,
-        reason: None,
         timestamp: feedback.created_at,
     };
     let Some(mut notification) = build_notification(pool, &event, QA_FEEDBACK_EVENT).await? else {
@@ -993,10 +980,7 @@ pub(crate) async fn notify_due_builds(pool: &SqlitePool) -> anyhow::Result<Vec<S
             .is_some_and(|notified| TERMINAL_STATUSES.contains(&notified));
         let event = BuildStateEvent {
             build_id: build_id.clone(),
-            from_status: None,
             to_status: status.clone(),
-            actor: None,
-            reason: None,
             timestamp: row.get("finished_at"),
         };
         let notification = if already_finished {
@@ -1368,10 +1352,7 @@ async fn send(
     link: Option<&str>,
 ) -> anyhow::Result<()> {
     let channel_id: String = channel_row.get("id");
-    let channel_type = channel_row
-        .get::<String, _>("channel_type")
-        .parse::<NotificationChannelType>()
-        .unwrap_or(NotificationChannelType::Webhook);
+    let channel_type = crate::notification_channels::channel_type(channel_row);
     let payload = &notification.payload;
     match channel_type {
         NotificationChannelType::Email => {
@@ -1476,7 +1457,6 @@ fn notification_link(public_url: Option<&str>, notification: &Notification) -> O
         .map(|build_id| format!("{base}/builds/{build_id}{tab}"))
 }
 
-/// Build the JSON notification payload for a runner state event.
 fn runner_notification_payload(event: &RunnerStateEvent) -> serde_json::Value {
     serde_json::json!({
         "event": format!("runner.{}", event.to_status),
@@ -1490,7 +1470,6 @@ fn runner_notification_payload(event: &RunnerStateEvent) -> serde_json::Value {
     })
 }
 
-/// Build the JSON notification payload for a release event.
 fn release_notification_payload(
     event: &ReleaseEvent,
     event_type: &str,
@@ -1517,13 +1496,8 @@ fn release_notification_payload(
     })
 }
 
-/// Build a Mattermost/Slack-compatible message for a runner event.
 fn runner_mattermost_payload(payload: &serde_json::Value) -> serde_json::Value {
-    serde_json::json!({
-        "text": runner_summary(payload, "**"),
-        "username": "Oore",
-        "icon_url": "https://static.oore.build/logo-avatar-192.png",
-    })
+    mattermost_envelope(runner_summary(payload, "**"))
 }
 
 fn runner_summary(payload: &serde_json::Value, bold: &str) -> String {
@@ -1534,7 +1508,6 @@ fn runner_summary(payload: &serde_json::Value, bold: &str) -> String {
     format!(":warning: Runner {bold}{runner_name}{bold} went offline (was {from_status})")
 }
 
-/// Build the JSON notification payload from a build row.
 fn build_notification_payload(
     row: &sqlx::sqlite::SqliteRow,
     event: &BuildStateEvent,
@@ -1631,11 +1604,7 @@ fn build_mattermost_payload(payload: &serde_json::Value) -> serde_json::Value {
         text.push_str(&format!("\nRelease: {release}"));
     }
 
-    serde_json::json!({
-        "text": text,
-        "username": "Oore",
-        "icon_url": "https://static.oore.build/logo-avatar-192.png",
-    })
+    mattermost_envelope(text)
 }
 
 /// " 2.4.0 (142)", from a release's or promotion's version fields.
@@ -1718,14 +1687,8 @@ fn release_mattermost_payload(payload: &serde_json::Value) -> serde_json::Value 
     if let Some(url) = payload["release"]["console_url"].as_str() {
         text.push_str(&format!("\n[Open in the store console]({url})"));
     }
-    serde_json::json!({
-        "text": text,
-        "username": "Oore",
-        "icon_url": "https://static.oore.build/logo-avatar-192.png",
-    })
+    mattermost_envelope(text)
 }
-
-// ── Tester feedback ──────────────────────────────────────────────
 
 fn truncate_chars(value: &str, max_chars: usize) -> String {
     if value.chars().count() <= max_chars {
@@ -1848,8 +1811,6 @@ fn feedback_email_html(payload: &serde_json::Value, link: Option<&str>) -> (Stri
     );
     (subject, html)
 }
-
-// ── Slack ────────────────────────────────────────────────────────
 
 /// Escape text for Slack mrkdwn so names cannot inject links or mentions.
 fn slack_escape(value: &str) -> String {
@@ -2327,7 +2288,6 @@ pub async fn send_slack_test(
     send_raw_http_payload(url, None, NotificationChannelType::Slack, &body).await
 }
 
-/// Generate a test notification payload.
 pub fn test_payload() -> serde_json::Value {
     serde_json::json!({
         "event": "build.test",
@@ -2349,7 +2309,7 @@ pub fn test_payload() -> serde_json::Value {
     })
 }
 
-/// Send a notification to a single channel (used by both dispatch and test endpoint).
+/// Send a notification to a single channel for the test endpoint.
 pub async fn send_notification(
     url: &str,
     secret: Option<&str>,
@@ -2357,14 +2317,12 @@ pub async fn send_notification(
     payload: &serde_json::Value,
 ) -> anyhow::Result<()> {
     let body = match channel_type {
-        NotificationChannelType::Webhook | NotificationChannelType::Email => payload.clone(),
         NotificationChannelType::Mattermost => build_mattermost_payload(payload),
-        NotificationChannelType::Slack => slack_message("build", payload, None, None),
+        _ => payload.clone(),
     };
     send_raw_http_payload(url, secret, channel_type, &body).await
 }
 
-/// Dispatch an HTTP-based notification (webhook/mattermost) from within a dispatch loop.
 async fn dispatch_http(
     channel_row: &sqlx::sqlite::SqliteRow,
     encryption_key: &[u8],
@@ -2372,38 +2330,15 @@ async fn dispatch_http(
     channel_type: NotificationChannelType,
     payload: &serde_json::Value,
 ) -> anyhow::Result<()> {
-    let encrypted_url: Option<String> = channel_row.get("encrypted_url");
-    let encrypted_secret: Option<String> = channel_row.get("encrypted_secret");
-
-    let url = match encrypted_url
-        .as_deref()
-        .map(|eu| crypto::decrypt(eu, encryption_key))
-        .transpose()
-    {
-        Ok(Some(u)) => u,
-        Ok(None) => {
-            anyhow::bail!("channel {channel_id} has no URL configured");
-        }
-        Err(e) => {
-            anyhow::bail!("failed to decrypt channel {channel_id} URL: {e}");
-        }
-    };
-
-    let secret = match encrypted_secret
-        .as_deref()
-        .map(|es| crypto::decrypt(es, encryption_key))
-        .transpose()
-    {
-        Ok(s) => s,
-        Err(e) => {
-            anyhow::bail!("failed to decrypt channel {channel_id} HMAC secret: {e}");
-        }
-    };
+    let url = decrypt_channel_field(channel_row, "encrypted_url", encryption_key)
+        .map_err(|e| anyhow::anyhow!("failed to decrypt channel {channel_id} URL: {e}"))?
+        .ok_or_else(|| anyhow::anyhow!("channel {channel_id} has no URL configured"))?;
+    let secret = decrypt_channel_field(channel_row, "encrypted_secret", encryption_key)
+        .map_err(|e| anyhow::anyhow!("failed to decrypt channel {channel_id} HMAC secret: {e}"))?;
 
     send_raw_http_payload(&url, secret.as_deref(), channel_type, payload).await
 }
 
-/// Dispatch an email notification from within a dispatch loop.
 async fn dispatch_email<F>(
     channel_row: &sqlx::sqlite::SqliteRow,
     encryption_key: &[u8],
@@ -2414,20 +2349,9 @@ async fn dispatch_email<F>(
 where
     F: FnOnce() -> (String, String),
 {
-    let encrypted_config: Option<String> = channel_row.get("encrypted_config");
-    let config_json = match encrypted_config
-        .as_deref()
-        .map(|ec| crypto::decrypt(ec, encryption_key))
-        .transpose()
-    {
-        Ok(Some(j)) => j,
-        Ok(None) => {
-            anyhow::bail!("email channel {channel_id} has no SMTP config");
-        }
-        Err(e) => {
-            anyhow::bail!("failed to decrypt email channel {channel_id} config: {e}");
-        }
-    };
+    let config_json = decrypt_channel_field(channel_row, "encrypted_config", encryption_key)
+        .map_err(|e| anyhow::anyhow!("failed to decrypt email channel {channel_id} config: {e}"))?
+        .ok_or_else(|| anyhow::anyhow!("email channel {channel_id} has no SMTP config"))?;
 
     let mut smtp_config: SmtpConfig = serde_json::from_str(&config_json)?;
     if !recipients.is_empty() {
@@ -2459,7 +2383,6 @@ async fn send_raw_http_payload(
         .header("Content-Type", "application/json")
         .header("User-Agent", "oore-ci/1.0");
 
-    // Add HMAC signature for webhook channels
     if channel_type == NotificationChannelType::Webhook
         && let Some(secret) = secret
     {
@@ -2532,10 +2455,8 @@ async fn bounded_notification_error_body(mut response: reqwest::Response) -> Str
     String::from_utf8_lossy_owned(body)
 }
 
-// ── Email notification functions ─────────────────────────────────
-
-/// Send an email notification via SMTP.
-async fn send_email_notification(
+/// Send one email with an SMTP configuration; personal email uses this too.
+pub(crate) async fn send_email_notification(
     config: &SmtpConfig,
     subject: &str,
     html_body: &str,
@@ -2633,15 +2554,6 @@ impl std::fmt::Display for EmailFailure {
 
 impl std::error::Error for EmailFailure {}
 
-/// Send one email with an SMTP configuration; personal email uses this.
-pub(crate) async fn send_email(
-    config: &SmtpConfig,
-    subject: &str,
-    html_body: &str,
-) -> anyhow::Result<()> {
-    send_email_notification(config, subject, html_body).await
-}
-
 /// Queue personal email for the people a build or release event concerns.
 async fn queue_personal(
     conn: &mut sqlx::SqliteConnection,
@@ -2652,45 +2564,28 @@ async fn queue_personal(
         return Ok(());
     };
     let payload = &notification.payload;
-    match notification.category.as_str() {
-        "build" if notification.event_type == "build_approval_needed" => {
-            let (subject, html) = build_email_html(payload);
-            crate::personal::queue_for_audience(
-                conn,
-                Audience::Approvers { project_id },
-                &subject,
-                &html,
-            )
-            .await?;
-        }
+    let (audience, (subject, html)) = match notification.category.as_str() {
+        "build" if notification.event_type == "build_approval_needed" => (
+            Audience::Approvers { project_id },
+            build_email_html(payload),
+        ),
         "build" => {
             let Some(email) = notification.actor_email.as_deref() else {
                 return Ok(());
             };
-            let (subject, html) = build_email_html(payload);
-            crate::personal::queue_for_audience(
-                conn,
-                Audience::BuildOwner {
-                    email,
-                    status: &notification.event_type,
-                },
-                &subject,
-                &html,
+            let status = &notification.event_type;
+            (
+                Audience::BuildOwner { email, status },
+                build_email_html(payload),
             )
-            .await?;
         }
-        "release" => {
-            let (subject, html) = release_email_html(payload);
-            crate::personal::queue_for_audience(
-                conn,
-                Audience::Followers { project_id },
-                &subject,
-                &html,
-            )
-            .await?;
-        }
-        _ => {}
-    }
+        "release" => (
+            Audience::Followers { project_id },
+            release_email_html(payload),
+        ),
+        _ => return Ok(()),
+    };
+    crate::personal::queue_for_audience(conn, audience, &subject, &html).await?;
     Ok(())
 }
 
@@ -2712,16 +2607,14 @@ fn test_email_html() -> String {
 }
 
 fn build_email_html(payload: &serde_json::Value) -> (String, String) {
-    let project_name = html_escape(
-        payload["project_name"]
-            .as_str()
-            .unwrap_or("Unknown Project"),
-    );
-    let pipeline_name = html_escape(
-        payload["pipeline_name"]
-            .as_str()
-            .unwrap_or("Unknown Pipeline"),
-    );
+    let project_name_raw = payload["project_name"]
+        .as_str()
+        .unwrap_or("Unknown Project");
+    let pipeline_name_raw = payload["pipeline_name"]
+        .as_str()
+        .unwrap_or("Unknown Pipeline");
+    let project_name = html_escape(project_name_raw);
+    let pipeline_name = html_escape(pipeline_name_raw);
     let build_number = payload["build"]["build_number"].as_i64().unwrap_or(0);
     let status_raw = payload["build"]["status"].as_str().unwrap_or("unknown");
     let branch = html_escape(payload["build"]["branch"].as_str().unwrap_or("—"));
@@ -2744,12 +2637,6 @@ fn build_email_html(payload: &serde_json::Value) -> (String, String) {
     <tr><td style="padding: 8px 0; color: #6b7280;">Release</td><td style="padding: 8px 0;">{release}</td></tr>"#
         )
     });
-    let project_name_raw = payload["project_name"]
-        .as_str()
-        .unwrap_or("Unknown Project");
-    let pipeline_name_raw = payload["pipeline_name"]
-        .as_str()
-        .unwrap_or("Unknown Pipeline");
 
     let subject = format!(
         "{} {} / {} — Build #{} {}",
@@ -3240,36 +3127,23 @@ mod tests {
                 ),
             )
             .with_state(received.clone());
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let port = crate::store::test_db::serve(app).await;
         (format!("http://localhost:{port}"), received)
     }
 
     #[tokio::test]
     async fn release_event_reaches_global_and_matching_project_channels_only() {
-        let pool = crate::store::test_db::pool().await;
         let key = vec![7u8; 32];
+        let pool = channel_pool(&[], &key).await;
         let (base, received) = capture_server().await;
 
         sqlx::query(
-            "INSERT INTO users (id, email, oidc_subject, created_at, updated_at) \
-             VALUES ('u1', 'dev@example.com', 'sub', 0, 0)",
+            "INSERT INTO projects (id, name, created_by, created_at, updated_at) \
+             VALUES ('p2', 'Coin', 'u1', 0, 0)",
         )
         .execute(&pool)
         .await
         .unwrap();
-        for (id, name) in [("p1", "Kite"), ("p2", "Coin")] {
-            sqlx::query(
-                "INSERT INTO projects (id, name, created_by, created_at, updated_at) \
-                 VALUES (?1, ?2, 'u1', 0, 0)",
-            )
-            .bind(id)
-            .bind(name)
-            .execute(&pool)
-            .await
-            .unwrap();
-        }
         for (id, channel_type, project_id, filter) in [
             ("global", "webhook", None, None),
             ("kite", "slack", Some("p1"), Some(r#"["rollout_halted"]"#)),
@@ -3457,9 +3331,7 @@ mod tests {
                 ),
             )
             .with_state(calls.clone());
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let port = crate::store::test_db::serve(app).await;
         let key = vec![7u8; 32];
         let pool = channel_pool(&[("hook", format!("http://localhost:{port}/hook"))], &key).await;
 
@@ -3643,9 +3515,7 @@ mod tests {
             )
             .route("/fast", axum::routing::post(|| async { "ok" }))
             .with_state(released);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let port = crate::store::test_db::serve(app).await;
         let key = vec![7u8; 32];
         let base = format!("http://localhost:{port}");
         let pool = channel_pool(

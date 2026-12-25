@@ -2321,10 +2321,7 @@ pub async fn cancel_build(
         .scheduler
         .publish_event(crate::scheduler::BuildStateEvent {
             build_id: build_id.clone(),
-            from_status: None,
             to_status: "canceled".to_string(),
-            actor: Some(auth.0.email.clone()),
-            reason: Some("canceled by user".to_string()),
             timestamp: now_unix(),
         });
 
@@ -2536,7 +2533,7 @@ async fn decide_build_approval(
     }
 
     let now = now_unix();
-    let (to_status, event_reason) = record_build_approval(
+    let (to_status, _) = record_build_approval(
         pool,
         build_id,
         &auth.0.email,
@@ -2570,10 +2567,7 @@ async fn decide_build_approval(
         .scheduler
         .publish_event(crate::scheduler::BuildStateEvent {
             build_id: build_id.to_string(),
-            from_status: Some("queued".to_string()),
             to_status: to_status.to_string(),
-            actor: Some(auth.0.email.clone()),
-            reason: Some(event_reason),
             timestamp: now,
         });
 

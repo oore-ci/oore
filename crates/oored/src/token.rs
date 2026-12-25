@@ -41,11 +41,6 @@ pub fn hash_token(token: &str) -> String {
     hex::encode(hasher.finalize())
 }
 
-/// Generate a session token (identical to generate_token).
-pub fn generate_session_token() -> String {
-    generate_token()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -58,6 +53,5 @@ mod tests {
         assert_eq!(api_token_display_prefix(&token), token[..13]);
         let legacy = generate_token();
         assert_eq!(api_token_display_prefix(&legacy), legacy[..8]);
-        assert!(!generate_session_token().starts_with("oore_"));
     }
 }

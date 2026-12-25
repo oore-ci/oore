@@ -352,10 +352,7 @@ pub(crate) async fn expire_pending_approvals(
                 info!(build_id = %build_id, "build_timeout_monitor: approval request expired");
                 scheduler.publish_event(BuildStateEvent {
                     build_id: build_id.clone(),
-                    from_status: Some("queued".to_string()),
                     to_status: "canceled".to_string(),
-                    actor: None,
-                    reason: Some(reason),
                     timestamp: now,
                 });
                 expired.push(build_id);
@@ -407,10 +404,7 @@ pub(crate) async fn time_out_overdue_builds(
 
                 scheduler.publish_event(BuildStateEvent {
                     build_id: build_id.clone(),
-                    from_status: Some("running".to_string()),
                     to_status: "timed_out".to_string(),
-                    actor: None,
-                    reason: Some(reason),
                     timestamp: now,
                 });
                 timed_out.push(build_id);
