@@ -1638,6 +1638,8 @@ pub async fn build_router_with_recovery(
         }
     }
 
+    repository_config_files::spawn_note_credentials(store.pool().clone(), encryption_key.clone());
+
     let external_access_network =
         match instance_settings::load_effective_external_access_network_settings(store.pool()).await
         {
@@ -2244,6 +2246,14 @@ pub async fn build_router_with_recovery(
         .route(
             "/v1/credentials",
             get(credentials::list_instance_credentials),
+        )
+        .route(
+            "/v1/credentials/{id}",
+            patch(credentials::update_credential).delete(credentials::delete_credential),
+        )
+        .route(
+            "/v1/credentials/{id}/detach",
+            post(credentials::detach_credential),
         )
         .route(
             "/v1/projects/{project_id}/credentials",
