@@ -1924,7 +1924,7 @@ impl Drop for IosSigningCleanup {
 /// in this runner or another runner process of the account, take turns
 /// through this lock from keychain setup to cleanup.
 struct IosSigningLock {
-    _file: fs::File,
+    file: fs::File,
 }
 
 impl IosSigningLock {
@@ -1941,7 +1941,17 @@ impl IosSigningLock {
             .with_context(|| format!("failed to open iOS signing lock {}", path.display()))?;
         file.lock()
             .with_context(|| format!("failed to lock {}", path.display()))?;
-        Ok(Self { _file: file })
+        Ok(Self { file })
+    }
+}
+
+impl Drop for IosSigningLock {
+    /// Closing the file is not enough: a process that another thread is just
+    /// starting holds a copy of it for a moment, and the lock with it.
+    fn drop(&mut self) {
+        if let Err(error) = self.file.unlock() {
+            eprintln!("Warning: failed to release the iOS signing lock: {error}");
+        }
     }
 }
 
@@ -9348,6 +9358,8 @@ mod ios_signing_lock_tests {
         let held = super::IosSigningLock::acquire_at(&path).unwrap();
         let other = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
         std::assert_matches!(other.try_lock(), Err(std::fs::TryLockError::WouldBlock));
+        // A process that is just being started still has a copy of the file.
+        let _copy = held.file.try_clone().unwrap();
         drop(held);
         other.try_lock().unwrap();
     }
