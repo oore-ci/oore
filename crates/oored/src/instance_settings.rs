@@ -389,10 +389,6 @@ async fn load_stored_preferences(pool: &sqlx::SqlitePool) -> anyhow::Result<Stor
     })
 }
 
-pub async fn load_key_storage_mode(_pool: &sqlx::SqlitePool) -> anyhow::Result<KeyStorageMode> {
-    Ok(KeyStorageMode::File)
-}
-
 pub async fn load_runtime_mode(pool: &sqlx::SqlitePool) -> anyhow::Result<RuntimeMode> {
     Ok(load_stored_preferences(pool).await?.runtime_mode)
 }

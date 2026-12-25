@@ -196,7 +196,7 @@ pub(crate) async fn handle_notes(args: NotesArgs) -> anyhow::Result<()> {
             let api = Api::connect(&args.connection)?;
             let draft: ReleaseNotesDraftResponse = api
                 .send(
-                    api.client.post({
+                    api.client.get({
                         let mut url = notes_url(&api, &args.version)?;
                         url.path_segments_mut()
                             .map_err(|()| anyhow::anyhow!("invalid daemon URL"))?

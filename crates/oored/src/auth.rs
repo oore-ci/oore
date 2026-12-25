@@ -975,6 +975,12 @@ pub async fn local_login(
             "Local login is only available from loopback clients",
         ));
     }
+    if mode == RuntimeMode::Local && !crate::mcp::origin_allowed(&state, &headers).await {
+        return Err(forbidden(
+            "local_login_loopback_required",
+            "Local login is not available to pages from another site",
+        ));
+    }
     if sf.setup_state != SetupState::Ready {
         if mode != RuntimeMode::Local {
             return Err(forbidden(

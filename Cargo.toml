@@ -30,6 +30,7 @@ unused_dependencies = "warn"
 plist = { version = "1.11", default-features = false, features = ["serde"] }
 anyhow = "1.0"
 async-stream = "0.3"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 axum = "0.8"
 clap = { version = "4.5", features = ["derive", "env"] }
 clap_complete = "4.5"

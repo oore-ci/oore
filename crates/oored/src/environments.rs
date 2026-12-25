@@ -1030,7 +1030,7 @@ fn store_slot_lock(environment: &ProjectEnvironment) -> Option<Arc<tokio::sync::
         .then(|| keyed_lock(format!("slot\n{}", environment.id)))
 }
 
-fn keyed_lock(key: String) -> Arc<tokio::sync::Mutex<()>> {
+pub(crate) fn keyed_lock(key: String) -> Arc<tokio::sync::Mutex<()>> {
     static LOCKS: LazyLock<Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>> =
         LazyLock::new(Mutex::default);
     let mut locks = LOCKS
