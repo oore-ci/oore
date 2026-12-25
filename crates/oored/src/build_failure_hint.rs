@@ -218,6 +218,7 @@ pub(crate) fn find_hint<'a>(
 ) -> Option<BuildFailureHint> {
     let mut current: Option<String> = None;
     let mut known: Option<BuildFailureHint> = None;
+    let mut gradle: Option<BuildFailureHint> = None;
     let mut generic: Option<BuildFailureHint> = None;
     let mut gradle_wrong_next = false;
     for (sequence, text) in lines {
@@ -235,30 +236,16 @@ pub(crate) fn find_hint<'a>(
             if lower.is_empty() {
                 continue;
             }
-            if gradle_wrong_next {
-                gradle_wrong_next = false;
-                if known.is_none() {
-                    if let Some(pattern) = PATTERNS.iter().find(|p| lower.contains(p.needle)) {
-                        known = Some(hint(
-                            step,
-                            line,
-                            sequence,
-                            pattern.category,
-                            pattern.cause,
-                            pattern.fix,
-                        ));
-                    } else {
-                        known = Some(hint(
-                            step,
-                            line,
-                            sequence,
-                            "gradle",
-                            "A Gradle task failed.",
-                            None,
-                        ));
-                    }
-                }
-                continue;
+            // Gradle often names only the task here and the cause further down.
+            if std::mem::take(&mut gradle_wrong_next) && gradle.is_none() {
+                gradle = Some(hint(
+                    step,
+                    line,
+                    sequence,
+                    "gradle",
+                    "A Gradle task failed.",
+                    None,
+                ));
             }
             if lower == "* what went wrong:" {
                 gradle_wrong_next = true;
@@ -301,7 +288,7 @@ pub(crate) fn find_hint<'a>(
             }
         }
     }
-    known.or(generic)
+    known.or(gradle).or(generic)
 }
 
 /// `GET /v1/builds/{build_id}/failure-hint`
@@ -392,6 +379,22 @@ mod tests {
         assert_eq!(hint.category, "gradle");
         assert_eq!(hint.sequence, 3);
         assert_eq!(hint.step.as_deref(), Some("Build Android"));
+    }
+
+    #[test]
+    fn a_cause_gradle_names_further_down_beats_the_task() {
+        let log = [
+            start("Build Android"),
+            "* What went wrong:".to_string(),
+            "Execution failed for task ':app:mergeReleaseResources'.".to_string(),
+            "> java.io.IOException: No space left on device".to_string(),
+        ];
+        let hint = find_hint(
+            log.iter().enumerate().map(|(i, l)| (i as i64, l.as_str())),
+            Some("Build Android"),
+        )
+        .unwrap();
+        assert_eq!((hint.category.as_str(), hint.sequence), ("disk", 3));
     }
 
     #[test]

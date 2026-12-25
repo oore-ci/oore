@@ -34,7 +34,7 @@ pub const SETTINGS_KEYS: &[(&str, &str)] = &[
     ),
     (
         "OORE_TART_IMAGE_MAX_AGE_DAYS",
-        "Days before the runner rebuilds a VM image",
+        "Days a VM image can go unused before the runner deletes it",
     ),
     (
         "OORE_TART_WARM_IMAGE_MAX_AGE_DAYS",

@@ -2917,17 +2917,11 @@ export function isApiPath(pathname) {
     pathname === '/readyz' ||
     pathname.startsWith('/install/') ||
     pathname === '/v1' ||
-    pathname.startsWith('/v1/')
-  )
-}
-
-// Bun.serve closes connections idle for 10 seconds, which would cut SSE
-// streams between keepalives. Streaming requests opt out per request.
-export function isEventStreamRequest(pathname, acceptHeader = '') {
-  return (
-    acceptHeader.includes('text/event-stream') ||
-    pathname === '/v1/events' ||
-    /^\/v1\/builds\/[^/]+\/logs\/stream$/.test(pathname)
+    pathname.startsWith('/v1/') ||
+    // Agents connect to the MCP server and sign in here.
+    pathname === '/mcp' ||
+    pathname.startsWith('/oauth/') ||
+    pathname.startsWith('/.well-known/oauth-')
   )
 }
 
@@ -3360,14 +3354,9 @@ async function main() {
       }
 
       if (isApiPath(url.pathname)) {
-        if (
-          isEventStreamRequest(
-            url.pathname,
-            request.headers.get('accept') || '',
-          )
-        ) {
-          server.timeout(request, 0)
-        }
+        // Bun closes a connection idle for 10 seconds. The daemon can take
+        // longer to answer, and event streams stay quiet between keepalives.
+        server.timeout(request, 0)
         return proxyRequest(request, backendUrl, url, config)
       }
 

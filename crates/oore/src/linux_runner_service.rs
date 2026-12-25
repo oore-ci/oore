@@ -185,6 +185,24 @@ pub fn install(user: &str, home: &Path, executable: &Path, config: &Path) -> any
     Ok(())
 }
 
+/// Whether the installed unit runs `executable`.
+pub fn runs(executable: &Path) -> anyhow::Result<bool> {
+    let unit = unit_path();
+    match std::fs::read_to_string(&unit) {
+        Ok(text) => Ok(unit_runs(&text, executable)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error).with_context(|| format!("failed to read {}", unit.display())),
+    }
+}
+
+fn unit_runs(unit: &str, executable: &Path) -> bool {
+    let start = format!(
+        "ExecStart={} ",
+        quote_exec(&executable.display().to_string())
+    );
+    unit.lines().any(|line| line.starts_with(&start))
+}
+
 pub fn uninstall() -> anyhow::Result<()> {
     let destination = unit_path();
     if !destination.exists() {
@@ -232,6 +250,8 @@ mod tests {
             "ExecStart=\"/home/builder/.oore/bin/oore\" runner start --config \"/home/builder/.oore/runner.json\"\n"
         ));
         assert!(unit.contains("Restart=always\n"));
+        assert!(unit_runs(&unit, Path::new("/home/builder/.oore/bin/oore")));
+        assert!(!unit_runs(&unit, Path::new("/opt/oore/bin/oore")));
         assert!(unit.contains("WantedBy=multi-user.target\n"));
     }
 

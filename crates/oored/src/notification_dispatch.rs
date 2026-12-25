@@ -118,7 +118,17 @@ async fn notification_http_client(url: &url::Url) -> anyhow::Result<reqwest::Cli
         .timeout(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none());
 
-    if matches!(url.host(), Some(url::Host::Domain(_))) {
+    let literal: Option<std::net::IpAddr> = match url.host() {
+        Some(url::Host::Ipv4(ip)) => Some(ip.into()),
+        Some(url::Host::Ipv6(ip)) => Some(ip.into()),
+        Some(url::Host::Domain(_)) | None => None,
+    };
+    if let Some(ip) = literal {
+        // This machine is allowed by address as it is by the name localhost.
+        if !ip.is_loopback() && !is_public_notification_ip(ip) {
+            anyhow::bail!("notification destination is outside the allowed network policy");
+        }
+    } else {
         let addresses: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
             .await
             .map_err(|_| anyhow::anyhow!("notification destination resolution failed"))?
@@ -183,6 +193,10 @@ struct Notification {
     /// Slack channel's member mappings.
     #[serde(default)]
     actor_login: Option<String>,
+    /// The email recipients still to reach, after a try that reached only
+    /// some of the channel's. Empty means all of them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    email_recipients: Vec<String>,
     /// Generic JSON payload sent to webhook channels.
     payload: serde_json::Value,
 }
@@ -271,6 +285,7 @@ pub fn start_notification_dispatcher(
                         release_id: None,
                         actor_email: None,
                         actor_login: None,
+                        email_recipients: Vec::new(),
                         payload: runner_notification_payload(&event),
                     };
                     match enqueue(&runner_pool, &notification).await {
@@ -302,14 +317,25 @@ pub fn start_notification_dispatcher(
         }
     });
 
-    // Release event dispatcher
+    // Release event dispatcher. One release's events often come back to back,
+    // and each edits the same Slack message, so they are sent in order.
+    let (release_sends, mut release_queue) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn({
+        let (pool, encryption_key) = (pool.clone(), encryption_key);
+        async move {
+            while let Some(deliveries) = release_queue.recv().await {
+                deliver(pool.clone(), encryption_key.clone(), deliveries).await;
+            }
+        }
+    });
     let mut release_rx = scheduler.subscribe_release_events();
     tokio::spawn(async move {
         loop {
             match release_rx.recv().await {
                 Ok(event) => match dispatch_release_event(&pool, &event).await {
                     Ok(deliveries) => {
-                        tokio::spawn(deliver(pool.clone(), encryption_key.clone(), deliveries));
+                        // The queue ends only with this task.
+                        let _ = release_sends.send(deliveries);
                     }
                     Err(e) => error!(
                         error = %e,
@@ -468,6 +494,7 @@ pub async fn dispatch_approval_requested(
         release_id: None,
         actor_email: None,
         actor_login: None,
+        email_recipients: Vec::new(),
         payload: approval_notification_payload(approval),
     };
     let deliveries = enqueue(pool, &notification).await?;
@@ -611,6 +638,7 @@ pub(crate) async fn notify_signing_expiry(
             release_id: None,
             actor_email: None,
             actor_login: None,
+            email_recipients: Vec::new(),
             payload: signing_notification_payload(&expiry, band, now),
         };
         deliveries.extend(enqueue(pool, &notification).await?);
@@ -811,6 +839,7 @@ async fn build_notification(
         release_id: None,
         actor_email,
         actor_login,
+        email_recipients: Vec::new(),
         payload: build_notification_payload(&build_row, event),
     }))
 }
@@ -854,6 +883,7 @@ async fn dispatch_release_event(
         release_id: Some(event.release_id.clone()),
         actor_email: event.actor.clone().filter(|actor| actor.contains('@')),
         actor_login: None,
+        email_recipients: Vec::new(),
         payload: release_notification_payload(event, event_type, project_name.as_deref()),
     };
     {
@@ -988,6 +1018,7 @@ async fn attempt_delivery(
         .as_deref()
         .map(serde_json::from_str::<Notification>)
         .transpose();
+    let mut unreached = None;
     let (result, retry) = match (channel, notification) {
         (None, _) => (Err(anyhow::anyhow!("channel was disabled")), false),
         (_, Ok(None)) => (Err(anyhow::anyhow!("notification was not recorded")), false),
@@ -995,7 +1026,7 @@ async fn attempt_delivery(
             Err(anyhow::anyhow!("notification is unreadable: {e}")),
             false,
         ),
-        (Some(channel), Ok(Some(notification))) => {
+        (Some(channel), Ok(Some(mut notification))) => {
             let public_url = load_effective_external_access_network_settings(pool)
                 .await
                 .ok()
@@ -1009,6 +1040,14 @@ async fn attempt_delivery(
                 link.as_deref(),
             )
             .await;
+            if let Err(error) = &result
+                && let Some(failure) = error.downcast_ref::<EmailFailure>()
+            {
+                notification
+                    .email_recipients
+                    .clone_from(&failure.recipients);
+                unreached = Some(serde_json::to_string(&notification)?);
+            }
             (result, attempt < MAX_DELIVERY_ATTEMPTS)
         }
     };
@@ -1033,12 +1072,14 @@ async fn attempt_delivery(
             sqlx::query(
                 "UPDATE notification_deliveries \
                  SET status = CASE WHEN ?1 IS NULL THEN 'failed' ELSE 'pending' END, \
-                     next_attempt_at = ?1, last_error = ?2 \
+                     next_attempt_at = ?1, last_error = ?2, \
+                     notification_json = COALESCE(?4, notification_json) \
                  WHERE id = ?3",
             )
             .bind(next_attempt_at)
             .bind(&error_msg)
             .bind(delivery_id)
+            .bind(unreached)
             .execute(pool)
             .await?;
             warn!(
@@ -1073,6 +1114,7 @@ async fn send(
                 channel_row,
                 encryption_key,
                 &channel_id,
+                &notification.email_recipients,
                 || match notification.category.as_str() {
                     "runner" => runner_email_html(payload),
                     "release" => release_email_html(payload),
@@ -2079,6 +2121,7 @@ async fn dispatch_email<F>(
     channel_row: &sqlx::sqlite::SqliteRow,
     encryption_key: &[u8],
     channel_id: &str,
+    recipients: &[String],
     build_html: F,
 ) -> anyhow::Result<()>
 where
@@ -2099,7 +2142,10 @@ where
         }
     };
 
-    let smtp_config: SmtpConfig = serde_json::from_str(&config_json)?;
+    let mut smtp_config: SmtpConfig = serde_json::from_str(&config_json)?;
+    if !recipients.is_empty() {
+        smtp_config.recipients = recipients.to_vec();
+    }
     let (subject, html_body) = build_html();
     send_email_notification(&smtp_config, &subject, &html_body).await
 }
@@ -2231,7 +2277,7 @@ async fn send_email_notification(
             .build(),
     };
 
-    for recipient in &config.recipients {
+    let send = async |recipient: &str| -> anyhow::Result<()> {
         let to: Mailbox = recipient
             .parse()
             .map_err(|e| anyhow::anyhow!("invalid recipient '{recipient}': {e}"))?;
@@ -2246,10 +2292,42 @@ async fn send_email_notification(
         tokio::time::timeout(Duration::from_secs(30), transport.send(email))
             .await
             .map_err(|_| anyhow::anyhow!("SMTP send timed out after 30s"))??;
+        Ok(())
+    };
+    let mut recipients = Vec::new();
+    let mut first_error = None;
+    for recipient in &config.recipients {
+        if let Err(error) = send(recipient).await {
+            recipients.push(recipient.clone());
+            first_error.get_or_insert(error);
+        }
     }
-
-    Ok(())
+    match first_error {
+        Some(error) => Err(EmailFailure {
+            recipients,
+            message: format!("{error:#}"),
+        }
+        .into()),
+        None => Ok(()),
+    }
 }
+
+/// An email that did not reach every recipient.
+#[derive(Debug)]
+struct EmailFailure {
+    /// The ones it did not reach.
+    recipients: Vec<String>,
+    /// The first problem.
+    message: String,
+}
+
+impl std::fmt::Display for EmailFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for EmailFailure {}
 
 /// Send one email with an SMTP configuration; personal email uses this.
 pub(crate) async fn send_email(
@@ -2508,6 +2586,7 @@ mod tests {
             release_id: release_id.map(String::from),
             actor_email: None,
             actor_login: None,
+            email_recipients: Vec::new(),
             payload: serde_json::Value::Null,
         }
     }
@@ -3106,6 +3185,108 @@ mod tests {
             )]
         );
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    /// A mail server that refuses `refused` and returns who got each email.
+    async fn mail_server(refused: &'static str) -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let reached = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = reached.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let log = log.clone();
+                tokio::spawn(async move {
+                    let (read, mut write) = stream.into_split();
+                    let mut lines = tokio::io::BufReader::new(read).lines();
+                    write.write_all(b"220 test\r\n").await.unwrap();
+                    let (mut body, mut to) = (false, String::new());
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let answer = if body {
+                            if line != "." {
+                                continue;
+                            }
+                            body = false;
+                            log.lock().unwrap().push(std::mem::take(&mut to));
+                            "250 ok"
+                        } else if line.starts_with("EHLO") {
+                            "250-test\r\n250 AUTH PLAIN"
+                        } else if line.starts_with("AUTH") {
+                            "235 ok"
+                        } else if line.starts_with("RCPT") && line.contains(refused) {
+                            "550 no such user"
+                        } else if let Some(address) = line.strip_prefix("RCPT TO:") {
+                            to = address.trim_matches(['<', '>']).to_string();
+                            "250 ok"
+                        } else if line == "DATA" {
+                            body = true;
+                            "354 go"
+                        } else {
+                            "250 ok"
+                        };
+                        if write
+                            .write_all(format!("{answer}\r\n").as_bytes())
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (port, reached)
+    }
+
+    #[tokio::test]
+    async fn a_retried_email_goes_only_to_the_recipients_it_missed() {
+        let (port, reached) = mail_server("gone@").await;
+        let key = vec![7u8; 32];
+        let pool = channel_pool(&[("mail", String::new())], &key).await;
+        let config = serde_json::json!({
+            "host": "127.0.0.1", "port": port, "username": "u", "password": "p",
+            "from_address": "ci@acme.test", "tls_mode": "none",
+            "recipients": ["a@acme.test", "gone@acme.test", "b@acme.test"],
+        });
+        sqlx::query(
+            "UPDATE notification_channels SET channel_type = 'email', encrypted_config = ?1",
+        )
+        .bind(crypto::encrypt(&config.to_string(), &key).unwrap())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let ids = enqueue(&pool, &notification(None, None)).await.unwrap();
+        for _ in 0..2 {
+            deliver(pool.clone(), key.clone().into(), ids.clone()).await;
+            sqlx::query("UPDATE notification_deliveries SET next_attempt_at = 0")
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+
+        assert_eq!(*reached.lock().unwrap(), ["a@acme.test", "b@acme.test"]);
+        let left = deliveries(&pool).await;
+        assert_eq!((left[0].2.as_str(), left[0].3), ("pending", 2));
+    }
+
+    #[tokio::test]
+    async fn an_address_follows_the_same_rule_as_a_name() {
+        let allowed = async |url: &str| {
+            notification_http_client(&url.parse().unwrap())
+                .await
+                .is_ok()
+        };
+        assert!(allowed("http://127.0.0.1:1/hook").await);
+        assert!(allowed("https://1.1.1.1/hook").await);
+        for url in [
+            "http://10.0.0.8/",
+            "http://[fd00::1]/",
+            "http://169.254.1.1/",
+        ] {
+            assert!(!allowed(url).await, "{url}");
+        }
     }
 
     #[tokio::test]

@@ -177,7 +177,7 @@ start_cloudflare_tunnel() {
 
   while true; do
     if [[ -f "$OORE_DEV_TUNNEL_LOG" ]]; then
-      url="$(grep -Eo 'https://[-a-zA-Z0-9]+\\.trycloudflare\\.com' "$OORE_DEV_TUNNEL_LOG" | head -n1 || true)"
+      url="$(grep -Eo 'https://[-a-zA-Z0-9]+\.trycloudflare\.com' "$OORE_DEV_TUNNEL_LOG" | head -n1 || true)"
       if [[ -n "$url" ]]; then
         OORE_DEV_PUBLIC_TUNNEL_URL="$url"
         log "Cloudflare tunnel URL: $OORE_DEV_PUBLIC_TUNNEL_URL"

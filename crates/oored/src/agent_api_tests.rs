@@ -654,3 +654,54 @@ async fn an_admin_added_later_sees_and_reads_open_problems() {
     let (_, list) = get(&daemon, Some(&daemon.owner), "/v1/operator-incidents").await;
     assert!(list["incidents"][0]["read_at"].is_i64());
 }
+
+#[tokio::test]
+async fn recent_feedback_is_not_crowded_out_by_apps_someone_cannot_see() {
+    let daemon = daemon().await;
+    sqlx::raw_sql(
+        "INSERT INTO builds (id, project_id, pipeline_id, build_number, status, trigger_type, \
+           queued_at, created_at, updated_at) \
+         VALUES ('other', 'p2', 'pl2', 1, 'succeeded', 'manual', 0, 0, 0); \
+         INSERT INTO build_feedback (id, build_id, author_user_id, author_email, message, created_at) \
+         VALUES ('mine', 'b1', 'dev', 'dev@example.com', 'Crashes', unixepoch() - 60); \
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100) \
+         INSERT INTO build_feedback (id, build_id, author_user_id, author_email, message, created_at) \
+         SELECT 'other-' || i, 'other', 'owner', 'owner@example.com', 'Hidden', unixepoch() FROM n",
+    )
+    .execute(&daemon.pool)
+    .await
+    .unwrap();
+    let (status, recent) = get(&daemon, Some(&daemon.member), "/v1/feedback/recent").await;
+    assert_eq!(status, 200, "{recent}");
+    assert_eq!(recent["feedback"].as_array().unwrap().len(), 1, "{recent}");
+}
+
+#[tokio::test]
+async fn enabling_someone_who_never_signed_in_restores_the_invitation() {
+    let daemon = daemon().await;
+    sqlx::query(
+        "INSERT INTO users (id, email, oidc_subject, role, status, created_at, updated_at) \
+         VALUES ('new', 'new@example.com', 'pending-new', 'developer', 'disabled', 0, 0)",
+    )
+    .execute(&daemon.pool)
+    .await
+    .unwrap();
+    for (user, before) in [("new", "invited"), ("dev", "active")] {
+        sqlx::query("UPDATE users SET status = 'disabled' WHERE id = ?1")
+            .bind(user)
+            .execute(&daemon.pool)
+            .await
+            .unwrap();
+        let (status, enabled) = daemon
+            .inner
+            .request(
+                "POST",
+                Some(&daemon.owner),
+                &format!("/v1/users/{user}/enable"),
+                None,
+            )
+            .await;
+        assert_eq!(status, 200, "{enabled}");
+        assert_eq!(enabled["user"]["status"], before);
+    }
+}

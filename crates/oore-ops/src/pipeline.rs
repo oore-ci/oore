@@ -158,8 +158,22 @@ async fn list_all(
     api: &dyn Api,
     search: Option<&str>,
 ) -> Result<(Vec<Pipeline>, HashMap<String, String>), OpError> {
-    let request = Request::get(&["v1", "pipelines"], "pipeline listing").maybe("search", search);
-    let page: Option<ListPipelinesResponse> = api.read_if_supported(request).await?;
+    let page_from = |offset: usize| {
+        Request::get(&["v1", "pipelines"], "pipeline listing")
+            .query("limit", PAGE)
+            .query("offset", offset)
+            .maybe("search", search)
+    };
+    let mut page: Option<ListPipelinesResponse> = api.read_if_supported(page_from(0)).await?;
+    if let Some(all) = &mut page {
+        while all.pipelines.len() < usize::try_from(all.total).unwrap_or(0) {
+            let next: ListPipelinesResponse = api.read(page_from(all.pipelines.len())).await?;
+            if next.pipelines.is_empty() {
+                break;
+            }
+            all.pipelines.extend(next.pipelines);
+        }
+    }
     let apps = match (&page, app::list(api, None).await) {
         // The names are only nice to have next to a full list.
         (Some(_), apps) => apps.unwrap_or_default(),

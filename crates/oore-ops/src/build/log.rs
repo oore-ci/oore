@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::{OpError, Request};
 use crate::args::Id;
-use crate::logs::{LogFilter, LogLine, fetch_chunks, log_lines};
+use crate::logs::{LogFilter, LogLine, StepMarker, fetch_chunks, log_lines};
 use crate::text::filled;
 use crate::{Command, Cx, Effect, Meta, Op};
 
@@ -90,6 +90,18 @@ impl Op for ReadBuildLog {
         .await?;
         let mut step = None;
         let lines = log_lines(&chunks, &mut step);
+        // `tail` can cut the marker that names the step; without any marker,
+        // every line the daemon kept is from the step asked for.
+        if on_server
+            && step.is_none()
+            && !lines.is_empty()
+            && !chunks
+                .iter()
+                .flat_map(|chunk| chunk.content.lines())
+                .any(|line| StepMarker::parse(line).is_some())
+        {
+            step = filter.step.clone();
+        }
         let (lines, truncated) = match on_server {
             true => (lines, chunks.len() < total),
             false => filter.apply(lines),

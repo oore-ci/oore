@@ -10,6 +10,9 @@ use oore_ops::{Op as _, Request, ServerEvent};
 use crate::build_commands::{Api, ApiConnectionArgs};
 use crate::cli_contract::{CliError, exit, print_json, print_json_line};
 
+/// How long to wait before opening an ended log stream again.
+const REOPEN_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// Splits a byte stream into server-sent events.
 #[derive(Debug, Default)]
 pub(crate) struct SseParser {
@@ -98,33 +101,40 @@ pub(crate) async fn handle_build_logs(args: BuildLogsArgs) -> anyhow::Result<()>
     let build_id = args.op.build_id.as_str();
     let mut current = log.step;
     let mut last = log.last_sequence;
-    let mut stream = crate::ops::stream(
-        &api,
-        &Request::get(&["v1", "builds", build_id, "logs", "stream"], "log stream"),
-        last,
-    )
-    .await?;
-    while let Some(event) = stream.next().await? {
-        if event.event == "done" {
-            break;
-        }
-        if event.event != "log" {
-            continue;
-        }
-        let Ok(chunk) = serde_json::from_str::<BuildLogChunk>(&event.data) else {
-            continue;
-        };
-        if last.is_some_and(|last| chunk.sequence <= last) {
-            continue;
-        }
-        last = Some(chunk.sequence);
-        let (lines, _) = follow_filter.apply(log_lines(&[chunk], &mut current));
-        print_lines(&lines, args.json)?;
-    }
-    let detail: BuildDetailResponse = api
-        .get(&format!("/v1/builds/{build_id}"), "build lookup")
+    // The daemon ends a stream every few minutes, and a connection can drop;
+    // go on from the last line until the build itself has finished.
+    let build = loop {
+        let mut stream = crate::ops::stream(
+            &api,
+            &Request::get(&["v1", "builds", build_id, "logs", "stream"], "log stream"),
+            last,
+        )
         .await?;
-    let build = detail.build;
+        while let Ok(Some(event)) = stream.next().await {
+            if event.event == "done" {
+                break;
+            }
+            if event.event != "log" {
+                continue;
+            }
+            let Ok(chunk) = serde_json::from_str::<BuildLogChunk>(&event.data) else {
+                continue;
+            };
+            if last.is_some_and(|last| chunk.sequence <= last) {
+                continue;
+            }
+            last = Some(chunk.sequence);
+            let (lines, _) = follow_filter.apply(log_lines(&[chunk], &mut current));
+            print_lines(&lines, args.json)?;
+        }
+        let detail: BuildDetailResponse = api
+            .get(&format!("/v1/builds/{build_id}"), "build lookup")
+            .await?;
+        if oore_ops::build::is_finished(&detail.build.status) {
+            break detail.build;
+        }
+        tokio::time::sleep(REOPEN_AFTER).await;
+    };
     if build.status == "succeeded" {
         return Ok(());
     }

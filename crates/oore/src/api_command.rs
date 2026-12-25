@@ -72,6 +72,11 @@ pub(crate) struct ApiArgs {
     #[arg(long, requires = "list")]
     tag: Option<String>,
 
+    /// When the token must ask a person first, wait for their answer instead of
+    /// exiting 2.
+    #[arg(long)]
+    wait: bool,
+
     #[command(flatten)]
     connection: ApiConnectionArgs,
 
@@ -310,13 +315,19 @@ fn list_operations(args: &ApiArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A successful answer.
+struct Answer {
+    is_json: bool,
+    bytes: Vec<u8>,
+}
+
 async fn call(
     api: &Api,
     method: &reqwest::Method,
     path: &str,
     query: &[(String, String)],
     body: Option<&[u8]>,
-) -> anyhow::Result<reqwest::Response> {
+) -> anyhow::Result<Answer> {
     let mut request = api.client.request(method.clone(), api.url(path));
     if !query.is_empty() {
         request = request.query(query);
@@ -327,11 +338,27 @@ async fn call(
             .body(body.to_vec());
     }
     let response = api.execute(request).await?;
-    if response.status().is_success() {
-        return Ok(response);
+    let mut status = response.status().as_u16();
+    let mut is_json = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.contains("json"));
+    let mut bytes = response
+        .bytes()
+        .await
+        .context("failed to read the answer")?
+        .to_vec();
+    if let Some(approval) =
+        crate::approval_wait::pending_approval(status, &String::from_utf8_lossy(&bytes))
+    {
+        let (answered, body) = crate::approval_wait::settle(api, approval).await?;
+        (status, is_json, bytes) = (answered, true, body.into_bytes());
     }
-    let status = response.status().as_u16();
-    let text = response.text().await.unwrap_or_default();
+    if (200..300).contains(&status) {
+        return Ok(Answer { is_json, bytes });
+    }
+    let text = String::from_utf8_lossy(&bytes);
     Err(CliError::from_api(status, &format!("{method} {path}"), &text).into())
 }
 
@@ -339,6 +366,7 @@ pub(crate) async fn handle_api(args: ApiArgs) -> anyhow::Result<()> {
     if args.list {
         return list_operations(&args);
     }
+    crate::approval_wait::wait_for_approval(args.wait);
     let (method, path) = target(&args)?;
     let mut query = Vec::new();
     for raw in &args.query {
@@ -371,9 +399,7 @@ pub(crate) async fn handle_api(args: ApiArgs) -> anyhow::Result<()> {
             page_query.push(("limit".into(), page_size.to_string()));
             page_query.push(("offset".into(), offset.to_string()));
             let response = call(&api, &method, &path, &page_query, body.as_deref()).await?;
-            let page: serde_json::Value = response
-                .json()
-                .await
+            let page: serde_json::Value = serde_json::from_slice(&response.bytes)
                 .context("--paginate needs a JSON list answer")?;
             let name = field.clone().or_else(|| list_field(&page)).ok_or_else(|| {
                 CliError::usage("--paginate needs an answer with `total` and one list")
@@ -397,16 +423,7 @@ pub(crate) async fn handle_api(args: ApiArgs) -> anyhow::Result<()> {
         return print_json(&merged.unwrap_or(serde_json::Value::Null));
     }
 
-    let response = call(&api, &method, &path, &query, body.as_deref()).await?;
-    let is_json = response
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.contains("json"));
-    let bytes = response
-        .bytes()
-        .await
-        .context("failed to read the answer")?;
+    let Answer { is_json, bytes } = call(&api, &method, &path, &query, body.as_deref()).await?;
     if let Some(output) = &args.output {
         std::fs::write(output, &bytes)
             .with_context(|| format!("failed to write {}", output.display()))?;

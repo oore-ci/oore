@@ -44,8 +44,8 @@ Configure this device and finish first-run setup.
 | `--interface <INTERFACE>` | Choose the setup interface. Auto uses the terminal over SSH. Default `auto`. One of `auto`, `terminal`, `browser`. |
 | `--access <ACCESS>` | Choose an access outcome without a prompt. One of `this-device`, `identity-provider`, `trusted-proxy`. |
 | `--owner-email <OWNER_EMAIL>` | Initial owner email for terminal setup. |
-| `--daemon-listen <DAEMON_LISTEN>` | Address for the managed control-plane service. Default `127.0.0.1:8787`. |
-| `--web-listen <WEB_LISTEN>` | Address for the local web service. Default `127.0.0.1:4173`. |
+| `--daemon-listen <DAEMON_LISTEN>` | Address for the managed control-plane service. [default: the saved address, else 127.0.0.1:8787]. |
+| `--web-listen <WEB_LISTEN>` | Address for the local web service. [default: the saved address, else 127.0.0.1:4173]. |
 | `--backend-url <BACKEND_URL>` | Control-plane URL for a Runner, Web node, or CLI-only profile. |
 | `--runner-token <RUNNER_TOKEN>` | Oore API or session token used to register a Runner profile. Env `OORE_SESSION_TOKEN`. |
 | `--runner-name <RUNNER_NAME>` | Name used to register a Runner profile. |
@@ -525,6 +525,7 @@ Call any Oore API operation, by method and path or by operation ID.
 | `-o, --output <FILE>` | Write the answer to this file instead of printing it, for downloads. |
 | `--list` | List the operations instead of calling one. |
 | `--tag <TAG>` | With --list, only operations with this tag, such as Builds. |
+| `--wait` | When the token must ask a person first, wait for their answer instead of exiting 2. |
 | `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
 | `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
 | `--json` | Answers are JSON already; with --json a failure is a JSON object on stderr too. |

@@ -171,11 +171,13 @@ async fn list(args: SigningListArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Passwords piped on standard input, one per line, read once.
-struct PipedPasswords(Option<Vec<String>>);
+/// Passwords piped on standard input, one per line, taken in the order they
+/// are asked for.
+#[derive(Default)]
+struct PipedPasswords(Option<std::collections::VecDeque<String>>);
 
 impl PipedPasswords {
-    fn line(&mut self, index: usize) -> anyhow::Result<Option<String>> {
+    fn next(&mut self) -> anyhow::Result<Option<String>> {
         if self.0.is_none() {
             let mut raw = String::new();
             std::io::stdin()
@@ -185,20 +187,28 @@ impl PipedPasswords {
         }
         Ok(self
             .0
-            .as_ref()
-            .and_then(|lines| lines.get(index))
-            .filter(|line| !line.is_empty())
-            .cloned())
+            .as_mut()
+            .and_then(std::collections::VecDeque::pop_front)
+            .filter(|line| !line.is_empty()))
+    }
+
+    /// Refuse lines no password used, so none is dropped silently.
+    fn finish(self) -> anyhow::Result<()> {
+        let unused = self.0.unwrap_or_default();
+        anyhow::ensure!(
+            unused.iter().all(String::is_empty),
+            "standard input has more passwords than this command uses"
+        );
+        Ok(())
     }
 }
 
-/// A password from its variable, a prompt, or line `index` of standard
+/// A password from its variable, a prompt, or the next line of standard
 /// input; `fallback` when standard input has no such line.
 fn password(
     env: &str,
     prompt: &str,
     piped: &mut PipedPasswords,
-    index: usize,
     fallback: Option<&str>,
 ) -> anyhow::Result<String> {
     if let Ok(value) = std::env::var(env)
@@ -209,7 +219,7 @@ fn password(
     if std::io::stdin().is_terminal() {
         return admin_api::read_secret(admin_api::SecretSource::Stdin, prompt);
     }
-    match (piped.line(index)?, fallback) {
+    match (piped.next()?, fallback) {
         (Some(value), _) => Ok(value),
         (None, Some(fallback)) => Ok(fallback.to_string()),
         (None, None) => anyhow::bail!("{prompt}: set {env} or pipe it on standard input"),
@@ -231,7 +241,7 @@ fn file_input(path: &Path) -> anyhow::Result<(String, String)> {
 fn add_request(args: &SigningAddArgs) -> anyhow::Result<Value> {
     let name = args.name.trim();
     anyhow::ensure!(!name.is_empty(), "--name must not be empty");
-    let mut piped = PipedPasswords(None);
+    let mut piped = PipedPasswords::default();
     if let Some(keystore) = &args.keystore {
         let alias = args
             .alias
@@ -240,20 +250,15 @@ fn add_request(args: &SigningAddArgs) -> anyhow::Result<Value> {
             .filter(|alias| !alias.is_empty())
             .context("--alias is required with --keystore")?;
         let (filename, encoded) = file_input(keystore)?;
-        let store_password = password(
-            KEYSTORE_PASSWORD_ENV,
-            "Keystore password",
-            &mut piped,
-            0,
-            None,
-        )?;
+        let store_password =
+            password(KEYSTORE_PASSWORD_ENV, "Keystore password", &mut piped, None)?;
         let key_password = password(
             KEY_PASSWORD_ENV,
             "Key password",
             &mut piped,
-            1,
             Some(&store_password),
         )?;
+        piped.finish()?;
         return Ok(json!({
             "name": name,
             "kind": "android_keystore",
@@ -284,13 +289,8 @@ fn add_request(args: &SigningAddArgs) -> anyhow::Result<Value> {
             })
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
-    let p12_password = password(
-        P12_PASSWORD_ENV,
-        "Certificate password",
-        &mut piped,
-        0,
-        None,
-    )?;
+    let p12_password = password(P12_PASSWORD_ENV, "Certificate password", &mut piped, None)?;
+    piped.finish()?;
     Ok(json!({
         "name": name,
         "kind": "ios_distribution",
@@ -355,6 +355,16 @@ async fn remove(args: SigningRemoveArgs) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn piped_passwords_are_taken_in_order_and_none_is_dropped() {
+        let mut piped = PipedPasswords(Some(["key-pw".to_string()].into()));
+        assert_eq!(piped.next().unwrap().as_deref(), Some("key-pw"));
+        piped.finish().unwrap();
+
+        let extra = PipedPasswords(Some(["unused".to_string()].into()));
+        assert!(extra.finish().is_err());
+    }
 
     #[test]
     fn an_android_identity_reads_its_keystore_and_passwords_from_variables() {

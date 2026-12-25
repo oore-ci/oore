@@ -1473,14 +1473,19 @@ fn parse_flutter_machine_version(stdout: &str) -> Option<String> {
     value.get("frameworkVersion")?.as_str().map(str::to_string)
 }
 
+/// The release a Flutter version names. FVM writes `3.47.7@beta` for a release
+/// from a channel; a channel stays as it is.
+fn flutter_release(requested: &str) -> &str {
+    let release = requested.split('@').next().unwrap_or(requested).trim();
+    release.trim_prefix('v')
+}
+
 /// Host builds cannot switch Flutter, so a pinned version (from `.fvmrc` or
 /// the pipeline) must be the one the host has installed. A channel such as
 /// `stable` is not checked, since a host checkout of a tag reports no
 /// channel. `Ok` and `Err` both carry the line for the build log.
 fn check_host_flutter(requested: &str, found: Result<String, String>) -> Result<String, String> {
-    // FVM writes `3.47.7@beta` for a release from a channel.
-    let pinned = requested.split('@').next().unwrap_or(requested).trim();
-    let pinned = pinned.trim_prefix('v');
+    let pinned = flutter_release(requested);
     let is_version = pinned.starts_with(|c: char| c.is_ascii_digit());
     match (is_version, found) {
         (true, Ok(found)) if found == pinned => Ok(format!(
@@ -2945,7 +2950,11 @@ fn adapt_ios_command_for_signing(
     if !is_ios_flutter_build_command(command) {
         return Ok(command.to_string());
     }
-    let mut args: Vec<String> = command.split_whitespace().map(str::to_string).collect();
+    let mut args: Vec<String> = command
+        .replace("\\\n", " ")
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
     if args.len() < 3 {
         return Ok(command.to_string());
     }
@@ -3032,14 +3041,16 @@ fn normalize_stage_command_for_execution(
         && let Some(define_file) = dart_define_file
         && is_flutter_build_command(&normalized)
     {
-        normalized = with_dart_define_file(&normalized, define_file);
+        normalized = with_dart_define_file(&normalized, define_file)?;
     }
     let mut ios_applied = false;
     if stage_name == "build"
         && let Some(export_method) = ios_export_method
         && is_ios_flutter_build_command(&normalized)
     {
-        normalized = adapt_ios_command_for_signing(&normalized, export_method)?;
+        normalized = edit_each_command(&normalized, |command| {
+            adapt_ios_command_for_signing(command, export_method)
+        })?;
         ios_applied = true;
     }
     Ok((normalized, ios_applied))
@@ -4199,6 +4210,7 @@ impl ResolvedExecutionPlan {
             .or(plan.flutter_version)
             .or(fallback_flutter)
             .unwrap_or_else(|| DEFAULT_FLUTTER_VERSION.to_string());
+        let flutter_version = flutter_release(&flutter_version).to_string();
         Self {
             needs_xcode: needs_xcode(&plan.platforms),
             platforms: plan.platforms,
@@ -8017,11 +8029,85 @@ fn is_flutter_build_command(command: &str) -> bool {
     args.windows(2).any(|window| window == ["flutter", "build"])
 }
 
-fn with_dart_define_file(command: &str, define_file: &str) -> String {
-    if command.contains("--dart-define-from-file=") {
-        return command.to_string();
+/// Applies `edit` to each command of a shell text, leaving what joins them
+/// (`&&`, `;`, `|`, line ends, comments) and the blanks around them alone.
+fn edit_each_command(
+    text: &str,
+    mut edit: impl FnMut(&str) -> anyhow::Result<String>,
+) -> anyhow::Result<String> {
+    let mut out = String::with_capacity(text.len());
+    let mut finish = |out: &mut String, command: &str| -> anyhow::Result<()> {
+        let body = command.trim();
+        let start = command.len() - command.trim_start().len();
+        out.push_str(&command[..start]);
+        if !body.is_empty() {
+            out.push_str(&edit(body)?);
+            out.push_str(&command[start + body.len()..]);
+        }
+        Ok(())
+    };
+    let mut start = 0;
+    let mut quote = None;
+    let mut comment = false;
+    let mut previous = '\n';
+    let mut chars = text.char_indices().peekable();
+    while let Some((index, c)) = chars.next() {
+        let before = std::mem::replace(&mut previous, c);
+        if comment {
+            if c == '\n' {
+                comment = false;
+                out.push_str(&text[start..=index]);
+                start = index + 1;
+            }
+            continue;
+        }
+        if c == '\\' && quote != Some('\'') {
+            chars.next();
+            continue;
+        }
+        if let Some(open) = quote {
+            if c == open {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '\'' | '"' => quote = Some(c),
+            '#' if before.is_whitespace() => {
+                finish(&mut out, &text[start..index])?;
+                start = index;
+                comment = true;
+            }
+            // `2>&1` and `&>file` are redirections.
+            '&' if matches!(before, '>' | '<')
+                || chars.peek().is_some_and(|&(_, next)| next == '>') => {}
+            '&' | '|' | ';' | '(' | ')' | '\n' => {
+                finish(&mut out, &text[start..index])?;
+                out.push(c);
+                start = index + 1;
+            }
+            _ => {}
+        }
     }
-    format!("{command} --dart-define-from-file={define_file}")
+    if comment {
+        out.push_str(&text[start..]);
+    } else {
+        finish(&mut out, &text[start..])?;
+    }
+    Ok(out)
+}
+
+/// Gives every `flutter build` in `command` the pipeline's variables.
+fn with_dart_define_file(command: &str, define_file: &str) -> anyhow::Result<String> {
+    edit_each_command(command, |command| {
+        Ok(
+            if is_flutter_build_command(command) && !command.contains("--dart-define-from-file=") {
+                format!("{command} --dart-define-from-file={define_file}")
+            } else {
+                command.to_string()
+            },
+        )
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -8362,8 +8448,9 @@ impl<'a> RunnerJob<'a> {
             let tx = tx.clone();
             let last_line_ms = last_line_ms.clone();
             readers.push(tokio::spawn(async move {
-                let mut lines = tokio::io::BufReader::new(stream).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
+                let mut lines = tokio::io::BufReader::new(stream).split(b'\n');
+                while let Ok(Some(line)) = lines.next_segment().await {
+                    let line = String::from_utf8_lossy(line.trim_suffix(b"\r")).into_owned();
                     last_line_ms.fetch_max(opened.elapsed().as_millis() as u64, Ordering::Relaxed);
                     if tx.send((line, label)).await.is_err() {
                         break;
@@ -9529,7 +9616,7 @@ mod tests {
         let workspace = TempDir::new("oore-vm-plan-test");
         workspace.write(
             ".fvmrc",
-            r#"{"flutter": "3.47.7", "flavors": {"prod": "3.44.9"}, "updateVscodeSettings": true}"#,
+            r#"{"flutter": "3.47.7@beta", "flavors": {"prod": "3.44.9"}, "updateVscodeSettings": true}"#,
         );
         workspace.write(
             ".oore.yaml",
@@ -9555,6 +9642,39 @@ mod tests {
         assert_eq!(
             plan_commands(&plan, StepPhase::PreBuild),
             vec!["flutter pub get"]
+        );
+    }
+
+    #[test]
+    fn flags_reach_every_flutter_build_of_a_step() {
+        let run = |command: &str, export| {
+            super::normalize_stage_command_for_execution("build", command, Some("d.env"), export)
+                .unwrap()
+                .0
+        };
+        let define = "--dart-define-from-file=d.env";
+        assert_eq!(
+            run(
+                "flutter build apk && flutter build appbundle > log.txt 2>&1 # both",
+                None
+            ),
+            format!(
+                "flutter build apk {define} && flutter build appbundle > log.txt 2>&1 {define} # both"
+            )
+        );
+        assert_eq!(
+            run("(cd app && flutter build apk)\necho 'done; ok'\n", None),
+            format!("(cd app && flutter build apk {define})\necho 'done; ok'\n")
+        );
+        // A signed iOS build keeps the commands around it.
+        assert_eq!(
+            run(
+                "make icons\nflutter build ios \\\n  --release && ./after.sh --fast",
+                Some(IosExportMethod::AppStore)
+            ),
+            format!(
+                "make icons\nflutter build ipa --release {define} --no-codesign && ./after.sh --fast"
+            )
         );
     }
 

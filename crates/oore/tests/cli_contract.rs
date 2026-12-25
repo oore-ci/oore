@@ -219,3 +219,72 @@ fn version_is_json_with_json() {
     let version: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(version["binary"], env!("CARGO_PKG_VERSION"));
 }
+
+#[test]
+fn config_and_pipeline_file_commands_print_the_json_they_promise() {
+    let json = |args: &[&str]| -> serde_json::Value {
+        let output = oore(args, &[]);
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|_| panic!("{args:?} printed no JSON: {output:?}"))
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join(".oore.yaml");
+    std::fs::write(&file, "version: 1\nplatforms: [android]\n").unwrap();
+    let path = file.to_str().unwrap();
+
+    let saved = json(&[
+        "config",
+        "set",
+        "daemon_url",
+        "http://127.0.0.1:1",
+        "--json",
+    ]);
+    assert_eq!(saved["key"], "daemon_url");
+
+    let valid = json(&["pipeline", "validate", path, "--json"]);
+    assert_eq!(valid["valid"], true);
+    assert_eq!(valid["path"], path);
+
+    let printed = json(&["pipeline", "migrate", path, "--json"]);
+    assert_eq!(printed["migrated"], true);
+    assert_eq!(printed["written_to"], serde_json::Value::Null);
+    let written = json(&["pipeline", "migrate", path, "--write", "--json"]);
+    assert_eq!(written["written_to"], path);
+    assert_eq!(
+        written["yaml"].as_str().unwrap(),
+        std::fs::read_to_string(&file).unwrap()
+    );
+    assert_eq!(
+        json(&["pipeline", "migrate", path, "--json"])["migrated"],
+        false
+    );
+}
+
+#[test]
+fn a_backup_succeeds_after_one_that_was_stopped_midway() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name).display().to_string();
+    let (database, key, output) = (path("oore.db"), path("encryption.key"), path("b.tar.gz"));
+    std::fs::write(&database, b"").unwrap();
+    std::fs::write(&key, [7u8; 32]).unwrap();
+    // What a killed attempt leaves behind.
+    std::fs::write(path(".b.tar.gz.tmp"), b"half an archive").unwrap();
+
+    let created = oore(
+        &[
+            "backup",
+            "create",
+            "--output",
+            &output,
+            "--state-file",
+            &database,
+            "--key-file",
+            &key,
+        ],
+        &[],
+    );
+    assert!(created.status.success(), "{created:?}");
+    assert!(std::path::Path::new(&output).is_file());
+    assert!(!std::path::Path::new(&path(".b.tar.gz.tmp")).exists());
+}

@@ -286,6 +286,14 @@ pub(crate) fn recover_interrupted_update(
 ) -> anyhow::Result<Option<RecoveredDaemon>> {
     clear_abandoned_claims(install_root)?;
     let Some(recovered) = restore_held_daemon(install_root)? else {
+        // The backend is in place, but an update that stopped before or after
+        // it replaced the files still reports that it is running.
+        if !abandoned_transactions(install_root)?.is_empty() && !update_is_claimed(install_root)? {
+            fail_in_flight_status(
+                &install_root.join(STATUS_FILE),
+                "The update stopped before it finished. Check the installed version, then try the update again if you need it.",
+            )?;
+        }
         return Ok(None);
     };
     let error = match &recovered {
@@ -331,31 +339,7 @@ fn restore_held_daemon(install_root: &Path) -> anyhow::Result<Option<RecoveredDa
     if fs::symlink_metadata(&installed).is_ok() {
         return Ok(None);
     }
-    let mut transactions = Vec::new();
-    let entries = match fs::read_dir(install_root) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(error)
-                .with_context(|| format!("failed to inspect {}", install_root.display()));
-        }
-    };
-    for entry in entries {
-        let entry = entry?;
-        let metadata = entry.metadata()?;
-        if metadata.is_dir()
-            && entry
-                .file_name()
-                .to_string_lossy()
-                .starts_with(TRANSACTION_PREFIX)
-        {
-            transactions.push((metadata.modified()?, entry.path()));
-        }
-    }
-    // Newest first: an older directory can only hold an executable that a
-    // later update already replaced.
-    transactions.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
-    for (_, transaction) in transactions {
+    for transaction in abandoned_transactions(install_root)? {
         let candidate = transaction.join(FAILED_CANDIDATE);
         if candidate.is_file() {
             fs::rename(&candidate, &installed).with_context(|| {
@@ -387,6 +371,56 @@ fn restore_held_daemon(install_root: &Path) -> anyhow::Result<Option<RecoveredDa
         }
     }
     Ok(None)
+}
+
+/// The directories that supervised updates left behind, newest first: an
+/// older one can only hold an executable that a later update already
+/// replaced. The caller must hold the lifecycle lock, which a live supervisor
+/// holds for its whole transaction.
+pub(crate) fn abandoned_transactions(install_root: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    let mut transactions = Vec::new();
+    let entries = match fs::read_dir(install_root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("failed to inspect {}", install_root.display()));
+        }
+    };
+    for entry in entries {
+        let entry = entry?;
+        let metadata = entry.metadata()?;
+        if metadata.is_dir()
+            && entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(TRANSACTION_PREFIX)
+        {
+            transactions.push((metadata.modified()?, entry.path()));
+        }
+    }
+    transactions.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
+    Ok(transactions.into_iter().map(|(_, path)| path).collect())
+}
+
+/// Whether a supervisor that still runs has claimed an update request.
+/// Claims of stopped ones are cleared first by [`clear_abandoned_claims`].
+fn update_is_claimed(install_root: &Path) -> anyhow::Result<bool> {
+    let entries = match fs::read_dir(install_root.join("run")) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error).context("failed to inspect the update claims"),
+    };
+    for entry in entries {
+        if entry?
+            .file_name()
+            .to_string_lossy()
+            .starts_with(ACTIVE_REQUEST_PREFIX)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn replace_from_snapshot(snapshot: &Path, destination: &Path) -> anyhow::Result<()> {
@@ -617,6 +651,29 @@ mod tests {
         );
         assert!(transaction.join("oored.held").is_file());
         assert_eq!(status(root.path()).phase, RuntimeUpdatePhase::Idle);
+    }
+
+    #[test]
+    fn an_update_killed_with_the_daemon_in_place_stops_reporting_progress() {
+        let root = tempfile::tempdir().unwrap();
+        install_with_daemon(root.path());
+        fs::create_dir(root.path().join(".supervised-update-1")).unwrap();
+        let status_path = root.path().join(".runtime-update-status.json");
+        write_status(&status_path, RuntimeUpdatePhase::Updating, None).unwrap();
+
+        // A supervisor that waits for the lock still owns the status.
+        let claim = root.path().join(format!(
+            "run/runtime-update-active-{}.json",
+            std::process::id()
+        ));
+        fs::create_dir_all(claim.parent().unwrap()).unwrap();
+        fs::write(&claim, b"{}").unwrap();
+        recover_interrupted_update(root.path()).unwrap();
+        assert_eq!(status(root.path()).phase, RuntimeUpdatePhase::Updating);
+
+        fs::remove_file(&claim).unwrap();
+        recover_interrupted_update(root.path()).unwrap();
+        assert_eq!(status(root.path()).phase, RuntimeUpdatePhase::Failed);
     }
 
     #[test]
