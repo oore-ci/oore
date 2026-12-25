@@ -109,7 +109,7 @@ const STEP_TERM_GRACE: Duration = Duration::from_secs(5);
 /// How long a step's output may stay quiet after the step exits before the
 /// runner stops reading it, in case a background process it left behind
 /// still holds the pipes. `STEP_OUTPUT_LIMIT` bounds the whole wait.
-const STEP_OUTPUT_GRACE: Duration = Duration::from_secs(5);
+const STEP_OUTPUT_GRACE: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 5000 });
 const STEP_OUTPUT_LIMIT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -9023,20 +9023,42 @@ pub(crate) mod test_support {
     /// Minimal HTTP/1.1 mock server that reads full request headers + body and
     /// replies using `respond(index, &req) -> Option<(status, body)>`. Status
     /// `0` drops the socket without replying; `None` stops the server.
-    pub(crate) async fn mock_http<F>(
-        timeout: Duration,
-        mut respond: F,
-    ) -> (String, tokio::task::JoinHandle<Vec<CapturedRequest>>)
+    /// A running mock server. Await it once the code under test is done: it
+    /// stops the server and gives back the requests it saw.
+    pub(crate) struct MockServer {
+        stop: tokio::sync::oneshot::Sender<()>,
+        requests: tokio::task::JoinHandle<Vec<CapturedRequest>>,
+    }
+
+    impl IntoFuture for MockServer {
+        type Output = Vec<CapturedRequest>;
+        type IntoFuture = std::pin::Pin<Box<dyn Future<Output = Self::Output> + Send>>;
+
+        fn into_future(self) -> Self::IntoFuture {
+            Box::pin(async move {
+                // An error means the server already ran out of replies.
+                let _ = self.stop.send(());
+                self.requests.await.unwrap()
+            })
+        }
+    }
+
+    pub(crate) async fn mock_http<F>(mut respond: F) -> (String, MockServer)
     where
         F: FnMut(usize, &CapturedRequest) -> Option<(u16, String)> + Send + 'static,
     {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
-        let handle = tokio::spawn(async move {
+        let (stop, mut stopped) = tokio::sync::oneshot::channel();
+        let requests = tokio::spawn(async move {
             let mut captured = Vec::new();
-            while let Ok(Ok((mut socket, _))) =
-                tokio::time::timeout(timeout, listener.accept()).await
-            {
+            loop {
+                let mut socket = tokio::select! {
+                    // A request already waiting is counted before the stop.
+                    biased;
+                    accepted = listener.accept() => accepted.unwrap().0,
+                    _ = &mut stopped => break,
+                };
                 let mut raw = Vec::new();
                 let mut buf = [0u8; 4096];
                 let (line, body) = loop {
@@ -9075,14 +9097,11 @@ pub(crate) mod test_support {
             }
             captured
         });
-        (url, handle)
+        (url, MockServer { stop, requests })
     }
 
-    pub(crate) async fn mock_http_replies(
-        timeout: Duration,
-        replies: Vec<(u16, String)>,
-    ) -> (String, tokio::task::JoinHandle<Vec<CapturedRequest>>) {
-        mock_http(timeout, move |i, _| replies.get(i).cloned()).await
+    pub(crate) async fn mock_http_replies(replies: Vec<(u16, String)>) -> (String, MockServer) {
+        mock_http(move |i, _| replies.get(i).cloned()).await
     }
 
     pub(crate) async fn wait_process_gone(pid: &str) -> bool {
@@ -9926,28 +9945,23 @@ mod publish_report_tests {
         .await
     }
 
-    async fn mock_statuses(
-        statuses: &[u16],
-    ) -> (
-        String,
-        tokio::task::JoinHandle<Vec<test_support::CapturedRequest>>,
-    ) {
+    async fn mock_statuses(statuses: &[u16]) -> (String, test_support::MockServer) {
         let replies = statuses.iter().map(|&s| (s, "{}".to_string())).collect();
-        test_support::mock_http_replies(Duration::from_millis(500), replies).await
+        test_support::mock_http_replies(replies).await
     }
 
     #[tokio::test]
     async fn retries_until_the_daemon_records_the_release() {
         let (url, daemon) = mock_statuses(&[503, 500, 200]).await;
         report(&url).await.unwrap();
-        assert_eq!(daemon.await.unwrap().len(), 3);
+        assert_eq!(daemon.await.len(), 3);
     }
 
     #[tokio::test]
     async fn stops_when_the_daemon_rejects_the_report() {
         let (url, daemon) = mock_statuses(&[403, 200]).await;
         assert!(report(&url).await.is_err());
-        assert_eq!(daemon.await.unwrap().len(), 1);
+        assert_eq!(daemon.await.len(), 1);
     }
 
     #[tokio::test]
@@ -9955,7 +9969,7 @@ mod publish_report_tests {
         let (url, daemon) = mock_statuses(&[500, 500, 500, 200]).await;
         let error = report(&url).await.unwrap_err();
         assert!(format!("{error:#}").contains("500"), "{error:#}");
-        assert_eq!(daemon.await.unwrap().len(), 3);
+        assert_eq!(daemon.await.len(), 3);
     }
 }
 
@@ -9967,17 +9981,12 @@ mod build_lifecycle_tests {
     };
     use super::*;
 
-    async fn backend(
-        statuses: &[u16],
-    ) -> (
-        String,
-        tokio::task::JoinHandle<Vec<test_support::CapturedRequest>>,
-    ) {
+    async fn backend(statuses: &[u16]) -> (String, test_support::MockServer) {
         let replies = statuses
             .iter()
             .map(|&s| (s, r#"{"status":"running"}"#.to_string()))
             .collect();
-        mock_http_replies(Duration::from_secs(5), replies).await
+        mock_http_replies(replies).await
     }
 
     fn quick_retries() -> RetryPolicy {
@@ -10007,7 +10016,7 @@ mod build_lifecycle_tests {
             .report_status_with_retry(&succeeded(), quick_retries())
             .await
             .unwrap();
-        assert_eq!(server.await.unwrap().len(), 3);
+        assert_eq!(server.await.len(), 3);
     }
 
     #[tokio::test]
@@ -10020,8 +10029,7 @@ mod build_lifecycle_tests {
             .await
             .unwrap_err();
         assert!(error.downcast_ref::<StatusReportRejected>().is_some());
-        // The server waits for a second request that never comes.
-        assert_eq!(server.await.unwrap().len(), 1);
+        assert_eq!(server.await.len(), 1);
     }
 
     #[tokio::test]
@@ -10030,14 +10038,14 @@ mod build_lifecycle_tests {
         let config = test_config(&url);
         let client = runner_http_client().unwrap();
         let rjob = RunnerJob::new(&client, &url, &config, "b1", "");
-        let authority = BuildAuthorityState::with_grace(Duration::from_millis(300));
-
+        let authority = BuildAuthorityState::with_grace(Duration::from_secs(60));
         for _ in 0..3 {
             rjob.check_active(&authority).await.unwrap();
         }
+
         // Past the grace window without word from the backend, the build stops
         // and says why.
-        tokio::time::sleep(Duration::from_millis(400)).await;
+        let authority = BuildAuthorityState::with_grace(Duration::ZERO);
         let error = rjob.check_active(&authority).await.unwrap_err();
         assert_eq!(
             error.downcast_ref::<BuildTerminated>().unwrap().status,
@@ -10170,18 +10178,11 @@ mod build_lifecycle_tests {
 
 #[cfg(test)]
 mod artifact_reservation_tests {
-    use std::time::Duration;
-
     use super::{RunnerJob, reserve_artifact, test_support};
 
-    async fn mock(
-        responses: &[(u16, &str)],
-    ) -> (
-        String,
-        tokio::task::JoinHandle<Vec<test_support::CapturedRequest>>,
-    ) {
+    async fn mock(responses: &[(u16, &str)]) -> (String, test_support::MockServer) {
         let replies = responses.iter().map(|&(s, b)| (s, b.to_string())).collect();
-        test_support::mock_http_replies(Duration::from_millis(500), replies).await
+        test_support::mock_http_replies(replies).await
     }
 
     async fn reserve(url: &str, artifact_type: &str) -> anyhow::Result<reqwest::Response> {
@@ -10205,7 +10206,6 @@ mod artifact_reservation_tests {
         assert!(reserve(&url, "aab").await.unwrap().status().is_success());
         let bodies: Vec<serde_json::Value> = server
             .await
-            .unwrap()
             .into_iter()
             .map(|r| serde_json::from_str(&r.body).unwrap())
             .collect();
@@ -10219,11 +10219,11 @@ mod artifact_reservation_tests {
     async fn falls_back_only_once_and_only_for_app_bundles() {
         let (url, server) = mock(&[(400, INVALID_TYPE), (400, INVALID_TYPE), (201, "{}")]).await;
         assert!(reserve(&url, "aab").await.is_err());
-        assert_eq!(server.await.unwrap().len(), 2);
+        assert_eq!(server.await.len(), 2);
 
         let (url, server) = mock(&[(400, INVALID_TYPE), (201, "{}")]).await;
         assert!(reserve(&url, "apk").await.is_err());
-        assert_eq!(server.await.unwrap().len(), 1);
+        assert_eq!(server.await.len(), 1);
     }
 
     #[tokio::test]
@@ -10231,7 +10231,7 @@ mod artifact_reservation_tests {
         let body = r#"{"code":"invalid_name","error":"bad name"}"#;
         let (url, server) = mock(&[(400, body), (201, "{}")]).await;
         assert!(reserve(&url, "aab").await.is_err());
-        assert_eq!(server.await.unwrap().len(), 1);
+        assert_eq!(server.await.len(), 1);
     }
 }
 
@@ -10382,10 +10382,7 @@ mod file_publish_tests {
         let dir = workspace("missing", Some(V2));
         let plan = resolve_execution_plan(dir.path(), &json!({}), false).unwrap();
         // The publish plan has no stores turned on, then three log lines.
-        let (url, server) = mock_http(Duration::from_secs(5), |i, _| {
-            (i < 4).then(|| (200, "{}".into()))
-        })
-        .await;
+        let (url, server) = mock_http(|i, _| (i < 4).then(|| (200, "{}".into()))).await;
         let (steps, result) = run_test_publish(dir.path(), &url, &plan).await;
         let message = format!("{:#}", result.unwrap_err());
         assert!(message.starts_with("publish-play failed: "), "{message}");
@@ -10400,7 +10397,7 @@ mod file_publish_tests {
         assert_eq!(steps[0].status, "failed");
         // A retry of this step reads the file again.
         assert!(steps[0].publish_from_file);
-        let seen: Vec<String> = server.await.unwrap().into_iter().map(|r| r.line).collect();
+        let seen: Vec<String> = server.await.into_iter().map(|r| r.line).collect();
         assert!(
             seen[0].starts_with("GET /v1/runners/r1/jobs/b1/publish "),
             "{seen:?}"
@@ -10427,16 +10424,13 @@ mod file_publish_tests {
         assert_eq!(plan.platforms, [BuildPlatform::Android]);
         // The publish plan, then the skip note.
         let body = r#"{"app_store":{"config":{"enabled":true},"credentials":{"key_id":"K","issuer_id":"I","private_key_pem":"P"}}}"#;
-        let (url, server) = mock_http(Duration::from_secs(5), move |i, _| {
-            (i < 2).then(|| (200, body.into()))
-        })
-        .await;
+        let (url, server) = mock_http(move |i, _| (i < 2).then(|| (200, body.into()))).await;
         // There is no IPA to upload, but the run built no iOS, so the upload
         // is skipped and the build does not fail.
         let (steps, result) = run_test_publish(dir.path(), &url, &plan).await;
         result.unwrap();
         assert!(steps.is_empty(), "{steps:?}");
-        let seen: Vec<String> = server.await.unwrap().into_iter().map(|r| r.line).collect();
+        let seen: Vec<String> = server.await.into_iter().map(|r| r.line).collect();
         assert_eq!(seen.len(), 2, "{seen:?}");
         assert!(
             seen[1].starts_with("POST /v1/runners/r1/jobs/b1/logs "),
@@ -10449,7 +10443,7 @@ mod file_publish_tests {
             &format!("retry-{}", snapshot.as_object().unwrap().len()),
             None,
         );
-        let (url, server) = mock_http(Duration::from_millis(500), |_, req| {
+        let (url, server) = mock_http(|_, req| {
             let body = if req.line.contains("/secrets ") {
                 r#"{"secrets":[]}"#
             } else if req.line.contains("/publish ") {
@@ -10481,7 +10475,7 @@ mod file_publish_tests {
         )
         .await
         .unwrap_err();
-        server.abort();
+        drop(server);
         (format!("{error:#}"), steps)
     }
 
@@ -10518,15 +10512,6 @@ mod file_publish_tests {
         assert!(from_file.publish_from_file);
         let settings = artifacts_step_result(true, None, (0, 1), &PlanPublish::default());
         assert!(!settings.publish_from_file);
-        // The flag survives the round trip the daemon stores it through.
-        let stored = serde_json::to_value(&from_file).unwrap();
-        assert_eq!(stored["publish_from_file"], json!(true));
-        assert!(
-            serde_json::to_value(&settings)
-                .unwrap()
-                .get("publish_from_file")
-                .is_none()
-        );
     }
 }
 

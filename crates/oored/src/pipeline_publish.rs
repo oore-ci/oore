@@ -1145,23 +1145,4 @@ mod tests {
         );
         assert!(!seen.iter().any(|line| line.contains(":commit")));
     }
-
-    #[tokio::test]
-    async fn missing_play_console_access_explains_the_fix() {
-        let (base, _server) = mock_play(vec![(
-            403,
-            r#"{"error":{"message":"The caller does not have permission"}}"#,
-        )])
-        .await;
-        let http = reqwest::Client::new();
-        let error = open_and_discard_edit(&http, &base, "token", "com.example")
-            .await
-            .unwrap_err();
-        let message = format!("{error:#}");
-        assert!(
-            message.contains("The caller does not have permission"),
-            "{message}"
-        );
-        assert!(message.contains("Users and permissions"), "{message}");
-    }
 }

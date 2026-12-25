@@ -523,97 +523,33 @@ fn row_to_state_file(row: &sqlx::sqlite::SqliteRow) -> anyhow::Result<SetupState
 
 #[cfg(test)]
 pub(crate) mod test_db {
-    use std::fmt::Write as _;
-
-    use sqlx::sqlite::{
-        SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous,
-    };
-    use sqlx::{Row, SqlitePool};
+    use sqlx::SqlitePool;
+    use sqlx::sqlite::{SqliteOwnedBuf, SqlitePoolOptions};
     use tokio::sync::OnceCell;
 
     use super::MIGRATOR;
 
-    static SCHEMA_SQL: OnceCell<String> = OnceCell::const_new();
     static TEMPLATE_DB_BYTES: OnceCell<Vec<u8>> = OnceCell::const_new();
 
-    async fn build_schema_sql() -> String {
-        let seed = SqlitePoolOptions::new()
+    async fn empty_pool() -> SqlitePool {
+        SqlitePoolOptions::new()
             .max_connections(1)
             .connect("sqlite::memory:")
             .await
-            .expect("connect seed in-memory sqlite");
-        MIGRATOR
-            .run(&seed)
-            .await
-            .expect("run migrations on seed sqlite");
-
-        let ddl_rows: Vec<(String,)> = sqlx::query_as(
-            "SELECT sql FROM sqlite_master \
-             WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' \
-             ORDER BY CASE type \
-                 WHEN 'table' THEN 0 \
-                 WHEN 'view' THEN 1 \
-                 WHEN 'index' THEN 2 \
-                 WHEN 'trigger' THEN 3 \
-                 ELSE 4 \
-             END, rowid",
-        )
-        .fetch_all(&seed)
-        .await
-        .expect("read sqlite_master");
-
-        let migration_rows = sqlx::query(
-            "SELECT version, description, CAST(installed_on AS TEXT) AS installed_on, \
-                    success, checksum, execution_time \
-             FROM _sqlx_migrations ORDER BY version",
-        )
-        .fetch_all(&seed)
-        .await
-        .expect("read _sqlx_migrations");
-
-        let mut script = String::from("BEGIN;\n");
-        for (sql,) in ddl_rows {
-            script.push_str(&sql);
-            script.push_str(";\n");
-        }
-        for row in migration_rows {
-            let version: i64 = row.get("version");
-            let description: String = row.get("description");
-            let installed_on: String = row.get("installed_on");
-            let success: bool = row.get("success");
-            let checksum: Vec<u8> = row.get("checksum");
-            let execution_time: i64 = row.get("execution_time");
-            let desc_escaped = description.replace('\'', "''");
-            let installed_escaped = installed_on.replace('\'', "''");
-            let checksum_hex = hex::encode(&checksum);
-            let _ = writeln!(
-                script,
-                "INSERT INTO _sqlx_migrations \
-                 (version, description, installed_on, success, checksum, execution_time) \
-                 VALUES ({version}, '{desc_escaped}', '{installed_escaped}', {}, X'{checksum_hex}', {execution_time});",
-                i32::from(success),
-            );
-        }
-        script.push_str("COMMIT;\n");
-        seed.close().await;
-        script
+            .expect("connect test in-memory sqlite")
     }
 
     /// Returns a fresh, isolated in-memory SQLite pool with all migrations applied.
-    ///
-    /// Runs the full migration suite once per test binary to derive the exact
-    /// net schema, then replays it inside one transaction per test.
     pub(crate) async fn pool() -> SqlitePool {
-        let schema = SCHEMA_SQL.get_or_init(build_schema_sql).await;
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
+        let template = SqliteOwnedBuf::try_from(template_db_bytes().await)
+            .expect("copy the template database");
+        let pool = empty_pool().await;
+        pool.acquire()
             .await
-            .expect("connect test in-memory sqlite");
-        sqlx::raw_sql(schema.as_str())
-            .execute(&pool)
+            .expect("acquire test connection")
+            .deserialize(None, template, false)
             .await
-            .expect("apply cached test schema");
+            .expect("load the template database");
         pool
     }
 
@@ -629,37 +565,18 @@ pub(crate) mod test_db {
         pool
     }
 
-    /// Returns the bytes of a pre-migrated SQLite database file, built once per
-    /// test binary for fast `SetupStore::connect` initialization in tests.
+    /// Returns the bytes of a migrated SQLite database. The migrations run once
+    /// per test binary; every test starts from a copy of the result.
     pub(crate) async fn template_db_bytes() -> &'static [u8] {
         TEMPLATE_DB_BYTES
             .get_or_init(|| async {
-                let schema = SCHEMA_SQL.get_or_init(build_schema_sql).await;
-                let dir = tempfile::tempdir().expect("create template db tempdir");
-                let path = dir.path().join("template.db");
-                let options = SqliteConnectOptions::new()
-                    .filename(&path)
-                    .create_if_missing(true)
-                    .journal_mode(SqliteJournalMode::Delete)
-                    .synchronous(SqliteSynchronous::Off);
-                let pool = SqlitePoolOptions::new()
-                    .max_connections(1)
-                    .connect_with(options)
-                    .await
-                    .expect("connect template sqlite");
-                sqlx::raw_sql(schema.as_str())
-                    .execute(&pool)
-                    .await
-                    .expect("apply cached schema to template sqlite");
-                MIGRATOR
-                    .run(&pool)
-                    .await
-                    .expect("verify template sqlite migrations");
-                pool.close().await;
-                std::fs::read(&path).expect("read template sqlite bytes")
+                let pool = empty_pool().await;
+                MIGRATOR.run(&pool).await.expect("run migrations");
+                let mut connection = pool.acquire().await.expect("acquire connection");
+                let bytes = connection.serialize(None).await.expect("serialize");
+                bytes.to_vec()
             })
             .await
-            .as_slice()
     }
 
     /// Starts a live test router backed by `store` on an ephemeral loopback port
@@ -765,27 +682,5 @@ pub(crate) mod test_db {
         pub(crate) async fn get(&self, token: &str, path: &str) -> (u16, serde_json::Value) {
             self.request("GET", Some(token), path, None).await
         }
-    }
-
-    #[tokio::test]
-    async fn cached_test_pool_matches_fresh_migration_schema() {
-        let fresh = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        MIGRATOR.run(&fresh).await.unwrap();
-
-        let cached = pool().await;
-        let query = "SELECT type, name, tbl_name, sql FROM sqlite_master \
-                     WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name";
-        let fresh_schema: Vec<(String, String, String, Option<String>)> =
-            sqlx::query_as(query).fetch_all(&fresh).await.unwrap();
-        let cached_schema: Vec<(String, String, String, Option<String>)> =
-            sqlx::query_as(query).fetch_all(&cached).await.unwrap();
-        assert_eq!(fresh_schema, cached_schema);
-
-        // Running MIGRATOR against the cached pool must be a clean no-op.
-        MIGRATOR.run(&cached).await.unwrap();
     }
 }

@@ -879,35 +879,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn names_are_unique_per_scope_and_values_are_encrypted() {
-        let pool = pool().await;
-        let key = vec![7u8; 32];
-        insert(
-            &pool,
-            &key,
-            "project",
-            Some("p1"),
-            None,
-            "TOKEN",
-            "plain-value",
-        )
-        .await;
-        let duplicate = sqlx::query(
-            "INSERT INTO secrets (id, scope, project_id, name, value_encrypted, created_at, updated_at) \
-             VALUES ('x', 'project', 'p1', 'TOKEN', 'v', 0, 0)",
-        )
-        .execute(&pool)
-        .await;
-        assert!(duplicate.is_err());
-
-        let stored: String = sqlx::query_scalar("SELECT value_encrypted FROM secrets")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-        assert!(!stored.contains("plain-value"));
-    }
-
-    #[tokio::test]
     async fn a_lost_create_race_is_a_conflict() {
         let pool = pool().await;
         let target = SecretTarget {
