@@ -1078,7 +1078,10 @@ pub(crate) async fn set_commit_status(
     if http_status == reqwest::StatusCode::TOO_MANY_REQUESTS {
         return Err(crate::commit_checks::RateLimited { wait_secs }.into());
     }
-    anyhow::bail!("GitLab returned {http_status} setting a commit status")
+    Err(crate::commit_checks::failed_report(
+        http_status,
+        format!("GitLab returned {http_status} setting a commit status"),
+    ))
 }
 
 pub(crate) async fn compare_commits(
