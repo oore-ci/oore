@@ -649,12 +649,13 @@ rm -rf \"$tmp\" {to}/\"$entry\"/\"${{tmp##*/}}\"; done; done",
 }
 
 /// Gives the guest Gradle home the host's `gradle.properties`, as a host
-/// build gets, and turns Gradle's build cache on unless that file decides.
+/// build gets. Without one, only the line that earlier runners added for the
+/// build cache goes: in this file it would overrule the app's own setting.
 fn gradle_properties_script(shared: &str, local: &str) -> String {
     let source = shell_quote(&format!("{shared}/gradle.properties"));
     let target = shell_quote(&format!("{local}/gradle.properties"));
     format!(
-        "mkdir -p {local} && if [ -f {source} ]; then cp {source} {target}; fi && {{ grep -qs '^[[:space:]]*org\\.gradle\\.caching[[:space:]]*[=:]' {target} || echo 'org.gradle.caching=true' >> {target}; }}",
+        "mkdir -p {local} && if [ -f {source} ]; then cp {source} {target}; elif [ -f {target} ]; then {{ grep -vx 'org\\.gradle\\.caching=true' {target} || true; }} > {target}.tmp && mv {target}.tmp {target}; fi",
         local = shell_quote(local),
     )
 }
@@ -1788,7 +1789,6 @@ mod tests {
 
         let properties = gradle_properties_script("/s", "/l");
         assert!(properties.contains("cp '/s/gradle.properties' '/l/gradle.properties'"));
-        assert!(properties.contains("echo 'org.gradle.caching=true' >> '/l/gradle.properties'"));
     }
 
     /// Runs the copy scripts against temp directories where rsync sits at the
@@ -1835,7 +1835,7 @@ mod tests {
         ));
         assert_eq!(
             fs::read_to_string(root.join("gradle-local/gradle.properties")).unwrap(),
-            "systemProp.https.proxyHost=proxy\norg.gradle.caching=true\n"
+            "systemProp.https.proxyHost=proxy\n"
         );
         for (rel, body) in [
             ("gradle-local/caches/transforms-4/abc/result.jar", "t"),
@@ -1930,19 +1930,22 @@ mod tests {
             "A"
         );
 
-        // A project that turns the build cache off keeps it off.
+        // A warm image keeps the file an earlier runner wrote.
+        fs::remove_file(root.join("gradle-share/gradle.properties")).unwrap();
         root.write(
-            "gradle-share/gradle.properties",
-            "org.gradle.caching=false\n",
+            "gradle-local/gradle.properties",
+            "org.gradle.jvmargs=-Xmx2g\norg.gradle.caching=true\n",
         );
-        run_sh_ok(&gradle_properties_script(
-            &path("gradle-share"),
-            &path("gradle-local"),
-        ));
-        assert_eq!(
-            fs::read_to_string(root.join("gradle-local/gradle.properties")).unwrap(),
-            "org.gradle.caching=false\n"
-        );
+        for _ in 0..2 {
+            run_sh_ok(&gradle_properties_script(
+                &path("gradle-share"),
+                &path("gradle-local"),
+            ));
+            assert_eq!(
+                fs::read_to_string(root.join("gradle-local/gradle.properties")).unwrap(),
+                "org.gradle.jvmargs=-Xmx2g\n"
+            );
+        }
 
         // Android SDK: only packages the image lacked are saved, and restored later.
         root.write("sdk/platforms/android-36/package.xml", "image");

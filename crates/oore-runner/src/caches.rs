@@ -514,6 +514,16 @@ impl RunnerCaches {
                 "  gradle: could not remove init scripts of earlier builds: {error}"
             ));
         }
+        match remove_damaged_gradle_outputs(&gradle) {
+            Ok(true) => observation.lines.push(
+                "  gradle: removed the compiled code of earlier builds, because a file of it was damaged"
+                    .to_string(),
+            ),
+            Ok(false) => {}
+            Err(error) => observation.lines.push(format!(
+                "  gradle: could not remove damaged compiled code: {error}"
+            )),
+        }
         match self.sync_host_gradle_properties(&gradle) {
             Ok(Some(source)) => observation.lines.push(format!(
                 "  gradle: using settings from {}",
@@ -917,6 +927,31 @@ fn find_lockfiles(workspace: &Path) -> Vec<(String, PathBuf)> {
     }
     found.sort();
     found
+}
+
+/// Empties Gradle's build cache when a build found a damaged entry in it.
+/// Gradle fails such a build and renames the entry to `*.failed`. It meets only
+/// one per build, so a disk that lost several would fail a build for each.
+fn remove_damaged_gradle_outputs(gradle_home: &Path) -> std::io::Result<bool> {
+    let Some(dir) = real_subdir(gradle_home, "caches/build-cache-1") else {
+        return Ok(false);
+    };
+    let entries: Vec<PathBuf> = fs::read_dir(dir)?
+        .flatten()
+        .map(|entry| entry.path())
+        .collect();
+    let damaged = |path: &PathBuf| path.extension().is_some_and(|ending| ending == "failed");
+    if !entries.iter().any(damaged) {
+        return Ok(false);
+    }
+    // Entries have no ending. The lock and the cleanup dates stay.
+    for path in entries
+        .iter()
+        .filter(|path| path.extension().is_none() || damaged(path))
+    {
+        remove_path(path)?;
+    }
+    Ok(true)
 }
 
 /// Whether the Gradle home or one of the project's builds has its own say on
@@ -1365,6 +1400,41 @@ mod tests {
             write(&properties, b"org.gradle.caching=false\n");
             fs::remove_file(&file).unwrap();
         }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn one_damaged_gradle_output_removes_them_all() {
+        let dir = temp_dir("gradle-damaged");
+        let caches = caches(&dir, GIB);
+        let workspace = dir.join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        let outputs = caches
+            .scope_root(&CacheScope::HOST)
+            .join("gradle/caches/build-cache-1");
+        for name in ["0a", "0b", "build-cache-1.lock", "gc.properties"] {
+            write(&outputs.join(name), b"x");
+        }
+        let names = || {
+            let mut names: Vec<_> = fs::read_dir(&outputs)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+        caches.observe(CacheScope::HOST, &workspace);
+        assert_eq!(names().len(), 4);
+
+        fs::rename(outputs.join("0a"), outputs.join("0a.failed")).unwrap();
+        let observation = caches.observe(CacheScope::HOST, &workspace);
+        assert_eq!(names(), ["build-cache-1.lock", "gc.properties"]);
+        assert!(
+            observation
+                .lines
+                .iter()
+                .any(|line| line.contains("damaged"))
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 
