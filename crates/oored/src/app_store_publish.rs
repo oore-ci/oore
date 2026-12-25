@@ -3494,6 +3494,7 @@ mod tests {
             }),
             submit_for_review,
             approvers: None,
+            notification_channel_id: None,
         }
     }
 

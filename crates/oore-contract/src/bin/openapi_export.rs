@@ -1165,11 +1165,11 @@ define_api! {
             get list_project_environments "/v1/projects/{project_id}/environments" => "List project environments" | "Environments in promotion order, each with its newest release, plus pending promotions and the most recent decided ones.",
                 params = [project_id],
                 res = [(200, ListProjectEnvironmentsResponse, "Environments and promotions"), e404_project];
-            post create_project_environment "/v1/projects/{project_id}/environments" => "Create environment" | "Adds an environment at the end of the promotion path. Requires the project maintainer role. A release recorded on the environment's store and track belongs to it.",
+            post create_project_environment "/v1/projects/{project_id}/environments" => "Create environment" | "Adds an environment at the end of the promotion path. Requires the project maintainer role, and the right to change notification channels to set `notification_channel_id`. A release recorded on the environment's store and track belongs to it.",
                 params = [project_id],
                 body = CreateProjectEnvironmentRequest,
                 res = [(200, ProjectEnvironment, "Created environment"), e400, e403, e404_project, err(409, "Key, or store and track, already used")];
-            patch update_project_environment "/v1/projects/{project_id}/environments/{environment_id}" => "Update environment" | "Changes the name, track, approval rule, rollout policy or position. Requires the project maintainer role.",
+            patch update_project_environment "/v1/projects/{project_id}/environments/{environment_id}" => "Update environment" | "Changes the name, track, approval rule, rollout policy, notification channel or position. Requires the project maintainer role, and the right to change notification channels to set `notification_channel_id`.",
                 params = [project_id, environment_id],
                 body = UpdateProjectEnvironmentRequest,
                 res = [(200, ProjectEnvironment, "Updated environment"), e400, e403, e404, err(409, "Store and track already used")];

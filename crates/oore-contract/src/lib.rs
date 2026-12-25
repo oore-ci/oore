@@ -8516,6 +8516,10 @@ pub struct ProjectEnvironment {
     /// someone to submit it in App Store Connect.
     #[serde(default)]
     pub submit_for_review: bool,
+    /// The channel that gets this environment's release and promotion
+    /// events. Only shown to people who may see notification channels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notification_channel: Option<EnvironmentNotificationChannel>,
     /// The newest release in this environment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_release: Option<Release>,
@@ -8523,6 +8527,17 @@ pub struct ProjectEnvironment {
     pub promotable: bool,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+/// The notification channel an environment names.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct EnvironmentNotificationChannel {
+    pub id: String,
+    pub name: String,
+    /// While a channel is off, the environment's events go to the other
+    /// matching channels.
+    pub enabled: bool,
 }
 
 /// The lowest project role that may approve promotions into an environment.
@@ -8674,6 +8689,13 @@ pub struct CreateProjectEnvironmentRequest {
     /// Who may approve promotions. Defaults to any project maintainer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approvers: Option<EnvironmentApproversInput>,
+    /// Send this environment's release and promotion events to this channel
+    /// instead of every matching one. It must be for every app or for this
+    /// one, and its event filter still applies: events it leaves out go to
+    /// the other matching channels. Choosing one takes the right to change
+    /// notification channels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notification_channel_id: Option<String>,
 }
 
 /// Changes to an environment. The key and store are fixed once created.
@@ -8696,6 +8718,11 @@ pub struct UpdateProjectEnvironmentRequest {
     /// them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approvers: Option<EnvironmentApproversInput>,
+    /// Replaces the notification channel; an empty string removes it. Leave
+    /// out (or send null) to keep it. Changing it takes the right to change
+    /// notification channels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notification_channel_id: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

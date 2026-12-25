@@ -28,21 +28,23 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use oore_contract::{
     ApproverRole, CreateProjectEnvironmentRequest, CreatePromotionRequest, EnvironmentApprover,
-    EnvironmentApprovers, EnvironmentApproversInput, EnvironmentPromotion,
-    ListProjectEnvironmentsResponse, OkResponse, ProjectEnvironment, ProjectRole,
-    PromotionDecisionRequest, PromotionState, Release, ReleaseApprovalGate, ReleasePolicy,
-    ReleaseState, ReleaseStore, UpdateProjectEnvironmentRequest,
+    EnvironmentApprovers, EnvironmentApproversInput, EnvironmentNotificationChannel,
+    EnvironmentPromotion, ListProjectEnvironmentsResponse, OkResponse, ProjectEnvironment,
+    ProjectRole, PromotionDecisionRequest, PromotionState, Release, ReleaseApprovalGate,
+    ReleasePolicy, ReleaseState, ReleaseStore, UpdateProjectEnvironmentRequest,
 };
 use sqlx::sqlite::SqliteRow;
-use sqlx::{Row, SqlitePool};
+use sqlx::{Row, SqliteConnection, SqlitePool};
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use crate::AppState;
 use crate::extractors::AuthUser;
+use crate::notification_dispatch::{PromotionEvent, enqueue_promotion, wake_deliveries};
 use crate::project_rbac::{
     EffectiveProjectRole, ProjectPermission, check_project_permission, require_project_permission,
 };
+use crate::rbac::check_permission;
 use crate::releases::{
     MAX_REASON_LEN, NewRelease, PromotionRefused, PromotionTarget, RELEASE_SELECT, ReleaseActor,
     ReleaseDeps, ReleaseError, allowed_actions, clean_reason, finish_create, insert_release,
@@ -440,6 +442,11 @@ fn approvers_audit(approvers: &EnvironmentApprovers) -> serde_json::Value {
     })
 }
 
+/// Environments with the channel each one names.
+const ENVIRONMENT_SELECT: &str = "SELECT e.*, nc.name AS channel_name, nc.enabled AS channel_enabled \
+     FROM project_environments e \
+     LEFT JOIN notification_channels nc ON nc.id = e.notification_channel_id";
+
 fn row_to_environment(row: &SqliteRow) -> Result<ProjectEnvironment, EnvironmentError> {
     let store: ReleaseStore = row
         .get::<String, _>("store")
@@ -467,6 +474,13 @@ fn row_to_environment(row: &SqliteRow) -> Result<ProjectEnvironment, Environment
         },
         rollout_policy,
         submit_for_review: row.flag("submit_for_review"),
+        notification_channel: row.get::<Option<String>, _>("channel_name").map(|name| {
+            EnvironmentNotificationChannel {
+                id: row.get("notification_channel_id"),
+                name,
+                enabled: row.flag("channel_enabled"),
+            }
+        }),
         latest_release: None,
         promotable: true,
         created_at: row.get("created_at"),
@@ -502,12 +516,14 @@ pub(crate) async fn load_environment(
     project_id: &str,
     environment_id: &str,
 ) -> Result<ProjectEnvironment, EnvironmentError> {
-    let row = sqlx::query("SELECT * FROM project_environments WHERE id = ?1 AND project_id = ?2")
-        .bind(environment_id)
-        .bind(project_id)
-        .fetch_optional(pool)
-        .await?
-        .ok_or(EnvironmentError::NotFound("Environment not found"))?;
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "{ENVIRONMENT_SELECT} WHERE e.id = ?1 AND e.project_id = ?2"
+    )))
+    .bind(environment_id)
+    .bind(project_id)
+    .fetch_optional(pool)
+    .await?
+    .ok_or(EnvironmentError::NotFound("Environment not found"))?;
     let mut environment = row_to_environment(&row)?;
     fill_approvers(pool, &mut environment).await?;
     Ok(environment)
@@ -565,8 +581,7 @@ const PROMOTION_SELECT: &str = "SELECT pr.*, e.name AS environment_name, b.build
 
 fn row_to_promotion(
     row: &SqliteRow,
-    viewer: Viewer<'_>,
-    approvers: Option<&EnvironmentApprovers>,
+    decider: Option<(Viewer<'_>, &EnvironmentApprovers)>,
 ) -> Result<EnvironmentPromotion, EnvironmentError> {
     let state: PromotionState = row
         .get::<String, _>("state")
@@ -593,7 +608,7 @@ fn row_to_promotion(
         decided_by_email: row.get("decided_by_email"),
         decided_at: row.get("decided_at"),
         can_decide: state == PromotionState::Pending
-            && approvers.is_some_and(|approvers| {
+            && decider.is_some_and(|(viewer, approvers)| {
                 approval_basis(viewer.role, viewer.user_id, approvers).is_some()
             }),
         created_at: row.get("created_at"),
@@ -631,7 +646,7 @@ async fn load_promotion_with_environment(
     .ok_or(EnvironmentError::NotFound("Promotion not found"))?;
     let environment_id: String = row.get("environment_id");
     let environment = load_environment(pool, project_id, &environment_id).await?;
-    let promotion = row_to_promotion(&row, viewer, Some(&environment.approvers))?;
+    let promotion = row_to_promotion(&row, Some((viewer, &environment.approvers)))?;
     Ok((promotion, environment))
 }
 
@@ -654,6 +669,78 @@ async fn audit(
     .await;
 }
 
+fn channel_id(env: &ProjectEnvironment) -> Option<&str> {
+    env.notification_channel
+        .as_ref()
+        .map(|channel| channel.id.as_str())
+}
+
+/// The channel id to store. Empty means none. A channel limited to another
+/// app would show that app's team this one's releases, so it is refused.
+async fn check_channel(
+    conn: &mut SqliteConnection,
+    project_id: &str,
+    requested: &str,
+) -> Result<Option<String>, EnvironmentError> {
+    let requested = requested.trim();
+    if requested.is_empty() {
+        return Ok(None);
+    }
+    let usable: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM notification_channels \
+         WHERE id = ?1 AND (project_id IS NULL OR project_id = ?2)",
+    )
+    .bind(requested)
+    .bind(project_id)
+    .fetch_optional(conn)
+    .await?;
+    if usable.is_none() {
+        return Err(EnvironmentError::Invalid(
+            "notification_channel_id does not match a notification channel for this app".into(),
+        ));
+    }
+    Ok(Some(requested.to_string()))
+}
+
+/// Tell the notification channels what happened to a promotion. A failure
+/// is logged: it must not undo or block the promotion itself.
+async fn notify_promotion(
+    conn: &mut SqliteConnection,
+    environment: &ProjectEnvironment,
+    promotion_id: &str,
+    event: PromotionEvent,
+) {
+    let queued = async {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "{PROMOTION_SELECT} WHERE pr.id = ?1"
+        )))
+        .bind(promotion_id)
+        .fetch_one(&mut *conn)
+        .await?;
+        let promotion = row_to_promotion(&row, None)
+            .map_err(|error| anyhow::anyhow!("unreadable promotion: {error:?}"))?;
+        enqueue_promotion(conn, event, &promotion, environment).await
+    }
+    .await;
+    if let Err(error) = queued {
+        warn!(%error, promotion_id, "promotion notification not queued");
+    }
+}
+
+/// [`notify_promotion`] outside a transaction, sent right away.
+async fn notify_promotion_now(
+    pool: &SqlitePool,
+    environment: &ProjectEnvironment,
+    promotion_id: &str,
+    event: PromotionEvent,
+) {
+    match pool.acquire().await {
+        Ok(mut conn) => notify_promotion(&mut conn, environment, promotion_id, event).await,
+        Err(error) => warn!(%error, promotion_id, "promotion notification not queued"),
+    }
+    wake_deliveries();
+}
+
 fn env_audit_fields(env: &ProjectEnvironment) -> serde_json::Value {
     serde_json::json!({
         "name": env.name,
@@ -662,6 +749,7 @@ fn env_audit_fields(env: &ProjectEnvironment) -> serde_json::Value {
         "approvers": approvers_audit(&env.approvers),
         "rollout_policy": env.rollout_policy,
         "submit_for_review": env.submit_for_review,
+        "notification_channel_id": channel_id(env),
         "position": env.position,
     })
 }
@@ -700,13 +788,15 @@ pub(crate) async fn create_environment(
         )));
     }
     check_approver_members(&mut tx, project_id, &approver_ids).await?;
+    let requested_channel = request.notification_channel_id.as_deref().unwrap_or("");
+    let notification_channel_id = check_channel(&mut tx, project_id, requested_channel).await?;
     let id = Uuid::new_v4().to_string();
     let now = now_unix();
     let inserted = sqlx::query(
         "INSERT INTO project_environments (id, project_id, env_key, name, position, store, track, \
          approval_required, policy_json, created_by, updated_by, created_at, updated_at, \
-         submit_for_review, approver_role) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11, ?11, ?12, ?13)",
+         submit_for_review, approver_role, notification_channel_id) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11, ?11, ?12, ?13, ?14)",
     )
     .bind(&id)
     .bind(project_id)
@@ -721,6 +811,7 @@ pub(crate) async fn create_environment(
     .bind(now)
     .bind(request.submit_for_review)
     .bind(approver_role.map(ApproverRole::as_str))
+    .bind(&notification_channel_id)
     .execute(&mut *tx)
     .await;
     if let Err(error) = inserted {
@@ -753,6 +844,7 @@ pub(crate) async fn create_environment(
             "approvers": approvers_audit(&environment.approvers),
             "rollout_policy": environment.rollout_policy,
             "submit_for_review": environment.submit_for_review,
+            "notification_channel_id": channel_id(&environment),
         }),
     )
     .await;
@@ -828,10 +920,21 @@ pub(crate) async fn update_environment(
     if let Some((_, user_ids)) = &approvers {
         check_approver_members(&mut tx, project_id, user_ids).await?;
     }
+    let notification_channel_id = match &request.notification_channel_id {
+        Some(requested) => check_channel(&mut tx, project_id, requested).await?,
+        // Read here, so a channel deleted since `current` was loaded stays gone.
+        None => sqlx::query_scalar(
+            "SELECT notification_channel_id FROM project_environments WHERE id = ?1",
+        )
+        .bind(environment_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .flatten(),
+    };
     let updated = sqlx::query(
         "UPDATE project_environments SET name = ?1, track = ?2, approval_required = ?3, \
          policy_json = ?4, position = ?5, updated_by = ?6, updated_at = ?7, submit_for_review = ?10, \
-         approver_role = ?11 \
+         approver_role = ?11, notification_channel_id = ?12 \
          WHERE id = ?8 AND project_id = ?9",
     )
     .bind(&name)
@@ -845,6 +948,7 @@ pub(crate) async fn update_environment(
     .bind(project_id)
     .bind(submit_for_review)
     .bind(approver_role.map(ApproverRole::as_str))
+    .bind(&notification_channel_id)
     .execute(&mut *tx)
     .await;
     match updated {
@@ -914,12 +1018,30 @@ pub(crate) async fn delete_environment(
         };
         guards.push(guard);
     }
+    // The promotions go with the environment, so what their notifications
+    // say is read, and their channel chosen, before the delete.
+    sqlx::query(
+        "UPDATE environment_promotions SET state = 'rejected', decided_by = ?1, decided_at = ?2, \
+         decision_reason = ?3, updated_at = ?2 WHERE environment_id = ?4 AND state = 'pending'",
+    )
+    .bind(actor.user_id())
+    .bind(now_unix())
+    .bind(ENVIRONMENT_DELETED)
+    .bind(environment_id)
+    .execute(&mut *tx)
+    .await?;
+    for (id, _, state) in &open {
+        if state == "pending" {
+            notify_promotion(&mut tx, &current, id, PromotionEvent::Rejected).await;
+        }
+    }
     sqlx::query("DELETE FROM project_environments WHERE id = ?1 AND project_id = ?2")
         .bind(environment_id)
         .bind(project_id)
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
+    wake_deliveries();
     for (id, build_id, state) in &open {
         let mut details = serde_json::json!({
             "actor_email": actor.email(),
@@ -961,9 +1083,9 @@ pub(crate) async fn list_environments(
     viewer: Viewer<'_>,
 ) -> Result<ListProjectEnvironmentsResponse, EnvironmentError> {
     let role = viewer.role;
-    let rows = sqlx::query(
-        "SELECT * FROM project_environments WHERE project_id = ?1 ORDER BY position, created_at",
-    )
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "{ENVIRONMENT_SELECT} WHERE e.project_id = ?1 ORDER BY e.position, e.created_at"
+    )))
     .bind(project_id)
     .fetch_all(pool)
     .await?;
@@ -1005,7 +1127,8 @@ pub(crate) async fn list_environments(
         .iter()
         .map(|row| {
             let environment_id: String = row.get("environment_id");
-            row_to_promotion(row, viewer, approvers.get(environment_id.as_str()).copied())
+            let approvers = approvers.get(environment_id.as_str()).copied();
+            row_to_promotion(row, approvers.map(|approvers| (viewer, approvers)))
         })
         .collect::<Result<_, _>>()?;
     Ok(ListProjectEnvironmentsResponse {
@@ -1308,6 +1431,8 @@ pub(crate) async fn request_promotion(
 
     if state == PromotionState::Promoting {
         execute_promotion(deps, &id, &environment, &source, actor, reason.as_deref()).await?;
+    } else {
+        notify_promotion_now(deps.pool, &environment, &id, PromotionEvent::Requested).await;
     }
     let viewer = Viewer {
         role,
@@ -1408,6 +1533,12 @@ pub(crate) async fn decide_promotion(
         }),
     )
     .await;
+    let event = if approve {
+        PromotionEvent::Approved
+    } else {
+        PromotionEvent::Rejected
+    };
+    notify_promotion_now(deps.pool, &environment, promotion_id, event).await;
 
     if approve {
         // The build may have changed while the promotion waited.
@@ -1641,6 +1772,33 @@ async fn role_with(
     Ok(role)
 }
 
+/// Choosing where notifications go takes the right to change notification
+/// channels, on top of the right to change the environment.
+async fn require_channel_choice(
+    state: &AppState,
+    auth: &AuthUser,
+    requested: Option<&str>,
+) -> Result<(), ApiFailure> {
+    if requested.is_some() {
+        check_permission(&state.enforcer, &auth.0.role, "instance_settings", "write").await?;
+    }
+    Ok(())
+}
+
+/// Leave out which channel an environment names for people who may not see
+/// notification channels.
+async fn hide_channels(state: &AppState, auth: &AuthUser, environments: &mut [ProjectEnvironment]) {
+    let sees_channels = state
+        .enforcer
+        .check(&auth.0.role, "instance_settings", "read")
+        .await;
+    if !sees_channels {
+        for environment in environments {
+            environment.notification_channel = None;
+        }
+    }
+}
+
 /// `GET /v1/projects/{project_id}/environments`
 pub async fn list_project_environments(
     State(state): State<Arc<AppState>>,
@@ -1652,10 +1810,11 @@ pub async fn list_project_environments(
         role: &role,
         user_id: Some(&auth.0.user_id),
     };
-    list_environments(&state.db, &project_id, viewer)
+    let mut listed = list_environments(&state.db, &project_id, viewer)
         .await
-        .map(Json)
-        .map_err(EnvironmentError::into_api)
+        .map_err(EnvironmentError::into_api)?;
+    hide_channels(&state, &auth, &mut listed.environments).await;
+    Ok(Json(listed))
 }
 
 /// `POST /v1/projects/{project_id}/environments`
@@ -1672,10 +1831,12 @@ pub async fn create_project_environment(
         ProjectPermission::ManageReleases,
     )
     .await?;
-    create_environment(&state.db, &project_id, &user_actor(&auth), request)
+    require_channel_choice(&state, &auth, request.notification_channel_id.as_deref()).await?;
+    let mut environment = create_environment(&state.db, &project_id, &user_actor(&auth), request)
         .await
-        .map(Json)
-        .map_err(EnvironmentError::into_api)
+        .map_err(EnvironmentError::into_api)?;
+    hide_channels(&state, &auth, std::slice::from_mut(&mut environment)).await;
+    Ok(Json(environment))
 }
 
 /// `PATCH /v1/projects/{project_id}/environments/{environment_id}`
@@ -1692,7 +1853,8 @@ pub async fn update_project_environment(
         ProjectPermission::ManageReleases,
     )
     .await?;
-    update_environment(
+    require_channel_choice(&state, &auth, request.notification_channel_id.as_deref()).await?;
+    let mut environment = update_environment(
         &state.db,
         &project_id,
         &environment_id,
@@ -1700,8 +1862,9 @@ pub async fn update_project_environment(
         request,
     )
     .await
-    .map(Json)
-    .map_err(EnvironmentError::into_api)
+    .map_err(EnvironmentError::into_api)?;
+    hide_channels(&state, &auth, std::slice::from_mut(&mut environment)).await;
+    Ok(Json(environment))
 }
 
 /// `DELETE /v1/projects/{project_id}/environments/{environment_id}`
@@ -1929,6 +2092,7 @@ mod tests {
             }),
             submit_for_review: false,
             approvers: None,
+            notification_channel_id: None,
         }
     }
 
@@ -3111,6 +3275,328 @@ mod tests {
                 ..named
             }),
             "developers and maintainers, or qa@example.com"
+        );
+    }
+
+    impl EnvCtx {
+        /// Three channels that hear every event: `everyone` and `prod` for
+        /// every app, `app` for p1 only. And another app, p2.
+        async fn with_channels() -> Self {
+            let ctx = Self::new().await;
+            ctx.exec(
+                "INSERT INTO projects (id, name, created_by, created_at, updated_at) \
+                 VALUES ('p2', 'Coin', 'u1', 0, 0)",
+            )
+            .await;
+            ctx.exec(
+                "INSERT INTO notification_channels \
+                 (id, name, channel_type, enabled, project_id, created_at, updated_at) \
+                 VALUES ('everyone', 'Everyone', 'webhook', 1, NULL, 0, 0), \
+                        ('prod', 'Prod', 'slack', 1, NULL, 0, 0), \
+                        ('app', 'App', 'webhook', 1, 'p1', 0, 0)",
+            )
+            .await;
+            ctx
+        }
+
+        async fn name_channel(
+            &self,
+            environment_id: &str,
+            channel: &str,
+        ) -> Result<ProjectEnvironment, EnvironmentError> {
+            let request = UpdateProjectEnvironmentRequest {
+                notification_channel_id: Some(channel.into()),
+                ..Default::default()
+            };
+            update_environment(&self.pool, "p1", environment_id, &maintainer().1, request).await
+        }
+
+        /// The deliveries recorded since the last call, as `channel event`.
+        async fn take_deliveries(&self) -> Vec<String> {
+            let taken = sqlx::query_scalar(
+                "SELECT channel_id || ' ' || event_type FROM notification_deliveries ORDER BY 1",
+            )
+            .fetch_all(&self.pool)
+            .await
+            .unwrap();
+            self.exec("DELETE FROM notification_deliveries").await;
+            taken
+        }
+    }
+
+    #[tokio::test]
+    async fn an_environments_channel_gets_its_release_events_instead_of_the_others() {
+        let ctx = EnvCtx::with_channels().await;
+        let (_, lead) = maintainer();
+        let internal = ctx.env(&lead, "internal", "internal", false).await;
+        let mut events = ctx.scheduler.subscribe_release_events();
+        assert_eq!(
+            ctx.upload().await.environment_id.as_deref(),
+            Some(internal.id.as_str())
+        );
+        let event = std::iter::from_fn(|| events.try_recv().ok())
+            .find(|event| {
+                crate::notification_dispatch::release_event_type_name(event.kind).is_some()
+            })
+            .unwrap();
+        let name = crate::notification_dispatch::release_event_type_name(event.kind).unwrap();
+        let sent = async || {
+            crate::notification_dispatch::dispatch_release_event(&ctx.pool, &event)
+                .await
+                .unwrap();
+            ctx.take_deliveries().await
+        };
+        let to = |channels: &[&str]| -> Vec<String> {
+            channels.iter().map(|id| format!("{id} {name}")).collect()
+        };
+
+        assert_eq!(sent().await, to(&["app", "everyone", "prod"]));
+        ctx.name_channel(&internal.id, "prod").await.unwrap();
+        assert_eq!(sent().await, to(&["prod"]));
+
+        // Off, limited to another app, or not listening for this event: the
+        // other channels get it.
+        for (broken, repaired) in [
+            ("enabled = 0", "enabled = 1"),
+            ("project_id = 'p2'", "project_id = NULL"),
+            (
+                "event_filter_json = '[\"failed\"]'",
+                "event_filter_json = NULL",
+            ),
+        ] {
+            ctx.exec(&format!(
+                "UPDATE notification_channels SET {broken} WHERE id = 'prod'"
+            ))
+            .await;
+            assert_eq!(sent().await, to(&["app", "everyone"]), "{broken}");
+            ctx.exec(&format!(
+                "UPDATE notification_channels SET {repaired} WHERE id = 'prod'"
+            ))
+            .await;
+            assert_eq!(sent().await, to(&["prod"]), "{repaired}");
+        }
+
+        ctx.exec("DELETE FROM notification_channels WHERE id = 'prod'")
+            .await;
+        assert_eq!(sent().await, to(&["app", "everyone"]));
+        let left = load_environment(&ctx.pool, "p1", &internal.id)
+            .await
+            .unwrap();
+        assert_eq!(left.notification_channel, None);
+    }
+
+    #[tokio::test]
+    async fn an_environment_names_only_channels_that_may_hear_about_its_app() {
+        let ctx = EnvCtx::with_channels().await;
+        ctx.exec("UPDATE notification_channels SET project_id = 'p2' WHERE id = 'everyone'")
+            .await;
+        let (_, lead) = maintainer();
+        let created = create_environment(
+            &ctx.pool,
+            "p1",
+            &lead,
+            CreateProjectEnvironmentRequest {
+                notification_channel_id: Some("app".into()),
+                ..environment("internal", "internal", false)
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(channel_id(&created), Some("app"));
+        for refused in ["everyone", "missing"] {
+            assert_matches!(
+                ctx.name_channel(&created.id, refused).await,
+                Err(EnvironmentError::Invalid(_))
+            );
+        }
+        let renamed = update_environment(
+            &ctx.pool,
+            "p1",
+            &created.id,
+            &lead,
+            UpdateProjectEnvironmentRequest {
+                name: Some("Team".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(channel_id(&renamed), Some("app"));
+        let cleared = ctx.name_channel(&created.id, "").await.unwrap();
+        assert_eq!(cleared.notification_channel, None);
+    }
+
+    #[tokio::test]
+    async fn promotions_that_wait_notify_when_requested_and_decided() {
+        let ctx = EnvCtx::with_channels().await;
+        let (dev_role, dev) = developer();
+        let (lead_role, lead) = maintainer();
+        let production = ctx.env(&lead, "production", "production", true).await;
+        ctx.upload().await;
+
+        // Without a channel of its own, every matching channel hears it once.
+        let first = ctx
+            .promote(&dev_role, &dev, "b1", &production.id, Some("QA is done"))
+            .await
+            .unwrap();
+        let recorded: String = sqlx::query_scalar(
+            "SELECT notification_json FROM notification_deliveries WHERE channel_id = 'app'",
+        )
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+        let payload =
+            serde_json::from_str::<serde_json::Value>(&recorded).unwrap()["payload"].take();
+        assert_eq!(payload["event"], "promotion.requested");
+        assert_eq!(payload["promotion"]["environment_key"], "production");
+        assert_eq!(payload["promotion"]["reason"], "QA is done");
+        assert_eq!(
+            payload["promotion"]["requested_by_email"],
+            dev.email().unwrap()
+        );
+        assert_eq!(
+            ctx.take_deliveries().await,
+            [
+                "app promotion_requested",
+                "everyone promotion_requested",
+                "prod promotion_requested"
+            ]
+        );
+
+        ctx.name_channel(&production.id, "prod").await.unwrap();
+        ctx.decide(&lead_role, &lead, &first.id, false, Some("Not today"))
+            .await
+            .unwrap();
+        assert_eq!(ctx.take_deliveries().await, ["prod promotion_rejected"]);
+
+        let second = ctx
+            .promote(&dev_role, &dev, "b1", &production.id, None)
+            .await
+            .unwrap();
+        ctx.decide(&lead_role, &lead, &second.id, true, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            ctx.take_deliveries().await,
+            ["prod promotion_approved", "prod promotion_requested"]
+        );
+        // A decision that is refused sends nothing.
+        assert!(
+            ctx.decide(&lead_role, &lead, &second.id, true, None)
+                .await
+                .is_err()
+        );
+        assert!(ctx.take_deliveries().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn deleting_an_environment_tells_its_channel_that_waiting_promotions_are_rejected() {
+        let ctx = EnvCtx::with_channels().await;
+        let (production, _) = ctx.pending_with(None).await;
+        ctx.name_channel(&production.id, "prod").await.unwrap();
+        ctx.take_deliveries().await;
+        delete_environment(&ctx.pool, "p1", &production.id, &maintainer().1)
+            .await
+            .unwrap();
+        let recorded: String =
+            sqlx::query_scalar("SELECT notification_json FROM notification_deliveries")
+                .fetch_one(&ctx.pool)
+                .await
+                .unwrap();
+        assert!(recorded.contains("environment deleted"), "{recorded}");
+        assert_eq!(ctx.take_deliveries().await, ["prod promotion_rejected"]);
+    }
+
+    #[tokio::test]
+    async fn a_promotion_without_an_approval_rule_sends_no_promotion_event() {
+        let ctx = EnvCtx::with_channels().await;
+        let (lead_role, lead) = maintainer();
+        let production = ctx.env(&lead, "production", "production", false).await;
+        ctx.upload().await;
+        ctx.promote(&lead_role, &lead, "b1", &production.id, None)
+            .await
+            .unwrap();
+        assert!(ctx.take_deliveries().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn only_people_who_manage_channels_choose_and_see_an_environments_channel() {
+        use serde_json::{Value, json};
+        let daemon = crate::store::test_db::TestDaemon::start(&[
+            "INSERT INTO users (id, email, oidc_subject, role, created_at, updated_at) \
+             VALUES ('adm', 'admin@example.com', 'adm', 'admin', 0, 0), \
+                    ('dev', 'dev@example.com', 'dev', 'developer', 0, 0)",
+            "INSERT INTO projects (id, name, created_by, created_at, updated_at) \
+             VALUES ('p1', 'Kite', 'adm', 0, 0)",
+            "INSERT INTO project_members (id, project_id, user_id, role, created_by, created_at, updated_at) \
+             VALUES ('m1', 'p1', 'dev', 'maintainer', 'adm', 0, 0)",
+            "INSERT INTO notification_channels (id, name, channel_type, enabled, created_at, updated_at) \
+             VALUES ('prod', 'Secret plans', 'slack', 1, 0, 0)",
+        ])
+        .await;
+        let admin = daemon.session("adm").await;
+        let lead = daemon.session("dev").await;
+        let send = async |method: reqwest::Method, token: &str, path: &str, body: Value| {
+            let response = daemon
+                .client
+                .request(
+                    method,
+                    format!("{}/v1/projects/p1/environments{path}", daemon.base),
+                )
+                .bearer_auth(token)
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            let status = response.status().as_u16();
+            (
+                status,
+                response.json::<Value>().await.unwrap_or(Value::Null),
+            )
+        };
+        let body = |channel: Option<&str>| {
+            json!({
+                "key": "production", "name": "Production", "store": "google_play",
+                "track": "production", "notification_channel_id": channel,
+            })
+        };
+        let (post, patch, get) = (
+            reqwest::Method::POST,
+            reqwest::Method::PATCH,
+            reqwest::Method::GET,
+        );
+        assert_eq!(
+            send(post.clone(), &lead, "", body(Some("prod"))).await.0,
+            403
+        );
+        let (status, created) = send(post, &lead, "", body(None)).await;
+        assert_eq!(status, 200, "{created}");
+        let path = format!("/{}", created["id"].as_str().unwrap());
+        for refused in ["prod", ""] {
+            let change = json!({ "notification_channel_id": refused });
+            assert_eq!(send(patch.clone(), &lead, &path, change).await.0, 403);
+        }
+
+        let change = json!({ "notification_channel_id": "prod" });
+        let (status, updated) = send(patch.clone(), &admin, &path, change).await;
+        assert_eq!(status, 200, "{updated}");
+        assert_eq!(
+            updated["notification_channel"],
+            json!({ "id": "prod", "name": "Secret plans", "enabled": true })
+        );
+
+        // The maintainer may still change the rest, without seeing or losing it.
+        let (status, renamed) = send(patch, &lead, &path, json!({ "name": "Store" })).await;
+        assert_eq!(status, 200, "{renamed}");
+        let (_, listed) = send(get.clone(), &lead, "", Value::Null).await;
+        for answer in [&renamed, &listed["environments"][0]] {
+            assert_eq!(answer["name"], "Store");
+            assert!(answer.get("notification_channel").is_none(), "{answer}");
+        }
+        let (_, listed) = send(get, &admin, "", Value::Null).await;
+        assert_eq!(
+            listed["environments"][0]["notification_channel"]["id"],
+            "prod"
         );
     }
 }

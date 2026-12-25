@@ -57,6 +57,7 @@ const SIGNING_EXPIRING_EVENT: &str = "signing_expiring";
 /// An API token's call waits for a person ("ask a person first").
 const APPROVAL_CATEGORY: &str = "approval";
 const APPROVAL_REQUESTED_EVENT: &str = "approval_requested";
+const PROMOTION_CATEGORY: &str = "promotion";
 
 fn notification_addresses_allowed(host: &str, addresses: &[std::net::SocketAddr]) -> bool {
     !addresses.is_empty()
@@ -236,12 +237,16 @@ pub fn start_notification_dispatcher(
         }
     });
 
-    // Retries failed sends, and sends left pending by a restart.
+    // Retries failed sends, and sends left pending by a restart. Also sends
+    // what `wake_deliveries` announces.
     let retry_pool = pool.clone();
     let retry_key = encryption_key.clone();
     tokio::spawn(async move {
         loop {
-            tokio::time::sleep(RETRY_SCAN_INTERVAL).await;
+            tokio::select! {
+                () = DELIVERIES_QUEUED.notified() => {}
+                () = tokio::time::sleep(RETRY_SCAN_INTERVAL) => {}
+            }
             match due_deliveries(&retry_pool).await {
                 Ok(deliveries) => deliver(retry_pool.clone(), retry_key.clone(), deliveries).await,
                 Err(e) => error!(error = %e, "notification retry scan failed"),
@@ -542,6 +547,210 @@ fn approval_summary(payload: &serde_json::Value, bold: &str, escape: fn(&str) ->
         escape(approval["summary"].as_str().unwrap_or("a call")),
         detail.join(", ")
     )
+}
+
+/// What happened to a promotion that needs an approval.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum PromotionEvent {
+    Requested,
+    Approved,
+    Rejected,
+}
+
+impl PromotionEvent {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Requested => "requested",
+            Self::Approved => "approved",
+            Self::Rejected => "rejected",
+        }
+    }
+}
+
+static DELIVERIES_QUEUED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// Send queued deliveries now instead of at the next retry scan. For callers
+/// without the key that channels are encrypted with.
+pub(crate) fn wake_deliveries() {
+    DELIVERIES_QUEUED.notify_one();
+}
+
+/// Record deliveries for a promotion that was requested or decided.
+pub(crate) async fn enqueue_promotion(
+    conn: &mut sqlx::SqliteConnection,
+    event: PromotionEvent,
+    promotion: &oore_contract::EnvironmentPromotion,
+    environment: &oore_contract::ProjectEnvironment,
+) -> anyhow::Result<()> {
+    let project_name: Option<String> =
+        sqlx::query_scalar("SELECT name FROM projects WHERE id = ?1")
+            .bind(&promotion.project_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let notification = Notification {
+        event_type: format!("promotion_{}", event.as_str()),
+        category: PROMOTION_CATEGORY.to_string(),
+        project_id: Some(promotion.project_id.clone()),
+        build_id: Some(promotion.build_id.clone()),
+        runner_id: None,
+        release_id: None,
+        actor_email: promotion.requested_by_email.clone(),
+        actor_login: None,
+        email_recipients: Vec::new(),
+        payload: promotion_notification_payload(
+            event,
+            promotion,
+            environment,
+            project_name.as_deref(),
+        ),
+    };
+    enqueue_for_environment(conn, &notification, Some(&environment.id)).await?;
+    Ok(())
+}
+
+/// The webhook payload of a promotion event.
+fn promotion_notification_payload(
+    event: PromotionEvent,
+    promotion: &oore_contract::EnvironmentPromotion,
+    environment: &oore_contract::ProjectEnvironment,
+    project_name: Option<&str>,
+) -> serde_json::Value {
+    serde_json::json!({
+        "event": format!("promotion.{}", event.as_str()),
+        "project_id": promotion.project_id,
+        "project_name": project_name,
+        "promotion": {
+            "id": promotion.id,
+            "build_id": promotion.build_id,
+            "build_number": promotion.build_number,
+            "version_name": promotion.version_name,
+            "version_code": promotion.version_code,
+            "environment_id": environment.id,
+            "environment_key": environment.key,
+            "environment_name": environment.name,
+            "store": environment.store,
+            "track": environment.track,
+            "source_release_id": promotion.source_release_id,
+            "source_environment_name": promotion.source_environment_name,
+            "source_track": promotion.source_track,
+            "reason": promotion.reason,
+            "requested_by_email": promotion.requested_by_email,
+            "decision_reason": promotion.decision_reason,
+            "decided_by_email": promotion.decided_by_email,
+            "web_path": format!("/apps/{}?tab=releases", promotion.project_id),
+        },
+        "timestamp": promotion.decided_at.unwrap_or(promotion.created_at),
+    })
+}
+
+/// "**FlutterShop 2.4.0 (142)** is waiting for approval to go to Production".
+fn promotion_summary(
+    payload: &serde_json::Value,
+    bold: &str,
+    escape: fn(&str) -> String,
+) -> String {
+    let promotion = &payload["promotion"];
+    let subject = format!(
+        "{bold}{}{}{bold}",
+        escape(
+            payload["project_name"]
+                .as_str()
+                .unwrap_or("Unknown Project")
+        ),
+        version_label(promotion, escape)
+    );
+    let to = escape(
+        promotion["environment_name"]
+            .as_str()
+            .unwrap_or("an environment"),
+    );
+    let by = |key: &str| {
+        promotion[key]
+            .as_str()
+            .map_or_default(|email| format!(" by {}", escape(email)))
+    };
+    match payload["event"].as_str().unwrap_or_default() {
+        "promotion.approved" => {
+            format!(
+                "{subject} was {bold}approved{bold} for {to}{}",
+                by("decided_by_email")
+            )
+        }
+        "promotion.rejected" => {
+            format!(
+                "{subject} was {bold}rejected{bold} for {to}{}",
+                by("decided_by_email")
+            )
+        }
+        _ => format!(
+            "{subject} is {bold}waiting for approval{bold} to go to {to}, requested{}",
+            by("requested_by_email")
+        ),
+    }
+}
+
+fn promotion_emoji(payload: &serde_json::Value) -> &'static str {
+    match payload["event"].as_str() {
+        Some("promotion.approved") => ":ok_hand:",
+        Some("promotion.rejected") => ":no_entry:",
+        _ => ":raising_hand:",
+    }
+}
+
+/// What the person behind this event wrote: the requester, or the approver.
+fn promotion_reason(payload: &serde_json::Value) -> Option<&str> {
+    let key = if payload["event"] == "promotion.requested" {
+        "reason"
+    } else {
+        "decision_reason"
+    };
+    payload["promotion"][key].as_str()
+}
+
+fn promotion_link_label(payload: &serde_json::Value) -> &'static str {
+    if payload["event"] == "promotion.requested" {
+        "Review it"
+    } else {
+        "View releases"
+    }
+}
+
+fn promotion_mattermost_payload(
+    payload: &serde_json::Value,
+    link: Option<&str>,
+) -> serde_json::Value {
+    let mut text = format!(
+        "{} {}",
+        promotion_emoji(payload),
+        promotion_summary(payload, "**", markdown_escape)
+    );
+    if let Some(reason) = promotion_reason(payload) {
+        text.push_str(&format!("\nReason: {}", markdown_escape(reason)));
+    }
+    if let Some(link) = link {
+        text.push_str(&format!("\n[{}]({link})", promotion_link_label(payload)));
+    }
+    mattermost_envelope(text)
+}
+
+fn promotion_email_html(payload: &serde_json::Value, link: Option<&str>) -> (String, String) {
+    let subject = promotion_summary(payload, "", |value| value.to_string());
+    let reason = promotion_reason(payload).map_or_default(|reason| {
+        format!(
+            "<p>Reason: {}</p>",
+            html_escape(reason).replace('\n', "<br>")
+        )
+    });
+    let button = email_cta_button(link, "#111827", promotion_link_label(payload), "");
+    let html = render_email_card(
+        None,
+        &format!(
+            "  <p><strong>{}</strong></p>\n  {reason}\n  {button}",
+            html_escape(&subject)
+        ),
+        true,
+    );
+    (subject, html)
 }
 
 fn mattermost_envelope(text: String) -> serde_json::Value {
@@ -868,7 +1077,7 @@ fn build_actor(
 
 /// Record deliveries for a release or rollout event. Returns the deliveries
 /// to send.
-async fn dispatch_release_event(
+pub(crate) async fn dispatch_release_event(
     pool: &SqlitePool,
     event: &ReleaseEvent,
 ) -> anyhow::Result<Vec<String>> {
@@ -880,6 +1089,12 @@ async fn dispatch_release_event(
             .bind(&event.project_id)
             .fetch_optional(pool)
             .await?;
+    let environment_id: Option<String> =
+        sqlx::query_scalar("SELECT environment_id FROM releases WHERE id = ?1")
+            .bind(&event.release_id)
+            .fetch_optional(pool)
+            .await?
+            .flatten();
 
     let notification = Notification {
         event_type: event_type.to_string(),
@@ -893,13 +1108,11 @@ async fn dispatch_release_event(
         email_recipients: Vec::new(),
         payload: release_notification_payload(event, event_type, project_name.as_deref()),
     };
-    {
-        let mut conn = pool.acquire().await?;
-        if let Err(error) = queue_personal(&mut conn, &notification).await {
-            warn!(%error, release_id = %event.release_id, "personal release email not queued");
-        }
+    let mut conn = pool.acquire().await?;
+    if let Err(error) = queue_personal(&mut conn, &notification).await {
+        warn!(%error, release_id = %event.release_id, "personal release email not queued");
     }
-    enqueue(pool, &notification).await
+    enqueue_for_environment(&mut conn, &notification, environment_id.as_deref()).await
 }
 
 async fn enqueue(pool: &SqlitePool, notification: &Notification) -> anyhow::Result<Vec<String>> {
@@ -913,24 +1126,64 @@ async fn enqueue_on(
     conn: &mut sqlx::SqliteConnection,
     notification: &Notification,
 ) -> anyhow::Result<Vec<String>> {
-    // `project_id = NULL` never matches, so instance-wide events only reach
-    // unscoped channels.
-    let channels = sqlx::query(
-        "SELECT id, event_filter_json FROM notification_channels \
-         WHERE enabled = 1 AND (project_id IS NULL OR project_id = ?1)",
+    enqueue_for_environment(conn, notification, None).await
+}
+
+/// The channel an environment names, when it takes this event: it is on, is
+/// for every app or this one, and its filter lists the event.
+async fn environment_channel(
+    conn: &mut sqlx::SqliteConnection,
+    environment_id: &str,
+    event_type: &str,
+) -> sqlx::Result<Option<String>> {
+    let channel: Option<(String, Option<String>)> = sqlx::query_as(
+        "SELECT c.id, c.event_filter_json FROM project_environments e \
+         JOIN notification_channels c ON c.id = e.notification_channel_id \
+         WHERE e.id = ?1 AND c.enabled = 1 \
+           AND (c.project_id IS NULL OR c.project_id = e.project_id)",
     )
-    .bind(&notification.project_id)
-    .fetch_all(&mut *conn)
+    .bind(environment_id)
+    .fetch_optional(conn)
     .await?;
+    Ok(channel
+        .filter(|(_, filter)| event_filter_matches(filter.as_deref(), event_type))
+        .map(|(id, _)| id))
+}
+
+/// Like [`enqueue_on`], but an event of an environment that names a channel
+/// goes to that channel alone. When that channel cannot take the event, every
+/// matching channel gets it as usual, so an event is never lost to a channel
+/// that is off, deleted, limited to another app or not listening for it.
+async fn enqueue_for_environment(
+    conn: &mut sqlx::SqliteConnection,
+    notification: &Notification,
+    environment_id: Option<&str>,
+) -> anyhow::Result<Vec<String>> {
+    let named = match environment_id {
+        Some(id) => environment_channel(conn, id, &notification.event_type).await?,
+        None => None,
+    };
+    let channels = match named {
+        Some(channel) => vec![channel],
+        // `project_id = NULL` never matches, so instance-wide events only
+        // reach unscoped channels.
+        None => sqlx::query_as::<_, (String, Option<String>)>(
+            "SELECT id, event_filter_json FROM notification_channels \
+             WHERE enabled = 1 AND (project_id IS NULL OR project_id = ?1)",
+        )
+        .bind(&notification.project_id)
+        .fetch_all(&mut *conn)
+        .await?
+        .into_iter()
+        .filter(|(_, filter)| event_filter_matches(filter.as_deref(), &notification.event_type))
+        .map(|(id, _)| id)
+        .collect(),
+    };
 
     let notification_json = serde_json::to_string(notification)?;
     let now = now_unix();
     let mut deliveries = Vec::new();
     for channel in channels {
-        let event_filter_json: Option<String> = channel.get("event_filter_json");
-        if !event_filter_matches(event_filter_json.as_deref(), &notification.event_type) {
-            continue;
-        }
         let delivery_id = Uuid::new_v4().to_string();
         sqlx::query(
             "INSERT INTO notification_deliveries \
@@ -939,7 +1192,7 @@ async fn enqueue_on(
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', 0, ?8, ?9, ?9)",
         )
         .bind(&delivery_id)
-        .bind(channel.get::<String, _>("id"))
+        .bind(&channel)
         .bind(&notification.build_id)
         .bind(&notification.runner_id)
         .bind(&notification.release_id)
@@ -1127,6 +1380,7 @@ async fn send(
                     "release" => release_email_html(payload),
                     SIGNING_CATEGORY => signing_email_html(payload, link),
                     APPROVAL_CATEGORY => approval_email_html(payload, link),
+                    PROMOTION_CATEGORY => promotion_email_html(payload, link),
                     FEEDBACK_CATEGORY => feedback_email_html(payload, link),
                     _ => build_email_html(payload),
                 },
@@ -1150,6 +1404,7 @@ async fn send(
                 "release" => release_mattermost_payload(payload),
                 SIGNING_CATEGORY => signing_mattermost_payload(payload, link),
                 APPROVAL_CATEGORY => approval_mattermost_payload(payload, link),
+                PROMOTION_CATEGORY => promotion_mattermost_payload(payload, link),
                 FEEDBACK_CATEGORY => feedback_mattermost_payload(payload),
                 _ => build_mattermost_payload(payload),
             };
@@ -1189,6 +1444,11 @@ fn notification_link(public_url: Option<&str>, notification: &Notification) -> O
     let base = public_url?.trim_end_matches('/');
     if notification.category == APPROVAL_CATEGORY {
         return notification.payload["approval_request"]["web_path"]
+            .as_str()
+            .map(|path| format!("{base}{path}"));
+    }
+    if notification.category == PROMOTION_CATEGORY {
+        return notification.payload["promotion"]["web_path"]
             .as_str()
             .map(|path| format!("{base}{path}"));
     }
@@ -1373,6 +1633,19 @@ fn build_mattermost_payload(payload: &serde_json::Value) -> serde_json::Value {
     })
 }
 
+/// " 2.4.0 (142)", from a release's or promotion's version fields.
+fn version_label(subject: &serde_json::Value, escape: fn(&str) -> String) -> String {
+    match (
+        subject["version_name"].as_str(),
+        subject["version_code"].as_i64(),
+    ) {
+        (Some(name), Some(code)) => format!(" {} ({code})", escape(name)),
+        (Some(name), None) => format!(" {}", escape(name)),
+        (None, Some(code)) => format!(" ({code})"),
+        (None, None) => String::new(),
+    }
+}
+
 /// One-line description of a release event, using `bold` as the bold marker
 /// (`*` for Slack mrkdwn, `**` for Markdown). Values are escaped with `escape`.
 fn release_summary(payload: &serde_json::Value, bold: &str, escape: fn(&str) -> String) -> String {
@@ -1382,15 +1655,7 @@ fn release_summary(payload: &serde_json::Value, bold: &str, escape: fn(&str) -> 
             .as_str()
             .unwrap_or("Unknown Project"),
     );
-    let version = match (
-        release["version_name"].as_str(),
-        release["version_code"].as_i64(),
-    ) {
-        (Some(name), Some(code)) => format!(" {} ({code})", escape(name)),
-        (Some(name), None) => format!(" {}", escape(name)),
-        (None, Some(code)) => format!(" ({code})"),
-        (None, None) => String::new(),
-    };
+    let version = version_label(release, escape);
     let track = release["track"]
         .as_str()
         .map_or_default(|track| format!(" on `{}`", escape(track)));
@@ -1612,6 +1877,18 @@ fn slack_message(
             vec!["It runs only after someone who could do it themselves approves it.".to_string()],
             Some("Review it"),
         ),
+        PROMOTION_CATEGORY => (
+            format!(
+                "{} {}",
+                promotion_emoji(payload),
+                promotion_summary(payload, "*", slack_escape)
+            ),
+            promotion_reason(payload)
+                .map(|reason| format!("Reason: {}", slack_escape(reason)))
+                .into_iter()
+                .collect(),
+            Some(promotion_link_label(payload)),
+        ),
         SIGNING_CATEGORY => (
             signing_summary(payload, "*", slack_escape),
             vec![signing_advice(payload).to_string()],
@@ -1695,7 +1972,12 @@ fn slack_message(
 
     let fallback = headline.clone();
     if let Some(mention) = mention.filter(|_| category != FEEDBACK_CATEGORY) {
-        headline.push_str(&format!("\nTriggered by {mention}"));
+        let role = if category == PROMOTION_CATEGORY {
+            "Requested"
+        } else {
+            "Triggered"
+        };
+        headline.push_str(&format!("\n{role} by {mention}"));
     }
 
     let mut blocks = vec![serde_json::json!({
