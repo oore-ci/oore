@@ -5,8 +5,11 @@ use std::io::Write;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use crate::install_manifest::{validate_repository, validate_sha256};
+use crate::sys_util;
+use crate::uninstaller::read_bootstrap_metadata;
 use anyhow::Context;
 use oore_cli_ui::Operation;
 
@@ -20,7 +23,6 @@ const MAX_CHECKSUM_BYTES: u64 = 1024 * 1024;
 const MAX_EXTRACTED_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_ARCHIVE_ENTRIES: usize = 50_000;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
-const PROBE_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ArtifactKind {
@@ -121,7 +123,8 @@ pub(crate) async fn prepare(
     }
     let manifest_sha256 = read_bootstrap_manifest_sha256(install_root)?;
 
-    if let Some(kind) = ArtifactKind::for_profile(profile) {
+    let kind = ArtifactKind::for_profile(profile).or(staged_archive.map(|_| ArtifactKind::Cli));
+    if let Some(kind) = kind {
         let archive_name = kind.archive_name(&version, arch);
         operation.update(format!("Preparing {archive_name}"));
         let (archive, sha256, temporary_download) = match staged_archive {
@@ -161,24 +164,6 @@ pub(crate) async fn prepare(
             },
             release: Some(PreparedRelease { stage }),
         })
-    } else if let Some(path) = staged_archive {
-        let kind = ArtifactKind::Cli;
-        let archive_name = kind.archive_name(&version, arch);
-        validate_staged_archive(path, &archive_name)?;
-        let sha256 = sha256_file(path)?;
-        let stage = extract_archive(path, kind).await?;
-        validate_stage(stage.path(), kind, &version)?;
-        require_release_cli_matches_bootstrap(stage.path(), install_root)?;
-        Ok(PreparedInstall {
-            provenance: ReleaseProvenance {
-                version,
-                channel,
-                repository,
-                archive: archive_name,
-                sha256,
-            },
-            release: Some(PreparedRelease { stage }),
-        })
     } else {
         Ok(PreparedInstall {
             provenance: ReleaseProvenance {
@@ -194,7 +179,7 @@ pub(crate) async fn prepare(
 }
 
 fn read_bootstrap_manifest_sha256(install_root: &Path) -> anyhow::Result<String> {
-    let sha256 = read_owned_metadata(install_root, "BOOTSTRAP_MANIFEST_SHA256").context(
+    let sha256 = read_bootstrap_metadata(install_root, "BOOTSTRAP_MANIFEST_SHA256").context(
         "signed release manifest metadata is missing; reinstall the Oore CLI before selecting this profile",
     )?;
     validate_sha256(&sha256)?;
@@ -216,18 +201,18 @@ fn require_unsigned_staged_archive_acceptance(version: &str) -> anyhow::Result<(
 
 pub(crate) fn read_bootstrap_release(install_root: &Path) -> anyhow::Result<ReleaseProvenance> {
     validate_install_root(install_root)?;
-    let version = read_owned_metadata(install_root, "VERSION")?;
+    let version = read_bootstrap_metadata(install_root, "VERSION")?;
     semver::Version::parse(&version)
         .with_context(|| format!("installed VERSION is not a supported release: {version}"))?;
-    let channel = read_owned_metadata(install_root, "CHANNEL")?;
+    let channel = read_bootstrap_metadata(install_root, "CHANNEL")?;
     anyhow::ensure!(
         matches!(channel.as_str(), "stable" | "beta" | "alpha"),
         "installed CHANNEL must be stable, beta, or alpha"
     );
-    let repository = read_owned_metadata(install_root, "GITHUB_REPO")?;
+    let repository = read_bootstrap_metadata(install_root, "GITHUB_REPO")?;
     validate_repository(&repository)?;
     let arch = release_arch()?;
-    let archive = read_owned_metadata(install_root, "BOOTSTRAP_ARCHIVE").context(
+    let archive = read_bootstrap_metadata(install_root, "BOOTSTRAP_ARCHIVE").context(
         "bootstrap release metadata is missing; reinstall the Oore CLI before selecting this profile",
     )?;
     let expected_cli_archive = ArtifactKind::Cli.archive_name(&version, arch);
@@ -236,7 +221,7 @@ pub(crate) fn read_bootstrap_release(install_root: &Path) -> anyhow::Result<Rele
         archive == expected_cli_archive || archive == expected_full_archive,
         "bootstrap archive does not match the installed release: {archive}; expected {expected_cli_archive} or {expected_full_archive}"
     );
-    let sha256 = read_owned_metadata(install_root, "BOOTSTRAP_SHA256").context(
+    let sha256 = read_bootstrap_metadata(install_root, "BOOTSTRAP_SHA256").context(
         "bootstrap checksum metadata is missing; reinstall the Oore CLI before selecting this profile",
     )?;
     validate_sha256(&sha256)?;
@@ -290,7 +275,7 @@ pub(crate) fn shell_path_files(install_root: &Path) -> anyhow::Result<Vec<String
             return Err(error).with_context(|| format!("failed to inspect {}", path.display()));
         }
     }
-    let value = read_owned_metadata(install_root, "SHELL_PATH_FILE")?;
+    let value = read_bootstrap_metadata(install_root, "SHELL_PATH_FILE")?;
     if value.is_empty() {
         return Ok(Vec::new());
     }
@@ -345,11 +330,11 @@ fn install_selected_payload(
         )?;
         write_metadata_atomic(
             &install_root.join("WEB_CHANNEL"),
-            &read_owned_metadata(install_root, "CHANNEL")?,
+            &read_bootstrap_metadata(install_root, "CHANNEL")?,
         )?;
         write_metadata_atomic(
             &install_root.join("WEB_GITHUB_REPO"),
-            &read_owned_metadata(install_root, "GITHUB_REPO")?,
+            &read_bootstrap_metadata(install_root, "GITHUB_REPO")?,
         )?;
     }
     if payload.control_plane || payload.web {
@@ -401,54 +386,16 @@ fn require_release_cli_matches_bootstrap(stage: &Path, install_root: &Path) -> a
 }
 
 fn run_probe(executable: &Path, args: &[&str], name: &str) -> anyhow::Result<()> {
-    let mut child = Command::new(executable)
-        .args(args)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .with_context(|| format!("failed to start {name}"))?;
-    let deadline = Instant::now() + PROBE_TIMEOUT;
-
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                anyhow::ensure!(status.success(), "{name} did not start successfully");
-                return Ok(());
-            }
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(PROBE_POLL_INTERVAL);
-            }
-            Ok(None) => {
-                if let Err(kill_error) = child.kill() {
-                    match child.try_wait() {
-                        Ok(Some(_)) => {}
-                        Ok(None) => {
-                            return Err(kill_error).with_context(|| {
-                                format!("failed to stop {name} after its startup probe timed out")
-                            });
-                        }
-                        Err(wait_error) => {
-                            return Err(kill_error).context(format!(
-                                "failed to stop {name} after its startup probe timed out; inspecting the child also failed: {wait_error}"
-                            ));
-                        }
-                    }
-                }
-                child.wait().with_context(|| {
-                    format!("failed to reap {name} after its startup probe timed out")
-                })?;
-                anyhow::bail!(
-                    "{name} did not finish its startup probe within {} seconds",
-                    PROBE_TIMEOUT.as_secs()
-                );
-            }
-            Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(error).with_context(|| format!("failed to inspect {name}"));
-            }
-        }
-    }
+    let status = sys_util::command_status_timeout(
+        Command::new(executable)
+            .args(args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+        name,
+        PROBE_TIMEOUT,
+    )?;
+    anyhow::ensure!(status.success(), "{name} did not start successfully");
+    Ok(())
 }
 
 async fn download_exact_release(
@@ -747,28 +694,12 @@ fn validate_install_root(install_root: &Path) -> anyhow::Result<()> {
         install_root.is_absolute(),
         "the Oore install root must be absolute"
     );
-    let metadata = fs::symlink_metadata(install_root)
-        .with_context(|| format!("failed to inspect install root {}", install_root.display()))?;
-    anyhow::ensure!(
-        metadata.file_type().is_dir(),
-        "the Oore install root is not a regular directory: {}",
-        install_root.display()
-    );
-    anyhow::ensure!(
-        metadata.uid() == crate::current_effective_uid(),
-        "the Oore install root has an unexpected owner: {}",
-        install_root.display()
-    );
-    anyhow::ensure!(
-        metadata.permissions().mode() & 0o022 == 0,
-        "the Oore install root is writable by another user: {}",
-        install_root.display()
-    );
+    require_owned_directory(install_root).context("the Oore install root is not safe to use")?;
     require_owned_directory(&install_root.join("bin"))?;
     require_owned_regular_file(&install_root.join("bin/oore"), true)
 }
 
-fn require_owned_directory(path: &Path) -> anyhow::Result<()> {
+pub(crate) fn require_owned_directory(path: &Path) -> anyhow::Result<()> {
     let metadata = fs::symlink_metadata(path)
         .with_context(|| format!("required directory is missing: {}", path.display()))?;
     anyhow::ensure!(
@@ -812,27 +743,6 @@ fn validate_staged_archive(path: &Path, expected_name: &str) -> anyhow::Result<(
     Ok(())
 }
 
-fn read_owned_metadata(install_root: &Path, name: &str) -> anyhow::Result<String> {
-    let path = install_root.join(name);
-    require_owned_regular_file(&path, false)?;
-    let metadata = fs::symlink_metadata(&path)
-        .with_context(|| format!("failed to inspect {}", path.display()))?;
-    anyhow::ensure!(
-        metadata.len() <= 4096,
-        "installed release metadata is too large: {}",
-        path.display()
-    );
-    let value =
-        fs::read_to_string(&path).with_context(|| format!("failed to read {}", path.display()))?;
-    let value = value.trim_suffix('\n');
-    anyhow::ensure!(
-        !value.is_empty() && !value.contains(['\n', '\r']) && value == value.trim(),
-        "installed release metadata must contain one non-empty line: {}",
-        path.display()
-    );
-    Ok(value.to_string())
-}
-
 pub(crate) fn write_metadata_atomic(path: &Path, value: &str) -> anyhow::Result<()> {
     let parent = path.parent().context("metadata path has no parent")?;
     let mut staged = tempfile::NamedTempFile::new_in(parent)?;
@@ -872,23 +782,7 @@ fn require_owned_regular_file(path: &Path, executable: bool) -> anyhow::Result<(
 }
 
 fn validate_owned_tree(root: &Path) -> anyhow::Result<()> {
-    let metadata = fs::symlink_metadata(root)
-        .with_context(|| format!("required directory is missing: {}", root.display()))?;
-    anyhow::ensure!(
-        metadata.file_type().is_dir(),
-        "path is not a regular directory: {}",
-        root.display()
-    );
-    anyhow::ensure!(
-        metadata.uid() == crate::current_effective_uid(),
-        "path has an unexpected owner: {}",
-        root.display()
-    );
-    anyhow::ensure!(
-        metadata.permissions().mode() & 0o022 == 0,
-        "directory is writable by another user: {}",
-        root.display()
-    );
+    require_owned_directory(root)?;
     for entry in fs::read_dir(root)? {
         let entry = entry?;
         let path = entry.path();
@@ -909,34 +803,6 @@ fn validate_owned_tree(root: &Path) -> anyhow::Result<()> {
             anyhow::bail!("directory contains an unsafe entry: {}", path.display());
         }
     }
-    Ok(())
-}
-
-fn validate_repository(repository: &str) -> anyhow::Result<()> {
-    let mut segments = repository.split('/');
-    let owner = segments.next().unwrap_or_default();
-    let name = segments.next().unwrap_or_default();
-    anyhow::ensure!(
-        !owner.is_empty() && !name.is_empty() && segments.next().is_none(),
-        "installed GITHUB_REPO must use owner/name format"
-    );
-    anyhow::ensure!(
-        [owner, name].into_iter().all(|segment| segment
-            .bytes()
-            .all(|byte| { byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.') })),
-        "installed GITHUB_REPO contains unsupported characters"
-    );
-    Ok(())
-}
-
-fn validate_sha256(value: &str) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        value.len() == 64
-            && value
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
-        "release SHA-256 must contain 64 lowercase hexadecimal characters"
-    );
     Ok(())
 }
 

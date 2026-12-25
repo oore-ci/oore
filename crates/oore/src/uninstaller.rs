@@ -11,7 +11,10 @@ use oore_cli_ui::{PromptResult, Terminal};
 use oore_contract::{RuntimeUpdatePhase, RuntimeUpdateStatus};
 
 use crate::install_lock::InstallLock;
-use crate::install_manifest::{InstallComponent, InstallManifest, InstallProfile, InstallService};
+use crate::install_manifest::{
+    InstallComponent, InstallManifest, InstallProfile, InstallService, validate_repository,
+    validate_sha256,
+};
 use crate::managed_services::{
     legacy_v0141_service_is_owned, legacy_v0141_updater_is_owned, remove_legacy_v0141_updater,
     remove_service, service_is_owned,
@@ -729,7 +732,6 @@ fn preflight_component_targets(
     root: &Path,
     components: &[InstallComponent],
 ) -> anyhow::Result<Vec<OwnedTarget>> {
-    let root_dev = fs::symlink_metadata(root)?.dev();
     let mut paths = BTreeSet::from([
         "bin/oore",
         "VERSION",
@@ -765,55 +767,18 @@ fn preflight_component_targets(
 
     let mut targets = Vec::new();
     for relative in paths {
-        let relative = PathBuf::from(relative);
-        validate_existing_ancestors(root, &relative)?;
-        let path = root.join(&relative);
-        let Some(metadata) = sys_util::symlink_metadata_opt(&path)? else {
-            continue;
-        };
-        anyhow::ensure!(
-            metadata.dev() == root_dev,
-            "component path crosses a filesystem boundary: {}",
-            path.display()
-        );
-        let directory = if metadata.file_type().is_dir() {
-            validate_owned_tree(&path, root_dev)?;
-            true
-        } else {
-            validate_owned_regular_metadata(&path, &metadata, "installed component")?;
-            false
-        };
-        targets.push(OwnedTarget {
-            relative,
-            identity: identity(&metadata),
-            directory,
-            mutable_runtime_state: false,
-        });
+        targets.extend(preflight_owned_target(root, Path::new(relative))?);
     }
-    if runner {
-        let relative = PathBuf::from("run/runner-service-ack.json");
-        validate_existing_ancestors(root, &relative)?;
-        let path = root.join(&relative);
-        match fs::symlink_metadata(&path) {
-            Ok(metadata) => {
-                anyhow::ensure!(
-                    metadata.dev() == root_dev,
-                    "component path crosses a filesystem boundary: {}",
-                    path.display()
-                );
-                validate_owned_regular_metadata(&path, &metadata, "runner acknowledgement")?;
-                targets.push(OwnedTarget {
-                    relative,
-                    identity: identity(&metadata),
-                    directory: false,
-                    mutable_runtime_state: true,
-                });
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(error).with_context(|| format!("failed to inspect {}", path.display()));
-            }
-        }
+    if runner
+        && let Some(mut target) =
+            preflight_owned_target(root, Path::new("run/runner-service-ack.json"))?
+    {
+        anyhow::ensure!(
+            !target.directory,
+            "runner acknowledgement is not a regular file"
+        );
+        target.mutable_runtime_state = true;
+        targets.push(target);
     }
     Ok(targets)
 }
@@ -837,7 +802,7 @@ fn preflight_bootstrap_files(root: &Path) -> anyhow::Result<BootstrapInstall> {
         "bootstrap CHANNEL must be stable, beta, or alpha"
     );
     let repository = read_bootstrap_metadata(root, "GITHUB_REPO")?;
-    validate_bootstrap_repository(&repository)?;
+    validate_repository(&repository)?;
     let archive = read_bootstrap_metadata(root, "BOOTSTRAP_ARCHIVE")?;
     let arch = match std::env::consts::ARCH {
         "aarch64" => "arm64",
@@ -856,23 +821,10 @@ fn preflight_bootstrap_files(root: &Path) -> anyhow::Result<BootstrapInstall> {
         "bootstrap archive does not match VERSION and architecture"
     );
     let sha256 = read_bootstrap_metadata(root, "BOOTSTRAP_SHA256")?;
-    anyhow::ensure!(
-        sha256.len() == 64
-            && sha256
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
-        "bootstrap SHA-256 must contain 64 lowercase hexadecimal characters"
-    );
+    validate_sha256(&sha256)?;
     let has_manifest_sha256 = path_exists(&root.join("BOOTSTRAP_MANIFEST_SHA256"))?;
     if has_manifest_sha256 {
-        let manifest_sha256 = read_bootstrap_metadata(root, "BOOTSTRAP_MANIFEST_SHA256")?;
-        anyhow::ensure!(
-            manifest_sha256.len() == 64
-                && manifest_sha256
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
-            "bootstrap release manifest SHA-256 must contain 64 lowercase hexadecimal characters"
-        );
+        validate_sha256(&read_bootstrap_metadata(root, "BOOTSTRAP_MANIFEST_SHA256")?)?;
     }
 
     let cli = root.join("bin/oore");
@@ -892,28 +844,13 @@ fn preflight_bootstrap_files(root: &Path) -> anyhow::Result<BootstrapInstall> {
 
     let shell_path_files = crate::installer::shell_path_files(root)?;
 
-    let root_dev = fs::symlink_metadata(root)?.dev();
     let mut targets = Vec::new();
     for relative in required
         .into_iter()
         .chain((!shell_path_files.is_empty()).then_some("SHELL_PATH_FILE"))
         .chain(has_manifest_sha256.then_some("BOOTSTRAP_MANIFEST_SHA256"))
     {
-        let relative = PathBuf::from(relative);
-        validate_existing_ancestors(root, &relative)?;
-        let path = root.join(&relative);
-        let metadata = owned_regular_file_metadata(&path, "bootstrap file")?;
-        anyhow::ensure!(
-            metadata.dev() == root_dev,
-            "bootstrap file crosses a filesystem boundary: {}",
-            path.display()
-        );
-        targets.push(OwnedTarget {
-            relative,
-            identity: identity(&metadata),
-            directory: false,
-            mutable_runtime_state: false,
-        });
+        targets.push(required_owned_target(root, relative)?);
     }
     Ok(BootstrapInstall {
         shell_path_files,
@@ -1000,7 +937,7 @@ fn preflight_legacy_v0141(root: &Path) -> anyhow::Result<LegacyInstall> {
     }
     let mut targets = Vec::new();
     for relative in paths {
-        targets.push(preflight_owned_target(root, Path::new(relative))?);
+        targets.push(required_owned_target(root, relative)?);
     }
 
     Ok(LegacyInstall {
@@ -1112,7 +1049,7 @@ fn verify_legacy_daemon_payload(root: &Path) -> anyhow::Result<()> {
         matches!(channel.as_str(), "stable" | "beta" | "alpha"),
         "the v0.1.41 CHANNEL must be stable, beta, or alpha"
     );
-    validate_bootstrap_repository(&read_bootstrap_metadata(root, "GITHUB_REPO")?)?;
+    validate_repository(&read_bootstrap_metadata(root, "GITHUB_REPO")?)?;
 
     let cli = root.join("bin/oore");
     let cli_metadata = owned_regular_file_metadata(&cli, "v0.1.41 Oore CLI")?;
@@ -1194,7 +1131,7 @@ fn verify_legacy_web_payload(root: &Path, compare_control_plane: bool) -> anyhow
         "the v0.1.41 WEB_CHANNEL must be stable, beta, or alpha"
     );
     let repository = read_bootstrap_metadata(root, "WEB_GITHUB_REPO")?;
-    validate_bootstrap_repository(&repository)?;
+    validate_repository(&repository)?;
     if compare_control_plane {
         anyhow::ensure!(
             channel == read_bootstrap_metadata(root, "CHANNEL")?,
@@ -1208,19 +1145,21 @@ fn verify_legacy_web_payload(root: &Path, compare_control_plane: bool) -> anyhow
     Ok(())
 }
 
-fn preflight_owned_target(root: &Path, relative: &Path) -> anyhow::Result<OwnedTarget> {
+fn required_owned_target(root: &Path, relative: &str) -> anyhow::Result<OwnedTarget> {
+    preflight_owned_target(root, Path::new(relative))?.with_context(|| {
+        format!(
+            "required payload is missing: {}",
+            root.join(relative).display()
+        )
+    })
+}
+
+/// The file or directory tree at `relative`, or `None` when it is not there.
+fn preflight_owned_target(root: &Path, relative: &Path) -> anyhow::Result<Option<OwnedTarget>> {
     validate_existing_ancestors(root, relative)?;
     let path = root.join(relative);
-    let metadata = match fs::symlink_metadata(&path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Err(error).with_context(|| {
-                format!("required legacy payload is missing: {}", path.display())
-            });
-        }
-        Err(error) => {
-            return Err(error).with_context(|| format!("failed to inspect {}", path.display()));
-        }
+    let Some(metadata) = sys_util::symlink_metadata_opt(&path)? else {
+        return Ok(None);
     };
     let root_dev = fs::symlink_metadata(root)?.dev();
     anyhow::ensure!(
@@ -1235,15 +1174,15 @@ fn preflight_owned_target(root: &Path, relative: &Path) -> anyhow::Result<OwnedT
         validate_owned_regular_metadata(&path, &metadata, "installed component")?;
         false
     };
-    Ok(OwnedTarget {
+    Ok(Some(OwnedTarget {
         relative: relative.to_path_buf(),
         identity: identity(&metadata),
         directory,
         mutable_runtime_state: false,
-    })
+    }))
 }
 
-fn read_bootstrap_metadata(root: &Path, name: &str) -> anyhow::Result<String> {
+pub(crate) fn read_bootstrap_metadata(root: &Path, name: &str) -> anyhow::Result<String> {
     let path = root.join(name);
     let metadata = owned_regular_file_metadata(&path, "bootstrap metadata")?;
     anyhow::ensure!(
@@ -1262,23 +1201,6 @@ fn read_bootstrap_metadata(root: &Path, name: &str) -> anyhow::Result<String> {
         path.display()
     );
     Ok(value.to_string())
-}
-
-fn validate_bootstrap_repository(repository: &str) -> anyhow::Result<()> {
-    let mut segments = repository.split('/');
-    let owner = segments.next().unwrap_or_default();
-    let name = segments.next().unwrap_or_default();
-    anyhow::ensure!(
-        !owner.is_empty() && !name.is_empty() && segments.next().is_none(),
-        "bootstrap repository must use owner/name format"
-    );
-    anyhow::ensure!(
-        [owner, name].into_iter().all(|segment| segment
-            .bytes()
-            .all(|byte| { byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.') })),
-        "bootstrap repository contains unsupported characters"
-    );
-    Ok(())
 }
 
 fn preflight_purge_roots(install_root: &Path) -> anyhow::Result<Vec<PathBuf>> {
@@ -1624,24 +1546,6 @@ fn stage_component_targets(
         fs::rename(&source, &destination)
             .with_context(|| format!("failed to stage component path {}", source.display()))?;
         moved.push(target.relative.clone());
-        if target.mutable_runtime_state {
-            let metadata = fs::symlink_metadata(&destination).with_context(|| {
-                format!(
-                    "failed to inspect staged runner acknowledgement {}",
-                    destination.display()
-                )
-            })?;
-            anyhow::ensure!(
-                metadata.dev() == fs::symlink_metadata(&plan.install_root)?.dev(),
-                "staged runner acknowledgement crosses a filesystem boundary: {}",
-                destination.display()
-            );
-            validate_owned_regular_metadata(
-                &destination,
-                &metadata,
-                "staged runner acknowledgement",
-            )?;
-        }
     }
     Ok(())
 }
@@ -2021,11 +1925,7 @@ fn updater_service_present() -> anyhow::Result<bool> {
 }
 
 fn launchd_job_loaded(service: &str) -> anyhow::Result<bool> {
-    let output = Command::new("/bin/launchctl")
-        .args(["print", service])
-        .output()
-        .with_context(|| format!("failed to inspect launchd service {service}"))?;
-    Ok(output.status.success())
+    Ok(crate::launchd_service_output(service)?.status.success())
 }
 
 #[cfg(test)]

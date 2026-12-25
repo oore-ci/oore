@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 
 use crate::admin_api::{self, api_url, call, confirm, decode, format_time, get_all, print_json};
 use crate::build_commands::{Api, ApiConnectionArgs};
+use crate::cli_contract::CliError;
 
 /// How long a token lives when `--expires` is not given.
 const DEFAULT_EXPIRY: &str = "90d";
@@ -160,7 +161,7 @@ fn expires_at(value: &str, now: i64) -> anyhow::Result<Option<i64>> {
         return Ok(None);
     }
     let duration = humantime::parse_duration(value).map_err(|error| {
-        admin_api::UsageError(format!(
+        CliError::usage(format!(
             "--expires must be a duration such as 90d or 12h, or never: {error}"
         ))
     })?;
@@ -196,8 +197,8 @@ fn create_body(args: &TokenCreateArgs, name: &str, now: i64) -> anyhow::Result<V
         .iter()
         .any(|ability| matches!(ability, TokenAbility::Read | TokenAbility::ReadAdmin))
     {
-        return Err(admin_api::UsageError(
-            "--ask-first read is not possible: reading never waits for a person".into(),
+        return Err(CliError::usage(
+            "--ask-first read is not possible: reading never waits for a person",
         )
         .into());
     }
@@ -277,7 +278,7 @@ async fn resolve_service_account(api: &Api, wanted: &str) -> anyhow::Result<Stri
     let listed = get_all(api, url, "users", "service account lookup").await?;
     let accounts = listed["users"].as_array().cloned().unwrap_or_default();
     pick_service_account(&accounts, wanted).ok_or_else(|| {
-        admin_api::UsageError(format!(
+        CliError::usage(format!(
             "no service account named or with ID {wanted}; create one in Settings > Users"
         ))
         .into()

@@ -1,6 +1,6 @@
+#[cfg(target_os = "macos")]
 use std::ffi::OsStr;
 use std::fs;
-use std::io::Write;
 #[cfg(target_os = "macos")]
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -21,40 +21,19 @@ pub(crate) fn write_status(
     phase: RuntimeUpdatePhase,
     error: Option<String>,
 ) -> anyhow::Result<()> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-
-    let parent = path
-        .parent()
-        .context("runtime update status has no parent")?;
-    fs::create_dir_all(parent)?;
-    let temporary = parent.join(format!(
-        ".{}.{}-{}.tmp",
-        path.file_name()
-            .unwrap_or_else(|| OsStr::new("update-status"))
-            .to_string_lossy(),
-        std::process::id(),
-        crate::now_epoch_secs()
-    ));
-    let mut file = fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(&temporary)
-        .with_context(|| format!("failed to stage runtime update status {}", path.display()))?;
-    serde_json::to_writer_pretty(
-        &mut file,
-        &RuntimeUpdateStatus {
-            phase,
-            error,
-            managed_service: true,
-        },
-    )?;
-    file.write_all(b"\n")?;
-    file.sync_all()?;
-    fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))?;
-    fs::rename(&temporary, path)
-        .with_context(|| format!("failed to publish runtime update status {}", path.display()))?;
-    Ok(())
+    let mut contents = serde_json::to_vec_pretty(&RuntimeUpdateStatus {
+        phase,
+        error,
+        managed_service: true,
+    })?;
+    contents.push(b'\n');
+    crate::sys_util::write_atomic_file(
+        path,
+        &contents,
+        0o600,
+        ".runtime-update-status-",
+        "runtime update status",
+    )
 }
 
 pub(crate) async fn record_owned_result<F>(status_path: &Path, operation: F) -> anyhow::Result<()>
@@ -120,18 +99,12 @@ fn wait_for_process_exit(pid: u32, timeout: Duration) -> anyhow::Result<()> {
 }
 
 pub(crate) fn launchd_pid(service: &str) -> anyhow::Result<Option<u32>> {
-    let output = std::process::Command::new("/bin/launchctl")
-        .args(["print", service])
-        .output()
-        .with_context(|| format!("failed to inspect launchd service {service}"))?;
-    if !output.status.success() {
-        return Ok(None);
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
-    Ok(text.lines().find_map(|line| {
-        let line = line.trim();
-        line.strip_prefix("pid = ")?.trim().parse().ok()
-    }))
+    let output = crate::launchd_service_output(service)?;
+    Ok(output
+        .status
+        .success()
+        .then(|| crate::launchd_job_pid(&output.stdout))
+        .flatten())
 }
 
 fn stop_pid(pid: u32) -> anyhow::Result<()> {
@@ -361,7 +334,7 @@ fn restore_held_daemon(install_root: &Path) -> anyhow::Result<Option<RecoveredDa
             // `bin/oored`, so put the previous CLI back as well.
             let previous_cli = transaction.join("previous/bin/oore");
             if previous_cli.is_file() {
-                replace_from_snapshot(&previous_cli, &install_root.join("bin/oore"))?;
+                crate::atomic_replace_file(&previous_cli, &install_root.join("bin/oore"), true)?;
             }
             fs::rename(&held, &installed).with_context(|| {
                 format!("failed to restore the held daemon from {}", held.display())
@@ -426,24 +399,6 @@ fn update_is_claimed(install_root: &Path) -> anyhow::Result<bool> {
         }
     }
     Ok(false)
-}
-
-fn replace_from_snapshot(snapshot: &Path, destination: &Path) -> anyhow::Result<()> {
-    let parent = destination
-        .parent()
-        .context("restored file has no parent directory")?;
-    let staged = parent.join(format!(
-        ".{}.restore-{}",
-        destination
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy(),
-        std::process::id()
-    ));
-    fs::copy(snapshot, &staged)
-        .with_context(|| format!("failed to stage {}", destination.display()))?;
-    fs::rename(&staged, destination)
-        .with_context(|| format!("failed to restore {}", destination.display()))
 }
 
 /// Remove request claims whose supervisor process is gone. A supervisor claims

@@ -1179,21 +1179,6 @@ struct UpdateArgs {
     #[arg(long, hide = true, requires = "staged_release")]
     ensure_managed_runner: bool,
 
-    #[arg(long, hide = true)]
-    deferred_parent_pid: Option<u32>,
-
-    #[arg(long, hide = true)]
-    deferred_state_file: Option<PathBuf>,
-
-    #[arg(long, hide = true)]
-    deferred_key_file: Option<PathBuf>,
-
-    #[arg(long, hide = true)]
-    deferred_daemon_url: Option<String>,
-
-    #[arg(long, hide = true)]
-    deferred_status_file: Option<PathBuf>,
-
     /// Print the result as JSON on stdout; progress goes to stderr.
     #[arg(long)]
     json: bool,
@@ -1901,46 +1886,16 @@ fn resolve_session_token(
     Ok(belongs_to_daemon.then_some(token).flatten())
 }
 
-const CREATE_TABLE_SQL: &str = r#"
-CREATE TABLE IF NOT EXISTS setup_state (
-    id                          INTEGER PRIMARY KEY CHECK (id = 1) DEFAULT 1,
-    schema_version              INTEGER NOT NULL DEFAULT 1,
-    instance_id                 TEXT    NOT NULL,
-    setup_state                 TEXT    NOT NULL DEFAULT 'bootstrap_pending',
-    bootstrap_token_hash        TEXT,
-    bootstrap_token_expires_at  INTEGER,
-    bootstrap_token_consumed_at INTEGER,
-    session_hash                TEXT,
-    session_expires_at          INTEGER,
-    oidc_issuer_url             TEXT,
-    oidc_client_id              TEXT,
-    oidc_has_client_secret      INTEGER,
-    oidc_authorization_endpoint TEXT,
-    oidc_token_endpoint         TEXT,
-    oidc_userinfo_endpoint      TEXT,
-    oidc_jwks_uri               TEXT,
-    oidc_configured_at          INTEGER,
-    oidc_encrypted_client_secret TEXT,
-    oidc_secret_stored_at        INTEGER,
-    owner_email                 TEXT,
-    owner_oidc_subject          TEXT,
-    owner_created_at            INTEGER,
-    created_at                  INTEGER NOT NULL,
-    updated_at                  INTEGER NOT NULL
-)
-"#;
-
 const TRUSTED_PROXY_SHARED_SECRET_HEADER: &str = "x-oore-trusted-proxy-secret";
 
-async fn connect_db(path: &PathBuf) -> anyhow::Result<SqlitePool> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create directory {}", parent.display()))?;
-    }
-
+async fn connect_db(path: &Path) -> anyhow::Result<SqlitePool> {
+    anyhow::ensure!(
+        sys_util::path_exists(path)?,
+        "setup database does not exist at {}. Start `oored run` once, then rerun `oore setup init`.",
+        path.display()
+    );
     let options = SqliteConnectOptions::new()
         .filename(path)
-        .create_if_missing(true)
         .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
         .busy_timeout(Duration::from_secs(5));
 
@@ -1949,12 +1904,6 @@ async fn connect_db(path: &PathBuf) -> anyhow::Result<SqlitePool> {
         .connect_with(options)
         .await
         .with_context(|| format!("failed to connect to database: {}", path.display()))?;
-
-    // Create table if not exists
-    sqlx::query(CREATE_TABLE_SQL)
-        .execute(&pool)
-        .await
-        .context("failed to create setup_state table")?;
 
     Ok(pool)
 }
@@ -2430,7 +2379,12 @@ async fn persist_instance_preferences(
 }
 
 async fn ensure_setup_init_schema(pool: &SqlitePool) -> anyhow::Result<()> {
-    for table in ["instance_preferences", "trusted_proxy_settings", "users"] {
+    for table in [
+        "setup_state",
+        "instance_preferences",
+        "trusted_proxy_settings",
+        "users",
+    ] {
         let exists: Option<i64> = sqlx::query_scalar(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
         )
@@ -2620,13 +2574,13 @@ fn print_setup_init_result(
 async fn handle_setup_init(args: SetupInitArgs, quiet: bool) -> anyhow::Result<()> {
     let db_path = resolve_db_path(args.state_file.as_deref())?;
     let pool = connect_db(&db_path).await?;
+    ensure_setup_init_schema(&pool).await?;
     if let Some(state) = load_state(&pool).await? {
         ensure_offline_setup_init_allowed(state.setup_state, args.force)?;
     }
 
     let owner_email = normalize_email(&args.owner_email)?;
     let now = now_epoch_secs();
-    ensure_setup_init_schema(&pool).await?;
 
     let (runtime_mode, remote_auth_mode, owner_subject) = match args.mode {
         SetupInitMode::Local => (
@@ -4288,14 +4242,11 @@ fn matching_install_manifest(daemon_url: &str) -> Option<install_manifest::Insta
     Some(manifest)
 }
 
-struct RunnerRegistrationLock {
-    file: fs::File,
-}
+struct RunnerRegistrationLock(#[allow(dead_code)] install_lock::LockedFile);
 
 impl RunnerRegistrationLock {
     fn acquire(config_path: &Path) -> anyhow::Result<Self> {
-        use std::os::fd::AsRawFd;
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        use std::os::unix::fs::PermissionsExt;
 
         let parent = config_path
             .parent()
@@ -4316,45 +4267,12 @@ impl RunnerRegistrationLock {
             parent.display()
         );
         let path = parent.join(".runner-registration.lock");
-        let file = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&path)
-            .with_context(|| {
-                format!("failed to open runner registration lock {}", path.display())
-            })?;
-        file.set_permissions(fs::Permissions::from_mode(0o600))?;
-        let metadata = file.metadata()?;
-        anyhow::ensure!(
-            metadata.file_type().is_file() && metadata.uid() == current_effective_uid(),
-            "runner registration lock has unsafe ownership or type"
-        );
-        // SAFETY: `file` owns this descriptor for the lifetime of the guard.
-        let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if result != 0 {
-            let error = std::io::Error::last_os_error();
-            if matches!(
-                error.raw_os_error(),
-                Some(code) if code == libc::EWOULDBLOCK || code == libc::EAGAIN
-            ) {
-                anyhow::bail!("another runner registration is active");
-            }
-            return Err(error).context("failed to lock runner registration");
-        }
-        Ok(Self { file })
-    }
-}
-
-impl Drop for RunnerRegistrationLock {
-    fn drop(&mut self) {
-        use std::os::fd::AsRawFd;
-        // SAFETY: `self.file` still owns this descriptor during `drop`.
-        unsafe {
-            libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
-        }
+        install_lock::LockedFile::acquire(
+            &path,
+            "runner registration lock",
+            "another runner registration is active",
+        )
+        .map(Self)
     }
 }
 
@@ -5431,47 +5349,8 @@ fn add_managed_runner_service_check(checks: &mut Vec<DoctorCheckResult>) {
     ));
 }
 
-fn valid_android_signing_java_home(path: &Path) -> bool {
-    path.join("bin/java").is_file() && path.join("bin/jarsigner").is_file()
-}
-
-fn android_signing_java_home() -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os("JAVA_HOME").map(PathBuf::from)
-        && valid_android_signing_java_home(&path)
-    {
-        return Some(path);
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        let mut application_roots = Vec::new();
-        if let Some(home) = std::env::var_os("HOME") {
-            application_roots.push(PathBuf::from(home).join("Applications"));
-        }
-        application_roots.push(PathBuf::from("/Applications"));
-        for root in application_roots {
-            for app in ["Android Studio.app", "Android Studio Preview.app"] {
-                let path = root.join(app).join("Contents/jbr/Contents/Home");
-                if valid_android_signing_java_home(&path) {
-                    return Some(path);
-                }
-            }
-        }
-        if let Ok(output) = std::process::Command::new("/usr/libexec/java_home").output()
-            && output.status.success()
-        {
-            let path = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
-            if valid_android_signing_java_home(&path) {
-                return Some(path);
-            }
-        }
-    }
-
-    None
-}
-
 fn add_android_checks(checks: &mut Vec<DoctorCheckResult>) {
-    let java = android_signing_java_home()
+    let java = oore_runner::android_signing_java_home()
         .map(|home| home.join("bin/java"))
         .unwrap_or_else(|| PathBuf::from("java"));
     checks.push(match command_version(&java, &["-version"]) {
@@ -7552,31 +7431,12 @@ fn commit_prepared_backup_restore(
         sync_restore_transaction_directories(&journal)
     })();
     if let Err(error) = preparation {
-        let mut cleanup_errors = Vec::new();
-        for path in [
-            Some(paths.database_new.as_path()),
-            Some(paths.key_new.as_path()),
-            paths.runner_new.as_deref(),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            if let Err(cleanup_error) = remove_restore_path_if_present(path) {
-                cleanup_errors.push(format!("{}: {cleanup_error}", path.display()));
-            }
-        }
-        if paths.journal.exists()
-            && let Err(cleanup_error) = recover_restore_journal_locked(&journal)
-        {
-            cleanup_errors.push(format!("journal recovery: {cleanup_error:#}"));
-        }
-        if cleanup_errors.is_empty() {
-            return Err(error);
-        }
-        return Err(error.context(format!(
-            "cleaning prepared restore files also failed: {}",
-            cleanup_errors.join("; ")
-        )));
+        return match recover_restore_journal_locked(&journal) {
+            Ok(_) => Err(error),
+            Err(cleanup_error) => Err(error.context(format!(
+                "cleaning prepared restore files also failed: {cleanup_error:#}"
+            ))),
+        };
     }
 
     let publish = (|| -> anyhow::Result<()> {
@@ -8065,15 +7925,7 @@ fn managed_runner_service_requires_repair(plist: &Path) -> anyhow::Result<bool> 
 fn managed_runner_process_pid() -> anyhow::Result<Option<u32>> {
     let (_, system) = managed_service_plist(RUNNER_SERVICE_LABEL)?;
     let (service, _) = launchd_service_target(RUNNER_SERVICE_LABEL, system);
-    let output = std::process::Command::new("/bin/launchctl")
-        .args(["print", &service])
-        .output()
-        .context("failed to inspect the managed runner before update")?;
-    Ok(output
-        .status
-        .success()
-        .then(|| launchd_job_pid(&output.stdout))
-        .flatten())
+    update_supervisor::launchd_pid(&service)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8282,12 +8134,12 @@ fn system_launchd_service_loaded(service: &str) -> anyhow::Result<bool> {
     .success())
 }
 
-fn system_launchd_service_output(service: &str) -> anyhow::Result<std::process::Output> {
+fn launchd_service_output(service: &str) -> anyhow::Result<std::process::Output> {
     let mut command = std::process::Command::new("/bin/launchctl");
     command.args(["print", service]);
     sys_util::command_output_timeout(
         command,
-        &format!("inspecting system runner service {service}"),
+        &format!("inspecting launchd service {service}"),
         sys_util::COMMAND_TIMEOUT,
     )
 }
@@ -8438,7 +8290,7 @@ fn ensure_system_runner_service_active(
         sys_util::remove_file_if_present(&spec.acknowledgement, "runner service acknowledgement")?;
     }
     let started_at = now_epoch_secs();
-    let mut output = system_launchd_service_output(service)?;
+    let mut output = launchd_service_output(service)?;
     if let Some(previous_pid) = previous_pid {
         let mut waiting = false;
         for _ in 0..RUNNER_HANDOFF_POLLS {
@@ -8452,7 +8304,7 @@ fn ensure_system_runner_service_active(
                 waiting = true;
             }
             std::thread::sleep(Duration::from_millis(500));
-            output = system_launchd_service_output(service)?;
+            output = launchd_service_output(service)?;
         }
         anyhow::ensure!(
             !output.status.success() || launchd_job_pid(&output.stdout) != Some(previous_pid),
@@ -8476,7 +8328,7 @@ fn ensure_system_runner_service_active(
         previous_pid,
         "managed runner became active but did not authenticate with the backend",
         "managed runner did not become active after launchd started it",
-        || system_launchd_service_output(service),
+        || launchd_service_output(service),
     )
 }
 
@@ -8816,7 +8668,7 @@ async fn handle_runner_install_service_inner(
     let _registration_lock = RunnerRegistrationLock::acquire(&requested_config)?;
     if !args.managed_local && !transition_barrier_held {
         let system_service = format!("system/{RUNNER_SERVICE_LABEL}");
-        let system_output = system_launchd_service_output(&system_service)?;
+        let system_output = launchd_service_output(&system_service)?;
         let system_is_loaded = system_output.status.success();
         if system_is_loaded || legacy_was_loaded {
             if system_is_loaded && previous_system_plist.is_file() && !legacy_plist.exists() {
@@ -9331,10 +9183,7 @@ fn launchd_service_loaded(label: &str) -> bool {
         return false;
     };
     let (service, _) = launchd_service_target(label, system);
-    std::process::Command::new("/bin/launchctl")
-        .args(["print", &service])
-        .output()
-        .is_ok_and(|output| output.status.success())
+    launchd_service_output(&service).is_ok_and(|output| output.status.success())
 }
 
 fn bootout_and_wait_launchd_service(
@@ -10797,7 +10646,7 @@ fn require_unsigned_staged_update_acceptance(version: &str) -> anyhow::Result<()
 }
 
 fn compiled_daemon_package_version(executable: &Path) -> anyhow::Result<String> {
-    let package_output = std::process::Command::new(executable)
+    let output = std::process::Command::new(executable)
         .arg("package-version")
         .output()
         .with_context(|| {
@@ -10806,22 +10655,10 @@ fn compiled_daemon_package_version(executable: &Path) -> anyhow::Result<String> 
                 executable.display()
             )
         })?;
-    let output = if package_output.status.success() {
-        package_output
-    } else {
-        let empty_install_root =
-            tempfile::tempdir().context("failed to prepare legacy daemon package version probe")?;
-        let legacy_output = std::process::Command::new(executable)
-            .arg("version")
-            .env("OORE_INSTALL_ROOT", empty_install_root.path())
-            .output()
-            .with_context(|| format!("failed to inspect legacy daemon {}", executable.display()))?;
-        anyhow::ensure!(
-            legacy_output.status.success(),
-            "daemon did not report its compiled package version"
-        );
-        legacy_output
-    };
+    anyhow::ensure!(
+        output.status.success(),
+        "daemon did not report its compiled package version"
+    );
     let version = String::from_utf8(output.stdout)?.trim().to_string();
     anyhow::ensure!(
         !version.is_empty(),
@@ -10939,16 +10776,7 @@ async fn prepare_update_release(
     })
 }
 
-fn require_deferred_path(value: Option<&PathBuf>, name: &str) -> anyhow::Result<PathBuf> {
-    let path = value
-        .cloned()
-        .with_context(|| format!("deferred update is missing --{name}"))?;
-    anyhow::ensure!(path.is_absolute(), "--{name} must be an absolute path");
-    Ok(path)
-}
-
-fn require_loopback_daemon_url(raw: Option<&str>) -> anyhow::Result<String> {
-    let raw = raw.context("deferred update is missing --deferred-daemon-url")?;
+fn require_loopback_daemon_url(raw: &str) -> anyhow::Result<String> {
     let url = url::Url::parse(raw).context("invalid deferred daemon URL")?;
     anyhow::ensure!(url.scheme() == "http", "deferred daemon URL must use http");
     let host = url.host_str().context("deferred daemon URL has no host")?;
@@ -11229,21 +11057,20 @@ fn publish_profile_update(install_root: &Path, plan: &ProfileUpdatePlan) -> anyh
 }
 
 fn resolve_update_target(
-    args: &UpdateArgs,
+    repo: Option<&str>,
+    channel: Option<&str>,
     install_root: &Path,
 ) -> anyhow::Result<(semver::Version, String, ReleaseChannel, ReleaseChannel)> {
     let current_raw = read_trimmed_file(&install_root.join("VERSION"))
         .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
     let current = parse_semver_loose(&current_raw).context("failed to parse current version")?;
-    let repo = args
-        .repo
-        .as_deref()
+    let repo = repo
         .map(normalize_github_repo)
         .or_else(|| read_installed_repo(install_root))
         .unwrap_or_else(|| DEFAULT_GITHUB_REPO.to_string());
     let installed_channel = read_installed_channel(install_root)
         .unwrap_or_else(|| infer_channel_from_version(&current));
-    let channel = match args.channel.as_deref() {
+    let channel = match channel {
         Some(raw) => ReleaseChannel::parse(raw)?,
         None => installed_channel,
     };
@@ -11308,55 +11135,42 @@ async fn recover_daemon_and_release_barrier(
     barrier.end_planned_daemon_outage_and_release().await
 }
 
-async fn run_deferred_update(args: &UpdateArgs, status_path: &Path) -> anyhow::Result<()> {
-    let install_root = resolve_install_root()?;
-    let profile_manifest = load_backend_update_manifest(&install_root)?;
-    let expected_status = install_root.join(".runtime-update-status.json");
-    anyhow::ensure!(
-        status_path == expected_status,
-        "deferred status file must be {}",
-        expected_status.display()
-    );
-    anyhow::ensure!(
-        !args.ensure_managed_runner,
-        "deferred updates cannot perform first-time service migration"
-    );
-    let parent_pid = args
-        .deferred_parent_pid
-        .context("deferred update is missing --deferred-parent-pid")?;
+async fn run_deferred_update(
+    request: &DeferredRuntimeUpdateRequest,
+    install_root: &Path,
+) -> anyhow::Result<()> {
+    let profile_manifest = load_backend_update_manifest(install_root)?;
+    let DeferredRuntimeUpdateRequest {
+        parent_pid,
+        database,
+        key,
+        daemon_url,
+        status: status_path,
+    } = request;
+    let parent_pid = *parent_pid;
     anyhow::ensure!(parent_pid > 1, "invalid deferred parent pid");
-    let database = require_deferred_path(args.deferred_state_file.as_ref(), "deferred-state-file")?;
-    let key = require_deferred_path(args.deferred_key_file.as_ref(), "deferred-key-file")?;
+    anyhow::ensure!(
+        database.is_absolute() && key.is_absolute(),
+        "deferred update paths must be absolute"
+    );
     anyhow::ensure!(database.is_file(), "deferred state database does not exist");
     anyhow::ensure!(key.is_file(), "deferred encryption key does not exist");
-    let daemon_url = require_loopback_daemon_url(args.deferred_daemon_url.as_deref())?;
+    let daemon_url = require_loopback_daemon_url(daemon_url)?;
     let daemon_ready_url = endpoint_url(&daemon_url, "/readyz");
 
-    let (current, repo, _installed_channel, channel) = resolve_update_target(args, &install_root)?;
+    let (current, repo, _installed_channel, channel) =
+        resolve_update_target(None, None, install_root)?;
     let client = http_client()?;
-    let prepared = prepare_update_release(
-        &release_http_client()?,
-        &repo,
-        channel,
-        args.staged_release.as_deref(),
-        false,
-    )
-    .await?;
+    let prepared =
+        prepare_update_release(&release_http_client()?, &repo, channel, None, false).await?;
     reject_stale_release_index(channel, &current, &prepared)?;
-    if current >= prepared.version && !args.force {
+    if current >= prepared.version {
         return Ok(());
     }
-    anyhow::ensure!(!args.check, "deferred update cannot use --check");
-    let profile_update = prepare_profile_update_plan(
-        profile_manifest,
-        &prepared,
-        channel,
-        &repo,
-        false,
-        args.switch_channel,
-    )?;
+    let profile_update =
+        prepare_profile_update_plan(profile_manifest, &prepared, channel, &repo, false, false)?;
 
-    let managed_runner_service = managed_runner_update_service(&install_root)?;
+    let managed_runner_service = managed_runner_update_service(install_root)?;
     if profile_update
         .as_ref()
         .is_some_and(|profile| profile.manifest.profile == InstallProfile::Complete)
@@ -11401,10 +11215,10 @@ async fn run_deferred_update(args: &UpdateArgs, status_path: &Path) -> anyhow::R
     )
     .await?;
 
-    fs::create_dir_all(&install_root)?;
+    fs::create_dir_all(install_root)?;
     let update_stage = tempfile::Builder::new()
         .prefix(update_supervisor::TRANSACTION_PREFIX)
-        .tempdir_in(&install_root)
+        .tempdir_in(install_root)
         .context("failed to create supervised update transaction")?;
     let staged_release = update_stage.path().join("release");
     copy_dir_recursive(
@@ -11415,7 +11229,7 @@ async fn run_deferred_update(args: &UpdateArgs, status_path: &Path) -> anyhow::R
         &staged_release,
     )?;
     let previous_release = update_stage.path().join("previous");
-    copy_release_snapshot(&install_root, &previous_release)?;
+    copy_release_snapshot(install_root, &previous_release)?;
 
     let barrier = acquire_runner_claim_barrier(&daemon_url, Some(db_str)).await?;
     if let Err(error) = barrier.wait_for_all_work().await {
@@ -11428,7 +11242,7 @@ async fn run_deferred_update(args: &UpdateArgs, status_path: &Path) -> anyhow::R
     )?;
     barrier.begin_planned_daemon_outage().await?;
     let mut held = match update_supervisor::HeldDaemonExecutable::hold_parent(
-        &install_root,
+        install_root,
         update_stage.path(),
         parent_pid,
     ) {
@@ -11453,8 +11267,8 @@ async fn run_deferred_update(args: &UpdateArgs, status_path: &Path) -> anyhow::R
         }
     };
 
-    let backup_path = pre_update_backup_path(&install_root, &current);
-    if let Err(error) = create_bounded_update_backup(&database, &key, &backup_path).await {
+    let backup_path = pre_update_backup_path(install_root, &current);
+    if let Err(error) = create_bounded_update_backup(database, key, &backup_path).await {
         let recovery = async {
             held.restore()?;
             recover_daemon_and_release_barrier(
@@ -11473,7 +11287,7 @@ async fn run_deferred_update(args: &UpdateArgs, status_path: &Path) -> anyhow::R
     let rollback = UpdateRollbackState {
         backup: backup_path,
         database: database.clone(),
-        key,
+        key: key.clone(),
     };
     let services = UpdateServicePlan {
         profile_update,
@@ -11497,14 +11311,14 @@ async fn run_deferred_update(args: &UpdateArgs, status_path: &Path) -> anyhow::R
         web_ready_url: None,
     };
     let mut control = DeferredUpdateServiceControl {
-        install_root: &install_root,
+        install_root,
         transaction_dir: update_stage.path(),
         client: &client,
         quiesced_candidate: None,
     };
     if let Err(error) = install_release_with_rollback(
         &staged_release,
-        &install_root,
+        install_root,
         &previous_release,
         channel,
         &repo,
@@ -11521,17 +11335,6 @@ async fn run_deferred_update(args: &UpdateArgs, status_path: &Path) -> anyhow::R
         return Err(release_barrier_on_err(&barrier, error).await);
     }
     Ok(())
-}
-
-async fn handle_deferred_update(args: UpdateArgs) -> anyhow::Result<()> {
-    let install_root = resolve_install_root()?;
-    let status_path =
-        require_deferred_path(args.deferred_status_file.as_ref(), "deferred-status-file")?;
-    update_supervisor::record_owned_result(&status_path, async {
-        let _lifecycle_lock = install_lock::InstallLock::acquire(&install_root)?;
-        run_deferred_update(&args, &status_path).await
-    })
-    .await
 }
 
 async fn handle_update_supervisor(args: UpdateSupervisorArgs) -> anyhow::Result<()> {
@@ -11567,20 +11370,9 @@ async fn supervise_update_request(install_root: &Path, request_file: &Path) -> a
             return Err(error);
         }
     };
-    let result = handle_deferred_update(UpdateArgs {
-        json: false,
-        check: false,
-        force: false,
-        channel: None,
-        switch_channel: false,
-        repo: None,
-        staged_release: None,
-        ensure_managed_runner: false,
-        deferred_parent_pid: Some(request.parent_pid),
-        deferred_state_file: Some(request.database),
-        deferred_key_file: Some(request.key),
-        deferred_daemon_url: Some(request.daemon_url),
-        deferred_status_file: Some(request.status),
+    let result = update_supervisor::record_owned_result(&status_path, async {
+        let _lifecycle_lock = install_lock::InstallLock::acquire(install_root)?;
+        run_deferred_update(&request, install_root).await
     })
     .await;
     let cleanup = fs::remove_file(&active).context("failed to clear runtime update request");
@@ -11720,11 +11512,9 @@ fn installed_release_identity(install_root: &Path) -> [Option<String>; 3] {
 
 async fn handle_update(args: UpdateArgs) -> anyhow::Result<()> {
     let install_root = resolve_install_root()?;
-    if std::env::var_os("OORE_UPDATE_DEFER_DAEMON_RESTART").is_some() {
-        return handle_deferred_update(args).await;
-    }
     let release_identity = installed_release_identity(&install_root);
-    let (current, repo, installed_channel, channel) = resolve_update_target(&args, &install_root)?;
+    let (current, repo, installed_channel, channel) =
+        resolve_update_target(args.repo.as_deref(), args.channel.as_deref(), &install_root)?;
 
     if args.staged_release.is_none() && updates_cli_only(&install_root)? {
         return update_cli_only(
@@ -12385,7 +12175,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                     prose_command(args.json, "runner config", || handle_runner_config(args))
                 }
             }
-            RunnerSubcommand::List(args) => admin_api::run(tester_commands::list_runners(args)),
+            RunnerSubcommand::List(args) => block_on(tester_commands::list_runners(args)),
         },
         Commands::Config(config) => match config.command {
             ConfigSubcommand::Set(args) => handle_config_set(args),
@@ -12410,13 +12200,13 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             PipelineSubcommand::List(args) => block_on(ops::run(args)),
         },
         Commands::Notes(args) => block_on(notes_commands::handle_notes(args)),
-        Commands::Token(args) => admin_api::run(token_commands::handle(args)),
-        Commands::Secret(args) => admin_api::run(secret_commands::handle(args)),
-        Commands::Signing(args) => admin_api::run(signing_commands::handle(args)),
-        Commands::Tester(args) => admin_api::run(tester_commands::handle(args)),
-        Commands::Release(args) => admin_api::run(release_commands::handle(args)),
-        Commands::Promote(args) => admin_api::run(ops::act(args)),
-        Commands::Mcp(args) => admin_api::run(mcp_bridge::handle(args)),
+        Commands::Token(args) => block_on(token_commands::handle(args)),
+        Commands::Secret(args) => block_on(secret_commands::handle(args)),
+        Commands::Signing(args) => block_on(signing_commands::handle(args)),
+        Commands::Tester(args) => block_on(tester_commands::handle(args)),
+        Commands::Release(args) => block_on(release_commands::handle(args)),
+        Commands::Promote(args) => block_on(ops::act(args)),
+        Commands::Mcp(args) => block_on(mcp_bridge::handle(args)),
         Commands::Build(build) => match build.command {
             BuildSubcommand::Run(args) => block_on(build_commands::handle_build_run(args)),
             BuildSubcommand::Watch(args) => block_on(build_commands::handle_build_watch(args)),
@@ -12760,7 +12550,12 @@ mod tests {
     #[tokio::test]
     async fn setup_states_keep_their_database_encoding() {
         let directory = tempfile::tempdir().unwrap();
-        let pool = connect_db(&directory.path().join("setup.db"))
+        let path = directory.path().join("setup.db");
+        assert!(connect_db(&path).await.is_err());
+        fs::write(&path, b"").unwrap();
+        let pool = connect_db(&path).await.unwrap();
+        sqlx::raw_sql(include_str!("../../oored/migrations/001_setup_state.sql"))
+            .execute(&pool)
             .await
             .unwrap();
         let mut state = new_setup_state(123);

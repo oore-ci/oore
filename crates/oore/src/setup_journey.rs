@@ -1965,29 +1965,22 @@ fn restore_private_value(
     sys_util::sync_directory(secrets)
 }
 
-fn restore_private_files(
-    secrets: &Path,
-    items: &[(PathBuf, Option<Vec<u8>>)],
-    label: &str,
-) -> anyhow::Result<()> {
-    let failures: Vec<_> = items
+fn restore_web_secrets(snapshot: &WebSecretsSnapshot) -> anyhow::Result<()> {
+    let failures: Vec<_> = snapshot
+        .values
         .iter()
         .filter_map(|(path, value)| {
-            restore_private_value(secrets, path, value.as_deref())
+            restore_private_value(&snapshot.directory, path, value.as_deref())
                 .err()
                 .map(|error| format!("{}: {error:#}", path.display()))
         })
         .collect();
     anyhow::ensure!(
         failures.is_empty(),
-        "failed to restore {label}: {}",
+        "failed to restore web credentials: {}",
         failures.join("; ")
     );
     Ok(())
-}
-
-fn restore_web_secrets(snapshot: &WebSecretsSnapshot) -> anyhow::Result<()> {
-    restore_private_files(&snapshot.directory, &snapshot.values, "web credentials")
 }
 
 async fn with_web_secrets_rollback<T, F>(install_root: &Path, action: F) -> anyhow::Result<T>
@@ -2014,47 +2007,30 @@ fn clear_web_proxy_credentials(install_root: &Path) -> anyhow::Result<()> {
     sys_util::sync_directory(&secrets).context("failed to sync the cleared web credentials")
 }
 
-fn publish_private_files(
-    secrets: &Path,
-    entries: &[(&str, &str)],
-    rollback_noun: &str,
-) -> anyhow::Result<()> {
-    let mut previous = Vec::with_capacity(entries.len());
+/// Stages every value before it publishes the first one. Undoing a publish that
+/// fails part way is up to the caller, see `with_web_secrets_rollback`.
+fn publish_private_files(secrets: &Path, entries: &[(&str, &str)]) -> anyhow::Result<()> {
     let mut staged = Vec::with_capacity(entries.len());
     for &(name, value) in entries {
-        let dest = secrets.join(name);
-        previous.push((dest.clone(), read_existing_private_value(&dest)?));
         let mut bytes = nonempty(value.to_string(), name)?.into_bytes();
         bytes.push(b'\n');
-        staged.push((dest, stage_private_bytes(secrets, &bytes, name)?));
+        staged.push((
+            secrets.join(name),
+            stage_private_bytes(secrets, &bytes, name)?,
+        ));
     }
-
-    let publish = (|| -> anyhow::Result<()> {
-        for (dest, file) in staged {
-            let published = file
-                .persist(&dest)
-                .map_err(|error| error.error)
-                .with_context(|| format!("failed to save {}", dest.display()))?;
-            published
-                .sync_all()
-                .with_context(|| format!("failed to sync {}", dest.display()))?;
-        }
-        sys_util::sync_directory(secrets)
-    })();
-
-    match publish {
-        Ok(()) => Ok(()),
-        Err(error) => match restore_private_files(secrets, &previous, rollback_noun) {
-            Ok(()) => Err(error.context(format!("the previous {rollback_noun} were restored"))),
-            Err(rollback) => anyhow::bail!(
-                "{error:#}; restoring the previous {rollback_noun} also failed: {rollback:#}"
-            ),
-        },
+    for (dest, file) in staged {
+        file.persist(&dest)
+            .map_err(|error| error.error)
+            .with_context(|| format!("failed to save {}", dest.display()))?
+            .sync_all()
+            .with_context(|| format!("failed to sync {}", dest.display()))?;
     }
+    sys_util::sync_directory(secrets)
 }
 
 fn write_private_value(secrets: &Path, name: &str, value: &str) -> anyhow::Result<()> {
-    publish_private_files(secrets, &[(name, value)], "private value")
+    publish_private_files(secrets, &[(name, value)])
 }
 
 fn write_bound_web_pairing(
@@ -2069,7 +2045,6 @@ fn write_bound_web_pairing(
             (WEB_PROOF_FILE, &pairing.backend_proof),
             (WEB_IDENTITY_HEADER_FILE, &pairing.user_email_header),
         ],
-        "frontend pairing files",
     )?;
     let backend_url = parse_http_url(backend_url, "control-plane URL")?.to_string();
     write_private_value(&secrets, WEB_BACKEND_URL_FILE, &backend_url)
