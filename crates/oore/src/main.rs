@@ -9847,19 +9847,6 @@ fn reject_stale_release_index(
     Ok(())
 }
 
-fn require_unsigned_staged_update_acceptance(version: &str) -> anyhow::Result<()> {
-    let accepted = version.ends_with("-dev")
-        && std::env::var("OORE_ALLOW_UNSIGNED_LOCAL_RELEASE").as_deref() == Ok("true")
-        && std::env::var("OORE_ALLOW_DEV_RELEASE_TAG_FOR_LOCAL_ACCEPTANCE").as_deref()
-            == Ok("true")
-        && std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true");
-    anyhow::ensure!(
-        accepted,
-        "--staged-release is an unsigned local acceptance path; it requires a -dev release, OORE_ALLOW_UNSIGNED_LOCAL_RELEASE=true, and OORE_ALLOW_DEV_RELEASE_TAG_FOR_LOCAL_ACCEPTANCE=true, and it is disabled in GitHub Actions"
-    );
-    Ok(())
-}
-
 fn compiled_daemon_package_version(executable: &Path) -> anyhow::Result<String> {
     let output = std::process::Command::new(executable)
         .arg("package-version")
@@ -9907,7 +9894,7 @@ async fn prepare_update_release(
         let raw =
             read_trimmed_file(&path.join("VERSION")).context("staged release VERSION is empty")?;
         let version = parse_semver_loose(&raw).context("invalid staged release VERSION")?;
-        require_unsigned_staged_update_acceptance(&raw)?;
+        installer::require_unsigned_acceptance("--staged-release", &raw)?;
         let package_version = compiled_daemon_package_version(&path.join("bin/oored"))?;
         return Ok(PreparedUpdateRelease {
             path: Some(path),

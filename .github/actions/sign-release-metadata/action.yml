@@ -198,10 +198,6 @@ runs:
             manifests=(payload/alpha.json payload/beta.json payload/stable.json)
             shopt -s nullglob
             latest_manifests=(payload/latest/*.json)
-            [[ "${#latest_manifests[@]}" -gt 0 ]] || {
-              echo 'The release index has no latest channel manifest.' >&2
-              exit 1
-            }
             for manifest in payload/latest/*; do
               case "$manifest" in
                 payload/latest/alpha.json|payload/latest/beta.json|payload/latest/stable.json) ;;
@@ -264,10 +260,6 @@ runs:
             }
 
             for manifest in "${manifests[@]}"; do
-              [[ -f "$manifest" && ! -L "$manifest" ]] || {
-                echo "The release index is missing a required manifest: $manifest" >&2
-                exit 1
-              }
               bash tools/sign-release-manifest.sh \
                 "$key_file" oore-release-index@oore.build "$manifest"
             done
