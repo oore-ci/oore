@@ -319,21 +319,26 @@ async fn load_vitals(state: &AppState, auth: &AuthUser) -> Result<StoreVitalsRes
 }
 
 /// Google Play apps named by a pipeline's saved settings: the expected
-/// package, else the package its last passing credentials check reached.
+/// package, else the package its last passing credentials check reached, else
+/// the app's own Google Play connection when the pipeline uses that.
 macro_rules! configured_play_apps {
     () => {
         "SELECT p.project_id, t.pipeline_id, t.updated_at, \
            COALESCE(NULLIF(TRIM(json_extract(t.config, '$.package_name')), ''), \
-             c.package_name) AS package_name \
+             c.package_name, NULLIF(TRIM(a.app_identifier), '')) AS package_name \
          FROM pipeline_publish_targets t JOIN pipelines p ON p.id = t.pipeline_id \
          LEFT JOIN pipeline_google_play_checks c ON c.pipeline_id = t.pipeline_id AND c.ok = 1 \
+         LEFT JOIN project_store_connections a ON a.project_id = p.project_id \
+           AND a.store = 'google_play' \
+           AND TRIM(COALESCE(json_extract(t.config, '$.service_account_secret'), '')) = '' \
          WHERE t.store = 'google_play'"
     };
 }
 
 /// App Store apps named by a pipeline set up to publish to App Store Connect:
 /// its iOS signing's app bundle id (the shortest one, since extensions extend
-/// the app's id), read with that signing's API key.
+/// the app's id), read with that signing's API key, a shared one or the app's
+/// connection.
 macro_rules! configured_app_store_apps {
     () => {
         "SELECT p.project_id, t.pipeline_id, t.updated_at, \
@@ -342,7 +347,10 @@ macro_rules! configured_app_store_apps {
              AS bundle_id \
          FROM pipeline_publish_targets t JOIN pipelines p ON p.id = t.pipeline_id \
          JOIN pipeline_ios_signing_settings s ON s.pipeline_id = t.pipeline_id \
-         WHERE t.store = 'app_store' AND s.api_key_id IS NOT NULL \
+         WHERE t.store = 'app_store' AND (s.api_key_id IS NOT NULL \
+             OR s.shared_api_key_id IS NOT NULL \
+             OR EXISTS (SELECT 1 FROM project_store_connections a \
+               WHERE a.project_id = p.project_id AND a.store = 'app_store')) \
            AND json_valid(s.bundle_ids_json)"
     };
 }
@@ -1070,6 +1078,34 @@ mod tests {
             ])
         );
 
+        // A pipeline that uses the app's connection publishes its package.
+        sqlx::raw_sql(
+            "INSERT INTO pipelines (id, project_id, name, created_at, updated_at) \
+             VALUES ('pl10', 'p1', 'auto', 0, 0); \
+             INSERT INTO pipeline_publish_targets (id, pipeline_id, store, enabled, config, \
+               created_at, updated_at) VALUES \
+             ('t10', 'pl10', 'google_play', 1, '{\"service_account_secret\":\"\"}', 0, 0); \
+             INSERT INTO project_store_connections (id, project_id, store, \
+               service_account_secret, app_identifier, created_at, updated_at) \
+             VALUES ('c1', 'p1', 'google_play', 'PLAY', 'com.shop.auto', 0, 0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        discover_apps(&pool).await.unwrap();
+        assert!(
+            play_apps(&pool)
+                .await
+                .contains(&("com.shop.auto".to_string(), "pl10".to_string()))
+        );
+        sqlx::raw_sql(
+            "DELETE FROM project_store_connections; \
+             DELETE FROM pipeline_publish_targets WHERE id = 't10'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
         // Moving the app to another pipeline follows it; dropping the
         // settings drops an app that was never released.
         sqlx::query(
@@ -1134,10 +1170,31 @@ mod tests {
             ]
         );
 
-        sqlx::query("DELETE FROM pipeline_publish_targets WHERE id = 't8'")
-            .execute(&pool)
-            .await
-            .unwrap();
+        // Once the app has a connection, every pipeline can read the store.
+        sqlx::raw_sql(
+            "INSERT INTO app_store_connect_keys (id, name, key_id, issuer_id, \
+               private_key_encrypted, created_at, updated_at) \
+             VALUES ('k1', 'Team', 'K', 'I', 'x', 0, 0); \
+             INSERT INTO project_store_connections (id, project_id, store, \
+               app_store_connect_key_id, created_at, updated_at) \
+             VALUES ('c1', 'p1', 'app_store', 'k1', 0, 0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        discover_apps(&pool).await.unwrap();
+        assert!(
+            app_store(pool.clone())
+                .await
+                .contains(&("com.nokey".to_string(), "pl9".to_string()))
+        );
+        sqlx::raw_sql(
+            "DELETE FROM project_store_connections; \
+             DELETE FROM pipeline_publish_targets WHERE id = 't8'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
         discover_apps(&pool).await.unwrap();
         assert_eq!(
             app_store(pool.clone()).await,

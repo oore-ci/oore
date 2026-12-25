@@ -610,13 +610,19 @@ pub async fn re_enable_user(
         return Err(conflict("not_disabled", "User is not currently disabled"));
     }
 
+    // Someone who never signed in goes back to invited, so their first
+    // sign-in links them by email.
     let now = now_unix();
-    sqlx::query("UPDATE users SET status = 'active', updated_at = ?1 WHERE id = ?2")
-        .bind(now)
-        .bind(&user_id)
-        .execute(pool)
-        .await
-        .map_err(map_store_error("Failed to enable user"))?;
+    sqlx::query(
+        "UPDATE users SET updated_at = ?1, \
+         status = CASE WHEN oidc_subject = 'pending-' || id THEN 'invited' ELSE 'active' END \
+         WHERE id = ?2",
+    )
+    .bind(now)
+    .bind(&user_id)
+    .execute(pool)
+    .await
+    .map_err(map_store_error("Failed to enable user"))?;
 
     let details = serde_json::json!({
         "enabled_by": auth.0.email,

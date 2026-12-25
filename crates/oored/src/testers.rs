@@ -1072,12 +1072,15 @@ pub async fn list_recent_feedback(
             .map_err(store_error("Failed to load apps"))?
             .into_iter()
             .collect();
+    let project_ids: Vec<&String> = projects.keys().collect();
     let rows = sqlx::query(
         "SELECT f.id, b.project_id, b.build_number FROM build_feedback f \
          JOIN builds b ON b.id = f.build_id WHERE f.created_at >= ?1 \
+         AND b.project_id IN (SELECT value FROM json_each(?2)) \
          ORDER BY f.created_at DESC LIMIT 100",
     )
     .bind(since)
+    .bind(serde_json::json!(project_ids).to_string())
     .fetch_all(&state.db)
     .await
     .map_err(store_error("Failed to load feedback"))?;
