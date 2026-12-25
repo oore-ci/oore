@@ -33,10 +33,14 @@ source "$ROOT_DIR/tools/release-lib.sh"
 version="$(workspace_version Cargo.toml)"
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "unexpected workspace version: $version"
 
-log "Building oore $version..."
-cargo build -p oore --locked
-cli="${CARGO_TARGET_DIR:-$ROOT_DIR/target}/debug/oore"
-[[ -x "$cli" ]] || fail "cargo did not produce $cli"
+# tools/install-smoke-vm.sh brings a CLI that it built outside the VM.
+cli="${OORE_SMOKE_CLI:-}"
+if [[ -z "$cli" ]]; then
+  log "Building oore $version..."
+  cargo build -p oore --locked
+  cli="${CARGO_TARGET_DIR:-$ROOT_DIR/target}/debug/oore"
+fi
+[[ -x "$cli" ]] || fail "there is no CLI at $cli"
 
 work="$(mktemp -d "${TMPDIR:-/tmp}/oore-install-smoke.XXXXXX")"
 work="$(cd "$work" && pwd -P)"
