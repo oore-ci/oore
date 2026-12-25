@@ -1,7 +1,6 @@
 //! Build health for the Home dashboard: outcomes, run time, queue wait and
 //! trends over a window of days.
 
-use crate::util::bad_request;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -17,9 +16,7 @@ use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool};
 use crate::AppState;
 use crate::build_history::{BuildHistory, History, HistoryBuild};
 use crate::extractors::AuthUser;
-use crate::util::{map_store_error, now_unix};
-
-use crate::util::ApiResult;
+use crate::util::{ApiResult, bad_request, map_store_error, now_unix};
 
 const DAY: i64 = 86_400;
 const WINDOWS: [i64; 4] = [7, 14, 30, 90];

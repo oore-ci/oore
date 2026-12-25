@@ -22,7 +22,8 @@ use crate::AppState;
 use crate::extractors::AuthUser;
 use crate::project_rbac::ProjectPermission;
 use crate::repository_workflows::{
-    config_path_candidates, discover_at, load_project_source, resolve_source_branch,
+    config_path_candidates, discover_at, is_root_config_name, is_yaml_name, load_project_source,
+    resolve_source_branch,
 };
 use crate::util::{ApiFailure, ApiResult, SqliteRowExt, map_store_error, now_unix};
 
@@ -250,11 +251,10 @@ pub(crate) fn suggested_pipeline_name(path: &str) -> String {
 
 /// Whether a changed file is one discovery reads.
 fn is_candidate_path(path: &str) -> bool {
-    let yaml = path.ends_with(".yaml") || path.ends_with(".yml");
-    yaml && ((path.starts_with(".oore.") && !path.contains('/'))
+    is_root_config_name(path)
         || path
             .strip_prefix(".oore/")
-            .is_some_and(|rest| rest.matches('/').count() <= 1))
+            .is_some_and(|rest| is_yaml_name(rest) && rest.matches('/').count() <= 1)
 }
 
 /// Whether a push may have changed the config files: it touches a candidate
@@ -810,7 +810,7 @@ pub async fn refresh_repository_config_files(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -843,7 +843,7 @@ mod tests {
         ]))));
     }
 
-    fn commit_files(repo: &std::path::Path, files: &[(&str, Option<&str>)]) -> String {
+    pub(crate) fn commit_files(repo: &std::path::Path, files: &[(&str, Option<&str>)]) -> String {
         let git = |args: &[&str]| {
             let output = std::process::Command::new("git")
                 .arg("-C")
@@ -873,7 +873,7 @@ mod tests {
         git(&["rev-parse", "HEAD"])
     }
 
-    async fn local_pool(repo: &std::path::Path, auto_add: bool) -> sqlx::SqlitePool {
+    pub(crate) async fn local_pool(repo: &std::path::Path, auto_add: bool) -> sqlx::SqlitePool {
         let pool = crate::store::test_db::pool().await;
         let repo = repo.to_str().unwrap();
         for statement in [

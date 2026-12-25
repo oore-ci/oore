@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Instant;
 
 use axum::Json;
@@ -9,22 +9,22 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header::SET_COOKIE};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use oore_contract::{
     GitHubAppCompleteRequest, GitHubAppCompleteResponse, GitHubAppStartRequest,
-    GitHubAppStartResponse, Integration, IntegrationInstallation, SyncInstallationsRequest,
-    SyncInstallationsResponse,
+    GitHubAppStartResponse, Integration, IntegrationInstallation,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
+use super::{error_page, render_redirect_page, require_remote_mode, validate_redirect_origin};
 use crate::AppState;
 use crate::crypto;
 use crate::extractors::AuthUser;
 use crate::rbac::check_permission;
 use crate::token::hash_token;
 use crate::util::{
-    ApiFailure, ApiResult, bad_gateway, bad_request, conflict, log_bad_gateway, log_internal_err,
-    map_store_error, now_unix,
+    ApiFailure, ApiResult, bad_gateway, bad_request, conflict, html_escape, log_bad_gateway,
+    log_internal_err, map_store_error, now_unix,
 };
 
 /// Maximum age (seconds) for a GitHub OAuth state token.
@@ -39,16 +39,8 @@ type PendingStates = tokio::sync::Mutex<HashMap<String, i64>>;
 
 // ponytail: process-local state fails closed across daemon restarts; persist it if
 // callback continuity across restarts becomes a product requirement.
-static PENDING_OAUTH_STATES: OnceLock<PendingStates> = OnceLock::new();
-static PENDING_INSTALL_STATES: OnceLock<PendingStates> = OnceLock::new();
-
-fn pending_oauth_states() -> &'static PendingStates {
-    PENDING_OAUTH_STATES.get_or_init(Default::default)
-}
-
-fn pending_install_states() -> &'static PendingStates {
-    PENDING_INSTALL_STATES.get_or_init(Default::default)
-}
+static PENDING_OAUTH_STATES: LazyLock<PendingStates> = LazyLock::new(Default::default);
+static PENDING_INSTALL_STATES: LazyLock<PendingStates> = LazyLock::new(Default::default);
 
 async fn register_pending_state(store: &PendingStates, token: &str, max_age_secs: i64) {
     let now = now_unix();
@@ -163,13 +155,10 @@ fn install_state_cookie(value: &str, max_age: i64, secure: bool) -> String {
     )
 }
 
-// ── State token ──────────────────────────────────────────────────
-
 /// Encrypted payload stored in the `state` query parameter.
 #[derive(Debug, Serialize, Deserialize)]
 struct GitHubOAuthState {
     user_id: String,
-    user_email: String,
     webhook_url: String,
     redirect_url: String,
     created_at: i64,
@@ -182,7 +171,6 @@ struct GitHubInstallState {
     created_at: i64,
 }
 
-/// Encrypt a state payload into a URL-safe token.
 fn seal_token<T: Serialize>(value: &T, key: &[u8]) -> Result<String, anyhow::Error> {
     let encrypted = crypto::encrypt(&serde_json::to_string(value)?, key)?;
     // base64 is not URL-safe — use percent-encoding
@@ -225,8 +213,6 @@ fn set_cookie_headers(resp: &mut Response, cookie: &str) {
     }
 }
 
-// ── Manifest ─────────────────────────────────────────────────────
-
 /// Build the GitHub App manifest JSON.
 fn build_manifest(webhook_url: &str, callback_url: &str, setup_url: &str) -> serde_json::Value {
     serde_json::json!({
@@ -257,8 +243,6 @@ fn base_url_from_webhook(webhook_url: &str) -> String {
         .to_string()
 }
 
-// ── Step 1: POST /v1/integrations/github/start ───────────────────
-
 /// `POST /v1/integrations/github/start`
 ///
 /// Creates an encrypted state token and returns a `create_url` that the
@@ -287,7 +271,6 @@ pub async fn github_start(
 
     let oauth_state = GitHubOAuthState {
         user_id: auth.0.user_id.clone(),
-        user_email: auth.0.email.clone(),
         webhook_url: req.webhook_url.clone(),
         redirect_url: req.redirect_url,
         created_at: now_unix(),
@@ -297,15 +280,13 @@ pub async fn github_start(
         "encryption_error",
         "Failed to create state token",
     ))?;
-    register_pending_state(pending_oauth_states(), &token, STATE_MAX_AGE_SECS).await;
+    register_pending_state(&PENDING_OAUTH_STATES, &token, STATE_MAX_AGE_SECS).await;
 
     let base_url = base_url_from_webhook(&req.webhook_url);
     Ok(Json(GitHubAppStartResponse {
         create_url: format!("{base_url}/v1/integrations/github/create?state={token}"),
     }))
 }
-
-// ── Step 2: GET /v1/integrations/github/create ───────────────────
 
 #[derive(Deserialize)]
 pub struct CreatePageQuery {
@@ -366,42 +347,6 @@ pub async fn github_create_page(
     Html(html).into_response()
 }
 
-fn render_redirect_page(title: &str, extra_head: &str, extra_css: &str, body: &str) -> String {
-    format!(
-        r##"<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-{extra_head}  <link rel="icon" href="{favicon}">
-  <link rel="apple-touch-icon" href="{favicon}">
-  <meta name="theme-color" content="#2457c5">
-  <title>{title}</title>
-  <style>
-    body {{
-      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-      display: flex; align-items: center; justify-content: center;
-      min-height: 100vh; margin: 0; background: #0a0a0a; color: #fafafa;
-    }}
-    .container {{ text-align: center; }}
-    .spinner {{
-      width: 32px; height: 32px; border: 3px solid #333;
-      border-top-color: #fafafa; border-radius: 50%;
-      animation: spin 0.8s linear infinite; margin: 0 auto 16px;
-    }}
-    @keyframes spin {{ to {{ transform: rotate(360deg); }} }}
-{extra_css}  </style>
-</head>
-<body>
-{body}
-</body>
-</html>"##,
-        favicon = favicon_data_uri(),
-    )
-}
-
-// ── Step 3: GET /v1/integrations/github/callback ─────────────────
-
 #[derive(Deserialize)]
 pub struct CallbackQuery {
     code: Option<String>,
@@ -450,7 +395,7 @@ pub async fn github_callback(
             );
         }
     };
-    if !consume_pending_state(pending_oauth_states(), &state_token).await {
+    if !consume_pending_state(&PENDING_OAUTH_STATES, &state_token).await {
         warn!("replayed or unissued github callback state token");
         return err_html(
             "Invalid or expired link",
@@ -497,7 +442,7 @@ pub async fn github_callback(
             let sealed_install_state = match seal_token(&install_state, &state.encryption_key) {
                 Ok(token) => {
                     register_pending_state(
-                        pending_install_states(),
+                        &PENDING_INSTALL_STATES,
                         &token,
                         INSTALL_STATE_MAX_AGE_SECS,
                     )
@@ -543,8 +488,6 @@ pub async fn github_callback(
     }
 }
 
-// ── Step 4: GET /v1/integrations/github/installed ─────────────────
-
 #[derive(Deserialize)]
 pub struct InstalledQuery {
     installation_id: Option<i64>,
@@ -575,7 +518,7 @@ pub async fn github_installed(
             |s: &GitHubInstallState| s.created_at,
             "install state token expired",
         ) {
-            Ok(s) if consume_pending_state(pending_install_states(), &token).await => Some(s),
+            Ok(s) if consume_pending_state(&PENDING_INSTALL_STATES, &token).await => Some(s),
             _ => {
                 warn!("invalid, expired, or replayed github install callback state");
                 None
@@ -654,7 +597,6 @@ pub async fn github_installed(
 }
 
 /// Exchange the manifest code with GitHub and store credentials.
-/// Extracted so it can be called from both the callback and the JSON API.
 async fn exchange_and_store(
     state: &Arc<AppState>,
     code: &str,
@@ -816,8 +758,6 @@ pub async fn github_complete(
     Ok(Json(GitHubAppCompleteResponse { integration }))
 }
 
-// ── Installations sync ───────────────────────────────────────────
-
 /// GitHub API response for listing installations.
 #[derive(Debug, Deserialize)]
 struct GitHubInstallation {
@@ -849,7 +789,6 @@ struct GitHubRepositoryOwner {
     avatar_url: Option<String>,
 }
 
-/// Generate a GitHub App JWT for authenticating as the app.
 fn generate_github_jwt(app_id: &str, private_key_pem: &str) -> Result<String, ApiFailure> {
     use jsonwebtoken::{Algorithm, EncodingKey, Header};
 
@@ -1908,25 +1847,6 @@ pub(crate) async fn perform_sync(
     Ok(installations)
 }
 
-/// `POST /v1/integrations/{id}/installations` — sync GitHub App installations and repos.
-pub async fn sync_installations(
-    State(state): State<Arc<AppState>>,
-    auth: AuthUser,
-    axum::extract::Path(integration_id): axum::extract::Path<String>,
-    Json(_req): Json<SyncInstallationsRequest>,
-) -> ApiResult<SyncInstallationsResponse> {
-    let pool = require_github_write(&state, &auth).await?;
-
-    let installations = perform_sync(&pool, &state.encryption_key, &integration_id)
-        .await
-        .map_err(|msg| {
-            error!(error = %msg, "sync failed");
-            bad_gateway("sync_failed", msg)
-        })?;
-
-    Ok(Json(SyncInstallationsResponse { installations }))
-}
-
 async fn sync_installation_repos_with_token(
     client: &reqwest::Client,
     pool: &sqlx::SqlitePool,
@@ -2034,11 +1954,6 @@ async fn sync_installation_repos_with_token(
 
     Ok(())
 }
-
-// ── HTML helpers (re-exported from parent module) ─────────────────
-use super::{
-    error_page, favicon_data_uri, html_escape, require_remote_mode, validate_redirect_origin,
-};
 
 #[cfg(test)]
 pub(crate) mod tests {
