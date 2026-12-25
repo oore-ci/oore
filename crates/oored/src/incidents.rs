@@ -153,7 +153,7 @@ pub async fn list_incidents(
     }
     let rows = sqlx::query(
         "SELECT i.*, n.read_at FROM operator_incidents i \
-         JOIN operator_incident_notifications n ON n.incident_id = i.id AND n.user_id = ?1 \
+         LEFT JOIN operator_incident_notifications n ON n.incident_id = i.id AND n.user_id = ?1 \
          WHERE (?2 = 'all' OR i.status = ?2) AND (?3 IS NULL OR i.resource_id = ?3) \
          ORDER BY CASE i.severity WHEN 'critical' THEN 0 WHEN 'warning' THEN 1 ELSE 2 END, \
          i.latest_occurrence_at DESC",
@@ -176,12 +176,14 @@ pub async fn mark_incident_read(
 ) -> ApiResult<OperatorIncident> {
     check_permission(&state.enforcer, &auth.0.role, "integrations", "write").await?;
     sqlx::query(
-        "UPDATE operator_incident_notifications SET read_at = COALESCE(read_at, ?1) \
-         WHERE incident_id = ?2 AND user_id = ?3",
+        "INSERT INTO operator_incident_notifications (id, incident_id, user_id, created_at, read_at) \
+         SELECT ?1, id, ?3, ?4, ?4 FROM operator_incidents WHERE id = ?2 \
+         ON CONFLICT(incident_id, user_id) DO UPDATE SET read_at = COALESCE(read_at, excluded.read_at)",
     )
-    .bind(now_unix())
+    .bind(Uuid::new_v4().to_string())
     .bind(&incident_id)
     .bind(&auth.0.user_id)
+    .bind(now_unix())
     .execute(&state.db)
     .await
     .map_err(map_store_error("Failed to update notification"))?;

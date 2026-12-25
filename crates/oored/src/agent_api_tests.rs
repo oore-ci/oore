@@ -528,3 +528,129 @@ async fn refreshing_one_apps_vitals_needs_access_to_it() {
     let (_, read) = get(&daemon, Some(&daemon.member), "/v1/store-vitals").await;
     assert!(read.get("refresh").is_none());
 }
+
+/// A token of the owner's that reaches only app `p1`.
+async fn one_app_token(daemon: &Daemon) -> String {
+    let body = serde_json::json!({
+        "name": "one app", "role": "admin", "project_ids": ["p1"],
+        "abilities": ["read", "build", "manage"],
+    });
+    let (status, created) = daemon
+        .inner
+        .request("POST", Some(&daemon.owner), "/v1/api-tokens", Some(body))
+        .await;
+    assert_eq!(status, 200, "{created}");
+    created["token"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn an_api_token_can_follow_a_build_log() {
+    let daemon = daemon().await;
+    let token = one_app_token(&daemon).await;
+    let follow = |build: &'static str| {
+        reqwest::Client::new()
+            .get(format!("{}/v1/builds/{build}/logs/stream", daemon.base))
+            .bearer_auth(&token)
+            .send()
+    };
+    let stream = follow("b1").await.unwrap();
+    assert_eq!(stream.status(), 200);
+    assert!(stream.text().await.unwrap().contains("FAILURE"));
+
+    sqlx::query("UPDATE builds SET project_id = 'p2', pipeline_id = 'pl2' WHERE id = 'b2'")
+        .execute(&daemon.pool)
+        .await
+        .unwrap();
+    assert!(follow("b2").await.unwrap().status().is_client_error());
+}
+
+#[tokio::test]
+async fn a_retried_request_keeps_the_limits_of_its_token() {
+    let daemon = daemon().await;
+    let token = one_app_token(&daemon).await;
+    sqlx::query("UPDATE builds SET project_id = 'p2', pipeline_id = 'pl2' WHERE id = 'b1'")
+        .execute(&daemon.pool)
+        .await
+        .unwrap();
+    let refused = reqwest::Client::new()
+        .post(format!("{}/v1/builds/b1/rerun", daemon.base))
+        .bearer_auth(&token)
+        .header("idempotency-key", "limits-1")
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        matches!(refused.status().as_u16(), 403 | 404),
+        "{}",
+        refused.status()
+    );
+}
+
+#[tokio::test]
+async fn interrupted_requests_release_their_key_at_the_next_start() {
+    let pool = crate::store::test_db::pool().await;
+    sqlx::query(
+        "INSERT INTO idempotency_keys (scope_hash, body_hash, status, created_at) \
+         VALUES ('interrupted', 'h', NULL, 10), ('answered', 'h', 201, 10), ('new', 'h', NULL, 20)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    crate::idempotency::release_interrupted_keys(&pool, 20)
+        .await
+        .unwrap();
+    let left: Vec<String> =
+        sqlx::query_scalar("SELECT scope_hash FROM idempotency_keys ORDER BY scope_hash")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(left, ["answered", "new"]);
+}
+
+#[tokio::test]
+async fn a_token_limited_to_apps_cannot_create_one() {
+    let daemon = daemon().await;
+    let token = one_app_token(&daemon).await;
+    let body = serde_json::json!({ "name": "New", "repository_id": "r1" });
+    let (status, error) = daemon
+        .inner
+        .request("POST", Some(&token), "/v1/projects", Some(body))
+        .await;
+    assert_eq!(
+        (status, &error["code"]),
+        (403, &"token_limited_to_apps".into())
+    );
+}
+
+#[tokio::test]
+async fn an_admin_added_later_sees_and_reads_open_problems() {
+    let daemon = daemon().await;
+    sqlx::query(
+        "INSERT INTO operator_incidents (id, deduplication_key, status, severity, reason, \
+           resource_kind, resource_id, resource_name, repair_action, repair_url, \
+           audience_resource, audience_action, first_occurrence_at, latest_occurrence_at, \
+           occurrence_count, created_at, updated_at) \
+         VALUES ('i1', 'k', 'open', 'warning', 'expiring', 'source', 's', 'GitLab', 'Replace', \
+           '/', 'integrations', 'write', 0, 0, 1, 0, 0)",
+    )
+    .execute(&daemon.pool)
+    .await
+    .unwrap();
+    let (_, list) = get(&daemon, Some(&daemon.owner), "/v1/operator-incidents").await;
+    assert_eq!(list["incidents"][0]["id"], "i1");
+    assert!(list["incidents"][0]["read_at"].is_null());
+
+    let (status, read) = daemon
+        .inner
+        .request(
+            "POST",
+            Some(&daemon.owner),
+            "/v1/operator-incidents/i1/read",
+            None,
+        )
+        .await;
+    assert_eq!(status, 200, "{read}");
+    let (_, list) = get(&daemon, Some(&daemon.owner), "/v1/operator-incidents").await;
+    assert!(list["incidents"][0]["read_at"].is_i64());
+}
