@@ -127,10 +127,7 @@ async fn run_server(args: RunArgs) -> anyhow::Result<()> {
         .context("failed to ensure owner user")?;
 
     // Load the AES-256 encryption key for secrets at rest.
-    // Key storage mode is persisted in instance preferences and applied on restart.
-    let key_storage_mode = oored::instance_settings::load_key_storage_mode(store.pool())
-        .await
-        .context("failed to load key storage mode preference")?;
+    let key_storage_mode = oore_contract::KeyStorageMode::File;
     // A key is generated only when the database holds no ciphertext, and an
     // existing key must decrypt the database's key check value.
     let (runtime_key, key_check) = oored::key_check::load_verified_runtime_key(

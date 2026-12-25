@@ -20,7 +20,7 @@ const METHODS: [&str; 7] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OP
   oore api list_builds -q limit=5 -q status=failed
   oore api get_build -p build_id=b_123
   oore api POST /v1/builds/b_123/cancel
-  oore api update_version_release_notes -p project_id=p1 -p version_name=1.2.0 -f text='Fixes'
+  oore api update_release_notes -p project_id=p1 -p version_name=1.2.0 -f text='Fixes'
   oore api list_projects --paginate
   oore api --list --tag Builds")]
 pub(crate) struct ApiArgs {
