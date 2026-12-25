@@ -12,6 +12,7 @@ use axum::Router;
 use axum::body::Body;
 use axum::extract::ConnectInfo;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, header};
+use oore_ops::OpError;
 use serde_json::Value;
 use tower::ServiceExt;
 
@@ -37,28 +38,15 @@ const DROPPED_HEADERS: &[&str] = &[
     "mcp-name",
 ];
 
-/// A failed API call, in the API's own words.
-#[derive(Debug, Clone)]
-pub struct ApiFailure {
-    pub status: StatusCode,
-    pub code: String,
-    pub message: String,
-    pub hint: Option<String>,
-    /// The call waits for a person: the API answered 202 with this
-    /// approval request ("ask a person first").
-    pub approval: Option<Value>,
+fn failure(status: StatusCode, code: impl Into<String>, message: impl Into<String>) -> OpError {
+    OpError {
+        status: Some(status.as_u16()),
+        ..OpError::new(code, message)
+    }
 }
 
-impl ApiFailure {
-    fn internal(message: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            code: "mcp_internal".to_string(),
-            message: message.into(),
-            hint: None,
-            approval: None,
-        }
-    }
+fn internal(message: impl Into<String>) -> OpError {
+    failure(StatusCode::INTERNAL_SERVER_ERROR, "mcp_internal", message)
 }
 
 /// The caller's view of the API, for one MCP request.
@@ -91,7 +79,7 @@ impl ApiClient {
         }
     }
 
-    pub async fn get(&self, path: &str) -> Result<Value, ApiFailure> {
+    pub async fn get(&self, path: &str) -> Result<Value, OpError> {
         self.send(Method::GET, path, None, None).await
     }
 
@@ -101,18 +89,18 @@ impl ApiClient {
         path: &str,
         body: Option<Value>,
         idempotency_key: Option<&str>,
-    ) -> Result<Value, ApiFailure> {
+    ) -> Result<Value, OpError> {
         let mut builder = Request::builder().method(method).uri(path);
         if let Some(headers) = builder.headers_mut() {
             headers.extend(self.headers.clone());
             headers.insert(header::ACCEPT, HeaderValue::from_static("application/json"));
             if let Some(key) = idempotency_key {
-                let value = HeaderValue::from_str(key).map_err(|_| ApiFailure {
-                    status: StatusCode::BAD_REQUEST,
-                    code: "invalid_idempotency_key".to_string(),
-                    message: "idempotency_key must be printable ASCII".to_string(),
-                    hint: None,
-                    approval: None,
+                let value = HeaderValue::from_str(key).map_err(|_| {
+                    failure(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_idempotency_key",
+                        "idempotency_key must be printable ASCII",
+                    )
                 })?;
                 headers.insert(HeaderName::from_static("idempotency-key"), value);
             }
@@ -131,7 +119,7 @@ impl ApiClient {
         };
         let mut request = builder
             .body(request_body)
-            .map_err(|error| ApiFailure::internal(format!("bad API request: {error}")))?;
+            .map_err(|error| internal(format!("bad API request: {error}")))?;
         if let Some(info) = self.connect_info {
             request.extensions_mut().insert(info);
         }
@@ -144,24 +132,24 @@ impl ApiClient {
         let status = response.status();
         let bytes = axum::body::to_bytes(response.into_body(), MAX_RESPONSE_BYTES)
             .await
-            .map_err(|_| ApiFailure::internal("The API answer was too large to read."))?;
+            .map_err(|_| internal("The API answer was too large to read."))?;
 
         if let Some(body) = held_for_approval(status, &bytes) {
-            return Err(ApiFailure {
-                status,
-                code: "approval_required".to_string(),
-                message: "Waiting for a person to approve this call".to_string(),
-                hint: None,
+            return Err(OpError {
                 approval: Some(body),
+                ..failure(
+                    status,
+                    "approval_required",
+                    "Waiting for a person to approve this call",
+                )
             });
         }
         if status.is_success() {
             if bytes.is_empty() {
                 return Ok(Value::Null);
             }
-            return serde_json::from_slice(&bytes).map_err(|_| {
-                ApiFailure::internal("The API answered with something other than JSON.")
-            });
+            return serde_json::from_slice(&bytes)
+                .map_err(|_| internal("The API answered with something other than JSON."));
         }
 
         let parsed: Option<Value> = serde_json::from_slice(&bytes).ok();
@@ -172,17 +160,16 @@ impl ApiClient {
                 .and_then(Value::as_str)
                 .map(str::to_string)
         };
-        Err(ApiFailure {
-            status,
-            code: field("code").unwrap_or_else(|| default_code(status).to_string()),
-            message: field("error").unwrap_or_else(|| {
-                status
-                    .canonical_reason()
-                    .unwrap_or("Request failed")
-                    .to_string()
-            }),
+        let code = field("code").unwrap_or_else(|| default_code(status).to_string());
+        let message = field("error").unwrap_or_else(|| {
+            status
+                .canonical_reason()
+                .unwrap_or("Request failed")
+                .to_string()
+        });
+        Err(OpError {
             hint: field("hint").or_else(|| field("details")),
-            approval: None,
+            ..failure(status, code, message)
         })
     }
 }

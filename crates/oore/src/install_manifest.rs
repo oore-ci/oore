@@ -5,17 +5,23 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
+use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 
 pub(crate) const SCHEMA_VERSION: u32 = 1;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum InstallProfile {
+    /// Install the control plane, local web UI, and runner.
     Complete,
+    /// Install the control plane without a web UI or runner service.
     ControlPlane,
+    /// Use this device only as a build runner.
     Runner,
+    /// Install the web UI without a local control plane.
     WebNode,
+    /// Add no control plane, web UI, or runner components.
     CliOnly,
 }
 
@@ -92,7 +98,49 @@ pub(crate) struct InstallManifest {
     pub(crate) lifecycle: InstallLifecycle,
 }
 
+impl InstallComponent {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Cli => "Oore CLI",
+            Self::ControlPlane => "Control plane",
+            Self::Web => "Web UI",
+            Self::Runner => "Build runner",
+        }
+    }
+}
+
 impl InstallProfile {
+    /// The name as the command line and the manifest write it.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Complete => "complete",
+            Self::ControlPlane => "control-plane",
+            Self::Runner => "runner",
+            Self::WebNode => "web-node",
+            Self::CliOnly => "cli-only",
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Complete => "Complete",
+            Self::ControlPlane => "Control plane",
+            Self::Runner => "Runner",
+            Self::WebNode => "Web node",
+            Self::CliOnly => "CLI only",
+        }
+    }
+
+    pub(crate) fn description(self) -> &'static str {
+        match self {
+            Self::Complete => "Run Oore, its local web UI, and builds on this device.",
+            Self::ControlPlane => "Manage pipelines and runners from this device.",
+            Self::Runner => "Run builds from a control plane on another device.",
+            Self::WebNode => "Serve the web UI for a control plane on another device.",
+            Self::CliOnly => "Use the oore command without adding role-specific components.",
+        }
+    }
+
     pub(crate) const fn components(self) -> &'static [InstallComponent] {
         match self {
             Self::Complete => &[

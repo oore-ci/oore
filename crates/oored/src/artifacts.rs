@@ -1,6 +1,3 @@
-use crate::util::ApiFailure;
-use crate::util::log_internal_err;
-use crate::util::{bad_request, conflict, forbidden, internal_err, not_found, unauthorized};
 use std::sync::Arc;
 
 use axum::Json;
@@ -25,9 +22,10 @@ use crate::project_rbac::{
 use crate::retention::load_effective_policy;
 use crate::runners::RunnerAuth;
 use crate::storage::LocalUploadOutcome;
-use crate::util::{api_err, map_store_error, now_unix};
-
-use crate::util::ApiResult;
+use crate::util::{
+    ApiFailure, ApiResult, api_err, bad_request, conflict, forbidden, log_internal_err,
+    map_store_error, not_found, now_unix, unauthorized,
+};
 
 /// Upload URL TTL: 30 minutes for uploads.
 pub(crate) const UPLOAD_URL_TTL_SECS: u64 = 30 * 60;
@@ -38,7 +36,6 @@ const DOWNLOAD_URL_TTL_SECS: u64 = 15 * 60;
 /// Maximum accepted local artifact upload payload size (512 MiB).
 pub const MAX_LOCAL_UPLOAD_BYTES: usize = 512 * 1024 * 1024;
 
-/// Valid artifact types.
 const VALID_ARTIFACT_TYPES: &[&str] = &["apk", "ipa", "app", "aab", "generic"];
 
 /// Keep artifact batches aligned with the maximum build-list page used by the UI.
@@ -50,15 +47,6 @@ const MAX_PROJECT_ARTIFACT_HISTORY_LIMIT: i64 = 200;
 pub struct ListProjectArtifactsQuery {
     pub limit: Option<i64>,
 }
-
-fn is_unique_constraint(err: &sqlx::Error) -> bool {
-    match err {
-        sqlx::Error::Database(db_err) => db_err.message().contains("UNIQUE constraint failed"),
-        _ => false,
-    }
-}
-
-// ── Row conversion ──────────────────────────────────────────────
 
 fn row_to_artifact(row: &sqlx::sqlite::SqliteRow) -> Artifact {
     let metadata_str: String = row.get("metadata");
@@ -95,7 +83,16 @@ pub(crate) async fn require_project_artifact_read(
     require_project_permission(&effective, ProjectPermission::ReadArtifacts)
 }
 
-// ── Handlers ────────────────────────────────────────────────────
+pub(crate) fn refuse_expired(expires_at: Option<i64>) -> Result<(), ApiFailure> {
+    if expires_at.is_some_and(|expires_at| expires_at <= now_unix()) {
+        return Err(api_err(
+            StatusCode::GONE,
+            "artifact_expired",
+            "This artifact has expired",
+        ));
+    }
+    Ok(())
+}
 
 /// `POST /v1/runners/{runner_id}/jobs/{job_id}/artifacts` — runner uploads an artifact.
 pub async fn create_artifact(
@@ -105,14 +102,8 @@ pub async fn create_artifact(
     Json(req): Json<CreateArtifactRequest>,
 ) -> ApiResult<CreateArtifactResponse> {
     // Prevent cross-runner access
-    if runner_auth.runner_id != runner_id {
-        return Err(forbidden(
-            "runner_mismatch",
-            "Runner token does not match the requested runner ID",
-        ));
-    }
+    runner_auth.require(&runner_id)?;
 
-    // Validate artifact_type
     if !VALID_ARTIFACT_TYPES.contains(&req.artifact_type.as_str()) {
         return Err(bad_request(
             "invalid_artifact_type",
@@ -123,7 +114,6 @@ pub async fn create_artifact(
         ));
     }
 
-    // Validate name length
     let name = req.name.trim();
     if name.is_empty() || name.len() > 255 || name.contains('/') || name.contains('\\') {
         return Err(bad_request(
@@ -134,7 +124,6 @@ pub async fn create_artifact(
 
     let pool = state.db.clone();
 
-    // Verify build exists and is assigned to this runner
     let build_row = sqlx::query("SELECT id, runner_id, project_id FROM builds WHERE id = ?1")
         .bind(&job_id)
         .fetch_optional(&pool)
@@ -215,8 +204,7 @@ pub async fn create_artifact(
         }
     };
 
-    // Insert artifact row only after URL generation succeeds
-    let insert_result = sqlx::query(
+    sqlx::query(
         "INSERT INTO artifacts (id, build_id, name, artifact_type, file_path, file_size, checksum, metadata, created_at, expires_at, state) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'pending')",
     )
@@ -231,38 +219,8 @@ pub async fn create_artifact(
     .bind(now)
     .bind(expires_at)
     .execute(&pool)
-    .await;
-
-    if let Err(e) = insert_result {
-        // If another request inserted the same checksum concurrently, return the existing artifact.
-        if is_unique_constraint(&e)
-            && let Some(checksum_value) = &checksum
-            && let Some(existing_row) = sqlx::query(
-                "SELECT * FROM artifacts WHERE build_id = ?1 AND checksum = ?2 AND state = 'available' \
-                 ORDER BY created_at ASC LIMIT 1",
-            )
-            .bind(&build_id)
-            .bind(checksum_value)
-            .fetch_optional(&pool)
-            .await
-            .map_err(map_store_error("Failed to create artifact"))?
-        {
-            let artifact = row_to_artifact(&existing_row);
-            info!(
-                build_id = %build_id,
-                checksum = %checksum_value,
-                artifact_id = %artifact.id,
-                "artifact deduplicated by checksum after concurrent insert"
-            );
-            return Ok(Json(CreateArtifactResponse {
-                artifact,
-                upload_url: String::new(),
-            }));
-        }
-
-        error!(error = %e, "failed to insert artifact");
-        return Err(internal_err("store_error", "Failed to create artifact"));
-    }
+    .await
+    .map_err(map_store_error("Failed to create artifact"))?;
 
     info!(
         artifact_id = %artifact_id,
@@ -301,12 +259,7 @@ async fn finish_artifact(
     available: bool,
     error_message: Option<String>,
 ) -> ApiResult<CompleteArtifactResponse> {
-    if runner_auth.runner_id != runner_id {
-        return Err(forbidden(
-            "runner_mismatch",
-            "Runner token does not match the requested runner ID",
-        ));
-    }
+    runner_auth.require(&runner_id)?;
     let pool = state.db.clone();
     let now = now_unix();
     let new_state = if available { "available" } else { "failed" };
@@ -417,12 +370,7 @@ pub async fn list_artifacts(
 ) -> ApiResult<ListArtifactsResponse> {
     let pool = state.db.clone();
 
-    let project_id: String = sqlx::query_scalar("SELECT project_id FROM builds WHERE id = ?1")
-        .bind(&build_id)
-        .fetch_optional(&pool)
-        .await
-        .map_err(map_store_error("Failed to list artifacts"))?
-        .ok_or_else(|| not_found("not_found", "Build not found"))?;
+    let project_id = crate::logs::load_build_project_id(&pool, &build_id).await?;
     require_project_artifact_read(&pool, &auth, &project_id).await?;
 
     let rows = sqlx::query("SELECT * FROM artifacts WHERE build_id = ?1 AND state = 'available' ORDER BY created_at ASC")
@@ -545,7 +493,6 @@ pub async fn generate_download_link(
 ) -> ApiResult<ArtifactDownloadLinkResponse> {
     let pool = state.db.clone();
 
-    // Look up artifact
     let row = sqlx::query(
         "SELECT a.*, b.project_id AS project_id \
          FROM artifacts a \
@@ -561,17 +508,7 @@ pub async fn generate_download_link(
     let project_id: String = row.get("project_id");
     require_project_artifact_read(&pool, &auth, &project_id).await?;
 
-    // Reject downloads of expired artifacts
-    let artifact_expires_at: Option<i64> = row.get("expires_at");
-    if let Some(ea) = artifact_expires_at
-        && ea <= now_unix()
-    {
-        return Err(api_err(
-            StatusCode::GONE,
-            "artifact_expired",
-            "This artifact has expired",
-        ));
-    }
+    refuse_expired(row.get("expires_at"))?;
 
     let file_path: String = row.get("file_path");
 
@@ -596,7 +533,6 @@ pub async fn generate_download_link(
     let now = now_unix();
     let expires_at = now + DOWNLOAD_URL_TTL_SECS as i64;
 
-    // Audit log the download link generation
     let details = serde_json::json!({
         "artifact_id": artifact_id,
         "file_path": file_path,

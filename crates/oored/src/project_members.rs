@@ -1,5 +1,3 @@
-use crate::util::ApiFailure;
-use crate::util::{bad_request, conflict, internal_err, not_found};
 use std::sync::Arc;
 
 use axum::Json;
@@ -18,11 +16,10 @@ use crate::AppState;
 use crate::environments::forget_approver;
 use crate::extractors::AuthUser;
 use crate::project_rbac::ProjectPermission;
-use crate::util::{map_store_error, now_unix};
-
-use crate::util::ApiResult;
-
-// ── Row conversion ──────────────────────────────────────────────
+use crate::util::{
+    ApiFailure, ApiResult, bad_request, conflict, internal_err, map_store_error, not_found,
+    now_unix,
+};
 
 fn row_to_project_member(row: &sqlx::sqlite::SqliteRow) -> Result<ProjectMember, String> {
     let role_str: String = row.get("role");
@@ -41,8 +38,6 @@ fn row_to_project_member(row: &sqlx::sqlite::SqliteRow) -> Result<ProjectMember,
         updated_at: row.get("updated_at"),
     })
 }
-
-// ── Handlers ────────────────────────────────────────────────────
 
 /// `GET /v1/projects/{project_id}/members` — list project members.
 pub async fn list_project_members(
@@ -95,15 +90,7 @@ async fn require_manage_members_and_project(
     )
     .await?;
 
-    let project_exists: bool =
-        sqlx::query_scalar("SELECT COUNT(*) > 0 FROM projects WHERE id = ?1")
-            .bind(project_id)
-            .fetch_one(pool)
-            .await
-            .unwrap_or(false);
-    if !project_exists {
-        return Err(not_found("not_found", "Project not found"));
-    }
+    crate::project_rbac::require_project_exists(pool, project_id).await?;
     Ok(())
 }
 
@@ -180,7 +167,6 @@ pub async fn add_project_member(
         ));
     }
 
-    // Check for existing membership
     let already_member: bool = sqlx::query_scalar(
         "SELECT COUNT(*) > 0 FROM project_members WHERE project_id = ?1 AND user_id = ?2",
     )
@@ -188,7 +174,7 @@ pub async fn add_project_member(
     .bind(&req.user_id)
     .fetch_one(&pool)
     .await
-    .unwrap_or(false);
+    .map_err(map_store_error("Failed to check membership"))?;
 
     if already_member {
         return Err(conflict(
@@ -282,6 +268,11 @@ pub async fn update_project_member(
     }
 
     let now = now_unix();
+    // Taken before counting, so two maintainers cannot be demoted at once.
+    let mut tx = pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(map_store_error("Failed to update project member"))?;
 
     // Prevent demoting the last maintainer — would leave project unmanageable
     if req.role != ProjectRole::Maintainer {
@@ -290,7 +281,7 @@ pub async fn update_project_member(
         )
         .bind(&project_id)
         .bind(&user_id)
-        .fetch_optional(&pool)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(map_store_error("Failed to check member role"))?;
 
@@ -299,9 +290,9 @@ pub async fn update_project_member(
                 "SELECT COUNT(*) FROM project_members WHERE project_id = ?1 AND role = 'maintainer'",
             )
             .bind(&project_id)
-            .fetch_one(&pool)
+            .fetch_one(&mut *tx)
             .await
-            .unwrap_or(0);
+            .map_err(map_store_error("Failed to count the maintainers"))?;
 
             if maintainer_count <= 1 {
                 return Err(conflict(
@@ -312,10 +303,6 @@ pub async fn update_project_member(
         }
     }
 
-    let mut tx = pool
-        .begin()
-        .await
-        .map_err(map_store_error("Failed to update project member"))?;
     let result = sqlx::query(
         "UPDATE project_members SET role = ?1, updated_at = ?2 WHERE project_id = ?3 AND user_id = ?4",
     )
@@ -359,7 +346,6 @@ pub async fn update_project_member(
 
     info!(project_id = %project_id, user_id = %user_id, role = %req.role, "project member role updated");
 
-    // Fetch the updated member with user info
     let row = sqlx::query(
         "SELECT pm.id, pm.project_id, pm.user_id, pm.role, pm.created_at, pm.updated_at, \
                 u.email AS user_email, u.role AS user_role, \
@@ -396,13 +382,23 @@ pub async fn remove_project_member(
     )
     .await?;
 
+    let remove_failed = |e: sqlx::Error| {
+        error!(error = %e, "failed to remove project member");
+        internal_err("store_error", "Failed to remove project member")
+    };
+    // Taken before counting, so two maintainers cannot be removed at once.
+    let mut tx = pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(remove_failed)?;
+
     // Prevent removing the last maintainer — would leave project unmanageable
     let target_role: Option<String> = sqlx::query_scalar(
         "SELECT role FROM project_members WHERE project_id = ?1 AND user_id = ?2",
     )
     .bind(&project_id)
     .bind(&user_id)
-    .fetch_optional(&pool)
+    .fetch_optional(&mut *tx)
     .await
     .map_err(map_store_error("Failed to check member role"))?;
 
@@ -411,9 +407,9 @@ pub async fn remove_project_member(
             "SELECT COUNT(*) FROM project_members WHERE project_id = ?1 AND role = 'maintainer'",
         )
         .bind(&project_id)
-        .fetch_one(&pool)
+        .fetch_one(&mut *tx)
         .await
-        .unwrap_or(0);
+        .map_err(map_store_error("Failed to count the maintainers"))?;
 
         if maintainer_count <= 1 {
             return Err(conflict(
@@ -423,11 +419,6 @@ pub async fn remove_project_member(
         }
     }
 
-    let remove_failed = |e: sqlx::Error| {
-        error!(error = %e, "failed to remove project member");
-        internal_err("store_error", "Failed to remove project member")
-    };
-    let mut tx = pool.begin().await.map_err(remove_failed)?;
     let result = sqlx::query("DELETE FROM project_members WHERE project_id = ?1 AND user_id = ?2")
         .bind(&project_id)
         .bind(&user_id)

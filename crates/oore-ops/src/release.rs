@@ -517,7 +517,7 @@ release_action! {
 }
 
 release_action! {
-    ReleaseNow, ReleaseNow, "release release now", "Release now release",
+    ReleaseNow, ReleaseNow, "release release now", "Release the approved version now:",
     tool: "release_now",
     command: "release release-now",
     call: "release_now_release",
@@ -663,15 +663,26 @@ fn find_track(
     mut tracks: Vec<ProjectEnvironment>,
     wanted: &str,
 ) -> Result<ProjectEnvironment, OpError> {
+    let named = |track: &ProjectEnvironment| same_name(&track.name, wanted);
+    let exact = |track: &ProjectEnvironment| track.id == wanted || same_name(&track.key, wanted);
+    if !tracks.iter().any(exact) && tracks.iter().filter(|track| named(track)).count() > 1 {
+        let keys: Vec<&str> = tracks
+            .iter()
+            .filter(|track| named(track))
+            .map(|track| track.key.as_str())
+            .collect();
+        return Err(OpError::new(
+            "ambiguous_name",
+            format!("the app has more than one track named {wanted}"),
+        )
+        .with_hint(format!("Use the track's key: {}", keys.join(", "))));
+    }
     let on_store_track = |track: &ProjectEnvironment| same_name(&track.track, wanted);
     let at = tracks
         .iter()
         .position(|track| track.id == wanted)
-        .or_else(|| {
-            let named =
-                |t: &ProjectEnvironment| same_name(&t.key, wanted) || same_name(&t.name, wanted);
-            tracks.iter().position(named)
-        })
+        .or_else(|| tracks.iter().position(exact))
+        .or_else(|| tracks.iter().position(named))
         .or_else(|| {
             let only = tracks.iter().filter(|track| on_store_track(track)).count() == 1;
             only.then(|| tracks.iter().position(on_store_track))?

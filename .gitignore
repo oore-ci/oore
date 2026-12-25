@@ -12,6 +12,7 @@ apps/*/.source/
 dist/web-production/
 dist/web-demo/
 dist/docs/
+dist/website/
 target/
 
 # local env

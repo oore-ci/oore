@@ -1,7 +1,11 @@
 //! The JSON Schemas a tool publishes, kept small: every client reads all of
 //! them before it does anything.
 
-use schemars::{JsonSchema, Schema, generate::SchemaSettings, transform::RecursiveTransform};
+use schemars::{
+    JsonSchema, Schema,
+    generate::SchemaSettings,
+    transform::{RecursiveTransform, Transform},
+};
 use serde_json::{Map, Value};
 
 fn generate<T: JsonSchema>(settings: SchemaSettings) -> Schema {
@@ -21,7 +25,7 @@ fn generate<T: JsonSchema>(settings: SchemaSettings) -> Schema {
 /// What a tool takes.
 pub fn input<T: JsonSchema>() -> Map<String, Value> {
     let mut schema = generate::<T>(SchemaSettings::draft2020_12());
-    RecursiveTransform(drop_null).transform_root(&mut schema);
+    RecursiveTransform(drop_null).transform(&mut schema);
     // A tool without arguments, or without required ones, says so too.
     let object = schema.ensure_object();
     object
@@ -38,9 +42,9 @@ pub fn input<T: JsonSchema>() -> Map<String, Value> {
 /// and an answer shows its own value of an enum.
 pub fn output<T: JsonSchema>() -> Map<String, Value> {
     let mut schema = generate::<T>(SchemaSettings::draft2020_12().for_serialize());
-    RecursiveTransform(absent_when_null).transform_root(&mut schema);
-    RecursiveTransform(drop_null).transform_root(&mut schema);
-    RecursiveTransform(drop_enum).transform_root(&mut schema);
+    RecursiveTransform(absent_when_null).transform(&mut schema);
+    RecursiveTransform(drop_null).transform(&mut schema);
+    RecursiveTransform(drop_enum).transform(&mut schema);
     if let Some(Value::Object(properties)) = schema.get_mut("properties") {
         for property in properties.values_mut() {
             let about = property
@@ -53,16 +57,6 @@ pub fn output<T: JsonSchema>() -> Map<String, Value> {
         }
     }
     into_map(schema)
-}
-
-trait TransformRoot {
-    fn transform_root(self, schema: &mut Schema);
-}
-
-impl<T: schemars::transform::Transform> TransformRoot for T {
-    fn transform_root(mut self, schema: &mut Schema) {
-        self.transform(schema);
-    }
 }
 
 fn into_map(schema: Schema) -> Map<String, Value> {

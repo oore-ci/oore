@@ -11,24 +11,6 @@ use serde_json::{Value, json};
 
 use crate::{load_cli_config, open_browser, save_cli_config};
 
-/// What `POST /v1/auth/device/start` answers.
-#[derive(Debug, serde::Deserialize)]
-struct DeviceStart {
-    device_code: String,
-    user_code: String,
-    verification_url: String,
-    /// The URL with the code filled in, when the daemon offers one.
-    #[serde(default)]
-    verification_url_complete: Option<String>,
-    expires_in: u64,
-    #[serde(default = "default_interval")]
-    interval: u64,
-}
-
-fn default_interval() -> u64 {
-    5
-}
-
 /// One answer to a poll.
 #[derive(Debug, PartialEq)]
 enum Poll {
@@ -58,24 +40,17 @@ fn device_name() -> String {
     format!("oore CLI on {host}")
 }
 
-/// Reads a poll answer, whether the daemon uses its `ApiError` shape
-/// (`code`) or the OAuth device-flow shape (`error`).
+/// Reads a poll answer.
 fn read_poll(status: u16, body: &Value) -> Poll {
     if (200..300).contains(&status)
-        && let Some(token) = ["token", "access_token", "session_token"]
-            .iter()
-            .find_map(|key| body.get(*key).and_then(Value::as_str))
+        && let Some(token) = body.get("token").and_then(Value::as_str)
     {
         return Poll::Token(token.to_string());
     }
     if status == 429 {
         return Poll::SlowDown;
     }
-    let code = body
-        .get("code")
-        .and_then(Value::as_str)
-        .or_else(|| body.get("error").and_then(Value::as_str))
-        .unwrap_or_default();
+    let code = body.get("code").and_then(Value::as_str).unwrap_or_default();
     match code {
         "authorization_pending" => Poll::Pending,
         "slow_down" => Poll::SlowDown,
@@ -84,7 +59,6 @@ fn read_poll(status: u16, body: &Value) -> Poll {
         _ => Poll::Failed(
             body.get("error")
                 .and_then(Value::as_str)
-                .filter(|message| *message != code || code.is_empty())
                 .map(str::to_string)
                 .unwrap_or_else(|| format!("HTTP {status}: {body}")),
         ),
@@ -142,19 +116,15 @@ pub(crate) async fn login(
         (200..300).contains(&status),
         "device sign-in failed to start (HTTP {status}): {body}"
     );
-    let start: DeviceStart =
+    let start: oore_contract::StartDeviceLoginResponse =
         serde_json::from_value(body).context("unexpected device sign-in response")?;
-    let open_url = start
-        .verification_url_complete
-        .clone()
-        .unwrap_or_else(|| start.verification_url.clone());
     let interactive = !json_output && std::io::stderr().is_terminal();
     if interactive {
         eprintln!(
             "To sign in, open {}\nand approve code {}.",
             start.verification_url, start.user_code
         );
-        if open_browser(&open_url) {
+        if open_browser(&start.verification_url_complete) {
             eprintln!("Opened your browser. Waiting for approval...");
         } else {
             eprintln!("Waiting for approval...");
@@ -172,8 +142,8 @@ pub(crate) async fn login(
         );
     }
 
-    let deadline = Instant::now() + Duration::from_secs(start.expires_in.max(1));
-    let mut interval = Duration::from_secs(start.interval.clamp(1, 60));
+    let deadline = Instant::now() + Duration::from_secs(start.expires_in.max(1) as u64);
+    let mut interval = Duration::from_secs(start.interval.clamp(1, 60) as u64);
     let token = loop {
         if Instant::now() >= deadline {
             anyhow::bail!("the code expired before anyone approved it; run `oore login` again");
@@ -242,7 +212,7 @@ mod tests {
             Poll::Pending
         );
         assert_eq!(
-            read_poll(400, &json!({ "error": "slow_down" })),
+            read_poll(400, &json!({ "code": "slow_down" })),
             Poll::SlowDown
         );
         assert_eq!(
@@ -250,7 +220,7 @@ mod tests {
             Poll::SlowDown
         );
         assert_eq!(
-            read_poll(400, &json!({ "error": "access_denied" })),
+            read_poll(400, &json!({ "code": "access_denied" })),
             Poll::Denied
         );
         assert_eq!(

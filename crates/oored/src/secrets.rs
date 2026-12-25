@@ -1,5 +1,3 @@
-use crate::util::ApiFailure;
-use crate::util::{bad_request, conflict, forbidden, internal_err, not_found};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -23,9 +21,10 @@ use crate::extractors::AuthUser;
 use crate::project_rbac::{ProjectPermission, require_pipeline_project_permission};
 use crate::rbac::check_permission;
 use crate::runners::{RunnerAuth, require_active_job_signing_grant};
-use crate::util::{is_unique_violation, now_unix};
-
-use crate::util::ApiResult;
+use crate::util::{
+    ApiFailure, ApiResult, bad_request, conflict, internal_err, is_unique_violation, not_found,
+    now_unix, store_error,
+};
 
 /// The scope a request addresses, resolved from its route.
 #[derive(Debug, Clone)]
@@ -52,8 +51,6 @@ impl SecretTarget {
         }
     }
 }
-
-use crate::util::store_error;
 
 fn secret_exists(name: &str) -> ApiFailure {
     conflict(
@@ -379,8 +376,6 @@ async fn delete_for_target(
     Ok(Json(OkResponse { ok: true }))
 }
 
-// ── Scope resolution and authorization ──────────────────────────
-
 async fn project_target(
     state: &AppState,
     auth: &AuthUser,
@@ -389,14 +384,7 @@ async fn project_target(
 ) -> Result<SecretTarget, ApiFailure> {
     crate::project_rbac::require_project_access(&state.db, &auth.0, &project_id, permission)
         .await?;
-    let exists: Option<String> = sqlx::query_scalar("SELECT id FROM projects WHERE id = ?1")
-        .bind(&project_id)
-        .fetch_optional(&state.db)
-        .await
-        .map_err(|e| store_error("Failed to load project", e))?;
-    if exists.is_none() {
-        return Err(not_found("not_found", "Project not found"));
-    }
+    crate::project_rbac::require_project_exists(&state.db, &project_id).await?;
     Ok(SecretTarget {
         scope: SecretScope::Project,
         project_id: Some(project_id),
@@ -410,23 +398,14 @@ async fn pipeline_target(
     pipeline_id: String,
     permission: ProjectPermission,
 ) -> Result<SecretTarget, ApiFailure> {
-    let project_id = require_pipeline_project_permission(
-        &state.db,
-        &auth.0.user_id,
-        &auth.0.role,
-        &auth.0.auth_source,
-        &pipeline_id,
-        permission,
-    )
-    .await?;
+    let project_id =
+        require_pipeline_project_permission(&state.db, &auth.0, &pipeline_id, permission).await?;
     Ok(SecretTarget {
         scope: SecretScope::Pipeline,
         project_id: Some(project_id),
         pipeline_id: Some(pipeline_id),
     })
 }
-
-// ── Instance handlers ───────────────────────────────────────────
 
 /// `GET /v1/secrets` — list instance secret names.
 pub async fn list_instance_secrets(
@@ -468,8 +447,6 @@ pub async fn delete_instance_secret(
     check_permission(&state.enforcer, &auth.0.role, "instance_settings", "write").await?;
     delete_for_target(&state, &auth, SecretTarget::instance(), name, query).await
 }
-
-// ── Project handlers ────────────────────────────────────────────
 
 /// `GET /v1/projects/{project_id}/secrets` — list project secret names.
 pub async fn list_project_secrets(
@@ -532,8 +509,6 @@ pub async fn delete_project_secret(
     delete_for_target(&state, &auth, target, name, query).await
 }
 
-// ── Pipeline handlers ───────────────────────────────────────────
-
 /// `GET /v1/pipelines/{pipeline_id}/secrets` — list pipeline secret names.
 pub async fn list_pipeline_secrets(
     State(state): State<Arc<AppState>>,
@@ -594,8 +569,6 @@ pub async fn delete_pipeline_secret(
     .await?;
     delete_for_target(&state, &auth, target, name, query).await
 }
-
-// ── Resolution for jobs ─────────────────────────────────────────
 
 fn scope_rank(scope: SecretScope) -> u8 {
     match scope {
@@ -687,8 +660,6 @@ pub async fn resolve_secret_value(
         .transpose()
 }
 
-/// Whether a secret named `name` is visible to a pipeline, without
-/// decrypting anything.
 /// The row a pipeline resolves `name` to and when it last changed, so a
 /// result recorded against a key can tell when the key behind the name is a
 /// different one.
@@ -714,24 +685,17 @@ pub async fn visible_secret_version(
     .await?)
 }
 
+/// Whether a secret named `name` is visible to a pipeline, without
+/// decrypting anything.
 pub async fn secret_name_visible(
     pool: &SqlitePool,
     project_id: &str,
     pipeline_id: Option<&str>,
     name: &str,
 ) -> anyhow::Result<bool> {
-    Ok(sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM secrets \
-         WHERE name = ?3 \
-           AND (scope = 'instance' \
-            OR (scope = 'project' AND project_id = ?1) \
-            OR (scope = 'pipeline' AND pipeline_id IS ?2 AND ?2 IS NOT NULL)))",
-    )
-    .bind(project_id)
-    .bind(pipeline_id)
-    .bind(name)
-    .fetch_one(pool)
-    .await?)
+    Ok(visible_secret_version(pool, project_id, pipeline_id, name)
+        .await?
+        .is_some())
 }
 
 /// `GET /v1/runners/{runner_id}/jobs/{job_id}/secrets` — deliver resolved
@@ -742,12 +706,7 @@ pub async fn get_job_secrets(
     runner_auth: RunnerAuth,
     headers: HeaderMap,
 ) -> ApiResult<RunnerJobSecretsResponse> {
-    if runner_auth.runner_id != runner_id {
-        return Err(forbidden(
-            "runner_mismatch",
-            "Runner token does not match the requested runner ID",
-        ));
-    }
+    runner_auth.require(&runner_id)?;
     let pipeline_id =
         require_active_job_signing_grant(&state.db, &job_id, &runner_id, &headers).await?;
     let project_id: String = sqlx::query_scalar("SELECT project_id FROM pipelines WHERE id = ?1")
@@ -779,26 +738,16 @@ mod tests {
     use super::*;
 
     async fn pool() -> SqlitePool {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        for statement in [
-            "CREATE TABLE users (id TEXT PRIMARY KEY)",
-            "CREATE TABLE projects (id TEXT PRIMARY KEY)",
-            "CREATE TABLE pipelines (id TEXT PRIMARY KEY, project_id TEXT, name TEXT)",
-            include_str!("../migrations/042_secrets.sql"),
-            "CREATE TABLE project_store_connections (project_id TEXT, store TEXT, \
-             service_account_secret TEXT, app_identifier TEXT)",
-            include_str!("../migrations/043_pipeline_publish.sql"),
-            "INSERT INTO projects VALUES ('p1'), ('p2')",
-            "INSERT INTO pipelines VALUES ('pl1', 'p1', 'Android'), ('pl2', 'p1', 'Beta'), \
-             ('pl3', 'p2', 'Other app')",
-        ] {
-            sqlx::raw_sql(statement).execute(&pool).await.unwrap();
-        }
-        pool
+        crate::store::test_db::pool_with_sql(&[
+            "INSERT INTO users (id, email, oidc_subject, role, created_at, updated_at) \
+             VALUES ('u1', 'owner@example.com', 'sub', 'owner', 0, 0)",
+            "INSERT INTO projects (id, name, created_by, created_at, updated_at) \
+             VALUES ('p1', 'App', 'u1', 0, 0), ('p2', 'Other', 'u1', 0, 0)",
+            "INSERT INTO pipelines (id, project_id, name, created_at, updated_at) \
+             VALUES ('pl1', 'p1', 'Android', 0, 0), ('pl2', 'p1', 'Beta', 0, 0), \
+             ('pl3', 'p2', 'Other app', 0, 0)",
+        ])
+        .await
     }
 
     async fn insert(

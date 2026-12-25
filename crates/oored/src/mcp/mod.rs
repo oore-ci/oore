@@ -25,7 +25,6 @@ mod extras;
 pub mod oauth;
 mod ops;
 
-use crate::util::{forbidden, not_found};
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -52,7 +51,9 @@ use tower::ServiceExt;
 use crate::AppState;
 use crate::extractors::authenticate_bearer;
 use crate::session::{Ability, SessionInfo, TokenGrant};
-use crate::util::{api_err, extract_bearer, now_unix};
+use crate::util::{
+    ApiFailure, api_err, extract_bearer, forbidden, map_store_error, not_found, now_unix,
+};
 
 use answer::ToolError;
 use client::ApiClient;
@@ -120,15 +121,16 @@ struct Caller {
     needs: Arc<OnceLock<Ability>>,
 }
 
-/// Whether an owner turned MCP on. A database without the setting yet
-/// (before the preference's migration) counts as off.
-pub async fn mcp_enabled(pool: &sqlx::SqlitePool) -> bool {
-    sqlx::query_scalar::<_, i64>("SELECT mcp_enabled FROM instance_preferences WHERE id = 1")
-        .fetch_optional(pool)
+/// 404 unless an owner turned MCP on.
+async fn require_enabled(pool: &sqlx::SqlitePool) -> Result<(), ApiFailure> {
+    let enabled = crate::instance_settings::load_mcp_enabled(pool)
         .await
-        .ok()
-        .flatten()
-        .is_some_and(|value| value != 0)
+        .map_err(map_store_error("Failed to check whether MCP is on"))?;
+    if enabled {
+        Ok(())
+    } else {
+        Err(not_found("not_found", "Not found"))
+    }
 }
 
 /// Browsers send `Origin`; agents do not. A page may call the endpoint only
@@ -189,8 +191,8 @@ fn unauthorized(
 }
 
 async fn entry(State(state): State<McpState>, request: Request) -> Response {
-    if !mcp_enabled(&state.app.db).await {
-        return not_found("not_found", "Not found").into_response();
+    if let Err(error) = require_enabled(&state.app.db).await {
+        return error.into_response();
     }
     if !origin_allowed(&state.app, request.headers()).await {
         return forbidden(

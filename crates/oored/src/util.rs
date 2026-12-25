@@ -7,6 +7,19 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use oore_contract::ApiError;
 
+/// The longest start of `text` that fits in `max_bytes`.
+pub fn truncate_bytes(text: &str, max_bytes: usize) -> &str {
+    &text[..text.floor_char_boundary(max_bytes)]
+}
+
+/// `text` cut to `max` characters, with an ellipsis when something was cut.
+pub fn shortened(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    text.chars().take(max).collect::<String>() + "…"
+}
+
 /// Current UNIX timestamp in seconds.
 pub fn now_unix() -> i64 {
     SystemTime::now()
@@ -26,7 +39,6 @@ pub fn resolve_oored_data_dir() -> anyhow::Result<PathBuf> {
         .context("could not determine platform data directory (dirs::data_dir)")
 }
 
-/// Extract a Bearer token from the Authorization header.
 pub fn extract_bearer(headers: &HeaderMap) -> Option<&str> {
     headers
         .get("authorization")
@@ -49,13 +61,10 @@ pub fn limit_reached_response(
         .into_response()
 }
 
-/// Standard failure response type for HTTP handlers.
 pub type ApiFailure = (StatusCode, Json<ApiError>);
 
-/// Standard JSON handler result type.
 pub type ApiResult<T> = Result<Json<T>, ApiFailure>;
 
-/// Convenience error constructor for API error responses.
 pub fn api_err(status: StatusCode, code: &str, message: impl Into<String>) -> ApiFailure {
     (status, Json(ApiError::new(code, message)))
 }
@@ -118,6 +127,25 @@ impl SqliteRowExt for sqlx::sqlite::SqliteRow {
     }
 }
 
+/// The SQL direction for a list's `direction` parameter. Newest first by default.
+pub fn sort_direction(direction: Option<&str>) -> Result<&'static str, ApiFailure> {
+    match direction.unwrap_or("desc") {
+        "asc" => Ok("ASC"),
+        "desc" => Ok("DESC"),
+        _ => Err(bad_request(
+            "invalid_input",
+            "direction must be asc or desc",
+        )),
+    }
+}
+
+/// Whether a stored build status is final. An unknown one is not.
+pub fn is_terminal_build_status(status: &str) -> bool {
+    status
+        .parse::<oore_contract::BuildStatus>()
+        .is_ok_and(|status| status.is_terminal())
+}
+
 /// Decodes a standard base64 payload, returning a 400 API failure on invalid input.
 pub fn decode_b64(encoded: &str, code: &str, message: &str) -> Result<Vec<u8>, ApiFailure> {
     use base64::Engine;
@@ -165,6 +193,21 @@ pub fn log_internal_err<E: std::fmt::Display>(
     log_api_err(StatusCode::INTERNAL_SERVER_ERROR, code, message)
 }
 
+/// A `LIKE` pattern that finds `text` anywhere, with `\` as the escape:
+/// follow the bind with `ESCAPE '\'`.
+pub fn like_contains(text: &str) -> String {
+    let mut pattern = String::with_capacity(text.len() + 2);
+    pattern.push('%');
+    for character in text.chars() {
+        if matches!(character, '%' | '_' | '\\') {
+            pattern.push('\\');
+        }
+        pattern.push(character);
+    }
+    pattern.push('%');
+    pattern
+}
+
 /// Closure form of [`store_error`] for `.map_err(map_store_error("..."))`.
 pub fn map_store_error<E: std::fmt::Display>(
     message: &'static str,
@@ -172,7 +215,6 @@ pub fn map_store_error<E: std::fmt::Display>(
     move |error| store_error(message, error)
 }
 
-/// Constant-time byte comparison.
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -232,18 +274,6 @@ pub fn trusted_proxy_subject_for_email(email: &str) -> String {
     format!("trusted-proxy::{}", email.trim().to_lowercase())
 }
 
-/// Returns whether a pipeline row with `pipeline_id` exists.
-pub async fn pipeline_exists(
-    pool: &sqlx::SqlitePool,
-    pipeline_id: &str,
-) -> Result<bool, sqlx::Error> {
-    let exists: Option<String> = sqlx::query_scalar("SELECT id FROM pipelines WHERE id = ?1")
-        .bind(pipeline_id)
-        .fetch_optional(pool)
-        .await?;
-    Ok(exists.is_some())
-}
-
 /// Whether a write failed on a UNIQUE constraint, as when a concurrent request
 /// inserted the same name between a check and the insert.
 pub fn is_unique_violation(error: &sqlx::Error) -> bool {
@@ -257,4 +287,14 @@ pub fn is_foreign_key_violation(error: &sqlx::Error) -> bool {
     // constraint code, which sqlx does not classify as a foreign key error.
     matches!(error, sqlx::Error::Database(db)
         if db.is_foreign_key_violation() || db.message().contains("FOREIGN KEY constraint failed"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn like_contains_escapes_wildcards() {
+        assert_eq!(like_contains(r"a_b%\c"), r"%a\_b\%\\c%");
+    }
 }
