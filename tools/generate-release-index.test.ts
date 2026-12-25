@@ -87,7 +87,7 @@ describe('buildReleaseIndex', () => {
       {
         schema_version: 1,
         channel: 'stable',
-        version: 'v0.1.10',
+        version: '0.1.10',
         tag: 'v0.1.10',
         published_at: '2026-09-30T00:00:00Z',
         release_name: 'v0.1.10',
@@ -97,7 +97,7 @@ describe('buildReleaseIndex', () => {
         changelog_url:
           'https://github.com/oore-ci/oore.build/compare/v0.1.9...v0.1.10',
         download_base_url:
-          'https://github.com/example/fork/releases/download/0.1.10',
+          'https://github.com/example/fork/releases/download/v0.1.10',
       },
       expect.objectContaining({
         tag: 'v0.1.9',
