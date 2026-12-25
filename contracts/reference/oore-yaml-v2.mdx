@@ -389,10 +389,9 @@ Publish settings for that store:
   file sets them. With `service_account`, the upload needs no Google Play
   settings; without them it sends the app version's release notes,
   uploads `mapping.txt` and checks no expected package. Without
-  `service_account`, the pipeline's Google Play settings must have
-  **Publish** on. When they are on, the expected package,
-  release notes, mapping upload, in-app update priority and rollout policy
-  come from them.
+  `service_account`, the pipeline must have saved Google Play settings that are
+  on. When it has, the expected package, release notes, mapping upload, in-app
+  update priority and rollout policy come from them.
 - **App Store Connect** (`app_store` or `testflight`): the file's destination,
   groups, `submit_for_review` and `phased_release` replace the settings' own.
   The App Store Connect API key comes from the app's App Store Connect
@@ -412,9 +411,8 @@ Problems with `publish` never stop the build: it runs and keeps its
 artifacts, and only its `publish-play` or `publish-app-store` step fails, with
 a message saying what to fix. That happens when:
 
-- the store is not set up in the pipeline, for App Store Connect or for a
-  Google Play upload without `service_account` (the message names the
-  settings to turn on);
+- the app has no App Store connection, or a Google Play upload names no
+  `service_account` and the pipeline has no saved settings;
 - the target builds more than one flavor, since a store takes one build
   (narrow it with `flavors: [<one flavor>]` on the workflow);
 - `track` or `group`, once vars are resolved, is not a valid name, or refers
