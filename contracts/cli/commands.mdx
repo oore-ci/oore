@@ -44,8 +44,8 @@ Configure this device and finish first-run setup.
 | `--interface <INTERFACE>` | Choose the setup interface. Auto uses the terminal over SSH. Default `auto`. One of `auto`, `terminal`, `browser`. |
 | `--access <ACCESS>` | Choose an access outcome without a prompt. One of `this-device`, `identity-provider`, `trusted-proxy`. |
 | `--owner-email <OWNER_EMAIL>` | Initial owner email for terminal setup. |
-| `--daemon-listen <DAEMON_LISTEN>` | Address for the managed control-plane service. Default `127.0.0.1:8787`. |
-| `--web-listen <WEB_LISTEN>` | Address for the local web service. Default `127.0.0.1:4173`. |
+| `--daemon-listen <DAEMON_LISTEN>` | Address for the managed control-plane service. [default: the saved address, else 127.0.0.1:8787]. |
+| `--web-listen <WEB_LISTEN>` | Address for the local web service. [default: the saved address, else 127.0.0.1:4173]. |
 | `--backend-url <BACKEND_URL>` | Control-plane URL for a Runner, Web node, or CLI-only profile. |
 | `--runner-token <RUNNER_TOKEN>` | Oore API or session token used to register a Runner profile. Env `OORE_SESSION_TOKEN`. |
 | `--runner-name <RUNNER_NAME>` | Name used to register a Runner profile. |

@@ -236,6 +236,9 @@ pub(crate) fn handle(args: UninstallArgs, terminal: Terminal) -> anyhow::Result<
         Vec::new()
     };
 
+    // The lifecycle lock is held, so no update still uses these.
+    let interrupted_updates = crate::update_supervisor::abandoned_transactions(&install_root)?;
+
     let mut plan = RemovalPlan {
         install_root,
         installation,
@@ -331,6 +334,10 @@ pub(crate) fn handle(args: UninstallArgs, terminal: Terminal) -> anyhow::Result<
     if args.purge {
         verify_paths_absent(&plan.purge_roots)?;
     } else {
+        for transaction in &interrupted_updates {
+            fs::remove_dir_all(transaction)
+                .with_context(|| format!("failed to remove {}", transaction.display()))?;
+        }
         verify_targets_absent(&plan.install_root, &plan.component_targets)?;
         prune_empty_component_directories(&plan.install_root)?;
     }
@@ -455,7 +462,7 @@ fn refuse_update_state(root: &Path) -> anyhow::Result<()> {
     }
 
     for (directory, prefixes) in [
-        (root.to_path_buf(), &[".update-", ".supervised-update-"][..]),
+        (root.to_path_buf(), &[".update-"][..]),
         (root.join("run"), &["runtime-update-active-"][..]),
     ] {
         let entries = match fs::read_dir(&directory) {
@@ -524,12 +531,16 @@ fn preflight_services(
 ) -> anyhow::Result<Vec<InstallService>> {
     let mut present = Vec::new();
 
-    // Oore registers launchd services on macOS only. A Linux install is the
-    // CLI alone, so it has no services to find or remove.
+    // Oore registers launchd services on macOS only. On Linux it has at most
+    // the runner's systemd unit, which `oore runner uninstall-service` removes.
     if !cfg!(target_os = "macos") {
         anyhow::ensure!(
             recorded.is_empty(),
             "the installation manifest records services, which Oore runs on macOS only; no services or files were removed"
+        );
+        anyhow::ensure!(
+            !crate::linux_runner_service::runs(&root.join("bin/oore"))?,
+            "the runner service still runs this CLI; run `oore runner uninstall-service` first, then uninstall again. No files were removed"
         );
         return Ok(present);
     }
@@ -2194,7 +2205,6 @@ mod tests {
 
         for transaction in [
             root.join(".update-1234"),
-            root.join(".supervised-update-1234"),
             root.join("run/runtime-update-active-1234"),
         ] {
             fs::create_dir(&transaction).unwrap();

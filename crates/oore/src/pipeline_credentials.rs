@@ -509,6 +509,12 @@ async fn load_project_credentials(
     Ok(credentials)
 }
 
+/// What a file that passed [`validate_against_project`] was checked for.
+pub(crate) struct ProjectCheck {
+    pub(crate) summary: String,
+    pub(crate) notes: Vec<String>,
+}
+
 /// `oore pipeline validate --project`: check the file's names through the API.
 pub(crate) async fn validate_against_project(
     path: &str,
@@ -516,7 +522,7 @@ pub(crate) async fn validate_against_project(
     project_id: &str,
     pipeline_id: Option<&str>,
     connection: &ApiConnectionArgs,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<ProjectCheck> {
     let project_id = project_id.trim();
     let pipeline_id = pipeline_id.map(str::trim).filter(|id| !id.is_empty());
     if project_id.is_empty() {
@@ -541,11 +547,13 @@ pub(crate) async fn validate_against_project(
             }
         );
     }
-    println!(
-        "{path} is valid; checked {} against project {project_id}",
-        checked_summary(&outcome)
-    );
-    Ok(())
+    Ok(ProjectCheck {
+        summary: format!(
+            "{path} is valid; checked {} against project {project_id}",
+            checked_summary(&outcome)
+        ),
+        notes: outcome.notes,
+    })
 }
 
 fn checked_summary(outcome: &CheckOutcome) -> String {

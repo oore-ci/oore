@@ -74,6 +74,8 @@ struct JourneyOptions {
     state_file: Option<String>,
     daemon_url: Option<String>,
     daemon_listen: String,
+    /// No flag, setup file or manifest names the daemon address.
+    daemon_listen_unset: bool,
     web_listen: String,
     backend_url: Option<String>,
     runner_token: Option<String>,
@@ -245,13 +247,16 @@ impl JourneyOptions {
         } else {
             args.interface
         };
-        let daemon_listen = prefer_config_default(
-            args.daemon_listen,
-            DEFAULT_DAEMON_LISTEN,
-            file.daemon_listen,
-        );
-        let web_listen =
-            prefer_config_default(args.web_listen, DEFAULT_WEB_LISTEN, file.web_listen);
+        let saved = &manifest.lifecycle;
+        let daemon_listen = args
+            .daemon_listen
+            .or(file.daemon_listen)
+            .or_else(|| saved.daemon_listen.clone());
+        let web_listen = args
+            .web_listen
+            .or(file.web_listen)
+            .or_else(|| saved.web_listen.clone())
+            .unwrap_or_else(|| DEFAULT_WEB_LISTEN.to_string());
         let explicit_token = args
             .runner_token
             .map(|token| nonempty(token, "Oore API or session token"))
@@ -277,7 +282,8 @@ impl JourneyOptions {
             owner_email: args.owner_email.or(file.owner_email),
             state_file: args.state_file.or(file.state_file),
             daemon_url: args.daemon_url.or(file.daemon_url),
-            daemon_listen,
+            daemon_listen_unset: daemon_listen.is_none(),
+            daemon_listen: daemon_listen.unwrap_or_else(|| DEFAULT_DAEMON_LISTEN.to_string()),
             web_listen,
             backend_url: args.backend_url.or(file.backend_url),
             runner_token,
@@ -303,16 +309,6 @@ impl JourneyOptions {
     }
 
     fn apply_manifest_defaults(&mut self, manifest: &InstallManifest) {
-        if self.daemon_listen == DEFAULT_DAEMON_LISTEN
-            && let Some(value) = manifest.lifecycle.daemon_listen.as_deref()
-        {
-            self.daemon_listen = value.to_string();
-        }
-        if self.web_listen == DEFAULT_WEB_LISTEN
-            && let Some(value) = manifest.lifecycle.web_listen.as_deref()
-        {
-            self.web_listen = value.to_string();
-        }
         if self.backend_url.is_none() {
             self.backend_url = manifest.lifecycle.backend_url.clone();
         }
@@ -362,8 +358,7 @@ fn apply_existing_daemon_defaults(
     else {
         return Ok(());
     };
-    if manifest.lifecycle.daemon_listen.is_none() && options.daemon_listen == DEFAULT_DAEMON_LISTEN
-    {
+    if options.daemon_listen_unset {
         options.daemon_listen = listen;
     }
     if options.state_file.is_none() {
@@ -2143,14 +2138,6 @@ fn write_bound_web_pairing(
     write_private_value(&secrets, WEB_BACKEND_URL_FILE, &backend_url)
 }
 
-fn prefer_config_default(cli: String, default: &str, config: Option<String>) -> String {
-    if cli == default {
-        config.unwrap_or(cli)
-    } else {
-        cli
-    }
-}
-
 fn parse_listen(value: &str, label: &str) -> anyhow::Result<SocketAddr> {
     value
         .parse()
@@ -2509,5 +2496,48 @@ mod first_app_tests {
             .unwrap();
         assert_eq!(Path::new(&repo), fs::canonicalize(&dir).unwrap());
         let _ = fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+mod option_tests {
+    use super::*;
+
+    #[test]
+    fn a_listen_flag_wins_even_when_it_names_the_default() {
+        let release = super::super::install_manifest::InstallRelease::new(
+            "0.1.48".to_string(),
+            "stable".to_string(),
+            "oore-ci/oore.build".to_string(),
+            "oore_0.1.48_darwin_arm64.tar.gz".to_string(),
+            "a".repeat(64),
+        )
+        .unwrap();
+        let mut manifest =
+            InstallManifest::new(InstallProfile::Complete, release, Vec::new()).unwrap();
+        let merge = |flag: Option<&str>, file: Option<&str>, manifest: &InstallManifest| {
+            let mut args = SetupArgs::guided_defaults();
+            args.daemon_listen = flag.map(str::to_string);
+            let file = SetupFile {
+                daemon_listen: file.map(str::to_string),
+                ..Default::default()
+            };
+            let options = JourneyOptions::merge(args, file, manifest).unwrap();
+            (options.daemon_listen, options.daemon_listen_unset)
+        };
+        let named = |address: &str| (address.to_string(), false);
+
+        assert_eq!(
+            merge(None, None, &manifest),
+            (DEFAULT_DAEMON_LISTEN.to_string(), true)
+        );
+        manifest.lifecycle.daemon_listen = Some("127.0.0.1:9001".to_string());
+        assert_eq!(merge(None, None, &manifest), named("127.0.0.1:9001"));
+        let file = Some("127.0.0.1:9002");
+        assert_eq!(merge(None, file, &manifest), named("127.0.0.1:9002"));
+        assert_eq!(
+            merge(Some(DEFAULT_DAEMON_LISTEN), file, &manifest),
+            named(DEFAULT_DAEMON_LISTEN)
+        );
     }
 }

@@ -1048,21 +1048,33 @@ fn read_pipeline_config(path: &Path) -> anyhow::Result<oore_contract::Repository
 
 fn handle_pipeline_validate(args: PipelineValidateArgs) -> anyhow::Result<()> {
     let config = read_pipeline_config(&args.path)?;
-    for notice in config.notices() {
+    let path = args.path.display().to_string();
+    let mut notices = config.notices();
+    for notice in &notices {
         eprintln!("note: {notice}");
     }
-    let Some(project) = args.project.as_deref() else {
-        println!("{} is valid", args.path.display());
-        return Ok(());
-    };
-    let runtime = tokio::runtime::Runtime::new().context("failed to create tokio runtime")?;
-    runtime.block_on(pipeline_credentials::validate_against_project(
-        &args.path.display().to_string(),
-        &config,
-        project,
-        args.pipeline.as_deref(),
-        &args.connection,
-    ))
+    let mut summary = format!("{path} is valid");
+    if let Some(project) = args.project.as_deref() {
+        let runtime = tokio::runtime::Runtime::new().context("failed to create tokio runtime")?;
+        let checked = runtime.block_on(pipeline_credentials::validate_against_project(
+            &path,
+            &config,
+            project,
+            args.pipeline.as_deref(),
+            &args.connection,
+        ))?;
+        summary = checked.summary;
+        notices.extend(checked.notes);
+    }
+    if args.json {
+        return cli_contract::print_json(&serde_json::json!({
+            "path": path,
+            "valid": true,
+            "notices": notices,
+        }));
+    }
+    println!("{summary}");
+    Ok(())
 }
 
 fn handle_pipeline_plan(args: PipelinePlanArgs) -> anyhow::Result<()> {
@@ -1131,6 +1143,16 @@ fn handle_pipeline_migrate(args: PipelineMigrateArgs) -> anyhow::Result<()> {
     let migration = match migrate_pipeline_config(&raw).map_err(anyhow::Error::msg)? {
         MigrateOutcome::AlreadyV2 => {
             eprintln!("{path} is already version 2; nothing to migrate");
+            if args.json {
+                return cli_contract::print_json(&serde_json::json!({
+                    "path": args.path,
+                    "migrated": false,
+                    "yaml": raw,
+                    "written_to": null,
+                    "warnings": [],
+                    "notes": [],
+                }));
+            }
             return Ok(());
         }
         MigrateOutcome::Migrated(migration) => migration,
@@ -1147,15 +1169,28 @@ fn handle_pipeline_migrate(args: PipelineMigrateArgs) -> anyhow::Result<()> {
         eprintln!("note: {note}");
     }
     let destination = match (&args.output, args.write) {
-        (Some(output), _) => output.as_path(),
-        (None, true) => args.path.as_path(),
-        (None, false) => {
-            print!("{}", migration.yaml);
-            return Ok(());
-        }
+        (Some(output), _) => Some(output.as_path()),
+        (None, true) => Some(args.path.as_path()),
+        (None, false) => None,
     };
-    fs::write(destination, &migration.yaml)
-        .with_context(|| format!("failed to write {}", destination.display()))?;
+    if let Some(destination) = destination {
+        fs::write(destination, &migration.yaml)
+            .with_context(|| format!("failed to write {}", destination.display()))?;
+    }
+    if args.json {
+        return cli_contract::print_json(&serde_json::json!({
+            "path": args.path,
+            "migrated": true,
+            "yaml": migration.yaml,
+            "written_to": destination,
+            "warnings": migration.warnings,
+            "notes": migration.notes,
+        }));
+    }
+    let Some(destination) = destination else {
+        print!("{}", migration.yaml);
+        return Ok(());
+    };
     if args.write {
         eprintln!("Migrated {path} to version 2. Review it before committing.");
     } else {
@@ -1333,12 +1368,14 @@ struct SetupArgs {
     owner_email: Option<String>,
 
     /// Address for the managed control-plane service.
-    #[arg(long, default_value = "127.0.0.1:8787")]
-    daemon_listen: String,
+    /// [default: the saved address, else 127.0.0.1:8787]
+    #[arg(long)]
+    daemon_listen: Option<String>,
 
     /// Address for the local web service.
-    #[arg(long, default_value = "127.0.0.1:4173")]
-    web_listen: String,
+    /// [default: the saved address, else 127.0.0.1:4173]
+    #[arg(long)]
+    web_listen: Option<String>,
 
     /// Control-plane URL for a Runner, Web node, or CLI-only profile.
     #[arg(long)]
@@ -1401,8 +1438,8 @@ impl SetupArgs {
             interface: SetupInterface::Auto,
             access: None,
             owner_email: None,
-            daemon_listen: "127.0.0.1:8787".to_string(),
-            web_listen: "127.0.0.1:4173".to_string(),
+            daemon_listen: None,
+            web_listen: None,
             backend_url: None,
             runner_token: None,
             runner_name: None,
@@ -5410,6 +5447,12 @@ fn handle_config_set(args: ConfigSetArgs) -> anyhow::Result<()> {
     }
 
     let path = save_cli_config(&cfg)?;
+    if args.json {
+        return cli_contract::print_json(&serde_json::json!({
+            "key": args.key,
+            "saved_to": path,
+        }));
+    }
     println!("Saved {} to {}", args.key, path.display());
     Ok(())
 }
@@ -5423,6 +5466,12 @@ fn handle_config_get(args: ConfigGetArgs) -> anyhow::Result<()> {
     };
     match value {
         Some(value) if !value.trim().is_empty() => {
+            if args.json {
+                return cli_contract::print_json(&serde_json::json!({
+                    "key": args.key,
+                    "value": value,
+                }));
+            }
             println!("{value}");
             Ok(())
         }
@@ -7179,10 +7228,9 @@ fn create_backup_archive_in_stage(
     )
     .context("failed to write backup manifest")?;
 
-    let temp_output = parent.join(format!(
-        ".{}.tmp",
-        output.file_name().unwrap_or_default().to_string_lossy()
-    ));
+    // An earlier attempt that failed or was stopped leaves this file behind.
+    let temp_output = backup_temporary_output(output)?;
+    sys_util::remove_file_if_present(&temp_output, "stale backup file")?;
     let file = create_private_file(&temp_output)
         .with_context(|| format!("failed to create backup {}", temp_output.display()))?;
     let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::default());
