@@ -3,6 +3,7 @@
 use serde_json::{Value, json};
 
 pub(super) struct Daemon {
+    http: reqwest::Client,
     inner: crate::store::test_db::TestDaemon,
     pub(super) dev: String,
     qa: String,
@@ -56,6 +57,8 @@ pub(super) async fn daemon() -> Daemon {
     let qa = inner.session("qa").await;
     let outsider = inner.session("out").await;
     Daemon {
+        // Shared by all requests: making a client reads the root certificates.
+        http: reqwest::Client::new(),
         inner,
         dev,
         qa,
@@ -94,7 +97,8 @@ fn rpc(method: &str, params: Value) -> Value {
 
 async fn post(d: &Daemon, token: Option<&str>, body: &Value) -> reqwest::Response {
     let method = body["method"].as_str().unwrap_or_default().to_string();
-    let mut request = reqwest::Client::new()
+    let mut request = d
+        .http
         .post(format!("{}/mcp", d.base))
         .header("accept", "application/json, text/event-stream")
         .header("mcp-protocol-version", VERSION)
@@ -265,8 +269,13 @@ async fn wrong_arguments_are_refused_not_ignored() {
 async fn too_many_calls_are_refused_per_caller() {
     let d = daemon().await;
     enable(&d.pool).await;
+    // Straight to `/mcp`: a bridge process for each of these takes seconds.
+    let body = rpc(
+        "tools/call",
+        json!({"name": "list_builds", "arguments": {"limit": 0}}),
+    );
     for _ in 0..super::MAX_CALLS {
-        call(&d, &d.dev, "list_builds", json!({"limit": 0})).await;
+        answer(post(&d, Some(&d.dev), &body).await).await;
     }
     let refused = call(&d, &d.dev, "get_build", json!({"build_id": "b1"})).await;
     assert_eq!(refused["isError"], true);
