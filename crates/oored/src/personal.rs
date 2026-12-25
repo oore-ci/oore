@@ -6,9 +6,6 @@
 //! enabled email channel, so nothing new needs configuring; without one the
 //! web UI says email is unavailable and only browser notifications work.
 
-use crate::util::ApiFailure;
-use crate::util::SqliteRowExt;
-use crate::util::{bad_request, conflict};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -30,9 +27,10 @@ use crate::extractors::AuthUser;
 use crate::project_rbac::{
     ProjectPermission, require_project_permission, resolve_effective_project_role,
 };
-use crate::util::{html_escape, map_store_error, median_upper as median, now_unix};
-
-use crate::util::ApiResult;
+use crate::util::{
+    ApiFailure, ApiResult, SqliteRowExt, bad_request, conflict, html_escape, map_store_error,
+    median_upper as median, now_unix,
+};
 
 const DAY: i64 = 86_400;
 const INBOX_WINDOW: i64 = 7 * DAY;
@@ -104,8 +102,6 @@ async fn approvable_projects(
     .collect())
 }
 
-// ── Pinned apps and list decoration ─────────────────────────────
-
 /// Fills the per-person and activity fields of listed apps.
 pub async fn decorate_projects(
     pool: &SqlitePool,
@@ -115,8 +111,7 @@ pub async fn decorate_projects(
     if projects.is_empty() {
         return Ok(());
     }
-    let ids: Vec<&str> = projects.iter().map(|p| p.id.as_str()).collect();
-    let placeholders = vec!["?"; ids.len()].join(", ");
+    let ids = serde_json::json!(projects.iter().map(|p| &p.id).collect::<Vec<_>>()).to_string();
 
     let favorites: HashSet<String> =
         sqlx::query_scalar("SELECT project_id FROM user_favorite_projects WHERE user_id = ?1")
@@ -126,14 +121,11 @@ pub async fn decorate_projects(
             .into_iter()
             .collect();
 
-    let sql = format!(
+    let query = sqlx::query(
         "SELECT project_id, MAX(created_at) AS last FROM builds \
-         WHERE project_id IN ({placeholders}) GROUP BY project_id"
-    );
-    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
-    for id in &ids {
-        query = query.bind(*id);
-    }
+         WHERE project_id IN (SELECT value FROM json_each(?1)) GROUP BY project_id",
+    )
+    .bind(&ids);
     let last_builds: HashMap<String, i64> = query
         .fetch_all(pool)
         .await?
@@ -143,19 +135,16 @@ pub async fn decorate_projects(
 
     // Walks each project's build numbers down to the first finished build, so
     // a long history costs nothing.
-    let sql = format!(
+    let query = sqlx::query(
         "SELECT b.project_id, b.finished_at, COALESCE(b.expired_from, b.status) AS status \
          FROM projects p JOIN builds b ON b.id = ( \
            SELECT f.id FROM builds f \
            WHERE f.project_id = p.id AND f.finished_at IS NOT NULL \
              AND f.status IN ('succeeded', 'failed', 'timed_out', 'canceled', 'expired') \
            ORDER BY f.build_number DESC LIMIT 1) \
-         WHERE p.id IN ({placeholders})"
-    );
-    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
-    for id in &ids {
-        query = query.bind(*id);
-    }
+         WHERE p.id IN (SELECT value FROM json_each(?1))",
+    )
+    .bind(&ids);
     let mut last_finished: HashMap<String, (String, i64)> = query
         .fetch_all(pool)
         .await?
@@ -168,13 +157,10 @@ pub async fn decorate_projects(
         })
         .collect();
 
-    let sql = format!(
-        "SELECT project_id, execution_config FROM pipelines WHERE project_id IN ({placeholders})"
-    );
-    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
-    for id in &ids {
-        query = query.bind(*id);
-    }
+    let query = sqlx::query(
+        "SELECT project_id, execution_config FROM pipelines WHERE project_id IN (SELECT value FROM json_each(?1))",
+    )
+    .bind(&ids);
     let mut platforms: HashMap<String, Vec<BuildPlatform>> = HashMap::new();
     for row in query.fetch_all(pool).await? {
         let project_id: String = row.get("project_id");
@@ -188,16 +174,13 @@ pub async fn decorate_projects(
         }
     }
 
-    let sql = format!(
+    let query = sqlx::query(
         "SELECT project_id, version_name FROM releases \
-         WHERE project_id IN ({placeholders}) AND state IN ('rolling', 'complete') \
+         WHERE project_id IN (SELECT value FROM json_each(?1)) AND state IN ('rolling', 'complete') \
            AND version_name IS NOT NULL \
-         ORDER BY updated_at DESC"
-    );
-    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
-    for id in &ids {
-        query = query.bind(*id);
-    }
+         ORDER BY updated_at DESC",
+    )
+    .bind(&ids);
     let mut live: HashMap<String, String> = HashMap::new();
     for row in query.fetch_all(pool).await? {
         live.entry(row.get("project_id"))
@@ -271,8 +254,6 @@ pub async fn remove_favorite(
         .map_err(store_error("Failed to unpin the app"))?;
     Ok(StatusCode::NO_CONTENT)
 }
-
-// ── Preferences ─────────────────────────────────────────────────
 
 pub async fn load_preferences(
     pool: &SqlitePool,
@@ -362,8 +343,6 @@ pub async fn update_preferences(
         email_address: auth.0.email.clone(),
     }))
 }
-
-// ── Inbox ───────────────────────────────────────────────────────
 
 /// The most waiting builds one inbox lists.
 const MAX_INBOX_APPROVALS: usize = 100;
@@ -604,8 +583,6 @@ pub async fn get_inbox(
     .map_err(store_error("Failed to load the inbox"))?;
     Ok(Json(InboxResponse { items }))
 }
-
-// ── Weekly digest ───────────────────────────────────────────────
 
 /// The last 7 days of the apps this person pinned, or every app they can
 /// see when they pinned none.
@@ -865,8 +842,6 @@ pub async fn send_digest_now(
         .map_err(store_error("Failed to queue the digest"))?;
     Ok(StatusCode::ACCEPTED)
 }
-
-// ── Personal email ──────────────────────────────────────────────
 
 pub async fn queue_email(
     conn: &mut SqliteConnection,

@@ -44,9 +44,9 @@ use crate::project_rbac::{
     EffectiveProjectRole, ProjectPermission, check_project_permission, require_project_permission,
 };
 use crate::releases::{
-    NewRelease, PromotionRefused, PromotionTarget, RELEASE_SELECT, ReleaseActor, ReleaseDeps,
-    ReleaseError, allowed_actions, finish_create, insert_release, project_role, row_to_release,
-    user_actor,
+    MAX_REASON_LEN, NewRelease, PromotionRefused, PromotionTarget, RELEASE_SELECT, ReleaseActor,
+    ReleaseDeps, ReleaseError, allowed_actions, clean_reason, finish_create, insert_release,
+    project_role, row_to_release, user_actor,
 };
 use crate::session::AuthSource;
 use crate::util::{
@@ -56,15 +56,12 @@ use crate::util::{
 
 /// Environments one project may define.
 const MAX_ENVIRONMENTS: i64 = 12;
-const MAX_REASON_LEN: usize = 500;
 const MAX_NAME_LEN: usize = 64;
 const MAX_KEY_LEN: usize = 32;
 /// Named approvers one environment may have.
 const MAX_APPROVERS: usize = 20;
 /// Decided promotions listed with the environments, after every pending one.
 const RECENT_PROMOTIONS: i64 = 20;
-
-// ── Errors ──────────────────────────────────────────────────────
 
 #[derive(Debug)]
 pub enum EnvironmentError {
@@ -131,24 +128,9 @@ fn short(error: &anyhow::Error) -> String {
     clean_text(&format!("{error:#}"), MAX_REASON_LEN)
 }
 
-fn clean_reason(reason: Option<&str>) -> Option<String> {
-    reason
-        .map(str::trim)
-        .filter(|reason| !reason.is_empty())
-        .map(|reason| reason.chars().take(MAX_REASON_LEN).collect())
-}
-
-// ── Validation ──────────────────────────────────────────────────
-
 fn validate_key(key: &str) -> Result<String, EnvironmentError> {
     let key = key.trim();
-    let valid = !key.is_empty()
-        && key.len() <= MAX_KEY_LEN
-        && key.starts_with(|c: char| c.is_ascii_lowercase())
-        && key
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
-    if valid {
+    if oore_contract::pipeline_config::is_valid_environment_key(key) {
         Ok(key.to_string())
     } else {
         Err(EnvironmentError::Invalid(format!(
@@ -458,8 +440,6 @@ fn approvers_audit(approvers: &EnvironmentApprovers) -> serde_json::Value {
     })
 }
 
-// ── Rows ────────────────────────────────────────────────────────
-
 fn row_to_environment(row: &SqliteRow) -> Result<ProjectEnvironment, EnvironmentError> {
     let store: ReleaseStore = row
         .get::<String, _>("store")
@@ -665,27 +645,13 @@ async fn audit(
 ) {
     crate::store::audit_event(
         pool,
-        actor_id(actor),
+        actor.user_id(),
         action,
         resource_type,
         Some(resource_id),
         Some(&details.to_string()),
     )
     .await;
-}
-
-fn actor_email(actor: &ReleaseActor) -> Option<&str> {
-    match actor {
-        ReleaseActor::User { email, .. } => Some(email),
-        ReleaseActor::System => None,
-    }
-}
-
-fn actor_id(actor: &ReleaseActor) -> Option<&str> {
-    match actor {
-        ReleaseActor::User { user_id, .. } => Some(user_id),
-        ReleaseActor::System => None,
-    }
 }
 
 fn env_audit_fields(env: &ProjectEnvironment) -> serde_json::Value {
@@ -699,8 +665,6 @@ fn env_audit_fields(env: &ProjectEnvironment) -> serde_json::Value {
         "position": env.position,
     })
 }
-
-// ── Environments ────────────────────────────────────────────────
 
 pub(crate) async fn create_environment(
     pool: &SqlitePool,
@@ -753,7 +717,7 @@ pub(crate) async fn create_environment(
     .bind(&track)
     .bind(request.approval_required)
     .bind(&policy_json)
-    .bind(actor_id(actor))
+    .bind(actor.user_id())
     .bind(now)
     .bind(request.submit_for_review)
     .bind(approver_role.map(ApproverRole::as_str))
@@ -780,7 +744,7 @@ pub(crate) async fn create_environment(
         "project_environment",
         &id,
         serde_json::json!({
-            "actor_email": actor_email(actor),
+            "actor_email": actor.email(),
             "project_id": project_id,
             "key": environment.key,
             "store": environment.store,
@@ -875,7 +839,7 @@ pub(crate) async fn update_environment(
     .bind(approval_required)
     .bind(&policy_json)
     .bind(position)
-    .bind(actor_id(actor))
+    .bind(actor.user_id())
     .bind(now_unix())
     .bind(environment_id)
     .bind(project_id)
@@ -905,7 +869,7 @@ pub(crate) async fn update_environment(
         "project_environment",
         environment_id,
         serde_json::json!({
-            "actor_email": actor_email(actor),
+            "actor_email": actor.email(),
             "project_id": project_id,
             "key": environment.key,
             "before": env_audit_fields(&current),
@@ -958,7 +922,7 @@ pub(crate) async fn delete_environment(
     tx.commit().await?;
     for (id, build_id, state) in &open {
         let mut details = serde_json::json!({
-            "actor_email": actor_email(actor),
+            "actor_email": actor.email(),
             "project_id": project_id,
             "build_id": build_id,
             "environment": current.key,
@@ -980,7 +944,7 @@ pub(crate) async fn delete_environment(
         "project_environment",
         environment_id,
         serde_json::json!({
-            "actor_email": actor_email(actor),
+            "actor_email": actor.email(),
             "project_id": project_id,
             "key": current.key,
             "store": current.store,
@@ -1049,8 +1013,6 @@ pub(crate) async fn list_environments(
         promotions,
     })
 }
-
-// ── Promotion ───────────────────────────────────────────────────
 
 /// One lock per build and target environment, held from the checks through
 /// the store call to the recorded outcome, so a build is never promoted into
@@ -1321,7 +1283,7 @@ pub(crate) async fn request_promotion(
     .bind(&source.id)
     .bind(state.as_str())
     .bind(&reason)
-    .bind(actor_id(actor))
+    .bind(actor.user_id())
     .bind(now)
     .execute(deps.pool)
     .await?;
@@ -1332,7 +1294,7 @@ pub(crate) async fn request_promotion(
         "environment_promotion",
         &id,
         serde_json::json!({
-            "actor_email": actor_email(actor),
+            "actor_email": actor.email(),
             "project_id": project_id,
             "build_id": &request.build_id,
             "environment": environment.key,
@@ -1349,7 +1311,7 @@ pub(crate) async fn request_promotion(
     }
     let viewer = Viewer {
         role,
-        user_id: actor_id(actor),
+        user_id: actor.user_id(),
     };
     load_promotion(deps.pool, project_id, &id, viewer).await
 }
@@ -1369,7 +1331,7 @@ pub(crate) async fn decide_promotion(
 ) -> Result<EnvironmentPromotion, EnvironmentError> {
     let viewer = Viewer {
         role,
-        user_id: actor_id(actor),
+        user_id: actor.user_id(),
     };
     // Viewers can never be approvers; refuse them before loading anything.
     if !check_project_permission(role, ProjectPermission::OperateRelease) {
@@ -1401,7 +1363,7 @@ pub(crate) async fn decide_promotion(
          decision_reason = ?4, updated_at = ?3 WHERE id = ?5 AND state = 'pending'",
     )
     .bind(to_state.as_str())
-    .bind(actor_id(actor))
+    .bind(actor.user_id())
     .bind(now)
     .bind(&reason)
     .bind(promotion_id)
@@ -1418,7 +1380,7 @@ pub(crate) async fn decide_promotion(
             .bind(promotion_id)
             .fetch_one(deps.pool)
             .await?;
-    let decided_by = actor_id(actor);
+    let decided_by = actor.user_id();
     let self_decided = requested_by.is_some() && requested_by.as_deref() == decided_by;
     audit(
         deps.pool,
@@ -1431,7 +1393,7 @@ pub(crate) async fn decide_promotion(
         "environment_promotion",
         promotion_id,
         serde_json::json!({
-            "actor_email": actor_email(actor),
+            "actor_email": actor.email(),
             "project_id": project_id,
             "build_id": promotion.build_id,
             "environment": environment.key,
@@ -1529,11 +1491,7 @@ async fn execute_promotion(
         fraction: store_fraction,
         // Apple's phased release follows its own schedule; a policy with
         // more than one step asks for it.
-        phased_release: environment
-            .rollout_policy
-            .steps
-            .first()
-            .is_some_and(|first| *first < 1.0),
+        phased_release: !is_full_release(&environment.rollout_policy),
         submit_for_review: environment.submit_for_review,
         release_notes: release_notes.as_ref(),
     };
@@ -1553,7 +1511,7 @@ async fn execute_promotion(
                 "environment_promotion",
                 promotion_id,
                 serde_json::json!({
-                    "actor_email": actor_email(actor),
+                    "actor_email": actor.email(),
                     "build_id": source.build_id,
                     "environment": environment.key,
                     "code": refusal.map(|refusal| refusal.code),
@@ -1649,7 +1607,7 @@ async fn execute_promotion(
         "environment_promotion",
         promotion_id,
         serde_json::json!({
-            "actor_email": actor_email(actor),
+            "actor_email": actor.email(),
             "build_id": source.build_id,
             "environment": environment.key,
             "source_release_id": source.id,
@@ -1670,23 +1628,6 @@ async fn execute_promotion(
     Ok(release)
 }
 
-// ── HTTP handlers ───────────────────────────────────────────────
-
-pub(crate) async fn require_project_exists(
-    state: &AppState,
-    project_id: &str,
-) -> Result<(), ApiFailure> {
-    let exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM projects WHERE id = ?1")
-        .bind(project_id)
-        .fetch_optional(&state.db)
-        .await
-        .map_err(|error| EnvironmentError::from(error).into_api())?;
-    match exists {
-        Some(_) => Ok(()),
-        None => Err(not_found("not_found", "Project not found")),
-    }
-}
-
 async fn role_with(
     state: &AppState,
     auth: &AuthUser,
@@ -1695,7 +1636,7 @@ async fn role_with(
 ) -> Result<EffectiveProjectRole, ApiFailure> {
     let role = project_role(state, auth, project_id).await?;
     require_project_permission(&role, ProjectPermission::Read)?;
-    require_project_exists(state, project_id).await?;
+    crate::project_rbac::require_project_exists(&state.db, project_id).await?;
     require_project_permission(&role, permission)?;
     Ok(role)
 }
@@ -2816,8 +2757,6 @@ mod tests {
             Err(EnvironmentError::NotFound(_))
         );
     }
-
-    // ── Approvers ───────────────────────────────────────────────
 
     #[tokio::test]
     async fn only_named_approvers_decide_and_other_maintainers_are_refused() {

@@ -1,6 +1,3 @@
-use crate::util::ApiFailure;
-use crate::util::ApiResult;
-use crate::util::{conflict, internal_err};
 use std::fs;
 use std::io::Write;
 use std::net::SocketAddr;
@@ -22,6 +19,7 @@ use tokio::sync::{Mutex, RwLock};
 
 use crate::AppState;
 use crate::extractors::AuthUser;
+use crate::util::{ApiFailure, ApiResult, conflict, internal_err};
 
 const UPDATE_SERVICE: &str = "system/build.oore.oore-updater";
 const UPDATE_STATUS_FILE: &str = ".runtime-update-status.json";
@@ -303,26 +301,6 @@ fn loopback_daemon_url() -> anyhow::Result<String> {
     ))
 }
 
-struct DeferredUpdateInvocation {
-    parent_pid: u32,
-    database: PathBuf,
-    key: PathBuf,
-    daemon_url: String,
-    status: PathBuf,
-}
-
-impl From<DeferredUpdateInvocation> for DeferredRuntimeUpdateRequest {
-    fn from(invocation: DeferredUpdateInvocation) -> Self {
-        Self {
-            parent_pid: invocation.parent_pid,
-            database: invocation.database,
-            key: invocation.key,
-            daemon_url: invocation.daemon_url,
-            status: invocation.status,
-        }
-    }
-}
-
 fn write_update_request(path: &Path, request: &DeferredRuntimeUpdateRequest) -> anyhow::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
 
@@ -460,7 +438,7 @@ pub async fn start_update(
             )
         },
     )?;
-    let invocation = DeferredUpdateInvocation {
+    let invocation = DeferredRuntimeUpdateRequest {
         parent_pid: std::process::id(),
         database,
         key,
@@ -512,10 +490,9 @@ pub async fn start_update(
     )
     .await;
 
-    let result = tokio::task::spawn_blocking(move || {
-        start_update_supervisor(&request_path, &invocation.into())
-    })
-    .await;
+    let result =
+        tokio::task::spawn_blocking(move || start_update_supervisor(&request_path, &invocation))
+            .await;
     let failure = match result {
         Ok(Ok(())) => None,
         Ok(Err(error)) => Some(error.to_string()),

@@ -25,7 +25,6 @@ mod extras;
 pub mod oauth;
 mod ops;
 
-use crate::util::{ApiFailure, forbidden, map_store_error, not_found};
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -52,7 +51,9 @@ use tower::ServiceExt;
 use crate::AppState;
 use crate::extractors::authenticate_bearer;
 use crate::session::{Ability, SessionInfo, TokenGrant};
-use crate::util::{api_err, extract_bearer, now_unix};
+use crate::util::{
+    ApiFailure, api_err, extract_bearer, forbidden, map_store_error, not_found, now_unix,
+};
 
 use answer::ToolError;
 use client::ApiClient;

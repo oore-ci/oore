@@ -5,9 +5,6 @@
 //! config path refresh it off the webhook's hot path, and on the default
 //! branch a new valid file no pipeline uses can become a pipeline.
 
-use crate::util::ApiFailure;
-use crate::util::SqliteRowExt;
-use crate::util::not_found;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -27,9 +24,7 @@ use crate::project_rbac::ProjectPermission;
 use crate::repository_workflows::{
     config_path_candidates, discover_at, load_project_source, resolve_source_branch,
 };
-use crate::util::{map_store_error, now_unix};
-
-use crate::util::ApiResult;
+use crate::util::{ApiFailure, ApiResult, SqliteRowExt, map_store_error, now_unix};
 
 /// Refreshes are rare and short; one at a time keeps two of them from both
 /// adding a pipeline for the same new file.
@@ -120,6 +115,10 @@ impl BranchCache {
             checked_at: self.scanned_at,
         })
     }
+}
+
+fn cache_error() -> impl FnOnce(sqlx::Error) -> ApiFailure {
+    map_store_error("Failed to update the repository config cache")
 }
 
 /// The branch the cache tracks: the project's default branch, else the
@@ -306,9 +305,7 @@ pub(crate) async fn refresh(
     let _guard = REFRESH_LOCK.lock().await;
     let Some(branch) = default_branch(pool, project_id)
         .await
-        .map_err(map_store_error(
-            "Failed to update the repository config cache",
-        ))?
+        .map_err(cache_error())?
     else {
         return Ok(RefreshOutcome::Skipped);
     };
@@ -328,9 +325,7 @@ pub(crate) async fn refresh(
     };
     let previous = load_cache(pool, project_id, &branch)
         .await
-        .map_err(map_store_error(
-            "Failed to update the repository config cache",
-        ))?;
+        .map_err(cache_error())?;
     if !force
         && previous.as_ref().is_some_and(|cache| {
             cache.sha.as_deref() == Some(sha.as_str()) && cache.error.is_none()
@@ -364,30 +359,20 @@ pub(crate) async fn refresh(
         now,
     )
     .await
-    .map_err(map_store_error(
-        "Failed to update the repository config cache",
-    ))?;
+    .map_err(cache_error())?;
     let cache = load_cache(pool, project_id, &branch)
         .await
-        .map_err(map_store_error(
-            "Failed to update the repository config cache",
-        ))?
+        .map_err(cache_error())?
         .expect("cache just written");
     resolve_legacy_config_paths(pool, project_id, &cache)
         .await
-        .map_err(map_store_error(
-            "Failed to update the repository config cache",
-        ))?;
+        .map_err(cache_error())?;
     let added_pipelines = auto_add_pipelines(pool, project_id, &cache, &found, &previous_seen)
         .await
-        .map_err(map_store_error(
-            "Failed to update the repository config cache",
-        ))?;
+        .map_err(cache_error())?;
     sync_file_runner_labels(pool, project_id, &cache, &found)
         .await
-        .map_err(map_store_error(
-            "Failed to update the repository config cache",
-        ))?;
+        .map_err(cache_error())?;
     info!(
         project_id,
         branch = %branch,
@@ -764,16 +749,7 @@ async fn authorize(
     permission: ProjectPermission,
 ) -> Result<(), ApiFailure> {
     crate::project_rbac::require_project_access(&state.db, &auth.0, project_id, permission).await?;
-    let exists: bool = sqlx::query_scalar("SELECT COUNT(*) > 0 FROM projects WHERE id = ?1")
-        .bind(project_id)
-        .fetch_one(&state.db)
-        .await
-        .map_err(map_store_error(
-            "Failed to update the repository config cache",
-        ))?;
-    if !exists {
-        return Err(not_found("not_found", "Project not found"));
-    }
+    crate::project_rbac::require_project_exists(&state.db, project_id).await?;
     Ok(())
 }
 
@@ -786,12 +762,9 @@ pub async fn list_repository_config_files(
     Path(project_id): Path<String>,
 ) -> ApiResult<RepositoryConfigFilesResponse> {
     authorize(&state, &auth, &project_id, ProjectPermission::Read).await?;
-    let (body, scanned) =
-        response(&state.db, project_id.clone())
-            .await
-            .map_err(map_store_error(
-                "Failed to update the repository config cache",
-            ))?;
+    let (body, scanned) = response(&state.db, project_id.clone())
+        .await
+        .map_err(cache_error())?;
     if !scanned && body.branch.is_some() {
         spawn_refresh(state.db.clone(), state.encryption_key.to_vec(), project_id);
     }
@@ -826,9 +799,7 @@ pub async fn refresh_repository_config_files(
     }
     let (body, _) = response(&state.db, project_id)
         .await
-        .map_err(map_store_error(
-            "Failed to update the repository config cache",
-        ))?;
+        .map_err(cache_error())?;
     // Not recorded, so nothing else would say that it failed.
     if let Some(failure) = failure
         && body.error.is_none()

@@ -103,7 +103,6 @@ pub fn load_or_generate_key(path: &Path, allow_generate: bool) -> anyhow::Result
 }
 
 fn write_key_file(path: &Path, key: &[u8]) -> anyhow::Result<()> {
-    // Ensure parent directory exists
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("failed to create directory: {}", parent.display()))?;
@@ -203,7 +202,6 @@ pub fn encrypt(plaintext: &str, key: &[u8]) -> anyhow::Result<String> {
         .seal_in_place_append_tag(Aad::empty(), &mut in_out)
         .map_err(|_| anyhow::anyhow!("encryption failed"))?;
 
-    // Prepend nonce to ciphertext+tag
     let mut result = Vec::with_capacity(NONCE_LEN + in_out.len());
     result.extend_from_slice(&nonce_bytes);
     result.extend_from_slice(&in_out);
@@ -212,8 +210,6 @@ pub fn encrypt(plaintext: &str, key: &[u8]) -> anyhow::Result<String> {
 }
 
 /// Decrypt a base64-encoded `nonce || ciphertext || tag` string using AES-256-GCM.
-///
-/// Returns the plaintext string.
 pub fn decrypt(ciphertext_b64: &str, key: &[u8]) -> anyhow::Result<String> {
     let data = BASE64
         .decode(ciphertext_b64)

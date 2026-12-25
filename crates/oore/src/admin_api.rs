@@ -69,13 +69,9 @@ pub(crate) fn with_forbidden_hint(error: anyhow::Error, hint: &str) -> anyhow::E
 
 /// `<daemon>/v1/<segments...>` with each segment escaped.
 pub(crate) fn api_url(api: &Api, segments: &[&str]) -> anyhow::Result<url::Url> {
-    let mut url = url::Url::parse(&api.daemon_url).context("invalid daemon URL")?;
-    url.path_segments_mut()
-        .map_err(|()| anyhow::anyhow!("invalid daemon URL"))?
-        .pop_if_empty()
-        .push("v1")
-        .extend(segments.iter().map(|segment| segment.trim()));
-    Ok(url)
+    let mut path = vec!["v1"];
+    path.extend(segments.iter().map(|segment| segment.trim()));
+    Ok(url::Url::parse(&api.url_with(&path)?)?)
 }
 
 /// One call to the daemon. Answers `Value::Null` for an empty body.
@@ -279,18 +275,6 @@ impl std::fmt::Display for UsageError {
 
 impl std::error::Error for UsageError {}
 
-#[cfg(test)]
-/// The exit code for an error from these commands, per the CLI's table.
-pub(crate) fn exit_code_for(error: &anyhow::Error) -> i32 {
-    if let Some(failure) = error.downcast_ref::<ApiFailure>() {
-        return failure.exit_code();
-    }
-    if error.downcast_ref::<UsageError>().is_some() {
-        return 64;
-    }
-    1
-}
-
 /// The CLI's shared error for a failure from these commands, so `--json`
 /// prints the error object and the exit code follows the table.
 pub(crate) fn into_cli_error(error: anyhow::Error) -> anyhow::Error {
@@ -341,16 +325,6 @@ mod tests {
             hint: None,
         }
         .into()
-    }
-
-    #[test]
-    fn exit_codes_follow_the_table() {
-        assert_eq!(exit_code_for(&failure(403)), 4);
-        assert_eq!(exit_code_for(&failure(401)), 4);
-        assert_eq!(exit_code_for(&failure(404)), 5);
-        assert_eq!(exit_code_for(&failure(500)), 1);
-        assert_eq!(exit_code_for(&UsageError("bad".into()).into()), 64);
-        assert_eq!(exit_code_for(&anyhow::anyhow!("other")), 1);
     }
 
     #[test]

@@ -8,8 +8,6 @@
 //! scheduler's broadcast events trigger an immediate scan so terminal states
 //! arrive without waiting for the next tick.
 
-use crate::util::ApiFailure;
-use crate::util::unauthorized;
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -38,7 +36,7 @@ use crate::project_rbac::{
 use crate::scheduler::Scheduler;
 use crate::session::SessionInfo;
 use crate::token::hash_token;
-use crate::util::now_unix;
+use crate::util::{ApiFailure, now_unix, unauthorized};
 
 /// How often the watcher scans for changes while clients are connected.
 const WATCH_INTERVAL: Duration = Duration::from_millis(500);
@@ -279,8 +277,6 @@ impl Drop for StreamAdmission {
         }
     }
 }
-
-// ── Change watcher ──────────────────────────────────────────────
 
 /// Start the background task that turns database changes into live events.
 pub fn start_change_watcher(pool: SqlitePool, scheduler: Arc<Scheduler>, hub: Arc<EventHub>) {
@@ -527,8 +523,6 @@ async fn load_runners(pool: &SqlitePool) -> Result<HashMap<String, (String, Stri
         .collect())
 }
 
-// ── Handler ─────────────────────────────────────────────────────
-
 #[derive(Debug, Deserialize)]
 pub struct EventStreamQuery {
     pub project_id: Option<String>,
@@ -704,12 +698,7 @@ impl ProjectAccess {
                 .await
             }
             LiveEvent::Runner(event) => runners_visible.then(|| json_event("runner", event)),
-            LiveEvent::Resync(reason) => Some(json_event(
-                "resync",
-                &EventStreamResync {
-                    reason: reason.to_string(),
-                },
-            )),
+            LiveEvent::Resync(reason) => Some(resync_event(reason)),
         }
     }
 
@@ -731,15 +720,15 @@ impl ProjectAccess {
                     project_id,
                     "project access check failed; asking client to resync"
                 );
-                Some(json_event(
-                    "resync",
-                    &EventStreamResync {
-                        reason: "access_check_failed".to_string(),
-                    },
-                ))
+                Some(resync_event("access_check_failed"))
             }
         }
     }
+}
+
+fn resync_event(reason: &str) -> Event {
+    let reason = reason.to_string();
+    json_event("resync", &EventStreamResync { reason })
 }
 
 fn json_event(name: &str, data: &impl serde::Serialize) -> Event {

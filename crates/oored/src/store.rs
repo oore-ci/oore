@@ -69,7 +69,6 @@ impl SetupStore {
             .await
             .with_context(|| format!("failed to connect to SQLite database: {}", path.display()))?;
 
-        // Run embedded migrations
         MIGRATOR
             .run(&pool)
             .await
@@ -136,14 +135,11 @@ impl SetupStore {
         .bind(state.schema_version as i64)
         .bind(&state.instance_id)
         .bind(state.setup_state.to_string())
-        // Bootstrap token
         .bind(state.bootstrap_token.as_ref().map(|t| &t.hash))
         .bind(state.bootstrap_token.as_ref().map(|t| t.expires_at))
         .bind(state.bootstrap_token.as_ref().and_then(|t| t.consumed_at))
-        // Session
         .bind(state.setup_session.as_ref().map(|s| &s.hash))
         .bind(state.setup_session.as_ref().map(|s| s.expires_at))
-        // OIDC config
         .bind(state.oidc_config.as_ref().map(|c| &c.issuer_url))
         .bind(state.oidc_config.as_ref().map(|c| &c.client_id))
         .bind(
@@ -167,7 +163,6 @@ impl SetupStore {
         )
         .bind(state.oidc_config.as_ref().map(|c| &c.jwks_uri))
         .bind(state.oidc_config.as_ref().map(|c| c.configured_at))
-        // OIDC secret
         .bind(
             state
                 .oidc_secret
@@ -175,11 +170,9 @@ impl SetupStore {
                 .map(|s| &s.encrypted_client_secret),
         )
         .bind(state.oidc_secret.as_ref().map(|s| s.stored_at))
-        // Owner
         .bind(state.owner.as_ref().map(|o| &o.email))
         .bind(state.owner.as_ref().and_then(|o| o.oidc_subject.as_ref()))
         .bind(state.owner.as_ref().map(|o| o.created_at))
-        // Timestamps
         .bind(state.created_at)
         .bind(state.updated_at)
         .execute(&self.pool)
@@ -189,7 +182,6 @@ impl SetupStore {
         Ok(())
     }
 
-    /// Return a reference to the underlying connection pool.
     pub fn pool(&self) -> &SqlitePool {
         &self.pool
     }
@@ -413,7 +405,6 @@ fn row_to_state_file(row: &sqlx::sqlite::SqliteRow) -> anyhow::Result<SetupState
         .parse::<SetupState>()
         .map_err(anyhow::Error::msg)?;
 
-    // Bootstrap token
     let bootstrap_token = {
         let hash: Option<String> = row.try_get("bootstrap_token_hash")?;
         hash.map(|hash| {
@@ -428,7 +419,6 @@ fn row_to_state_file(row: &sqlx::sqlite::SqliteRow) -> anyhow::Result<SetupState
         })
     };
 
-    // Setup session
     let setup_session = {
         let hash: Option<String> = row.try_get("session_hash")?;
         hash.map(|hash| {
@@ -437,7 +427,6 @@ fn row_to_state_file(row: &sqlx::sqlite::SqliteRow) -> anyhow::Result<SetupState
         })
     };
 
-    // OIDC config
     let oidc_config = {
         let issuer_url: Option<String> = row.try_get("oidc_issuer_url")?;
         issuer_url.map(|issuer_url| {
@@ -464,7 +453,6 @@ fn row_to_state_file(row: &sqlx::sqlite::SqliteRow) -> anyhow::Result<SetupState
         })
     };
 
-    // OIDC secret
     let oidc_secret = {
         let encrypted: Option<String> = row.try_get("oidc_encrypted_client_secret")?;
         encrypted.map(|encrypted_client_secret| {
@@ -476,7 +464,6 @@ fn row_to_state_file(row: &sqlx::sqlite::SqliteRow) -> anyhow::Result<SetupState
         })
     };
 
-    // Owner
     let owner = {
         let email: Option<String> = row.try_get("owner_email")?;
         email.map(|email| {

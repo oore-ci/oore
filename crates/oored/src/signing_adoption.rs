@@ -33,7 +33,7 @@ use uuid::Uuid;
 use zeroize::Zeroize;
 
 use crate::crypto;
-use crate::signing_identities::{Material, Summary, content_hash, kind_str};
+use crate::signing_identities::{Material, Summary, content_hash};
 use crate::util::now_unix;
 
 /// What one adoption pass did.
@@ -149,7 +149,7 @@ async fn identity_for(
          ORDER BY created_at, id LIMIT 1",
     )
     .bind(&holder.project_id)
-    .bind(kind_str(kind))
+    .bind(kind.as_str())
     .bind(&hash)
     .fetch_optional(pool)
     .await?;
@@ -176,7 +176,7 @@ async fn identity_for(
     .bind(&id)
     .bind(&holder.project_id)
     .bind(&name)
-    .bind(kind_str(kind))
+    .bind(kind.as_str())
     .bind(serde_json::to_string(summary)?)
     .bind(encrypted?)
     .bind(&hash)

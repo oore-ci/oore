@@ -203,11 +203,7 @@ impl Api {
         request: reqwest::RequestBuilder,
         what: &str,
     ) -> anyhow::Result<Option<T>> {
-        let response = request
-            .bearer_auth(&self.token)
-            .send()
-            .await
-            .with_context(|| format!("failed to reach daemon at {}", self.daemon_url))?;
+        let response = self.execute(request).await?;
         let status = response.status();
         if status == reqwest::StatusCode::FORBIDDEN {
             return Ok(None);

@@ -385,13 +385,14 @@ async fn handle_connection(
         .peer_cred()
         .context("failed to inspect management socket peer")?;
     if peer.uid() != expected_uid {
-        let mut encoded = serde_json::to_vec(&OperatorResponse::Error {
-            code: "peer_not_authorized".to_string(),
-            message: "Management socket peer is not authorized".to_string(),
-        })?;
-        encoded.push(b'\n');
-        stream.write_all(&encoded).await?;
-        return Ok(());
+        return write_response(
+            &mut stream,
+            &OperatorResponse::Error {
+                code: "peer_not_authorized".to_string(),
+                message: "Management socket peer is not authorized".to_string(),
+            },
+        )
+        .await;
     }
 
     let mut request = String::new();
@@ -407,13 +408,11 @@ async fn handle_connection(
     if read == 0 || request.len() as u64 > MAX_MANAGEMENT_REQUEST_BYTES || !request.ends_with('\n')
     {
         audit_mint_failure(&pool, "invalid_request").await;
-        let mut encoded = serde_json::to_vec(&mint_error(
-            "invalid_request",
-            "Management request is invalid",
-        ))?;
-        encoded.push(b'\n');
-        stream.write_all(&encoded).await?;
-        return Ok(());
+        return write_response(
+            &mut stream,
+            &mint_error("invalid_request", "Management request is invalid"),
+        )
+        .await;
     }
 
     let parsed = serde_json::from_str::<serde_json::Value>(&request).ok();
@@ -445,11 +444,7 @@ async fn handle_connection(
                 }
             }
         };
-        let mut encoded =
-            serde_json::to_vec(&response).context("failed to encode operator response")?;
-        encoded.push(b'\n');
-        stream.write_all(&encoded).await?;
-        return Ok(());
+        return write_response(&mut stream, &response).await;
     }
 
     let response = match serde_json::from_str::<LocalRecoveryMintRequest>(&request) {
@@ -460,13 +455,19 @@ async fn handle_connection(
         }
     };
 
-    let mut encoded = serde_json::to_vec(&response).context("failed to encode response")?;
+    write_response(&mut stream, &response).await
+}
+
+async fn write_response(
+    stream: &mut UnixStream,
+    response: &impl serde::Serialize,
+) -> anyhow::Result<()> {
+    let mut encoded = serde_json::to_vec(response).context("failed to encode response")?;
     encoded.push(b'\n');
     stream
         .write_all(&encoded)
         .await
-        .context("failed to write management response")?;
-    Ok(())
+        .context("failed to write management response")
 }
 
 async fn mint_capability(

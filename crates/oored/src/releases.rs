@@ -39,7 +39,7 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Minimum seconds between crash-rate checks of one release.
 pub(crate) const HEALTH_CHECK_INTERVAL_SECS: i64 = 15 * 60;
-const MAX_REASON_LEN: usize = 500;
+pub(crate) const MAX_REASON_LEN: usize = 500;
 
 // ── Store seam ──────────────────────────────────────────────────
 
@@ -198,14 +198,14 @@ pub enum ReleaseActor {
 }
 
 impl ReleaseActor {
-    fn user_id(&self) -> Option<&str> {
+    pub(crate) fn user_id(&self) -> Option<&str> {
         match self {
             Self::System => None,
             Self::User { user_id, .. } => Some(user_id),
         }
     }
 
-    fn email(&self) -> Option<&str> {
+    pub(crate) fn email(&self) -> Option<&str> {
         match self {
             Self::System => None,
             Self::User { email, .. } => Some(email),
@@ -717,7 +717,7 @@ fn validate_fraction(fraction: f64) -> Result<(), ReleaseError> {
     }
 }
 
-fn clean_reason(reason: Option<&str>) -> Option<String> {
+pub(crate) fn clean_reason(reason: Option<&str>) -> Option<String> {
     reason
         .map(str::trim)
         .filter(|reason| !reason.is_empty())

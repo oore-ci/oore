@@ -1,6 +1,5 @@
 //! Test results reported by runners and the Tests view of a build.
 
-use crate::util::{conflict, forbidden, not_found};
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -16,9 +15,9 @@ use crate::AppState;
 use crate::extractors::AuthUser;
 use crate::logs::require_build_log_read;
 use crate::runners::RunnerAuth;
-use crate::util::now_unix;
-
-use crate::util::ApiResult;
+use crate::util::{
+    ApiResult, conflict, forbidden, not_found, now_unix, store_error, truncate_bytes,
+};
 
 /// Failed tests kept per build. Totals still count every failure.
 const MAX_FAILURES_PER_BUILD: i64 = 500;
@@ -28,19 +27,6 @@ const MAX_NAME_BYTES: usize = 1024;
 const MAX_MESSAGE_BYTES: usize = 4096;
 const MAX_STACK_TRACE_BYTES: usize = 8192;
 const MAX_DEVICE_BYTES: usize = 200;
-
-use crate::util::store_error;
-
-fn truncate(value: &str, max_bytes: usize) -> String {
-    if value.len() <= max_bytes {
-        return value.to_string();
-    }
-    let mut end = max_bytes;
-    while !value.is_char_boundary(end) {
-        end -= 1;
-    }
-    value[..end].to_string()
-}
 
 /// Identifies a test across builds. A test on a simulator or emulator is a
 /// different test per device, so a failure on both iOS and Android keeps
@@ -73,12 +59,7 @@ pub async fn report_job_test_results(
     runner_auth: RunnerAuth,
     Json(report): Json<RunnerTestReport>,
 ) -> ApiResult<OkResponse> {
-    if runner_auth.runner_id != runner_id {
-        return Err(forbidden(
-            "runner_mismatch",
-            "Runner token does not match the requested runner ID",
-        ));
-    }
+    runner_auth.require(&runner_id)?;
     let row = sqlx::query("SELECT runner_id, status, pipeline_id FROM builds WHERE id = ?1")
         .bind(&job_id)
         .fetch_optional(&state.db)
@@ -113,13 +94,13 @@ async fn record_report(
     report: &RunnerTestReport,
 ) -> Result<(), sqlx::Error> {
     let now = now_unix();
-    let step = truncate(&report.step, MAX_NAME_BYTES);
+    let step = truncate_bytes(&report.step, MAX_NAME_BYTES).to_string();
     let device = report
         .device
         .as_deref()
         .map(str::trim)
         .filter(|device| !device.is_empty())
-        .map(|device| truncate(device, MAX_DEVICE_BYTES));
+        .map(|device| truncate_bytes(device, MAX_DEVICE_BYTES).to_string());
     let mut tx = pool.begin().await?;
     // A step's latest report replaces its earlier one, so a report sent
     // twice is counted once.
@@ -169,8 +150,8 @@ async fn record_report(
             .await?;
     let room = (MAX_FAILURES_PER_BUILD - stored).max(0) as usize;
     for failure in report.failures.iter().take(room) {
-        let suite = truncate(&failure.suite, MAX_NAME_BYTES);
-        let name = truncate(&failure.name, MAX_NAME_BYTES);
+        let suite = truncate_bytes(&failure.suite, MAX_NAME_BYTES).to_string();
+        let name = truncate_bytes(&failure.name, MAX_NAME_BYTES).to_string();
         sqlx::query(
             "INSERT OR IGNORE INTO build_test_failures \
              (build_id, test_key, suite, name, step, message, stack_trace, duration_ms) \
@@ -185,13 +166,13 @@ async fn record_report(
             failure
                 .message
                 .as_deref()
-                .map(|m| truncate(m, MAX_MESSAGE_BYTES)),
+                .map(|m| truncate_bytes(m, MAX_MESSAGE_BYTES).to_string()),
         )
         .bind(
             failure
                 .stack_trace
                 .as_deref()
-                .map(|s| truncate(s, MAX_STACK_TRACE_BYTES)),
+                .map(|s| truncate_bytes(s, MAX_STACK_TRACE_BYTES).to_string()),
         )
         .bind(failure.duration_ms)
         .execute(&mut *tx)

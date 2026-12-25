@@ -43,15 +43,6 @@ enum GitLabCredentials {
     },
 }
 
-impl GitLabCredentials {
-    fn auth_mode(&self) -> IntegrationAuthMode {
-        match self {
-            Self::OauthApp { .. } => IntegrationAuthMode::OauthApp,
-            Self::PersonalToken { .. } => IntegrationAuthMode::PersonalToken,
-        }
-    }
-}
-
 fn required_gitlab_value(value: Option<String>, field: &'static str) -> Result<String, ApiFailure> {
     value
         .filter(|value| !value.trim().is_empty())
@@ -1158,17 +1149,12 @@ fn normalize_gitlab_host_url(raw: &str) -> Result<String, ApiFailure> {
         .map_err(|_| bad_request("invalid_input", "host_url must be an https origin"))?;
     let transport_allowed = parsed.scheme() == "https"
         || (parsed.scheme() == "http"
-            && matches!(
-                parsed.host(),
-                Some(url::Host::Ipv4(a)) if a.is_loopback()
-            ))
-        || (parsed.scheme() == "http"
-            && matches!(
-                parsed.host(),
-                Some(url::Host::Ipv6(a)) if a.is_loopback()
-            ));
+            && match parsed.host() {
+                Some(url::Host::Ipv4(a)) => a.is_loopback(),
+                Some(url::Host::Ipv6(a)) => a.is_loopback(),
+                _ => false,
+            });
     if !transport_allowed
-        || parsed.host_str().is_none()
         || !parsed.username().is_empty()
         || parsed.password().is_some()
         || parsed.query().is_some()
@@ -1320,7 +1306,6 @@ pub async fn gitlab_start(
             ));
         }
     };
-    let auth_mode = credentials.auth_mode();
 
     let client = gitlab_http_client()?;
     let api_base = format!("{host_url}/api/v4");
@@ -1558,9 +1543,6 @@ pub async fn gitlab_start(
     }))
 }
 
-/// Sync accessible GitLab projects into integration_repositories.
-///
-/// OAuth requests use bearer authentication. Personal tokens use `PRIVATE-TOKEN`.
 struct GitLabProjectSyncAuth<'a> {
     token: &'a str,
     mode: &'a str,
@@ -1815,12 +1797,7 @@ pub async fn proxy_git_checkout(
     headers: HeaderMap,
     body: Body,
 ) -> Result<Response, ApiFailure> {
-    if runner_auth.runner_id != runner_id {
-        return Err(forbidden(
-            "runner_mismatch",
-            "Runner token does not match the requested runner ID",
-        ));
-    }
+    runner_auth.require(&runner_id)?;
     if !matches!(method, Method::GET | Method::POST)
         || git_path
             .split('/')
@@ -2001,17 +1978,21 @@ pub async fn replace_personal_token(
         return Err(bad_request("invalid_input", "access_token is required"));
     }
 
-    let metadata = probe_personal_token(&host_url, token)
-        .await
-        .map_err(|err| match err {
+    let probe_failed = |unavailable: &'static str| {
+        move |err| match err {
             GitLabPersonalTokenProbeError::Rejected => {
                 bad_request("gitlab_auth_failed", "GitLab rejected the new access token")
             }
-            GitLabPersonalTokenProbeError::Unavailable => bad_gateway(
-                "gitlab_unavailable",
-                "GitLab could not validate the new access token",
-            ),
-        })?;
+            GitLabPersonalTokenProbeError::Unavailable => {
+                bad_gateway("gitlab_unavailable", unavailable)
+            }
+        }
+    };
+    let metadata = probe_personal_token(&host_url, token)
+        .await
+        .map_err(probe_failed(
+            "GitLab could not validate the new access token",
+        ))?;
     let now = now_unix();
     let expires_at = personal_token_expiry(metadata.expires_at.as_deref());
     if metadata.revoked || !metadata.active || expires_at.is_some_and(|expiry| expiry <= now) {
@@ -2037,15 +2018,7 @@ pub async fn replace_personal_token(
 
     let username = personal_token_username(&host_url, token)
         .await
-        .map_err(|err| match err {
-            GitLabPersonalTokenProbeError::Rejected => {
-                bad_request("gitlab_auth_failed", "GitLab rejected the new access token")
-            }
-            GitLabPersonalTokenProbeError::Unavailable => bad_gateway(
-                "gitlab_unavailable",
-                "GitLab could not validate the token owner",
-            ),
-        })?;
+        .map_err(probe_failed("GitLab could not validate the token owner"))?;
     let saved_account: String = sqlx::query_scalar(
         "SELECT account_name FROM integration_installations \
          WHERE integration_id = ?1 ORDER BY created_at LIMIT 1",
@@ -2134,8 +2107,6 @@ pub async fn replace_personal_token(
     }))
 }
 
-// ── GitLab OAuth flow ────────────────────────────────────────────
-
 /// Encrypted payload stored in the `state` query parameter for GitLab OAuth.
 #[derive(Debug, Serialize, Deserialize)]
 struct GitLabOAuthState {
@@ -2146,14 +2117,12 @@ struct GitLabOAuthState {
     created_at: i64,
 }
 
-/// Encrypt a GitLab OAuth state payload into a URL-safe token.
 fn seal_gitlab_state(state: &GitLabOAuthState, key: &[u8]) -> Result<String, anyhow::Error> {
     let json = serde_json::to_string(state)?;
     let encrypted = crypto::encrypt(&json, key)?;
     Ok(urlencoding::encode(&encrypted).into_owned())
 }
 
-/// Decrypt and validate a GitLab OAuth state token.
 fn open_gitlab_state(token: &str, key: &[u8]) -> Result<GitLabOAuthState, String> {
     let decoded = urlencoding::decode(token).map_err(|e| format!("url decode: {e}"))?;
     let json = crypto::decrypt(&decoded, key).map_err(|e| format!("decrypt: {e}"))?;
@@ -2253,8 +2222,6 @@ pub async fn gitlab_authorize(
     info!(integration_id = %req.integration_id, "GitLab OAuth authorize URL generated");
     Ok(Json(GitLabAuthorizeResponse { authorize_url }))
 }
-
-// ── GitLab OAuth callback ────────────────────────────────────────
 
 #[derive(Deserialize)]
 pub struct GitLabCallbackQuery {

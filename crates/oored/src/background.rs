@@ -36,7 +36,6 @@ const RETENTION_RUN_BUDGET_SECS: u64 = 30;
 const RETENTION_BACKLOG_RETRY_SECS: i64 = 60;
 const TERMINAL_BUILD_STATUSES: [&str; 4] = ["succeeded", "failed", "canceled", "timed_out"];
 
-/// Which builds a cleanup run may touch.
 /// Whether release `r` keeps its build: still in progress, or the newest
 /// complete release on its store track, which is the version users get.
 pub(crate) const RELEASE_KEEPS_BUILD: &str = "(r.state NOT IN ('complete', 'failed') \
@@ -45,6 +44,7 @@ pub(crate) const RELEASE_KEEPS_BUILD: &str = "(r.state NOT IN ('complete', 'fail
      AND newer.track = r.track AND COALESCE(newer.package_name, '') = COALESCE(r.package_name, '') \
      AND newer.state = 'complete' AND newer.updated_at > r.updated_at)))";
 
+/// Which builds a cleanup run may touch.
 struct Eligible<'a> {
     /// Build statuses that are candidates.
     statuses: Vec<&'a str>,
@@ -570,7 +570,6 @@ async fn run_retention_cleanup(
 
     let now = now_unix();
 
-    // Load all project IDs
     let project_rows = sqlx::query("SELECT id FROM projects")
         .fetch_all(pool)
         .await?;
@@ -1085,7 +1084,6 @@ async fn expired_artifact_monitor(pool: SqlitePool, storage: Arc<RwLock<StorageB
             let file_path: String = row.get("file_path");
             let file_size: Option<i64> = row.get("file_size");
 
-            // Delete from storage first
             if let Err(e) = backend.delete_object(&file_path).await {
                 warn!(
                     artifact_id = %artifact_id,

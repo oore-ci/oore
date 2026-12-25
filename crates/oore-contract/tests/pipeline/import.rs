@@ -13,58 +13,39 @@
 //! of files, which would slow the library's timing checks running beside
 //! them.
 
-use std::path::{Path, PathBuf};
-
 use oore_contract::pipeline_export::{FormExport, FormSettings, export_form_settings};
 use oore_contract::pipeline_import::{FormImport, ImportContext, import_form_settings};
 use oore_contract::{
-    AppStoreDestination, AppStorePublishConfig, AppStoreReleaseType, BuildIsolation, BuildPlatform,
-    ExportPipelineYamlRequest, GooglePlayPublishConfig, GooglePlayReleaseNotesSource,
-    PipelineCommandStages, PipelineEnvVar, PipelineExecutionConfig, PublishPreflight,
+    AppStorePublishConfig, BuildIsolation, BuildPlatform, ExportPipelineYamlRequest,
+    GooglePlayPublishConfig, PipelineCommandStages, PipelineEnvVar, PipelineExecutionConfig,
     ScheduleTrigger, TriggerConfig, default_artifact_patterns_for_platforms,
 };
+
+use super::golden::{check_golden, fixtures};
 
 fn triggers(json: serde_json::Value) -> TriggerConfig {
     serde_json::from_value(json).unwrap()
 }
 
 fn play(track: &str, rollout_percent: Option<f64>, draft: bool) -> GooglePlayPublishConfig {
-    GooglePlayPublishConfig {
-        enabled: true,
-        service_account_secret: "PLAY_SERVICE_ACCOUNT_JSON".to_string(),
-        package_name: Some("com.example.app".to_string()),
-        track: track.to_string(),
-        rollout_percent,
-        draft,
-        release_notes: GooglePlayReleaseNotesSource::default(),
-        release_notes_locale: "en-US".to_string(),
-        release_notes_dir: None,
-        listing_dir: None,
-        upload_mapping: true,
-        in_app_update_priority: None,
-        rollout_policy: None,
-        preflight: PublishPreflight::default(),
-    }
+    serde_json::from_value(serde_json::json!({
+        "enabled": true,
+        "service_account_secret": "PLAY_SERVICE_ACCOUNT_JSON",
+        "package_name": "com.example.app",
+        "track": track,
+        "rollout_percent": rollout_percent,
+        "draft": draft,
+    }))
+    .unwrap()
 }
 
 fn app_store(groups: &[&str]) -> AppStorePublishConfig {
-    AppStorePublishConfig {
-        enabled: true,
-        destination: AppStoreDestination::Testflight,
-        testflight_groups: groups.iter().map(|g| g.to_string()).collect(),
-        release_notes: Vec::new(),
-        uses_non_exempt_encryption: false,
-        submit_for_review: false,
-        phased_release: false,
-        release_type: AppStoreReleaseType::default(),
-        earliest_release_date: None,
-        release_notes_dir: None,
-        listing_dir: None,
-        listing: Vec::new(),
-        cancel_previous_submission: false,
-        preflight: PublishPreflight::default(),
-        upload_with_signing_key: false,
-    }
+    serde_json::from_value(serde_json::json!({
+        "enabled": true,
+        "destination": "testflight",
+        "testflight_groups": groups,
+    }))
+    .unwrap()
 }
 
 fn json<T: serde::Serialize>(value: &T) -> serde_json::Value {
@@ -336,22 +317,6 @@ fn a_file_imported_without_the_editor_settings_exports_the_same() {
     }
 }
 
-fn fixture_dir(name: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures")
-        .join(name)
-}
-
-fn fixtures(dir: &str, extension: &str) -> Vec<PathBuf> {
-    let mut paths: Vec<PathBuf> = std::fs::read_dir(fixture_dir(dir))
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == extension))
-        .collect();
-    paths.sort();
-    paths
-}
-
 impl From<ExportPipelineYamlRequest> for Case {
     fn from(request: ExportPipelineYamlRequest) -> Self {
         Case {
@@ -365,7 +330,6 @@ impl From<ExportPipelineYamlRequest> for Case {
 
 #[test]
 fn export_goldens_import_and_export_again_unchanged() {
-    let update = std::env::var_os("UPDATE_GOLDEN").is_some();
     let inputs = fixtures("pipeline-export", "json");
     assert_eq!(inputs.len(), 4, "export fixtures changed: {inputs:?}");
     for input in inputs {
@@ -376,14 +340,7 @@ fn export_goldens_import_and_export_again_unchanged() {
         let export: FormExport =
             export_form_settings(case.settings()).unwrap_or_else(|error| panic!("{name}: {error}"));
 
-        let golden = input.with_extension("yaml");
-        if update {
-            std::fs::write(&golden, &export.yaml).unwrap();
-        } else {
-            let expected = std::fs::read_to_string(&golden)
-                .unwrap_or_else(|_| panic!("{} is missing", golden.display()));
-            assert_eq!(export.yaml, expected, "{} changed", golden.display());
-        }
+        check_golden(&input.with_extension("yaml"), &export.yaml);
 
         // The golden file, read back with the editor's settings, is them.
         let import = import_form_settings(&export.yaml, case.context(true))

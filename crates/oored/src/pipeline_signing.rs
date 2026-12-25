@@ -1,6 +1,3 @@
-use crate::util::ApiFailure;
-use crate::util::log_internal_err;
-use crate::util::{bad_request, forbidden, internal_err};
 use std::sync::Arc;
 
 use axum::Json;
@@ -22,9 +19,10 @@ use crate::crypto;
 use crate::extractors::AuthUser;
 use crate::project_rbac::{ProjectPermission, require_pipeline_project_permission};
 use crate::runners::{RunnerAuth, require_active_job_signing_grant};
-use crate::util::{map_store_error, now_unix, trim_opt};
-
-use crate::util::ApiResult;
+use crate::util::{
+    ApiFailure, ApiResult, bad_request, internal_err, log_internal_err, map_store_error, now_unix,
+    trim_opt,
+};
 
 const MAX_KEYSTORE_BYTES: usize = 5 * 1024 * 1024;
 
@@ -380,9 +378,7 @@ pub async fn get_pipeline_android_signing(
     let pool = state.db.clone();
     require_pipeline_project_permission(
         &pool,
-        &auth.0.user_id,
-        &auth.0.role,
-        &auth.0.auth_source,
+        &auth.0,
         &pipeline_id,
         ProjectPermission::ManagePipelines,
     )
@@ -443,9 +439,7 @@ pub async fn update_pipeline_android_signing(
     let pool = state.db.clone();
     require_pipeline_project_permission(
         &pool,
-        &auth.0.user_id,
-        &auth.0.role,
-        &auth.0.auth_source,
+        &auth.0,
         &pipeline_id,
         ProjectPermission::ManagePipelines,
     )
@@ -524,12 +518,7 @@ pub async fn get_job_android_signing(
     runner_auth: RunnerAuth,
     headers: HeaderMap,
 ) -> ApiResult<RunnerAndroidSigningResponse> {
-    if runner_auth.runner_id != runner_id {
-        return Err(forbidden(
-            "runner_mismatch",
-            "Runner token does not match the requested runner ID",
-        ));
-    }
+    runner_auth.require(&runner_id)?;
 
     let pool = state.db.clone();
 

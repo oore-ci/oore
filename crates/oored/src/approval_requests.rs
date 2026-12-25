@@ -20,8 +20,6 @@
 //! signs that request in as the token with gates off. Extensions never come
 //! from the wire.
 
-use crate::util::ApiFailure;
-use crate::util::{bad_request, conflict, forbidden, internal_err, not_found};
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -50,7 +48,10 @@ use crate::project_rbac::{ProjectPermission, resolve_effective_project_role, rol
 use crate::session::{
     Ability, Approver, AuthSource, GateCheck, GatedCall, SessionInfo, current_gate,
 };
-use crate::util::{api_err, map_store_error, now_unix};
+use crate::util::{
+    ApiFailure, api_err, bad_request, conflict, forbidden, internal_err, map_store_error,
+    not_found, now_unix,
+};
 
 /// How long a request waits for a person.
 pub const APPROVAL_TTL_SECS: i64 = 24 * 60 * 60;
@@ -109,8 +110,6 @@ fn open(sealed: &str, key: &[u8]) -> Option<Vec<u8>> {
         .decode(encoded)
         .ok()
 }
-
-// ── Holding a gated call ────────────────────────────────────────
 
 /// Router layer, inside `scope_request_auth`: keep a call that stopped at
 /// a gated ability and answer 202 with its approval request.
@@ -433,8 +432,6 @@ fn redact(value: &mut serde_json::Value) {
     }
 }
 
-// ── Reading ─────────────────────────────────────────────────────
-
 const SELECT_VIEW: &str = "SELECT a.*, p.name AS project_name, u.email AS requested_by_email, \
      d.email AS decided_by_email, tk.issued_by AS token_issued_by FROM approval_requests a \
      LEFT JOIN api_tokens tk ON tk.id = a.token_id \
@@ -478,28 +475,6 @@ pub async fn expire_due(pool: &SqlitePool) -> sqlx::Result<()> {
     Ok(())
 }
 
-fn parse_status(value: &str) -> ApprovalRequestStatus {
-    match value {
-        "running" => ApprovalRequestStatus::Running,
-        "approved" => ApprovalRequestStatus::Approved,
-        "failed" => ApprovalRequestStatus::Failed,
-        "denied" => ApprovalRequestStatus::Denied,
-        "expired" => ApprovalRequestStatus::Expired,
-        _ => ApprovalRequestStatus::Pending,
-    }
-}
-
-fn status_name(status: ApprovalRequestStatus) -> &'static str {
-    match status {
-        ApprovalRequestStatus::Pending => "pending",
-        ApprovalRequestStatus::Running => "running",
-        ApprovalRequestStatus::Approved => "approved",
-        ApprovalRequestStatus::Failed => "failed",
-        ApprovalRequestStatus::Denied => "denied",
-        ApprovalRequestStatus::Expired => "expired",
-    }
-}
-
 async fn web_url(pool: &SqlitePool, id: &str) -> Option<String> {
     crate::commit_checks::frontend_base_url(pool)
         .await
@@ -518,7 +493,10 @@ async fn to_view(
     viewer: Option<&SessionInfo>,
 ) -> ApprovalRequest {
     let id: String = row.get("id");
-    let status = parse_status(&row.get::<String, _>("status"));
+    let status = row
+        .get::<String, _>("status")
+        .parse()
+        .unwrap_or(ApprovalRequestStatus::Pending);
     let ability = row
         .get::<String, _>("ability")
         .parse()
@@ -686,8 +664,7 @@ pub async fn list_approval_requests(
     let status = match params.status.as_deref().map(str::trim) {
         None | Some("") | Some("all") => None,
         Some(value) => {
-            let parsed = parse_status(value);
-            if status_name(parsed) != value {
+            if value.parse::<ApprovalRequestStatus>().is_err() {
                 return Err(bad_request(
                     "invalid_input",
                     "status must be pending, running, approved, failed, denied, expired or all",
@@ -761,8 +738,6 @@ pub async fn get_approval_request(
     let row = visible_row(&state, &auth, &id).await?;
     Ok(Json(to_view(&state, &row, Some(&auth.0)).await))
 }
-
-// ── Deciding ────────────────────────────────────────────────────
 
 fn require_person(auth: &AuthUser) -> Result<(), ApiFailure> {
     if auth.0.auth_source == AuthSource::Session {

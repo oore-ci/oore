@@ -7,8 +7,7 @@
 //! remembered per app here until a later submission goes through, so the
 //! next build's check shows them before the upload.
 
-use crate::util::ApiResult;
-use crate::util::forbidden;
+use std::cmp::Reverse;
 use std::sync::Arc;
 
 use axum::Json;
@@ -23,14 +22,14 @@ use sqlx::SqlitePool;
 use tracing::warn;
 
 use crate::AppState;
-use crate::app_store_connect::AppStoreConnect;
+use crate::app_store_connect::{AppStoreConnect, AscApi};
 use crate::app_store_publish;
 use crate::extractors::AuthUser;
 use crate::pipeline_publish;
 use crate::project_rbac::{ProjectPermission, require_pipeline_project_permission};
 use crate::releases::console_url;
 use crate::runners::{RunnerAuth, require_active_job_signing_grant};
-use crate::util::{map_store_error, now_unix};
+use crate::util::{ApiResult, map_store_error, now_unix};
 
 /// A stable code and a short title for a store's refusal message.
 pub(crate) fn classify_refusal(message: &str) -> (&'static str, &'static str) {
@@ -362,11 +361,7 @@ pub(crate) async fn pipeline_readiness_items(
         items.retain(|item| !(item.store == live.store && item.code == live.code));
         items.push(live);
     }
-    items.sort_by_key(|item| match item.level {
-        ReadinessLevel::Block => 0,
-        ReadinessLevel::Warn => 1,
-        ReadinessLevel::Ok => 2,
-    });
+    items.sort_by_key(|item| Reverse(item.level));
     Ok(items)
 }
 
@@ -400,11 +395,7 @@ pub(crate) async fn promotion_readiness_items(
         items.retain(|item| item.code != live.code);
         items.push(live);
     }
-    items.sort_by_key(|item| match item.level {
-        ReadinessLevel::Block => 0,
-        ReadinessLevel::Warn => 1,
-        ReadinessLevel::Ok => 2,
-    });
+    items.sort_by_key(|item| Reverse(item.level));
     Ok(items)
 }
 
@@ -414,15 +405,8 @@ pub async fn get_pipeline_publish_readiness(
     auth: AuthUser,
     Path(pipeline_id): Path<String>,
 ) -> ApiResult<StoreReadinessResponse> {
-    require_pipeline_project_permission(
-        &state.db,
-        &auth.0.user_id,
-        &auth.0.role,
-        &auth.0.auth_source,
-        &pipeline_id,
-        ProjectPermission::Read,
-    )
-    .await?;
+    require_pipeline_project_permission(&state.db, &auth.0, &pipeline_id, ProjectPermission::Read)
+        .await?;
     let items = pipeline_readiness_items(&state, &pipeline_id)
         .await
         .map_err(map_store_error("Failed to check store readiness"))?;
@@ -520,12 +504,7 @@ pub async fn check_job_app_store_preflight(
     headers: HeaderMap,
     Json(request): Json<RunnerAppStorePreflightRequest>,
 ) -> ApiResult<RunnerAppStorePreflightResponse> {
-    if runner_auth.runner_id != runner_id {
-        return Err(forbidden(
-            "runner_mismatch",
-            "Runner token does not match the requested runner ID",
-        ));
-    }
+    runner_auth.require(&runner_id)?;
     let pipeline_id =
         require_active_job_signing_grant(&state.db, &job_id, &runner_id, &headers).await?;
     Ok(Json(

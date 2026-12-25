@@ -11,9 +11,6 @@
 //! The device code is stored hashed, and the token is made only when the
 //! device picks it up, so no usable secret sits in the table.
 
-use crate::util::ApiFailure;
-use crate::util::ApiResult;
-use crate::util::{bad_request, conflict, internal_err, not_found};
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
 use std::net::{IpAddr, SocketAddr};
@@ -43,7 +40,10 @@ use crate::session::Ability;
 #[cfg(test)]
 use crate::token::DEFAULT_API_TOKEN_TTL_SECS;
 use crate::token::{generate_token, hash_token};
-use crate::util::{api_err, clean_text, map_store_error, now_unix};
+use crate::util::{
+    ApiFailure, ApiResult, api_err, bad_request, clean_text, conflict, internal_err, not_found,
+    now_unix,
+};
 
 /// How long a code works.
 const CODE_TTL_SECS: i64 = 10 * 60;
@@ -159,13 +159,6 @@ fn too_many(message: &str) -> ApiFailure {
 
 // ── Helpers ──────────────────────────────────────────────────────
 
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or_default()
-}
-
 fn db_error(
     context: &'static str,
     message: &'static str,
@@ -267,14 +260,9 @@ pub async fn start(
         ));
     }
 
-    let setup_state = {
-        let store = state.store.lock().await;
-        store
-            .load()
-            .await
-            .map_err(map_store_error("Failed to load setup state"))?
-            .setup_state
-    };
+    let setup_state = crate::load_setup_state(&*state.store.lock().await)
+        .await?
+        .setup_state;
     if setup_state != SetupState::Ready {
         return Err(conflict(
             "setup_incomplete",
@@ -412,7 +400,7 @@ pub async fn poll(
 
     // Too soon after the last poll: slow down, and count this poll as the
     // last one so hammering keeps getting slowed down.
-    let polled_ms = now_ms();
+    let polled_ms = chrono::Utc::now().timestamp_millis();
     let last_polled: Option<i64> = row.get("last_polled_at_ms");
     let interval_ms = row.get::<i64, _>("interval_secs") * 1000;
     sqlx::query("UPDATE device_login_requests SET last_polled_at_ms = ?1 WHERE id = ?2")

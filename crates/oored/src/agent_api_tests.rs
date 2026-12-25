@@ -119,30 +119,21 @@ async fn non_owners_cannot_turn_on_mcp() {
         .execute(&daemon.pool)
         .await
         .unwrap();
-    let client = reqwest::Client::new();
-    let url = format!("{}/v1/settings/preferences", daemon.base);
+    let path = "/v1/settings/preferences";
     let body = serde_json::json!({ "key_storage_mode": "file", "mcp_enabled": true });
-    let refused = client
-        .put(&url)
-        .bearer_auth(&daemon.member)
-        .json(&body)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(refused.status(), 403);
-    let error: Value = refused.json().await.unwrap();
+    let (status, error) = daemon
+        .inner
+        .request("PUT", Some(&daemon.member), path, Some(body.clone()))
+        .await;
+    assert_eq!(status, 403);
     assert_eq!(error["code"], "mcp_owner_required");
     assert_eq!(error["retryable"], false);
 
-    let accepted = client
-        .put(&url)
-        .bearer_auth(&daemon.owner)
-        .json(&body)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(accepted.status(), 200);
-    let preferences: Value = accepted.json().await.unwrap();
+    let (status, preferences) = daemon
+        .inner
+        .request("PUT", Some(&daemon.owner), path, Some(body))
+        .await;
+    assert_eq!(status, 200);
     assert_eq!(preferences["preferences"]["mcp_enabled"], true);
 }
 

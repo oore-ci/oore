@@ -1,5 +1,3 @@
-use crate::util::log_internal_err;
-use crate::util::{bad_request, conflict, forbidden, not_found};
 use std::sync::Arc;
 
 use axum::Json;
@@ -19,9 +17,7 @@ use crate::extractors::AuthUser;
 use crate::rbac;
 use crate::session::{Ability, AuthSource, SessionInfo, TokenGrant};
 use crate::token::{api_token_display_prefix, generate_api_token, hash_token};
-use crate::util::now_unix;
-
-// ── Role hierarchy ───────────────────────────────────────────────
+use crate::util::{bad_request, conflict, forbidden, log_internal_err, not_found, now_unix};
 
 pub(crate) fn role_level(role: &str) -> u8 {
     match role {
@@ -49,8 +45,6 @@ fn effective_token_role(token_role: &str, current_role: &str) -> Option<String> 
         .to_string(),
     )
 }
-
-// ── DB helpers ───────────────────────────────────────────────────
 
 /// Abilities a new token gets when none are chosen.
 pub const DEFAULT_ABILITIES: [Ability; 2] = [Ability::Read, Ability::Build];
@@ -248,8 +242,6 @@ pub async fn update_last_used(pool: &SqlitePool, token_hash: &str) {
     }
 }
 
-// ── Handlers ─────────────────────────────────────────────────────
-
 #[derive(Debug, Deserialize)]
 pub struct ListApiTokensQuery {
     pub q: Option<String>,
@@ -290,21 +282,24 @@ pub async fn list_api_tokens_handler(
         "DESC"
     };
 
-    let mut count = QueryBuilder::<Sqlite>::new(
-        "SELECT COUNT(*) FROM api_tokens t JOIN users u ON u.id = t.created_by WHERE 1 = 1",
-    );
-    if !is_admin {
-        count
-            .push(" AND t.created_by = ")
-            .push_bind(&auth.0.user_id);
-    }
-    if let Some(search) = search {
-        count
+    let push_filters = |query: &mut QueryBuilder<Sqlite>| {
+        if !is_admin {
+            query
+                .push(" AND t.created_by = ")
+                .push_bind(&auth.0.user_id);
+        }
+        if let Some(search) = search {
+            query
             .push(" AND lower(t.name || ' ' || t.prefix || ' ' || t.role || ' ' || u.email || ' ' || COALESCE(u.display_name, '') || ' ' || ")
             .push(&status_sql)
             .push(") LIKE ")
             .push_bind(crate::util::like_contains(&search.to_lowercase())).push(" ESCAPE '\\'");
-    }
+        }
+    };
+    let mut count = QueryBuilder::<Sqlite>::new(
+        "SELECT COUNT(*) FROM api_tokens t JOIN users u ON u.id = t.created_by WHERE 1 = 1",
+    );
+    push_filters(&mut count);
     let total: i64 = count
         .build_query_scalar()
         .fetch_one(&pool)
@@ -314,18 +309,7 @@ pub async fn list_api_tokens_handler(
     let mut query = QueryBuilder::<Sqlite>::new(
         "SELECT t.id, t.name, t.prefix, t.role, t.created_by, t.created_at, t.expires_at, t.last_used_at, t.revoked_at, t.abilities, t.project_ids, t.approval_abilities, CASE WHEN u.kind = 'service' THEN COALESCE(u.display_name, u.email) ELSE u.email END AS created_by_email, u.kind AS created_by_kind, ib.email AS issued_by_email FROM api_tokens t JOIN users u ON u.id = t.created_by LEFT JOIN users ib ON ib.id = t.issued_by WHERE 1 = 1",
     );
-    if !is_admin {
-        query
-            .push(" AND t.created_by = ")
-            .push_bind(&auth.0.user_id);
-    }
-    if let Some(search) = search {
-        query
-            .push(" AND lower(t.name || ' ' || t.prefix || ' ' || t.role || ' ' || u.email || ' ' || COALESCE(u.display_name, '') || ' ' || ")
-            .push(&status_sql)
-            .push(") LIKE ")
-            .push_bind(crate::util::like_contains(&search.to_lowercase())).push(" ESCAPE '\\'");
-    }
+    push_filters(&mut query);
     query
         .push(" ORDER BY ")
         .push(order)
@@ -382,13 +366,11 @@ pub async fn create_api_token_handler(
 ) -> Result<Json<CreateApiTokenResponse>, (StatusCode, Json<oore_contract::ApiError>)> {
     rbac::check_permission(&state.enforcer, &auth.0.role, "api_tokens", "write").await?;
 
-    // Validate name
     let name = req.name.trim();
     if name.is_empty() {
         return Err(bad_request("invalid_name", "Token name must not be empty"));
     }
 
-    // Validate role
     if !VALID_ROLES.contains(&req.role.as_str()) {
         return Err(bad_request(
             "invalid_role",
@@ -399,7 +381,6 @@ pub async fn create_api_token_handler(
         ));
     }
 
-    // Cannot create a token with a higher role than your own
     if role_level(&req.role) > role_level(&auth.0.role) {
         return Err(forbidden(
             "role_escalation",
@@ -492,7 +473,6 @@ pub async fn create_api_token_handler(
     }
     let abilities = limits.abilities;
 
-    // Audit log
     let mut details = format!(
         "name={}, role={}, prefix={}, abilities={}",
         name,
@@ -759,7 +739,6 @@ pub async fn revoke_api_token_handler(
 
     let pool = state.db.clone();
 
-    // Fetch the token to check ownership
     let row = sqlx::query("SELECT created_by, revoked_at FROM api_tokens WHERE id = ?1")
         .bind(&token_id)
         .fetch_optional(&pool)
@@ -775,7 +754,6 @@ pub async fn revoke_api_token_handler(
         return Ok(Json(RevokeApiTokenResponse { revoked: true }));
     }
 
-    // Non-admin users can only revoke their own tokens
     let is_admin = auth.0.role == "owner" || auth.0.role == "admin";
     if !is_admin && created_by != auth.0.user_id {
         return Err(forbidden(
@@ -792,7 +770,6 @@ pub async fn revoke_api_token_handler(
         .await
         .map_err(log_internal_err("db_error", "Failed to revoke API token"))?;
 
-    // Audit log
     crate::store::audit_event(
         &pool,
         Some(&auth.0.user_id),

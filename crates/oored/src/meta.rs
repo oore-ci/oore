@@ -1,8 +1,6 @@
 //! What a tool needs to know about the instance it talks to: the API
 //! contract this daemon was built from, and which optional features it has.
 
-use crate::util::ApiResult;
-use crate::util::internal_err;
 use std::sync::Arc;
 
 use axum::Json;
@@ -14,6 +12,7 @@ use tracing::error;
 
 use crate::AppState;
 use crate::extractors::AuthUser;
+use crate::util::{ApiResult, internal_err};
 
 /// The OpenAPI file generated from this source tree. `make check-openapi`
 /// keeps it equal to what `openapi-export` prints.

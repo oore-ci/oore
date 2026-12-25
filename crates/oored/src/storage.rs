@@ -831,24 +831,15 @@ pub fn build_backend_from_config(
             Ok(StorageBackend::Local(Arc::new(client)))
         }
         ArtifactStorageProvider::S3 | ArtifactStorageProvider::R2 => {
-            let bucket = config
-                .s3_bucket
-                .as_ref()
-                .filter(|v| !v.trim().is_empty())
-                .cloned()
-                .ok_or_else(|| anyhow::anyhow!("s3_bucket is required"))?;
-            let access_key_id = config
-                .access_key_id
-                .as_ref()
-                .filter(|v| !v.trim().is_empty())
-                .cloned()
-                .ok_or_else(|| anyhow::anyhow!("access_key_id is required"))?;
-            let secret_access_key = config
-                .secret_access_key
-                .as_ref()
-                .filter(|v| !v.trim().is_empty())
-                .cloned()
-                .ok_or_else(|| anyhow::anyhow!("secret_access_key is required"))?;
+            let required = |value: &Option<String>, name: &str| {
+                value
+                    .clone()
+                    .filter(|v| !v.trim().is_empty())
+                    .ok_or_else(|| anyhow::anyhow!("{name} is required"))
+            };
+            let bucket = required(&config.s3_bucket, "s3_bucket")?;
+            let access_key_id = required(&config.access_key_id, "access_key_id")?;
+            let secret_access_key = required(&config.secret_access_key, "secret_access_key")?;
             let region = config
                 .s3_region
                 .clone()

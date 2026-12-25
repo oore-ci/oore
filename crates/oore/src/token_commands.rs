@@ -314,7 +314,6 @@ async fn list(args: TokenListArgs) -> anyhow::Result<()> {
         return print_json(&response);
     }
     let list: ListApiTokensResponse = decode(&response, "token list")?;
-    let raw = response["tokens"].as_array().cloned().unwrap_or_default();
     if list.tokens.is_empty() {
         println!("No API tokens. Create one with `oore token create --name <name>`.");
         return Ok(());
@@ -322,8 +321,7 @@ async fn list(args: TokenListArgs) -> anyhow::Result<()> {
     let rows = list
         .tokens
         .iter()
-        .zip(raw.iter().map(Some).chain(std::iter::repeat(None)))
-        .map(|(token, raw)| {
+        .map(|token| {
             let state = if token.is_revoked {
                 "revoked"
             } else if token.is_expired {
@@ -335,7 +333,7 @@ async fn list(args: TokenListArgs) -> anyhow::Result<()> {
                 token.id.clone(),
                 token.name.clone(),
                 token.role.clone(),
-                raw.map(access_label).unwrap_or_else(|| "-".to_string()),
+                access_label(token.abilities.as_slice(), token.project_ids.len()),
                 state.to_string(),
                 token
                     .expires_at
@@ -363,22 +361,19 @@ async fn list(args: TokenListArgs) -> anyhow::Result<()> {
 }
 
 /// "read, build on 2 apps" from a listed token's abilities and apps.
-fn access_label(token: &Value) -> String {
-    let abilities = token["abilities"]
-        .as_array()
-        .map(|abilities| {
-            abilities
-                .iter()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>()
-                .join(", ")
-        })
-        .filter(|abilities| !abilities.is_empty())
-        .unwrap_or_else(|| "role".to_string());
-    match token["project_ids"].as_array().map(Vec::len) {
-        Some(0) | None => abilities,
-        Some(1) => format!("{abilities} on 1 app"),
-        Some(apps) => format!("{abilities} on {apps} apps"),
+fn access_label(abilities: &[oore_contract::TokenAbility], apps: usize) -> String {
+    let abilities = match abilities {
+        [] => "role".to_string(),
+        abilities => abilities
+            .iter()
+            .map(|ability| ability.as_str())
+            .collect::<Vec<_>>()
+            .join(", "),
+    };
+    match apps {
+        0 => abilities,
+        1 => format!("{abilities} on 1 app"),
+        apps => format!("{abilities} on {apps} apps"),
     }
 }
 
@@ -410,6 +405,7 @@ mod tests {
 
     #[test]
     fn apps_and_abilities_are_sent_only_when_given() {
+        use oore_contract::TokenAbility::{Build, Read};
         let args = |apps: Vec<&str>, abilities: Vec<TokenAbility>| TokenCreateArgs {
             name: "agent".into(),
             role: TokenRole::Developer,
@@ -449,11 +445,8 @@ mod tests {
         let mut reading = args(vec![], vec![]);
         reading.ask_first = vec![TokenAbility::Read];
         assert!(create_body(&reading, "agent", 0).is_err());
-        assert_eq!(
-            access_label(&json!({ "abilities": ["read", "build"], "project_ids": ["a", "b"] })),
-            "read, build on 2 apps"
-        );
-        assert_eq!(access_label(&json!({})), "role");
+        assert_eq!(access_label(&[Read, Build], 2), "read, build on 2 apps");
+        assert_eq!(access_label(&[], 0), "role");
 
         let accounts = [
             json!({"id": "u1", "display_name": "deploy-bot"}),

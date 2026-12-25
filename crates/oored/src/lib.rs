@@ -1847,7 +1847,7 @@ pub async fn build_router_with_recovery(
             Ok(settings) => settings,
             Err(error) => {
                 warn!(error = %error, "failed to load external access network settings; falling back to defaults");
-                instance_settings::EffectiveExternalAccessNetworkSettings {
+                oore_contract::ExternalAccessNetworkSettings {
                     public_url: None,
                     artifact_delivery_url: None,
                     allowed_origins: instance_settings::default_allowed_origins(),
