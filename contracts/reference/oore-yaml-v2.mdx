@@ -245,16 +245,16 @@ workflows:
 
 ### What a workflow inherits
 
-| Field                                                                | Left out of the workflow                                      | Set in the workflow                                                                           |
-| -------------------------------------------------------------------- | ------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
-| `on`                                                                 | The top-level `on`, else the pipeline's trigger settings      | Replaces the top-level `on`                                                                   |
-| `targets`                                                            | Every top-level target, as written                            | `[android]` picks top-level targets; a map overrides them per field (see below)               |
-| `flavors`                                                            | `app.flavors`                                                 | A subset of `app.flavors`                                                                     |
-| `steps`                                                              | The top-level steps                                           | Replaces them. Entries can name top-level steps                                               |
-| `env`                                                                | The top-level env                                             | Adds to or replaces top-level values by name                                                  |
-| `vars`                                                               | The top-level vars                                            | Adds to or replaces top-level vars by name, also where other vars use them                    |
-| `signing`                                                            | The top-level `signing`, else what the pipeline has saved           | Replaces the top-level `signing` per platform; a platform it leaves out keeps the top level's |
-| `name`, `app.flutter`, `build_number_offset`, `runs_on`, `isolation` | Always the top level's                                        | Not available in a workflow                                                                   |
+| Field                                                                | Left out of the workflow                                  | Set in the workflow                                                                           |
+| -------------------------------------------------------------------- | --------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
+| `on`                                                                 | The top-level `on`, else the pipeline's trigger settings  | Replaces the top-level `on`                                                                   |
+| `targets`                                                            | Every top-level target, as written                        | `[android]` picks top-level targets; a map overrides them per field (see below)               |
+| `flavors`                                                            | `app.flavors`                                             | A subset of `app.flavors`                                                                     |
+| `steps`                                                              | The top-level steps                                       | Replaces them. Entries can name top-level steps                                               |
+| `env`                                                                | The top-level env                                         | Adds to or replaces top-level values by name                                                  |
+| `vars`                                                               | The top-level vars                                        | Adds to or replaces top-level vars by name, also where other vars use them                    |
+| `signing`                                                            | The top-level `signing`, else what the pipeline has saved | Replaces the top-level `signing` per platform; a platform it leaves out keeps the top level's |
+| `name`, `app.flutter`, `build_number_offset`, `runs_on`, `isolation` | Always the top level's                                    | Not available in a workflow                                                                   |
 
 A `targets` map entry overrides one top-level target field by field:
 
