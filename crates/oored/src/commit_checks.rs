@@ -64,9 +64,12 @@ async fn report_due_builds(
 ) -> anyhow::Result<()> {
     let now = now_unix();
     let rows = sqlx::query(
-        "SELECT id, status, scm_reported_status, scm_report_attempts FROM builds \
+        "SELECT id, status, scm_reported_status, \
+                iif(scm_attempted_status IS status, scm_report_attempts, 0) AS attempts \
+         FROM builds \
          WHERE scm_reported_status IS NOT status \
-           AND (scm_report_after IS NULL OR scm_report_after <= ?1) \
+           AND (scm_report_after IS NULL OR scm_report_after <= ?1 \
+                OR scm_attempted_status IS NOT status) \
          ORDER BY created_at LIMIT ?2",
     )
     .bind(now)
@@ -78,7 +81,7 @@ async fn report_due_builds(
         let build_id: String = row.get("id");
         let status: String = row.get("status");
         let reported: Option<String> = row.get("scm_reported_status");
-        let attempts: i64 = row.get("scm_report_attempts");
+        let attempts: i64 = row.get("attempts");
 
         let result = report_build(
             pool,
@@ -110,9 +113,11 @@ async fn report_due_builds(
             .await?;
         } else {
             sqlx::query(
-                "UPDATE builds SET scm_report_attempts = ?2, scm_report_after = ?3 WHERE id = ?1",
+                "UPDATE builds SET scm_attempted_status = ?2, scm_report_attempts = ?3, \
+                 scm_report_after = ?4 WHERE id = ?1",
             )
             .bind(&build_id)
+            .bind(&status)
             .bind(attempts + 1)
             .bind(now + RETRY_BASE_SECS * (1 << attempts.min(10)))
             .execute(pool)
@@ -2062,6 +2067,62 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(reported.as_deref(), Some("failed"));
+    }
+
+    /// Answers every request with the status in `status` and counts them.
+    async fn faulty_server(
+        status: Arc<std::sync::atomic::AtomicU16>,
+    ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = calls.clone();
+        let app = axum::Router::new().fallback(move || async move {
+            counted.fetch_add(1, SeqCst);
+            let status = axum::http::StatusCode::from_u16(status.load(SeqCst)).unwrap();
+            (status, axum::Json(serde_json::json!({ "id": 42 })))
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (base, calls)
+    }
+
+    #[tokio::test]
+    async fn failed_reports_of_one_status_do_not_count_against_the_next() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let status = Arc::new(std::sync::atomic::AtomicU16::new(500));
+        let (base, calls) = faulty_server(status.clone()).await;
+        let key = vec![7u8; 32];
+        let pool = gitlab_pool(&base, &key).await;
+        insert_build(&pool, "b1", 1, 100).await;
+        let retry_now = async || {
+            sqlx::query("UPDATE builds SET scm_report_after = NULL")
+                .execute(&pool)
+                .await
+                .unwrap();
+            report_due_builds(&pool, &key, &base).await.unwrap();
+        };
+        // One try short of giving up on "queued".
+        for _ in 1..MAX_REPORT_ATTEMPTS {
+            retry_now().await;
+        }
+        assert_eq!(calls.swap(0, SeqCst), 5);
+
+        // The result is tried at once, not after the wait for "queued".
+        set_status(&pool, "b1", "succeeded").await;
+        report_due_builds(&pool, &key, &base).await.unwrap();
+        assert_eq!(calls.swap(0, SeqCst), 1);
+
+        // Its first failure is not its last.
+        status.store(201, SeqCst);
+        retry_now().await;
+        assert_eq!(calls.load(SeqCst), 2, "one call per platform");
+        let reported: Option<String> =
+            sqlx::query_scalar("SELECT scm_reported_status FROM builds WHERE id = 'b1'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(reported.as_deref(), Some("succeeded"));
     }
 
     const MB: i64 = 1024 * 1024;
