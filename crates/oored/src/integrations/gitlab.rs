@@ -1061,6 +1061,10 @@ pub(crate) async fn set_commit_status(
     .send()
     .await?;
     let http_status = response.status();
+    let wait_secs = response
+        .headers()
+        .get("retry-after")
+        .and_then(|value| value.to_str().ok()?.trim().parse().ok());
     classify_authenticated_gitlab_response(pool, integration_id, auth_mode, http_status).await?;
     if http_status.is_success() {
         return Ok(());
@@ -1077,6 +1081,9 @@ pub(crate) async fn set_commit_status(
             "GitLab refused the commit status; the source credential needs the api scope",
         )
         .into());
+    }
+    if http_status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        return Err(crate::commit_checks::RateLimited { wait_secs }.into());
     }
     anyhow::bail!("GitLab returned {http_status} setting a commit status")
 }
