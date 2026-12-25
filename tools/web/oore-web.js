@@ -66,6 +66,12 @@ const WEB_UPDATE_LOCK_SUFFIX = '.oore-web-update.lock'
 const WEB_UPDATE_LOCK_READY = 'oore-web-update-lock-ready'
 const WEB_UPDATE_LOCK_TIMEOUT_MS = 5_000
 const WEB_UPDATE_TRANSACTION_SCHEMA_VERSION = 1
+// Every open live page, download and upload holds one outgoing request. Bun
+// allows 256 at once and lets all others wait. The daemon has its own limits.
+const MAX_OUTGOING_REQUESTS = 4096
+// The daemon takes artifact files up to this size (MAX_LOCAL_UPLOAD_BYTES).
+const MAX_UPLOAD_BYTES = 512 * 1024 * 1024
+const MAX_BODY_BYTES = 128 * 1024 * 1024
 const BACKEND_TRUSTED_PROXY_SECRET_HEADER = 'x-oore-trusted-proxy-secret'
 const CLIENT_CONTROLLED_IDENTITY_HEADERS = [
   'x-oore-user-email',
@@ -3068,6 +3074,10 @@ async function proxyRequest(request, backendUrl, url, config, peerAddress) {
 
   if (request.method !== 'GET' && request.method !== 'HEAD') {
     init.body = request.body
+  } else if (!url.pathname.endsWith('/callback')) {
+    // Stop the daemon's work when the browser leaves. A provider's callback
+    // uses up a one-time code, so it still runs to its end.
+    init.signal = request.signal
   }
 
   try {
@@ -3181,6 +3191,36 @@ function parseOrExit(fn, fallbackMessage, showHelp) {
   }
 }
 
+// Bun reads this limit only when it starts, so the process replaces itself
+// once. It keeps its process id, which launchd and systemd watch.
+function raiseOutgoingRequestLimit() {
+  if (process.env.BUN_CONFIG_MAX_HTTP_REQUESTS) return
+  const script = Bun.isStandaloneExecutable
+    ? []
+    : [...process.execArgv, process.argv[1]]
+  try {
+    process.execve(
+      process.execPath,
+      [process.execPath, ...script, ...process.argv.slice(2)],
+      {
+        ...process.env,
+        BUN_CONFIG_MAX_HTTP_REQUESTS: String(MAX_OUTGOING_REQUESTS),
+      },
+    )
+  } catch (error) {
+    console.warn(
+      `[oore-web] could not raise the limit of open requests: ${errorMessage(error)}`,
+    )
+  }
+}
+
+function isBodyTooLarge(request, pathname) {
+  return (
+    Number(request.headers.get('content-length')) > MAX_BODY_BYTES &&
+    !pathname.startsWith('/v1/artifacts/local-upload/')
+  )
+}
+
 async function main() {
   const parsedCommand = parseCommand(process.argv.slice(2))
   if (parsedCommand.command === 'help') {
@@ -3254,6 +3294,8 @@ async function main() {
     process.exit(2)
   }
 
+  raiseOutgoingRequestLimit()
+
   const config = parseOrExit(
     () => parseServeArgs(parsedCommand.args),
     'failed to parse args',
@@ -3279,8 +3321,12 @@ async function main() {
   const server = Bun.serve({
     hostname: listen.hostname,
     port: listen.port,
+    maxRequestBodySize: MAX_UPLOAD_BYTES,
     fetch: async (request, server) => {
       const url = new URL(request.url)
+      if (isBodyTooLarge(request, url.pathname)) {
+        return new Response(null, { status: 413 })
+      }
 
       if (url.pathname === '/__oore_web_healthz') {
         return Response.json(

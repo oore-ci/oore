@@ -6,7 +6,7 @@
 use std::time::Duration;
 
 use anyhow::{Context, bail};
-use oore_contract::Release;
+use oore_contract::{PUBLISH_PLAY_STEP, Release};
 use oore_google_play::{PlayEdits, ReleaseStatus, TrackRelease};
 use sqlx::SqlitePool;
 use zeroize::Zeroizing;
@@ -64,6 +64,66 @@ pub(crate) async fn play_service_account(
 /// every account, so a read must never overlap a release change.
 pub(crate) fn play_edit_lock(package_name: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
     crate::environments::keyed_lock(format!("play-edit\n{package_name}"))
+}
+
+/// Lines read from the end of a build's log to find the step it is in. The
+/// Play upload step logs far fewer than this.
+const STEP_LINES: i64 = 200;
+
+/// Whether a running build is uploading or rehearsing `package` on Google
+/// Play, or has yet to report the upload. The runner has an edit open then.
+///
+/// A build whose pipeline names another package is not in the way: the runner
+/// refuses to upload anything else. One that names none might upload any app
+/// of its project.
+pub(crate) async fn play_upload_running(pool: &SqlitePool, package: &str) -> anyhow::Result<bool> {
+    let builds: Vec<(String, String)> = sqlx::query_as(
+        "SELECT id, pipeline_id FROM builds
+         WHERE status = 'running'
+           AND project_id IN (SELECT project_id FROM store_app_vitals
+                              WHERE store = 'google_play' AND app_identifier = ?1)",
+    )
+    .bind(package)
+    .fetch_all(pool)
+    .await?;
+    for (build_id, pipeline_id) in builds {
+        let lines: Vec<String> = sqlx::query_scalar(
+            "SELECT content FROM build_logs WHERE build_id = ?1 ORDER BY sequence DESC LIMIT ?2",
+        )
+        .bind(&build_id)
+        .bind(STEP_LINES)
+        .fetch_all(pool)
+        .await?;
+        let in_play_step = lines
+            .iter()
+            .flat_map(|content| content.lines().rev())
+            .find_map(crate::build_failure_hint::step_marker)
+            .is_some_and(|(started, step)| {
+                started && (step == PUBLISH_PLAY_STEP || step == "rehearse-play")
+            });
+        if !in_play_step {
+            continue;
+        }
+        let names_another = load_google_play(pool, &pipeline_id)
+            .await
+            .unwrap_or_default()
+            .and_then(|(config, _)| config.package_name)
+            .is_some_and(|named| named != package);
+        if !names_another {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Held from before a promotion reaches the store until its release is
+/// recorded, and while the store check adopts what it found, so that the check
+/// never adopts a release that is about to be recorded.
+pub(crate) fn release_record_lock(
+    project_id: &str,
+    store: &str,
+) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    crate::environments::keyed_lock(format!("release-record\n{project_id}\n{store}"))
 }
 
 impl PlayReleaseStoreClient {
@@ -164,6 +224,9 @@ impl PlayReleaseStoreClient {
             oore_google_play::access_token(&self.http, &target.service_account_json).await?;
         let lock = play_edit_lock(&target.package_name);
         let _edit = lock.lock().await;
+        if play_upload_running(&self.pool, &target.package_name).await? {
+            bail!("not checked, a build is uploading this app to Google Play");
+        }
         // A read-only edit, deleted afterwards and never committed.
         let edits = PlayEdits::insert(&self.http, &token, &target.package_name).await?;
         let track = edits

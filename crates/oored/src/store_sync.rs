@@ -18,8 +18,8 @@ use axum::Json;
 use axum::extract::State;
 use futures_util::{Stream, StreamExt, stream};
 use oore_contract::{
-    AppStoreDestination, AppStorePublishConfig, PUBLISH_PLAY_STEP, ReleaseOrigin, ReleasePolicy,
-    ReleaseState, ReleaseStore, StoreSyncRequest, StoreSyncResponse,
+    AppStoreDestination, AppStorePublishConfig, ReleaseOrigin, ReleasePolicy, ReleaseState,
+    ReleaseStore, StoreSyncRequest, StoreSyncResponse,
 };
 use oore_google_play::{PlayApiError, PlayEdits, ReleaseStatus, TrackState};
 use sqlx::{FromRow, SqlitePool};
@@ -34,7 +34,9 @@ use crate::pipeline_publish::PLAY_API_BASE;
 use crate::project_rbac::{
     ProjectPermission, check_project_permission, resolve_effective_project_role,
 };
-use crate::release_store::{play_edit_lock, play_service_account};
+use crate::release_store::{
+    play_edit_lock, play_service_account, play_upload_running, release_record_lock,
+};
 use crate::releases::{self, NewRelease, ReleaseActor, ReleaseDeps};
 use crate::util::{ApiResult, forbidden, map_store_error, now_unix};
 
@@ -48,9 +50,12 @@ const ASC_VERSIONS: u32 = 5;
 /// minute per Cloud project and Apple about 3,500 an hour per API key; an app
 /// takes three calls, or two.
 const APPS_AT_ONCE: usize = 8;
-/// How long one app may take, so that a store that hangs for it holds back
-/// neither the check nor a release of the app that waits for its edit.
+/// How long one app may take when a person waits for the answer.
 const APP_READ_LIMIT: Duration = Duration::from_secs(30);
+/// How long it may take in the background, so that an app the store is slow
+/// for is still read. A release change of the app waits for the read; from a
+/// store this slow it would take longer itself.
+const BACKGROUND_APP_READ_LIMIT: Duration = Duration::from_secs(2 * 60);
 /// How long a store account is left alone after a 429 that does not say.
 const RATE_LIMIT_PAUSE: Duration = Duration::from_secs(60);
 /// The longest it is left alone, whatever the 429 says.
@@ -195,7 +200,11 @@ fn app_store_found(versions: &[AscListedVersion]) -> Vec<Found> {
 }
 
 /// Whether a release row already covers this store release.
-async fn already_known(pool: &SqlitePool, app: &KnownApp, found: &Found) -> sqlx::Result<bool> {
+async fn already_known(
+    db: impl sqlx::SqliteExecutor<'_>,
+    app: &KnownApp,
+    found: &Found,
+) -> sqlx::Result<bool> {
     let known: Option<i64> = if app.store == "app_store" {
         sqlx::query_scalar(
             "SELECT 1 FROM releases r
@@ -210,28 +219,45 @@ async fn already_known(pool: &SqlitePool, app: &KnownApp, found: &Found) -> sqlx
         .bind(&app.app_identifier)
         .bind(&found.asc_version_id)
         .bind(&found.version_name)
-        .fetch_optional(pool)
+        .fetch_optional(db)
         .await?
     } else {
+        // An environment may go by Oore's name for one of Play's tracks.
+        let oore_track = match found.track.as_str() {
+            "alpha" => "closed",
+            "beta" => "open",
+            track => track,
+        };
         sqlx::query_scalar(
             "SELECT 1 FROM releases
-             WHERE project_id = ?1 AND store = 'google_play' AND package_name = ?2
-               AND version_code >= ?3 AND track = ?4
+             WHERE project_id = ?1 AND store = 'google_play'
+               AND COALESCE(package_name, ?2) = ?2
+               AND version_code >= ?3 AND track IN (?4, ?5)
              LIMIT 1",
         )
         .bind(&app.project_id)
         .bind(&app.app_identifier)
         .bind(found.version_code)
         .bind(&found.track)
-        .fetch_optional(pool)
+        .bind(oore_track)
+        .fetch_optional(db)
         .await?
     };
     Ok(known.is_some())
 }
 
-async fn adopt(deps: ReleaseDeps<'_>, app: &KnownApp, found: Found) -> anyhow::Result<()> {
+/// Records `found`, unless a release row already covers it. The caller holds
+/// the project's [`release_record_lock`].
+async fn adopt(deps: ReleaseDeps<'_>, app: &KnownApp, found: Found) -> anyhow::Result<bool> {
     let store: ReleaseStore = app.store.parse().map_err(anyhow::Error::msg)?;
+    if already_known(deps.pool, app, &found).await? {
+        return Ok(false);
+    }
     let mut tx = deps.pool.begin_with("BEGIN IMMEDIATE").await?;
+    // Once more, as an upload may have been recorded in between.
+    if already_known(&mut *tx, app, &found).await? {
+        return Ok(false);
+    }
     let created = releases::insert_release(
         &mut tx,
         NewRelease {
@@ -300,7 +326,7 @@ async fn adopt(deps: ReleaseDeps<'_>, app: &KnownApp, found: Found) -> anyhow::R
         track = %release.track,
         "adopted a release made outside Oore"
     );
-    Ok(())
+    Ok(true)
 }
 
 /// Store accounts that answered 429, and when to ask them again.
@@ -328,29 +354,6 @@ fn check_rate_limit(account: &str) -> anyhow::Result<()> {
         );
     }
     Ok(())
-}
-
-/// Whether a running build is uploading or rehearsing `package` on Google
-/// Play. The runner has an edit open then, and logs nothing between the start
-/// of the step and the end of the upload.
-async fn upload_running(pool: &SqlitePool, package: &str) -> sqlx::Result<bool> {
-    let last_lines: Vec<String> = sqlx::query_scalar(
-        "SELECT (SELECT l.content FROM build_logs l WHERE l.build_id = b.id
-                 ORDER BY l.sequence DESC LIMIT 1) AS last_line
-         FROM builds b
-         WHERE b.status = 'running' AND last_line IS NOT NULL
-           AND b.project_id IN (SELECT project_id FROM store_app_vitals
-                                WHERE store = 'google_play' AND app_identifier = ?1)",
-    )
-    .bind(package)
-    .fetch_all(pool)
-    .await?;
-    Ok(last_lines.iter().any(|line| {
-        line.lines()
-            .next_back()
-            .and_then(crate::build_failure_hint::step_started)
-            .is_some_and(|step| step == PUBLISH_PLAY_STEP || step == "rehearse-play")
-    }))
 }
 
 async fn read_play(
@@ -393,7 +396,7 @@ async fn play_tracks(
         oore_google_play::PUBLISHER_SCOPE,
         |token| async move {
             check_rate_limit(account)?;
-            if upload_running(pool, package).await? {
+            if play_upload_running(pool, package).await? {
                 anyhow::bail!("not checked, a build is uploading this app to Google Play");
             }
             let edits = PlayEdits::insert_at(http, api_base, api_base, &token, package).await?;
@@ -449,7 +452,7 @@ async fn read_app_store(
     Ok((Some(app_id), app_store_found(&versions)))
 }
 
-/// Runs `read` for a few `apps` at a time, each within [`APP_READ_LIMIT`], and
+/// Runs `read` for a few `apps` at a time, each within `limit`, and
 /// yields the answers as they come in with the app and its place in the list.
 ///
 /// Each read is a task of its own. As plain futures they would stand still
@@ -457,17 +460,18 @@ async fn read_app_store(
 /// database connection keeps the caller from getting its own.
 fn read_apps<T: Send + 'static, F: Future<Output = anyhow::Result<T>> + Send + 'static>(
     apps: Vec<KnownApp>,
+    limit: Duration,
     read: impl Fn(KnownApp) -> F,
 ) -> impl Stream<Item = (usize, KnownApp, anyhow::Result<T>)> {
     stream::iter(apps.into_iter().enumerate())
         .map(move |(place, app)| {
-            let task = tokio::spawn(tokio::time::timeout(APP_READ_LIMIT, read(app.clone())));
+            let task = tokio::spawn(tokio::time::timeout(limit, read(app.clone())));
             async move {
                 let answer = match task.await {
                     Ok(Ok(answer)) => answer,
                     Ok(Err(_)) => Err(anyhow::anyhow!(
                         "the store did not answer within {} seconds",
-                        APP_READ_LIMIT.as_secs()
+                        limit.as_secs()
                     )),
                     Err(error) => Err(error.into()),
                 };
@@ -476,10 +480,6 @@ fn read_apps<T: Send + 'static, F: Future<Output = anyhow::Result<T>> + Send + '
         })
         .buffer_unordered(APPS_AT_ONCE)
 }
-
-/// Held while a found release is looked up and adopted, so that two checks at
-/// once never adopt it twice.
-static ADOPTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Reads the stores for the known apps, of one project or all, and adopts
 /// the releases Oore has no row for.
@@ -507,6 +507,11 @@ pub(crate) async fn sync(
         .filter(|app| project_ids.is_none_or(|ids| ids.contains(&app.project_id)))
         .collect();
     let deps = ReleaseDeps::from(&**state);
+    let limit = if project_ids.is_some() {
+        APP_READ_LIMIT
+    } else {
+        BACKGROUND_APP_READ_LIMIT
+    };
     let mut response = StoreSyncResponse {
         apps: apps.len() as i64,
         ..StoreSyncResponse::default()
@@ -522,7 +527,7 @@ pub(crate) async fn sync(
             }
         }
     };
-    let mut reads = std::pin::pin!(read_apps(apps, read));
+    let mut reads = std::pin::pin!(read_apps(apps, limit, read));
     while let Some((place, mut app, read)) = reads.next().await {
         let name = format!("{} ({})", app.app_identifier, app.store);
         let mut failed = |error: anyhow::Error| errors.push((place, format!("{name}: {error:#}")));
@@ -536,13 +541,14 @@ pub(crate) async fn sync(
                 continue;
             }
         };
+        if found.is_empty() {
+            continue;
+        }
+        let record_lock = release_record_lock(&app.project_id, &app.store);
+        let _recording = record_lock.lock().await;
         for found in found {
-            let _adopting = ADOPTING.lock().await;
-            if already_known(&state.db, &app, &found).await? {
-                continue;
-            }
             match adopt(deps, &app, found).await {
-                Ok(()) => response.adopted += 1,
+                Ok(adopted) => response.adopted += i64::from(adopted),
                 Err(error) => failed(error),
             }
         }
@@ -697,6 +703,80 @@ mod tests {
 }
 
 #[cfg(test)]
+pub(crate) mod record_tests {
+    use super::*;
+    use crate::releases::tests::{FakeStore, pool};
+    use crate::scheduler::Scheduler;
+
+    /// Records version code 120 found completed on Play's `track`, as a check
+    /// does once it has read the store.
+    pub(crate) async fn find(pool: &SqlitePool, track: &str) -> bool {
+        let app = KnownApp {
+            project_id: "p1".into(),
+            store: "google_play".into(),
+            app_identifier: "com.example.app".into(),
+            pipeline_id: "pl1".into(),
+            asc_app_id: None,
+        };
+        let found = Found {
+            track: track.into(),
+            version_name: None,
+            version_code: Some(120),
+            state: ReleaseState::Complete,
+            fraction: 1.0,
+            reason: "Found live in Play Console".into(),
+            asc_version_id: None,
+            asc_build_id: None,
+            build_number: None,
+            store_status: None,
+        };
+        let (scheduler, store) = (Scheduler::new(16), FakeStore::default());
+        let deps = ReleaseDeps {
+            pool,
+            scheduler: &scheduler,
+            store: &store,
+        };
+        let lock = release_record_lock("p1", "google_play");
+        let _recording = lock.lock().await;
+        adopt(deps, &app, found).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_upload_found_before_its_report_becomes_one_release() {
+        let pool = pool().await;
+        let (scheduler, store) = (Scheduler::new(16), FakeStore::default());
+        let deps = ReleaseDeps {
+            pool: &pool,
+            scheduler: &scheduler,
+            store: &store,
+        };
+        let result = oore_contract::RunnerPublishResult {
+            store: oore_contract::PublishStore::GooglePlay,
+            track: "alpha".into(),
+            package_name: "com.example.app".into(),
+            version_code: 120,
+            version_name: None,
+            rollout_fraction: Some(1.0),
+            status: "completed".into(),
+            testflight_groups: None,
+            held_for_review: false,
+            release_notes: None,
+            listing: None,
+        };
+        assert!(find(&pool, "alpha").await);
+        let id = crate::pipeline_publish::record_play_release(deps, "b1", "pl1", &result)
+            .await
+            .unwrap();
+        assert!(!find(&pool, "alpha").await);
+        let rows: Vec<(String, String)> = sqlx::query_as("SELECT id, origin FROM releases")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, [(id.unwrap(), "oore".to_string())]);
+    }
+}
+
+#[cfg(test)]
 mod read_tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -807,8 +887,44 @@ mod read_tests {
         let error = read().await.unwrap_err();
         assert!(error.to_string().contains("uploading"), "{error}");
         assert_eq!(google.calls().len(), before);
+        // Uploaded, but not yet reported: the report comes before the end.
         log(&pool, 3, "[oore-publish] Uploaded app.aab as versionCode 7").await;
+        read().await.unwrap_err();
+        log(
+            &pool,
+            4,
+            r#"[oore-step] {"event":"end","name":"publish-play","status":"succeeded"}"#,
+        )
+        .await;
         read().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn only_the_app_being_uploaded_is_left_alone() {
+        let pool = pool().await;
+        for sql in [
+            "INSERT INTO store_app_vitals (project_id, store, app_identifier, pipeline_id) \
+             VALUES ('p1', 'google_play', 'com.shop.lite', 'pl1')",
+            "INSERT INTO pipeline_publish_targets (id, pipeline_id, store, enabled, config, created_at, updated_at) \
+             VALUES ('t1', 'pl1', 'google_play', 1, '{\"track\":\"internal\",\"service_account_secret\":\"PLAY\",\"package_name\":\"com.shop\"}', 0, 0)",
+        ] {
+            sqlx::query(sql).execute(&pool).await.unwrap();
+        }
+        log(
+            &pool,
+            1,
+            r#"[oore-step] {"event":"start","name":"publish-play"}"#,
+        )
+        .await;
+        assert!(play_upload_running(&pool, "com.shop").await.unwrap());
+        assert!(!play_upload_running(&pool, "com.shop.lite").await.unwrap());
+
+        // Without a package in its settings it might be either.
+        sqlx::query("UPDATE pipeline_publish_targets SET config = '{\"track\":\"internal\",\"service_account_secret\":\"PLAY\"}'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(play_upload_running(&pool, "com.shop.lite").await.unwrap());
     }
 
     #[tokio::test]
@@ -831,7 +947,7 @@ mod read_tests {
         let running = Arc::new((AtomicUsize::new(0), AtomicUsize::new(0)));
         let others_read = Arc::new(tokio::sync::Notify::new());
         let apps: Vec<KnownApp> = (0..30).map(app).collect();
-        let mut reads = std::pin::pin!(read_apps(apps, |app| {
+        let mut reads = std::pin::pin!(read_apps(apps, APP_READ_LIMIT, |app| {
             let (running, others_read) = (Arc::clone(&running), Arc::clone(&others_read));
             async move {
                 let (now, most) = &*running;
@@ -864,7 +980,7 @@ mod read_tests {
         // One database connection, as when the others are busy.
         let connection = Arc::new(tokio::sync::Semaphore::new(1));
         let apps: Vec<KnownApp> = (0..3).map(app).collect();
-        let mut reads = std::pin::pin!(read_apps(apps, |app| {
+        let mut reads = std::pin::pin!(read_apps(apps, APP_READ_LIMIT, |app| {
             let connection = Arc::clone(&connection);
             async move {
                 if app.app_identifier != "com.app0" {
