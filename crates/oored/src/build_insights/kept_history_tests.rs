@@ -2,7 +2,7 @@
 //! afresh.
 
 use super::*;
-use crate::session::{TokenGrant, scope_request_grant};
+use crate::session::{TokenGrant, scope_request};
 
 const START: i64 = 1_760_000_000;
 const APPS: u64 = 4;
@@ -142,7 +142,7 @@ async fn assert_same_as_afresh(
             Some(limited_token()),
         ),
     ] {
-        scope_request_grant(token, async {
+        scope_request(token, Arc::default(), async {
             let (days, offset) = ask;
             let afresh = BuildHistory::default();
             assert_eq!(
