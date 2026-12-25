@@ -19,6 +19,7 @@ pub mod build_analysis;
 pub mod build_diagnosis;
 pub mod build_failure_hint;
 pub mod build_feedback;
+pub mod build_history;
 pub mod build_insights;
 #[cfg(test)]
 mod build_list_tests;
@@ -34,6 +35,7 @@ pub mod events;
 pub mod extractors;
 pub mod firebase;
 pub mod frontend_pairing;
+mod google_tokens;
 pub mod idempotency;
 pub mod incidents;
 pub mod instance_settings;
@@ -162,6 +164,8 @@ pub struct AppState {
     pub stream_tokens: logs::StreamTokenStore,
     /// Live build, runner and release events for `GET /v1/events`.
     pub events: Arc<events::EventHub>,
+    /// Recent builds in memory, for the numbers every open page asks for.
+    pub build_history: build_history::BuildHistory,
     /// Origins allowed for redirect URIs and CORS.
     pub allowed_origins: Arc<RwLock<Vec<String>>>,
     /// Effective public base URL for externally reachable callbacks/download links.
@@ -1907,6 +1911,7 @@ pub async fn build_router_with_recovery(
         storage: Arc::new(RwLock::new(storage_backend)),
         stream_tokens: logs::StreamTokenStore::new(),
         events: Arc::new(events::EventHub::new()),
+        build_history: build_history::BuildHistory::default(),
         allowed_origins: allowed_origins_state.clone(),
         public_url: public_url_state,
         runtime_update: runtime_updates::new_state(),

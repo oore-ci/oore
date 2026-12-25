@@ -18,7 +18,8 @@ pub use aab::{AabManifest, read_aab_manifest};
 const API_BASE: &str = "https://androidpublisher.googleapis.com/androidpublisher/v3/applications";
 const UPLOAD_BASE: &str =
     "https://androidpublisher.googleapis.com/upload/androidpublisher/v3/applications";
-const PUBLISHER_SCOPE: &str = "https://www.googleapis.com/auth/androidpublisher";
+/// Scope for the Android Publisher API (edits, tracks, uploads).
+pub const PUBLISHER_SCOPE: &str = "https://www.googleapis.com/auth/androidpublisher";
 /// Scope for the Play Developer Reporting API (vitals such as crash rate).
 pub const REPORTING_SCOPE: &str = "https://www.googleapis.com/auth/playdeveloperreporting";
 const REPORTING_BASE: &str = "https://playdeveloperreporting.googleapis.com/v1beta1/apps";
@@ -31,6 +32,9 @@ const DEFAULT_TOKEN_URI: &str = "https://oauth2.googleapis.com/token";
 /// documents as retryable.
 const PLAY_ATTEMPTS: u32 = 3;
 const PLAY_RETRY_DELAY: Duration = Duration::from_secs(1);
+/// The longest `Retry-After` of a 429 that is waited for before trying again.
+/// Google asking for more fails the call at once.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(10);
 
 /// The slowest upload still given time to finish, in bytes per second.
 const SLOWEST_UPLOAD: u64 = 64 * 1024;
@@ -97,6 +101,24 @@ pub async fn access_token_with_scope(
     service_account_json: &str,
     scope: &str,
 ) -> anyhow::Result<String> {
+    Ok(request_access_token(http, service_account_json, scope)
+        .await?
+        .secret)
+}
+
+/// An access token and how long Google said it is good for.
+pub struct AccessToken {
+    pub secret: String,
+    pub expires_in: Duration,
+}
+
+/// [`access_token_with_scope`], with the token's lifetime for callers that
+/// keep it.
+pub async fn request_access_token(
+    http: &reqwest::Client,
+    service_account_json: &str,
+    scope: &str,
+) -> anyhow::Result<AccessToken> {
     let key: ServiceAccountKey = serde_json::from_str(service_account_json)
         .context("the service account secret is not a Google service account JSON key")?;
     let token_uri = key.token_uri.as_deref().unwrap_or(DEFAULT_TOKEN_URI);
@@ -137,10 +159,16 @@ pub async fn access_token_with_scope(
     #[derive(Deserialize)]
     struct TokenResponse {
         access_token: String,
+        /// Without it the token is good for the call at hand only.
+        #[serde(default)]
+        expires_in: u64,
     }
     let token: TokenResponse =
         serde_json::from_str(&body).context("unexpected Google token response")?;
-    Ok(token.access_token)
+    Ok(AccessToken {
+        secret: token.access_token,
+        expires_in: Duration::from_secs(token.expires_in),
+    })
 }
 
 /// Extract `error.message` (API errors) or `error_description` (OAuth errors).
@@ -290,6 +318,8 @@ pub struct PlayApiError {
     pub action: String,
     pub status: reqwest::StatusCode,
     pub message: String,
+    /// How long Google asked to wait before the next call.
+    pub retry_after: Option<Duration>,
 }
 
 impl std::fmt::Display for PlayApiError {
@@ -329,9 +359,18 @@ async fn play_send(
     let mut attempt = 1;
     loop {
         let last = attempt >= attempts;
+        let mut delay = PLAY_RETRY_DELAY * 2u32.pow(attempt - 1);
         match build()?.send().await {
             Ok(response) => {
                 let status = response.status();
+                let retry_after = retry_after(&response);
+                let mut last = last;
+                if status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                    && let Some(asked) = retry_after
+                {
+                    last |= asked > MAX_RETRY_AFTER;
+                    delay = delay.max(asked);
+                }
                 match response.text().await {
                     Ok(body) if status.is_success() => return Ok(body),
                     Ok(body) if last || !is_retryable_status(status) => {
@@ -339,6 +378,7 @@ async fn play_send(
                             action: action.to_string(),
                             status,
                             message: google_error_message(&body),
+                            retry_after,
                         }
                         .into());
                     }
@@ -356,9 +396,21 @@ async fn play_send(
             }
             Err(_) => {}
         }
-        tokio::time::sleep(PLAY_RETRY_DELAY * 2u32.pow(attempt - 1)).await;
+        tokio::time::sleep(delay).await;
         attempt += 1;
     }
+}
+
+/// `Retry-After` in seconds, the form Google sends.
+fn retry_after(response: &reqwest::Response) -> Option<Duration> {
+    let value = response.headers().get(reqwest::header::RETRY_AFTER)?;
+    value
+        .to_str()
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+        .map(Duration::from_secs)
 }
 
 /// Send `request` and parse its JSON reply. A failure names `action`, the
