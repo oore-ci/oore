@@ -25,8 +25,6 @@ fn schema() -> Value {
         .unwrap_or_else(|error| panic!("{} is not JSON: {error}", path.display()))
 }
 
-// ── A small JSON Schema validator for the keywords the schema uses ──────
-
 fn resolve<'a>(root: &'a Value, schema: &'a Value) -> &'a Value {
     match schema.get("$ref").and_then(Value::as_str) {
         Some(reference) => {
@@ -47,6 +45,27 @@ fn type_matches(name: &str, value: &Value) -> bool {
         "integer" => value.is_i64() || value.is_u64(),
         "number" => value.is_number(),
         other => panic!("schema uses unsupported type {other}"),
+    }
+}
+
+/// The patterns the schema uses. A new or changed one fails here until it
+/// has its rule.
+fn pattern_matches(pattern: &str, text: &str) -> bool {
+    match pattern {
+        "^[A-Za-z0-9_-]+$" => {
+            !text.is_empty()
+                && text
+                    .chars()
+                    .all(|character| character.is_ascii_alphanumeric() || "_-".contains(character))
+        }
+        "^[a-z][a-z0-9-]{0,31}$" => {
+            text.starts_with(|first: char| first.is_ascii_lowercase())
+                && text.len() <= 32
+                && text.chars().all(|character| {
+                    character.is_ascii_lowercase() || character.is_ascii_digit() || character == '-'
+                })
+        }
+        other => panic!("schema uses unsupported pattern {other}"),
     }
 }
 
@@ -80,6 +99,12 @@ fn validate(root: &Value, schema: &Value, value: &Value, at: &str, errors: &mut 
         if matching != 1 {
             errors.push(format!("{at}: matches {matching} of oneOf"));
         }
+    }
+    if let Some(pattern) = schema.get("pattern").and_then(Value::as_str)
+        && let Some(text) = value.as_str()
+        && !pattern_matches(pattern, text)
+    {
+        errors.push(format!("{at}: {text} does not match {pattern}"));
     }
     if let Some(limit) = schema.get("maxLength").and_then(Value::as_u64)
         && let Some(text) = value.as_str()
@@ -156,8 +181,6 @@ fn schema_errors(document: &Value) -> Vec<String> {
 fn yaml_to_json(raw: &str) -> Value {
     serde_yaml::from_str(raw).expect("YAML parses")
 }
-
-// ── Reading what the parser accepts ─────────────────────────────────────
 
 /// A v2 file that reaches every object the schema describes.
 fn full_document() -> Value {
@@ -404,14 +427,7 @@ fn collect_mdx(dir: &Path, out: &mut Vec<PathBuf>) {
 /// Every `version: 2` YAML block in the docs and every v2 fixture.
 fn v2_examples() -> Vec<(String, String)> {
     let mut examples = Vec::new();
-    let fixtures = repo_root().join("crates/oore-contract/tests/fixtures/pipeline");
-    let mut paths: Vec<PathBuf> = std::fs::read_dir(&fixtures)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "yaml"))
-        .collect();
-    paths.sort();
-    for path in paths {
+    for path in super::golden::fixtures("pipeline", "yaml") {
         let raw = std::fs::read_to_string(&path).unwrap();
         if raw.lines().any(|line| line.trim() == "version: 2") {
             examples.push((path.display().to_string(), raw));

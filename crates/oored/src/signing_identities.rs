@@ -51,13 +51,6 @@ fn invalid(message: impl Into<String>) -> ApiFailure {
     bad_request("invalid_input", message)
 }
 
-pub(crate) fn kind_str(kind: SigningIdentityKind) -> &'static str {
-    match kind {
-        SigningIdentityKind::AndroidKeystore => "android_keystore",
-        SigningIdentityKind::IosDistribution => "ios_distribution",
-    }
-}
-
 fn parse_kind(raw: &str) -> SigningIdentityKind {
     match raw {
         "ios_distribution" => SigningIdentityKind::IosDistribution,
@@ -96,8 +89,6 @@ fn required(value: &str, field: &str) -> Result<String, ApiFailure> {
     }
     Ok(value.to_string())
 }
-
-// ── Stored shapes ───────────────────────────────────────────────
 
 /// Encrypted as a whole into `material_encrypted`.
 #[derive(Serialize, Deserialize)]
@@ -166,7 +157,7 @@ pub(crate) struct Summary {
     pub profiles: Vec<SigningIdentityProfile>,
 }
 
-fn parse_summary(raw: &str) -> Summary {
+pub(crate) fn parse_summary(raw: &str) -> Summary {
     serde_json::from_str(raw).unwrap_or_default()
 }
 
@@ -278,13 +269,13 @@ async fn ios_material(input: &IosDistributionInput) -> Result<(Material, Summary
             &format!("{field}.profile_base64"),
             MAX_PROFILE_BYTES,
         )?;
-        let inspected = crate::pipeline_ios_signing::inspect_provisioning_profile(bytes)
+        let inspected = crate::pipeline_ios_signing::parse_provisioning_profile(bytes)
             .await
             .map_err(|e| invalid(format!("{field} is not a provisioning profile: {e:#}")))?;
-        let Some(method) = inspected.export_method else {
+        let Some(method) = inspected.distribution.export_method() else {
             return Err(invalid(format!(
                 "{field} is a {} profile; use an ad hoc or App Store distribution profile",
-                inspected.distribution
+                inspected.distribution.label()
             )));
         };
         if export_method.is_some_and(|existing| existing != method) {
@@ -379,8 +370,6 @@ fn serialize_material(
     let hash = content_hash(material, encryption_key);
     Ok((encrypted, summary_json, hash))
 }
-
-// ── Reading ─────────────────────────────────────────────────────
 
 async fn uses_of(
     pool: &SqlitePool,
@@ -516,8 +505,6 @@ fn map_save_identity_err(e: sqlx::Error, name: &str) -> ApiFailure {
     }
 }
 
-// ── Handlers ────────────────────────────────────────────────────
-
 /// `GET /v1/projects/{project_id}/signing-identities`
 pub async fn list_signing_identities(
     State(state): State<Arc<AppState>>,
@@ -567,7 +554,7 @@ pub async fn create_signing_identity(
     .bind(&id)
     .bind(&project_id)
     .bind(&name)
-    .bind(kind_str(req.kind))
+    .bind(req.kind.as_str())
     .bind(&summary_json)
     .bind(&encrypted)
     .bind(&auth.0.user_id)
@@ -692,8 +679,6 @@ pub async fn delete_signing_identity(
     Ok(Json(OkResponse { ok: true }))
 }
 
-// ── Per-workflow pipeline settings ──────────────────────────────
-
 fn settings_from_row(row: &sqlx::sqlite::SqliteRow) -> PipelineWorkflowSettings {
     PipelineWorkflowSettings {
         workflow: row.get("workflow"),
@@ -730,15 +715,8 @@ pub async fn list_pipeline_workflow_settings(
     auth: AuthUser,
     Path(pipeline_id): Path<String>,
 ) -> ApiResult<ListPipelineWorkflowSettingsResponse> {
-    require_pipeline_project_permission(
-        &state.db,
-        &auth.0.user_id,
-        &auth.0.role,
-        &auth.0.auth_source,
-        &pipeline_id,
-        ProjectPermission::Read,
-    )
-    .await?;
+    require_pipeline_project_permission(&state.db, &auth.0, &pipeline_id, ProjectPermission::Read)
+        .await?;
     let rows = sqlx::query(
         "SELECT * FROM pipeline_workflow_settings WHERE pipeline_id = ?1 ORDER BY workflow",
     )
@@ -776,7 +754,7 @@ async fn check_identity(
         ))),
         Some(stored) if parse_kind(&stored) != kind => Err(invalid(format!(
             "{field} must be an {} identity",
-            kind_str(kind)
+            kind.as_str()
         ))),
         Some(_) => Ok(()),
     }
@@ -816,9 +794,7 @@ pub async fn update_pipeline_workflow_settings(
 ) -> ApiResult<PipelineWorkflowSettings> {
     let project_id = require_pipeline_project_permission(
         &state.db,
-        &auth.0.user_id,
-        &auth.0.role,
-        &auth.0.auth_source,
+        &auth.0,
         &pipeline_id,
         ProjectPermission::ManagePipelines,
     )
@@ -905,8 +881,6 @@ pub async fn update_pipeline_workflow_settings(
         .expect("just saved");
     Ok(Json(saved))
 }
-
-// ── Build binding ───────────────────────────────────────────────
 
 /// What a build of one workflow signs and publishes with, recorded in its
 /// snapshot when it is created.
@@ -1165,7 +1139,7 @@ pub(crate) async fn resolve_workflow_binding(
             return Err(format!(
                 "{scope} signs {platform} with '{}', which is an {} identity",
                 named.unwrap_or("the picked identity"),
-                kind_str(identity.kind)
+                identity.kind.as_str()
             ));
         }
         if kind == SigningIdentityKind::IosDistribution
@@ -1184,8 +1158,6 @@ pub(crate) async fn resolve_workflow_binding(
     }
     Ok(binding)
 }
-
-// ── Runner side ─────────────────────────────────────────────────
 
 async fn snapshot_identity(
     pool: &SqlitePool,
@@ -1398,7 +1370,7 @@ pub(crate) async fn pick_for_pipeline(
     .map_err(map_store_error("Failed to load the signing identity"))?
     .ok_or_else(|| invalid("The signing identity is not in this app's signing library"))?;
     if parse_kind(&row.get::<String, _>("kind")) != kind {
-        return Err(invalid(format!("Pick an {} identity here", kind_str(kind))));
+        return Err(invalid(format!("Pick an {} identity here", kind.as_str())));
     }
     let summary = parse_summary(&row.get::<String, _>("summary"));
     Ok(PickedIdentity {

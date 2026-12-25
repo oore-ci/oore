@@ -9,10 +9,6 @@ use sqlx::{Row, SqlitePool};
 /// Recent successful builds per pipeline that the median uses.
 const HISTORY: i64 = 20;
 
-fn median(mut values: Vec<i64>) -> Option<i64> {
-    crate::util::median_upper(&mut values)
-}
-
 async fn pipeline_median(
     pool: &SqlitePool,
     cache: &mut HashMap<String, Option<i64>>,
@@ -21,7 +17,7 @@ async fn pipeline_median(
     if let Some(known) = cache.get(pipeline_id) {
         return Ok(*known);
     }
-    let durations: Vec<i64> = sqlx::query_scalar(
+    let mut durations: Vec<i64> = sqlx::query_scalar(
         "SELECT finished_at - started_at FROM builds \
          WHERE pipeline_id = ?1 AND status = 'succeeded' \
            AND started_at IS NOT NULL AND finished_at IS NOT NULL \
@@ -31,7 +27,7 @@ async fn pipeline_median(
     .bind(HISTORY)
     .fetch_all(pool)
     .await?;
-    let value = median(durations);
+    let value = crate::util::median_upper(&mut durations);
     cache.insert(pipeline_id.to_string(), value);
     Ok(value)
 }

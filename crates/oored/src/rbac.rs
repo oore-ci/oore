@@ -1,7 +1,5 @@
-use crate::util::ApiFailure;
-use crate::util::forbidden;
+use crate::util::{ApiFailure, forbidden};
 use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
 
 use crate::session::{Ability, AbilityCheck, GateCheck, current_ability_check, record_gated};
 
@@ -74,17 +72,9 @@ impl ParsedPolicy {
     }
 }
 
-fn embedded_policy() -> anyhow::Result<&'static ParsedPolicy> {
-    static POLICY_CACHE: OnceLock<Result<ParsedPolicy, String>> = OnceLock::new();
-    POLICY_CACHE
-        .get_or_init(|| ParsedPolicy::parse(POLICY).map_err(|e| e.to_string()))
-        .as_ref()
-        .map_err(|e| anyhow::anyhow!("{e}"))
-}
-
 /// Static RBAC policy enforcer backed by `rbac_policy.csv`.
 pub struct CasbinEnforcer {
-    policy: &'static ParsedPolicy,
+    policy: ParsedPolicy,
 }
 
 impl CasbinEnforcer {
@@ -123,7 +113,7 @@ impl CasbinEnforcer {
 /// Initialise the RBAC enforcer from the embedded policy table.
 pub async fn init_enforcer() -> anyhow::Result<CasbinEnforcer> {
     Ok(CasbinEnforcer {
-        policy: embedded_policy()?,
+        policy: ParsedPolicy::parse(POLICY)?,
     })
 }
 

@@ -28,7 +28,7 @@ use sqlx::{FromRow, SqlitePool};
 use tracing::{error, info, warn};
 
 use crate::AppState;
-use crate::app_store_connect::{AppStoreConnect, AscError, AscListedVersion};
+use crate::app_store_connect::{AppStoreConnect, AscApi, AscError, AscListedVersion};
 use crate::app_store_publish;
 use crate::extractors::AuthUser;
 use crate::google_tokens;

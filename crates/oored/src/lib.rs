@@ -213,6 +213,14 @@ pub struct BootstrapFailureBudget {
 }
 
 impl BootstrapFailureBudget {
+    fn count(&self, active_token_hash: &str) -> u32 {
+        if self.active_token_hash.as_deref() == Some(active_token_hash) {
+            self.failures
+        } else {
+            0
+        }
+    }
+
     fn record_failure(&mut self, active_token_hash: &str) -> u32 {
         if self.active_token_hash.as_deref() != Some(active_token_hash) {
             self.active_token_hash = Some(active_token_hash.to_string());
@@ -240,6 +248,7 @@ impl BootstrapFailureBudget {
 /// 4. Path must be exactly `/auth/callback` (the single unified callback route).
 /// 5. Public callback origins must appear in `allowed_origins`.
 pub fn is_loopback_host(host: &str) -> bool {
+    let host = without_brackets(host);
     if host.eq_ignore_ascii_case("localhost") {
         return true;
     }
@@ -248,6 +257,13 @@ pub fn is_loopback_host(host: &str) -> bool {
         Ok(ip) => ip.is_loopback(),
         Err(_) => false,
     }
+}
+
+/// `Url::host_str` keeps the brackets around an IPv6 address.
+fn without_brackets(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host)
 }
 
 pub fn is_loopback_client(peer_addr: SocketAddr) -> bool {
@@ -407,6 +423,7 @@ pub fn effective_client_ip(peer_addr: SocketAddr, headers: &HeaderMap) -> IpAddr
 }
 
 fn is_local_network_host(host: &str) -> bool {
+    let host = without_brackets(host);
     if is_loopback_host(host) {
         return true;
     }
@@ -723,6 +740,7 @@ async fn commit_setup_oidc_owner(
 pub(crate) fn installed_runtime_metadata() -> HealthResponse {
     let install_root = std::env::var_os("OORE_INSTALL_ROOT")
         .map(PathBuf::from)
+        .or_else(oore_contract::install_root::install_root_for_current_executable)
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".oore")));
 
     let read_trimmed = |name: &str| -> Option<String> {
@@ -833,13 +851,13 @@ async fn verify_bootstrap_token(
         ));
     }
 
-    // Hash must match
-    let request_hash = hash_token(&req.token);
-    if request_hash != bt.hash {
-        let mut failures = state.bootstrap_failures.lock().await;
+    // Hash must match, and not after too many wrong tries.
+    let mut failures = state.bootstrap_failures.lock().await;
+    let locked = failures.count(&bt.hash) >= MAX_BOOTSTRAP_FAILURES;
+    if locked || hash_token(&req.token) != bt.hash {
         let attempts = failures.record_failure(&bt.hash);
         warn!(attempts, "invalid bootstrap token attempt");
-        if attempts > MAX_BOOTSTRAP_FAILURES {
+        if locked {
             return Err(api_err(
                 StatusCode::TOO_MANY_REQUESTS,
                 "too_many_attempts",
@@ -848,8 +866,8 @@ async fn verify_bootstrap_token(
         }
         return Err(unauthorized("invalid_token", "Bootstrap token is invalid"));
     }
-
-    state.bootstrap_failures.lock().await.clear();
+    failures.clear();
+    drop(failures);
 
     // Mark token as consumed
     let now = now_unix();
@@ -1207,13 +1225,8 @@ async fn setup_trusted_proxy_configure(
         ));
     }
 
-    let user_email_header = req
-        .user_email_header
-        .as_deref()
-        .and_then(crate::instance_settings::normalize_header_name)
-        .unwrap_or_else(|| {
-            crate::instance_settings::DEFAULT_TRUSTED_PROXY_EMAIL_HEADER.to_string()
-        });
+    let user_email_header =
+        crate::instance_settings::requested_email_header(req.user_email_header.as_deref())?;
     let setup_owner_email = normalize_optional_setup_owner_email(req.setup_owner_email)?;
     let trusted_proxy_cidrs =
         crate::instance_settings::normalize_requested_trusted_proxy_cidrs(req.trusted_proxy_cidrs)?;
@@ -1835,7 +1848,7 @@ pub async fn build_router_with_recovery(
             Ok(settings) => settings,
             Err(error) => {
                 warn!(error = %error, "failed to load external access network settings; falling back to defaults");
-                instance_settings::EffectiveExternalAccessNetworkSettings {
+                oore_contract::ExternalAccessNetworkSettings {
                     public_url: None,
                     artifact_delivery_url: None,
                     allowed_origins: instance_settings::default_allowed_origins(),

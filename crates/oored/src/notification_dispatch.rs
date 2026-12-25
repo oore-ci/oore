@@ -629,6 +629,11 @@ pub(crate) async fn notify_signing_expiry(
 ) -> anyhow::Result<Vec<String>> {
     let mut deliveries = Vec::new();
     for (expiry, band) in crate::signing_expiry::due_reminders(pool, now).await? {
+        // Marked and queued together, so a failure in between loses nothing.
+        let mut tx = pool.begin().await?;
+        if !crate::signing_expiry::mark_reminded(&mut tx, &expiry, band, now).await? {
+            continue;
+        }
         let notification = Notification {
             event_type: SIGNING_EXPIRING_EVENT.to_string(),
             category: SIGNING_CATEGORY.to_string(),
@@ -641,7 +646,9 @@ pub(crate) async fn notify_signing_expiry(
             email_recipients: Vec::new(),
             payload: signing_notification_payload(&expiry, band, now),
         };
-        deliveries.extend(enqueue(pool, &notification).await?);
+        let queued = enqueue_on(&mut tx, &notification).await?;
+        tx.commit().await?;
+        deliveries.extend(queued);
     }
     Ok(deliveries)
 }
@@ -748,18 +755,23 @@ fn signing_email_html(payload: &serde_json::Value, link: Option<&str>) -> (Strin
     (subject, html)
 }
 
+/// Finished builds whose result was not notified yet, longest waiting first.
+///
+/// The unary `+` keeps SQLite from using a status index: nearly every build is
+/// terminal, so that would read the whole history on every scan instead of
+/// `idx_builds_notification_due`.
+const DUE_BUILDS_SQL: &str = "SELECT id, status, notified_status, COALESCE(finished_at, updated_at) AS finished_at \
+     FROM builds WHERE notified_status IS NOT status \
+       AND +status IN ('succeeded', 'failed', 'canceled', 'timed_out', 'expired') \
+     ORDER BY updated_at LIMIT ?1";
+
 /// Record notifications for builds that finished since the last scan.
 /// Returns the deliveries to send.
 pub(crate) async fn notify_due_builds(pool: &SqlitePool) -> anyhow::Result<Vec<String>> {
-    let rows = sqlx::query(
-        "SELECT id, status, notified_status, COALESCE(finished_at, updated_at) AS finished_at \
-         FROM builds WHERE notified_status IS NOT status \
-           AND status IN ('succeeded', 'failed', 'canceled', 'timed_out', 'expired') \
-         ORDER BY updated_at LIMIT ?1",
-    )
-    .bind(BUILD_SCAN_BATCH_SIZE)
-    .fetch_all(pool)
-    .await?;
+    let rows = sqlx::query(DUE_BUILDS_SQL)
+        .bind(BUILD_SCAN_BATCH_SIZE)
+        .fetch_all(pool)
+        .await?;
 
     let mut deliveries = Vec::new();
     for row in rows {
@@ -1255,7 +1267,7 @@ fn runner_mattermost_payload(payload: &serde_json::Value) -> serde_json::Value {
 }
 
 fn runner_summary(payload: &serde_json::Value, bold: &str) -> String {
-    let runner_name = payload["runner"]["name"].as_str().unwrap_or("Unknown");
+    let runner_name = slack_escape(payload["runner"]["name"].as_str().unwrap_or("Unknown"));
     let from_status = payload["runner"]["from_status"]
         .as_str()
         .unwrap_or("unknown");
@@ -1925,15 +1937,7 @@ async fn slack_release_thread(
         None => None,
     };
     let ts = match ts {
-        Some(ts) => {
-            slack_api(
-                post.token,
-                "chat.postMessage",
-                &with_channel(thread_reply, serde_json::json!({ "thread_ts": ts })),
-            )
-            .await?;
-            ts
-        }
+        Some(ts) => ts,
         None => {
             let response = slack_api(
                 post.token,
@@ -1941,19 +1945,14 @@ async fn slack_release_thread(
                 &with_channel(message, serde_json::json!({})),
             )
             .await?;
-            let ts = response["ts"]
+            response["ts"]
                 .as_str()
                 .ok_or_else(|| anyhow::anyhow!("Slack returned no message timestamp"))?
-                .to_string();
-            slack_api(
-                post.token,
-                "chat.postMessage",
-                &with_channel(thread_reply, serde_json::json!({ "thread_ts": ts })),
-            )
-            .await?;
-            ts
+                .to_string()
         }
     };
+    // Saved before the reply: when that fails, the retry must find this
+    // message instead of posting another.
     let now = now_unix();
     sqlx::query(
         "INSERT INTO slack_release_messages \
@@ -1969,6 +1968,12 @@ async fn slack_release_thread(
     .bind(&ts)
     .bind(now)
     .execute(pool)
+    .await?;
+    slack_api(
+        post.token,
+        "chat.postMessage",
+        &with_channel(thread_reply, serde_json::json!({ "thread_ts": ts })),
+    )
     .await?;
     Ok(())
 }
@@ -2258,24 +2263,22 @@ async fn send_email_notification(
         .parse()
         .map_err(|e| anyhow::anyhow!("invalid from address '{}': {e}", config.from_address))?;
 
-    let creds = Credentials::new(config.username.clone(), config.password.clone());
-
-    let transport = match config.tls_mode {
-        SmtpTlsMode::Tls => AsyncSmtpTransport::<Tokio1Executor>::relay(&config.host)?
-            .port(config.port)
-            .credentials(creds)
-            .build(),
+    let mut builder = match config.tls_mode {
+        SmtpTlsMode::Tls => AsyncSmtpTransport::<Tokio1Executor>::relay(&config.host)?,
         SmtpTlsMode::StartTls => {
             AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&config.host)?
-                .port(config.port)
-                .credentials(creds)
-                .build()
         }
-        SmtpTlsMode::None => AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&config.host)
-            .port(config.port)
-            .credentials(creds)
-            .build(),
-    };
+        SmtpTlsMode::None => AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&config.host),
+    }
+    .port(config.port);
+    // With credentials, sending fails on a server that offers no sign-in.
+    if !config.username.is_empty() {
+        builder = builder.credentials(Credentials::new(
+            config.username.clone(),
+            config.password.clone(),
+        ));
+    }
+    let transport = builder.build();
 
     let send = async |recipient: &str| -> anyhow::Result<()> {
         let to: Mailbox = recipient
@@ -2599,6 +2602,12 @@ mod tests {
     }
 
     #[test]
+    fn a_runner_name_cannot_mention_anyone() {
+        let payload = serde_json::json!({ "runner": { "name": "<!channel>" } });
+        assert!(runner_summary(&payload, "*").contains("*&lt;!channel&gt;*"));
+    }
+
+    #[test]
     fn builds_mention_the_signed_in_email_or_the_git_username() {
         let actor = |actor: &str| Some(actor.to_string());
         assert_eq!(
@@ -2776,7 +2785,7 @@ mod tests {
                 "holder": "Release",
                 "band": "week",
                 "when": "expires in 6 days",
-                "path": "/projects/p1/pipelines/pl1/edit?signing=ios",
+                "path": "/apps/p1/pipelines/pl1",
             },
         });
         let mut notification = notification(None, None);
@@ -2785,7 +2794,7 @@ mod tests {
         let link = notification_link(Some("https://oore.example.com/"), &notification);
         assert_eq!(
             link.as_deref(),
-            Some("https://oore.example.com/projects/p1/pipelines/pl1/edit?signing=ios")
+            Some("https://oore.example.com/apps/p1/pipelines/pl1")
         );
 
         let slack = slack_message(SIGNING_CATEGORY, &payload, link.as_deref(), None);
@@ -2802,7 +2811,7 @@ mod tests {
             "Shop <iOS>: distribution certificate expires in 6 days (Release)"
         );
         assert!(html.contains("Shop &lt;iOS&gt;"));
-        assert!(html.contains("edit?signing=ios"));
+        assert!(html.contains("/apps/p1/pipelines/pl1"));
 
         let mattermost = signing_mattermost_payload(&payload, link.as_deref());
         assert!(
@@ -3410,5 +3419,90 @@ mod tests {
                 None
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn the_build_scan_reads_only_builds_that_are_due() {
+        let pool = channel_pool(&[], &[7u8; 32]).await;
+        let plan: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN QUERY PLAN {DUE_BUILDS_SQL}"
+        )))
+        .bind(BUILD_SCAN_BATCH_SIZE)
+        .fetch_all(&pool)
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.get("detail"))
+        .collect();
+        assert_eq!(
+            plan,
+            ["SCAN builds USING INDEX idx_builds_notification_due"],
+            "a sort or another index reads every finished build"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_backlog_of_finished_builds_is_notified_oldest_first_in_batches() {
+        let key = vec![7u8; 32];
+        let pool = channel_pool(&[("hook", "http://127.0.0.1:1/hook".to_string())], &key).await;
+        let statuses = ["succeeded", "failed", "canceled", "timed_out", "expired"];
+        let backlog = BUILD_SCAN_BATCH_SIZE + 5;
+        // Later build numbers waited longer. Every fifth build has no
+        // finished_at and still counts as finished.
+        for number in 1..=backlog {
+            sqlx::query(
+                "INSERT INTO builds (id, project_id, pipeline_id, build_number, status, trigger_type, \
+                     config_snapshot, queued_at, finished_at, created_at, updated_at, notified_status) \
+                 VALUES ('due' || ?1, 'p1', 'pl1', ?1, ?2, 'manual', '{}', 0, ?3, 0, ?4, ?5)",
+            )
+            .bind(number)
+            .bind(statuses[number as usize % statuses.len()])
+            .bind((number % 5 != 0).then_some(1000 - number))
+            .bind(1000 - number)
+            .bind((number % 2 == 0).then_some("running"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        // Older than the whole backlog, but not due: in flight or already told.
+        for (id, number, status, notified) in [
+            ("queued", 901, "queued", None),
+            ("running", 902, "running", Some("queued")),
+            ("told", 903, "failed", Some("failed")),
+        ] {
+            sqlx::query(
+                "INSERT INTO builds (id, project_id, pipeline_id, build_number, status, trigger_type, \
+                     config_snapshot, queued_at, created_at, updated_at, notified_status) \
+                 VALUES (?1, 'p1', 'pl1', ?2, ?3, 'manual', '{}', 0, 0, 1, ?4)",
+            )
+            .bind(id)
+            .bind(number)
+            .bind(status)
+            .bind(notified)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        let mut told = Vec::new();
+        for expected in [BUILD_SCAN_BATCH_SIZE, 5, 0] {
+            let deliveries = notify_due_builds(&pool).await.unwrap();
+            assert_eq!(deliveries.len() as i64, expected);
+            for id in deliveries {
+                let build: String = sqlx::query_scalar(
+                    "SELECT build_id FROM notification_deliveries WHERE id = ?1",
+                )
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                told.push(build);
+            }
+        }
+        let oldest_first: Vec<String> = (1..=backlog)
+            .rev()
+            .map(|number| format!("due{number}"))
+            .collect();
+        assert_eq!(told, oldest_first);
     }
 }

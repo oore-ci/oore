@@ -446,9 +446,7 @@ struct PipelineBuildConfig {
 
 impl PipelineBuildConfig {
     fn from_row(row: &sqlx::sqlite::SqliteRow) -> Self {
-        let execution_config_json: String = row
-            .try_get("execution_config")
-            .unwrap_or_else(|_| "{}".to_string());
+        let execution_config_json: String = row.get("execution_config");
         let concurrency_json: String = row.get("concurrency");
         let (timeout_minutes, approval_policy) = pipeline_gates(row);
         Self {
@@ -463,7 +461,6 @@ impl PipelineBuildConfig {
 }
 
 /// Create a config snapshot capturing pipeline config at build creation time.
-#[allow(clippy::too_many_arguments)]
 fn create_config_snapshot(
     pipeline_config_path: &str,
     ui_execution_config: &PipelineExecutionConfig,
@@ -559,17 +556,12 @@ fn parse_execution_config(raw: &str) -> PipelineExecutionConfig {
 
 /// Timeout and approval policy from a `pipelines` row.
 fn pipeline_gates(row: &sqlx::sqlite::SqliteRow) -> (u32, ApprovalPolicy) {
-    let timeout_minutes = row
-        .try_get::<i64, _>("timeout_minutes")
+    let timeout_minutes = u32::try_from(row.get::<i64, _>("timeout_minutes"))
         .ok()
-        .and_then(|minutes| u32::try_from(minutes).ok())
         .filter(|minutes| *minutes > 0)
         .unwrap_or(DEFAULT_BUILD_TIMEOUT_MINUTES);
-    let approval = row
-        .try_get::<String, _>("approval_policy")
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default();
+    let approval =
+        serde_json::from_str(&row.get::<String, _>("approval_policy")).unwrap_or_default();
     (timeout_minutes, approval)
 }
 
@@ -992,8 +984,9 @@ fn build_search_condition(query: &str, bind_values: &mut Vec<String>) -> String 
     format!("({})", clauses.join(" OR "))
 }
 
-/// Trigger kinds `GET /v1/builds?trigger=` accepts. `manual`, `api` and
-/// `schedule` are trigger types; the rest are webhook events.
+/// Trigger kinds `GET /v1/builds?trigger=` accepts. `manual` is a person,
+/// `api` a person's or service account's API token; the rest after `schedule`
+/// are webhook events.
 const TRIGGER_TYPE_FILTERS: &[&str] = &["manual", "api", "schedule"];
 const TRIGGER_EVENT_FILTERS: &[&str] = &["push", "pull_request", "tag_push"];
 
@@ -1161,9 +1154,27 @@ fn build_list_conditions(
             .partition(|value| TRIGGER_TYPE_FILTERS.contains(value));
         let mut clauses = Vec::new();
         if !types.is_empty() {
+            // Builds started with an API token are stored as `manual`, with the
+            // token beside them.
+            let by_token = types.contains(&"api");
+            let by_person = types.contains(&"manual");
+            let mut stored = types.clone();
+            stored.retain(|kind| *kind != "api");
+            if by_token && !by_person {
+                stored.push("manual");
+            }
+            let one_kind = match (by_person, by_token) {
+                (true, false) => {
+                    " AND (builds.trigger_type != 'manual' OR builds.trigger_token_id IS NULL)"
+                }
+                (false, true) => {
+                    " AND (builds.trigger_type != 'manual' OR builds.trigger_token_id IS NOT NULL)"
+                }
+                _ => "",
+            };
             clauses.push(format!(
-                "builds.trigger_type IN ({})",
-                placeholders(&types, &mut bind_values)
+                "(builds.trigger_type IN ({}){one_kind})",
+                placeholders(&stored, &mut bind_values)
             ));
         }
         if !events.is_empty() {
@@ -1574,7 +1585,10 @@ pub async fn create_build(
     let mut commit_sha = trim_opt(req.commit_sha);
     let trigger_ref = trim_opt(req.trigger_ref);
     let changelog = trim_opt(req.changelog);
-    if changelog.as_ref().is_some_and(|value| value.len() > 4_000) {
+    if changelog
+        .as_ref()
+        .is_some_and(|value| value.chars().count() > 4_000)
+    {
         return Err(invalid_input("Changelog must be 4,000 characters or fewer"));
     }
     let rehearsal = req.rehearsal.unwrap_or(false);
@@ -1745,10 +1759,6 @@ pub async fn create_build(
     let mut build = load_build_row(&pool, &build_id).await?;
     build.runner_policy_block_reason =
         runner_policy_block_reason_for_project(&pool, &project_id).await?;
-    if build.trigger_token_id.is_none() {
-        build.trigger_token_id = auth.0.token_id().map(str::to_owned);
-        build.trigger_token_name = auth.0.token_name().map(str::to_owned);
-    }
 
     let details = serde_json::json!({
         "project_id": project_id,
@@ -2063,9 +2073,11 @@ async fn wait_for_build_change(
             let Some(row) = load().await? else {
                 return Ok(());
             };
-            let status: String = row.get("status");
+            let now_status: String = row.get("status");
             let updated_at: i64 = row.get("updated_at");
-            if is_finished_status(&status) || updated_at > since {
+            // Times are whole seconds, so a second change in one second shows
+            // only in the status.
+            if now_status != status || updated_at > since {
                 return Ok(());
             }
         }
@@ -2227,6 +2239,11 @@ pub async fn cancel_build(
     )
     .await?;
 
+    let from_status: Option<String> = sqlx::query_scalar("SELECT status FROM builds WHERE id = ?1")
+        .bind(&build_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(map_store_error("Failed to fetch build"))?;
     let build = transition_build(
         pool,
         &build_id,
@@ -2238,7 +2255,7 @@ pub async fn cancel_build(
 
     let details = serde_json::json!({
         "canceled_by": auth.0.email,
-        "from_status": build.status,
+        "from_status": from_status,
     })
     .to_string();
     crate::store::audit_event(
@@ -2426,7 +2443,7 @@ async fn decide_build_approval(
     let reason = trim_opt(body.and_then(|Json(body)| body.reason));
     if reason
         .as_ref()
-        .is_some_and(|reason| reason.len() > MAX_APPROVAL_REASON_LENGTH)
+        .is_some_and(|reason| reason.chars().count() > MAX_APPROVAL_REASON_LENGTH)
     {
         return Err(invalid_input(&format!(
             "Reason must be {MAX_APPROVAL_REASON_LENGTH} characters or fewer"
@@ -2751,10 +2768,6 @@ pub(crate) async fn queue_rerun(
     let mut build = load_build_row(pool, &new_build_id).await?;
     build.runner_policy_block_reason =
         runner_policy_block_reason_for_project(pool, &project_id).await?;
-    if build.trigger_token_id.is_none() {
-        build.trigger_token_id = auth.0.token_id().map(str::to_owned);
-        build.trigger_token_name = auth.0.token_name().map(str::to_owned);
-    }
 
     let base_reason = match &retry_steps {
         Some(steps) => format!(
@@ -4076,6 +4089,20 @@ mod tests {
             assert_eq!(listed(&pool, &by(trigger), None).await, expected);
         }
 
+        // An API token started this one.
+        sqlx::query("UPDATE builds SET trigger_token_id = 't1' WHERE id = 'rerun'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        for (trigger, expected) in [
+            ("api", &["rerun"][..]),
+            ("manual", &["manual"]),
+            ("manual,api", &["manual", "rerun"]),
+            ("api,schedule", &["rerun", "nightly"]),
+        ] {
+            assert_eq!(listed(&pool, &by(trigger), None).await, expected);
+        }
+
         for (id, number, event) in [
             ("gl-push", 8, "Push Hook"),
             ("gl-mr", 9, "Merge Request Hook"),
@@ -4237,8 +4264,9 @@ mod tests {
             mcp_only: false,
         };
         assert_eq!(
-            crate::session::scope_request_grant(
+            crate::session::scope_request(
                 Some(Arc::new(grant)),
+                Arc::default(),
                 query_build_actors(&pool, &all, None)
             )
             .await

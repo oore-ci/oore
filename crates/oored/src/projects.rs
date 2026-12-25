@@ -1,5 +1,3 @@
-use crate::util::ApiFailure;
-use crate::util::{bad_request, conflict, forbidden, internal_err, not_found};
 use std::sync::Arc;
 
 use axum::Json;
@@ -11,7 +9,7 @@ use oore_contract::{
     UpdateProjectRequest,
 };
 use serde::Deserialize;
-use sqlx::{QueryBuilder, Row, Sqlite};
+use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool};
 use tracing::{info, warn};
 use uuid::Uuid;
 
@@ -20,13 +18,12 @@ use crate::extractors::AuthUser;
 use crate::integrations::local_git::{
     assert_git_repo, normalize_repo_path, resolve_default_branch,
 };
-use crate::project_rbac::{
-    EffectiveProjectRole, ProjectPermission, effective_member_role, resolve_effective_project_role,
-};
+use crate::project_rbac::{EffectiveProjectRole, ProjectPermission, effective_member_role};
 use crate::rbac::check_permission;
-use crate::util::{map_store_error, now_unix};
-
-use crate::util::ApiResult;
+use crate::util::{
+    ApiFailure, ApiResult, bad_request, conflict, forbidden, internal_err, map_store_error,
+    not_found, now_unix,
+};
 
 const PROJECT_SELECT: &str = "SELECT p.*, r.full_name AS repository_full_name, r.avatar_url AS repository_avatar_url, \
     i.provider AS repository_provider FROM projects p \
@@ -40,8 +37,6 @@ const PROJECT_SELECT_WITH_MEMBER_ROLE: &str = "SELECT p.*, r.full_name AS reposi
     LEFT JOIN integration_installations inst ON inst.id = r.installation_id \
     LEFT JOIN integrations i ON i.id = inst.integration_id \
     INNER JOIN project_members pm ON pm.project_id = p.id";
-
-// ── Row conversion ──────────────────────────────────────────────
 
 fn row_to_project(
     row: &sqlx::sqlite::SqliteRow,
@@ -201,6 +196,19 @@ async fn ensure_local_repository_for_project(
     Ok((repository_id, default_branch))
 }
 
+async fn require_local_mode(pool: &SqlitePool) -> Result<(), ApiFailure> {
+    let mode = crate::instance_settings::load_runtime_mode(pool)
+        .await
+        .map_err(map_store_error("Failed to determine runtime mode"))?;
+    if mode != RuntimeMode::Local {
+        return Err(forbidden(
+            "mode_restricted",
+            "Local repositories are only available in local mode",
+        ));
+    }
+    Ok(())
+}
+
 async fn require_repository_attachable(
     pool: &sqlx::SqlitePool,
     repository_id: &str,
@@ -217,22 +225,12 @@ async fn require_repository_attachable(
     .ok_or_else(|| bad_request("invalid_repository", "Repository not found"))?;
 
     let provider: String = repository.get("provider");
-    if provider == "local_git"
-        && crate::instance_settings::load_runtime_mode(pool)
-            .await
-            .map_err(map_store_error("Failed to determine runtime mode"))?
-            != RuntimeMode::Local
-    {
-        return Err(forbidden(
-            "mode_restricted",
-            "Local repositories are only available in local mode",
-        ));
+    if provider == "local_git" {
+        require_local_mode(pool).await?;
     }
 
     Ok(repository.get("full_name"))
 }
-
-// ── Query parameters ────────────────────────────────────────────
 
 #[derive(Debug, Deserialize)]
 pub struct ListProjectsQuery {
@@ -269,10 +267,10 @@ fn push_project_filters(
         query
             .push(if has_condition { " AND " } else { " WHERE " })
             .push("(p.name LIKE ")
-            .push_bind(format!("%{search}%"))
-            .push(" OR p.description LIKE ")
-            .push_bind(format!("%{search}%"))
-            .push(")");
+            .push_bind(crate::util::like_contains(search))
+            .push(" ESCAPE '\\' OR p.description LIKE ")
+            .push_bind(crate::util::like_contains(search))
+            .push(" ESCAPE '\\')");
         has_condition = true;
     }
 
@@ -298,21 +296,10 @@ fn project_order_clause(sort: Option<&str>, direction: Option<&str>) -> Result<S
             ));
         }
     };
-    let direction = match direction.unwrap_or("desc") {
-        "asc" => "ASC",
-        "desc" => "DESC",
-        _ => {
-            return Err(bad_request(
-                "invalid_input",
-                "direction must be asc or desc",
-            ));
-        }
-    };
+    let direction = crate::util::sort_direction(direction)?;
 
     Ok(format!("{column} {direction}, p.id {direction}"))
 }
-
-// ── Handlers ────────────────────────────────────────────────────
 
 /// A new project is on no token's app list, so a token with a list could not
 /// open what it creates.
@@ -348,27 +335,6 @@ pub async fn create_project(
 
     let pool = state.db.clone();
 
-    if req.repository_id.is_some() && req.local_repository_path.is_some() {
-        return Err(bad_request(
-            "invalid_input",
-            "Provide either repository_id or local_repository_path, not both",
-        ));
-    }
-
-    if req.local_repository_path.is_some() {
-        check_permission(&state.enforcer, &auth.0.role, "integrations", "write").await?;
-        if crate::instance_settings::load_runtime_mode(&pool)
-            .await
-            .map_err(map_store_error("Failed to determine runtime mode"))?
-            != RuntimeMode::Local
-        {
-            return Err(forbidden(
-                "mode_restricted",
-                "Local repositories are only available in local mode",
-            ));
-        }
-    }
-
     let (repository_id, inferred_default_branch) = match (
         req.repository_id.clone(),
         req.local_repository_path.as_deref(),
@@ -378,6 +344,8 @@ pub async fn create_project(
             (Some(repo_id), None)
         }
         (None, Some(local_repo_path)) => {
+            check_permission(&state.enforcer, &auth.0.role, "integrations", "write").await?;
+            require_local_mode(&pool).await?;
             let (repo_id, branch) =
                 ensure_local_repository_for_project(&pool, &auth.0.user_id, local_repo_path)
                     .await?;
@@ -390,8 +358,10 @@ pub async fn create_project(
             ));
         }
         (Some(_), Some(_)) => {
-            // Already validated above.
-            unreachable!("validated mutually exclusive repository inputs")
+            return Err(bad_request(
+                "invalid_input",
+                "Provide either repository_id or local_repository_path, not both",
+            ));
         }
     };
 
@@ -434,32 +404,7 @@ pub async fn create_project(
     )
     .await;
 
-    // Auto-add creator as project maintainer (only for non-admin/non-owner users
-    // who will need explicit membership; admins/owners bypass membership checks).
-    if auth.0.role != "owner" && auth.0.role != "admin" {
-        let member_id = Uuid::new_v4().to_string();
-        sqlx::query(
-            "INSERT INTO project_members (id, project_id, user_id, role, created_by, created_at, updated_at) \
-             VALUES (?1, ?2, ?3, 'maintainer', ?3, ?4, ?4)",
-        )
-        .bind(&member_id)
-        .bind(&project_id)
-        .bind(&auth.0.user_id)
-        .bind(now)
-        .execute(&pool)
-        .await
-        .map_err(map_store_error("Failed to add creator as project member"))?;
-    }
-
-    let effective = resolve_effective_project_role(
-        &pool,
-        &auth.0.user_id,
-        &auth.0.role,
-        &project_id,
-        &auth.0.auth_source,
-    )
-    .await?;
-    let current_user_role = project_role_for_response(&effective)?;
+    let current_user_role = ProjectRole::Maintainer;
 
     info!(project_id = %project_id, name = %name, "project created");
     // Read the repository's config files so pipelines can be added from them,
@@ -644,13 +589,13 @@ pub async fn get_project(
             .bind(&project_id)
             .fetch_one(&pool)
             .await
-            .unwrap_or(0);
+            .map_err(map_store_error("Failed to count the pipelines"))?;
 
     let build_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM builds WHERE project_id = ?1")
         .bind(&project_id)
         .fetch_one(&pool)
         .await
-        .unwrap_or(0);
+        .map_err(map_store_error("Failed to count the builds"))?;
 
     let setup = project_setup_progress(&pool, &project_id)
         .await
@@ -714,18 +659,8 @@ pub async fn update_project(
     .await?;
     let current_user_role = project_role_for_response(&effective)?;
 
-    // Verify project exists
-    let exists: bool = sqlx::query_scalar("SELECT COUNT(*) > 0 FROM projects WHERE id = ?1")
-        .bind(&project_id)
-        .fetch_one(&pool)
-        .await
-        .unwrap_or(false);
+    crate::project_rbac::require_project_exists(&pool, &project_id).await?;
 
-    if !exists {
-        return Err(not_found("not_found", "Project not found"));
-    }
-
-    // Validate name if provided
     if let Some(ref name) = req.name
         && name.trim().is_empty()
     {
@@ -761,7 +696,8 @@ pub async fn update_project(
     for (col, val) in updates {
         if let Some(val) = val {
             bind_values.push(val);
-            set_parts.push(format!("{col} = ?{}", bind_values.len()));
+            // An empty description or branch means none.
+            set_parts.push(format!("{col} = NULLIF(?{}, '')", bind_values.len()));
         }
     }
 
@@ -935,10 +871,18 @@ pub async fn update_project(
     .fetch_one(&pool)
     .await
     .map_err(map_store_error("Failed to reload project"))?;
+    let mut project = row_to_project(&row, current_user_role)?;
+    if let Err(e) = crate::personal::decorate_projects(
+        &pool,
+        &auth.0.user_id,
+        std::slice::from_mut(&mut project),
+    )
+    .await
+    {
+        warn!(error = %e, "failed to describe project");
+    }
 
-    Ok(Json(CreateProjectResponse {
-        project: row_to_project(&row, current_user_role)?,
-    }))
+    Ok(Json(CreateProjectResponse { project }))
 }
 
 /// `DELETE /v1/projects/{project_id}` — delete a project.
@@ -966,18 +910,8 @@ pub async fn delete_project(
         .await
         .map_err(map_store_error("Failed to delete project"))?;
 
-    // Verify project exists
-    let exists: bool = sqlx::query_scalar("SELECT COUNT(*) > 0 FROM projects WHERE id = ?1")
-        .bind(&project_id)
-        .fetch_one(&mut *tx)
-        .await
-        .unwrap_or(false);
+    crate::project_rbac::require_project_exists(&mut *tx, &project_id).await?;
 
-    if !exists {
-        return Err(not_found("not_found", "Project not found"));
-    }
-
-    // Check for non-terminal builds
     let active_builds: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM builds WHERE project_id = ?1 \
          AND status NOT IN ('succeeded', 'failed', 'canceled', 'timed_out', 'expired')",
@@ -985,7 +919,7 @@ pub async fn delete_project(
     .bind(&project_id)
     .fetch_one(&mut *tx)
     .await
-    .unwrap_or(0);
+    .map_err(map_store_error("Failed to delete project"))?;
 
     if active_builds > 0 {
         return Err(conflict(

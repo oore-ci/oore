@@ -517,6 +517,7 @@ async fn discover_github(
     )
     .await?;
     let tree_response = github_get(client, source, &token, ".oore", reference, false).await?;
+    let mut skipped_directories = false;
     let directory_paths = if tree_response.status() == StatusCode::NOT_FOUND {
         Vec::new()
     } else if tree_response.status().is_success() {
@@ -544,6 +545,7 @@ async fn discover_github(
             .map(|entry| entry.name.as_str())
             .collect::<Vec<_>>();
         directories.sort();
+        skipped_directories = directories.len() > MAX_CONFIG_SUBDIRECTORIES;
         for directory in directories.into_iter().take(MAX_CONFIG_SUBDIRECTORIES) {
             let path = format!(".oore/{directory}");
             let Ok(response) = github_get(client, source, &token, &path, reference, false).await
@@ -590,7 +592,7 @@ async fn discover_github(
         })?;
         workflows.push(preview(path, raw));
     }
-    Ok((workflows, truncated))
+    Ok((workflows, truncated || skipped_directories))
 }
 
 fn read_limited_stdout(
@@ -609,11 +611,13 @@ fn read_limited_stdout(
         .take((max_bytes + 1) as u64)
         .read_to_end(&mut output)?;
     let status = child.wait()?;
-    if !status.success() {
-        return Ok(None);
-    }
+    // Checked first: git is killed for writing more than was read, so its
+    // status would say the file is missing.
     if output.len() > max_bytes {
         return Err(std::io::Error::other("git output exceeded discovery limit"));
+    }
+    if !status.success() {
+        return Ok(None);
     }
     Ok(Some(output))
 }
@@ -769,9 +773,10 @@ pub(crate) async fn load_project_source(
     let repository_external_id: String = row.get("repository_external_id");
     let project_default: Option<String> = row.get("project_default_branch");
     let repository_default: Option<String> = row.get("repository_default_branch");
+    let set = |branch: &String| !branch.trim().is_empty();
     let default_reference = project_default
-        .or(repository_default)
-        .filter(|value| !value.trim().is_empty());
+        .filter(set)
+        .or(repository_default.filter(set));
     Ok(ProjectSource {
         repository_id: row.get("repository_id"),
         provider,
@@ -1355,7 +1360,16 @@ const PLATFORM_MARKERS: [(BuildPlatform, &[&str]); 3] = [
     ),
 ];
 
-/// Whether `path` exists at `reference`. A file too large to read exists.
+/// Whether a read failed on a file that is there: too large, or not text.
+fn file_is_unreadable((status, error): &ApiFailure) -> bool {
+    *status == StatusCode::PAYLOAD_TOO_LARGE
+        || matches!(
+            error.code.as_str(),
+            "source_response_too_large" | "invalid_workflow_encoding"
+        )
+}
+
+/// Whether `path` exists at `reference`, also when it cannot be read as text.
 async fn repository_file_exists(
     pool: &sqlx::SqlitePool,
     encryption_key: &[u8],
@@ -1365,7 +1379,7 @@ async fn repository_file_exists(
 ) -> Result<bool, ApiFailure> {
     match read_repository_file(pool, encryption_key, source, path, reference).await {
         Ok(found) => Ok(found.is_some()),
-        Err((StatusCode::PAYLOAD_TOO_LARGE, _)) => Ok(true),
+        Err(error) if file_is_unreadable(&error) => Ok(true),
         Err(error) => Err(error),
     }
 }
@@ -1412,9 +1426,12 @@ pub async fn detect_project_app(
 
     let pubspec = read_repository_file(&pool, key, &source, "pubspec.yaml", &reference)
         .await
-        .or_else(|(status, error)| match status {
-            StatusCode::PAYLOAD_TOO_LARGE => Ok(None),
-            _ => Err((status, error)),
+        .or_else(|error| {
+            if file_is_unreadable(&error) {
+                Ok(None)
+            } else {
+                Err(error)
+            }
         })?;
     let (app_name, flutter) = pubspec
         .as_deref()
@@ -1433,7 +1450,10 @@ pub async fn detect_project_app(
 
     let (workflows, _) = discover_at(&pool, key, &source, &reference, None)
         .await
-        .unwrap_or_default();
+        .unwrap_or_else(|(status, error)| {
+            tracing::warn!(%project_id, %status, error = %error.error, "app detection could not read the config files");
+            Default::default()
+        });
     let config_files = workflows
         .into_iter()
         .filter(|workflow| workflow.valid)
@@ -1451,7 +1471,25 @@ pub async fn detect_project_app(
 
 #[cfg(test)]
 mod file_tests {
-    use super::{git_tree_files, github_picture_url};
+    use std::process::Command;
+
+    use super::{git_tree_files, github_picture_url, read_limited_stdout};
+
+    #[test]
+    fn output_over_the_limit_is_an_error_and_not_a_missing_file() {
+        let shell = |script: &str| {
+            let mut command = Command::new("sh");
+            command.args(["-c", script]);
+            command
+        };
+        // Killed for writing on after the reader stopped.
+        assert!(read_limited_stdout(shell("yes"), 10).is_err());
+        assert_eq!(read_limited_stdout(shell("exit 1"), 10).unwrap(), None);
+        assert_eq!(
+            read_limited_stdout(shell("printf ok"), 10).unwrap(),
+            Some(b"ok".to_vec())
+        );
+    }
 
     #[test]
     fn a_git_tree_lists_files_and_not_submodules() {

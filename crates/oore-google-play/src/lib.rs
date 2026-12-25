@@ -526,10 +526,6 @@ impl<'a> PlayEdits<'a> {
         })
     }
 
-    pub fn edit_id(&self) -> &str {
-        &self.edit_id
-    }
-
     fn api(&self, path: &str) -> String {
         format!(
             "{}/{}/edits/{}{path}",
@@ -807,14 +803,7 @@ fn latest_crash_rate(response: &serde_json::Value, version_code: i64) -> Option<
         })
         .filter_map(|row| {
             let date: ReportingDate = serde_json::from_value(row["startTime"].clone()).ok()?;
-            let rate = row["metrics"]
-                .as_array()?
-                .iter()
-                .find(|metric| metric["metric"] == "userPerceivedCrashRate")?
-                .pointer("/decimalValue/value")?
-                .as_str()?
-                .parse::<f64>()
-                .ok()?;
+            let rate = metric_value(row, "userPerceivedCrashRate")?;
             Some(((date.year, date.month, date.day), rate))
         })
         .max_by_key(|(date, _)| *date)
