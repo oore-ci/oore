@@ -83,6 +83,7 @@ pub mod store_connections;
 pub mod store_readiness;
 pub mod store_sync;
 pub mod store_vitals;
+pub mod submission_schedule;
 pub mod test_results;
 pub mod testers;
 pub mod testflight_usage;
@@ -1942,6 +1943,7 @@ pub async fn build_router_with_recovery(
         integrations::gitlab::start_credential_health_monitor(shared_state.clone());
         app_store_publish::start_release_monitor(shared_state.clone());
         background::start_release_rollout_monitor(shared_state.clone());
+        submission_schedule::start_submission_monitor(shared_state.clone());
         store_vitals::start_store_vitals_monitor(shared_state.clone());
         version_use::start_version_use_monitor(shared_state.clone());
         store_sync::start_store_sync(shared_state.clone());
@@ -2614,6 +2616,15 @@ pub async fn build_router_with_recovery(
         .route(
             "/v1/releases/{release_id}/{action}",
             post(releases::release_action).layer(idem()),
+        )
+        .route(
+            "/v1/releases/{release_id}/submission-schedule",
+            axum::routing::put(submission_schedule::schedule_submission)
+                .delete(submission_schedule::cancel_submission),
+        )
+        .route(
+            "/v1/release-calendar",
+            get(submission_schedule::get_release_calendar),
         )
         .route("/v1/release-events", get(releases::list_release_activity))
         .route(

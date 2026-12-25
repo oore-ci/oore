@@ -45,8 +45,8 @@ use crate::project_rbac::{
 };
 use crate::releases::{
     MAX_REASON_LEN, NewRelease, PromotionRefused, PromotionTarget, RELEASE_SELECT, ReleaseActor,
-    ReleaseDeps, ReleaseError, allowed_actions, clean_reason, finish_create, insert_release,
-    project_role, row_to_release, user_actor,
+    ReleaseDeps, ReleaseError, clean_reason, finish_create, insert_release, project_role,
+    row_to_release, set_allowed_actions, user_actor,
 };
 use crate::session::AuthSource;
 use crate::util::{
@@ -979,7 +979,7 @@ pub(crate) async fn list_environments(
         .await?;
         if let Some(latest) = latest {
             let mut release = row_to_release(&latest)?;
-            release.allowed_actions = allowed_actions(role, &release);
+            set_allowed_actions(role, &mut release);
             environment.latest_release = Some(release);
         }
         environments.push(environment);

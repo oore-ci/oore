@@ -23,8 +23,8 @@ use tracing::{error, info, warn};
 
 use crate::AppState;
 use crate::app_store_connect::{
-    AppStoreConnect, AscApi, AscBetaDetail, AscError, BuildProcessing, phased_release_fraction,
-    version_is_editable,
+    AppStoreConnect, AscApi, AscBetaDetail, AscError, BuildProcessing,
+    CANCELED_PREVIOUS_SUBMISSION, phased_release_fraction, version_is_editable,
 };
 use crate::apple_api::AppleApiCredentials;
 use crate::crypto;
@@ -32,7 +32,7 @@ use crate::extractors::AuthUser;
 use crate::project_rbac::{ProjectPermission, require_pipeline_project_permission};
 use crate::releases::{
     self, BoxFuture, NewRelease, Promoted, PromotionRefused, PromotionTarget, ReleaseActor,
-    ReleaseChange, ReleaseDeps, ReleaseError, ReleaseStoreClient, StoreChange,
+    ReleaseChange, ReleaseDeps, ReleaseError, ReleaseStoreClient, StoreChange, StoreSubmission,
 };
 use crate::signing_identities::JobAppStore;
 use crate::store_readiness;
@@ -913,6 +913,33 @@ pub(crate) fn review_outcome(version_state: &str, version: &str) -> Option<(Rele
     }
 }
 
+/// What an App Store version's state says about submitting `build_id`.
+fn submission_from(state: &str, build_id: Option<&str>, attached: Option<&str>) -> StoreSubmission {
+    if build_id.is_some() && attached != build_id {
+        return StoreSubmission::Unavailable(
+            "Another build, or none, is attached to this version in App Store Connect now".into(),
+        );
+    }
+    match state {
+        "READY_FOR_REVIEW" => StoreSubmission::Ready,
+        _ if version_is_editable(state) => StoreSubmission::Ready,
+        "WAITING_FOR_REVIEW"
+        | "IN_REVIEW"
+        | "WAITING_FOR_EXPORT_COMPLIANCE"
+        | "ACCEPTED"
+        | "PENDING_DEVELOPER_RELEASE"
+        | "PENDING_APPLE_RELEASE"
+        | "PROCESSING_FOR_DISTRIBUTION"
+        | "PROCESSING_FOR_APP_STORE"
+        | "READY_FOR_SALE"
+        | "READY_FOR_DISTRIBUTION"
+        | "PREORDER_READY_FOR_SALE" => StoreSubmission::Submitted,
+        _ => {
+            StoreSubmission::Unavailable(format!("App Store Connect shows the version as {state}"))
+        }
+    }
+}
+
 /// Release state implied by a live version's phased release.
 fn live_outcome(phased_state: Option<&str>, day: Option<i64>) -> (ReleaseState, f64, &'static str) {
     match phased_state {
@@ -1022,6 +1049,9 @@ struct LinkRow {
     failing_since: Option<i64>,
     /// NULL until the first poll with the v0.1.51 state mapping.
     remapped_at: Option<i64>,
+    /// Someone chose when to submit this release, so the monitor no longer
+    /// submits it on its own, even after that schedule failed or was canceled.
+    submission_scheduled: bool,
 }
 
 /// What one monitor pass decided for a release.
@@ -1167,6 +1197,7 @@ async fn advance(asc: &AppStoreConnect<'_>, link: &LinkRow) -> Result<Step, AscE
             // Oore submits the version itself: a version still waiting for a
             // submission means the last one did not go through.
             if config.submit_for_review
+                && !link.submission_scheduled
                 && matches!(
                     version_state.as_str(),
                     "PREPARE_FOR_SUBMISSION" | "READY_FOR_REVIEW"
@@ -1719,7 +1750,9 @@ async fn due_links(pool: &SqlitePool) -> sqlx::Result<Vec<LinkRow>> {
     sqlx::query_as::<_, LinkRow>(
         "SELECT l.release_id, l.pipeline_id, l.bundle_id, l.version, l.build_number, l.config,
                 l.stage, l.asc_app_id, l.asc_build_id, l.asc_version_id, l.created_at,
-                r.state AS release_state, r.rollout_fraction, l.failing_since, l.remapped_at
+                r.state AS release_state, r.rollout_fraction, l.failing_since, l.remapped_at,
+                EXISTS (SELECT 1 FROM submission_schedules s WHERE s.release_id = l.release_id)
+                    AS submission_scheduled
          FROM app_store_release_links l
          JOIN releases r ON r.id = l.release_id
          WHERE l.stage <> 'done'
@@ -1894,8 +1927,19 @@ impl AppStoreReleaseClient {
             match action {
                 releases::StoreAction::ReleaseNow => asc.release_version(&version_id).await,
                 releases::StoreAction::Resubmit => {
-                    asc.submit_for_review(&app_id, &version_id, config.cancel_previous_submission)
+                    let cancel_previous = config.cancel_previous_submission;
+                    match asc
+                        .submit_for_review(&app_id, &version_id, cancel_previous)
                         .await
+                    {
+                        // The other submission is out of the way; nothing
+                        // was submitted yet.
+                        Err(error) if error.0 == CANCELED_PREVIOUS_SUBMISSION => {
+                            asc.submit_for_review(&app_id, &version_id, cancel_previous)
+                                .await
+                        }
+                        result => result,
+                    }
                 }
                 releases::StoreAction::PullFromReview => {
                     asc.cancel_review(&app_id, &version_id).await
@@ -1919,6 +1963,30 @@ impl AppStoreReleaseClient {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    /// Where Apple has the release's version, and that the release's build is
+    /// still the one attached to it.
+    async fn submission(&self, release: &Release) -> anyhow::Result<StoreSubmission> {
+        let link: Option<(String, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT pipeline_id, asc_build_id, asc_version_id FROM app_store_release_links
+             WHERE release_id = ?1",
+        )
+        .bind(&release.id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some((pipeline_id, build_id, Some(version_id))) = link else {
+            anyhow::bail!("This release has no App Store version yet");
+        };
+        let creds = self.credentials_for(&pipeline_id, "pipeline").await?;
+        let asc = AppStoreConnect::new(&self.client, &creds);
+        let attached = asc.version_build_id(&version_id).await?;
+        let state = asc.version_state(&version_id).await?;
+        Ok(submission_from(
+            &state,
+            build_id.as_deref(),
+            attached.as_deref(),
+        ))
     }
 
     async fn apply_change(&self, release: &Release, change: StoreChange) -> anyhow::Result<()> {
@@ -2360,6 +2428,17 @@ impl ReleaseStoreClient for StoreRouter {
         }
     }
 
+    fn submission<'a>(
+        &'a self,
+        release: &'a Release,
+    ) -> BoxFuture<'a, anyhow::Result<StoreSubmission>> {
+        if release.store == ReleaseStore::AppStore {
+            Box::pin(self.app_store.submission(release))
+        } else {
+            self.other.submission(release)
+        }
+    }
+
     fn crash_rate<'a>(
         &'a self,
         release: &'a Release,
@@ -2495,6 +2574,7 @@ mod tests {
                 rollout_fraction: fraction,
                 failing_since: None,
                 remapped_at: Some(0),
+                submission_scheduled: false,
             };
             (release, link)
         }
@@ -2761,6 +2841,24 @@ mod tests {
         .unwrap();
         assert_eq!(notes, 1);
         assert!(ctx.store.changes.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_version_is_submitted_only_with_its_own_build_and_from_a_known_state() {
+        let from = |state| submission_from(state, Some("b1"), Some("b1"));
+        for state in ["PREPARE_FOR_SUBMISSION", "READY_FOR_REVIEW", "REJECTED"] {
+            assert_eq!(from(state), StoreSubmission::Ready, "{state}");
+        }
+        for state in ["WAITING_FOR_REVIEW", "IN_REVIEW", "READY_FOR_SALE"] {
+            assert_eq!(from(state), StoreSubmission::Submitted, "{state}");
+        }
+        assert_matches!(from("SOMETHING_NEW"), StoreSubmission::Unavailable(_));
+        for attached in [None, Some("b2")] {
+            assert_matches!(
+                submission_from("PREPARE_FOR_SUBMISSION", Some("b1"), attached),
+                StoreSubmission::Unavailable(_)
+            );
+        }
     }
 
     #[tokio::test]

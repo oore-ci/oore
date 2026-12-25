@@ -37,6 +37,8 @@ impl std::fmt::Display for AscError {
     }
 }
 
+impl std::error::Error for AscError {}
+
 pub(crate) type AscResult<T> = Result<T, AscError>;
 
 #[derive(Debug, Deserialize)]
@@ -156,6 +158,11 @@ fn has_other_items(items: &Value, version_id: Option<&str>) -> bool {
         .iter()
         .any(|item| item.is_none() || item.as_deref() != version_id)
 }
+
+/// What `submit_for_review` fails with after it canceled another submission
+/// and before it submitted this version.
+pub(crate) const CANCELED_PREVIOUS_SUBMISSION: &str =
+    "Canceled the previous review submission in App Store Connect; submitting this version next";
 
 /// Review submissions Oore adds its version to: the open draft, or a rejected
 /// one that is submitted again.
@@ -1265,9 +1272,7 @@ impl AscApi for AppStoreConnect<'_> {
                 json!({ "canceled": true }),
             )
             .await?;
-            return Err(AscError::new(
-                "Canceled the previous review submission in App Store Connect; submitting this version next",
-            ));
+            return Err(AscError::new(CANCELED_PREVIOUS_SUBMISSION));
         }
         if item_versions.is_empty() {
             self.post(
