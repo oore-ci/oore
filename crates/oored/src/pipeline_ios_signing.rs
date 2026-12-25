@@ -1580,8 +1580,18 @@ async fn sync_ios_signing_assets(
         && let Some((p12_base64, password)) =
             stored.p12_base64.as_deref().zip(stored.password.as_deref())
     {
-        persist_reexported_ios_certificate(pool, encryption_key, settings, p12_base64, password)
-            .await?;
+        persist_reexported_ios_certificate(
+            pool,
+            encryption_key,
+            settings,
+            p12_base64,
+            password,
+            stored
+                .metadata
+                .as_ref()
+                .and_then(|metadata| metadata.fingerprint.as_deref()),
+        )
+        .await?;
     }
 
     persist_generated_ios_profiles(
@@ -1611,6 +1621,7 @@ async fn persist_reexported_ios_certificate(
     settings: &IosSigningSettingsRow,
     p12_base64: &str,
     password: &str,
+    fingerprint: Option<&str>,
 ) -> Result<(), ApiFailure> {
     let p12_encrypted = encrypt_secret(
         p12_base64,
@@ -1622,9 +1633,6 @@ async fn persist_reexported_ios_certificate(
         encryption_key,
         "Failed to persist iOS certificate material",
     )?;
-    let fingerprint = decode_b64(p12_base64)
-        .ok()
-        .map(|bytes| hex::encode(Sha256::digest(bytes)));
     sqlx::query(
         "UPDATE pipeline_ios_signing_settings
          SET p12_encrypted = ?1, p12_password_encrypted = ?2, p12_fingerprint = ?3, updated_at = ?4

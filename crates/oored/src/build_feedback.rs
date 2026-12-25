@@ -140,13 +140,7 @@ async fn authorize_build(
         &auth.0.auth_source,
     )
     .await?;
-    require_project_permission(&effective, permission).map_err(|(status, body)| {
-        if status == StatusCode::NOT_FOUND {
-            not_found("not_found", "Build not found")
-        } else {
-            (status, body)
-        }
-    })?;
+    require_project_permission(&effective, permission).map_err(crate::project_rbac::hide_build)?;
     Ok(project_id)
 }
 

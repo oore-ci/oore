@@ -317,7 +317,8 @@ async fn build_response(
     // A workflow can sign with an App Store identity from the app's library
     // even when the pipeline's own iOS signing is ad hoc.
     let app_store_export = signing.as_ref().is_some_and(|row| {
-        IosExportMethod::from_stored(&row.export_method) == IosExportMethod::AppStore
+        row.enabled != 0
+            && IosExportMethod::from_stored(&row.export_method) == IosExportMethod::AppStore
     }) || app_has_app_store_identity(pool, pipeline_id).await?;
     Ok(PipelineAppStorePublishResponse {
         pipeline_id: pipeline_id.to_string(),
@@ -437,7 +438,7 @@ pub async fn update_pipeline_app_store_publish(
     .bind(now)
     .execute(&state.db)
     .await
-    .map_err(map_store_error("Failed to load App Store publish settings"))?;
+    .map_err(map_store_error("Failed to save App Store publish settings"))?;
 
     let details = serde_json::json!({
         "pipeline_id": &pipeline_id,
@@ -1360,10 +1361,11 @@ async fn distribute_app_store(
     }
     // The listing from the repository; a refused field must not stop the
     // submission, so it becomes a warning like the notes.
+    let mut listing_warning = None;
     for listing in &config.listing {
         if let Err(error) = asc.set_version_listing(&version_id, listing).await {
             warn!(%error, locale = %listing.locale, "failed to set the App Store listing");
-            notes_warning = Some(error.0);
+            listing_warning = Some(error.0);
         }
     }
     if config.phased_release {
@@ -1380,7 +1382,10 @@ async fn distribute_app_store(
         config.earliest_release_date.as_deref(),
     )
     .await?;
-    let suffix = notes_warning.map_or_default(|warning| format!(" (notes not set: {warning})"));
+    let suffix = [("notes", notes_warning), ("store listing", listing_warning)]
+        .into_iter()
+        .filter_map(|(what, warning)| Some(format!(" ({what} not set: {})", warning?)))
+        .collect::<String>();
 
     step.stage = Some(Stage::Review);
     step.next_poll_in = POLL_REVIEW_SECS;
@@ -1723,13 +1728,15 @@ pub(crate) async fn upload_credentials(
     }
 }
 
+const NO_API_KEY: &str = "pipeline has no App Store Connect API key";
+
 pub(crate) async fn load_credentials(
     state: &AppState,
     pipeline_id: &str,
 ) -> anyhow::Result<AppleApiCredentials> {
     upload_credentials(&state.db, &state.encryption_key, pipeline_id)
         .await?
-        .ok_or_else(|| anyhow::anyhow!("pipeline has no App Store Connect API key"))
+        .ok_or_else(|| anyhow::anyhow!(NO_API_KEY))
 }
 
 async fn due_links(pool: &SqlitePool) -> sqlx::Result<Vec<LinkRow>> {
@@ -1768,15 +1775,15 @@ pub(crate) async fn poll_releases(state: &AppState, client: &reqwest::Client) {
     };
     let deps = ReleaseDeps::from(state);
     for link in links {
-        let creds = match load_credentials(state, &link.pipeline_id).await {
+        let creds = upload_credentials(&state.db, &state.encryption_key, &link.pipeline_id)
+            .await
+            // The daemon could not read its own settings; the next pass may.
+            .map_err(|error| AscError::new(error.to_string()))
+            .and_then(|creds| creds.ok_or_else(|| AscError::refused(NO_API_KEY)));
+        let creds = match creds {
             Ok(creds) => creds,
             Err(error) => {
-                record_poll_error(
-                    deps,
-                    &link.release_id,
-                    &AscError::refused(error.to_string()),
-                )
-                .await;
+                record_poll_error(deps, &link.release_id, &error).await;
                 continue;
             }
         };

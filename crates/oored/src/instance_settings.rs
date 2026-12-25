@@ -174,6 +174,19 @@ pub(crate) fn normalize_header_name(raw: &str) -> Option<String> {
         .map(|header| header.as_str().to_string())
 }
 
+/// The email header someone asked for, or the default when they left it empty.
+pub(crate) fn requested_email_header(raw: Option<&str>) -> Result<String, ApiFailure> {
+    match raw.map(str::trim) {
+        None | Some("") => Ok(DEFAULT_TRUSTED_PROXY_EMAIL_HEADER.to_string()),
+        Some(name) => normalize_header_name(name).ok_or_else(|| {
+            bad_request(
+                "invalid_input",
+                format!("user_email_header '{name}' is not a valid HTTP header name"),
+            )
+        }),
+    }
+}
+
 pub(crate) fn normalize_email_value(raw: &str) -> Option<String> {
     let trimmed = raw.trim().to_lowercase();
     (!trimmed.is_empty() && trimmed.len() <= 256 && trimmed.contains('@')).then_some(trimmed)
@@ -1102,11 +1115,7 @@ pub async fn update_external_access_trusted_proxy_settings(
     .await
     .map_err(map_store_error("Failed to load existing trusted proxy settings"))?;
 
-    let user_email_header = req
-        .user_email_header
-        .as_deref()
-        .and_then(normalize_header_name)
-        .unwrap_or_else(|| DEFAULT_TRUSTED_PROXY_EMAIL_HEADER.to_string());
+    let user_email_header = requested_email_header(req.user_email_header.as_deref())?;
     let trusted_proxy_cidrs = normalize_requested_trusted_proxy_cidrs(req.trusted_proxy_cidrs)?;
     let trusted_proxy_cidrs_json = serde_json::to_string(&trusted_proxy_cidrs)
         .map_err(map_store_error("Failed to persist trusted proxy CIDRs"))?;
@@ -1295,15 +1304,13 @@ pub async fn update_external_access_network_settings(
     )
     .await;
 
-    Ok(Json(network_settings_response(
-        EffectiveExternalAccessNetworkSettings {
-            public_url,
-            artifact_delivery_url,
-            allowed_origins,
-            source: ExternalAccessNetworkSource::Database,
-            updated_at: Some(now),
-        },
-    )))
+    // Read back, since an empty delivery URL falls back to the environment's.
+    let saved = load_effective_external_access_network_settings(&state.db)
+        .await
+        .map_err(map_store_error(
+            "Failed to load External Access network settings",
+        ))?;
+    Ok(Json(network_settings_response(saved)))
 }
 
 pub async fn get_external_access_preflight(
@@ -1600,6 +1607,11 @@ pub async fn update_instance_preferences(
     // updating unrelated preferences must not rewrite it through a global path.
     let active_source = crypto::KeySource::LegacyFile;
 
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(map_store_error("Failed to update instance preferences"))?;
     let persistence_result = sqlx::query(
         "INSERT INTO instance_preferences (id, key_storage_mode, runtime_mode, remote_auth_mode, direct_macos_runner_paused, updated_by, created_at, updated_at)
          VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?6)
@@ -1626,7 +1638,7 @@ pub async fn update_instance_preferences(
     .bind(existing.runtime_mode.to_string())
     .bind(existing.remote_auth_mode.to_string())
     .bind(existing.direct_macos_runner_paused)
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await
     .map_err(map_store_error("Failed to update instance preferences"))?;
     if persistence_result.rows_affected() != 1 {
@@ -1635,6 +1647,20 @@ pub async fn update_instance_preferences(
             "Instance preferences changed while you were saving. Review the current settings and try again.",
         ));
     }
+    // With the new mode or not at all, so no old sign-in outlives the change.
+    let revoked_sessions = if auth_policy_changed {
+        crate::session::revoke_all_sessions(&mut *tx)
+            .await
+            .map_err(log_internal_err(
+                "session_error",
+                "Failed to revoke sessions after auth policy change",
+            ))?
+    } else {
+        0
+    };
+    tx.commit()
+        .await
+        .map_err(map_store_error("Failed to update instance preferences"))?;
 
     if let Some(enabled) = req.mcp_enabled.filter(|_| mcp_enabled_changed) {
         sqlx::query("UPDATE instance_preferences SET mcp_enabled = ?1 WHERE id = 1")
@@ -1699,16 +1725,6 @@ pub async fn update_instance_preferences(
 
     if auth_policy_changed {
         state.recovery_capabilities.clear().await;
-        let revoked_sessions =
-            state
-                .sessions
-                .revoke_all_sessions()
-                .await
-                .map_err(log_internal_err(
-                    "session_error",
-                    "Failed to revoke sessions after auth policy change",
-                ))?;
-
         let change_details = serde_json::json!({
             "from_mode": existing.runtime_mode.to_string(),
             "to_mode": runtime_mode.to_string(),
@@ -1770,4 +1786,27 @@ pub async fn update_instance_preferences(
     }
 
     Ok(Json(preferences_response(persisted)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_bad_email_header_is_refused_not_replaced() {
+        assert_eq!(
+            requested_email_header(Some(" X-User-Email ")).unwrap(),
+            "x-user-email"
+        );
+        for empty in [None, Some(" ")] {
+            assert_eq!(
+                requested_email_header(empty).unwrap(),
+                DEFAULT_TRUSTED_PROXY_EMAIL_HEADER
+            );
+        }
+        assert_eq!(
+            requested_email_header(Some("X User Email")).unwrap_err().0,
+            StatusCode::BAD_REQUEST
+        );
+    }
 }

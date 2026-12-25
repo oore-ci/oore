@@ -137,6 +137,7 @@ pub async fn set_release_freeze(
         Some(project_id) => {
             let role = project_role(&state, &auth, project_id).await?;
             require_project_permission(&role, ProjectPermission::ManageReleases)?;
+            crate::environments::require_project_exists(&state, project_id).await?;
         }
         None if !is_instance_admin(&auth) => {
             return Err(forbidden(

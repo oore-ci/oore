@@ -447,7 +447,9 @@ async fn probe_and_update_personal_token(
     token: &str,
     known_expiry: Option<i64>,
     now: i64,
-    always_update_expiry: bool,
+    // The encrypted token a health check read, whose result must not land on
+    // a token saved since.
+    tested: Option<&str>,
 ) -> anyhow::Result<(&'static str, Option<i64>)> {
     let (status, expires_at, should_update) = match probe_personal_token(host_url, token).await {
         Ok(metadata) => {
@@ -461,22 +463,27 @@ async fn probe_and_update_personal_token(
         Err(GitLabPersonalTokenProbeError::Rejected) => (
             authenticated_rejection_reason(known_expiry, now),
             known_expiry,
-            always_update_expiry,
+            tested.is_some(),
         ),
         Err(GitLabPersonalTokenProbeError::Unavailable) => {
-            ("unknown", known_expiry, always_update_expiry)
+            ("unknown", known_expiry, tested.is_some())
         }
     };
     if should_update {
-        sqlx::query(
+        let updated = sqlx::query(
             "UPDATE integration_credentials SET expires_at = ?1, updated_at = ?2 \
-             WHERE integration_id = ?3 AND credential_type = 'access_token'",
+             WHERE integration_id = ?3 AND credential_type = 'access_token' \
+               AND (?4 IS NULL OR encrypted_value = ?4)",
         )
         .bind(expires_at)
         .bind(now)
         .bind(integration_id)
+        .bind(tested)
         .execute(pool)
         .await?;
+        if tested.is_some() && updated.rows_affected() == 0 {
+            return Ok((status, expires_at));
+        }
     }
     record_credential_health(pool, integration_id, "personal_token", status).await?;
     Ok((status, expires_at))
@@ -604,7 +611,7 @@ async fn check_credentials_once(state: &AppState) -> anyhow::Result<()> {
             &token,
             known_expiry,
             now_unix(),
-            true,
+            Some(&encrypted),
         )
         .await?;
     }
@@ -1401,6 +1408,10 @@ pub async fn gitlab_start(
         "active"
     };
 
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(map_store_error("Failed to create integration"))?;
     sqlx::query(
         "INSERT INTO integrations (id, provider, host_url, auth_mode, status, display_name, created_by, created_at, updated_at) \
          VALUES (?1, 'gitlab', ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
@@ -1412,7 +1423,7 @@ pub async fn gitlab_start(
     .bind(&full_display_name)
     .bind(&auth.0.user_id)
     .bind(now)
-    .execute(pool)
+    .execute(&mut *tx)
     .await
     .map_err(map_store_error("Failed to create integration"))?;
 
@@ -1423,23 +1434,16 @@ pub async fn gitlab_start(
                 &state.encryption_key,
                 "Failed to encrypt credentials",
             )?;
-            upsert_credential(pool, &integration_id, "access_token", &encrypted, None, now)
-                .await
-                .map_err(map_store_error("Failed to store credentials"))?;
-            if let Err(error) = probe_and_update_personal_token(
-                pool,
+            upsert_credential(
+                &mut *tx,
                 &integration_id,
-                &host_url,
-                access_token,
+                "access_token",
+                &encrypted,
                 None,
                 now,
-                false,
             )
             .await
-            {
-                error!(%error, "failed to record initial GitLab credential health");
-            }
-
+            .map_err(map_store_error("Failed to store credentials"))?;
             let inst_id = Uuid::new_v4().to_string();
             sqlx::query(
                 "INSERT INTO integration_installations (id, integration_id, external_id, account_name, account_type, created_at, updated_at) \
@@ -1450,9 +1454,27 @@ pub async fn gitlab_start(
             .bind(&username)
             .bind(&username)
             .bind(now)
-            .execute(pool)
+            .execute(&mut *tx)
             .await
             .map_err(map_store_error("Failed to create installation"))?;
+
+            tx.commit()
+                .await
+                .map_err(map_store_error("Failed to create integration"))?;
+
+            if let Err(error) = probe_and_update_personal_token(
+                pool,
+                &integration_id,
+                &host_url,
+                access_token,
+                None,
+                now,
+                None,
+            )
+            .await
+            {
+                error!(%error, "failed to record initial GitLab credential health");
+            }
 
             if let Err(e) = sync_gitlab_projects(
                 client,
@@ -1484,10 +1506,13 @@ pub async fn gitlab_start(
                     &state.encryption_key,
                     "Failed to encrypt credentials",
                 )?;
-                upsert_credential(pool, &integration_id, cred_type, &encrypted, None, now)
+                upsert_credential(&mut *tx, &integration_id, cred_type, &encrypted, None, now)
                     .await
                     .map_err(map_store_error("Failed to store credentials"))?;
             }
+            tx.commit()
+                .await
+                .map_err(map_store_error("Failed to create integration"))?;
         }
     }
 
@@ -1968,7 +1993,7 @@ pub async fn check_personal_token(
         &token,
         known_expiry,
         now,
-        false,
+        None,
     )
     .await
     .map_err(map_store_error("Failed to store source credential status"))?;
@@ -2373,6 +2398,10 @@ pub async fn gitlab_callback(
     }
 }
 
+/// The account name older versions saved when GitLab did not say who signed
+/// in.
+const UNKNOWN_OAUTH_ACCOUNT: &str = "oauth-user";
+
 /// Exchange a GitLab authorization code for access + refresh tokens.
 ///
 /// Stores both tokens encrypted, activates the integration, creates an
@@ -2441,17 +2470,44 @@ async fn exchange_gitlab_code(
         .await
         .map_err(|e| format!("Failed to fetch GitLab user: {e}"))?;
 
-    let (username, display_name) = if user_resp.status().is_success() {
-        match user_resp.json::<GitLabUser>().await {
-            Ok(user) => {
-                let display = user.name.unwrap_or_else(|| user.username.clone());
-                (user.username, display)
-            }
-            Err(_) => ("oauth-user".to_string(), "OAuth User".to_string()),
+    let user: GitLabUser = user_resp
+        .error_for_status()
+        .map_err(|e| format!("Failed to fetch GitLab user: {e}"))?
+        .json()
+        .await
+        .map_err(|e| format!("Failed to read GitLab user: {e}"))?;
+    let username = user.username;
+    let display_name = user.name.unwrap_or_else(|| username.clone());
+
+    // A second account would list every repository again beside the first's.
+    let saved_account: Option<String> = sqlx::query_scalar(
+        "SELECT account_name FROM integration_installations \
+         WHERE integration_id = ?1 ORDER BY created_at LIMIT 1",
+    )
+    .bind(integration_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| format!("Failed to check the source's account: {e}"))?;
+    match saved_account {
+        Some(saved) if saved == UNKNOWN_OAUTH_ACCOUNT => {
+            sqlx::query(
+                "UPDATE integration_installations SET external_id = ?1, account_name = ?1 \
+                 WHERE integration_id = ?2 AND external_id = ?3",
+            )
+            .bind(&username)
+            .bind(integration_id)
+            .bind(UNKNOWN_OAUTH_ACCOUNT)
+            .execute(pool)
+            .await
+            .map_err(|e| format!("Failed to save the source's account: {e}"))?;
         }
-    } else {
-        ("oauth-user".to_string(), "OAuth User".to_string())
-    };
+        Some(saved) if saved != username => {
+            return Err(format!(
+                "This source is connected as '{saved}', not '{username}'. Sign in to GitLab as '{saved}', or add '{username}' as a new source"
+            ));
+        }
+        _ => {}
+    }
 
     // Integration stays `inactive` until ALL writes succeed.
     let now = now_unix();

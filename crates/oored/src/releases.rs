@@ -2119,7 +2119,9 @@ pub async fn list_release_activity(
     let admin = auth.0.role == "owner" || auth.0.role == "admin";
     // Finding a release made outside Oore is not a change to it; its later
     // changes are.
-    let rows = sqlx::query(
+    let token_limit =
+        crate::session::current_project_limit_sql("r.project_id").unwrap_or_else(|| "1".into());
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT h.*, r.project_id, r.build_id, r.store, r.track, r.version_name, p.name AS project_name \
          FROM release_history h \
          JOIN releases r ON r.id = h.release_id \
@@ -2128,8 +2130,9 @@ pub async fn list_release_activity(
                 WHERE pm.project_id = r.project_id AND pm.user_id = ?2)) \
            AND (?3 IS NULL OR r.project_id = ?3) \
            AND NOT (r.origin = 'adopted' AND h.from_state IS NULL) \
-         ORDER BY h.at DESC, h.rowid DESC LIMIT ?4",
-    )
+           AND {token_limit} \
+         ORDER BY h.at DESC, h.rowid DESC LIMIT ?4"
+    )))
     .bind(admin)
     .bind(&auth.0.user_id)
     .bind(params.project_id)
@@ -2140,7 +2143,6 @@ pub async fn list_release_activity(
 
     let events = rows
         .iter()
-        .filter(|row| crate::session::current_allows_project(&row.get::<String, _>("project_id")))
         .filter_map(|row| {
             let store = row.get::<String, _>("store").parse().ok()?;
             Some(ReleaseActivityEvent {

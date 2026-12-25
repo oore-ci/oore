@@ -992,8 +992,9 @@ fn build_search_condition(query: &str, bind_values: &mut Vec<String>) -> String 
     format!("({})", clauses.join(" OR "))
 }
 
-/// Trigger kinds `GET /v1/builds?trigger=` accepts. `manual`, `api` and
-/// `schedule` are trigger types; the rest are webhook events.
+/// Trigger kinds `GET /v1/builds?trigger=` accepts. `manual` is a person,
+/// `api` a person's or service account's API token; the rest after `schedule`
+/// are webhook events.
 const TRIGGER_TYPE_FILTERS: &[&str] = &["manual", "api", "schedule"];
 const TRIGGER_EVENT_FILTERS: &[&str] = &["push", "pull_request", "tag_push"];
 
@@ -1161,9 +1162,27 @@ fn build_list_conditions(
             .partition(|value| TRIGGER_TYPE_FILTERS.contains(value));
         let mut clauses = Vec::new();
         if !types.is_empty() {
+            // Builds started with an API token are stored as `manual`, with the
+            // token beside them.
+            let by_token = types.contains(&"api");
+            let by_person = types.contains(&"manual");
+            let mut stored = types.clone();
+            stored.retain(|kind| *kind != "api");
+            if by_token && !by_person {
+                stored.push("manual");
+            }
+            let one_kind = match (by_person, by_token) {
+                (true, false) => {
+                    " AND (builds.trigger_type != 'manual' OR builds.trigger_token_id IS NULL)"
+                }
+                (false, true) => {
+                    " AND (builds.trigger_type != 'manual' OR builds.trigger_token_id IS NOT NULL)"
+                }
+                _ => "",
+            };
             clauses.push(format!(
-                "builds.trigger_type IN ({})",
-                placeholders(&types, &mut bind_values)
+                "(builds.trigger_type IN ({}){one_kind})",
+                placeholders(&stored, &mut bind_values)
             ));
         }
         if !events.is_empty() {
@@ -1574,7 +1593,10 @@ pub async fn create_build(
     let mut commit_sha = trim_opt(req.commit_sha);
     let trigger_ref = trim_opt(req.trigger_ref);
     let changelog = trim_opt(req.changelog);
-    if changelog.as_ref().is_some_and(|value| value.len() > 4_000) {
+    if changelog
+        .as_ref()
+        .is_some_and(|value| value.chars().count() > 4_000)
+    {
         return Err(invalid_input("Changelog must be 4,000 characters or fewer"));
     }
     let rehearsal = req.rehearsal.unwrap_or(false);
@@ -2063,9 +2085,11 @@ async fn wait_for_build_change(
             let Some(row) = load().await? else {
                 return Ok(());
             };
-            let status: String = row.get("status");
+            let now_status: String = row.get("status");
             let updated_at: i64 = row.get("updated_at");
-            if is_finished_status(&status) || updated_at > since {
+            // Times are whole seconds, so a second change in one second shows
+            // only in the status.
+            if now_status != status || updated_at > since {
                 return Ok(());
             }
         }
@@ -2227,6 +2251,11 @@ pub async fn cancel_build(
     )
     .await?;
 
+    let from_status: Option<String> = sqlx::query_scalar("SELECT status FROM builds WHERE id = ?1")
+        .bind(&build_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(map_store_error("Failed to fetch build"))?;
     let build = transition_build(
         pool,
         &build_id,
@@ -2238,7 +2267,7 @@ pub async fn cancel_build(
 
     let details = serde_json::json!({
         "canceled_by": auth.0.email,
-        "from_status": build.status,
+        "from_status": from_status,
     })
     .to_string();
     crate::store::audit_event(
@@ -2426,7 +2455,7 @@ async fn decide_build_approval(
     let reason = trim_opt(body.and_then(|Json(body)| body.reason));
     if reason
         .as_ref()
-        .is_some_and(|reason| reason.len() > MAX_APPROVAL_REASON_LENGTH)
+        .is_some_and(|reason| reason.chars().count() > MAX_APPROVAL_REASON_LENGTH)
     {
         return Err(invalid_input(&format!(
             "Reason must be {MAX_APPROVAL_REASON_LENGTH} characters or fewer"
@@ -4072,6 +4101,20 @@ mod tests {
             ("schedule", &["nightly"]),
             ("schedule, pull_request,schedule", &["pr", "nightly"]),
             (" , ", &[]),
+        ] {
+            assert_eq!(listed(&pool, &by(trigger), None).await, expected);
+        }
+
+        // An API token started this one.
+        sqlx::query("UPDATE builds SET trigger_token_id = 't1' WHERE id = 'rerun'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        for (trigger, expected) in [
+            ("api", &["rerun"][..]),
+            ("manual", &["manual"]),
+            ("manual,api", &["manual", "rerun"]),
+            ("api,schedule", &["rerun", "nightly"]),
         ] {
             assert_eq!(listed(&pool, &by(trigger), None).await, expected);
         }

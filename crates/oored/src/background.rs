@@ -135,13 +135,13 @@ pub fn start_background_tasks(
         pool.clone(),
         storage.clone(),
     ));
-    tokio::spawn(idempotency_key_monitor(pool.clone(), now_unix()));
+    tokio::spawn(expired_row_monitor(pool.clone(), now_unix()));
     tokio::spawn(expired_artifact_monitor(pool, storage));
 }
 
 /// Releases keys the last run left unfinished, then removes `Idempotency-Key`
-/// responses past their 24 hours, hourly.
-async fn idempotency_key_monitor(pool: SqlitePool, started: i64) {
+/// responses past their 24 hours and ended sign-in sessions, hourly.
+async fn expired_row_monitor(pool: SqlitePool, started: i64) {
     if let Err(e) = crate::idempotency::release_interrupted_keys(&pool, started).await {
         warn!(error = %e, "failed to release interrupted idempotency keys");
     }
@@ -150,6 +150,9 @@ async fn idempotency_key_monitor(pool: SqlitePool, started: i64) {
         tick.tick().await;
         if let Err(e) = crate::idempotency::delete_expired_keys(&pool).await {
             warn!(error = %e, "failed to remove expired idempotency keys");
+        }
+        if let Err(e) = crate::session::delete_expired_sessions(&pool).await {
+            warn!(error = %e, "failed to remove expired sessions");
         }
     }
 }

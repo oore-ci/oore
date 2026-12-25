@@ -300,7 +300,15 @@ fn plist_string(plist: &str, key: &str) -> Option<String> {
     if !after[..start - "<string>".len()].trim().is_empty() {
         return None;
     }
-    Some(after[start..start + end].trim().to_string())
+    Some(
+        after[start..start + end]
+            .trim()
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&apos;", "'")
+            .replace("&amp;", "&"),
+    )
 }
 
 fn parse_callback(body: &[u8]) -> Option<DeviceAttributes> {
@@ -477,6 +485,18 @@ mod tests {
                 product: Some("iPhone15,2".to_string()),
                 device_name: Some("Asha's iPhone".to_string()),
             })
+        );
+    }
+
+    #[test]
+    fn device_names_are_unescaped_once() {
+        assert_eq!(
+            plist_string(
+                "<key>DEVICE_NAME</key><string>Q&amp;A &lt;3 &amp;lt;</string>",
+                "DEVICE_NAME"
+            )
+            .as_deref(),
+            Some("Q&A <3 &lt;")
         );
     }
 

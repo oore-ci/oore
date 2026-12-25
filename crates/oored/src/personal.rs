@@ -343,8 +343,11 @@ pub async fn update_preferences(
     let json = serde_json::to_string(&preferences)
         .map_err(|_| bad_request("invalid_input", "Invalid notification preferences"))?;
     sqlx::query(
-        "INSERT INTO user_notification_preferences (user_id, preferences_json, updated_at) \
-         VALUES (?1, ?2, ?3) \
+        // A first save counts as this week's digest, so the next one comes on
+        // Monday and not right away.
+        "INSERT INTO user_notification_preferences \
+           (user_id, preferences_json, updated_at, last_digest_at) \
+         VALUES (?1, ?2, ?3, ?3) \
          ON CONFLICT (user_id) DO UPDATE SET preferences_json = ?2, updated_at = ?3",
     )
     .bind(&auth.0.user_id)
@@ -362,11 +365,15 @@ pub async fn update_preferences(
 
 // ── Inbox ───────────────────────────────────────────────────────
 
+/// The most waiting builds one inbox lists.
+const MAX_INBOX_APPROVALS: usize = 100;
+
 /// "Google Play · production", "TestFlight" or "App Store".
 fn release_place(store: &str, track: &str) -> String {
     match (store, track) {
-        ("app_store", "testflight") => "TestFlight".to_string(),
-        ("app_store", _) => "App Store".to_string(),
+        ("app_store", "app_store") => "App Store".to_string(),
+        // The track holds the names of the TestFlight groups.
+        ("app_store", _) => "TestFlight".to_string(),
         _ => format!("{} · {track}", store_words(store)),
     }
 }
@@ -419,13 +426,18 @@ pub async fn inbox_for(
                      WHERE e.approval_required = 1 AND json_valid(b.config_snapshot)) AS approval_environments \
              FROM builds b LEFT JOIN pipelines pl ON pl.id = b.pipeline_id \
              WHERE b.status = 'queued' AND b.approval_state = 'pending' \
-             ORDER BY b.created_at DESC LIMIT 100",
+               AND b.project_id IN (SELECT value FROM json_each(?1)) \
+             ORDER BY b.created_at DESC",
         )
+        .bind(serde_json::json!(names.keys().collect::<Vec<_>>()).to_string())
         .fetch_all(pool)
         .await?;
         // Builds held for the same tracks share one answer.
         let mut decided: HashMap<(String, String), bool> = HashMap::new();
         for row in rows {
+            if items.len() == MAX_INBOX_APPROVALS {
+                break;
+            }
             let project_id: String = row.get("project_id");
             let Some(project_name) = names.get(&project_id) else {
                 continue;
@@ -698,7 +710,9 @@ pub async fn digest_for(
         .map(|(id, name)| (id.as_str(), name.as_str()))
         .collect();
     for expiry in crate::signing_expiry::expiring(pool, now, now + EXPIRY_WINDOW).await? {
-        if let Some(name) = names.get(expiry.project_id.as_str()) {
+        if expiry.in_use
+            && let Some(name) = names.get(expiry.project_id.as_str())
+        {
             expiring.push(DigestExpiry {
                 name: format!("{} in {}", expiry.what, expiry.holder),
                 project_name: name.to_string(),
@@ -755,8 +769,9 @@ pub fn digest_email(digest: &WeeklyDigest) -> (String, String) {
     body.push_str("<h2 style=\"font-size:18px;margin:0 0 4px\">Your week in Oore</h2>");
     if builds > 0 {
         body.push_str(&format!(
-            "<p style=\"margin:0 0 16px;color:#555\">{builds} builds finished, {}% succeeded.</p>",
-            succeeded * 100 / builds.max(1)
+            "<p style=\"margin:0 0 16px;color:#555\">{builds} build{} finished, {}% succeeded.</p>",
+            if builds == 1 { "" } else { "s" },
+            succeeded * 100 / builds
         ));
     } else {
         body.push_str(
@@ -770,8 +785,11 @@ pub fn digest_email(digest: &WeeklyDigest) -> (String, String) {
         ));
         if app.builds > 0 {
             body.push_str(&format!(
-                "<li>{} builds, {} succeeded, {} failed</li>",
-                app.builds, app.succeeded, app.failed
+                "<li>{} build{}, {} succeeded, {} failed</li>",
+                app.builds,
+                if app.builds == 1 { "" } else { "s" },
+                app.succeeded,
+                app.failed
             ));
         }
         if let Some(pipeline) = &app.slowest_pipeline {
@@ -1185,6 +1203,17 @@ mod tests {
                 .unwrap();
         }
         pool
+    }
+
+    #[test]
+    fn app_store_releases_name_their_place() {
+        assert_eq!(release_place("app_store", "app_store"), "App Store");
+        // A TestFlight release's track lists its groups.
+        assert_eq!(release_place("app_store", "QA, Beta"), "TestFlight");
+        assert_eq!(
+            release_place("google_play", "production"),
+            "Google Play · production"
+        );
     }
 
     #[tokio::test]

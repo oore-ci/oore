@@ -310,7 +310,8 @@ async fn app_store_connect_items(
         }
     }
     if submission.submit_for_review {
-        if let Ok(Some(version)) = asc.find_editable_version(&app_id).await {
+        let editable = asc.find_editable_version(&app_id).await;
+        if let Ok(Some(version)) = &editable {
             match asc.review_detail_gaps(&version.id).await {
                 Ok(gaps) if !gaps.is_empty() => items.push(item(
                     "review_details",
@@ -323,7 +324,17 @@ async fn app_store_connect_items(
                 Err(error) => warn!(%error, pipeline_id, "review details check failed"),
             }
         }
-        match asc.open_submission_has_other_items(&app_id).await {
+        let open_submission = match &editable {
+            Ok(version) => {
+                asc.open_submission_has_other_items(
+                    &app_id,
+                    version.as_ref().map(|version| version.id.as_str()),
+                )
+                .await
+            }
+            Err(error) => Err(error.clone()),
+        };
+        match open_submission {
             Ok(true) => items.push(item(
                 "open_submission",
                 if submission.cancel_previous_submission {

@@ -268,7 +268,7 @@ async fn draft_base(
         "SELECT b.version_name, b.commit_sha FROM builds b \
          WHERE b.project_id = ?1 AND b.version_name IS NOT NULL AND b.version_name != ?2 \
            AND b.commit_sha IS NOT NULL \
-           AND EXISTS (SELECT 1 FROM releases r WHERE r.build_id = b.id) \
+           AND EXISTS (SELECT 1 FROM releases r WHERE r.build_id = b.id AND r.state != 'failed') \
          ORDER BY b.created_at DESC, b.build_number DESC LIMIT 1",
     )
     .bind(project_id)
