@@ -11,6 +11,7 @@ use ring::hmac;
 use sha2::{Digest, Sha256};
 use sqlx::Row;
 use tokio::sync::mpsc;
+use tokio::task::{Id as TaskId, JoinSet};
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
@@ -30,6 +31,8 @@ const MAX_WEBHOOK_BODY_SIZE: usize = 1_048_576;
 const WEBHOOK_SECRET_CACHE_TTL_SECS: i64 = 60;
 const WEBHOOK_WAKE_CAPACITY: usize = 1;
 const WEBHOOK_RECOVERY_INTERVAL_SECS: u64 = 30;
+/// Webhooks processed at once, at most one per repository.
+const WEBHOOK_LANES: usize = 4;
 const WEBHOOK_PROCESSING_LEASE_SECS: i64 = 5 * 60;
 /// How long a failed webhook waits before each retry. A hiccup costs seconds,
 /// and together they outlast a short outage.
@@ -224,38 +227,45 @@ pub fn start_webhook_processor(
 
     let worker_pool = pool.clone();
     tokio::spawn(async move {
+        let mut lanes = JoinSet::new();
+        // The repository of each webhook in `lanes`.
+        let mut busy: HashMap<TaskId, String> = HashMap::new();
         loop {
             let next_due = loop {
-                let webhook_id = match claim_next_webhook(&worker_pool).await {
-                    Ok(NextWebhook::Claimed(webhook_id)) => webhook_id,
+                if lanes.len() >= WEBHOOK_LANES {
+                    break None;
+                }
+                match claim_next_webhook(&worker_pool, &busy).await {
+                    Ok(NextWebhook::Claimed { id, repository }) => {
+                        let work = work_on_webhook(worker_pool.clone(), encryption_key.clone(), id);
+                        busy.insert(lanes.spawn(work).id(), repository);
+                    }
                     Ok(NextWebhook::NoneDue(next_due)) => break next_due,
                     Err(error) => {
                         error!(%error, "failed to claim webhook work");
                         break None;
                     }
-                };
-
-                if let Err(error) =
-                    process_claimed_webhook(&worker_pool, &encryption_key, &webhook_id).await
-                {
-                    error!(%error, %webhook_id, "webhook processing failed");
-                    if let Err(store_error) =
-                        record_webhook_processing_error(&worker_pool, &webhook_id, &error).await
-                    {
-                        error!(%store_error, %webhook_id, "failed to record webhook processing error");
+                }
+            };
+            let wait =
+                Duration::from_secs(next_due.map_or(0, |due| (due - now_unix()).max(0) as u64));
+            tokio::select! {
+                woken = receiver.recv() => {
+                    if woken.is_none() {
+                        return;
                     }
                 }
-                tokio::task::yield_now().await;
-            };
-            let woken = match next_due {
-                Some(due) => {
-                    let wait = Duration::from_secs((due - now_unix()).max(0) as u64);
-                    tokio::time::timeout(wait, receiver.recv()).await
+                Some(done) = lanes.join_next_with_id() => {
+                    let id = match done {
+                        Ok((id, ())) => id,
+                        Err(error) => {
+                            error!(%error, "webhook processing stopped");
+                            error.id()
+                        }
+                    };
+                    busy.remove(&id);
                 }
-                None => Ok(receiver.recv().await),
-            };
-            if woken == Ok(None) {
-                return;
+                () = tokio::time::sleep(wait), if next_due.is_some() => {}
             }
         }
     });
@@ -276,6 +286,16 @@ pub fn start_webhook_processor(
     });
 
     sender
+}
+
+async fn work_on_webhook(pool: sqlx::SqlitePool, encryption_key: Vec<u8>, webhook_id: String) {
+    if let Err(error) = process_claimed_webhook(&pool, &encryption_key, &webhook_id).await {
+        error!(%error, %webhook_id, "webhook processing failed");
+        if let Err(store_error) = record_webhook_processing_error(&pool, &webhook_id, &error).await
+        {
+            error!(%store_error, %webhook_id, "failed to record webhook processing error");
+        }
+    }
 }
 
 fn signal_webhook_processor(sender: &mpsc::Sender<()>) -> Result<(), ()> {
@@ -876,14 +896,21 @@ struct PendingWebhook {
     next_attempt_at: Option<i64>,
 }
 
-/// The first webhook to process now, or when to look again. One that waits for
-/// a retry holds back newer ones of its repository, so that an older commit
+/// The first webhook to process now, or when to look again. `busy` repositories
+/// have one in the works, which wakes the caller when it ends. One that waits
+/// for a retry holds back newer ones of its repository, so that an older commit
 /// never builds after a newer one and cancels it.
-fn next_webhook(pending: &[PendingWebhook], now: i64) -> Result<&PendingWebhook, Option<i64>> {
+fn next_webhook<'a>(
+    pending: &'a [PendingWebhook],
+    busy: &HashMap<TaskId, String>,
+    now: i64,
+) -> Result<&'a PendingWebhook, Option<i64>> {
     let mut held: HashMap<&str, i64> = HashMap::new();
     let mut next_due: Option<i64> = None;
     for webhook in pending {
-        if webhook.processing_attempts >= MAX_WEBHOOK_PROCESSING_ATTEMPTS {
+        if webhook.processing_attempts >= MAX_WEBHOOK_PROCESSING_ATTEMPTS
+            || busy.values().any(|name| *name == webhook.repository)
+        {
             continue;
         }
         let lease_ends = webhook
@@ -910,12 +937,18 @@ fn next_webhook(pending: &[PendingWebhook], now: i64) -> Result<&PendingWebhook,
 
 #[derive(Debug, PartialEq)]
 enum NextWebhook {
-    Claimed(String),
+    Claimed {
+        id: String,
+        repository: String,
+    },
     /// Nothing to do before this time, unless a new webhook arrives.
     NoneDue(Option<i64>),
 }
 
-async fn claim_next_webhook(pool: &sqlx::SqlitePool) -> Result<NextWebhook, sqlx::Error> {
+async fn claim_next_webhook(
+    pool: &sqlx::SqlitePool,
+    busy: &HashMap<TaskId, String>,
+) -> Result<NextWebhook, sqlx::Error> {
     let now = now_unix();
     let pending: Vec<PendingWebhook> = sqlx::query_as(
         "SELECT id, received_at, processing_attempts, processing_started_at, next_attempt_at, \
@@ -927,7 +960,7 @@ async fn claim_next_webhook(pool: &sqlx::SqlitePool) -> Result<NextWebhook, sqlx
     )
     .fetch_all(pool)
     .await?;
-    let webhook = match next_webhook(&pending, now) {
+    let webhook = match next_webhook(&pending, busy, now) {
         Ok(webhook) => webhook,
         Err(next_due) => return Ok(NextWebhook::NoneDue(next_due)),
     };
@@ -940,7 +973,10 @@ async fn claim_next_webhook(pool: &sqlx::SqlitePool) -> Result<NextWebhook, sqlx
     .bind(&webhook.id)
     .execute(pool)
     .await?;
-    Ok(NextWebhook::Claimed(webhook.id.clone()))
+    Ok(NextWebhook::Claimed {
+        id: webhook.id.clone(),
+        repository: webhook.repository.clone(),
+    })
 }
 
 async fn fail_exhausted_webhook_leases(pool: &sqlx::SqlitePool) -> Result<u64, sqlx::Error> {
@@ -1493,7 +1529,14 @@ mod tests {
     }
 
     fn next(pending: &[PendingWebhook], now: i64) -> Result<&str, Option<i64>> {
-        next_webhook(pending, now).map(|webhook| webhook.id.as_str())
+        next_webhook(pending, &HashMap::new(), now).map(|webhook| webhook.id.as_str())
+    }
+
+    async fn claim(pool: &sqlx::SqlitePool) -> Result<String, Option<i64>> {
+        match claim_next_webhook(pool, &HashMap::new()).await.unwrap() {
+            NextWebhook::Claimed { id, .. } => Ok(id),
+            NextWebhook::NoneDue(next_due) => Err(next_due),
+        }
     }
 
     #[test]
@@ -1557,15 +1600,12 @@ mod tests {
         .unwrap();
         let mut waits = Vec::new();
         for _ in 1..MAX_WEBHOOK_PROCESSING_ATTEMPTS {
-            assert_eq!(
-                claim_next_webhook(&pool).await.unwrap(),
-                NextWebhook::Claimed("wh1".into())
-            );
+            assert_eq!(claim(&pool).await, Ok("wh1".into()));
             let before = now_unix();
             record_webhook_processing_error(&pool, "wh1", &anyhow::anyhow!("blip"))
                 .await
                 .unwrap();
-            let NextWebhook::NoneDue(Some(due)) = claim_next_webhook(&pool).await.unwrap() else {
+            let Err(Some(due)) = claim(&pool).await else {
                 panic!("retried at once");
             };
             let wait = WEBHOOK_RETRY_DELAYS_SECS[waits.len()];
@@ -1579,15 +1619,12 @@ mod tests {
         // No shorter than the five attempts 30 to 60 seconds apart it replaced.
         assert!((120..=240).contains(&waits.iter().sum::<i64>()));
 
-        claim_next_webhook(&pool).await.unwrap();
+        assert_eq!(claim(&pool).await, Ok("wh1".into()));
         record_webhook_processing_error(&pool, "wh1", &anyhow::anyhow!("still down"))
             .await
             .unwrap();
         assert_eq!(webhook_status(&pool, "wh1").await, "failed");
-        assert_eq!(
-            claim_next_webhook(&pool).await.unwrap(),
-            NextWebhook::NoneDue(None)
-        );
+        assert_eq!(claim(&pool).await, Err(None));
     }
 
     #[tokio::test]
@@ -1614,24 +1651,80 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        let claimed = |id: &str| NextWebhook::Claimed(id.into());
-        assert_eq!(claim_next_webhook(&pool).await.unwrap(), claimed("a1"));
+        let claimed = |id: &str| Ok(id.to_string());
+        assert_eq!(claim(&pool).await, claimed("a1"));
         record_webhook_processing_error(&pool, "a1", &anyhow::anyhow!("blip"))
             .await
             .unwrap();
-        assert_eq!(claim_next_webhook(&pool).await.unwrap(), claimed("b1"));
-        assert!(matches!(
-            claim_next_webhook(&pool).await.unwrap(),
-            NextWebhook::NoneDue(Some(_))
-        ));
+        assert_eq!(claim(&pool).await, claimed("b1"));
+        assert!(matches!(claim(&pool).await, Err(Some(_))));
         sqlx::query("UPDATE integration_webhooks SET next_attempt_at = 0 WHERE id = 'a1'")
             .execute(&pool)
             .await
             .unwrap();
-        assert_eq!(claim_next_webhook(&pool).await.unwrap(), claimed("a1"));
+        assert_eq!(claim(&pool).await, claimed("a1"));
         finish_webhook(&pool, "a1", "processed", None)
             .await
             .unwrap();
-        assert_eq!(claim_next_webhook(&pool).await.unwrap(), claimed("a2"));
+        assert_eq!(claim(&pool).await, claimed("a2"));
+    }
+
+    #[tokio::test]
+    async fn repositories_take_turns_apart_from_each_other() {
+        let mut lanes = JoinSet::new();
+        let busy = HashMap::from([(lanes.spawn(async {}).id(), "a".to_string())]);
+        let list = [
+            pending("a2", "a", 100),
+            pending("a3", "a", 101),
+            pending("b1", "b", 102),
+        ];
+        assert_eq!(next_webhook(&list, &busy, 200).ok().unwrap().id, "b1");
+        // Its end wakes the worker, so there is no time to wait for.
+        assert_eq!(next_webhook(&list[..2], &busy, 200).err(), Some(None));
+    }
+
+    #[tokio::test]
+    async fn the_processor_drains_every_repository_in_order() {
+        let pool = pool("github").await;
+        // Twelve pushes to the linked repository, among others that end early.
+        for number in 0..60 {
+            let repository = if number % 5 == 0 { 7 } else { 100 + number % 5 };
+            let payload = serde_json::json!({
+                "ref": "refs/heads/main",
+                "after": format!("c{number:03}"),
+                "repository": { "full_name": "acme/app", "id": repository },
+                "commits": [],
+            });
+            sqlx::query(
+                "INSERT INTO integration_webhooks (id, integration_id, provider_delivery_id, event_type, payload, received_at) \
+                 VALUES (?1, 'i1', ?1, 'push', ?2, 5)",
+            )
+            .bind(format!("wh{number}"))
+            .bind(payload.to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let _wake = start_webhook_processor(pool.clone(), vec![0; 32]);
+        for _ in 0..1000 {
+            let left: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM integration_webhooks WHERE status = 'received'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            if left == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let commits: Vec<String> = sqlx::query_scalar(
+            "SELECT commit_sha FROM builds WHERE pipeline_id = 'pl1' ORDER BY build_number",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let pushed: Vec<String> = (0..60).step_by(5).map(|n| format!("c{n:03}")).collect();
+        assert_eq!(commits, pushed);
     }
 }
