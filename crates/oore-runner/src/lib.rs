@@ -43,6 +43,7 @@ mod caches;
 mod checkout_cache;
 mod devices;
 mod ios_entitlements;
+mod log_upload;
 mod metrics;
 mod publish;
 mod repository_notes;
@@ -52,6 +53,7 @@ mod toolchain;
 pub use toolchain::android_sdk_root;
 
 use ios_entitlements::{Entitlements, ProjectSettings};
+use log_upload::{LogUpload, LogWriter};
 
 const AUTO_CONFIG_PATHS: [&str; 2] = [".oore.yaml", ".oore.yml"];
 const OORE_ANDROID_KEYSTORE_PATH_ENV: &str = "OORE_ANDROID_KEYSTORE_PATH";
@@ -101,6 +103,9 @@ const READ_TIMEOUT: Duration = Duration::from_secs(120);
 const CONTROL_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long the runner keeps trying to deliver a build's final status.
 const FINAL_REPORT_WINDOW: Duration = Duration::from_secs(600);
+/// How much of `FINAL_REPORT_WINDOW` the build's last log lines may take. The
+/// backend refuses them once the build has its final status.
+const FINAL_LOG_WINDOW: Duration = Duration::from_secs(300);
 /// How long it keeps trying to say a claimed build started. Shorter than the
 /// backend's 5 minute lease, after which the build is queued again.
 const RUNNING_REPORT_WINDOW: Duration = Duration::from_secs(120);
@@ -4064,10 +4069,12 @@ async fn execute_claimed_job(
 
     let mut cache_observation = None;
     let mut file_size_budgets = None;
+    let mut log_seq = BuildLogCursor::default();
     let (steps, result) = execute_build(
         job,
         rjob,
         caches,
+        &mut log_seq,
         &mut cache_observation,
         &mut file_size_budgets,
     )
@@ -4111,7 +4118,10 @@ async fn execute_claimed_job(
     };
     let reported = match &final_report {
         Some(report) => {
-            rjob.report_status_with_retry(report, RetryPolicy::within(FINAL_REPORT_WINDOW))
+            let finished = Instant::now();
+            log_seq.upload.finish(rjob, FINAL_LOG_WINDOW).await;
+            let window = FINAL_REPORT_WINDOW.saturating_sub(finished.elapsed());
+            rjob.report_status_with_retry(report, RetryPolicy::within(window))
                 .await
         }
         None => Ok(()),
@@ -4374,10 +4384,10 @@ fn mask_oore_api_tokens(text: &str) -> String {
     out
 }
 
-/// Log sequence position plus the masker applied to every uploaded line.
+/// The build's log upload plus the masker applied to every uploaded line.
 #[derive(Default)]
 struct BuildLogCursor {
-    seq: i64,
+    upload: LogUpload,
     masker: SecretMasker,
 }
 
@@ -4898,17 +4908,17 @@ async fn execute_build(
     job: &ClaimedJob,
     rjob: RunnerJob<'_>,
     caches: Option<&RunnerCaches>,
+    log_seq: &mut BuildLogCursor,
     cache_observation: &mut Option<CacheObservation>,
     file_size_budgets: &mut Option<Vec<TargetSizeBudget>>,
 ) -> (Vec<StepResult>, anyhow::Result<()>) {
-    let mut log_seq = BuildLogCursor::default();
     let mut build_vm = None;
     let (steps, result) = execute_build_steps(
         job,
         rjob,
         caches,
         cache_observation,
-        &mut log_seq,
+        log_seq,
         &mut build_vm,
         file_size_budgets,
     )
@@ -4921,7 +4931,7 @@ async fn execute_build(
             .as_ref()
             .err()
             .is_some_and(|error| error.downcast_ref::<BuildTerminated>().is_some());
-        shutdown_build_vm(vm, !terminated, false, rjob, &mut log_seq).await;
+        shutdown_build_vm(vm, !terminated, false, rjob, log_seq).await;
     }
     // Error text reaches the build record and the runner log, so mask it too.
     let result = result.map_err(|error| {
@@ -8474,24 +8484,9 @@ impl<'a> RunnerJob<'a> {
         }
     }
 
-    async fn log(self, cursor: &mut BuildLogCursor, stream: &str, content: &str) {
-        let body = serde_json::json!({
-            "chunks": [{
-                "sequence": cursor.seq,
-                "content": cursor.masker.mask(content),
-                "stream": stream,
-            }],
-        });
-        if let Ok(resp) = self
-            .post("logs")
-            .json(&body)
-            .timeout(CONTROL_REQUEST_TIMEOUT)
-            .send()
-            .await
-            && resp.status().is_success()
-        {
-            cursor.seq += 1;
-        }
+    async fn log(self, cursor: &mut BuildLogCursor, stream: &'static str, content: &str) {
+        let line = cursor.masker.mask(content);
+        cursor.upload.writer(self).push_now(line, stream);
     }
 
     async fn stdout(self, cursor: &mut BuildLogCursor, content: &str) {
@@ -8582,27 +8577,27 @@ impl<'a> RunnerJob<'a> {
         fn spawn_reader<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
             stream: Option<R>,
             label: &'static str,
-            tx: &tokio::sync::mpsc::Sender<(String, &'static str)>,
+            log: &LogWriter,
+            masker: &SecretMasker,
             opened: Instant,
             last_line_ms: &Arc<AtomicU64>,
             readers: &mut Vec<tokio::task::JoinHandle<()>>,
         ) {
             let Some(stream) = stream else { return };
-            let tx = tx.clone();
+            let log = log.clone();
+            let masker = masker.clone();
             let last_line_ms = last_line_ms.clone();
             readers.push(tokio::spawn(async move {
                 let mut lines = tokio::io::BufReader::new(stream).split(b'\n');
                 while let Ok(Some(line)) = lines.next_segment().await {
-                    let line = String::from_utf8_lossy(line.trim_suffix(b"\r")).into_owned();
+                    let line = String::from_utf8_lossy(line.trim_suffix(b"\r"));
                     last_line_ms.fetch_max(opened.elapsed().as_millis() as u64, Ordering::Relaxed);
-                    if tx.send((line, label)).await.is_err() {
-                        break;
-                    }
+                    log.push(masker.mask(&line), label);
                 }
             }));
         }
 
-        let (line_tx, mut line_rx) = tokio::sync::mpsc::channel::<(String, &'static str)>(256);
+        let log = cursor.upload.writer(self);
         let mut readers = Vec::new();
         // When each reader last saw a line, in milliseconds since `opened`.
         let opened = Instant::now();
@@ -8610,7 +8605,8 @@ impl<'a> RunnerJob<'a> {
         spawn_reader(
             child.stdout.take(),
             "stdout",
-            &line_tx,
+            &log,
+            &cursor.masker,
             opened,
             &last_line_ms,
             &mut readers,
@@ -8618,63 +8614,12 @@ impl<'a> RunnerJob<'a> {
         spawn_reader(
             child.stderr.take(),
             "stderr",
-            &line_tx,
+            &log,
+            &cursor.masker,
             opened,
             &last_line_ms,
             &mut readers,
         );
-        drop(line_tx);
-
-        let upload_client = self.client.clone();
-        let upload_url = self.url("logs");
-        let upload_token = self.config.runner_token.clone();
-        let seq_start = cursor.seq;
-        let masker = cursor.masker.clone();
-        let upload_handle = tokio::spawn(async move {
-            let mut local_seq = seq_start;
-            let mut batch = Vec::new();
-            let mut interval = tokio::time::interval(Duration::from_millis(500));
-            let flush = |batch: &mut Vec<serde_json::Value>| {
-                let chunks = std::mem::take(batch);
-                let client = upload_client.clone();
-                let url = upload_url.clone();
-                let token = upload_token.clone();
-                async move {
-                    if chunks.is_empty() {
-                        return;
-                    }
-                    let _ = client
-                        .post(&url)
-                        .bearer_auth(&token)
-                        .json(&serde_json::json!({ "chunks": chunks }))
-                        .timeout(CONTROL_REQUEST_TIMEOUT)
-                        .send()
-                        .await;
-                }
-            };
-            loop {
-                tokio::select! {
-                    line = line_rx.recv() => match line {
-                        Some((content, stream)) => {
-                            batch.push(serde_json::json!({
-                                "sequence": local_seq,
-                                "content": masker.mask(&content),
-                                "stream": stream,
-                            }));
-                            local_seq += 1;
-                            if batch.len() >= 50 {
-                                flush(&mut batch).await;
-                            }
-                        }
-                        None => {
-                            flush(&mut batch).await;
-                            return local_seq;
-                        }
-                    },
-                    _ = interval.tick() => flush(&mut batch).await,
-                }
-            }
-        });
 
         let status = tokio::select! {
             result = child.wait() => result.ok(),
@@ -8706,10 +8651,6 @@ impl<'a> RunnerJob<'a> {
                 }
                 break;
             }
-        }
-
-        if let Ok(final_seq) = upload_handle.await {
-            cursor.seq = final_seq;
         }
         status
     }
@@ -10991,10 +10932,12 @@ mod file_publish_tests {
         let config = runner_config(url);
         let client = reqwest::Client::new();
         let authority = Arc::new(BuildAuthorityState::with_grace(Duration::from_secs(60)));
+        let rjob = RunnerJob::new(&client, url, &config, "b1", "signing");
+        let mut log_seq = BuildLogCursor::default();
         let mut steps = Vec::new();
         let result = run_publish_steps(
-            RunnerJob::new(&client, url, &config, "b1", "signing"),
-            &mut BuildLogCursor::default(),
+            rjob,
+            &mut log_seq,
             PublishInputs {
                 workspace: dir,
                 signing_workspace: dir,
@@ -11009,6 +10952,7 @@ mod file_publish_tests {
             &mut steps,
         )
         .await;
+        log_seq.upload.finish(rjob, Duration::from_secs(5)).await;
         (steps, result)
     }
 
