@@ -17,6 +17,8 @@ const KEY: [u8; 32] = [7; 32];
 struct GitLab {
     token_status: AtomicU16,
     file_status: AtomicU16,
+    /// Gets a permit when a token is asked for.
+    token_asked: tokio::sync::Notify,
 }
 
 /// A source `src` on a loopback GitLab, whose OAuth token has expired, with
@@ -25,6 +27,7 @@ async fn source() -> (SqlitePool, Arc<GitLab>) {
     let gitlab = Arc::new(GitLab {
         token_status: AtomicU16::new(200),
         file_status: AtomicU16::new(404),
+        token_asked: tokio::sync::Notify::new(),
     });
     let answers = gitlab.clone();
     let app = axum::Router::new().fallback(move |request: Request| {
@@ -32,6 +35,7 @@ async fn source() -> (SqlitePool, Arc<GitLab>) {
         async move {
             let path = request.uri().path().to_string();
             if path == "/oauth/token" {
+                answers.token_asked.notify_one();
                 let status = answers.token_status.load(Ordering::SeqCst);
                 let body = serde_json::json!({
                     "access_token": "fresh", "refresh_token": "next", "expires_in": 7200,
@@ -131,6 +135,19 @@ async fn an_outage_keeps_the_source_on_and_a_refusal_turns_it_off() {
     let (code, _) = access_token(&pool, &KEY, "src").await.unwrap_err();
     assert_eq!(code, StatusCode::CONFLICT);
     assert_eq!(status(&pool).await, "error");
+}
+
+#[tokio::test]
+async fn a_renewal_is_stored_even_if_the_reader_leaves() {
+    let (pool, gitlab) = source().await;
+    tokio::select! {
+        biased;
+        () = gitlab.token_asked.notified() => {}
+        _ = access_token(&pool, &KEY, "src") => panic!("GitLab was not asked"),
+    }
+    // The next reader waits for that renewal instead of using the old token again.
+    gitlab.token_status.store(400, Ordering::SeqCst);
+    assert_eq!(access_token(&pool, &KEY, "src").await.unwrap(), "fresh");
 }
 
 #[tokio::test]
