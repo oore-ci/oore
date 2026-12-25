@@ -90,16 +90,18 @@ use oore_contract::{
     ListSourceRepositoriesResponse, OkResponse, RuntimeMode, ScmProvider, SourceRepository,
     SyncInstallationsRequest, SyncInstallationsResponse,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sqlx::{QueryBuilder, Row, Sqlite};
 use tracing::{error, info, warn};
 
 use crate::AppState;
+use crate::crypto;
 use crate::extractors::AuthUser;
 use crate::rbac::check_permission;
+use crate::token::hash_token;
 use crate::util::{
     ApiFailure, ApiResult, bad_gateway, bad_request, conflict, forbidden, html_escape,
-    log_internal_err, map_store_error, not_found,
+    log_internal_err, map_store_error, not_found, now_unix,
 };
 
 pub(crate) struct CommitSummary {
@@ -113,6 +115,52 @@ pub(crate) struct CommitSummary {
 pub(crate) struct BranchHead {
     pub sha: String,
     pub title: Option<String>,
+}
+
+fn callback_state_hash(token: &str) -> String {
+    hash_token(urlencoding::decode(token).as_deref().unwrap_or(token))
+}
+
+/// The email of a user who may still change integrations, for a callback that
+/// arrives after the request that started it.
+async fn current_integration_writer(
+    state: &AppState,
+    pool: &sqlx::SqlitePool,
+    user_id: &str,
+) -> Option<String> {
+    let row = sqlx::query("SELECT email, role FROM users WHERE id = ?1 AND status = 'active'")
+        .bind(user_id)
+        .fetch_optional(pool)
+        .await
+        .ok()??;
+    let role: String = row.get("role");
+    check_permission(&state.enforcer, &role, "integrations", "write")
+        .await
+        .ok()?;
+    Some(row.get("email"))
+}
+
+fn seal_token<T: Serialize>(value: &T, key: &[u8]) -> Result<String, anyhow::Error> {
+    let encrypted = crypto::encrypt(&serde_json::to_string(value)?, key)?;
+    // base64 is not URL-safe — use percent-encoding
+    Ok(urlencoding::encode(&encrypted).into_owned())
+}
+
+/// Decrypt and validate an expiring state token.
+fn open_token<T: serde::de::DeserializeOwned>(
+    token: &str,
+    key: &[u8],
+    max_age_secs: i64,
+    created_at: impl FnOnce(&T) -> i64,
+    expired_msg: &'static str,
+) -> Result<T, String> {
+    let decoded = urlencoding::decode(token).map_err(|e| format!("url decode: {e}"))?;
+    let json = crypto::decrypt(&decoded, key).map_err(|e| format!("decrypt: {e}"))?;
+    let state: T = serde_json::from_str(&json).map_err(|e| format!("parse: {e}"))?;
+    if now_unix() - created_at(&state) > max_age_secs {
+        return Err(expired_msg.into());
+    }
+    Ok(state)
 }
 
 pub(crate) async fn require_remote_mode(pool: &sqlx::SqlitePool) -> Result<(), ApiFailure> {

@@ -16,12 +16,14 @@ use sqlx::Row;
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
-use super::{error_page, render_redirect_page, require_remote_mode, validate_redirect_origin};
+use super::{
+    callback_state_hash, current_integration_writer, error_page, open_token, render_redirect_page,
+    require_remote_mode, seal_token, validate_redirect_origin,
+};
 use crate::AppState;
 use crate::crypto;
 use crate::extractors::AuthUser;
 use crate::rbac::check_permission;
-use crate::token::hash_token;
 use crate::util::{
     ApiFailure, ApiResult, bad_gateway, bad_request, conflict, html_escape, log_bad_gateway,
     log_internal_err, map_store_error, now_unix,
@@ -54,27 +56,6 @@ async fn consume_pending_state(store: &PendingStates, token: &str) -> bool {
     let mut pending = store.lock().await;
     pending.retain(|_, expires_at| *expires_at >= now);
     pending.remove(&callback_state_hash(token)).is_some()
-}
-
-fn callback_state_hash(token: &str) -> String {
-    hash_token(urlencoding::decode(token).as_deref().unwrap_or(token))
-}
-
-async fn current_integration_writer(
-    state: &AppState,
-    pool: &sqlx::SqlitePool,
-    user_id: &str,
-) -> Option<String> {
-    let row = sqlx::query("SELECT email, role FROM users WHERE id = ?1 AND status = 'active'")
-        .bind(user_id)
-        .fetch_optional(pool)
-        .await
-        .ok()??;
-    let role: String = row.get("role");
-    check_permission(&state.enforcer, &role, "integrations", "write")
-        .await
-        .ok()?;
-    Some(row.get("email"))
 }
 
 async fn require_github_write(
@@ -169,29 +150,6 @@ struct GitHubInstallState {
     integration_id: String,
     user_id: String,
     created_at: i64,
-}
-
-fn seal_token<T: Serialize>(value: &T, key: &[u8]) -> Result<String, anyhow::Error> {
-    let encrypted = crypto::encrypt(&serde_json::to_string(value)?, key)?;
-    // base64 is not URL-safe — use percent-encoding
-    Ok(urlencoding::encode(&encrypted).into_owned())
-}
-
-/// Decrypt and validate an expiring state token.
-fn open_token<T: serde::de::DeserializeOwned>(
-    token: &str,
-    key: &[u8],
-    max_age_secs: i64,
-    created_at: impl FnOnce(&T) -> i64,
-    expired_msg: &'static str,
-) -> Result<T, String> {
-    let decoded = urlencoding::decode(token).map_err(|e| format!("url decode: {e}"))?;
-    let json = crypto::decrypt(&decoded, key).map_err(|e| format!("decrypt: {e}"))?;
-    let state: T = serde_json::from_str(&json).map_err(|e| format!("parse: {e}"))?;
-    if now_unix() - created_at(&state) > max_age_secs {
-        return Err(expired_msg.into());
-    }
-    Ok(state)
 }
 
 fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
