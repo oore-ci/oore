@@ -1924,7 +1924,7 @@ impl Drop for IosSigningCleanup {
 /// in this runner or another runner process of the account, take turns
 /// through this lock from keychain setup to cleanup.
 struct IosSigningLock {
-    _file: fs::File,
+    file: fs::File,
 }
 
 impl IosSigningLock {
@@ -1941,7 +1941,17 @@ impl IosSigningLock {
             .with_context(|| format!("failed to open iOS signing lock {}", path.display()))?;
         file.lock()
             .with_context(|| format!("failed to lock {}", path.display()))?;
-        Ok(Self { _file: file })
+        Ok(Self { file })
+    }
+}
+
+impl Drop for IosSigningLock {
+    /// Closing the file is not enough: a process that another thread is just
+    /// starting holds a copy of it for a moment, and the lock with it.
+    fn drop(&mut self) {
+        if let Err(error) = self.file.unlock() {
+            eprintln!("Warning: failed to release the iOS signing lock: {error}");
+        }
     }
 }
 
@@ -8105,6 +8115,20 @@ fn is_flutter_build_command(command: &str) -> bool {
     args.windows(2).any(|window| window == ["flutter", "build"])
 }
 
+/// `command` without the `\` that joins its last line to the next, so that a
+/// flag can follow it.
+fn without_line_continuation(command: &str) -> &str {
+    let mut body = command;
+    while let Some(rest) = body.strip_suffix('\\') {
+        let escaped = rest.len() - rest.trim_end_matches('\\').len();
+        if escaped % 2 == 1 {
+            break;
+        }
+        body = rest.trim_end();
+    }
+    body
+}
+
 /// Applies `edit` to each command of a shell text, leaving what joins them
 /// (`&&`, `;`, `|`, line ends, comments) and the blanks around them alone.
 fn edit_each_command(
@@ -8113,7 +8137,7 @@ fn edit_each_command(
 ) -> anyhow::Result<String> {
     let mut out = String::with_capacity(text.len());
     let mut finish = |out: &mut String, command: &str| -> anyhow::Result<()> {
-        let body = command.trim();
+        let body = without_line_continuation(command.trim());
         let start = command.len() - command.trim_start().len();
         out.push_str(&command[..start]);
         if !body.is_empty() {
@@ -8125,6 +8149,9 @@ fn edit_each_command(
     let mut start = 0;
     let mut quote = None;
     let mut comment = false;
+    // What closes each open `$(…)`, `<(…)` and `${…}`. They belong to the
+    // command around them, so nothing splits inside.
+    let mut open = Vec::new();
     let mut previous = '\n';
     let mut chars = text.char_indices().peekable();
     while let Some((index, c)) = chars.next() {
@@ -8141,14 +8168,22 @@ fn edit_each_command(
             chars.next();
             continue;
         }
-        if let Some(open) = quote {
-            if c == open {
+        if let Some(mark) = quote {
+            if c == mark {
                 quote = None;
             }
             continue;
         }
         match c {
-            '\'' | '"' => quote = Some(c),
+            '\'' | '"' | '`' => quote = Some(c),
+            '{' if before == '$' => open.push('}'),
+            '(' if matches!(before, '$' | '<' | '>') || open.last() == Some(&')') => {
+                open.push(')');
+            }
+            _ if open.last() == Some(&c) => {
+                open.pop();
+            }
+            _ if !open.is_empty() => {}
             '#' if before.is_whitespace() => {
                 finish(&mut out, &text[start..index])?;
                 start = index;
@@ -9362,6 +9397,8 @@ mod ios_signing_lock_tests {
         let held = super::IosSigningLock::acquire_at(&path).unwrap();
         let other = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
         std::assert_matches!(other.try_lock(), Err(std::fs::TryLockError::WouldBlock));
+        // A process that is just being started still has a copy of the file.
+        let _copy = held.file.try_clone().unwrap();
         drop(held);
         other.try_lock().unwrap();
     }
@@ -9966,6 +10003,44 @@ mod tests {
             format!(
                 "make icons\nflutter build ipa --release {define} --no-codesign && ./after.sh --fast"
             )
+        );
+        // Text inside an expansion belongs to the command around it.
+        for args in [
+            "--build-number=$(git rev-list --count HEAD | tail -1)",
+            "--build-number=$((BASE + (2 * 3)))",
+            "--build-name=${V:-a;b} --release",
+            "--build-name=$(echo ${V:-1.2})",
+            "--build-number=`git rev-list HEAD | wc -l`",
+            "--build-number=\"$(date +%s)\"",
+        ] {
+            assert_eq!(
+                run(&format!("flutter build apk {args} && echo done"), None),
+                format!("flutter build apk {args} {define} && echo done")
+            );
+            assert_eq!(
+                run(
+                    &format!("flutter build ipa {args}; echo done"),
+                    Some(IosExportMethod::AppStore)
+                ),
+                format!("flutter build ipa {args} {define} --no-codesign; echo done")
+            );
+        }
+        // The flag goes before a line continuation, not after it.
+        for next in [
+            "&& flutter pub get",
+            "| tee log",
+            "; echo done",
+            "",
+            "\\\n && ls",
+        ] {
+            assert_eq!(
+                run(&format!("flutter build apk --release \\\n  {next}"), None),
+                format!("flutter build apk --release {define} \\\n  {next}")
+            );
+        }
+        assert_eq!(
+            run("flutter build apk --name=a\\\\", None),
+            format!("flutter build apk --name=a\\\\ {define}")
         );
     }
 
