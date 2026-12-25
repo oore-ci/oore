@@ -109,6 +109,7 @@ jobs:
               - 'scripts/install.sh'
               - 'scripts/uninstall.sh'
               - 'tools/install-smoke.sh'
+              - 'tools/install-smoke-vm.sh'
               - 'crates/oore/src/installer.rs'
               - 'crates/oore/src/uninstaller.rs'
               - 'crates/oore/src/managed_services.rs'
@@ -210,17 +211,23 @@ jobs:
     name: Installer (macOS)
     needs: changes
     if: needs.changes.result == 'success' && (needs.changes.outputs.installer_macos == 'true' || (github.event_name == 'push' && needs.changes.outputs.installer == 'true'))
-    # The self-hosted Macs run real Oore services, which the bootstrap guard
-    # rightly refuses to install over, so macOS smoke needs a clean GitHub-hosted
-    # Mac. Scope it to macOS installer/service files and release-branch pushes.
-    runs-on: macos-latest
+    # Our Macs run real Oore services, which the bootstrap guard rightly refuses
+    # to install over, so there the check runs in a throwaway VM.
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'macos-latest' || vars.RUNNER_MACOS || 'oore-mac' }}
     timeout-minutes: 30
+    env:
+      OORE_CI_TART_ROOT: /Volumes/Vault/CI/tart
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-rust
 
       - name: Install, update and uninstall through the bootstrap scripts
-        run: make smoke-install
+        run: |
+          if [[ '${{ runner.environment }}' == self-hosted ]]; then
+            bash tools/install-smoke-vm.sh
+          else
+            make smoke-install
+          fi
 
   tooling:
     name: Scripts and workflows
