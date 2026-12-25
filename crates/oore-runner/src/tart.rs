@@ -392,7 +392,7 @@ pub(crate) fn resolve_image(template: &str, flutter_version: &str) -> anyhow::Re
             && flutter_version
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')),
-        "Flutter version '{flutter_version}' cannot name a VM image; use a version such as 3.47.7"
+        "the build's Flutter version cannot name a VM image; use a version such as 3.47.7"
     );
     let template = template.trim();
     anyhow::ensure!(
@@ -1658,6 +1658,8 @@ mod tests {
         }
         assert!(resolve_image(DEFAULT_IMAGE_TEMPLATE, "3.47.7; rm -rf /").is_err());
         assert!(resolve_image(DEFAULT_IMAGE_TEMPLATE, "").is_err());
+        let error = resolve_image(DEFAULT_IMAGE_TEMPLATE, "host secret").unwrap_err();
+        assert!(!error.to_string().contains("host secret"), "{error}");
     }
 
     #[test]
