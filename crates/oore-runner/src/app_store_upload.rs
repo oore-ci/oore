@@ -616,7 +616,7 @@ pub(crate) fn read_release_notes_dir(
         } else {
             continue;
         };
-        let text = fs::read_to_string(&file)?;
+        let text = crate::publish::read_workspace_text(workspace, &file)?;
         let text = text.trim();
         if text.is_empty() || locale.is_empty() || locale == "default" {
             continue;
@@ -662,8 +662,9 @@ pub(crate) fn read_listing_dir(
         if locale.is_empty() || locale == "default" || locale == "review_information" {
             continue;
         }
-        let field =
-            |name, max| crate::publish::read_listing_field(&path, name, max, "App Store Connect");
+        let field = |name, max| {
+            crate::publish::read_listing_field(workspace, &path, name, max, "App Store Connect")
+        };
         let listing = AppStoreListing {
             locale,
             description: field("description.txt", Some(MAX_DESCRIPTION_CHARS))?,
