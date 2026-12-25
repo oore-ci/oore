@@ -2599,7 +2599,7 @@ mod tests {
         assert_eq!(ctx.load(&release.id).await.state, ReleaseState::Failed);
         let event = events.try_recv().unwrap();
         assert_eq!(
-            crate::notification_dispatch::release_event_type_name(event.kind),
+            crate::notification_dispatch::release_event_type(event.kind),
             Some("release_failed")
         );
         assert!(event.reason.unwrap().contains("within six hours"));

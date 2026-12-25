@@ -3335,11 +3335,9 @@ mod tests {
             Some(internal.id.as_str())
         );
         let event = std::iter::from_fn(|| events.try_recv().ok())
-            .find(|event| {
-                crate::notification_dispatch::release_event_type_name(event.kind).is_some()
-            })
+            .find(|event| crate::notification_dispatch::release_event_type(event.kind).is_some())
             .unwrap();
-        let name = crate::notification_dispatch::release_event_type_name(event.kind).unwrap();
+        let name = crate::notification_dispatch::release_event_type(event.kind).unwrap();
         let sent = async || {
             crate::notification_dispatch::dispatch_release_event(&ctx.pool, &event)
                 .await

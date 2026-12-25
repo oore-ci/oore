@@ -42,8 +42,6 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub(crate) const HEALTH_CHECK_INTERVAL_SECS: i64 = 15 * 60;
 pub(crate) const MAX_REASON_LEN: usize = 500;
 
-// ── Store seam ──────────────────────────────────────────────────
-
 /// A change the store must apply before Oore records it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum StoreChange {
@@ -217,8 +215,6 @@ impl<'a> From<&'a AppState> for ReleaseDeps<'a> {
         }
     }
 }
-
-// ── Domain ──────────────────────────────────────────────────────
 
 /// Who made a change. `System` is the daemon or a store callback.
 #[derive(Debug, Clone)]
@@ -1220,8 +1216,6 @@ pub async fn approve_release(
     Ok(release)
 }
 
-// ── Store sync ──────────────────────────────────────────────────
-
 /// The changes that bring a release in line with what the store reports.
 /// Oore's pause does not touch Play, so a paused release that Play still
 /// rolls out is left alone.
@@ -1304,8 +1298,6 @@ pub(crate) async fn sync_release_with_store(
         .await
         .map_err(|error| anyhow::anyhow!("{error:?}"))
 }
-
-// ── Rollout schedule ────────────────────────────────────────────
 
 /// A history note that the schedule is held or continues, without a change.
 pub(crate) async fn note_rollout_hold(
@@ -1538,8 +1530,6 @@ pub(crate) async fn run_rollout_tick(
     }
     Ok(())
 }
-
-// ── HTTP handlers ───────────────────────────────────────────────
 
 pub(crate) fn user_actor(auth: &AuthUser) -> ReleaseActor {
     ReleaseActor::User {

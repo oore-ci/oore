@@ -512,6 +512,14 @@ pub(crate) mod test_db {
             .expect("connect test in-memory sqlite")
     }
 
+    /// Serves `app` on a free local port, which it returns.
+    pub(crate) async fn serve(app: axum::Router) -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        port
+    }
+
     /// Returns a fresh, isolated in-memory SQLite pool with all migrations applied.
     pub(crate) async fn pool() -> SqlitePool {
         let template = SqliteOwnedBuf::try_from(template_db_bytes().await)
@@ -558,7 +566,9 @@ pub(crate) mod test_db {
         let metrics = metrics_exporter_prometheus::PrometheusBuilder::new()
             .build_recorder()
             .handle();
-        let router = crate::build_router(store, key, metrics).await.unwrap();
+        let router = crate::build_router_with_recovery(store, key, metrics, Default::default())
+            .await
+            .unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
         tokio::spawn(async move {

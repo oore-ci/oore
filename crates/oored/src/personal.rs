@@ -976,7 +976,7 @@ async fn send_due_emails(pool: &SqlitePool, encryption_key: &[u8]) -> anyhow::Re
     for row in rows {
         let id: String = row.get("id");
         mailer.recipients = vec![row.get("email")];
-        let sent = crate::notification_dispatch::send_email(
+        let sent = crate::notification_dispatch::send_email_notification(
             &mailer,
             &row.get::<String, _>("subject"),
             &row.get::<String, _>("html_body"),

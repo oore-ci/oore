@@ -1614,10 +1614,8 @@ mod tests {
                 }
             }),
         );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        (format!("http://{addr}"), seen)
+        let port = crate::store::test_db::serve(app).await;
+        (format!("http://127.0.0.1:{port}"), seen)
     }
 
     async fn configure(pool: &SqlitePool, base_url: &str, auto_explain_since: Option<i64>) {
