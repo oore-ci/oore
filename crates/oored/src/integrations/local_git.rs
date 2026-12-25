@@ -188,17 +188,21 @@ pub(crate) async fn compare_commits(
     ))?
 }
 
-struct LocalGitRepoInspection {
-    canonical_str: String,
-    default_branch: Option<String>,
-    repo_name: String,
+pub(crate) struct LocalGitRepoInspection {
+    pub canonical_str: String,
+    pub default_branch: Option<String>,
+    pub repo_name: String,
 }
 
-async fn inspect_local_git_repo(raw_path: &str) -> Result<LocalGitRepoInspection, ApiFailure> {
+/// `field` is the request field that errors name.
+pub(crate) async fn inspect_local_git_repo(
+    raw_path: &str,
+    field: &'static str,
+) -> Result<LocalGitRepoInspection, ApiFailure> {
     let raw_path = raw_path.to_string();
     tokio::task::spawn_blocking(move || {
-        let canonical_path = normalize_repo_path(&raw_path, "repository_path")?;
-        assert_git_repo(&canonical_path, "repository_path")?;
+        let canonical_path = normalize_repo_path(&raw_path, field)?;
+        assert_git_repo(&canonical_path, field)?;
 
         let default_branch = resolve_default_branch(&canonical_path);
         let canonical_str = canonical_path.to_string_lossy().into_owned();
@@ -215,7 +219,71 @@ async fn inspect_local_git_repo(raw_path: &str) -> Result<LocalGitRepoInspection
         })
     })
     .await
-    .map_err(map_store_error("Failed to inspect repository_path"))?
+    .map_err(map_store_error("Failed to inspect the repository"))?
+}
+
+pub(crate) struct LocalGitRegistration {
+    pub integration_id: String,
+    pub installation_id: String,
+    pub repository_id: String,
+    pub created_at: i64,
+}
+
+/// Stores a local repository with an integration and installation of its own.
+pub(crate) async fn register_local_git_repo(
+    pool: &sqlx::SqlitePool,
+    actor_user_id: &str,
+    display_name: &str,
+    inspection: &LocalGitRepoInspection,
+) -> sqlx::Result<LocalGitRegistration> {
+    let now = now_unix();
+    let integration_id = Uuid::new_v4().to_string();
+    let installation_id = Uuid::new_v4().to_string();
+    let repository_id = Uuid::new_v4().to_string();
+
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "INSERT INTO integrations (id, provider, host_url, auth_mode, status, display_name, created_by, created_at, updated_at) \
+         VALUES (?1, 'local_git', 'local://filesystem', 'local_path', 'active', ?2, ?3, ?4, ?4)",
+    )
+    .bind(&integration_id)
+    .bind(display_name)
+    .bind(actor_user_id)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query(
+        "INSERT INTO integration_installations (id, integration_id, external_id, account_name, account_type, permissions, created_at, updated_at) \
+         VALUES (?1, ?2, ?3, 'local', 'filesystem', '{}', ?4, ?4)",
+    )
+    .bind(&installation_id)
+    .bind(&integration_id)
+    .bind(&inspection.canonical_str)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query(
+        "INSERT INTO integration_repositories (id, installation_id, external_id, full_name, default_branch, is_private, html_url, created_at, updated_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, ?7)",
+    )
+    .bind(&repository_id)
+    .bind(&installation_id)
+    .bind(&inspection.canonical_str)
+    .bind(&inspection.repo_name)
+    .bind(&inspection.default_branch)
+    .bind(&inspection.canonical_str)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(LocalGitRegistration {
+        integration_id,
+        installation_id,
+        repository_id,
+        created_at: now,
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -383,17 +451,14 @@ pub async fn create_local_git_integration(
 
     let pool = state.db.clone();
 
-    let inspection = inspect_local_git_repo(&req.repository_path).await?;
-    let canonical_str = inspection.canonical_str.clone();
-    let default_branch = inspection.default_branch;
-    let repo_name = inspection.repo_name;
+    let inspection = inspect_local_git_repo(&req.repository_path, "repository_path").await?;
     let display_name = req
         .display_name
         .as_ref()
         .map(|value| value.trim())
         .filter(|value| !value.is_empty())
         .map(ToString::to_string)
-        .unwrap_or_else(|| repo_name.clone());
+        .unwrap_or_else(|| inspection.repo_name.clone());
 
     let existing_id: Option<String> = sqlx::query_scalar(
         "SELECT i.id FROM integrations i \
@@ -402,7 +467,7 @@ pub async fn create_local_git_integration(
          WHERE i.provider = 'local_git' AND r.external_id = ?1 \
          LIMIT 1",
     )
-    .bind(&canonical_str)
+    .bind(&inspection.canonical_str)
     .fetch_optional(&pool)
     .await
     .map_err(map_store_error("Failed to check existing integrations"))?;
@@ -413,60 +478,12 @@ pub async fn create_local_git_integration(
         ));
     }
 
-    let now = now_unix();
-    let integration_id = Uuid::new_v4().to_string();
-    let installation_id = Uuid::new_v4().to_string();
-    let repository_id = Uuid::new_v4().to_string();
-
-    let mut tx = pool
-        .begin()
+    let ids = register_local_git_repo(&pool, &auth.0.user_id, &display_name, &inspection)
         .await
         .map_err(map_store_error("Failed to create integration"))?;
-    sqlx::query(
-        "INSERT INTO integrations (id, provider, host_url, auth_mode, status, display_name, created_by, created_at, updated_at) \
-         VALUES (?1, 'local_git', 'local://filesystem', 'local_path', 'active', ?2, ?3, ?4, ?4)",
-    )
-    .bind(&integration_id)
-    .bind(&display_name)
-    .bind(&auth.0.user_id)
-    .bind(now)
-    .execute(&mut *tx)
-    .await
-    .map_err(map_store_error("Failed to create integration"))?;
-
-    sqlx::query(
-        "INSERT INTO integration_installations (id, integration_id, external_id, account_name, account_type, permissions, created_at, updated_at) \
-         VALUES (?1, ?2, ?3, 'local', 'filesystem', '{}', ?4, ?4)",
-    )
-    .bind(&installation_id)
-    .bind(&integration_id)
-    .bind(&canonical_str)
-    .bind(now)
-    .execute(&mut *tx)
-    .await
-    .map_err(map_store_error("Failed to create integration installation"))?;
-
-    sqlx::query(
-        "INSERT INTO integration_repositories (id, installation_id, external_id, full_name, default_branch, is_private, html_url, created_at, updated_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, ?7)",
-    )
-    .bind(&repository_id)
-    .bind(&installation_id)
-    .bind(&canonical_str)
-    .bind(&repo_name)
-    .bind(&default_branch)
-    .bind(&canonical_str)
-    .bind(now)
-    .execute(&mut *tx)
-    .await
-    .map_err(map_store_error("Failed to register repository"))?;
-    tx.commit()
-        .await
-        .map_err(map_store_error("Failed to create integration"))?;
-
     let details = serde_json::json!({
         "provider": "local_git",
-        "repository_path": canonical_str,
+        "repository_path": inspection.canonical_str,
         "created_by": auth.0.email,
     })
     .to_string();
@@ -475,19 +492,19 @@ pub async fn create_local_git_integration(
         Some(&auth.0.user_id),
         "integration_created",
         "integration",
-        Some(&integration_id),
+        Some(&ids.integration_id),
         Some(&details),
     )
     .await;
 
     info!(
-        integration_id = %integration_id,
-        repo_name = %repo_name,
+        integration_id = %ids.integration_id,
+        repo_name = %inspection.repo_name,
         "local git integration created"
     );
 
     let integration = Integration {
-        id: integration_id,
+        id: ids.integration_id,
         provider: "local_git".to_string(),
         host_url: "local://filesystem".to_string(),
         auth_mode: "local_path".to_string(),
@@ -498,19 +515,19 @@ pub async fn create_local_git_integration(
         app_id: None,
         app_slug: None,
         created_by: auth.0.user_id,
-        created_at: now,
-        updated_at: now,
+        created_at: ids.created_at,
+        updated_at: ids.created_at,
     };
     let repository = IntegrationRepository {
-        id: repository_id,
-        installation_id,
-        external_id: canonical_str.clone(),
-        full_name: repo_name,
-        default_branch,
+        id: ids.repository_id,
+        installation_id: ids.installation_id,
+        external_id: inspection.canonical_str,
+        full_name: inspection.repo_name,
+        default_branch: inspection.default_branch,
         is_private: true,
         avatar_url: None,
-        created_at: now,
-        updated_at: now,
+        created_at: ids.created_at,
+        updated_at: ids.created_at,
     };
 
     Ok(Json(CreateLocalGitIntegrationResponse {

@@ -574,10 +574,9 @@ fn settings_track(config: &AppStorePublishConfig) -> String {
 /// The settings an upload went out with. The runner reports the TestFlight
 /// groups it uploaded for, which a `.oore.yaml` `publish.testflight` may
 /// have chosen and the saved settings may no longer list, so the release and
-/// its monitor use them. A runner that predates `testflight_groups` reports
-/// only the track; a track the saved settings don't produce is read as its
-/// groups. Credentials stay the saved ones; release notes the runner read
-/// from the repository (`release_notes_dir`) replace the saved ones.
+/// its monitor use them. An App Store upload reports none. Credentials stay
+/// the saved ones; release notes the runner read from the repository
+/// (`release_notes_dir`) replace the saved ones.
 fn uploaded_config(
     mut config: AppStorePublishConfig,
     reported: &RunnerPublishResult,
@@ -599,22 +598,12 @@ fn uploaded_config(
             .filter(|group| !group.is_empty())
             .collect(),
         None => {
-            let track = reported.track.trim();
             // The file can send to the App Store a pipeline whose settings
             // name TestFlight.
-            if track == "app_store" {
+            if reported.track.trim() == "app_store" {
                 config.destination = AppStoreDestination::AppStore;
-                return config;
             }
-            if track.is_empty() || track == settings_track(&config) {
-                return config;
-            }
-            track
-                .split(", ")
-                .map(str::trim)
-                .filter(|group| !group.is_empty())
-                .map(str::to_string)
-                .collect()
+            return config;
         }
     };
     if groups.is_empty() {
@@ -2190,29 +2179,15 @@ pub(crate) async fn promote_with(
             "Oore did not upload this release to App Store Connect, so it cannot find its build there",
         )
     })?;
-    let build_id = link.asc_build_id.clone().ok_or_else(|| {
-        refused(
+    // The upload's monitor stores both together once Apple lists the build.
+    let (Some(app_id), Some(build_id)) = (link.asc_app_id.clone(), link.asc_build_id.clone())
+    else {
+        return Err(refused(
             "no_source_release",
             "App Store Connect has not listed this build yet; promote it once it is in TestFlight",
-        )
-    })?;
-    let label = format!("{} ({})", link.version, link.build_number);
-    let app_id = match link.asc_app_id.clone() {
-        Some(id) => id,
-        None => asc
-            .find_app_id(&link.bundle_id)
-            .await
-            .map_err(asc_failed)?
-            .ok_or_else(|| {
-                refused(
-                    "no_source_release",
-                    format!(
-                        "App Store Connect has no app with bundle ID {}",
-                        link.bundle_id
-                    ),
-                )
-            })?,
+        ));
     };
+    let label = format!("{} ({})", link.version, link.build_number);
     let beta = asc.beta_detail(&build_id).await.map_err(asc_failed)?;
     if testflight_expired(&beta) {
         return Err(refused(
@@ -3089,17 +3064,15 @@ mod tests {
 
     #[tokio::test]
     async fn an_upload_records_the_groups_the_runner_reports() {
-        for (track, groups) in [("Beta", Some(&["Beta"][..])), ("Beta", None)] {
-            let ctx = MonitorCtx::upload().await;
-            record_upload(ctx.deps(), "b1", &reported(track, groups))
-                .await
-                .unwrap()
-                .unwrap();
-            let (track, config) = recorded(&ctx.pool).await;
-            assert_eq!(track, "Beta");
-            assert_eq!(config.destination, AppStoreDestination::Testflight);
-            assert_eq!(config.testflight_groups, vec!["Beta"]);
-        }
+        let ctx = MonitorCtx::upload().await;
+        record_upload(ctx.deps(), "b1", &reported("Beta", Some(&["Beta"])))
+            .await
+            .unwrap()
+            .unwrap();
+        let (track, config) = recorded(&ctx.pool).await;
+        assert_eq!(track, "Beta");
+        assert_eq!(config.destination, AppStoreDestination::Testflight);
+        assert_eq!(config.testflight_groups, vec!["Beta"]);
     }
 
     #[test]
@@ -3149,21 +3122,9 @@ mod tests {
     }
 
     #[test]
-    fn without_reported_groups_a_matching_track_keeps_the_settings() {
-        let saved = AppStorePublishConfig {
-            destination: AppStoreDestination::AppStore,
-            submit_for_review: true,
-            ..testflight(&["QA"])
-        };
+    fn without_reported_groups_the_settings_stay() {
+        let saved = testflight(&["QA"]);
         assert_eq!(uploaded_config(saved.clone(), &reported("", None)), saved);
-        let file = uploaded_config(saved, &reported("Beta", None));
-        assert_eq!(file.destination, AppStoreDestination::Testflight);
-        assert_eq!(file.testflight_groups, vec!["Beta"]);
-        let both = testflight(&["Internal", "QA"]);
-        assert_eq!(
-            uploaded_config(both.clone(), &reported("Internal, QA", None)),
-            both
-        );
     }
 
     #[derive(Default)]

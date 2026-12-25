@@ -14,6 +14,9 @@ use chrono::{Local, TimeZone};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use install_manifest::{InstallComponent, InstallProfile};
 use oore_cli_ui::{PromptResult, SelectChoice, Terminal};
+use oore_contract::runtime_update_preflight::{
+    DAEMON_SERVICE_LABEL, SERVICE_PATH, UPDATE_SERVICE_LABEL,
+};
 use oore_contract::{
     ApiError, BootstrapTokenRecord, BootstrapTokenVerifyRequest, BootstrapTokenVerifyResponse,
     DeferredRuntimeUpdateRequest, LOCAL_RECOVERY_MAX_TTL_SECS, LOCAL_RECOVERY_MIN_TTL_SECS,
@@ -381,7 +384,7 @@ fn legacy_component_artifact_exists_inner(
     }
     if component == InstallComponent::ControlPlane
         && cfg!(target_os = "macos")
-        && managed_services::launchd_job_exists(UPDATER_SERVICE_LABEL)?
+        && managed_services::launchd_job_exists(UPDATE_SERVICE_LABEL)?
     {
         return Ok(true);
     }
@@ -777,7 +780,7 @@ struct BackupRestoreArgs {
     #[arg(long, hide = true)]
     key_file: Option<PathBuf>,
     /// Parent-owned staging directory. This option is reserved for updates.
-    #[arg(long, hide = true)]
+    #[arg(long, hide = true, requires = "prepare_only")]
     stage_dir: Option<PathBuf>,
     /// Prepare verified restore files without mutating live state.
     #[arg(long, hide = true, requires = "stage_dir")]
@@ -2065,52 +2068,6 @@ fn encrypt_secret(plaintext: &str, key: &[u8]) -> anyhow::Result<String> {
     Ok(BASE64.encode(out))
 }
 
-fn normalize_email(raw: &str) -> anyhow::Result<String> {
-    let email = raw.trim().to_lowercase();
-    if email.is_empty() || email.len() > 256 || !email.contains('@') {
-        anyhow::bail!("owner email must be a valid email address");
-    }
-    Ok(email)
-}
-
-fn normalize_header_name(raw: &str) -> anyhow::Result<String> {
-    let header = raw.trim().to_ascii_lowercase();
-    let valid = !header.is_empty()
-        && header.len() <= 128
-        && header.chars().all(|ch| {
-            ch.is_ascii_alphanumeric()
-                || matches!(
-                    ch,
-                    '!' | '#'
-                        | '$'
-                        | '%'
-                        | '&'
-                        | '\''
-                        | '*'
-                        | '+'
-                        | '-'
-                        | '.'
-                        | '^'
-                        | '_'
-                        | '`'
-                        | '|'
-                        | '~'
-                )
-        });
-    if !valid {
-        anyhow::bail!("trusted proxy user email header is invalid");
-    }
-    Ok(header)
-}
-
-fn trusted_proxy_subject_for_email(email: &str) -> String {
-    format!("trusted-proxy::{}", email.trim().to_lowercase())
-}
-
-fn local_subject_for_email(email: &str) -> String {
-    format!("local::{}", email.trim().to_lowercase())
-}
-
 fn resolve_secret_value(
     value: Option<&str>,
     file: Option<&str>,
@@ -2488,7 +2445,8 @@ fn parse_trusted_proxy_init_args(
     shared_secret_file: Option<&str>,
     missing_secret_msg: &str,
 ) -> anyhow::Result<(String, Vec<String>, String)> {
-    let header = normalize_header_name(user_email_header)?;
+    let header = oore_contract::normalize_header_name(user_email_header)
+        .context("trusted proxy user email header is invalid")?;
     let cidrs = normalize_trusted_proxy_cidrs(trusted_proxy_cidrs)?;
     let secret = resolve_secret_value(
         shared_secret,
@@ -2579,19 +2537,20 @@ async fn handle_setup_init(args: SetupInitArgs, quiet: bool) -> anyhow::Result<(
         ensure_offline_setup_init_allowed(state.setup_state, args.force)?;
     }
 
-    let owner_email = normalize_email(&args.owner_email)?;
+    let owner_email = oore_contract::normalize_email(&args.owner_email)
+        .context("owner email must be a valid email address")?;
     let now = now_epoch_secs();
 
     let (runtime_mode, remote_auth_mode, owner_subject) = match args.mode {
         SetupInitMode::Local => (
             RuntimeMode::Local,
             RemoteAuthMode::Oidc,
-            local_subject_for_email(&owner_email),
+            oore_contract::local_subject_for_email(&owner_email),
         ),
         SetupInitMode::TrustedProxy => (
             RuntimeMode::Remote,
             RemoteAuthMode::TrustedProxy,
-            trusted_proxy_subject_for_email(&owner_email),
+            oore_contract::trusted_proxy_subject_for_email(&owner_email),
         ),
     };
 
@@ -2788,7 +2747,8 @@ async fn handle_setup_init_via_daemon(
         return Ok(());
     }
     ensure_setup_init_allowed(status.state, args.force)?;
-    let owner_email = normalize_email(&args.owner_email)?;
+    let owner_email = oore_contract::normalize_email(&args.owner_email)
+        .context("owner email must be a valid email address")?;
     let session = acquire_session(&client, daemon_url, args.state_file.as_deref()).await?;
 
     let (runtime_mode, remote_auth_mode) = match args.mode {
@@ -4382,9 +4342,7 @@ async fn handle_runner_register_with_lifecycle_lock(
         .await?;
 
     if !resp.status().is_success() {
-        let status = resp.status().as_u16();
-        let msg = extract_error_message(resp).await;
-        anyhow::bail!("Registration failed (HTTP {status}): {msg}");
+        return Err(refused("runner registration", resp).await.into());
     }
 
     let result: RegisterRunnerResponse = resp.json().await?;
@@ -4461,11 +4419,12 @@ async fn rollback_registered_runner(
         return Ok(());
     }
 
-    let body = response.text().await.unwrap_or_default();
-    if let Ok(error) = serde_json::from_str::<ApiError>(&body) {
-        anyhow::bail!("{} - {}", error.code, error.error);
-    }
-    anyhow::bail!("daemon returned HTTP {status}")
+    Err(refused("runner rollback", response).await.into())
+}
+
+async fn refused(what: &str, response: reqwest::Response) -> cli_contract::CliError {
+    let status = response.status().as_u16();
+    cli_contract::CliError::from_api(status, what, &response.text().await.unwrap_or_default())
 }
 
 /// Apply `runner.env` as environment variables the environment does not
@@ -7558,22 +7517,14 @@ fn backup_restore(args: BackupRestoreArgs) -> anyhow::Result<()> {
         );
     }
 
-    let outcome = if let Some(stage) = args.stage_dir.as_deref() {
-        unpack_backup(&args.input, stage)?;
-        commit_prepared_backup_restore(stage, &database, &key, true, false)?
-    } else {
-        restore_verified_backup(&args.input, &database, &key)?
-    };
+    let outcome = restore_verified_backup(&args.input, &database, &key)?;
     println!("Restored backup: {}", args.input.display());
     print_managed_runner_recovery(&outcome);
     Ok(())
 }
 
-const DAEMON_SERVICE_LABEL: &str = "build.oore.oored";
 const WEB_SERVICE_LABEL: &str = "build.oore.oore-web";
 const RUNNER_SERVICE_LABEL: &str = "build.oore.oore-runner";
-const UPDATER_SERVICE_LABEL: &str = "build.oore.oore-updater";
-const RUNNER_SERVICE_PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
 const RUNNER_STABLE_RUNNING_POLLS: usize = 4;
 const RUNNER_AUTHENTICATED_START_POLLS: usize = 120;
 const RUNNER_HANDOFF_POLLS: usize = 120;
@@ -8709,7 +8660,7 @@ async fn handle_runner_install_service_inner(
     let home = dirs::home_dir().context("could not determine home directory")?;
     let logs = working_dir.join("logs");
     let log_path = logs.join("oore-runner.log");
-    let path = RUNNER_SERVICE_PATH;
+    let path = SERVICE_PATH;
     ensure_runner_log_path(&logs, &log_path)?;
     let acknowledgement = ensure_runner_acknowledgement_path(&working_dir)?;
 

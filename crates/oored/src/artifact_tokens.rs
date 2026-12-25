@@ -20,9 +20,7 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::extractors::AuthUser;
-use crate::project_rbac::{
-    ProjectPermission, require_project_permission, resolve_effective_project_role,
-};
+use crate::project_rbac::{ProjectPermission, require_project_access};
 use crate::token::{generate_token, hash_token};
 use crate::util::{
     ApiFailure, ApiResult, api_err, bad_request, forbidden, log_internal_err, map_store_error,
@@ -40,15 +38,8 @@ async fn require_project_artifact_write(
     auth: &AuthUser,
     project_id: &str,
 ) -> Result<(), ApiFailure> {
-    let effective = resolve_effective_project_role(
-        pool,
-        &auth.0.user_id,
-        &auth.0.role,
-        project_id,
-        &auth.0.auth_source,
-    )
-    .await?;
-    require_project_permission(&effective, ProjectPermission::WriteArtifacts)
+    require_project_access(pool, &auth.0, project_id, ProjectPermission::WriteArtifacts).await?;
+    Ok(())
 }
 
 async fn load_artifact_access(

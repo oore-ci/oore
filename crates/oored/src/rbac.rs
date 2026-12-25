@@ -1,80 +1,41 @@
 use crate::util::{ApiFailure, forbidden};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use crate::session::{Ability, AbilityCheck, GateCheck, current_ability_check, record_gated};
 
-/// The token ability an instance-level `resource`/`action` pair needs.
-pub fn ability_for(resource: &str, action: &str) -> Ability {
-    match (resource, action) {
-        (_, "read") => Ability::Read,
-        ("builds", "write" | "cancel") | ("artifacts", "write") => Ability::Build,
-        _ => Ability::Manage,
+/// The token ability an instance-level action needs.
+pub fn ability_for(action: &str) -> Ability {
+    if action == "read" {
+        Ability::Read
+    } else {
+        Ability::Manage
     }
 }
 
 const POLICY: &str = include_str!("../rbac_policy.csv");
 
-struct ParsedPolicy {
-    /// Direct allow rules: `(subject, object, action)`.
-    allows: HashSet<(&'static str, &'static str, &'static str)>,
-    /// Role inheritance edges (`g, child, parent`).
-    inherits: HashMap<&'static str, Vec<&'static str>>,
-}
+/// The `(role, resource, action)` rows the policy allows.
+type Policy = HashSet<(&'static str, &'static str, &'static str)>;
 
-impl ParsedPolicy {
-    fn parse(csv: &'static str) -> anyhow::Result<Self> {
-        let mut allows = HashSet::new();
-        let mut inherits: HashMap<&'static str, Vec<&'static str>> = HashMap::new();
-        for (index, raw_line) in csv.lines().enumerate() {
-            let line = raw_line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            let parts: Vec<&'static str> = line.split(',').map(str::trim).collect();
-            match parts.as_slice() {
-                ["p", sub, obj, act] => {
-                    allows.insert((*sub, *obj, *act));
-                }
-                ["g", child, parent] => {
-                    inherits.entry(*child).or_default().push(*parent);
-                }
-                _ => {
-                    anyhow::bail!("invalid RBAC policy line {}: {raw_line}", index + 1);
-                }
-            }
+fn parse_policy(csv: &'static str) -> anyhow::Result<Policy> {
+    let mut allows = HashSet::new();
+    for (index, raw_line) in csv.lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
         }
-        Ok(Self { allows, inherits })
+        let parts: Vec<&'static str> = line.split(',').map(str::trim).collect();
+        let ["p", role, resource, action] = parts.as_slice() else {
+            anyhow::bail!("invalid RBAC policy line {}: {raw_line}", index + 1);
+        };
+        allows.insert((*role, *resource, *action));
     }
-
-    fn allows(&self, role: &str, resource: &str, action: &str) -> bool {
-        if self.allows.contains(&(role, resource, action)) {
-            return true;
-        }
-        if self.inherits.is_empty() {
-            return false;
-        }
-        let mut stack = vec![role];
-        let mut visited = HashSet::new();
-        while let Some(current) = stack.pop() {
-            if !visited.insert(current) {
-                continue;
-            }
-            if let Some(parents) = self.inherits.get(current) {
-                for &parent in parents {
-                    if self.allows.contains(&(parent, resource, action)) {
-                        return true;
-                    }
-                    stack.push(parent);
-                }
-            }
-        }
-        false
-    }
+    Ok(allows)
 }
 
 /// Static RBAC policy enforcer backed by `rbac_policy.csv`.
 pub struct CasbinEnforcer {
-    policy: ParsedPolicy,
+    policy: Policy,
 }
 
 impl CasbinEnforcer {
@@ -86,7 +47,7 @@ impl CasbinEnforcer {
         if !self.role_allows(role, resource, action) {
             return false;
         }
-        let ability = ability_for(resource, action);
+        let ability = ability_for(action);
         match current_ability_check(ability) {
             AbilityCheck::Allowed => true,
             AbilityCheck::Denied => false,
@@ -106,14 +67,14 @@ impl CasbinEnforcer {
     /// The role check alone, without the request's token. For checking the
     /// person who approves a gated call.
     pub fn role_allows(&self, role: &str, resource: &str, action: &str) -> bool {
-        self.policy.allows(role, resource, action)
+        self.policy.contains(&(role, resource, action))
     }
 }
 
 /// Initialise the RBAC enforcer from the embedded policy table.
 pub async fn init_enforcer() -> anyhow::Result<CasbinEnforcer> {
     Ok(CasbinEnforcer {
-        policy: ParsedPolicy::parse(POLICY)?,
+        policy: parse_policy(POLICY)?,
     })
 }
 
@@ -152,37 +113,20 @@ mod tests {
             assert!(enforcer.role_allows(role, "api_tokens", "delete"));
         }
 
-        // Developers can work with pipelines, builds, artifacts, and own API tokens,
-        // but cannot mutate instance settings, users, or integrations.
-        assert!(enforcer.role_allows("developer", "builds", "write"));
-        assert!(enforcer.role_allows("developer", "builds", "cancel"));
-        assert!(enforcer.role_allows("developer", "pipelines", "write"));
+        // Developers read pipelines and manage their own API tokens, but cannot
+        // touch instance settings, users or integrations.
+        assert!(enforcer.role_allows("developer", "pipelines", "read"));
         assert!(enforcer.role_allows("developer", "api_tokens", "write"));
         assert!(!enforcer.role_allows("developer", "instance_settings", "read"));
         assert!(!enforcer.role_allows("developer", "projects", "write"));
         assert!(!enforcer.role_allows("developer", "users", "read"));
 
-        // QA viewers have read-only access to projects/pipelines/builds/artifacts/integrations.
-        assert!(enforcer.role_allows("qa_viewer", "builds", "read"));
-        assert!(enforcer.role_allows("qa_viewer", "artifacts", "read"));
-        assert!(!enforcer.role_allows("qa_viewer", "builds", "write"));
+        // QA viewers only read pipelines and integrations.
+        assert!(enforcer.role_allows("qa_viewer", "pipelines", "read"));
         assert!(!enforcer.role_allows("qa_viewer", "runners", "read"));
         assert!(!enforcer.role_allows("qa_viewer", "api_tokens", "read"));
 
         // Unknown roles are denied everything.
-        assert!(!enforcer.role_allows("stranger", "projects", "read"));
-    }
-
-    #[test]
-    fn role_inheritance_rules_resolve_transitively() {
-        let policy = ParsedPolicy::parse(
-            "p, base, builds, read\n\
-             g, child, mid\n\
-             g, mid, base\n\
-             g, base, child\n",
-        )
-        .unwrap();
-        assert!(policy.allows("child", "builds", "read"));
-        assert!(!policy.allows("child", "builds", "write"));
+        assert!(!enforcer.role_allows("stranger", "pipelines", "read"));
     }
 }

@@ -9,10 +9,9 @@ use oore_contract::{
 };
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::{Row, SqlitePool};
-use tracing::info;
 use uuid::Uuid;
 
-use crate::util::{local_subject_for_email, now_unix, resolve_oored_data_dir};
+use crate::util::{now_unix, resolve_oored_data_dir};
 
 /// Embedded SQLite migrations, compiled once for the entire crate.
 pub(crate) static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
@@ -191,66 +190,6 @@ impl SetupStore {
         &self.path
     }
 
-    /// Ensure the owner user row exists in the `users` table.
-    ///
-    /// Called on startup after migrations. If `setup_state == Ready` and the
-    /// `users` table has zero rows, backfill the owner from the setup state
-    /// file. This handles existing instances upgraded from before migration 002.
-    pub async fn ensure_owner_user(&self) -> anyhow::Result<()> {
-        let sf = self.load().await?;
-        if sf.setup_state != SetupState::Ready {
-            return Ok(());
-        }
-
-        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
-            .fetch_one(&self.pool)
-            .await
-            .context("failed to count users")?;
-
-        if count > 0 {
-            return Ok(());
-        }
-
-        let owner = sf
-            .owner
-            .as_ref()
-            .context("setup is Ready but no owner record exists")?;
-        let oidc_subject = owner
-            .oidc_subject
-            .clone()
-            .unwrap_or_else(|| local_subject_for_email(&owner.email));
-
-        let user_id = Uuid::new_v4().to_string();
-        let now = now_unix();
-
-        sqlx::query(
-            "INSERT INTO users (id, email, oidc_subject, display_name, role, status, created_at, updated_at) \
-             VALUES (?1, ?2, ?3, ?4, 'owner', 'active', ?5, ?5)",
-        )
-        .bind(&user_id)
-        .bind(&owner.email)
-        .bind(&oidc_subject)
-        .bind(&owner.email)
-        .bind(now)
-        .execute(&self.pool)
-        .await
-        .context("failed to backfill owner user")?;
-
-        // Audit log
-        write_audit_log(
-            &self.pool,
-            Some(&user_id),
-            "owner_backfilled",
-            "user",
-            Some(&user_id),
-            None,
-        )
-        .await?;
-
-        info!(email = %owner.email, "backfilled owner user from setup state");
-        Ok(())
-    }
-
     /// If no setup state row exists, create one with initial
     /// `BootstrapPending` state, a fresh UUID instance id, and the current
     /// timestamp. If it already exists, just load and return it.
@@ -379,6 +318,36 @@ pub async fn write_audit_log(
     .await
     .context("failed to write audit log")?;
     Ok(())
+}
+
+/// Makes `email` the active owner with this sign-in subject, and returns the
+/// user's id.
+pub(crate) async fn upsert_owner(
+    pool: &SqlitePool,
+    email: &str,
+    oidc_subject: &str,
+    now: i64,
+) -> sqlx::Result<String> {
+    sqlx::query(
+        "INSERT INTO users (id, email, oidc_subject, display_name, role, status, created_at, updated_at) \
+         VALUES (?1, ?2, ?3, ?2, 'owner', 'active', ?4, ?4) \
+         ON CONFLICT(email) DO UPDATE SET \
+            oidc_subject = excluded.oidc_subject, \
+            display_name = excluded.display_name, \
+            role = 'owner', \
+            status = 'active', \
+            updated_at = excluded.updated_at",
+    )
+    .bind(Uuid::new_v4().to_string())
+    .bind(email)
+    .bind(oidc_subject)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    sqlx::query_scalar("SELECT id FROM users WHERE lower(email) = lower(?1) LIMIT 1")
+        .bind(email)
+        .fetch_one(pool)
+        .await
 }
 
 /// Fire-and-forget wrapper around [`write_audit_log`] that logs a warning on failure.
@@ -630,6 +599,7 @@ pub(crate) mod test_db {
                 .create_session(user_id, 3600)
                 .await
                 .unwrap()
+                .0
         }
 
         pub(crate) async fn request(

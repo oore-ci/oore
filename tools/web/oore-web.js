@@ -1664,14 +1664,6 @@ function validateUpdateManifest(manifest) {
   ])
   const seen = new Set()
   for (const entry of manifest.entries) {
-    if (entry && entry.state === undefined) {
-      entry.state =
-        manifest.phase === 'prepared'
-          ? 'pending'
-          : manifest.phase === 'committed'
-            ? 'published'
-            : 'publishing'
-    }
     const expected = allowed.get(entry?.key)
     if (
       !expected ||

@@ -264,16 +264,6 @@ pub fn median_upper(values: &mut [i64]) -> Option<i64> {
     Some(values[values.len() / 2])
 }
 
-/// Canonical OIDC-style subject identifier for a local user account.
-pub fn local_subject_for_email(email: &str) -> String {
-    format!("local::{}", email.trim().to_lowercase())
-}
-
-/// Canonical subject identifier for a trusted-proxy user account.
-pub fn trusted_proxy_subject_for_email(email: &str) -> String {
-    format!("trusted-proxy::{}", email.trim().to_lowercase())
-}
-
 /// Whether a write failed on a UNIQUE constraint, as when a concurrent request
 /// inserted the same name between a check and the insert.
 pub fn is_unique_violation(error: &sqlx::Error) -> bool {

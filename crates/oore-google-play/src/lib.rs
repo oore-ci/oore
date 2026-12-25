@@ -416,7 +416,7 @@ fn retry_after(response: &reqwest::Response) -> Option<Duration> {
 /// Send `request` and parse its JSON reply. A failure names `action`, the
 /// HTTP status and Google's own error message, plus a hint on 401 and 403.
 /// A 429 or 5xx is retried; so is a lost connection on a GET, PUT or DELETE.
-pub async fn play_json<T: serde::de::DeserializeOwned>(
+async fn play_json<T: serde::de::DeserializeOwned>(
     request: reqwest::RequestBuilder,
     action: &str,
 ) -> anyhow::Result<T> {
@@ -684,6 +684,26 @@ impl<'a> PlayEdits<'a> {
         )
         .await?;
         Ok(tracks.tracks)
+    }
+
+    /// The version code of every bundle uploaded to the app, on any track or none.
+    pub async fn list_bundles(&self) -> anyhow::Result<Vec<i64>> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Bundle {
+            version_code: i64,
+        }
+        #[derive(Deserialize)]
+        struct Bundles {
+            #[serde(default)]
+            bundles: Vec<Bundle>,
+        }
+        let bundles: Bundles = play_json(
+            self.http.get(self.api("/bundles")).bearer_auth(&self.token),
+            "list bundles",
+        )
+        .await?;
+        Ok(bundles.bundles.iter().map(|b| b.version_code).collect())
     }
 
     // Google's front end answers a bodyless POST with 411 Length Required,

@@ -1055,7 +1055,7 @@ pub struct ConfigV2 {
     /// Signing identities every workflow uses unless it names its own.
     #[serde(default)]
     pub signing: SigningSpec,
-    #[serde(default, deserialize_with = "crate::deserialize_runs_on")]
+    #[serde(default, deserialize_with = "one_or_many")]
     pub runs_on: Vec<String>,
     #[serde(default)]
     pub isolation: BuildIsolation,
@@ -1702,7 +1702,9 @@ impl TriggerSpec {
     }
 }
 
-fn one_or_many<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+pub(crate) fn one_or_many<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<String>, D::Error> {
     struct OneOrMany;
 
     impl<'de> Visitor<'de> for OneOrMany {
@@ -2568,94 +2570,68 @@ impl ConfigV2 {
         }
 
         let mut targets: Vec<EffectiveTarget<'_>> = Vec::new();
-        match workflow_spec.and_then(|spec| spec.targets.as_ref()) {
-            Some(overrides) => {
-                for (platform, spec) in overrides.0.iter() {
-                    let key = platform_key(platform);
-                    let base = self.targets.get(platform);
-                    let (build, build_source) = match (
-                        &spec.build,
-                        base.and_then(|b| b.build.as_ref()),
-                    ) {
-                        (Some(build), _) => {
-                            (build.as_str(), format!("{prefix}targets.{key}.build"))
-                        }
-                        (None, Some(build)) => (build.as_str(), format!("targets.{key}.build")),
-                        (None, None) => {
-                            errors.push(format!(
+        let nothing_changed = TargetSpec::default();
+        let specs: Vec<(&BuildPlatform, &TargetSpec)> =
+            match workflow_spec.and_then(|spec| spec.targets.as_ref()) {
+                Some(overrides) => overrides.0.iter().collect(),
+                None => self
+                    .targets
+                    .iter()
+                    .filter(|(_, spec)| spec.build.is_some())
+                    .map(|(platform, _)| (platform, &nothing_changed))
+                    .collect(),
+            };
+        for (platform, spec) in specs {
+            let key = platform_key(platform);
+            let base = self.targets.get(platform);
+            let (build, build_source) = match (&spec.build, base.and_then(|b| b.build.as_ref())) {
+                (Some(build), _) => (build.as_str(), format!("{prefix}targets.{key}.build")),
+                (None, Some(build)) => (build.as_str(), format!("targets.{key}.build")),
+                (None, None) => {
+                    errors.push(format!(
                                 "{prefix}targets.{key} needs a build command, because there is no top-level targets.{key}"
                             ));
-                            continue;
-                        }
-                    };
-                    let artifacts = match (&spec.artifacts, base.and_then(|b| b.artifacts.as_ref()))
-                    {
-                        (Some(patterns), _) => Some((
-                            patterns.as_slice(),
-                            format!("{prefix}targets.{key}.artifacts"),
-                        )),
-                        (None, Some(patterns)) => {
-                            Some((patterns.as_slice(), format!("targets.{key}.artifacts")))
-                        }
-                        (None, None) => None,
-                    };
-                    // The top-level publish uploads what the top-level build
-                    // makes, so it applies only while the workflow keeps it.
-                    // `false` drops it.
-                    let publish = match &spec.publish {
-                        Some(publish) => publish
-                            .spec()
-                            .map(|publish| (publish, format!("{prefix}targets.{key}.publish"))),
-                        None if spec.build.is_none() => base
-                            .and_then(|b| b.publish.as_ref())
-                            .and_then(TargetPublish::spec)
-                            .map(|publish| (publish, format!("targets.{key}.publish"))),
-                        None => None,
-                    };
-                    // Budgets limit what the target makes whatever command
-                    // makes it, so they apply until the workflow sets its own.
-                    let budgets = match (&spec.budgets, base.and_then(|b| b.budgets.as_ref())) {
-                        (Some(budgets), _) => {
-                            Some((budgets, format!("{prefix}targets.{key}.budgets")))
-                        }
-                        (None, Some(budgets)) => Some((budgets, format!("targets.{key}.budgets"))),
-                        (None, None) => None,
-                    };
-                    targets.push(EffectiveTarget {
-                        platform: platform.clone(),
-                        build,
-                        build_source,
-                        artifacts,
-                        publish,
-                        budgets,
-                    });
+                    continue;
                 }
-            }
-            None => {
-                for (platform, spec) in self.targets.iter() {
-                    let key = platform_key(platform);
-                    let Some(build) = spec.build.as_deref() else {
-                        continue;
-                    };
-                    targets.push(EffectiveTarget {
-                        platform: platform.clone(),
-                        build,
-                        build_source: format!("targets.{key}.build"),
-                        artifacts: spec.artifacts.as_ref().map(|patterns| {
-                            (patterns.as_slice(), format!("targets.{key}.artifacts"))
-                        }),
-                        publish: spec
-                            .publish
-                            .as_ref()
-                            .and_then(TargetPublish::spec)
-                            .map(|publish| (publish, format!("targets.{key}.publish"))),
-                        budgets: spec
-                            .budgets
-                            .as_ref()
-                            .map(|budgets| (budgets, format!("targets.{key}.budgets"))),
-                    });
+            };
+            let artifacts = match (&spec.artifacts, base.and_then(|b| b.artifacts.as_ref())) {
+                (Some(patterns), _) => Some((
+                    patterns.as_slice(),
+                    format!("{prefix}targets.{key}.artifacts"),
+                )),
+                (None, Some(patterns)) => {
+                    Some((patterns.as_slice(), format!("targets.{key}.artifacts")))
                 }
-            }
+                (None, None) => None,
+            };
+            // The top-level publish uploads what the top-level build
+            // makes, so it applies only while the workflow keeps it.
+            // `false` drops it.
+            let publish = match &spec.publish {
+                Some(publish) => publish
+                    .spec()
+                    .map(|publish| (publish, format!("{prefix}targets.{key}.publish"))),
+                None if spec.build.is_none() => base
+                    .and_then(|b| b.publish.as_ref())
+                    .and_then(TargetPublish::spec)
+                    .map(|publish| (publish, format!("targets.{key}.publish"))),
+                None => None,
+            };
+            // Budgets limit what the target makes whatever command
+            // makes it, so they apply until the workflow sets its own.
+            let budgets = match (&spec.budgets, base.and_then(|b| b.budgets.as_ref())) {
+                (Some(budgets), _) => Some((budgets, format!("{prefix}targets.{key}.budgets"))),
+                (None, Some(budgets)) => Some((budgets, format!("targets.{key}.budgets"))),
+                (None, None) => None,
+            };
+            targets.push(EffectiveTarget {
+                platform: platform.clone(),
+                build,
+                build_source,
+                artifacts,
+                publish,
+                budgets,
+            });
         }
         if let Some(selected) = selected_platforms {
             if selected.is_empty() {

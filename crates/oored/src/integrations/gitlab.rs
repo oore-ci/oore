@@ -1556,17 +1556,6 @@ struct GitLabProjectSyncAuth<'a> {
     mode: &'a str,
 }
 
-fn push_not_in_external_ids(query: &mut QueryBuilder<Sqlite>, external_ids: &[String]) {
-    if !external_ids.is_empty() {
-        query.push(" AND external_id NOT IN (");
-        let mut separated = query.separated(", ");
-        for external_id in external_ids {
-            separated.push_bind(external_id.clone());
-        }
-        separated.push_unseparated(")");
-    }
-}
-
 async fn sync_gitlab_projects(
     client: &reqwest::Client,
     pool: &sqlx::SqlitePool,
@@ -1674,44 +1663,19 @@ async fn sync_gitlab_projects(
     }
 
     let external_ids: Vec<String> = projects.iter().map(|p| p.id.to_string()).collect();
-    let mut stale_repositories = QueryBuilder::<Sqlite>::new(
-        "SELECT id FROM integration_repositories WHERE installation_id = ",
-    );
-    stale_repositories.push_bind(installation_id);
-    push_not_in_external_ids(&mut stale_repositories, &external_ids);
-    let repository_ids = stale_repositories
-        .build_query_scalar::<String>()
-        .fetch_all(&mut *tx)
+    let repository_ids = sqlx::query_scalar::<_, String>(
+        "SELECT id FROM integration_repositories \
+         WHERE installation_id = ?1 \
+           AND external_id NOT IN (SELECT value FROM json_each(?2))",
+    )
+    .bind(installation_id)
+    .bind(serde_json::json!(external_ids).to_string())
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(map_store_error("Failed to clean up stale repositories"))?;
+    super::cleanup_removed_repositories(&mut tx, &repository_ids)
         .await
         .map_err(map_store_error("Failed to clean up stale repositories"))?;
-    super::cancel_unassigned_builds_for_removed_repositories(&mut tx, &repository_ids)
-        .await
-        .map_err(map_store_error("Failed to clean up stale repositories"))?;
-
-    for (prefix, suffix) in [
-        (
-            "UPDATE projects SET repository_id = NULL WHERE repository_id IN (SELECT id FROM integration_repositories WHERE installation_id = ",
-            ")",
-        ),
-        (
-            "DELETE FROM integration_repositories WHERE installation_id = ",
-            " AND NOT EXISTS (\
-                SELECT 1 FROM builds b \
-                WHERE b.status IN ('assigned', 'running') \
-                  AND json_extract(b.config_snapshot, '$.repository_id') = integration_repositories.id\
-             )",
-        ),
-    ] {
-        let mut query = QueryBuilder::<Sqlite>::new(prefix);
-        query.push_bind(installation_id);
-        push_not_in_external_ids(&mut query, &external_ids);
-        query.push(suffix);
-        query
-            .build()
-            .execute(&mut *tx)
-            .await
-            .map_err(map_store_error("Failed to sync projects"))?;
-    }
 
     tx.commit()
         .await

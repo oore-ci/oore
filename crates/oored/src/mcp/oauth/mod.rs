@@ -801,14 +801,17 @@ async fn token(
         approval_abilities,
     };
     let name = format!("{client_name} (MCP)");
-    let created =
-        match create_api_token(&mut *tx, &approver, &name, &role, expires_at, &limits).await {
-            Ok(created) => created,
-            Err(e) => {
-                error!(error = %e, "failed to create MCP API token");
-                return server_error();
-            }
-        };
+    let created = match create_api_token(
+        &mut *tx, &approver, &name, &role, expires_at, &limits, None,
+    )
+    .await
+    {
+        Ok(created) => created,
+        Err(e) => {
+            error!(error = %e, "failed to create MCP API token");
+            return server_error();
+        }
+    };
     // The token is for this MCP server only: the API refuses it unless one
     // of the server's own tools makes the call.
     let scoped = sqlx::query("UPDATE api_tokens SET audience = 'mcp' WHERE id = ?1")

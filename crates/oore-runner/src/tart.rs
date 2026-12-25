@@ -664,15 +664,13 @@ const DERIVED_DATA_SHARE: &str = "derived-data";
 const GUEST_DERIVED_DATA: &str = "Library/Developer/Xcode/DerivedData";
 const DERIVED_DATA_CURRENT: &str = "current";
 
-/// Saves the guest's DerivedData at `from` to the share at `to`. Also drops
-/// what the share held before it had two folders.
+/// Saves the guest's DerivedData at `from` to the share at `to`.
 fn derived_data_save_script(from: &str, to: &str) -> String {
     let (from, to) = (shell_quote(from), shell_quote(to));
     format!(
         "[ -d {from} ] || exit 0; cur=$(cat {to}/{DERIVED_DATA_CURRENT} 2>/dev/null); if [ \"$cur\" = a ]; then next=b; else next=a; fi; \
 mkdir -p {to}/\"$next\" && {{ /usr/bin/rsync -a --delete {from}/ {to}/\"$next\"/; {RSYNC_OK}; }} || exit 1; \
-printf %s \"$next\" > {to}/.{DERIVED_DATA_CURRENT}.tmp && mv {to}/.{DERIVED_DATA_CURRENT}.tmp {to}/{DERIVED_DATA_CURRENT} || exit 1; \
-for entry in {to}/* {to}/.[!.]*; do case \"${{entry##*/}}\" in a|b|{DERIVED_DATA_CURRENT}|'.[!.]*'|'*') ;; *) rm -rf \"$entry\";; esac; done"
+printf %s \"$next\" > {to}/.{DERIVED_DATA_CURRENT}.tmp && mv {to}/.{DERIVED_DATA_CURRENT}.tmp {to}/{DERIVED_DATA_CURRENT}"
     )
 }
 
@@ -1990,7 +1988,6 @@ mod tests {
         );
 
         // DerivedData mirrors, so files Xcode dropped leave the saved copy too.
-        root.write("dd-share/Runner-old/legacy", "l");
         root.write("dd-local/Runner-abc/Build/old.o", "o");
         root.write(
             "dd-local/Runner-abc/SourcePackages/checkouts/firebase/x",
@@ -2003,8 +2000,6 @@ mod tests {
             fs::read_to_string(root.join("dd-share/current")).unwrap(),
             "a"
         );
-        // The copy from before the two folders is dropped.
-        assert!(!root.join("dd-share/Runner-old").exists());
         fs::remove_file(root.join("dd-local/Runner-abc/Build/old.o")).unwrap();
         run_sh_ok(&save);
         assert_eq!(

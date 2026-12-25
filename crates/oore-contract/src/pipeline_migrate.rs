@@ -14,7 +14,7 @@ use crate::pipeline_config::{
     default_play_bundle_command, parse_repository_config, platform_key, platform_title,
 };
 use crate::pipeline_export::{default_artifacts, platform_inputs, unique_trimmed};
-use crate::{BuildIsolation, BuildPlatform, PipelineExecutionConfig};
+use crate::{BuildIsolation, BuildPlatform, PipelineEnvVar, PipelineExecutionConfig};
 
 /// What migrating a file produced.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -229,19 +229,6 @@ fn convert(config: &PipelineExecutionConfig) -> Result<Converted, String> {
             ],
         });
     }
-    let user_steps = |names: &mut HashSet<String>, commands: &[String]| -> Vec<Step> {
-        commands
-            .iter()
-            .map(|command| {
-                let run = command.trim().to_string();
-                Step {
-                    name: unique_name(names, &step_name(&run)),
-                    run,
-                    comments: Vec::new(),
-                }
-            })
-            .collect()
-    };
     pre_build.extend(user_steps(&mut names, &config.commands.pre_build));
     let post_build = user_steps(&mut names, &config.commands.post_build);
 
@@ -261,28 +248,12 @@ fn convert(config: &PipelineExecutionConfig) -> Result<Converted, String> {
     }
     out.push_str("version: 2\n");
 
-    out.push('\n');
-    match config
-        .flutter_version
-        .as_deref()
-        .map(str::trim)
-        .filter(|version| !version.is_empty())
-    {
-        Some(version) => {
-            out.push_str("app:\n");
-            push_comment(
-                &mut out,
-                2,
-                "A .fvmrc file still takes precedence, as it did over flutter_version.",
-            );
-            out.push_str(&format!("  flutter:{}\n", scalar(version, 2)));
-        }
-        None => push_comment(
-            &mut out,
-            0,
-            "No Flutter version is pinned, as before: a .fvmrc file, else the runner's Flutter, decides. Set app.flutter to pin one.",
-        ),
-    }
+    push_flutter_version(
+        &mut out,
+        config.flutter_version.as_deref(),
+        "A .fvmrc file still takes precedence, as it did over flutter_version.",
+        "No Flutter version is pinned, as before: a .fvmrc file, else the runner's Flutter, decides. Set app.flutter to pin one.",
+    );
 
     out.push_str("\ntargets:\n");
     for (index, target) in targets.iter().enumerate() {
@@ -292,20 +263,13 @@ fn convert(config: &PipelineExecutionConfig) -> Result<Converted, String> {
         }
         out.push_str(&format!("    build:{}\n", scalar(&target.build, 4)));
         if explicit_artifacts {
-            if targets.len() == 1 {
-                out.push_str("    artifacts:\n");
-                push_list(&mut out, 6, &artifacts);
-            } else if index == 0 {
-                push_comment(
-                    &mut out,
-                    4,
-                    "Version 1 collected one artifact list for the whole build. Every target uses it, and each pattern is kept once.",
-                );
-                out.push_str(&format!("    artifacts: &{ARTIFACTS_ANCHOR}\n"));
-                push_list(&mut out, 6, &artifacts);
-            } else {
-                out.push_str(&format!("    artifacts: *{ARTIFACTS_ANCHOR}\n"));
-            }
+            push_artifacts(
+                &mut out,
+                &artifacts,
+                index,
+                targets.len(),
+                "Version 1 collected one artifact list for the whole build. Every target uses it, and each pattern is kept once.",
+            );
         }
     }
 
@@ -322,42 +286,16 @@ fn convert(config: &PipelineExecutionConfig) -> Result<Converted, String> {
     }
 
     if !config.env.is_empty() {
-        out.push_str("\nenv:\n");
-        for entry in &config.env {
-            out.push_str(&format!(
-                "  {}:{}\n",
-                scalar(entry.key.trim(), 0).trim_start(),
-                scalar(entry.value.trim(), 2)
-            ));
-        }
+        out.push('\n');
+        push_env(&mut out, &config.env);
     }
 
-    let mut settings = String::new();
-    if config.build_number_offset != 0 {
-        settings.push_str(&format!(
-            "build_number_offset: {}\n",
-            config.build_number_offset
-        ));
-    }
-    if !config.runs_on.is_empty() {
-        settings.push_str("runs_on:");
-        if config.runs_on.iter().all(|label| is_flow_safe(label)) {
-            settings.push_str(&format!(" [{}]\n", config.runs_on.join(", ")));
-        } else {
-            settings.push('\n');
-            push_list(&mut settings, 2, &config.runs_on);
-        }
-    }
-    if config.isolation != BuildIsolation::default() {
-        settings.push_str(&format!(
-            "isolation: {}\n",
-            isolation_name(config.isolation)
-        ));
-    }
-    if !settings.is_empty() {
-        out.push('\n');
-        out.push_str(&settings);
-    }
+    push_settings(
+        &mut out,
+        config.build_number_offset,
+        &config.runs_on,
+        config.isolation,
+    );
 
     Ok(Converted {
         migration: Migration {
@@ -388,6 +326,98 @@ pub fn join_shared_build(commands: &[String]) -> String {
             })
             .collect::<Vec<_>>()
             .join(" &&\n"),
+    }
+}
+
+pub(crate) fn user_steps(names: &mut HashSet<String>, commands: &[String]) -> Vec<Step> {
+    commands
+        .iter()
+        .map(|command| {
+            let run = command.trim().to_string();
+            Step {
+                name: unique_name(names, &step_name(&run)),
+                run,
+                comments: Vec::new(),
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn push_flutter_version(
+    out: &mut String,
+    version: Option<&str>,
+    pinned: &str,
+    unpinned: &str,
+) {
+    out.push('\n');
+    match version.map(str::trim).filter(|version| !version.is_empty()) {
+        Some(version) => {
+            out.push_str("app:\n");
+            push_comment(out, 2, pinned);
+            out.push_str(&format!("  flutter:{}\n", scalar(version, 2)));
+        }
+        None => push_comment(out, 0, unpinned),
+    }
+}
+
+/// The artifact list of target `index` of `targets`. The first of several
+/// writes it, explained by `shared`, and the others point to it.
+pub(crate) fn push_artifacts(
+    out: &mut String,
+    artifacts: &[String],
+    index: usize,
+    targets: usize,
+    shared: &str,
+) {
+    if targets == 1 {
+        out.push_str("    artifacts:\n");
+        push_list(out, 6, artifacts);
+    } else if index == 0 {
+        push_comment(out, 4, shared);
+        out.push_str(&format!("    artifacts: &{ARTIFACTS_ANCHOR}\n"));
+        push_list(out, 6, artifacts);
+    } else {
+        out.push_str(&format!("    artifacts: *{ARTIFACTS_ANCHOR}\n"));
+    }
+}
+
+pub(crate) fn push_env(out: &mut String, env: &[PipelineEnvVar]) {
+    out.push_str("env:\n");
+    for entry in env {
+        out.push_str(&format!(
+            "  {}:{}\n",
+            scalar(entry.key.trim(), 0).trim_start(),
+            scalar(entry.value.trim(), 2)
+        ));
+    }
+}
+
+/// The top-level settings that differ from their defaults.
+pub(crate) fn push_settings(
+    out: &mut String,
+    build_number_offset: i64,
+    runs_on: &[String],
+    isolation: BuildIsolation,
+) {
+    let mut settings = String::new();
+    if build_number_offset != 0 {
+        settings.push_str(&format!("build_number_offset: {build_number_offset}\n"));
+    }
+    if !runs_on.is_empty() {
+        settings.push_str("runs_on:");
+        if runs_on.iter().all(|label| is_flow_safe(label)) {
+            settings.push_str(&format!(" [{}]\n", runs_on.join(", ")));
+        } else {
+            settings.push('\n');
+            push_list(&mut settings, 2, runs_on);
+        }
+    }
+    if isolation != BuildIsolation::default() {
+        settings.push_str(&format!("isolation: {}\n", isolation_name(isolation)));
+    }
+    if !settings.is_empty() {
+        out.push('\n');
+        out.push_str(&settings);
     }
 }
 

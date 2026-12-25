@@ -3,7 +3,7 @@ use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
@@ -131,39 +131,24 @@ fn read_persisted_status(path: &Path) -> anyhow::Result<Option<RuntimeUpdateStat
 }
 
 fn write_persisted_status(path: &Path, status: &RuntimeUpdateStatus) -> anyhow::Result<()> {
-    use std::os::unix::fs::OpenOptionsExt;
+    write_json(path, &serde_json::to_vec_pretty(status)?)
+}
 
-    let parent = path
-        .parent()
-        .context("runtime update status has no parent")?;
-    fs::create_dir_all(parent)?;
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let temporary = parent.join(format!(
-        ".{UPDATE_STATUS_FILE}.{}-{nonce}.tmp",
-        std::process::id()
-    ));
-    let mut file = fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(&temporary)?;
-    if let Err(error) = (|| -> anyhow::Result<()> {
-        serde_json::to_writer_pretty(&mut file, status)?;
+/// Replaces `path` whole, so a reader or a crash never sees half a file.
+fn write_json(path: &Path, json: &[u8]) -> anyhow::Result<()> {
+    let write = || -> anyhow::Result<()> {
+        let parent = path.parent().context("the file has no parent")?;
+        fs::create_dir_all(parent)?;
+        // Readable by its owner only.
+        let mut file = tempfile::NamedTempFile::new_in(parent)?;
+        file.write_all(json)?;
         file.write_all(b"\n")?;
-        file.sync_all()?;
-        fs::rename(&temporary, path)?;
+        file.as_file().sync_all()?;
+        file.persist(path)?;
         fs::File::open(parent)?.sync_all()?;
         Ok(())
-    })() {
-        let _ = fs::remove_file(&temporary);
-        return Err(error).with_context(|| {
-            format!("failed to publish runtime update status {}", path.display())
-        });
-    }
-    Ok(())
+    };
+    write().with_context(|| format!("failed to publish {}", path.display()))
 }
 
 /// `managed_service` starts false; `get_status` fills it from the preflight.
@@ -278,23 +263,13 @@ pub fn new_state() -> RuntimeUpdateState {
     Arc::new(RwLock::new(initial_status()))
 }
 
-fn process_listen_address() -> anyhow::Result<SocketAddr> {
-    let arguments = std::env::args().collect::<Vec<_>>();
-    let from_arguments = arguments.iter().enumerate().find_map(|(index, argument)| {
-        if argument == "--listen" {
-            return arguments.get(index + 1).cloned();
-        }
-        argument.strip_prefix("--listen=").map(str::to_string)
-    });
-    from_arguments
-        .or_else(|| std::env::var("OORED_LISTEN_ADDR").ok())
-        .unwrap_or_else(|| "127.0.0.1:8787".to_string())
-        .parse()
-        .context("failed to determine the daemon loopback address for update verification")
-}
+/// The address the daemon listens on, set once at startup.
+pub static LISTEN_ADDRESS: OnceLock<SocketAddr> = OnceLock::new();
 
 fn loopback_daemon_url() -> anyhow::Result<String> {
-    let listen = process_listen_address()?;
+    let listen = *LISTEN_ADDRESS
+        .get()
+        .context("the daemon has not started listening")?;
     Ok(format!(
         "http://{}",
         crate::loopback_maintenance_addr(listen)
@@ -302,30 +277,7 @@ fn loopback_daemon_url() -> anyhow::Result<String> {
 }
 
 fn write_update_request(path: &Path, request: &DeferredRuntimeUpdateRequest) -> anyhow::Result<()> {
-    use std::os::unix::fs::OpenOptionsExt;
-
-    let parent = path
-        .parent()
-        .context("runtime update request has no parent")?;
-    fs::create_dir_all(parent)?;
-    let temporary = parent.join(format!(".{UPDATE_REQUEST_FILE}.{}.tmp", std::process::id()));
-    let mut file = fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(&temporary)?;
-    if let Err(error) = (|| -> anyhow::Result<()> {
-        serde_json::to_writer(&mut file, request)?;
-        file.write_all(b"\n")?;
-        file.sync_all()?;
-        fs::rename(&temporary, path)?;
-        fs::File::open(parent)?.sync_all()?;
-        Ok(())
-    })() {
-        let _ = fs::remove_file(&temporary);
-        return Err(error).context("failed to publish the runtime update request");
-    }
-    Ok(())
+    write_json(path, &serde_json::to_vec(request)?)
 }
 
 fn start_update_supervisor(

@@ -10,6 +10,7 @@ use axum::http::{HeaderMap, StatusCode};
 use oore_contract::{
     AuthenticatedUser, LocalLoginRequest, LocalLoginResponse, LogoutResponse, OidcCallbackResponse,
     OidcStartResponse, OwnerRecord, RemoteAuthMode, RuntimeMode, SetupState, SetupStateFile,
+    local_subject_for_email, trusted_proxy_subject_for_email,
 };
 use openidconnect::core::CoreProviderMetadata;
 use openidconnect::{
@@ -26,8 +27,7 @@ use crate::session::DEFAULT_SESSION_TTL;
 use crate::store::write_audit_log;
 use crate::util::{
     ApiFailure, ApiResult, api_err, bad_gateway, bad_request, conflict, extract_bearer, forbidden,
-    internal_err, local_subject_for_email, log_bad_gateway, log_internal_err, map_store_error,
-    now_unix, trusted_proxy_subject_for_email, unauthorized,
+    internal_err, log_bad_gateway, log_internal_err, map_store_error, now_unix, unauthorized,
 };
 
 /// Maximum lifetime of a pending OIDC auth request before it expires (10 minutes).
@@ -59,7 +59,7 @@ pub(crate) struct PendingAuth {
     pub(crate) setup: Option<SetupOidcAuthorization>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct SetupOidcAuthorization {
     pub(crate) generation: String,
     pub(crate) instance_id: String,
@@ -113,27 +113,15 @@ impl SetupOidcAuthorization {
         remote_auth_mode: RemoteAuthMode,
         redirect_uri: &str,
     ) -> bool {
-        let Some(oidc) = state_file.oidc_config.as_ref() else {
-            return false;
-        };
-        let secret = state_file.oidc_secret.as_ref();
-
-        self.generation == generation
-            && self.instance_id == state_file.instance_id
-            && runtime_mode == RuntimeMode::Remote
+        runtime_mode == RuntimeMode::Remote
             && remote_auth_mode == RemoteAuthMode::Oidc
-            && self.issuer_url == oidc.issuer_url
-            && self.client_id == oidc.client_id
-            && self.has_client_secret == oidc.has_client_secret
-            && self.authorization_endpoint == oidc.authorization_endpoint
-            && self.token_endpoint == oidc.token_endpoint
-            && self.userinfo_endpoint == oidc.userinfo_endpoint
-            && self.jwks_uri == oidc.jwks_uri
-            && self.configured_at == oidc.configured_at
-            && self.encrypted_client_secret.as_deref()
-                == secret.map(|secret| secret.encrypted_client_secret.as_str())
-            && self.secret_stored_at == secret.map(|secret| secret.stored_at)
-            && self.redirect_uri == redirect_uri
+            && Self::from_state(
+                state_file,
+                generation.to_string(),
+                self.session_hash.clone(),
+                redirect_uri.to_string(),
+            )
+            .is_some_and(|current| current == *self)
     }
 }
 
@@ -345,32 +333,9 @@ async fn auto_complete_local_setup_if_needed(
         created_at: owner_created_at,
     });
 
-    let user_id_seed = Uuid::new_v4().to_string();
-    sqlx::query(
-        "INSERT INTO users (id, email, oidc_subject, display_name, role, status, created_at, updated_at) \
-         VALUES (?1, ?2, ?3, ?4, 'owner', 'active', ?5, ?5) \
-         ON CONFLICT(email) DO UPDATE SET \
-            oidc_subject = excluded.oidc_subject, \
-            display_name = excluded.display_name, \
-            role = 'owner', \
-            status = 'active', \
-            updated_at = excluded.updated_at",
-    )
-    .bind(&user_id_seed)
-    .bind(&owner_email)
-    .bind(&owner_subject)
-    .bind(&owner_email)
-    .bind(now)
-    .execute(pool)
-    .await
-    .map_err(map_store_error("Failed to create local owner"))?;
-
-    let owner_user_id: String =
-        sqlx::query_scalar("SELECT id FROM users WHERE lower(email) = lower(?1) LIMIT 1")
-            .bind(&owner_email)
-            .fetch_one(pool)
-            .await
-            .map_err(map_store_error("Failed to load local owner"))?;
+    let owner_user_id = crate::store::upsert_owner(pool, &owner_email, &owner_subject, now)
+        .await
+        .map_err(map_store_error("Failed to create local owner"))?;
 
     crate::store::audit_event(
         pool,
@@ -410,13 +375,16 @@ pub fn build_http_client() -> Result<reqwest::Client, ApiFailure> {
         ))
 }
 
-/// Load the OIDC configuration from the state file.
-///
-/// When `allow_setup` is false (default for regular auth endpoints), returns
-/// an error unless `setup_state == Ready`. When `allow_setup` is true (used
-/// by setup OIDC verification), also allows `IdpConfigured` state.
-async fn load_oidc_config(state: &AppState) -> Result<OidcConfig, ApiFailure> {
-    load_oidc_config_inner(state, false).await
+/// Load the OIDC configuration, which signs people in once setup is complete.
+pub(crate) async fn load_oidc_config(state: &AppState) -> Result<OidcConfig, ApiFailure> {
+    let sf = crate::load_setup_state(&*state.store.lock().await).await?;
+    if sf.setup_state != SetupState::Ready {
+        return Err(conflict(
+            "setup_incomplete",
+            "Auth endpoints are only available after setup is complete",
+        ));
+    }
+    oidc_config_from_state_file(&sf, &state.encryption_key)
 }
 
 /// Refuse the provider's sign-in once the instance uses another access method.
@@ -435,33 +403,6 @@ async fn require_oidc_access(pool: &sqlx::SqlitePool) -> Result<(), ApiFailure> 
         ));
     }
     Ok(())
-}
-
-/// Load OIDC config, optionally allowing setup states (`IdpConfigured`).
-pub async fn load_oidc_config_for_setup(state: &AppState) -> Result<OidcConfig, ApiFailure> {
-    load_oidc_config_inner(state, true).await
-}
-
-async fn load_oidc_config_inner(
-    state: &AppState,
-    allow_setup: bool,
-) -> Result<OidcConfig, ApiFailure> {
-    let sf = crate::load_setup_state(&*state.store.lock().await).await?;
-
-    let state_ok = if allow_setup {
-        sf.setup_state == SetupState::Ready || sf.setup_state == SetupState::IdpConfigured
-    } else {
-        sf.setup_state == SetupState::Ready
-    };
-
-    if !state_ok {
-        return Err(conflict(
-            "setup_incomplete",
-            "Auth endpoints are only available after setup is complete",
-        ));
-    }
-
-    oidc_config_from_state_file(&sf, &state.encryption_key)
 }
 
 pub(crate) fn oidc_config_from_state_file(
@@ -849,11 +790,11 @@ pub async fn oidc_callback(
             }
         }
     };
-    let (session_token, session_info) = issue_session(&state.sessions, &user_id).await?;
+    let (session_token, expires_at) = issue_session(&state.sessions, &user_id).await?;
 
     Ok(Json(OidcCallbackResponse {
         session_token,
-        expires_at: session_info.expires_at,
+        expires_at,
         user: AuthenticatedUser {
             email: user_email,
             oidc_subject: subject,
@@ -867,31 +808,14 @@ pub async fn oidc_callback(
 async fn issue_session(
     sessions: &crate::session::SessionStore,
     user_id: &str,
-) -> Result<(String, crate::session::SessionInfo), crate::util::ApiFailure> {
-    let session_token = sessions
+) -> Result<(String, i64), ApiFailure> {
+    sessions
         .create_session(user_id, DEFAULT_SESSION_TTL)
         .await
         .map_err(log_internal_err(
             "session_error",
             "Failed to create session",
-        ))?;
-
-    let session_info = sessions
-        .validate_session(&session_token)
-        .await
-        .map_err(log_internal_err(
-            "session_error",
-            "Failed to validate session",
-        ))?
-        .ok_or_else(|| {
-            error!("just-created session could not be validated — possible race condition");
-            internal_err(
-                "session_error",
-                "Session created but could not be validated",
-            )
-        })?;
-
-    Ok((session_token, session_info))
+        ))
 }
 
 /// `POST /v1/auth/logout`
@@ -1095,7 +1019,7 @@ pub async fn local_login(
     let oidc_subject: String = row.get("oidc_subject");
     let avatar_url: Option<String> = row.get("avatar_url");
 
-    let (session_token, session_info) = issue_session(&state.sessions, &user_id).await?;
+    let (session_token, expires_at) = issue_session(&state.sessions, &user_id).await?;
 
     if let Some(capability_id) = recovery_id {
         let details = serde_json::json!({
@@ -1125,7 +1049,7 @@ pub async fn local_login(
 
     Ok(Json(LocalLoginResponse {
         session_token,
-        expires_at: session_info.expires_at,
+        expires_at,
         user: AuthenticatedUser {
             email: user_email,
             oidc_subject,
@@ -1299,7 +1223,7 @@ pub async fn trusted_proxy_login(
         current_subject
     };
 
-    let (session_token, session_info) = issue_session(&state.sessions, &user_id).await?;
+    let (session_token, expires_at) = issue_session(&state.sessions, &user_id).await?;
 
     let details = serde_json::json!({
         "email": user_email,
@@ -1318,7 +1242,7 @@ pub async fn trusted_proxy_login(
 
     Ok(Json(LocalLoginResponse {
         session_token,
-        expires_at: session_info.expires_at,
+        expires_at,
         user: AuthenticatedUser {
             email: user_email,
             oidc_subject,

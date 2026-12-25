@@ -21,9 +21,7 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::extractors::{AuthUser, authenticate_bearer};
-use crate::project_rbac::{
-    ProjectPermission, require_project_permission, resolve_effective_project_role,
-};
+use crate::project_rbac::{ProjectPermission, require_project_access};
 use crate::runners::RunnerAuth;
 use crate::scheduler::{BuildLogEvent, BuildStateEvent};
 use crate::session::{AuthSource, SessionInfo};
@@ -389,15 +387,10 @@ pub(crate) async fn require_build_permission(
     if !session.allows_project(&project_id) {
         return Err(not_found("not_found", "Build not found"));
     }
-    let effective = resolve_effective_project_role(
-        pool,
-        &session.user_id,
-        &session.role,
-        &project_id,
-        &session.auth_source,
-    )
-    .await?;
-    require_project_permission(&effective, permission).map_err(crate::project_rbac::hide_build)
+    require_project_access(pool, session, &project_id, permission)
+        .await
+        .map_err(crate::project_rbac::hide_build)?;
+    Ok(())
 }
 
 pub(crate) async fn load_current_stream_session(
@@ -524,20 +517,7 @@ pub async fn append_build_logs(
 
     let pool = state.db.clone();
 
-    let build_row = sqlx::query("SELECT runner_id FROM builds WHERE id = ?1")
-        .bind(&job_id)
-        .fetch_optional(&pool)
-        .await
-        .map_err(map_store_error("Failed to fetch build"))?
-        .ok_or_else(|| not_found("not_found", "Build not found"))?;
-
-    let build_runner_id: Option<String> = build_row.get("runner_id");
-    if build_runner_id.as_deref() != Some(&runner_id) {
-        return Err(forbidden(
-            "runner_mismatch",
-            "This build is not assigned to your runner",
-        ));
-    }
+    crate::runners::require_assigned_build(&pool, &runner_id, &job_id).await?;
 
     if req.chunks.is_empty() {
         return Ok(Json(AppendBuildLogsResponse { appended: 0 }));
