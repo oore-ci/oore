@@ -208,7 +208,7 @@ fn push_user_filters(
     if let Some(search) = search {
         query
             .push(" AND lower(email || ' ' || COALESCE(display_name, '') || ' ' || role || ' ' || status) LIKE ")
-            .push_bind(format!("%{}%", search.to_lowercase()));
+            .push_bind(crate::util::like_contains(&search.to_lowercase())).push(" ESCAPE '\\'");
     }
     if let Some(kind) = kind {
         query.push(" AND kind = ").push_bind(kind.as_str());

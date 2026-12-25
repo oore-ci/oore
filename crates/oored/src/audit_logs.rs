@@ -157,20 +157,6 @@ fn audit_log_order_clause(
     Ok(format!("{column} {direction}, a.id {direction}"))
 }
 
-/// A `LIKE` pattern that finds `text` anywhere, with `\` as the escape.
-fn contains_pattern(text: &str) -> String {
-    let mut pattern = String::with_capacity(text.len() + 2);
-    pattern.push('%');
-    for character in text.chars() {
-        if matches!(character, '%' | '_' | '\\') {
-            pattern.push('\\');
-        }
-        pattern.push(character);
-    }
-    pattern.push('%');
-    pattern
-}
-
 /// The `WHERE` clause for a query and the values it binds, in order.
 fn audit_log_filters(params: &ListAuditLogsQuery) -> (String, Vec<String>) {
     let mut conditions = Vec::new();
@@ -218,8 +204,10 @@ fn audit_log_filters(params: &ListAuditLogsQuery) -> (String, Vec<String>) {
     }
     if let Some(query) = params.q.as_deref().map(str::trim).filter(|q| !q.is_empty()) {
         // Actions are stored as `snake_case`, so "role changed" finds `role_changed`.
-        let action = bind(contains_pattern(&query.to_lowercase().replace(' ', "_")));
-        let text = bind(contains_pattern(query));
+        let action = bind(crate::util::like_contains(
+            &query.to_lowercase().replace(' ', "_"),
+        ));
+        let text = bind(crate::util::like_contains(query));
         conditions.push(format!(
             "(a.action LIKE ?{action} ESCAPE '\\' \
               OR u.email LIKE ?{text} ESCAPE '\\' \

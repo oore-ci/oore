@@ -316,7 +316,7 @@ pub async fn list_api_tokens_handler(
             .push(" AND lower(t.name || ' ' || t.prefix || ' ' || t.role || ' ' || u.email || ' ' || COALESCE(u.display_name, '') || ' ' || ")
             .push(&status_sql)
             .push(") LIKE ")
-            .push_bind(format!("%{}%", search.to_lowercase()));
+            .push_bind(crate::util::like_contains(&search.to_lowercase())).push(" ESCAPE '\\'");
     }
     let total: i64 = count
         .build_query_scalar()
@@ -337,7 +337,7 @@ pub async fn list_api_tokens_handler(
             .push(" AND lower(t.name || ' ' || t.prefix || ' ' || t.role || ' ' || u.email || ' ' || COALESCE(u.display_name, '') || ' ' || ")
             .push(&status_sql)
             .push(") LIKE ")
-            .push_bind(format!("%{}%", search.to_lowercase()));
+            .push_bind(crate::util::like_contains(&search.to_lowercase())).push(" ESCAPE '\\'");
     }
     query
         .push(" ORDER BY ")

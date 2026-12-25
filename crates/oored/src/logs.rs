@@ -415,7 +415,7 @@ pub(crate) async fn require_build_permission(
         &session.auth_source,
     )
     .await?;
-    require_project_permission(&effective, permission)
+    require_project_permission(&effective, permission).map_err(crate::project_rbac::hide_build)
 }
 
 pub(crate) async fn load_current_stream_session(
@@ -769,7 +769,7 @@ pub async fn get_build_logs(
             .bind(&build_id)
             .fetch_one(&pool)
             .await
-            .unwrap_or(0);
+            .map_err(store_error)?;
         BuildLogsResponse { logs, total }
     } else {
         let rows = load_step_log_rows(&pool, &build_id)
@@ -1036,9 +1036,10 @@ fn build_log_sse_stream(
                 StreamWakeup::CheckStatus => {
                     check_status_now = false;
                     match load_build_status(&pool, &build_id).await {
+                        // Lines saved since the last fetch still go out first.
                         Ok(Some(status)) if is_terminal_build_status(&status) => {
-                            yield Ok(Event::default().event("done").data("build_finished"));
-                            break;
+                            fetch_logs_now = true;
+                            done_after_logs = Some("build_finished");
                         }
                         Ok(Some(_)) => {}
                         Ok(None) => {

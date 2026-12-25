@@ -238,6 +238,7 @@ pub async fn create_scoped_token_handler(
         ));
     }
 
+    let base = crate::testers::public_base(&pool).await?;
     let (id, token, prefix, expires_at) =
         create_download_token(&pool, &artifact_id, &auth.0.user_id, ttl, req.single_use)
             .await
@@ -246,8 +247,6 @@ pub async fn create_scoped_token_handler(
                 "Failed to create download token",
             ))?;
 
-    // Build the download URL
-    let base = crate::testers::public_base(&pool).await;
     let download_url = format!("{base}/install/artifact/{token}");
 
     // Audit log

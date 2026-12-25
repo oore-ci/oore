@@ -534,7 +534,7 @@ pub async fn list_notification_channels(
     let push_search = |qb: &mut QueryBuilder<Sqlite>| {
         if let Some(search) = search {
             qb.push(" WHERE lower(name || ' ' || channel_type || ' ' || COALESCE(event_filter_json, '')) LIKE ")
-                .push_bind(format!("%{}%", search.to_lowercase()));
+                .push_bind(crate::util::like_contains(&search.to_lowercase())).push(" ESCAPE '\\'");
         }
     };
 
@@ -1017,7 +1017,12 @@ pub async fn list_deliveries(
     .await
     .map_err(map_store_error("Failed to list deliveries"))?;
 
-    let total = rows.len() as i64;
+    let total: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM notification_deliveries WHERE channel_id = ?1")
+            .bind(&id)
+            .fetch_one(pool)
+            .await
+            .map_err(map_store_error("Failed to list deliveries"))?;
     let deliveries = rows.iter().map(row_to_delivery).collect();
 
     Ok(Json(ListNotificationDeliveriesResponse {

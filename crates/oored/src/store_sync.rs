@@ -389,6 +389,10 @@ pub(crate) async fn sync(
             }
         };
         for found in found {
+            // One sync at a time from the check to the insert, so two running
+            // together do not both add it.
+            static ADOPTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+            let _adopting = ADOPTING.lock().await;
             if already_known(&state.db, &app, &found).await? {
                 continue;
             }

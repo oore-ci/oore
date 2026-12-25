@@ -1672,7 +1672,10 @@ async fn execute_promotion(
 
 // ── HTTP handlers ───────────────────────────────────────────────
 
-async fn require_project_exists(state: &AppState, project_id: &str) -> Result<(), ApiFailure> {
+pub(crate) async fn require_project_exists(
+    state: &AppState,
+    project_id: &str,
+) -> Result<(), ApiFailure> {
     let exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM projects WHERE id = ?1")
         .bind(project_id)
         .fetch_optional(&state.db)

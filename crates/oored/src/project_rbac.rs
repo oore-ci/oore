@@ -290,6 +290,16 @@ fn role_has_permission(role: &ProjectRole, perm: ProjectPermission) -> bool {
 
 // ── Convenience: require permission or 404 ──────────────────────
 
+/// The answer for a build whose project the caller cannot see: the same as
+/// for a build that does not exist.
+pub fn hide_build(error: ApiFailure) -> ApiFailure {
+    if error.0 == axum::http::StatusCode::NOT_FOUND {
+        not_found("not_found", "Build not found")
+    } else {
+        error
+    }
+}
+
 /// Require a specific project permission, returning 404 if the user has no
 /// access at all (to avoid leaking project existence) or 403 if they have
 /// access but lack the specific permission.

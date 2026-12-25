@@ -319,10 +319,21 @@ pub async fn runner_heartbeat(
             .push(", labels = ")
             .push_bind(serde_json::to_string(&labels).unwrap_or_else(|_| "[]".to_string()));
     }
-    let metrics = req.metrics.map(|metrics| RunnerMetrics {
+    let mut metrics = req.metrics.map(|metrics| RunnerMetrics {
         collected_at: Some(now),
         ..metrics
     });
+    if let Some(current) = &metrics {
+        let pressure = runner_disk_pressure(current.disk_free_bytes);
+        if pressure != previous_pressure
+            && let Err(error) =
+                record_disk_pressure(pool, &runner_id, &runner_name, current, pressure).await
+        {
+            warn!(%error, runner_id = %runner_id, "failed to record runner disk pressure");
+            // Without the new metrics, the next heartbeat sees the change again.
+            metrics = None;
+        }
+    }
     if let Some(metrics) = &metrics {
         update
             .push(", metrics = ")
@@ -338,16 +349,6 @@ pub async fn runner_heartbeat(
 
     if result.rows_affected() == 0 {
         return Err(not_found("not_found", "Runner not found"));
-    }
-
-    if let Some(metrics) = &metrics {
-        let pressure = runner_disk_pressure(metrics.disk_free_bytes);
-        if pressure != previous_pressure
-            && let Err(error) =
-                record_disk_pressure(pool, &runner_id, &runner_name, metrics, pressure).await
-        {
-            warn!(%error, runner_id = %runner_id, "failed to record runner disk pressure");
-        }
     }
 
     // A runner reports the purge request it last completed; clear it unless a
@@ -1246,7 +1247,7 @@ pub async fn list_runners(
     if let Some(search) = search {
         count
             .push(" WHERE lower(name || ' ' || id || ' ' || status || ' ' || COALESCE(registered_by, 'embedded') || ' ' || capabilities || ' ' || labels) LIKE ")
-            .push_bind(format!("%{}%", search.to_lowercase()));
+            .push_bind(crate::util::like_contains(&search.to_lowercase())).push(" ESCAPE '\\'");
     }
     let total: i64 = count
         .build_query_scalar()
@@ -1263,7 +1264,7 @@ pub async fn list_runners(
     if let Some(search) = search {
         query
             .push(" WHERE lower(name || ' ' || id || ' ' || status || ' ' || COALESCE(registered_by, 'embedded') || ' ' || capabilities || ' ' || labels) LIKE ")
-            .push_bind(format!("%{}%", search.to_lowercase()));
+            .push_bind(crate::util::like_contains(&search.to_lowercase())).push(" ESCAPE '\\'");
     }
     query
         .push(" ORDER BY ")

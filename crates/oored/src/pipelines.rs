@@ -719,7 +719,7 @@ pub async fn create_pipeline(
             .bind(&project_id)
             .fetch_one(&pool)
             .await
-            .unwrap_or(false);
+            .map_err(map_store_error("Failed to check the project"))?;
 
     if !project_exists {
         return Err(not_found("not_found", "Project not found"));
@@ -896,14 +896,13 @@ pub async fn list_pipelines(
             .bind(&project_id)
             .fetch_one(pool)
             .await
-            .unwrap_or(false);
+            .map_err(map_store_error("Failed to check the project"))?;
 
     if !project_exists {
         return Err(not_found("not_found", "Project not found"));
     }
 
-    let limit = params.limit.unwrap_or(50).min(200);
-    let offset = params.offset.unwrap_or(0);
+    let (limit, offset) = pipeline_page(params.limit, params.offset)?;
     let order_by = pipeline_order_clause(params.sort.as_deref(), params.direction.as_deref())?;
 
     let (total, rows) = if let Some(search) = params
@@ -912,17 +911,17 @@ pub async fn list_pipelines(
         .map(str::trim)
         .filter(|search| !search.is_empty())
     {
-        let pattern = format!("%{search}%");
+        let pattern = crate::util::like_contains(search);
         let total: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM pipelines WHERE project_id = ?1 AND name LIKE ?2",
+            "SELECT COUNT(*) FROM pipelines WHERE project_id = ?1 AND name LIKE ?2 ESCAPE '\\'",
         )
         .bind(&project_id)
         .bind(&pattern)
         .fetch_one(pool)
         .await
-        .unwrap_or(0);
+        .map_err(map_store_error("Failed to list pipelines"))?;
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT p.* FROM pipelines p WHERE p.project_id = ?1 AND p.name LIKE ?2 \
+            "SELECT p.* FROM pipelines p WHERE p.project_id = ?1 AND p.name LIKE ?2 ESCAPE '\\' \
              ORDER BY {order_by} LIMIT ?3 OFFSET ?4"
         )))
         .bind(&project_id)
@@ -938,7 +937,7 @@ pub async fn list_pipelines(
             .bind(&project_id)
             .fetch_one(pool)
             .await
-            .unwrap_or(0);
+            .map_err(map_store_error("Failed to list pipelines"))?;
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT p.* FROM pipelines p WHERE p.project_id = ?1 \
              ORDER BY {order_by} LIMIT ?2 OFFSET ?3"
@@ -972,6 +971,22 @@ pub struct ListAllPipelinesQuery {
     pub offset: Option<i64>,
 }
 
+/// The limit and offset of a pipeline list.
+fn pipeline_page(limit: Option<i64>, offset: Option<i64>) -> Result<(i64, i64), ApiFailure> {
+    let limit = limit.unwrap_or(50);
+    if limit <= 0 {
+        return Err(bad_request(
+            "invalid_input",
+            "limit must be greater than zero",
+        ));
+    }
+    let offset = offset.unwrap_or(0);
+    if offset < 0 {
+        return Err(bad_request("invalid_input", "offset must not be negative"));
+    }
+    Ok((limit.min(200), offset))
+}
+
 /// `GET /v1/pipelines` — pipelines of every app the caller can read, by
 /// app name then pipeline name.
 pub async fn list_all_pipelines(
@@ -980,18 +995,8 @@ pub async fn list_all_pipelines(
     Query(params): Query<ListAllPipelinesQuery>,
 ) -> ApiResult<ListAllPipelinesResponse> {
     let pool = &state.db;
-    let limit = params.limit.unwrap_or(50);
-    if limit <= 0 {
-        return Err(bad_request(
-            "invalid_input",
-            "limit must be greater than zero",
-        ));
-    }
-    let limit = limit.min(200) as usize;
-    let offset = params.offset.unwrap_or(0);
-    if offset < 0 {
-        return Err(bad_request("invalid_input", "offset must not be negative"));
-    }
+    let (limit, offset) = pipeline_page(params.limit, params.offset)?;
+    let limit = limit as usize;
 
     let mut conditions: Vec<String> = Vec::new();
     let mut binds: Vec<String> = Vec::new();
@@ -1036,12 +1041,7 @@ pub async fn list_all_pipelines(
                 "search must be at most 200 characters",
             ));
         }
-        let escaped = search
-            .to_lowercase()
-            .replace('\\', "\\\\")
-            .replace('%', "\\%")
-            .replace('_', "\\_");
-        binds.push(format!("%{escaped}%"));
+        binds.push(crate::util::like_contains(&search.to_lowercase()));
         conditions.push(format!("lower(p.name) LIKE ?{} ESCAPE '\\'", binds.len()));
     }
     let where_clause = if conditions.is_empty() {
@@ -1154,7 +1154,7 @@ pub async fn get_pipeline(
         .bind(&pipeline_id)
         .fetch_one(pool)
         .await
-        .unwrap_or(0);
+        .map_err(map_store_error("Failed to count the builds"))?;
 
     Ok(Json(PipelineDetailResponse {
         pipeline,
@@ -1565,7 +1565,7 @@ async fn delete_pipeline_rows(
         .bind(pipeline_id)
         .fetch_one(&mut *tx)
         .await
-        .unwrap_or(false);
+        .map_err(map_store_error("Failed to delete pipeline"))?;
 
     if !exists {
         return Err(not_found("not_found", "Pipeline not found"));
@@ -1579,7 +1579,7 @@ async fn delete_pipeline_rows(
     .bind(pipeline_id)
     .fetch_one(&mut *tx)
     .await
-    .unwrap_or(0);
+    .map_err(map_store_error("Failed to delete pipeline"))?;
 
     if active_builds > 0 {
         return Err(conflict(

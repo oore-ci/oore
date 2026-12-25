@@ -269,10 +269,10 @@ fn push_project_filters(
         query
             .push(if has_condition { " AND " } else { " WHERE " })
             .push("(p.name LIKE ")
-            .push_bind(format!("%{search}%"))
-            .push(" OR p.description LIKE ")
-            .push_bind(format!("%{search}%"))
-            .push(")");
+            .push_bind(crate::util::like_contains(search))
+            .push(" ESCAPE '\\' OR p.description LIKE ")
+            .push_bind(crate::util::like_contains(search))
+            .push(" ESCAPE '\\')");
         has_condition = true;
     }
 
@@ -644,13 +644,13 @@ pub async fn get_project(
             .bind(&project_id)
             .fetch_one(&pool)
             .await
-            .unwrap_or(0);
+            .map_err(map_store_error("Failed to count the pipelines"))?;
 
     let build_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM builds WHERE project_id = ?1")
         .bind(&project_id)
         .fetch_one(&pool)
         .await
-        .unwrap_or(0);
+        .map_err(map_store_error("Failed to count the builds"))?;
 
     let setup = project_setup_progress(&pool, &project_id)
         .await
@@ -719,7 +719,7 @@ pub async fn update_project(
         .bind(&project_id)
         .fetch_one(&pool)
         .await
-        .unwrap_or(false);
+        .map_err(map_store_error("Failed to fetch project"))?;
 
     if !exists {
         return Err(not_found("not_found", "Project not found"));
@@ -936,10 +936,18 @@ pub async fn update_project(
     .fetch_one(&pool)
     .await
     .map_err(map_store_error("Failed to reload project"))?;
+    let mut project = row_to_project(&row, current_user_role)?;
+    if let Err(e) = crate::personal::decorate_projects(
+        &pool,
+        &auth.0.user_id,
+        std::slice::from_mut(&mut project),
+    )
+    .await
+    {
+        warn!(error = %e, "failed to describe project");
+    }
 
-    Ok(Json(CreateProjectResponse {
-        project: row_to_project(&row, current_user_role)?,
-    }))
+    Ok(Json(CreateProjectResponse { project }))
 }
 
 /// `DELETE /v1/projects/{project_id}` — delete a project.
@@ -972,7 +980,7 @@ pub async fn delete_project(
         .bind(&project_id)
         .fetch_one(&mut *tx)
         .await
-        .unwrap_or(false);
+        .map_err(map_store_error("Failed to delete project"))?;
 
     if !exists {
         return Err(not_found("not_found", "Project not found"));
@@ -986,7 +994,7 @@ pub async fn delete_project(
     .bind(&project_id)
     .fetch_one(&mut *tx)
     .await
-    .unwrap_or(0);
+    .map_err(map_store_error("Failed to delete project"))?;
 
     if active_builds > 0 {
         return Err(conflict(

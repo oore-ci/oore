@@ -16,6 +16,7 @@ use oored::crypto;
 use oored::local_recovery::{ManagementSocket, RecoveryCapabilityStore, management_socket_path};
 use oored::observability;
 use oored::store::SetupStore;
+use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
 
 // ── CLI ──────────────────────────────────────────────────────────
@@ -184,9 +185,11 @@ async fn run_server(args: RunArgs) -> anyhow::Result<()> {
         }
     });
 
+    let shutdown = shutdown_signal()?;
     info!(listen = %addr, "starting oored daemon");
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
+    let mut loopback_task = None;
     if let Some(loopback_addr) = loopback_companion_addr(addr) {
         let loopback_listener = tokio::net::TcpListener::bind(loopback_addr)
             .await
@@ -194,29 +197,45 @@ async fn run_server(args: RunArgs) -> anyhow::Result<()> {
                 format!("failed to bind loopback companion address: {loopback_addr}")
             })?;
         let loopback_app = app.clone();
+        let shutdown = shutdown.clone();
 
         info!(listen = %loopback_addr, "also listening on loopback for local runner and CLI access");
-        tokio::spawn(async move {
+        loopback_task = Some(tokio::spawn(async move {
             if let Err(error) = axum::serve(
                 loopback_listener,
                 loopback_app.into_make_service_with_connect_info::<SocketAddr>(),
             )
+            .with_graceful_shutdown(shutdown.cancelled_owned())
             .await
             {
                 error!(%error, "loopback oored listener stopped");
             }
-        });
+        }));
     }
 
     validate_runner_mode(std::env::var("OORED_RUNNER_MODE"))
         .context("failed to initialize embedded runner")?;
     info!("embedded runner disabled; use an external Direct macOS runner");
 
-    let server_result = axum::serve(
+    let server = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .await;
+    .with_graceful_shutdown(shutdown.clone().cancelled_owned());
+    let server_result = tokio::select! {
+        result = async {
+            let result = server.await;
+            shutdown.cancel();
+            if let Some(task) = loopback_task {
+                let _ = task.await;
+            }
+            result
+        } => result,
+        () = async {
+            shutdown.cancelled().await;
+            tokio::time::sleep(SHUTDOWN_GRACE).await;
+        } => Ok(()),
+    };
 
     management_task.abort();
     recovery_capabilities.clear().await;
@@ -226,6 +245,28 @@ async fn run_server(args: RunArgs) -> anyhow::Result<()> {
     server_result.context("oored server failed")?;
 
     Ok(())
+}
+
+/// How long open requests get to finish once the daemon is told to stop. Live
+/// streams never finish by themselves, so an update waits this long for them.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+
+/// Cancelled on SIGTERM or SIGINT.
+fn shutdown_signal() -> anyhow::Result<CancellationToken> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut terminate = signal(SignalKind::terminate()).context("failed to watch for SIGTERM")?;
+    let mut interrupt = signal(SignalKind::interrupt()).context("failed to watch for SIGINT")?;
+    let token = CancellationToken::new();
+    let stop = token.clone();
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = terminate.recv() => {}
+            _ = interrupt.recv() => {}
+        }
+        info!("stopping: open requests get {SHUTDOWN_GRACE:?} to finish");
+        stop.cancel();
+    });
+    Ok(token)
 }
 
 fn loopback_companion_addr(addr: SocketAddr) -> Option<SocketAddr> {
@@ -399,6 +440,13 @@ fn service_environment(overrides: &[String]) -> anyhow::Result<BTreeMap<String, 
     for raw in overrides {
         let (key, value) = parse_env_assignment(raw)?;
         env.insert(key, value);
+    }
+
+    // The service file is not the place for a storage secret.
+    if std::env::var_os("OORE_S3_BUCKET").is_some() && !env.contains_key("OORE_S3_BUCKET") {
+        eprintln!(
+            "Note: the S3 storage variables of this shell were not given to the service. Save them in Settings > Storage, or pass each one with --env."
+        );
     }
 
     Ok(env)
@@ -1115,8 +1163,7 @@ fn uninstall_service(args: UninstallServiceArgs) -> anyhow::Result<()> {
     }
     let snapshot = capture_service_snapshot(&plist_path, &service, &bin)?;
     if snapshot.definition.is_none() {
-        println!("Removed launchd service: {}", args.label);
-        println!("Data and logs were left untouched.");
+        println!("No launchd service named {} was found.", args.label);
         return Ok(());
     }
     let domain = if args.system {
@@ -1153,7 +1200,10 @@ fn main() -> anyhow::Result<()> {
     match cli.command {
         Commands::Run(args) => {
             let runtime = tokio::runtime::Runtime::new()?;
-            runtime.block_on(run_server(args))?;
+            let result = runtime.block_on(run_server(args));
+            // Without this, stopping waits for blocking work such as a git clone.
+            runtime.shutdown_background();
+            result?;
         }
         Commands::InstallService(args) => {
             install_service(args)?;

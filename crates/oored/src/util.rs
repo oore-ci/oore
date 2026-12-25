@@ -165,6 +165,21 @@ pub fn log_internal_err<E: std::fmt::Display>(
     log_api_err(StatusCode::INTERNAL_SERVER_ERROR, code, message)
 }
 
+/// A `LIKE` pattern that finds `text` anywhere, with `\` as the escape:
+/// follow the bind with `ESCAPE '\'`.
+pub fn like_contains(text: &str) -> String {
+    let mut pattern = String::with_capacity(text.len() + 2);
+    pattern.push('%');
+    for character in text.chars() {
+        if matches!(character, '%' | '_' | '\\') {
+            pattern.push('\\');
+        }
+        pattern.push(character);
+    }
+    pattern.push('%');
+    pattern
+}
+
 /// Closure form of [`store_error`] for `.map_err(map_store_error("..."))`.
 pub fn map_store_error<E: std::fmt::Display>(
     message: &'static str,
@@ -257,4 +272,14 @@ pub fn is_foreign_key_violation(error: &sqlx::Error) -> bool {
     // constraint code, which sqlx does not classify as a foreign key error.
     matches!(error, sqlx::Error::Database(db)
         if db.is_foreign_key_violation() || db.message().contains("FOREIGN KEY constraint failed"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn like_contains_escapes_wildcards() {
+        assert_eq!(like_contains(r"a_b%\c"), r"%a\_b\%\\c%");
+    }
 }

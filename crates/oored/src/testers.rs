@@ -60,7 +60,8 @@ async fn require_build_permission(
         .map_err(store_error("Failed to load the build"))?
         .ok_or_else(|| not_found("not_found", "Build not found"))?;
     crate::project_rbac::require_project_access(&state.db, &auth.0, &project_id, permission)
-        .await?;
+        .await
+        .map_err(crate::project_rbac::hide_build)?;
     Ok(project_id)
 }
 
@@ -140,15 +141,16 @@ fn parse_platform(value: &str) -> BuildPlatform {
 }
 
 /// The address people open install and download links at.
-pub(crate) async fn public_base(pool: &SqlitePool) -> String {
+pub(crate) async fn public_base(pool: &SqlitePool) -> Result<String, ApiFailure> {
     let settings = crate::instance_settings::load_effective_external_access_network_settings(pool)
         .await
-        .ok();
-    settings
-        .and_then(|settings| settings.artifact_delivery_url.or(settings.public_url))
+        .map_err(store_error("Failed to load the public address"))?;
+    Ok(settings
+        .artifact_delivery_url
+        .or(settings.public_url)
         .unwrap_or_else(|| "http://127.0.0.1:8787".to_string())
         .trim_end_matches('/')
-        .to_string()
+        .to_string())
 }
 
 fn link_from_row(row: &sqlx::sqlite::SqliteRow, url: Option<String>) -> LatestInstallLink {
@@ -229,6 +231,7 @@ pub async fn create_latest_link(
             "branch must be at most 255 characters",
         ));
     }
+    let base = public_base(&state.db).await?;
     let id = Uuid::new_v4().to_string();
     let token = generate_token();
     let now = now_unix();
@@ -261,7 +264,7 @@ pub async fn create_latest_link(
         ),
     )
     .await;
-    let url = format!("{}/install/latest/{token}", public_base(&state.db).await);
+    let url = format!("{base}/install/latest/{token}");
     let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {LINK_COLUMNS} FROM latest_install_links l \
          LEFT JOIN users u ON u.id = l.created_by WHERE l.id = ?1"

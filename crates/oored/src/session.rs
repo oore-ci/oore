@@ -439,16 +439,17 @@ impl SessionStore {
             .await?;
         Ok(result.rows_affected())
     }
+}
 
-    /// Remove all expired sessions from the store.
-    pub async fn cleanup_expired(&self) -> Result<u64, sqlx::Error> {
-        let now = now_unix();
-        let result = sqlx::query("DELETE FROM sessions WHERE expires_at <= ?1")
-            .bind(now)
-            .execute(&self.pool)
-            .await?;
-        Ok(result.rows_affected())
-    }
+/// Remove the sessions that ended by themselves.
+pub(crate) async fn delete_expired_sessions(
+    executor: impl sqlx::SqliteExecutor<'_>,
+) -> Result<u64, sqlx::Error> {
+    let result = sqlx::query("DELETE FROM sessions WHERE expires_at <= ?1")
+        .bind(now_unix())
+        .execute(executor)
+        .await?;
+    Ok(result.rows_affected())
 }
 
 /// End every session in the instance.

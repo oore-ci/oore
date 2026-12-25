@@ -813,11 +813,14 @@ pub async fn refresh_repository_config_files(
         ProjectPermission::ManagePipelines,
     )
     .await?;
+    let mut failure = None;
     match refresh(&state.db, &state.encryption_key, &project_id, None, true).await {
         Ok(_) => {}
-        // Server-side failures are recorded on the scan and shown in `error`.
+        // Failures to read the source are recorded on the scan and shown in
+        // `error`.
         Err((status, body)) if status.is_server_error() || status == StatusCode::BAD_REQUEST => {
             warn!(project_id = %project_id, status = %status, error = %body.0.error, "repository config refresh failed");
+            failure = Some((status, body));
         }
         Err(error) => return Err(error),
     }
@@ -826,6 +829,12 @@ pub async fn refresh_repository_config_files(
         .map_err(map_store_error(
             "Failed to update the repository config cache",
         ))?;
+    // Not recorded, so nothing else would say that it failed.
+    if let Some(failure) = failure
+        && body.error.is_none()
+    {
+        return Err(failure);
+    }
     Ok(Json(body))
 }
 
