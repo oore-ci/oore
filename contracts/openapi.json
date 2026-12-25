@@ -4265,6 +4265,18 @@
         "operationId": "retry_build_step",
         "parameters": [
           {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "description": "Send the same key when you retry: a request with a key already used in the last 24 hours, with the same body, answers with the first response and the header `Idempotent-Replayed: true` instead of acting again. The same key with another body answers 409 `idempotency_key_reused`.",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
             "name": "build_id",
             "in": "path",
             "description": "Build whose step to retry",
@@ -23295,8 +23307,7 @@
       "CreateApiTokenRequest": {
         "type": "object",
         "required": [
-          "name",
-          "role"
+          "name"
         ],
         "properties": {
           "abilities": {
@@ -23341,7 +23352,11 @@
             "description": "Apps the token may reach. Leave out or empty for every app you reach."
           },
           "role": {
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The most the token may do. Leave out for your own role, or for the\nservice account's when that is lower. An owner's or admin's token\nwith a lower role opens only the apps they were added to."
           },
           "service_account_id": {
             "type": [

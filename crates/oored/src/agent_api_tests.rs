@@ -328,6 +328,18 @@ async fn a_retried_rerun_with_the_same_key_starts_one_build() {
 
     let invalid = rerun("has space", "{}").await.unwrap();
     assert_eq!(invalid.status(), 400);
+
+    // Retrying one step reads the key too.
+    let step = client
+        .post(format!("{}/v1/builds/b1/retry-step", daemon.base))
+        .bearer_auth(&daemon.owner)
+        .header("idempotency-key", "has space")
+        .json(&serde_json::json!({ "step": "publish-play" }))
+        .send()
+        .await
+        .unwrap();
+    let error: Value = step.json().await.unwrap();
+    assert_eq!(error["code"], "invalid_idempotency_key");
 }
 
 /// Expiring signing files of two apps: one in each library and one on a

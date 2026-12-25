@@ -8950,7 +8950,11 @@ impl std::str::FromStr for TokenAbility {
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct CreateApiTokenRequest {
     pub name: String,
-    pub role: String,
+    /// The most the token may do. Leave out for your own role, or for the
+    /// service account's when that is lower. An owner's or admin's token
+    /// with a lower role opens only the apps they were added to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
     /// Unix time the token stops working. Leave out for a token that never
     /// expires; the web UI and CLI suggest 90 days.
     #[serde(skip_serializing_if = "Option::is_none")]

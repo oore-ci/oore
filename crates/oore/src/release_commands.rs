@@ -19,8 +19,8 @@ use crate::build_commands::{Api, ApiConnectionArgs};
 use crate::cli_contract::CliError;
 use crate::ops::{self, ActArgs, OpArgs};
 
-pub(crate) const OPERATE_HINT: &str = "This needs the release_operate ability (pause and halt). Ask an admin for a token that has it.";
-pub(crate) const MANAGE_HINT: &str = "This needs the release_manage ability (raise, resume, complete, approve, release now, retry and promote). Ask an admin for a token that has it.";
+pub(crate) const OPERATE_HINT: &str = "This needs the release_operate ability (pause, halt and retry). Ask an admin for a token that has it.";
+pub(crate) const MANAGE_HINT: &str = "This needs the release_manage ability (raise, resume, complete, approve, release now and promote). Ask an admin for a token that has it.";
 
 #[derive(Debug, Args)]
 pub(crate) struct ReleaseArgs {
