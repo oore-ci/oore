@@ -228,7 +228,8 @@ async fn an_asked_for_path_is_read_even_when_it_is_not_listed() {
     let (workflows, truncated) = discover_at(&pool, &KEY, &source, "main", asked)
         .await
         .unwrap();
-    assert!(!truncated);
+    // The repository has one folder more than Oore looks in.
+    assert!(truncated);
     assert_eq!(workflows[0].path, ".oore.yaml");
     let calls = github.take_calls();
     assert!(calls.iter().any(|call| call.contains("ci/other.yaml")));
