@@ -939,11 +939,14 @@ pub async fn queue_for_audience(
             Audience::BuildApprovers { user_ids } => user_ids.contains(&user_id),
             Audience::Followers { project_id } => {
                 sqlx::query_scalar::<_, i64>(
-                    "SELECT COUNT(*) FROM user_favorite_projects \
-                     WHERE user_id = ?1 AND project_id = ?2",
+                    "SELECT COUNT(*) FROM user_favorite_projects f \
+                     WHERE f.user_id = ?1 AND f.project_id = ?2 \
+                     AND (?3 OR EXISTS (SELECT 1 FROM project_members m \
+                         WHERE m.user_id = f.user_id AND m.project_id = f.project_id))",
                 )
                 .bind(&user_id)
                 .bind(*project_id)
+                .bind(is_admin(&role))
                 .fetch_one(&mut *conn)
                 .await?
                     > 0
@@ -1312,5 +1315,33 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(queued, 1);
+
+        // Someone who follows an app hears of its releases until they are
+        // removed from it.
+        sqlx::query("INSERT OR IGNORE INTO user_favorite_projects (user_id, project_id, created_at) VALUES ('u2', 'p1', 0)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        for expected in [2, 2] {
+            let mut conn = pool.acquire().await.unwrap();
+            queue_for_audience(
+                &mut conn,
+                Audience::Followers { project_id: "p1" },
+                "s",
+                "h",
+            )
+            .await
+            .unwrap();
+            drop(conn);
+            let queued: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM personal_emails")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(queued, expected);
+            sqlx::query("DELETE FROM project_members WHERE user_id = 'u2'")
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
     }
 }

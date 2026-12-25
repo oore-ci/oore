@@ -175,3 +175,38 @@ async fn a_source_that_started_builds_can_be_disconnected() {
             .unwrap();
     assert_eq!(webhook, None);
 }
+
+#[tokio::test]
+async fn one_forbidden_project_does_not_turn_the_source_off() {
+    let (pool, _gitlab) = source().await;
+    let classify =
+        async |code| classify_authenticated_gitlab_response(&pool, "src", "oauth_app", code).await;
+    assert_eq!(classify(StatusCode::FORBIDDEN).await.unwrap(), None);
+    assert_eq!(status(&pool).await, "active");
+    assert!(classify(StatusCode::UNAUTHORIZED).await.unwrap().is_some());
+    assert_eq!(status(&pool).await, "error");
+}
+
+#[tokio::test]
+async fn an_expiry_warning_stays_until_the_token_is_checked_again() {
+    let (pool, _gitlab) = source().await;
+    let open = async || -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM operator_incidents WHERE status = 'open'")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    record_credential_health(&pool, "src", "personal_token", "expiring")
+        .await
+        .unwrap();
+    classify_authenticated_gitlab_response(&pool, "src", "personal_token", StatusCode::OK)
+        .await
+        .unwrap();
+    assert_eq!(open().await, 1);
+
+    // The daily check, after someone replaced the token.
+    record_credential_health(&pool, "src", "personal_token", "valid")
+        .await
+        .unwrap();
+    assert_eq!(open().await, 0);
+}

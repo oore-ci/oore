@@ -1401,6 +1401,14 @@ pub(crate) async fn run_rollout_tick(
                             .await
                             {
                                 warn!(release_id = %release.id, error = ?error, "rollout monitor: halt failed");
+                                // Check and halt again on the next tick, before
+                                // a due step can raise the rollout.
+                                sqlx::query(
+                                    "UPDATE releases SET crash_rate_checked_at = NULL WHERE id = ?1",
+                                )
+                                .bind(&release.id)
+                                .execute(deps.pool)
+                                .await?;
                             }
                             continue;
                         }
@@ -2166,6 +2174,7 @@ pub(crate) mod tests {
         pub(crate) promotions: Mutex<Vec<(String, String, Option<f64>)>>,
         pub(crate) promote_fails: Mutex<bool>,
         crash_rate: Mutex<Option<f64>>,
+        apply_fails: Mutex<bool>,
         crash_rate_fails: Mutex<bool>,
         observed: Mutex<Option<StoreObservation>>,
         /// When set, the next `apply` signals `entered`, then waits for this before recording.
@@ -2188,7 +2197,11 @@ pub(crate) mod tests {
             change: StoreChange,
         ) -> BoxFuture<'a, anyhow::Result<()>> {
             let gate = self.gate.lock().unwrap().take();
+            let fails = *self.apply_fails.lock().unwrap();
             Box::pin(async move {
+                if fails {
+                    anyhow::bail!("Google Play is unavailable");
+                }
                 if let Some(gate) = gate {
                     self.entered.notify_one();
                     gate.notified().await;
@@ -2849,6 +2862,27 @@ pub(crate) mod tests {
             (after.state, after.rollout_fraction),
             (ReleaseState::Halted, 0.05)
         );
+    }
+
+    #[tokio::test]
+    async fn a_failed_halt_is_tried_again_before_the_next_step() {
+        let ctx = ReleaseCtx::new().await;
+        let policy = ReleasePolicy {
+            crash_rate_threshold: Some(0.02),
+            ..ReleasePolicy::default()
+        };
+        let release = ctx.create(new_release("production", policy)).await;
+        let due = release.next_step_at.unwrap();
+
+        *ctx.store.crash_rate.lock().unwrap() = Some(0.03);
+        *ctx.store.apply_fails.lock().unwrap() = true;
+        ctx.tick(due).await;
+        assert_eq!(ctx.load(&release.id).await.state, ReleaseState::Rolling);
+
+        *ctx.store.apply_fails.lock().unwrap() = false;
+        ctx.tick(due + 60).await;
+        assert_eq!(ctx.load(&release.id).await.state, ReleaseState::Halted);
+        assert_eq!(ctx.changes(), [StoreChange::Halt]);
     }
 
     #[tokio::test]

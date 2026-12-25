@@ -392,6 +392,8 @@ fn sanitize_bundle_ids(bundle_ids: &[String]) -> anyhow::Result<Vec<String>> {
 
 fn parse_rfc3339_ts(value: &str) -> Option<i64> {
     DateTime::parse_from_rfc3339(value)
+        // App Store Connect writes "2027-05-01T15:18:38.000+0000".
+        .or_else(|_| DateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S%.f%z"))
         .ok()
         .map(|dt| dt.with_timezone(&Utc).timestamp())
 }
@@ -861,6 +863,40 @@ async fn generate_api_certificate_bundle(
     // Phase 2: Submit CSR to Apple API (async)
     let created_cert =
         apple_api::create_distribution_certificate(client, creds, &csr_content).await?;
+    let certificate_id = created_cert.certificate_id.clone();
+    match bundle_api_certificate(scratch, key_path, created_cert).await {
+        Ok(bundle) => Ok(bundle),
+        Err(failure) => {
+            revoke_unusable_certificate(client, creds, &certificate_id).await;
+            Err(failure)
+        }
+    }
+}
+
+/// The private key of a certificate Oore could not keep is gone, so nobody can
+/// use the certificate. Revoke it rather than leave it on the team's limit.
+async fn revoke_unusable_certificate(
+    client: &reqwest::Client,
+    creds: &AppleApiCredentials,
+    certificate_id: &str,
+) {
+    match apple_api::revoke_certificate(client, creds, certificate_id).await {
+        Ok(()) => warn!(%certificate_id, "revoked an Apple certificate Oore could not keep"),
+        Err((_, Json(failure))) => error!(
+            %certificate_id,
+            error = %failure.error,
+            "could not revoke an Apple certificate Oore could not keep; revoke it in the Apple Developer portal"
+        ),
+    }
+}
+
+/// Export the certificate Apple made with its private key, in a form macOS
+/// keychains import.
+async fn bundle_api_certificate(
+    scratch: Arc<SigningScratch>,
+    key_path: PathBuf,
+    created_cert: apple_api::AppleCertificateRecord,
+) -> Result<GeneratedApiCertificateBundle, ApiFailure> {
     let cert_content = created_cert.certificate_content.as_deref().ok_or_else(|| {
         bad_gateway(
             "apple_api_error",
@@ -1650,6 +1686,8 @@ async fn store_api_certificate(
 trait TeamCertificateAuthority {
     async fn list(&self) -> Result<Vec<apple_api::AppleCertificateRecord>, ApiFailure>;
     async fn create(&self) -> Result<GeneratedApiCertificateBundle, ApiFailure>;
+    /// Undo `create` for a certificate that could not be kept.
+    async fn revoke(&self, certificate_id: &str);
 }
 
 struct AppleTeamCertificates<'a> {
@@ -1664,6 +1702,10 @@ impl TeamCertificateAuthority for AppleTeamCertificates<'_> {
 
     async fn create(&self) -> Result<GeneratedApiCertificateBundle, ApiFailure> {
         generate_api_certificate_bundle(self.client, self.creds).await
+    }
+
+    async fn revoke(&self, certificate_id: &str) {
+        revoke_unusable_certificate(self.client, self.creds, certificate_id).await;
     }
 }
 
@@ -1774,6 +1816,7 @@ async fn obtain_team_certificate(
             certificate_id = %certificate.certificate_id,
             "created an Apple distribution certificate but could not store it"
         );
+        authority.revoke(&certificate.certificate_id).await;
         return Err(error);
     }
     warnings.push("Generated a new iOS distribution certificate bundle".to_string());
@@ -3155,6 +3198,13 @@ mod tests {
                 });
             Ok(self.certificate.clone())
         }
+
+        async fn revoke(&self, certificate_id: &str) {
+            self.issued
+                .lock()
+                .unwrap()
+                .retain(|issued| issued.certificate_id != certificate_id);
+        }
     }
 
     async fn settings(pool: &SqlitePool, pipeline_id: &str) -> IosSigningSettingsRow {
@@ -3238,6 +3288,46 @@ mod tests {
         team.issued.lock().unwrap().clear();
         obtain(&pool, "pl3", "shared-issuer", &team).await;
         assert_eq!(team.created.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn reads_the_dates_apple_writes() {
+        for date in [
+            "2027-05-01T15:18:38Z",
+            "2027-05-01T15:18:38.000+0000",
+            "2027-05-01T15:18:38.000+00:00",
+        ] {
+            assert_eq!(parse_rfc3339_ts(date), Some(1_809_184_718), "{date}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_certificate_that_cannot_be_stored_is_revoked() {
+        let pool = ios_pool().await;
+        insert_signing(&pool, &KEY, "pl1", Some("team")).await;
+        let team = FakeTeam::new("C0FFEE").await;
+        let settings = settings(&pool, "pl1").await;
+        sqlx::raw_sql(
+            "CREATE TRIGGER refuse BEFORE UPDATE ON pipeline_ios_signing_settings \
+             BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let stored = obtain_team_certificate(
+            &pool,
+            &KEY,
+            &settings,
+            "u1",
+            "shared-issuer",
+            &team,
+            &mut Vec::new(),
+        )
+        .await;
+        assert!(stored.is_err());
+        assert_eq!(team.created.load(Ordering::SeqCst), 1);
+        assert!(team.issued.lock().unwrap().is_empty());
     }
 
     async fn snapshot(pool: &SqlitePool, pipeline_id: &str) -> String {

@@ -11,7 +11,7 @@ use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::{HeaderValue, StatusCode, header};
-use axum::response::{Html, IntoResponse, Redirect, Response};
+use axum::response::{Html, IntoResponse, Response};
 use oore_contract::{CreateDeviceRegistrationRequest, DeviceRegistration, DeviceRegistrationState};
 use sqlx::{Row, SqlitePool};
 use tracing::{error, info, warn};
@@ -339,6 +339,15 @@ async fn finish(pool: &SqlitePool, id: &str, state: &str, udid: Option<&str>, er
     }
 }
 
+/// A 301. `Redirect::permanent` answers 308, which repeats the POST.
+fn moved_to(location: String) -> Response {
+    (
+        StatusCode::MOVED_PERMANENTLY,
+        [(header::LOCATION, location)],
+    )
+        .into_response()
+}
+
 /// `POST /install/register-device/{token}/callback` — iOS posts the device
 /// attributes here. Apple expects a 301 to a page Safari then shows.
 pub async fn callback(
@@ -349,11 +358,11 @@ pub async fn callback(
     let done = format!("/install/register-device/{token}/done");
     let row = match pending_registration(&state.db, &token).await {
         Ok(Some(row)) => row,
-        _ => return Redirect::permanent(&done).into_response(),
+        _ => return moved_to(done),
     };
     let id: String = row.get("id");
     if row.get::<String, _>("state") != "pending" || row.get::<i64, _>("expires_at") <= now_unix() {
-        return Redirect::permanent(&done).into_response();
+        return moved_to(done);
     }
     let Some(device) = parse_callback(&body) else {
         warn!(registration_id = %id, "device registration callback had no UDID");
@@ -365,7 +374,7 @@ pub async fn callback(
             Some("The iPhone did not send its identifier."),
         )
         .await;
-        return Redirect::permanent(&done).into_response();
+        return moved_to(done);
     };
     let pipeline_id: String = row.get("pipeline_id");
     let user_id: String = row.get("user_id");
@@ -413,7 +422,7 @@ pub async fn callback(
             finish(&state.db, &id, "failed", Some(&device.udid), Some(&e.error)).await;
         }
     }
-    Redirect::permanent(&done).into_response()
+    moved_to(done)
 }
 
 /// `GET /install/register-device/{token}/done` — what Safari shows after
@@ -480,6 +489,13 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn the_callback_answers_with_the_301_ios_expects() {
+        let response = moved_to("/done".to_string());
+        assert_eq!(response.status(), StatusCode::MOVED_PERMANENTLY);
+        assert_eq!(response.headers()[header::LOCATION], "/done");
     }
 
     #[test]

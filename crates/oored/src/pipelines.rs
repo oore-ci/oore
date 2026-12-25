@@ -1315,6 +1315,7 @@ pub async fn update_pipeline(
         && req.timeout_minutes.is_none()
         && req.approval.is_none()
         && req.workflow.is_none()
+        && req.size_budget.is_none()
         && req.enabled.is_none()
     {
         return Ok(Json(CreatePipelineResponse {

@@ -139,7 +139,8 @@ fn parse_platform(value: &str) -> BuildPlatform {
     }
 }
 
-async fn public_base(pool: &SqlitePool) -> String {
+/// The address people open install and download links at.
+pub(crate) async fn public_base(pool: &SqlitePool) -> String {
     let settings = crate::instance_settings::load_effective_external_access_network_settings(pool)
         .await
         .ok();

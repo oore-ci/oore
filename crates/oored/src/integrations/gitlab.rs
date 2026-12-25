@@ -335,6 +335,19 @@ fn authenticated_rejection_reason(expires_at: Option<i64>, now: i64) -> &'static
     }
 }
 
+async fn expiry_warning_is_open(
+    pool: &sqlx::SqlitePool,
+    integration_id: &str,
+) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM operator_incidents \
+         WHERE deduplication_key = ?1 AND status = 'open' AND reason = 'expiring')",
+    )
+    .bind(format!("source-credential:{integration_id}"))
+    .fetch_one(pool)
+    .await
+}
+
 async fn classify_authenticated_gitlab_response(
     pool: &sqlx::SqlitePool,
     integration_id: &str,
@@ -342,13 +355,15 @@ async fn classify_authenticated_gitlab_response(
     status: reqwest::StatusCode,
 ) -> anyhow::Result<Option<&'static str>> {
     if status.is_success() {
-        record_credential_health(pool, integration_id, auth_mode, "valid").await?;
+        // A token about to expire still works, so only the daily check clears
+        // that warning.
+        if !expiry_warning_is_open(pool, integration_id).await? {
+            record_credential_health(pool, integration_id, auth_mode, "valid").await?;
+        }
         return Ok(None);
     }
-    if !matches!(
-        status,
-        reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
-    ) {
+    // A 403 is about one project or scope; the credential itself is fine.
+    if status != reqwest::StatusCode::UNAUTHORIZED {
         return Ok(None);
     }
     let expires_at: Option<i64> = sqlx::query_scalar(
@@ -1046,12 +1061,7 @@ pub(crate) async fn set_commit_status(
     .send()
     .await?;
     let http_status = response.status();
-    // A 403 here usually means a read-only token, which still reads fine, so
-    // it is not recorded as a credential failure.
-    if http_status != reqwest::StatusCode::FORBIDDEN {
-        classify_authenticated_gitlab_response(pool, integration_id, auth_mode, http_status)
-            .await?;
-    }
+    classify_authenticated_gitlab_response(pool, integration_id, auth_mode, http_status).await?;
     if http_status.is_success() {
         return Ok(());
     }

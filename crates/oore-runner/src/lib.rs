@@ -10191,6 +10191,8 @@ mod build_lifecycle_tests {
 
 #[cfg(test)]
 mod artifact_reservation_tests {
+    use std::time::Duration;
+
     use super::{RunnerJob, reserve_artifact, test_support, upload_artifact_file};
 
     async fn mock(responses: &[(u16, &str)]) -> (String, test_support::MockServer) {
@@ -10214,7 +10216,7 @@ mod artifact_reservation_tests {
     /// daemon whose storage answers after 300 ms. Returns the paths called.
     async fn upload(state: &str) -> Vec<String> {
         let state = state.to_string();
-        let (url, daemon) = test_support::mock_http(Duration::from_millis(500), move |_, req| {
+        let (url, daemon) = test_support::mock_http(move |_, req| {
             if req.line.contains("local-upload") {
                 std::thread::sleep(Duration::from_millis(300));
             }
@@ -10254,7 +10256,7 @@ mod artifact_reservation_tests {
         )
         .await
         .unwrap();
-        daemon.await.unwrap().into_iter().map(|r| r.line).collect()
+        daemon.await.into_iter().map(|r| r.line).collect()
     }
 
     #[tokio::test(flavor = "multi_thread")]

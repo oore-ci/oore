@@ -424,6 +424,24 @@ async fn load_oidc_config(state: &AppState) -> Result<OidcConfig, ApiFailure> {
     load_oidc_config_inner(state, false).await
 }
 
+/// Refuse the provider's sign-in once the instance uses another access method.
+/// The OIDC configuration stays stored after a switch.
+async fn require_oidc_access(pool: &sqlx::SqlitePool) -> Result<(), ApiFailure> {
+    let runtime_mode = crate::instance_settings::load_runtime_mode(pool)
+        .await
+        .map_err(map_store_error("Failed to determine runtime mode"))?;
+    let remote_auth_mode = crate::instance_settings::load_remote_auth_mode(pool)
+        .await
+        .map_err(map_store_error("Failed to determine remote auth mode"))?;
+    if runtime_mode != RuntimeMode::Remote || remote_auth_mode != RemoteAuthMode::Oidc {
+        return Err(forbidden(
+            "mode_restricted",
+            "Identity provider sign-in is not enabled for this instance",
+        ));
+    }
+    Ok(())
+}
+
 /// Load OIDC config, optionally allowing setup states (`IdpConfigured`).
 pub async fn load_oidc_config_for_setup(state: &AppState) -> Result<OidcConfig, ApiFailure> {
     load_oidc_config_inner(state, true).await
@@ -650,6 +668,7 @@ pub async fn oidc_start(
     Query(params): Query<OidcStartParams>,
 ) -> ApiResult<OidcStartResponse> {
     let oidc_config = load_oidc_config(&state).await?;
+    require_oidc_access(&state.db).await?;
 
     // Determine redirect URI
     let redirect_uri = params
@@ -788,6 +807,7 @@ pub async fn oidc_callback(
     }
 
     let oidc_config = load_oidc_config(&state).await?;
+    require_oidc_access(&state.db).await?;
     let (email, subject, picture_url, email_verified) = exchange_oidc_code(
         oidc_config,
         &pending.redirect_uri,
@@ -1368,5 +1388,31 @@ mod tests {
         );
         assert_eq!(link("other@example.com", "sub-4").await, None);
         assert_eq!(link("off@example.com", "sub-5").await, None);
+    }
+
+    #[tokio::test]
+    async fn the_identity_provider_signs_people_in_only_while_it_is_the_access_method() {
+        let pool = crate::store::test_db::pool().await;
+        for (runtime_mode, remote_auth_mode, allowed) in [
+            ("remote", "oidc", true),
+            ("remote", "trusted_proxy", false),
+            ("local", "oidc", false),
+        ] {
+            sqlx::query(
+                "INSERT OR REPLACE INTO instance_preferences \
+                 (id, runtime_mode, remote_auth_mode, created_at, updated_at) \
+                 VALUES (1, ?1, ?2, 0, 0)",
+            )
+            .bind(runtime_mode)
+            .bind(remote_auth_mode)
+            .execute(&pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                require_oidc_access(&pool).await.is_ok(),
+                allowed,
+                "{runtime_mode} {remote_auth_mode}"
+            );
+        }
     }
 }
