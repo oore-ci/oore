@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -10,6 +11,7 @@ use ring::hmac;
 use sha2::{Digest, Sha256};
 use sqlx::Row;
 use tokio::sync::mpsc;
+use tokio::task::{Id as TaskId, JoinSet};
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
@@ -29,8 +31,16 @@ const MAX_WEBHOOK_BODY_SIZE: usize = 1_048_576;
 const WEBHOOK_SECRET_CACHE_TTL_SECS: i64 = 60;
 const WEBHOOK_WAKE_CAPACITY: usize = 1;
 const WEBHOOK_RECOVERY_INTERVAL_SECS: u64 = 30;
+/// Webhooks processed at once, at most one per repository.
+const WEBHOOK_LANES: usize = 4;
 const WEBHOOK_PROCESSING_LEASE_SECS: i64 = 5 * 60;
-const MAX_WEBHOOK_PROCESSING_ATTEMPTS: i64 = 5;
+/// How long a failed webhook waits before each retry. A hiccup costs seconds,
+/// and together they outlast a short outage.
+const WEBHOOK_RETRY_DELAYS_SECS: [i64; 7] = [2, 5, 15, 30, 60, 60, 60];
+const MAX_WEBHOOK_PROCESSING_ATTEMPTS: i64 = WEBHOOK_RETRY_DELAYS_SECS.len() as i64 + 1;
+/// How long after its arrival a webhook that waits for a retry holds back newer
+/// ones of its repository. Just over the sum of the retry delays.
+const WEBHOOK_ORDER_HOLD_SECS: i64 = 4 * 60;
 
 #[derive(Debug, Clone)]
 struct CachedWebhookSecret {
@@ -217,28 +227,45 @@ pub fn start_webhook_processor(
 
     let worker_pool = pool.clone();
     tokio::spawn(async move {
-        while receiver.recv().await.is_some() {
-            loop {
-                let webhook_id = match claim_next_webhook(&worker_pool).await {
-                    Ok(Some(webhook_id)) => webhook_id,
-                    Ok(None) => break,
+        let mut lanes = JoinSet::new();
+        // The repository of each webhook in `lanes`.
+        let mut busy: HashMap<TaskId, String> = HashMap::new();
+        loop {
+            let next_due = loop {
+                if lanes.len() >= WEBHOOK_LANES {
+                    break None;
+                }
+                match claim_next_webhook(&worker_pool, &busy).await {
+                    Ok(NextWebhook::Claimed { id, repository }) => {
+                        let work = work_on_webhook(worker_pool.clone(), encryption_key.clone(), id);
+                        busy.insert(lanes.spawn(work).id(), repository);
+                    }
+                    Ok(NextWebhook::NoneDue(next_due)) => break next_due,
                     Err(error) => {
                         error!(%error, "failed to claim webhook work");
-                        break;
-                    }
-                };
-
-                if let Err(error) =
-                    process_claimed_webhook(&worker_pool, &encryption_key, &webhook_id).await
-                {
-                    error!(%error, %webhook_id, "webhook processing failed");
-                    if let Err(store_error) =
-                        record_webhook_processing_error(&worker_pool, &webhook_id, &error).await
-                    {
-                        error!(%store_error, %webhook_id, "failed to record webhook processing error");
+                        break None;
                     }
                 }
-                tokio::task::yield_now().await;
+            };
+            let wait =
+                Duration::from_secs(next_due.map_or(0, |due| (due - now_unix()).max(0) as u64));
+            tokio::select! {
+                woken = receiver.recv() => {
+                    if woken.is_none() {
+                        return;
+                    }
+                }
+                Some(done) = lanes.join_next_with_id() => {
+                    let id = match done {
+                        Ok((id, ())) => id,
+                        Err(error) => {
+                            error!(%error, "webhook processing stopped");
+                            error.id()
+                        }
+                    };
+                    busy.remove(&id);
+                }
+                () = tokio::time::sleep(wait), if next_due.is_some() => {}
             }
         }
     });
@@ -259,6 +286,16 @@ pub fn start_webhook_processor(
     });
 
     sender
+}
+
+async fn work_on_webhook(pool: sqlx::SqlitePool, encryption_key: Vec<u8>, webhook_id: String) {
+    if let Err(error) = process_claimed_webhook(&pool, &encryption_key, &webhook_id).await {
+        error!(%error, %webhook_id, "webhook processing failed");
+        if let Err(store_error) = record_webhook_processing_error(&pool, &webhook_id, &error).await
+        {
+            error!(%store_error, %webhook_id, "failed to record webhook processing error");
+        }
+    }
 }
 
 fn signal_webhook_processor(sender: &mpsc::Sender<()>) -> Result<(), ()> {
@@ -848,26 +885,98 @@ async fn webhook_trigger_decision(
     }
 }
 
-async fn claim_next_webhook(pool: &sqlx::SqlitePool) -> Result<Option<String>, sqlx::Error> {
+/// A webhook that is not finished yet, in the order of arrival.
+#[derive(sqlx::FromRow)]
+struct PendingWebhook {
+    id: String,
+    repository: String,
+    received_at: i64,
+    processing_attempts: i64,
+    processing_started_at: Option<i64>,
+    next_attempt_at: Option<i64>,
+}
+
+/// The first webhook to process now, or when to look again. `busy` repositories
+/// have one in the works, which wakes the caller when it ends. One that waits
+/// for a retry holds back newer ones of its repository, so that an older commit
+/// never builds after a newer one and cancels it.
+fn next_webhook<'a>(
+    pending: &'a [PendingWebhook],
+    busy: &HashMap<TaskId, String>,
+    now: i64,
+) -> Result<&'a PendingWebhook, Option<i64>> {
+    let mut held: HashMap<&str, i64> = HashMap::new();
+    let mut next_due: Option<i64> = None;
+    for webhook in pending {
+        if webhook.processing_attempts >= MAX_WEBHOOK_PROCESSING_ATTEMPTS
+            || busy.values().any(|name| *name == webhook.repository)
+        {
+            continue;
+        }
+        let lease_ends = webhook
+            .processing_started_at
+            .map(|started| started + WEBHOOK_PROCESSING_LEASE_SECS + 1);
+        let held_until = held.get(webhook.repository.as_str()).copied();
+        let due = [webhook.next_attempt_at, lease_ends, held_until]
+            .into_iter()
+            .flatten()
+            .max();
+        let Some(due) = due.filter(|due| *due > now) else {
+            return Ok(webhook);
+        };
+        next_due = Some(next_due.map_or(due, |other| other.min(due)));
+        // Not after the clock was set back, which would make it a long wait.
+        if webhook.processing_started_at.is_none() && webhook.received_at <= now {
+            let until = webhook.received_at + WEBHOOK_ORDER_HOLD_SECS;
+            let held = held.entry(&webhook.repository).or_insert(until);
+            *held = until.max(*held);
+        }
+    }
+    Err(next_due)
+}
+
+#[derive(Debug, PartialEq)]
+enum NextWebhook {
+    Claimed {
+        id: String,
+        repository: String,
+    },
+    /// Nothing to do before this time, unless a new webhook arrives.
+    NoneDue(Option<i64>),
+}
+
+async fn claim_next_webhook(
+    pool: &sqlx::SqlitePool,
+    busy: &HashMap<TaskId, String>,
+) -> Result<NextWebhook, sqlx::Error> {
     let now = now_unix();
-    sqlx::query_scalar(
+    let pending: Vec<PendingWebhook> = sqlx::query_as(
+        "SELECT id, received_at, processing_attempts, processing_started_at, next_attempt_at, \
+                integration_id || '/' || CASE WHEN json_valid(payload) THEN COALESCE( \
+                    json_extract(payload, '$.repository.id'), \
+                    json_extract(payload, '$.project.id'), '') ELSE '' END AS repository \
+         FROM integration_webhooks WHERE status = 'received' \
+         ORDER BY received_at, rowid",
+    )
+    .fetch_all(pool)
+    .await?;
+    let webhook = match next_webhook(&pending, busy, now) {
+        Ok(webhook) => webhook,
+        Err(next_due) => return Ok(NextWebhook::NoneDue(next_due)),
+    };
+    sqlx::query(
         "UPDATE integration_webhooks \
          SET processing_started_at = ?1, processing_attempts = processing_attempts + 1 \
-         WHERE id = ( \
-             SELECT id FROM integration_webhooks \
-             WHERE status = 'received' \
-               AND processing_attempts < ?2 \
-               AND (next_attempt_at IS NULL OR next_attempt_at <= ?1) \
-               AND (processing_started_at IS NULL OR processing_started_at < ?3) \
-             ORDER BY received_at LIMIT 1 \
-         ) \
-         RETURNING id",
+         WHERE id = ?2 AND status = 'received'",
     )
     .bind(now)
-    .bind(MAX_WEBHOOK_PROCESSING_ATTEMPTS)
-    .bind(now - WEBHOOK_PROCESSING_LEASE_SECS)
-    .fetch_optional(pool)
-    .await
+    .bind(&webhook.id)
+    .execute(pool)
+    .await?;
+    Ok(NextWebhook::Claimed {
+        id: webhook.id.clone(),
+        repository: webhook.repository.clone(),
+    })
 }
 
 async fn fail_exhausted_webhook_leases(pool: &sqlx::SqlitePool) -> Result<u64, sqlx::Error> {
@@ -952,13 +1061,13 @@ async fn record_webhook_processing_error(
          SET status = CASE WHEN processing_attempts >= ?1 THEN 'failed' ELSE 'received' END, \
              processing_error = ?2, \
              processing_started_at = NULL, \
-             next_attempt_at = CASE WHEN processing_attempts >= ?1 THEN NULL ELSE ?3 END, \
+             next_attempt_at = ?4 + json_extract(?3, '$[' || (processing_attempts - 1) || ']'), \
              processed_at = CASE WHEN processing_attempts >= ?1 THEN ?4 ELSE NULL END \
          WHERE id = ?5 AND status = 'received'",
     )
     .bind(MAX_WEBHOOK_PROCESSING_ATTEMPTS)
     .bind(format!("{error:#}"))
-    .bind(now + WEBHOOK_RECOVERY_INTERVAL_SECS as i64)
+    .bind(serde_json::json!(WEBHOOK_RETRY_DELAYS_SECS).to_string())
     .bind(now)
     .bind(webhook_id)
     .execute(pool)
@@ -1397,5 +1506,225 @@ mod tests {
             builds_per_pipeline(&pool).await,
             [("pl1".to_string(), 1), ("pl2".to_string(), 1)]
         );
+    }
+
+    /// A webhook of `repository` received at `received_at` and not tried yet.
+    fn pending(id: &str, repository: &str, received_at: i64) -> PendingWebhook {
+        PendingWebhook {
+            id: id.into(),
+            repository: repository.into(),
+            received_at,
+            processing_attempts: 0,
+            processing_started_at: None,
+            next_attempt_at: None,
+        }
+    }
+
+    fn waiting(webhook: PendingWebhook, attempts: i64, next: i64) -> PendingWebhook {
+        PendingWebhook {
+            processing_attempts: attempts,
+            next_attempt_at: Some(next),
+            ..webhook
+        }
+    }
+
+    fn next(pending: &[PendingWebhook], now: i64) -> Result<&str, Option<i64>> {
+        next_webhook(pending, &HashMap::new(), now).map(|webhook| webhook.id.as_str())
+    }
+
+    async fn claim(pool: &sqlx::SqlitePool) -> Result<String, Option<i64>> {
+        match claim_next_webhook(pool, &HashMap::new()).await.unwrap() {
+            NextWebhook::Claimed { id, .. } => Ok(id),
+            NextWebhook::NoneDue(next_due) => Err(next_due),
+        }
+    }
+
+    #[test]
+    fn a_retry_goes_before_newer_webhooks_of_its_repository() {
+        let list = [
+            waiting(pending("old", "a", 100), 1, 104),
+            pending("new", "a", 101),
+        ];
+        assert_eq!(next(&list, 102), Err(Some(104)));
+        assert_eq!(next(&list, 104), Ok("old"));
+        // Another repository does not wait.
+        let list = [
+            waiting(pending("old", "a", 100), 1, 104),
+            pending("new", "a", 101),
+            pending("other", "b", 101),
+        ];
+        assert_eq!(next(&list, 102), Ok("other"));
+        // Nor does the repository, once the old one fails for too long.
+        let list = [
+            waiting(pending("old", "a", 100), 6, 400),
+            pending("new", "a", 101),
+        ];
+        assert_eq!(next(&list, 339), Err(Some(340)));
+        assert_eq!(next(&list, 340), Ok("new"));
+    }
+
+    #[test]
+    fn a_lost_or_misdated_webhook_does_not_hold_back_others() {
+        // Its daemon was killed: it waits for the lease, the next one does not.
+        let mut lost = waiting(pending("lost", "a", 100), 2, 90);
+        lost.processing_started_at = Some(110);
+        let list = [lost, pending("new", "a", 101)];
+        assert_eq!(next(&list, 120), Ok("new"));
+        assert_eq!(next(&list[..1], 410), Err(Some(411)));
+        assert_eq!(next(&list[..1], 411), Ok("lost"));
+
+        // Out of attempts, until the recovery loop marks it as failed.
+        let mut spent = pending("spent", "a", 0);
+        spent.processing_attempts = MAX_WEBHOOK_PROCESSING_ATTEMPTS;
+        spent.processing_started_at = Some(0);
+        assert_eq!(next(&[spent], 9999), Err(None));
+
+        // The clock was set back.
+        let list = [
+            waiting(pending("ahead", "a", 5000), 1, 5002),
+            pending("new", "a", 101),
+        ];
+        assert_eq!(next(&list, 120), Ok("new"));
+    }
+
+    #[tokio::test]
+    async fn retries_start_after_seconds_and_last_for_minutes() {
+        let pool = pool("github").await;
+        // Payloads that cannot be read do not stop the others.
+        sqlx::query(
+            "INSERT INTO integration_webhooks (id, integration_id, provider_delivery_id, event_type, payload, received_at) \
+             VALUES ('wh1', 'i1', 'd1', 'push', 'not json', 5)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let mut waits = Vec::new();
+        for _ in 1..MAX_WEBHOOK_PROCESSING_ATTEMPTS {
+            assert_eq!(claim(&pool).await, Ok("wh1".into()));
+            let before = now_unix();
+            record_webhook_processing_error(&pool, "wh1", &anyhow::anyhow!("blip"))
+                .await
+                .unwrap();
+            let Err(Some(due)) = claim(&pool).await else {
+                panic!("retried at once");
+            };
+            let wait = WEBHOOK_RETRY_DELAYS_SECS[waits.len()];
+            assert!((before + wait..=now_unix() + wait).contains(&due));
+            waits.push(wait);
+            sqlx::query("UPDATE integration_webhooks SET next_attempt_at = 0")
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        // No shorter than the five attempts 30 to 60 seconds apart it replaced.
+        assert!((120..=240).contains(&waits.iter().sum::<i64>()));
+
+        assert_eq!(claim(&pool).await, Ok("wh1".into()));
+        record_webhook_processing_error(&pool, "wh1", &anyhow::anyhow!("still down"))
+            .await
+            .unwrap();
+        assert_eq!(webhook_status(&pool, "wh1").await, "failed");
+        assert_eq!(claim(&pool).await, Err(None));
+    }
+
+    #[tokio::test]
+    async fn webhooks_are_claimed_by_repository_in_order() {
+        let pool = pool("github").await;
+        for (id, payload) in [
+            ("a1", r#"{"repository":{"id":7}}"#),
+            ("a2", r#"{"repository":{"id":7},"project":{"id":8}}"#),
+            ("b1", r#"{"project":{"id":8}}"#),
+        ] {
+            sqlx::query(
+                "INSERT INTO integration_webhooks (id, integration_id, provider_delivery_id, event_type, payload, received_at) \
+                 VALUES (?1, 'i1', ?1, 'push', ?2, 5)",
+            )
+            .bind(id)
+            .bind(payload)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        // A webhook holds back others only while it is new.
+        sqlx::query("UPDATE integration_webhooks SET received_at = ?1")
+            .bind(now_unix())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let claimed = |id: &str| Ok(id.to_string());
+        assert_eq!(claim(&pool).await, claimed("a1"));
+        record_webhook_processing_error(&pool, "a1", &anyhow::anyhow!("blip"))
+            .await
+            .unwrap();
+        assert_eq!(claim(&pool).await, claimed("b1"));
+        assert!(matches!(claim(&pool).await, Err(Some(_))));
+        sqlx::query("UPDATE integration_webhooks SET next_attempt_at = 0 WHERE id = 'a1'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(claim(&pool).await, claimed("a1"));
+        finish_webhook(&pool, "a1", "processed", None)
+            .await
+            .unwrap();
+        assert_eq!(claim(&pool).await, claimed("a2"));
+    }
+
+    #[tokio::test]
+    async fn repositories_take_turns_apart_from_each_other() {
+        let mut lanes = JoinSet::new();
+        let busy = HashMap::from([(lanes.spawn(async {}).id(), "a".to_string())]);
+        let list = [
+            pending("a2", "a", 100),
+            pending("a3", "a", 101),
+            pending("b1", "b", 102),
+        ];
+        assert_eq!(next_webhook(&list, &busy, 200).ok().unwrap().id, "b1");
+        // Its end wakes the worker, so there is no time to wait for.
+        assert_eq!(next_webhook(&list[..2], &busy, 200).err(), Some(None));
+    }
+
+    #[tokio::test]
+    async fn the_processor_drains_every_repository_in_order() {
+        let pool = pool("github").await;
+        // Twelve pushes to the linked repository, among others that end early.
+        for number in 0..60 {
+            let repository = if number % 5 == 0 { 7 } else { 100 + number % 5 };
+            let payload = serde_json::json!({
+                "ref": "refs/heads/main",
+                "after": format!("c{number:03}"),
+                "repository": { "full_name": "acme/app", "id": repository },
+                "commits": [],
+            });
+            sqlx::query(
+                "INSERT INTO integration_webhooks (id, integration_id, provider_delivery_id, event_type, payload, received_at) \
+                 VALUES (?1, 'i1', ?1, 'push', ?2, 5)",
+            )
+            .bind(format!("wh{number}"))
+            .bind(payload.to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let _wake = start_webhook_processor(pool.clone(), vec![0; 32]);
+        for _ in 0..1000 {
+            let left: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM integration_webhooks WHERE status = 'received'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            if left == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let commits: Vec<String> = sqlx::query_scalar(
+            "SELECT commit_sha FROM builds WHERE pipeline_id = 'pl1' ORDER BY build_number",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let pushed: Vec<String> = (0..60).step_by(5).map(|n| format!("c{n:03}")).collect();
+        assert_eq!(commits, pushed);
     }
 }
