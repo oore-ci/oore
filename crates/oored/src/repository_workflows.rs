@@ -286,18 +286,40 @@ async fn gitlab_request(
 /// Root `.oore.*.yaml` files. Listing the root is best effort: a repository
 /// whose root is too large to list still discovers the usual paths.
 async fn gitlab_root_config_paths(
-    client: &reqwest::Client,
     source: &ProjectSource,
     token: &str,
     reference: &str,
 ) -> Vec<String> {
-    #[derive(Deserialize)]
-    struct TreeEntry {
-        name: String,
-        #[serde(rename = "type")]
-        kind: String,
-    }
-    let Ok(mut url) = gitlab_api_url(
+    let entries = match gitlab_tree(source, token, reference, &[]).await {
+        Ok(Some((entries, _))) => entries,
+        _ => Vec::new(),
+    };
+    root_config_paths(
+        entries
+            .iter()
+            .filter(|entry| entry.kind == "blob")
+            .map(|entry| entry.name.as_str()),
+    )
+}
+
+#[derive(Deserialize)]
+struct GitlabTreeEntry {
+    id: String,
+    name: String,
+    path: String,
+    #[serde(rename = "type")]
+    kind: String,
+}
+
+/// One page of a GitLab repository tree, and whether another follows.
+/// `Ok(None)` when the folder or the reference does not exist.
+async fn gitlab_tree(
+    source: &ProjectSource,
+    token: &str,
+    reference: &str,
+    query: &[(&str, &str)],
+) -> Result<Option<(Vec<GitlabTreeEntry>, bool)>, ApiFailure> {
+    let mut url = gitlab_api_url(
         &source.host_url,
         &[
             "projects",
@@ -305,28 +327,72 @@ async fn gitlab_root_config_paths(
             "repository",
             "tree",
         ],
-    ) else {
-        return Vec::new();
-    };
+    )?;
     url.query_pairs_mut()
         .append_pair("ref", reference)
-        .append_pair("per_page", "100");
-    let Ok(response) = gitlab_request(client, source, token, url).await else {
-        return Vec::new();
+        .append_pair("per_page", "100")
+        .extend_pairs(query);
+    let response = gitlab_request(source_client()?, source, token, url).await?;
+    let more = response
+        .headers()
+        .get("x-next-page")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| !value.is_empty());
+    let Some(body) = found_bytes(response, "GitLab", MAX_DIRECTORY_RESPONSE_BYTES).await? else {
+        return Ok(None);
     };
-    if !response.status().is_success() {
-        return Vec::new();
+    let entries = serde_json::from_slice(&body).map_err(log_bad_gateway(
+        "source_parse_error",
+        "Failed to parse the GitLab repository tree",
+    ))?;
+    Ok(Some((entries, more)))
+}
+
+async fn read_gitlab_file(
+    source: &ProjectSource,
+    token: &str,
+    path: &str,
+    reference: &str,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, ApiFailure> {
+    let mut url = gitlab_api_url(
+        &source.host_url,
+        &[
+            "projects",
+            &source.repository_external_id,
+            "repository",
+            "files",
+            path,
+            "raw",
+        ],
+    )?;
+    url.query_pairs_mut().append_pair("ref", reference);
+    let response = gitlab_request(source_client()?, source, token, url).await?;
+    found_bytes(response, "GitLab", max_bytes).await
+}
+
+/// The body of a successful answer, or `Ok(None)` for a 404.
+async fn found_bytes(
+    response: reqwest::Response,
+    provider: &str,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, ApiFailure> {
+    if response.status() == StatusCode::NOT_FOUND {
+        return Ok(None);
     }
-    let Ok(body) = response_bytes(response, MAX_DIRECTORY_RESPONSE_BYTES).await else {
-        return Vec::new();
-    };
-    let entries = serde_json::from_slice::<Vec<TreeEntry>>(&body).unwrap_or_default();
-    root_config_paths(
-        entries
-            .iter()
-            .filter(|entry| entry.kind == "blob")
-            .map(|entry| entry.name.as_str()),
-    )
+    if !response.status().is_success() {
+        return Err(provider_error(provider, response.status()));
+    }
+    response_bytes(response, max_bytes).await.map(Some)
+}
+
+fn utf8_text(path: &str, body: Vec<u8>) -> Result<String, ApiFailure> {
+    String::from_utf8(body).map_err(|_| {
+        bad_gateway(
+            "invalid_workflow_encoding",
+            format!("{path} must be UTF-8 text"),
+        )
+    })
 }
 
 async fn discover_gitlab(
@@ -339,84 +405,31 @@ async fn discover_gitlab(
     let token =
         crate::integrations::gitlab::access_token(pool, encryption_key, &source.integration_id)
             .await?;
-    let client = source_client()?;
-    let mut tree_url = gitlab_api_url(
-        &source.host_url,
-        &[
-            "projects",
-            &source.repository_external_id,
-            "repository",
-            "tree",
-        ],
-    )?;
-    tree_url
-        .query_pairs_mut()
-        .append_pair("path", ".oore")
-        .append_pair("ref", reference)
-        .append_pair("recursive", "true")
-        .append_pair("per_page", "100");
-    let tree_response = gitlab_request(client, source, &token, tree_url).await?;
-    let tree_truncated = tree_response
-        .headers()
-        .get("x-next-page")
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| !value.is_empty());
-    let directory_paths = if tree_response.status() == StatusCode::NOT_FOUND {
-        Vec::new()
-    } else if tree_response.status().is_success() {
-        #[derive(Deserialize)]
-        struct TreeEntry {
-            path: String,
-            #[serde(rename = "type")]
-            kind: String,
-        }
-        let body = response_bytes(tree_response, MAX_DIRECTORY_RESPONSE_BYTES).await?;
-        let entries = serde_json::from_slice::<Vec<TreeEntry>>(&body).map_err(log_bad_gateway(
-            "source_parse_error",
-            "Failed to parse the GitLab repository tree",
-        ))?;
-        directory_config_paths(
-            entries
-                .iter()
-                .filter(|entry| entry.kind == "blob")
-                .filter_map(|entry| entry.path.strip_prefix(".oore/")),
-        )
-    } else {
-        return Err(provider_error("GitLab", tree_response.status()));
-    };
+    let (entries, tree_truncated) = gitlab_tree(
+        source,
+        &token,
+        reference,
+        &[("path", ".oore"), ("recursive", "true")],
+    )
+    .await?
+    .unwrap_or_default();
+    let directory_paths = directory_config_paths(
+        entries
+            .iter()
+            .filter(|entry| entry.kind == "blob")
+            .filter_map(|entry| entry.path.strip_prefix(".oore/")),
+    );
 
-    let root_paths = gitlab_root_config_paths(client, source, &token, reference).await;
+    let root_paths = gitlab_root_config_paths(source, &token, reference).await;
     let (paths, truncated) =
         workflow_candidates(explicit_path, root_paths.into_iter().chain(directory_paths))?;
     let mut workflows = Vec::new();
     for path in paths {
-        let mut file_url = gitlab_api_url(
-            &source.host_url,
-            &[
-                "projects",
-                &source.repository_external_id,
-                "repository",
-                "files",
-                &path,
-                "raw",
-            ],
-        )?;
-        file_url.query_pairs_mut().append_pair("ref", reference);
-        let response = gitlab_request(client, source, &token, file_url).await?;
-        if response.status() == StatusCode::NOT_FOUND {
-            continue;
+        let body = read_gitlab_file(source, &token, &path, reference, MAX_WORKFLOW_BYTES).await?;
+        if let Some(body) = body {
+            let raw = utf8_text(&path, body)?;
+            workflows.push(preview(path, &raw));
         }
-        if !response.status().is_success() {
-            return Err(provider_error("GitLab", response.status()));
-        }
-        let body = response_bytes(response, MAX_WORKFLOW_BYTES).await?;
-        let raw = std::str::from_utf8(&body).map_err(|_| {
-            bad_gateway(
-                "invalid_workflow_encoding",
-                format!("{path} must be UTF-8 text"),
-            )
-        })?;
-        workflows.push(preview(path, raw));
     }
     Ok((workflows, truncated || tree_truncated))
 }
@@ -489,28 +502,40 @@ async fn github_root_config_paths(
     source: &ProjectSource,
     reference: &str,
 ) -> Vec<String> {
-    #[derive(Deserialize)]
-    struct ContentEntry {
-        name: String,
-        #[serde(rename = "type")]
-        kind: String,
-    }
-    let Ok(response) = github_get(pool, encryption_key, source, "", reference, false).await else {
-        return Vec::new();
-    };
-    if !response.status().is_success() {
-        return Vec::new();
-    }
-    let Ok(body) = response_bytes(response, MAX_DIRECTORY_RESPONSE_BYTES).await else {
-        return Vec::new();
-    };
-    let entries = serde_json::from_slice::<Vec<ContentEntry>>(&body).unwrap_or_default();
+    let entries = list_github_directory(pool, encryption_key, source, "", reference)
+        .await
+        .unwrap_or_default();
     root_config_paths(
         entries
             .iter()
             .filter(|entry| entry.kind == "file")
             .map(|entry| entry.name.as_str()),
     )
+}
+
+#[derive(Deserialize)]
+struct GithubContentEntry {
+    name: String,
+    #[serde(rename = "type")]
+    kind: String,
+}
+
+/// The entries of one directory, none when it does not exist.
+async fn list_github_directory(
+    pool: &sqlx::SqlitePool,
+    encryption_key: &[u8],
+    source: &ProjectSource,
+    path: &str,
+    reference: &str,
+) -> Result<Vec<GithubContentEntry>, ApiFailure> {
+    let response = github_get(pool, encryption_key, source, path, reference, false).await?;
+    match found_bytes(response, "GitHub", MAX_DIRECTORY_RESPONSE_BYTES).await? {
+        Some(body) => serde_json::from_slice(&body).map_err(log_bad_gateway(
+            "source_parse_error",
+            "Failed to parse the GitHub repository contents",
+        )),
+        None => Ok(Vec::new()),
+    }
 }
 
 /// Config files in the root and in `.oore`, listed one directory at a time.
@@ -520,64 +545,34 @@ async fn list_github_config_paths(
     source: &ProjectSource,
     reference: &str,
 ) -> Result<(Vec<String>, bool), ApiFailure> {
-    let tree_response = github_get(pool, encryption_key, source, ".oore", reference, false).await?;
-    let mut skipped_directories = false;
-    let directory_paths = if tree_response.status() == StatusCode::NOT_FOUND {
-        Vec::new()
-    } else if tree_response.status().is_success() {
-        #[derive(Deserialize)]
-        struct ContentEntry {
-            name: String,
-            #[serde(rename = "type")]
-            kind: String,
-        }
-        let body = response_bytes(tree_response, MAX_DIRECTORY_RESPONSE_BYTES).await?;
-        let entries =
-            serde_json::from_slice::<Vec<ContentEntry>>(&body).map_err(log_bad_gateway(
-                "source_parse_error",
-                "Failed to parse the GitHub repository contents",
-            ))?;
-        let mut relative = entries
-            .iter()
-            .filter(|entry| entry.kind == "file")
-            .map(|entry| entry.name.clone())
-            .collect::<Vec<_>>();
-        // One directory below `.oore`, best effort like the root listing.
-        let mut directories = entries
-            .iter()
-            .filter(|entry| entry.kind == "dir")
-            .map(|entry| entry.name.as_str())
-            .collect::<Vec<_>>();
-        directories.sort();
-        skipped_directories = directories.len() > MAX_CONFIG_SUBDIRECTORIES;
-        for directory in directories.into_iter().take(MAX_CONFIG_SUBDIRECTORIES) {
-            let path = format!(".oore/{directory}");
-            let Ok(response) =
-                github_get(pool, encryption_key, source, &path, reference, false).await
-            else {
-                continue;
-            };
-            if !response.status().is_success() {
-                continue;
-            }
-            let Ok(body) = response_bytes(response, MAX_DIRECTORY_RESPONSE_BYTES).await else {
-                continue;
-            };
-            relative.extend(
-                serde_json::from_slice::<Vec<ContentEntry>>(&body)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|entry| entry.kind == "file")
-                    .map(|entry| format!("{directory}/{}", entry.name)),
-            );
-        }
-        directory_config_paths(relative.iter().map(String::as_str))
-    } else {
-        return Err(provider_error("GitHub", tree_response.status()));
-    };
+    let entries = list_github_directory(pool, encryption_key, source, ".oore", reference).await?;
+    let mut relative = entries
+        .iter()
+        .filter(|entry| entry.kind == "file")
+        .map(|entry| entry.name.clone())
+        .collect::<Vec<_>>();
+    // One directory below `.oore`, best effort like the root listing.
+    let mut directories = entries
+        .iter()
+        .filter(|entry| entry.kind == "dir")
+        .map(|entry| entry.name.as_str())
+        .collect::<Vec<_>>();
+    directories.sort();
+    let skipped_directories = directories.len() > MAX_CONFIG_SUBDIRECTORIES;
+    for directory in directories.into_iter().take(MAX_CONFIG_SUBDIRECTORIES) {
+        let path = format!(".oore/{directory}");
+        relative.extend(
+            list_github_directory(pool, encryption_key, source, &path, reference)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|entry| entry.kind == "file")
+                .map(|entry| format!("{directory}/{}", entry.name)),
+        );
+    }
 
     let mut paths = github_root_config_paths(pool, encryption_key, source, reference).await;
-    paths.extend(directory_paths);
+    paths.extend(directory_config_paths(relative.iter().map(String::as_str)));
     Ok((paths, skipped_directories))
 }
 
@@ -1002,12 +997,7 @@ async fn read_repository_file(
         MAX_WORKFLOW_BYTES,
     )
     .await?;
-    body.map(String::from_utf8).transpose().map_err(|_| {
-        bad_gateway(
-            "invalid_workflow_encoding",
-            format!("{path} must be UTF-8 text"),
-        )
-    })
+    body.map(|body| utf8_text(path, body)).transpose()
 }
 
 /// Read one repository file of at most `max_bytes` at `reference`. `Ok(None)`
@@ -1023,13 +1013,7 @@ pub(crate) async fn read_repository_bytes(
     let body = match source.provider {
         ScmProvider::Github => {
             let response = github_get(pool, encryption_key, source, path, reference, true).await?;
-            if response.status() == StatusCode::NOT_FOUND {
-                return Ok(None);
-            }
-            if !response.status().is_success() {
-                return Err(provider_error("GitHub", response.status()));
-            }
-            response_bytes(response, max_bytes).await?
+            found_bytes(response, "GitHub", max_bytes).await?
         }
         ScmProvider::Gitlab => {
             let token = crate::integrations::gitlab::access_token(
@@ -1038,31 +1022,12 @@ pub(crate) async fn read_repository_bytes(
                 &source.integration_id,
             )
             .await?;
-            let mut url = gitlab_api_url(
-                &source.host_url,
-                &[
-                    "projects",
-                    &source.repository_external_id,
-                    "repository",
-                    "files",
-                    path,
-                    "raw",
-                ],
-            )?;
-            url.query_pairs_mut().append_pair("ref", reference);
-            let response = gitlab_request(source_client()?, source, &token, url).await?;
-            if response.status() == StatusCode::NOT_FOUND {
-                return Ok(None);
-            }
-            if !response.status().is_success() {
-                return Err(provider_error("GitLab", response.status()));
-            }
-            response_bytes(response, max_bytes).await?
+            read_gitlab_file(source, &token, path, reference, max_bytes).await?
         }
         ScmProvider::LocalGit => {
             let repo_path = source.repository_external_id.clone();
             let object = format!("{reference}:{path}");
-            let body = tokio::task::spawn_blocking(move || {
+            tokio::task::spawn_blocking(move || {
                 let mut cat = Command::new("git");
                 cat.args(["-C", repo_path.as_str(), "cat-file", "blob", &object]);
                 read_limited_stdout(cat, max_bytes)
@@ -1078,14 +1043,10 @@ pub(crate) async fn read_repository_bytes(
                     "workflow_too_large",
                     format!("{path} exceeds the {max_bytes} byte limit"),
                 )
-            })?;
-            match body {
-                Some(body) => body,
-                None => return Ok(None),
-            }
+            })?
         }
     };
-    Ok(Some(body))
+    Ok(body)
 }
 
 /// The most a provider's list of a repository's files may weigh.
@@ -1186,46 +1147,12 @@ async fn gitlab_folder_files(
     folder: &str,
     files: &mut Vec<RepositoryFile>,
 ) -> Result<(), ApiFailure> {
-    #[derive(Deserialize)]
-    struct Entry {
-        id: String,
-        path: String,
-        #[serde(rename = "type")]
-        kind: String,
-    }
     for page in 1..=MAX_TREE_PAGES {
-        let mut url = gitlab_api_url(
-            &source.host_url,
-            &[
-                "projects",
-                &source.repository_external_id,
-                "repository",
-                "tree",
-            ],
-        )?;
-        url.query_pairs_mut()
-            .append_pair("path", folder)
-            .append_pair("ref", sha)
-            .append_pair("recursive", "true")
-            .append_pair("per_page", "100")
-            .append_pair("page", &page.to_string());
-        let response = gitlab_request(source_client()?, source, token, url).await?;
-        if response.status() == StatusCode::NOT_FOUND {
+        let page = page.to_string();
+        let query = [("path", folder), ("recursive", "true"), ("page", &page)];
+        let Some((entries, more)) = gitlab_tree(source, token, sha, &query).await? else {
             return Ok(());
-        }
-        if !response.status().is_success() {
-            return Err(provider_error("GitLab", response.status()));
-        }
-        let more = response
-            .headers()
-            .get("x-next-page")
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| !value.is_empty());
-        let body = response_bytes(response, MAX_DIRECTORY_RESPONSE_BYTES).await?;
-        let entries = serde_json::from_slice::<Vec<Entry>>(&body).map_err(log_bad_gateway(
-            "source_parse_error",
-            "Failed to parse the GitLab repository tree",
-        ))?;
+        };
         files.extend(
             entries
                 .into_iter()

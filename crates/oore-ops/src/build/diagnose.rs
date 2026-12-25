@@ -1,8 +1,9 @@
 use oore_contract::{
-    BuildDetailResponse, BuildFailureHint, BuildFailureHintResponse, BuildTestResultsResponse,
+    BuildDetailResponse, BuildDiagnosis, BuildDiagnosisStep, BuildDiagnosisTest,
+    BuildFailureHintResponse, BuildTestResultsResponse,
 };
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 use super::{is_failure, is_finished};
 use crate::api::{Api, OpError, Request};
@@ -42,10 +43,10 @@ impl Op for DiagnoseBuild {
         destructive: false,
         idempotent: true,
     };
-    type Out = Diagnosis;
-    type View = Diagnosis;
+    type Out = BuildDiagnosis;
+    type View = BuildDiagnosis;
 
-    async fn run(&self, cx: &Cx<'_>) -> Result<Diagnosis, OpError> {
+    async fn run(&self, cx: &Cx<'_>) -> Result<BuildDiagnosis, OpError> {
         let build_id = self.build_id.as_str();
         let request = Request::get(&["v1", "builds", build_id, "diagnosis"], "build diagnosis")
             .query("tail", self.tail);
@@ -57,54 +58,13 @@ impl Op for DiagnoseBuild {
         }
     }
 
-    fn view(&self, out: Diagnosis) -> Diagnosis {
+    fn view(&self, out: BuildDiagnosis) -> BuildDiagnosis {
         out
     }
 
-    fn text(&self, out: &Diagnosis) -> String {
+    fn text(&self, out: &BuildDiagnosis) -> String {
         render(out)
     }
-}
-
-/// Why a build failed, as `GET /v1/builds/{id}/diagnosis` answers.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct Diagnosis {
-    pub build_id: String,
-    pub build_number: i64,
-    pub status: String,
-    #[serde(default)]
-    pub failed_step: Option<FailedStep>,
-    /// The likely cause and fix.
-    #[serde(default)]
-    pub hint: Option<BuildFailureHint>,
-    #[serde(default)]
-    pub log_tail: Vec<String>,
-    /// More lines came before `log_tail`.
-    #[serde(default)]
-    pub log_tail_truncated: bool,
-    #[serde(default)]
-    pub failed_tests: Vec<FailedTest>,
-    #[serde(default)]
-    pub failed_tests_total: i64,
-    /// The build in the web app.
-    #[serde(default)]
-    pub url: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct FailedStep {
-    pub name: String,
-    #[serde(default)]
-    pub label: Option<String>,
-    #[serde(default)]
-    pub exit_code: Option<i64>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct FailedTest {
-    pub name: String,
-    #[serde(default)]
-    pub message: Option<String>,
 }
 
 /// Builds the diagnosis from the separate calls, for a daemon without
@@ -113,12 +73,12 @@ async fn diagnose_from_parts(
     api: &dyn Api,
     build_id: &str,
     tail: usize,
-) -> Result<Diagnosis, OpError> {
+) -> Result<BuildDiagnosis, OpError> {
     let detail: BuildDetailResponse = api
         .read(Request::get(&["v1", "builds", build_id], "build lookup"))
         .await?;
     let build = detail.build;
-    let mut diagnosis = Diagnosis {
+    let mut diagnosis = BuildDiagnosis {
         build_id: build.id.clone(),
         build_number: build.build_number,
         status: build.status.clone(),
@@ -137,10 +97,10 @@ async fn diagnose_from_parts(
         steps
             .iter()
             .find(|step| step.status == "failed")
-            .map(|step| FailedStep {
+            .map(|step| BuildDiagnosisStep {
                 name: step.name.clone(),
-                label: None,
-                exit_code: step.exit_code.map(i64::from),
+                label: step.name.clone(),
+                exit_code: step.exit_code,
             })
     });
     let hint: Option<BuildFailureHintResponse> = api
@@ -164,7 +124,7 @@ async fn diagnose_from_parts(
             .failures
             .into_iter()
             .take(20)
-            .map(|failure| FailedTest {
+            .map(|failure| BuildDiagnosisTest {
                 name: if failure.suite.is_empty() {
                     failure.name
                 } else {
@@ -196,7 +156,7 @@ async fn diagnose_from_parts(
     Ok(diagnosis)
 }
 
-fn render(diagnosis: &Diagnosis) -> String {
+fn render(diagnosis: &BuildDiagnosis) -> String {
     let status = diagnosis.status.replace('_', " ");
     let mut out = format!("Build #{} {status}", diagnosis.build_number);
     if !is_failure(&diagnosis.status) {
@@ -209,10 +169,7 @@ fn render(diagnosis: &Diagnosis) -> String {
     }
     match &diagnosis.failed_step {
         Some(step) => {
-            out.push_str(&format!(
-                " in step {}",
-                step.label.as_deref().unwrap_or(&step.name)
-            ));
+            out.push_str(&format!(" in step {}", step.label));
             if let Some(code) = step.exit_code {
                 out.push_str(&format!(" (exit {code})"));
             }
@@ -273,7 +230,7 @@ mod tests {
 
     #[test]
     fn a_diagnosis_reads_cause_fix_tests_and_tail() {
-        let diagnosis: Diagnosis = serde_json::from_value(serde_json::json!({
+        let diagnosis: BuildDiagnosis = serde_json::from_value(serde_json::json!({
             "build_id": "b1",
             "build_number": 12,
             "status": "failed",

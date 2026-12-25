@@ -16,9 +16,7 @@ use crate::artifact_sizes::{BaselineData, find_baseline};
 use crate::extractors::AuthUser;
 use crate::logs::require_build_log_read;
 use crate::runners::RunnerAuth;
-use crate::util::{
-    ApiResult, conflict, forbidden, not_found, now_unix, store_error, truncate_bytes,
-};
+use crate::util::{ApiResult, conflict, not_found, now_unix, store_error, truncate_bytes};
 
 /// Diagnostics kept per build; the counts include every diagnostic.
 const MAX_DIAGNOSTICS: usize = 50;
@@ -34,20 +32,8 @@ pub async fn report_job_analysis(
     Json(report): Json<RunnerAnalyzerReport>,
 ) -> ApiResult<OkResponse> {
     runner_auth.require(&runner_id)?;
-    let row = sqlx::query("SELECT runner_id, status FROM builds WHERE id = ?1")
-        .bind(&job_id)
-        .fetch_optional(&state.db)
-        .await
-        .map_err(|e| store_error("Failed to fetch build", e))?
-        .ok_or_else(|| not_found("not_found", "Build not found"))?;
-    let build_runner_id: Option<String> = row.get("runner_id");
-    if build_runner_id.as_deref() != Some(runner_id.as_str()) {
-        return Err(forbidden(
-            "runner_mismatch",
-            "This build is not assigned to your runner",
-        ));
-    }
-    if row.get::<String, _>("status") != "running" {
+    let build = crate::runners::require_assigned_build(&state.db, &runner_id, &job_id).await?;
+    if build.status != "running" {
         return Err(conflict(
             "job_not_active",
             "An analysis can only be reported while the build is running",

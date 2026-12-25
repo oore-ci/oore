@@ -4,7 +4,6 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, bail};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use oore_contract::KeyStorageMode;
 use ring::aead::{self, AES_256_GCM, Aad, BoundKey, NONCE_LEN, Nonce, NonceSequence, UnboundKey};
 use ring::rand::{SecureRandom, SystemRandom};
 #[cfg(target_os = "macos")]
@@ -35,34 +34,6 @@ pub fn resolve_key_path() -> anyhow::Result<PathBuf> {
     Ok(oore_contract::data_paths::encryption_key_path(
         &resolve_oored_data_dir()?,
     ))
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum KeySource {
-    Keychain,
-    KeychainMigratedFromFile,
-    KeychainGenerated,
-    LegacyFile,
-    LegacyFileFallback,
-}
-
-impl KeySource {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Keychain => "keychain",
-            Self::KeychainMigratedFromFile => "keychain_migrated_from_file",
-            Self::KeychainGenerated => "keychain_generated",
-            Self::LegacyFile => "legacy_file",
-            Self::LegacyFileFallback => "legacy_file_fallback",
-        }
-    }
-}
-
-#[derive(Debug)]
-pub struct RuntimeKey {
-    pub key: Vec<u8>,
-    pub source: KeySource,
-    pub legacy_file_path: PathBuf,
 }
 
 /// Load the AES-256 encryption key, generating one only when allowed.
@@ -135,53 +106,6 @@ fn generate_random_key() -> anyhow::Result<Vec<u8>> {
     rng.fill(&mut key)
         .map_err(|_| anyhow::anyhow!("failed to generate random encryption key"))?;
     Ok(key)
-}
-
-/// Load the runtime key for `mode` from `legacy_file_path`. See
-/// [`load_or_generate_key`] for `allow_generate`.
-pub fn load_runtime_key_with_mode(
-    mode: KeyStorageMode,
-    legacy_file_path: PathBuf,
-    allow_generate: bool,
-) -> anyhow::Result<RuntimeKey> {
-    #[cfg(target_os = "macos")]
-    {
-        if mode == KeyStorageMode::Keychain {
-            warn!("keychain key storage is temporarily disabled; using file mode");
-        }
-
-        let key = load_or_generate_key(&legacy_file_path, allow_generate)?;
-        Ok(RuntimeKey {
-            key,
-            source: KeySource::LegacyFile,
-            legacy_file_path,
-        })
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    {
-        if mode == KeyStorageMode::Keychain {
-            bail!("keychain mode is not supported on this platform");
-        }
-        let key = load_or_generate_key(&legacy_file_path, allow_generate)?;
-        Ok(RuntimeKey {
-            key,
-            source: KeySource::LegacyFile,
-            legacy_file_path,
-        })
-    }
-}
-
-pub fn persist_current_key_for_mode(key: &[u8], mode: KeyStorageMode) -> anyhow::Result<KeySource> {
-    let legacy_file_path = resolve_key_path()?;
-
-    match mode {
-        KeyStorageMode::File => {
-            write_key_file(&legacy_file_path, key)?;
-            Ok(KeySource::LegacyFile)
-        }
-        KeyStorageMode::Keychain => bail!("keychain mode is disabled in this release"),
-    }
 }
 
 /// Encrypt plaintext using AES-256-GCM.

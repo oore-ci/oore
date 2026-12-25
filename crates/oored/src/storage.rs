@@ -30,33 +30,6 @@ pub struct StorageConfig {
     pub secret_access_key: String,
 }
 
-impl StorageConfig {
-    /// Read storage configuration from environment variables.
-    ///
-    /// Required: `OORE_S3_BUCKET`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`.
-    /// Optional: `OORE_S3_ENDPOINT` (for MinIO/custom), `OORE_S3_REGION` (default: "us-east-1").
-    pub fn from_env() -> Result<Self, anyhow::Error> {
-        let bucket = std::env::var("OORE_S3_BUCKET")
-            .map_err(|_| anyhow::anyhow!("OORE_S3_BUCKET not set"))?;
-        let access_key_id = std::env::var("AWS_ACCESS_KEY_ID")
-            .map_err(|_| anyhow::anyhow!("AWS_ACCESS_KEY_ID not set"))?;
-        let secret_access_key = std::env::var("AWS_SECRET_ACCESS_KEY")
-            .map_err(|_| anyhow::anyhow!("AWS_SECRET_ACCESS_KEY not set"))?;
-
-        let endpoint = std::env::var("OORE_S3_ENDPOINT").ok();
-        let region = std::env::var("OORE_S3_REGION").unwrap_or_else(|_| "us-east-1".to_string());
-
-        Ok(Self {
-            provider: ArtifactStorageProvider::S3,
-            endpoint,
-            bucket,
-            region,
-            access_key_id,
-            secret_access_key,
-        })
-    }
-}
-
 #[derive(Clone)]
 pub struct StorageClient {
     client: aws_sdk_s3::Client,
@@ -906,18 +879,8 @@ pub async fn load_effective_config(
         });
     }
 
-    if let Ok(env_cfg) = StorageConfig::from_env() {
-        return Ok(EffectiveStorageConfig {
-            provider: env_cfg.provider,
-            source: ArtifactStorageSource::Environment,
-            local_base_dir: None,
-            s3_bucket: Some(env_cfg.bucket),
-            s3_region: Some(env_cfg.region),
-            s3_endpoint: env_cfg.endpoint,
-            access_key_id: Some(env_cfg.access_key_id),
-            secret_access_key: Some(env_cfg.secret_access_key),
-            updated_at: None,
-        });
+    if let Ok(config) = s3_config_from_env() {
+        return Ok(config);
     }
 
     Ok(EffectiveStorageConfig {
@@ -929,6 +892,26 @@ pub async fn load_effective_config(
         s3_endpoint: None,
         access_key_id: None,
         secret_access_key: None,
+        updated_at: None,
+    })
+}
+
+/// S3 settings from environment variables.
+///
+/// Required: `OORE_S3_BUCKET`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`.
+/// Optional: `OORE_S3_ENDPOINT` (for MinIO/custom), `OORE_S3_REGION` (default: "us-east-1").
+fn s3_config_from_env() -> Result<EffectiveStorageConfig, std::env::VarError> {
+    Ok(EffectiveStorageConfig {
+        provider: ArtifactStorageProvider::S3,
+        source: ArtifactStorageSource::Environment,
+        local_base_dir: None,
+        s3_bucket: Some(std::env::var("OORE_S3_BUCKET")?),
+        s3_region: Some(
+            std::env::var("OORE_S3_REGION").unwrap_or_else(|_| "us-east-1".to_string()),
+        ),
+        s3_endpoint: std::env::var("OORE_S3_ENDPOINT").ok(),
+        access_key_id: Some(std::env::var("AWS_ACCESS_KEY_ID")?),
+        secret_access_key: Some(std::env::var("AWS_SECRET_ACCESS_KEY")?),
         updated_at: None,
     })
 }

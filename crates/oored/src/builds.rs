@@ -2877,7 +2877,7 @@ pub struct WebhookBuildTrigger<'a> {
     /// The branch a pull or merge request targets, which `.oore.yaml`
     /// `on.pull_request.branches` matches.
     pub target_branch: Option<&'a str>,
-    pub commit_sha: Option<&'a str>,
+    pub commit_sha: &'a str,
     pub actor: Option<&'a str>,
     pub changes: ChangeSet<'a>,
 }
@@ -3020,11 +3020,8 @@ pub async fn trigger_build_from_webhook(
                         TriggerConfig::default()
                     });
 
-            // A v2 file's `on` replaces the trigger settings. Without a
-            // revision there is no file to read, and the build is skipped
-            // below anyway.
-            let sha = commit_sha.filter(|sha| !sha.is_empty());
-            if sha.is_some() && file_event.is_none() && pipeline.workflow.is_some() {
+            // A v2 file's `on` replaces the trigger settings.
+            if file_event.is_none() && pipeline.workflow.is_some() {
                 debug!(
                     pipeline_id = %pipeline_id,
                     event_type = %event_type,
@@ -3034,10 +3031,8 @@ pub async fn trigger_build_from_webhook(
             }
             // Each (workflow, `on`) this event may start. A pipeline without a
             // default workflow fans out to every workflow in its file.
-            let candidates: Vec<(Option<String>, Option<TriggerSpec>)> = match sha
-                .filter(|_| file_event.is_some())
-            {
-                Some(sha) => {
+            let candidates: Vec<(Option<String>, Option<TriggerSpec>)> = match file_event {
+                Some(_) => {
                     let key = (project_id.clone(), pipeline.config_path.trim().to_string());
                     if !pipeline_files.contains_key(&key) {
                         let config = pipeline_file_at(
@@ -3045,7 +3040,7 @@ pub async fn trigger_build_from_webhook(
                             encryption_key,
                             &project_id,
                             &pipeline.config_path,
-                            sha,
+                            commit_sha,
                         )
                         .await;
                         pipeline_files.insert(key.clone(), config);
@@ -3115,16 +3110,6 @@ pub async fn trigger_build_from_webhook(
                     );
                     continue;
                 }
-                // A build without a commit cannot check out anything, for example
-                // a deleted branch.
-                if commit_sha.is_none_or(str::is_empty) {
-                    warn!(
-                        pipeline_id = %pipeline_id,
-                        event_type = %event_type,
-                        "webhook payload has no commit_sha; skipping build creation"
-                    );
-                    continue;
-                }
                 let has_path_filters = match &file_on {
                     Some(on) => on.has_path_filters(),
                     None => trigger_config.has_path_filters(),
@@ -3164,13 +3149,11 @@ pub async fn trigger_build_from_webhook(
                 }
 
                 let build_id = Uuid::new_v4().to_string();
-                let file = sha.and_then(|_| {
-                    let key = (project_id.clone(), pipeline.config_path.trim().to_string());
-                    pipeline_files
-                        .get(&key)
-                        .and_then(|config| config.as_ref().ok())
-                        .and_then(Option::as_ref)
-                });
+                let key = (project_id.clone(), pipeline.config_path.trim().to_string());
+                let file = pipeline_files
+                    .get(&key)
+                    .and_then(|config| config.as_ref().ok())
+                    .and_then(Option::as_ref);
                 let (config_snapshot, approval_required) = snapshot_for_unattended_build(
                     pool,
                     &project_id,
@@ -3180,7 +3163,7 @@ pub async fn trigger_build_from_webhook(
                     workflow.as_deref(),
                     "webhook",
                     &canonical_event,
-                    commit_sha,
+                    Some(commit_sha),
                     branch,
                     (&repository_id, &repo_url),
                 )
@@ -3196,7 +3179,7 @@ pub async fn trigger_build_from_webhook(
                         actor,
                         event_type: Some(event_type),
                         trigger_ref,
-                        commit_sha,
+                        commit_sha: Some(commit_sha),
                         branch,
                         changelog: None,
                         config_snapshot: &snapshot_str,
@@ -3473,7 +3456,7 @@ mod tests {
                 branch,
                 tag,
                 target_branch: None,
-                commit_sha: Some("abc123"),
+                commit_sha: "abc123",
                 actor: Some("octocat"),
                 changes,
             },
@@ -4493,7 +4476,7 @@ mod tests {
                 branch: revision.branch,
                 tag: revision.tag,
                 target_branch: revision.target_branch,
-                commit_sha: Some(commit),
+                commit_sha: commit,
                 actor: Some("octocat"),
                 changes: revision.changes,
             },

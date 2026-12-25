@@ -7,14 +7,13 @@
 //! value encrypted with the key in `encryption_key_check` and refuses to
 //! start when the key on disk cannot decrypt it.
 
-use std::path::PathBuf;
+use std::path::Path;
 
 use anyhow::{Context, bail};
-use oore_contract::KeyStorageMode;
 use sqlx::{Row, SqlitePool};
 use tracing::info;
 
-use crate::crypto::{self, RuntimeKey};
+use crate::crypto;
 use crate::util::now_unix;
 
 use oore_contract::data_paths::ENCRYPTION_KEY_CHECK_PLAINTEXT as KEY_CHECK_PLAINTEXT;
@@ -39,20 +38,17 @@ pub enum KeyCheck {
 /// ciphertext.
 pub async fn load_verified_runtime_key(
     pool: &SqlitePool,
-    mode: KeyStorageMode,
-    key_path: PathBuf,
-) -> anyhow::Result<(RuntimeKey, KeyCheck)> {
+    key_path: &Path,
+) -> anyhow::Result<(Vec<u8>, KeyCheck)> {
     let allow_generate = !database_has_encrypted_data(pool).await?;
-    let runtime_key = crypto::load_runtime_key_with_mode(mode, key_path, allow_generate)?;
-    let check = verify_or_record(pool, &runtime_key.key)
-        .await
-        .with_context(|| {
-            format!(
-                "encryption key {} does not match this database",
-                runtime_key.legacy_file_path.display()
-            )
-        })?;
-    Ok((runtime_key, check))
+    let key = crypto::load_or_generate_key(key_path, allow_generate)?;
+    let check = verify_or_record(pool, &key).await.with_context(|| {
+        format!(
+            "encryption key {} does not match this database",
+            key_path.display()
+        )
+    })?;
+    Ok((key, check))
 }
 
 /// Whether the database holds the check value or any ciphertext.
@@ -200,6 +196,7 @@ fn quote_ident(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     async fn insert_secret(pool: &SqlitePool, key: &[u8]) {
         sqlx::query(
@@ -216,8 +213,8 @@ mod tests {
         dir.path().join("encryption.key")
     }
 
-    async fn start(pool: &SqlitePool, path: PathBuf) -> anyhow::Result<(RuntimeKey, KeyCheck)> {
-        load_verified_runtime_key(pool, KeyStorageMode::File, path).await
+    async fn start(pool: &SqlitePool, path: PathBuf) -> anyhow::Result<(Vec<u8>, KeyCheck)> {
+        load_verified_runtime_key(pool, &path).await
     }
 
     #[tokio::test]
@@ -228,10 +225,10 @@ mod tests {
         let (runtime_key, check) = start(&pool, key_path(&dir)).await.unwrap();
 
         assert_eq!(check, KeyCheck::Recorded);
-        assert_eq!(std::fs::read(key_path(&dir)).unwrap(), runtime_key.key);
+        assert_eq!(std::fs::read(key_path(&dir)).unwrap(), runtime_key);
         let (restarted, check) = start(&pool, key_path(&dir)).await.unwrap();
         assert_eq!(check, KeyCheck::Verified);
-        assert_eq!(restarted.key, runtime_key.key);
+        assert_eq!(restarted, runtime_key);
     }
 
     #[tokio::test]
@@ -239,7 +236,7 @@ mod tests {
         let pool = crate::store::test_db::pool().await;
         let dir = tempfile::tempdir().unwrap();
         let (runtime_key, _) = start(&pool, key_path(&dir)).await.unwrap();
-        insert_secret(&pool, &runtime_key.key).await;
+        insert_secret(&pool, &runtime_key).await;
         std::fs::remove_file(key_path(&dir)).unwrap();
 
         let error = start(&pool, key_path(&dir)).await.unwrap_err();

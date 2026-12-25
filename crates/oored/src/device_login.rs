@@ -495,7 +495,7 @@ async fn issue_token(
             "The code was already used. Run `oore login` again.",
         ));
     }
-    let created = create_api_token(&mut *tx, &approver, &name, &role, expires_at, &limits)
+    let created = create_api_token(&mut *tx, &approver, &name, &role, expires_at, &limits, None)
         .await
         .map_err(failed)?;
     sqlx::query("UPDATE device_login_requests SET api_token_id = ?1 WHERE id = ?2")

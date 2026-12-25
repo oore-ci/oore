@@ -118,7 +118,7 @@ use oore_contract::{
     SetupOidcVerifyRequest, SetupOidcVerifyResponse, SetupPreferencesRequest,
     SetupPreferencesResponse, SetupSessionRecord, SetupState, SetupStateFile, SetupStatus,
     SetupSummaryResponse, SetupTrustedProxyClaimOwnerResponse, SetupTrustedProxyConfigureRequest,
-    SetupTrustedProxyConfigureResponse,
+    SetupTrustedProxyConfigureResponse, local_subject_for_email, trusted_proxy_subject_for_email,
 };
 use serde_json::json;
 use sqlx::{Row, SqlitePool};
@@ -135,8 +135,7 @@ use crate::store::SetupStore;
 use crate::token::{generate_token, hash_token};
 use crate::util::{
     ApiFailure, ApiResult, api_err, bad_request, conflict, extract_bearer, forbidden, internal_err,
-    local_subject_for_email, log_bad_request, map_store_error, now_unix,
-    trusted_proxy_subject_for_email, unauthorized,
+    log_bad_request, map_store_error, now_unix, unauthorized,
 };
 
 pub struct AppState {
@@ -197,7 +196,7 @@ fn normalize_optional_setup_owner_email(
         return Ok(None);
     }
 
-    crate::instance_settings::normalize_email_value(trimmed)
+    oore_contract::normalize_email(trimmed)
         .map(Some)
         .ok_or_else(|| {
             bad_request(
@@ -618,23 +617,19 @@ async fn load_setup_modes(state: &AppState) -> Result<(RuntimeMode, RemoteAuthMo
     Ok((runtime_mode, remote_auth_mode))
 }
 
-async fn commit_setup_oidc_pending(
-    state: &Arc<AppState>,
-    state_value: String,
-    pending_auth: PendingAuth,
-) -> Result<(), ApiFailure> {
-    let authorization = pending_auth.setup.as_ref().ok_or_else(|| {
-        internal_err(
-            "invalid_setup_authorization",
-            "Failed to bind the OIDC request to setup",
-        )
-    })?;
-
+/// The setup state, once it still matches the sign-in that `authorization`
+/// started. `store` is locked by the caller, so the state cannot change
+/// before the caller saves it.
+async fn recheck_setup_oidc(
+    state: &AppState,
+    store: &SetupStore,
+    authorization: &SetupOidcAuthorization,
+    redirect_uri: &str,
+) -> Result<SetupStateFile, ApiFailure> {
     let allowed_origins = state.allowed_origins.read().await.clone();
-    validate_redirect_uri(&pending_auth.redirect_uri, &allowed_origins)?;
+    validate_redirect_uri(redirect_uri, &allowed_origins)?;
 
-    let store = state.store.lock().await;
-    let mut sf = load_setup_state(&store).await?;
+    let mut sf = load_setup_state(store).await?;
     let (runtime_mode, remote_auth_mode) = load_setup_modes(state).await?;
     let generation = state
         .pending_auth
@@ -648,9 +643,25 @@ async fn commit_setup_oidc_pending(
         &generation,
         runtime_mode,
         remote_auth_mode,
-        &pending_auth.redirect_uri,
+        redirect_uri,
     )?;
+    Ok(sf)
+}
 
+async fn commit_setup_oidc_pending(
+    state: &Arc<AppState>,
+    state_value: String,
+    pending_auth: PendingAuth,
+) -> Result<(), ApiFailure> {
+    let authorization = pending_auth.setup.as_ref().ok_or_else(|| {
+        internal_err(
+            "invalid_setup_authorization",
+            "Failed to bind the OIDC request to setup",
+        )
+    })?;
+
+    let store = state.store.lock().await;
+    let sf = recheck_setup_oidc(state, &store, authorization, &pending_auth.redirect_uri).await?;
     save_setup_state(&store, &sf).await?;
 
     let now = pending_auth.created_at;
@@ -673,26 +684,8 @@ async fn validate_setup_oidc_callback(
     authorization: &SetupOidcAuthorization,
     redirect_uri: &str,
 ) -> Result<OidcConfig, ApiFailure> {
-    let allowed_origins = state.allowed_origins.read().await.clone();
-    validate_redirect_uri(redirect_uri, &allowed_origins)?;
-
     let store = state.store.lock().await;
-    let mut sf = load_setup_state(&store).await?;
-    let (runtime_mode, remote_auth_mode) = load_setup_modes(state).await?;
-    let generation = state
-        .pending_auth
-        .lock()
-        .await
-        .setup_generation()
-        .to_string();
-    validate_setup_oidc_authorization(
-        &mut sf,
-        authorization,
-        &generation,
-        runtime_mode,
-        remote_auth_mode,
-        redirect_uri,
-    )?;
+    let sf = recheck_setup_oidc(state, &store, authorization, redirect_uri).await?;
     let oidc_config = oidc_config_from_state_file(&sf, &state.encryption_key)?;
 
     save_setup_state(&store, &sf).await?;
@@ -707,26 +700,8 @@ async fn commit_setup_oidc_owner(
     email: &str,
     subject: &str,
 ) -> Result<Option<i64>, ApiFailure> {
-    let allowed_origins = state.allowed_origins.read().await.clone();
-    validate_redirect_uri(redirect_uri, &allowed_origins)?;
-
     let store = state.store.lock().await;
-    let mut sf = load_setup_state(&store).await?;
-    let (runtime_mode, remote_auth_mode) = load_setup_modes(state).await?;
-    let generation = state
-        .pending_auth
-        .lock()
-        .await
-        .setup_generation()
-        .to_string();
-    validate_setup_oidc_authorization(
-        &mut sf,
-        authorization,
-        &generation,
-        runtime_mode,
-        remote_auth_mode,
-        redirect_uri,
-    )?;
+    let mut sf = recheck_setup_oidc(state, &store, authorization, redirect_uri).await?;
 
     let now = now_unix();
     sf.owner = Some(OwnerRecord {
@@ -1591,7 +1566,7 @@ async fn complete_setup(
                 let header_value: String = row.try_get("user_email_header").unwrap_or_else(|_| {
                     crate::instance_settings::DEFAULT_TRUSTED_PROXY_EMAIL_HEADER.to_string()
                 });
-                if crate::instance_settings::normalize_header_name(&header_value).is_none() {
+                if oore_contract::normalize_header_name(&header_value).is_none() {
                     return Err(conflict(
                         "trusted_proxy_config_invalid",
                         "Trusted proxy email header configuration is invalid",
@@ -1602,61 +1577,30 @@ async fn complete_setup(
     }
 
     let now = now_unix();
-    if let Some(owner) = sf.owner.as_mut()
-        && owner.oidc_subject.is_none()
-    {
-        owner.oidc_subject = Some(local_subject_for_email(&owner.email));
-    }
-    let instance_id = sf.instance_id.clone();
+    let owner = sf
+        .owner
+        .as_mut()
+        .ok_or_else(|| internal_err("data_error", "Setup has no owner to complete with"))?;
+    let oidc_subject = owner
+        .oidc_subject
+        .get_or_insert_with(|| local_subject_for_email(&owner.email));
 
     // Insert owner into users table before marking setup ready. That prevents
     // a half-ready instance with no usable owner if user creation fails.
-    if let Some(ref owner) = sf.owner {
-        let oidc_subject = owner
-            .oidc_subject
-            .clone()
-            .unwrap_or_else(|| local_subject_for_email(&owner.email));
-        let user_id = uuid::Uuid::new_v4().to_string();
-        let pool = &state.db;
-
-        sqlx::query(
-            "INSERT INTO users (id, email, oidc_subject, display_name, role, status, created_at, updated_at) \
-             VALUES (?1, ?2, ?3, ?4, 'owner', 'active', ?5, ?5) \
-             ON CONFLICT(email) DO UPDATE SET \
-                oidc_subject = excluded.oidc_subject, \
-                display_name = excluded.display_name, \
-                role = 'owner', \
-                status = 'active', \
-                updated_at = excluded.updated_at",
-        )
-        .bind(&user_id)
-        .bind(&owner.email)
-        .bind(&oidc_subject)
-        .bind(&owner.email)
-        .bind(now)
-        .execute(pool)
+    let owner_user_id = crate::store::upsert_owner(&state.db, &owner.email, oidc_subject, now)
         .await
         .map_err(map_store_error("Failed to create owner user"))?;
-
-        let owner_user_id: String =
-            sqlx::query_scalar("SELECT id FROM users WHERE lower(email) = lower(?1) LIMIT 1")
-                .bind(&owner.email)
-                .fetch_one(pool)
-                .await
-                .map_err(map_store_error("Failed to load owner user"))?;
-
-        crate::store::audit_event(
-            pool,
-            Some(&owner_user_id),
-            "owner_created",
-            "user",
-            Some(&owner_user_id),
-            None,
-        )
-        .await;
-
-        info!(email = %owner.email, "owner user created in users table");
-    }
+    crate::store::audit_event(
+        &state.db,
+        Some(&owner_user_id),
+        "owner_created",
+        "user",
+        Some(&owner_user_id),
+        None,
+    )
+    .await;
+    info!(email = %owner.email, "owner user created in users table");
+    let instance_id = sf.instance_id.clone();
 
     sf.setup_state = SetupState::Ready;
     sf.setup_session = None; // Clear session on completion
@@ -1709,12 +1653,8 @@ pub async fn build_router_with_recovery(
     let enforcer = rbac::init_enforcer().await?;
     let sched = scheduler::Scheduler::new(1000);
 
-    // Reload pending builds from DB into scheduler queue
     {
         let pool = store.pool();
-        if let Err(e) = sched.reload_pending(pool).await {
-            tracing::error!(error = %e, "failed to reload pending builds into scheduler");
-        }
         match environments::fail_interrupted_promotions(pool).await {
             Ok(0) => {}
             Ok(count) => {

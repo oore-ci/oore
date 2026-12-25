@@ -20,9 +20,6 @@ use crate::extractors::AuthUser;
 use crate::instance_settings::{
     load_effective_external_access_network_settings, load_warpgate_install_ticket,
 };
-use crate::project_rbac::{
-    ProjectPermission, require_project_permission, resolve_effective_project_role,
-};
 use crate::util::{
     ApiFailure, ApiResult, api_err, log_internal_err, map_store_error, not_found, now_unix,
     unauthorized,
@@ -70,22 +67,6 @@ async fn load_install_artifact(
         expires_at: row.get("expires_at"),
         project_id: row.get("project_id"),
     })
-}
-
-async fn require_artifact_read(
-    pool: &SqlitePool,
-    auth: &AuthUser,
-    project_id: &str,
-) -> Result<(), ApiFailure> {
-    let effective = resolve_effective_project_role(
-        pool,
-        &auth.0.user_id,
-        &auth.0.role,
-        project_id,
-        &auth.0.auth_source,
-    )
-    .await?;
-    require_project_permission(&effective, ProjectPermission::ReadArtifacts)
 }
 
 fn required_metadata_string(object: &Value, key: &str) -> Option<String> {
@@ -419,7 +400,7 @@ pub async fn create_install_link(
 ) -> ApiResult<ArtifactInstallLinkResponse> {
     let pool = state.db.clone();
     let artifact = load_install_artifact(&pool, &artifact_id).await?;
-    require_artifact_read(&pool, &auth, &artifact.project_id).await?;
+    crate::artifacts::require_project_artifact_read(&pool, &auth, &artifact.project_id).await?;
 
     let (link, token_id, prefix) =
         mint_install_link(&state, &artifact, &auth.0.user_id, "install_page").await?;

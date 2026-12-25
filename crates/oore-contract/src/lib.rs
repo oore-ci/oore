@@ -2361,6 +2361,32 @@ pub struct BuildTrendsResponse {
     pub slower_steps: Vec<SlowerStep>,
 }
 
+/// The subject a local account signs in as.
+pub fn local_subject_for_email(email: &str) -> String {
+    format!("local::{}", email.trim().to_lowercase())
+}
+
+/// The subject an account behind a trusted proxy signs in as.
+pub fn trusted_proxy_subject_for_email(email: &str) -> String {
+    format!("trusted-proxy::{}", email.trim().to_lowercase())
+}
+
+pub fn normalize_email(raw: &str) -> Option<String> {
+    let email = raw.trim().to_lowercase();
+    (!email.is_empty() && email.len() <= 256 && email.contains('@')).then_some(email)
+}
+
+/// The HTTP header `raw` names, in lower case, or `None` when no header can
+/// have that name.
+pub fn normalize_header_name(raw: &str) -> Option<String> {
+    let header = raw.trim().to_ascii_lowercase();
+    let valid = !header.is_empty()
+        && header
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(ch));
+    valid.then_some(header)
+}
+
 /// The first line of a failed build's log that explains the failure, with
 /// the likely cause.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -2387,6 +2413,7 @@ pub struct BuildFailureHint {
 /// The step a failed build stopped at.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct BuildDiagnosisStep {
     /// The step's name in the build, as in `step_results` and log markers.
     pub name: String,
@@ -2399,6 +2426,7 @@ pub struct BuildDiagnosisStep {
 /// One failed test, kept short.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct BuildDiagnosisTest {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2408,6 +2436,7 @@ pub struct BuildDiagnosisTest {
 /// `GET /v1/builds/{build_id}/diagnosis`: why a build failed, in one call.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct BuildDiagnosis {
     pub build_id: String,
     pub build_number: i64,
@@ -2415,11 +2444,19 @@ pub struct BuildDiagnosis {
     pub status: String,
     /// Absent when no step failed, as for a build that is still running,
     /// passed, or was cancelled before a step ran.
+    #[cfg_attr(
+        feature = "schema",
+        schemars(description = "Absent when no step failed.")
+    )]
     pub failed_step: Option<BuildDiagnosisStep>,
     /// The log line that explains the failure, with its likely cause and fix.
     pub hint: Option<BuildFailureHint>,
     /// The last lines of the failed step's log, or of the whole log when no
     /// step failed.
+    #[cfg_attr(
+        feature = "schema",
+        schemars(description = "Of the failed step, or of the whole log.")
+    )]
     pub log_tail: Vec<String>,
     /// More lines came before `log_tail`.
     pub log_tail_truncated: bool,
@@ -2427,6 +2464,7 @@ pub struct BuildDiagnosis {
     pub failed_tests: Vec<BuildDiagnosisTest>,
     pub failed_tests_total: i64,
     /// The build's page in the web app, when the instance knows its address.
+    #[cfg_attr(feature = "schema", schemars(description = "In the web app."))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
 }
@@ -3004,24 +3042,6 @@ pub fn missing_runner_labels(required: &[String], available: &[String]) -> Vec<S
         .filter(|label| !available.contains(label))
         .cloned()
         .collect()
-}
-
-/// Accept `runs_on: linux` as well as `runs_on: [macos, xcode-16]`.
-fn deserialize_runs_on<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum OneOrMany {
-        One(String),
-        Many(Vec<String>),
-    }
-    Ok(match Option::<OneOrMany>::deserialize(deserializer)? {
-        None => Vec::new(),
-        Some(OneOrMany::One(label)) => vec![label],
-        Some(OneOrMany::Many(labels)) => labels,
-    })
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -4435,7 +4455,7 @@ pub struct PipelineExecutionConfig {
     #[serde(default)]
     pub build_number_offset: i64,
     /// Runner labels a build needs, all of them. Empty means `macos`.
-    #[serde(default, deserialize_with = "deserialize_runs_on")]
+    #[serde(default, deserialize_with = "pipeline_config::one_or_many")]
     pub runs_on: Vec<String>,
     #[serde(default)]
     pub isolation: BuildIsolation,
@@ -4698,7 +4718,7 @@ struct RepositoryPipelineConfig {
     artifacts: Option<RepositoryArtifacts>,
     #[serde(default)]
     build_number_offset: i64,
-    #[serde(default, deserialize_with = "deserialize_runs_on")]
+    #[serde(default, deserialize_with = "pipeline_config::one_or_many")]
     runs_on: Vec<String>,
     #[serde(default)]
     isolation: BuildIsolation,

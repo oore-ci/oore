@@ -82,8 +82,6 @@ const IOS_CLEANUP_JOURNAL: &str = ".oore/ios-signing/cleanup-journal.json";
 const BUILD_WORKSPACE_PREFIX: &str = "oore-build";
 const RUNNER_WORKSPACE_ROOT_NAME: &str = "oore-runner-workspaces";
 const IOS_SIGNING_LOCK: &str = "ios-signing.lock";
-const LEGACY_RECONCILIATION_MARKER: &str = ".legacy-workspaces-reconciled-v1";
-const LEGACY_BUILD_WORKSPACE_ROOT: &str = "/tmp/oore-builds.noindex";
 const SPOTLIGHT_NO_INDEX_SENTINEL: &str = ".metadata_never_index";
 pub const RUNNER_SERVICE_ACK_FILE: &str = "runner-service-ack.json";
 pub const RUNNER_SERVICE_ACK_PATH_ENV: &str = "OORE_RUNNER_SERVICE_ACK_PATH";
@@ -561,7 +559,7 @@ impl ExecutableIdentity {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RunnerReleaseMarker {
-    generation: Option<String>,
+    generation: String,
     executable: ExecutableIdentity,
 }
 
@@ -570,27 +568,17 @@ impl RunnerReleaseMarker {
         let mut generation = [0u8; 16];
         rand::thread_rng().fill_bytes(&mut generation);
         Self {
-            generation: Some(hex::encode(generation)),
+            generation: hex::encode(generation),
             executable,
         }
     }
 
     fn encode(&self) -> String {
-        match self.generation.as_deref() {
-            Some(generation) => format!("v2:{generation}:{}", self.executable.encode_fields()),
-            None => self.executable.encode(),
-        }
+        format!("v2:{}:{}", self.generation, self.executable.encode_fields())
     }
 
     fn decode(raw: &str) -> anyhow::Result<Self> {
-        let raw = raw.trim();
-        if raw.starts_with("v1:") {
-            return Ok(Self {
-                generation: None,
-                executable: ExecutableIdentity::decode(raw)?,
-            });
-        }
-        let mut values = raw.splitn(3, ':');
+        let mut values = raw.trim().splitn(3, ':');
         anyhow::ensure!(values.next() == Some("v2"), "invalid runner release marker");
         let generation = values.next().context("missing marker generation")?;
         anyhow::ensure!(is_hex_of_len(generation, 32), "invalid marker generation");
@@ -598,7 +586,7 @@ impl RunnerReleaseMarker {
             .next()
             .context("missing marker executable identity")?;
         Ok(Self {
-            generation: Some(generation.to_string()),
+            generation: generation.to_string(),
             executable: ExecutableIdentity::decode(&format!("v1:{identity}"))?,
         })
     }
@@ -1865,7 +1853,7 @@ async fn sign_android_artifacts_in_vm(
 #[derive(Debug, Clone)]
 struct IosSigningMaterialization {
     keychain_path: PathBuf,
-    export_options_plist_path: PathBuf,
+    signing_dir: PathBuf,
     bundle_profile_mapping: Vec<(String, String)>,
     bundle_profile_paths: Vec<(String, PathBuf)>,
     effective_export_method: String,
@@ -1896,8 +1884,6 @@ struct IosCleanupJournal {
     original_default_keychain: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     original_keychains: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    installed_profiles: Vec<PathBuf>,
 }
 
 struct IosSigningCleanup {
@@ -2017,16 +2003,7 @@ fn require_gui_login_session(purpose: &str) -> anyhow::Result<()> {
 fn run_security(
     args: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>,
 ) -> anyhow::Result<String> {
-    let output = Command::new("/usr/bin/security")
-        .args(args)
-        .output()
-        .map_err(|e| anyhow::anyhow!("failed to execute security command: {e}"))?;
-    anyhow::ensure!(
-        output.status.success(),
-        "security command failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    Ok(String::from_utf8_lossy_owned(output.stdout))
+    run_ios_signing_tool("/usr/bin/security", args, "run the security command")
 }
 
 fn run_ios_signing_tool(
@@ -2111,15 +2088,6 @@ fn cleanup_ios_signing_state(journal: &IosCleanupJournal) -> anyhow::Result<()> 
         }
     }
 
-    for profile in &journal.installed_profiles {
-        if let Err(error) = remove_file_if_exists(profile) {
-            errors.push(format!(
-                "failed to remove installed provisioning profile {}: {error}",
-                profile.display()
-            ));
-        }
-    }
-
     anyhow::ensure!(errors.is_empty(), "{}", errors.join("; "));
     Ok(())
 }
@@ -2149,56 +2117,6 @@ fn parse_keychain_list(raw: &str) -> Vec<String> {
             Some(trimmed.to_string())
         })
         .collect()
-}
-
-#[cfg(target_os = "macos")]
-fn is_missing_legacy_oore_keychain(path: &str) -> bool {
-    let path = Path::new(path);
-    if path.exists() {
-        return false;
-    }
-    let Ok(relative) = path
-        .strip_prefix("/private/tmp")
-        .or_else(|_| path.strip_prefix("/tmp"))
-    else {
-        return false;
-    };
-    let c: Vec<_> = relative.components().collect();
-    c.len() == 5
-        && matches!(c[0], Component::Normal(n) if n == "oore-builds" || n == "oore-builds.noindex")
-        && matches!(c[1], Component::Normal(_))
-        && matches!(c[2], Component::Normal(n) if n == ".oore")
-        && matches!(c[3], Component::Normal(n) if n == "ios-signing")
-        && matches!(c[4], Component::Normal(n) if n == "oore-ci-build.keychain-db")
-}
-
-#[cfg(target_os = "macos")]
-fn remove_missing_legacy_oore_keychains_from_search_list() -> anyhow::Result<usize> {
-    let current = parse_keychain_list(&run_security(["list-keychains", "-d", "user"])?);
-    let retained: Vec<&str> = current
-        .iter()
-        .filter(|path| !is_missing_legacy_oore_keychain(path))
-        .map(String::as_str)
-        .collect();
-    let removed = current.len().saturating_sub(retained.len());
-    if removed == 0 {
-        return Ok(0);
-    }
-    anyhow::ensure!(
-        !retained.is_empty(),
-        "refusing to replace the user keychain search list with an empty list"
-    );
-    run_security(
-        ["list-keychains", "-d", "user", "-s"]
-            .into_iter()
-            .chain(retained),
-    )?;
-    Ok(removed)
-}
-
-#[cfg(not(target_os = "macos"))]
-fn remove_missing_legacy_oore_keychains_from_search_list() -> anyhow::Result<usize> {
-    Ok(0)
 }
 
 fn parse_distribution_certificate(raw: &str) -> Option<(String, String)> {
@@ -2267,50 +2185,6 @@ fn safe_ios_signing_filename(
         "{field_name} must be a filename, not a path"
     );
     Ok(candidate.to_string())
-}
-
-fn write_export_options_plist(
-    output_path: &Path,
-    team_id: &str,
-    method: &str,
-    mapping: &[(String, String)],
-    signing_identity_sha1: Option<&str>,
-) -> anyhow::Result<()> {
-    let provisioning_dict: String = mapping
-        .iter()
-        .map(|(bundle_id, profile)| {
-            format!("    <key>{bundle_id}</key>\n    <string>{profile}</string>\n")
-        })
-        .collect();
-    let signing_cert_entry = signing_identity_sha1.map_or_default(|sha1| {
-        format!("  <key>signingCertificate</key>\n  <string>{sha1}</string>\n")
-    });
-    let plist = format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>method</key>
-  <string>{method}</string>
-  <key>signingStyle</key>
-  <string>manual</string>
-  <key>teamID</key>
-  <string>{team_id}</string>
-  <key>destination</key>
-  <string>export</string>
-{signing_cert_entry}  <key>provisioningProfiles</key>
-  <dict>
-{provisioning_dict}  </dict>
-</dict>
-</plist>
-"#
-    );
-    fs::write(output_path, plist).map_err(|e| {
-        anyhow::anyhow!(
-            "failed to write export options plist {}: {e}",
-            output_path.display()
-        )
-    })
 }
 
 fn install_ios_signing_bundle(
@@ -2395,7 +2269,6 @@ fn install_ios_signing_bundle(
         keychain_path: keychain_path.clone(),
         original_default_keychain: None,
         original_keychains: Vec::new(),
-        installed_profiles: Vec::new(),
     };
     let journal_path = signing_workspace.join(IOS_CLEANUP_JOURNAL);
     write_ios_cleanup_journal(&journal_path, &journal)?;
@@ -2487,18 +2360,10 @@ fn install_ios_signing_bundle(
         let _ = fs::remove_file(preflight_path);
 
         let effective_export_method = resolve_ios_export_method(bundle.export_method);
-        let export_options_plist_path = signing_dir.join("ExportOptions.plist");
-        write_export_options_plist(
-            &export_options_plist_path,
-            bundle.team_id.trim(),
-            &effective_export_method,
-            &bundle_profile_mapping,
-            Some(&signing_identity_sha1),
-        )?;
 
         Ok(IosSigningMaterialization {
             keychain_path: keychain_path.clone(),
-            export_options_plist_path,
+            signing_dir: signing_dir.clone(),
             bundle_profile_mapping,
             bundle_profile_paths,
             effective_export_method,
@@ -2838,11 +2703,7 @@ fn manually_sign_ios_archive(
 ) -> anyhow::Result<SignedIosArchive> {
     let archive = find_newest_path_with_extension(workspace, "xcarchive")?;
     let app = find_direct_path_with_extension(&archive.join("Products/Applications"), "app")?;
-    let entitlements_dir = materialization
-        .export_options_plist_path
-        .parent()
-        .unwrap_or(workspace)
-        .join("entitlements");
+    let entitlements_dir = materialization.signing_dir.join("entitlements");
     fs::create_dir_all(&entitlements_dir)?;
 
     let mut nested_code = Vec::new();
@@ -2930,7 +2791,6 @@ fn ios_signing_prepared_marker(
             "mode": ios_signing_mode_str(bundle.mode),
             "team_id": bundle.team_id,
             "profiles_count": bundle.provisioning_profiles.len(),
-            "export_options_plist_path": materialization.export_options_plist_path,
             "effective_export_method": materialization.effective_export_method,
             "signing_identity": materialization.signing_identity_name,
             "profile_mapping": materialization.bundle_profile_mapping,
@@ -3096,50 +2956,11 @@ fn validate_ios_cleanup_journal(
                 .join("oore-ci-build.keychain-db"),
         "iOS cleanup journal keychain path is outside its workspace"
     );
-    let profile_root = PathBuf::from(
-        std::env::var("HOME")
-            .map_err(|_| anyhow::anyhow!("HOME environment variable is not set"))?,
-    )
-    .join("Library/MobileDevice/Provisioning Profiles");
-    anyhow::ensure!(
-        journal.installed_profiles.iter().all(|path| {
-            path.parent() == Some(profile_root.as_path())
-                && path.extension().and_then(|e| e.to_str()) == Some("mobileprovision")
-        }),
-        "iOS cleanup journal contains an invalid provisioning profile path"
-    );
     // The default keychain need not be in the search list.
     anyhow::ensure!(
-        journal.original_default_keychain.is_some()
-            || (journal.original_keychains.is_empty() && journal.installed_profiles.is_empty()),
+        journal.original_default_keychain.is_some() || journal.original_keychains.is_empty(),
         "iOS cleanup journal mixes legacy global state with headless signing state"
     );
-    Ok(())
-}
-
-fn ensure_legacy_workspace_has_no_residue(path: &Path) -> anyhow::Result<()> {
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error.into()),
-    };
-    // Anyone can create this path in /tmp; only this account's is a leftover.
-    #[cfg(unix)]
-    if std::os::unix::fs::MetadataExt::uid(&metadata) != current_uid()? {
-        return Ok(());
-    }
-    anyhow::ensure!(
-        metadata.is_dir() && !metadata.file_type().is_symlink(),
-        "legacy runner workspace {} is not a trusted directory; remove it before starting the runner",
-        path.display()
-    );
-    for entry in fs::read_dir(path)? {
-        anyhow::ensure!(
-            entry?.file_name() == SPOTLIGHT_NO_INDEX_SENTINEL,
-            "legacy runner workspace {} contains unreconciled build state; clean it before starting the runner",
-            path.display()
-        );
-    }
     Ok(())
 }
 
@@ -3176,47 +2997,6 @@ fn openat_no_follow(parent: &fs::File, name: &str, directory: bool) -> std::io::
         // SAFETY: `openat` returned a new owned descriptor, which this `File` now owns.
         Ok(unsafe { fs::File::from_raw_fd(descriptor) })
     }
-}
-
-#[cfg(unix)]
-fn legacy_reconciliation_complete(root: &Path) -> anyhow::Result<bool> {
-    let root = open_dir_no_follow(root)?;
-    let mut marker = match openat_no_follow(&root, LEGACY_RECONCILIATION_MARKER, false) {
-        Ok(marker) => marker,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error).context("failed to open legacy reconciliation marker"),
-    };
-    let metadata = marker.metadata()?;
-    anyhow::ensure!(
-        metadata.is_file() && is_private_owned(&metadata, current_uid()?),
-        "legacy reconciliation marker is not a private owned file"
-    );
-    let mut content = Vec::new();
-    marker.read_to_end(&mut content)?;
-    anyhow::ensure!(
-        content == b"complete\n",
-        "legacy reconciliation marker has invalid content"
-    );
-    Ok(true)
-}
-
-#[cfg(not(unix))]
-fn legacy_reconciliation_complete(root: &Path) -> anyhow::Result<bool> {
-    let marker = root.join(LEGACY_RECONCILIATION_MARKER);
-    let metadata = match fs::symlink_metadata(&marker) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error.into()),
-    };
-    anyhow::ensure!(
-        metadata.is_file() && !metadata.file_type().is_symlink(),
-        "legacy reconciliation marker is not a regular file"
-    );
-    anyhow::ensure!(
-        fs::read(&marker)? == b"complete\n",
-        "legacy reconciliation marker has invalid content"
-    );
-    Ok(true)
 }
 
 struct OpenIosCleanupJournal {
@@ -3401,22 +3181,11 @@ fn reconcile_stale_workspaces_with(
 
 fn reconcile_stale_runner_mutations() -> anyhow::Result<()> {
     // ponytail: one process per runner account; add a process lease if replicas become supported.
-    ensure_legacy_workspace_has_no_residue(Path::new(LEGACY_BUILD_WORKSPACE_ROOT))?;
     let runner_root = prepare_runner_workspace_root()?;
-    let reconcile = |workspace: &Path, journal: &IosCleanupJournal| {
+    reconcile_stale_workspaces_with(&runner_root, |workspace, journal| {
         validate_ios_cleanup_journal(workspace, journal)?;
         cleanup_ios_signing_state(journal)
-    };
-    reconcile_stale_workspaces_with(&runner_root, reconcile)?;
-    if !legacy_reconciliation_complete(&runner_root)? {
-        // One-time migration for generations created before the private runner root existed.
-        reconcile_stale_workspaces_with(&std::env::temp_dir(), reconcile)?;
-        write_private_file(
-            &runner_root.join(LEGACY_RECONCILIATION_MARKER),
-            b"complete\n",
-        )?;
-    }
-    Ok(())
+    })
 }
 
 #[derive(Debug)]
@@ -3634,16 +3403,6 @@ pub async fn run_runner_forever(
         path: service_ack_path.clone(),
         pid: std::process::id(),
     };
-
-    match remove_missing_legacy_oore_keychains_from_search_list() {
-        Ok(removed) if removed > 0 => {
-            println!("Removed {removed} stale Oore build keychain entries");
-        }
-        Ok(_) => {}
-        Err(error) => {
-            eprintln!("Warning: could not remove stale Oore build keychain entries: {error:#}");
-        }
-    }
 
     reconcile_stale_runner_mutations()
         .context("failed to reconcile stale runner state before startup")?;
@@ -5086,7 +4845,7 @@ async fn execute_step_retry(
     .await;
 
     let publish_plan: RunnerPublishPlan = rjob
-        .fetch_signed("publish", "publish settings", false)
+        .fetch_signed("publish", "publish settings")
         .await
         .map_err(|error| {
             anyhow::anyhow!("Failed to load publish settings for this build: {error}")
@@ -5143,9 +4902,8 @@ async fn execute_step_retry(
     .await;
     let mut ipa: Option<(PathBuf, serde_json::Value)> = None;
     let restore = async {
-        let listing: RunnerRetryArtifactsResponse = rjob
-            .fetch_signed("retry-artifacts", "artifact", false)
-            .await?;
+        let listing: RunnerRetryArtifactsResponse =
+            rjob.fetch_signed("retry-artifacts", "artifact").await?;
         let mut restored = Vec::new();
         for artifact in listing.artifacts {
             let Some(relative) = retry_artifact_path(&artifact.name, &artifact.artifact_type)
@@ -5456,8 +5214,7 @@ async fn execute_build_steps(
 
     // A failed lookup here is not fatal: the publish step reloads the plan
     // and reports the error where the user looks for it.
-    let fetch_plan =
-        || rjob.fetch_signed::<RunnerPublishPlan>("publish", "publish settings", false);
+    let fetch_plan = || rjob.fetch_signed::<RunnerPublishPlan>("publish", "publish settings");
     let mut publish_plan = fetch_plan().await;
     if publish_plan.is_err() {
         tokio::time::sleep(Duration::from_secs(2)).await;
@@ -5551,11 +5308,7 @@ async fn execute_build_steps(
         Ok(Some(variant)) => {
             signing_variant = Some(variant);
             match rjob
-                .fetch_signed::<RunnerAndroidSigningResponse>(
-                    "android-signing",
-                    "Android signing",
-                    true,
-                )
+                .fetch_signed::<RunnerAndroidSigningResponse>("android-signing", "Android signing")
                 .await
             {
                 Ok(server_profiles) => {
@@ -6732,7 +6485,7 @@ async fn reserve_ios_signing_bundle(
     reserved_notice: &str,
 ) -> anyhow::Result<Option<(RunnerIosSigningBundle, &'static str)>> {
     let payload: RunnerIosSigningResponse = rjob
-        .fetch_signed("ios-signing", "iOS signing", true)
+        .fetch_signed("ios-signing", "iOS signing")
         .await
         .map_err(|error| {
             anyhow::anyhow!(
@@ -6814,7 +6567,7 @@ async fn run_publish_steps(
     let built =
         |platform: BuildPlatform| built_platforms.is_none_or(|built| built.contains(&platform));
     let settings: RunnerPublishPlan = rjob
-        .fetch_signed("publish", "publish settings", false)
+        .fetch_signed("publish", "publish settings")
         .await
         .map_err(|error| {
             anyhow::anyhow!("Failed to load publish settings for this build: {error}")
@@ -8381,32 +8134,20 @@ impl<'a> RunnerJob<'a> {
         self,
         suffix: &str,
         label: &str,
-        include_body: bool,
     ) -> anyhow::Result<T> {
         let resp = self.get_signed(suffix).send().await?;
         let status = resp.status();
         if !status.is_success() {
-            if include_body {
-                let body = resp.text().await.unwrap_or_default();
-                let detail = if suffix == "android-signing" {
-                    serde_json::from_str::<oore_contract::ApiError>(&body)
-                        .map(|error| error.error)
-                        .unwrap_or(body)
-                } else {
-                    body
-                };
-                if !detail.trim().is_empty() {
-                    anyhow::bail!("{label} lookup failed: {status} {detail}");
-                }
-            }
-            anyhow::bail!("{label} lookup failed: {status}");
+            let body = resp.text().await.unwrap_or_default();
+            let detail = serde_json::from_str::<oore_contract::ApiError>(&body)
+                .map_or(body, |error| error.error);
+            anyhow::bail!("{label} lookup failed: {status} {detail}");
         }
         Ok(resp.json().await?)
     }
 
     async fn fetch_secrets(self) -> anyhow::Result<std::collections::BTreeMap<String, String>> {
-        let payload: RunnerJobSecretsResponse =
-            self.fetch_signed("secrets", "secret", false).await?;
+        let payload: RunnerJobSecretsResponse = self.fetch_signed("secrets", "secret").await?;
         Ok(payload
             .secrets
             .into_iter()

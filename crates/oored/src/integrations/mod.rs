@@ -567,6 +567,40 @@ pub async fn get_integration(
     }))
 }
 
+/// Cancels the unassigned builds of `repository_ids`, unlinks their apps and
+/// deletes them, except those a running build still uses.
+async fn cleanup_removed_repositories(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    repository_ids: &[String],
+) -> Result<u64, sqlx::Error> {
+    if repository_ids.is_empty() {
+        return Ok(0);
+    }
+    cancel_unassigned_builds_for_removed_repositories(tx, repository_ids).await?;
+    let ids_json = serde_json::json!(repository_ids).to_string();
+    sqlx::query(
+        "UPDATE projects SET repository_id = NULL \
+         WHERE repository_id IN (SELECT value FROM json_each(?1))",
+    )
+    .bind(&ids_json)
+    .execute(&mut **tx)
+    .await?;
+
+    let deleted = sqlx::query(
+        "DELETE FROM integration_repositories \
+         WHERE id IN (SELECT value FROM json_each(?1)) \
+           AND NOT EXISTS (\
+             SELECT 1 FROM builds b \
+             WHERE b.status IN ('assigned', 'running') \
+               AND json_extract(b.config_snapshot, '$.repository_id') = integration_repositories.id\
+           )",
+    )
+    .bind(&ids_json)
+    .execute(&mut **tx)
+    .await?;
+    Ok(deleted.rows_affected())
+}
+
 pub(crate) async fn delete_integration_records(
     pool: &sqlx::SqlitePool,
     id: &str,

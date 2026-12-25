@@ -8,6 +8,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
+use oore_contract::runtime_update_preflight::{SERVICE_PATH, UPDATE_SERVICE_LABEL};
 use serde_json::Value;
 use url::Url;
 
@@ -22,8 +23,6 @@ use crate::sys_util::{
 const LAUNCHD_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(30);
 const HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(500);
-const SERVICE_PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
-const LEGACY_UPDATER_LABEL: &str = "build.oore.oore-updater";
 const UPDATE_REQUEST_FILE: &str = "run/runtime-update-queue/request.json";
 const RECOVERY_SUDOERS: &str = "/etc/sudoers.d/oore-update-recovery";
 
@@ -589,12 +588,12 @@ pub(crate) fn legacy_v0141_updater_is_owned(root: &Path) -> anyhow::Result<bool>
     let definition_exists = definition
         .try_exists()
         .with_context(|| format!("failed to inspect {}", definition.display()))?;
-    let job = launchd_job_state_for_label("system", LEGACY_UPDATER_LABEL)?;
+    let job = launchd_job_state_for_label("system", UPDATE_SERVICE_LABEL)?;
     if !definition_exists {
         return match job {
             LaunchdJobState::Absent => Ok(false),
             LaunchdJobState::Loaded { .. } => anyhow::bail!(
-                "{LEGACY_UPDATER_LABEL} is loaded without its service definition; refusing an ambiguous operation"
+                "{UPDATE_SERVICE_LABEL} is loaded without its service definition; refusing an ambiguous operation"
             ),
         };
     }
@@ -628,14 +627,14 @@ pub(crate) fn remove_legacy_v0141_updater(root: &Path) -> anyhow::Result<()> {
             mode: metadata.permissions().mode() & 0o777,
         },
         was_loaded: matches!(
-            launchd_job_state_for_label("system", LEGACY_UPDATER_LABEL)?,
+            launchd_job_state_for_label("system", UPDATE_SERVICE_LABEL)?,
             LaunchdJobState::Loaded { .. }
         ),
     };
     ensure_legacy_updater_snapshot_unchanged(&root, &snapshot)?;
 
     let removal = (|| -> anyhow::Result<()> {
-        stop_system_job(LEGACY_UPDATER_LABEL)?;
+        stop_system_job(UPDATE_SERVICE_LABEL)?;
         remove_system_definition(&definition_path)?;
         anyhow::ensure!(
             !definition_path.exists(),
@@ -671,7 +670,7 @@ fn ensure_legacy_updater_snapshot_unchanged(
         "legacy updater definition changed before removal"
     );
     let loaded = matches!(
-        launchd_job_state_for_label("system", LEGACY_UPDATER_LABEL)?,
+        launchd_job_state_for_label("system", UPDATE_SERVICE_LABEL)?,
         LaunchdJobState::Loaded { .. }
     );
     anyhow::ensure!(
@@ -683,12 +682,12 @@ fn ensure_legacy_updater_snapshot_unchanged(
 
 fn restore_legacy_updater_snapshot(snapshot: &LegacyUpdaterSnapshot) -> anyhow::Result<()> {
     let mut failures = Vec::new();
-    if let Err(error) = stop_system_job(LEGACY_UPDATER_LABEL) {
+    if let Err(error) = stop_system_job(UPDATE_SERVICE_LABEL) {
         failures.push(format!("failed to stop the replacement updater: {error:#}"));
     }
     let path = legacy_updater_definition();
     if let Err(error) = publish_system_definition(
-        LEGACY_UPDATER_LABEL,
+        UPDATE_SERVICE_LABEL,
         &path,
         &snapshot.definition.contents,
         snapshot.definition.mode,
@@ -699,7 +698,7 @@ fn restore_legacy_updater_snapshot(snapshot: &LegacyUpdaterSnapshot) -> anyhow::
     }
     if failures.is_empty()
         && snapshot.was_loaded
-        && let Err(error) = load_system_definition(LEGACY_UPDATER_LABEL, &path)
+        && let Err(error) = load_system_definition(UPDATE_SERVICE_LABEL, &path)
     {
         failures.push(format!("failed to reload the previous updater: {error:#}"));
     }
@@ -1315,7 +1314,7 @@ fn validate_legacy_runner_definition(root: &Path, owner: &ServiceOwner) -> anyho
 }
 
 fn legacy_updater_definition() -> PathBuf {
-    Path::new("/Library/LaunchDaemons").join(format!("{LEGACY_UPDATER_LABEL}.plist"))
+    Path::new("/Library/LaunchDaemons").join(format!("{UPDATE_SERVICE_LABEL}.plist"))
 }
 
 fn validate_legacy_updater_definition(root: &Path, owner: &ServiceOwner) -> anyhow::Result<()> {
@@ -1333,7 +1332,7 @@ fn validate_legacy_updater_definition(root: &Path, owner: &ServiceOwner) -> anyh
         &legacy_updater_definition(),
         None,
         &LegacyPlistPolicy {
-            label: LEGACY_UPDATER_LABEL,
+            label: UPDATE_SERVICE_LABEL,
             context: "legacy updater definition",
             required_keys: KEYS,
             allowed_keys: KEYS,

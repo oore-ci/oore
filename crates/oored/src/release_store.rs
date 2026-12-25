@@ -6,7 +6,7 @@
 use std::time::Duration;
 
 use anyhow::{Context, bail};
-use oore_contract::{Release, ReleaseStore};
+use oore_contract::Release;
 use oore_google_play::{PlayEdits, ReleaseStatus, TrackRelease};
 use sqlx::SqlitePool;
 use zeroize::Zeroizing;
@@ -352,17 +352,13 @@ fn observation(releases: &[TrackRelease], version_code: i64) -> StoreObservation
     }
 }
 
+/// `StoreRouter` sends it Google Play releases only.
 impl ReleaseStoreClient for PlayReleaseStoreClient {
     fn observe<'a>(
         &'a self,
         release: &'a Release,
     ) -> BoxFuture<'a, anyhow::Result<Option<StoreObservation>>> {
-        Box::pin(async move {
-            match release.store {
-                ReleaseStore::GooglePlay => self.observe_play(release).await.map(Some),
-                ReleaseStore::AppStore => Ok(None),
-            }
-        })
+        Box::pin(async move { self.observe_play(release).await.map(Some) })
     }
 
     fn apply<'a>(
@@ -370,25 +366,14 @@ impl ReleaseStoreClient for PlayReleaseStoreClient {
         release: &'a Release,
         change: StoreChange,
     ) -> BoxFuture<'a, anyhow::Result<()>> {
-        Box::pin(async move {
-            match release.store {
-                ReleaseStore::GooglePlay => self.apply_play(release, change).await,
-                // App Store phased release is driven by the App Store flow.
-                ReleaseStore::AppStore => Ok(()),
-            }
-        })
+        Box::pin(async move { self.apply_play(release, change).await })
     }
 
     fn crash_rate<'a>(
         &'a self,
         release: &'a Release,
     ) -> BoxFuture<'a, anyhow::Result<Option<f64>>> {
-        Box::pin(async move {
-            if release.store != ReleaseStore::GooglePlay {
-                bail!("crash rate is only read for Google Play releases");
-            }
-            self.play_crash_rate(release).await
-        })
+        Box::pin(async move { self.play_crash_rate(release).await })
     }
 
     fn promote<'a>(
@@ -397,9 +382,6 @@ impl ReleaseStoreClient for PlayReleaseStoreClient {
         target: PromotionTarget<'a>,
     ) -> BoxFuture<'a, anyhow::Result<Promoted>> {
         Box::pin(async move {
-            if source.store != ReleaseStore::GooglePlay {
-                bail!("only Google Play releases can be promoted here");
-            }
             self.promote_play(source, target).await?;
             Ok(Promoted::default())
         })

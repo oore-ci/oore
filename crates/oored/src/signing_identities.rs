@@ -34,8 +34,7 @@ use crate::AppState;
 use crate::crypto;
 use crate::extractors::AuthUser;
 use crate::project_rbac::{
-    ProjectPermission, require_pipeline_project_permission, require_project_permission,
-    resolve_effective_project_role,
+    ProjectPermission, require_pipeline_project_permission, require_project_access,
 };
 use crate::util::{
     ApiFailure, ApiResult, SqliteRowExt, bad_request, conflict, is_unique_violation,
@@ -548,23 +547,6 @@ async fn load_identity_response(
     })
 }
 
-async fn require_project(
-    state: &AppState,
-    auth: &AuthUser,
-    project_id: &str,
-    permission: ProjectPermission,
-) -> Result<(), ApiFailure> {
-    let effective = resolve_effective_project_role(
-        &state.db,
-        &auth.0.user_id,
-        &auth.0.role,
-        project_id,
-        &auth.0.auth_source,
-    )
-    .await?;
-    require_project_permission(&effective, permission)
-}
-
 fn map_save_identity_err(e: sqlx::Error, name: &str) -> ApiFailure {
     if is_unique_violation(&e) {
         conflict(
@@ -582,7 +564,7 @@ pub async fn list_signing_identities(
     auth: AuthUser,
     Path(project_id): Path<String>,
 ) -> ApiResult<ListSigningIdentitiesResponse> {
-    require_project(&state, &auth, &project_id, ProjectPermission::Read).await?;
+    require_project_access(&state.db, &auth.0, &project_id, ProjectPermission::Read).await?;
     let rows = sqlx::query(
         "SELECT * FROM project_signing_identities WHERE project_id = ?1 ORDER BY kind, name",
     )
@@ -604,9 +586,9 @@ pub async fn create_signing_identity(
     Path(project_id): Path<String>,
     Json(req): Json<CreateSigningIdentityRequest>,
 ) -> Result<(StatusCode, Json<SigningIdentityResponse>), ApiFailure> {
-    require_project(
-        &state,
-        &auth,
+    require_project_access(
+        &state.db,
+        &auth.0,
         &project_id,
         ProjectPermission::ManagePipelines,
     )
@@ -647,9 +629,9 @@ pub async fn update_signing_identity(
     Path((project_id, identity_id)): Path<(String, String)>,
     Json(req): Json<UpdateSigningIdentityRequest>,
 ) -> ApiResult<SigningIdentityResponse> {
-    require_project(
-        &state,
-        &auth,
+    require_project_access(
+        &state.db,
+        &auth.0,
         &project_id,
         ProjectPermission::ManagePipelines,
     )
@@ -763,9 +745,9 @@ pub async fn delete_signing_identity(
     Path((project_id, identity_id)): Path<(String, String)>,
     Query(query): Query<ForceQuery>,
 ) -> ApiResult<OkResponse> {
-    require_project(
-        &state,
-        &auth,
+    require_project_access(
+        &state.db,
+        &auth.0,
         &project_id,
         ProjectPermission::ManagePipelines,
     )
@@ -932,7 +914,13 @@ pub async fn update_pipeline_workflow_settings(
         .map_err(map_store_error("Failed to load workflow settings"))?;
     // Changing a gate takes the same role as changing the pipeline's policy.
     if existing.as_ref().and_then(|s| s.approval_required) != req.approval_required {
-        require_project(&state, &auth, &project_id, ProjectPermission::ApproveBuild).await?;
+        require_project_access(
+            &state.db,
+            &auth.0,
+            &project_id,
+            ProjectPermission::ApproveBuild,
+        )
+        .await?;
     }
     check_identity(
         &state.db,

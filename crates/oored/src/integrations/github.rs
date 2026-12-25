@@ -1634,38 +1634,6 @@ async fn list_github_installations(
     Ok(installations)
 }
 
-async fn cleanup_removed_repositories(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    repository_ids: &[String],
-) -> Result<u64, sqlx::Error> {
-    if repository_ids.is_empty() {
-        return Ok(0);
-    }
-    super::cancel_unassigned_builds_for_removed_repositories(tx, repository_ids).await?;
-    let ids_json = serde_json::json!(repository_ids).to_string();
-    sqlx::query(
-        "UPDATE projects SET repository_id = NULL \
-         WHERE repository_id IN (SELECT value FROM json_each(?1))",
-    )
-    .bind(&ids_json)
-    .execute(&mut **tx)
-    .await?;
-
-    let deleted = sqlx::query(
-        "DELETE FROM integration_repositories \
-         WHERE id IN (SELECT value FROM json_each(?1)) \
-           AND NOT EXISTS (\
-             SELECT 1 FROM builds b \
-             WHERE b.status IN ('assigned', 'running') \
-               AND json_extract(b.config_snapshot, '$.repository_id') = integration_repositories.id\
-           )",
-    )
-    .bind(&ids_json)
-    .execute(&mut **tx)
-    .await?;
-    Ok(deleted.rows_affected())
-}
-
 async fn cleanup_stale_installations(
     pool: &sqlx::SqlitePool,
     integration_id: &str,
@@ -1689,7 +1657,7 @@ async fn cleanup_stale_installations(
     .await
     .map_err(|e| format!("Failed to load repositories from stale installations: {e}"))?;
 
-    cleanup_removed_repositories(&mut tx, &repository_ids)
+    super::cleanup_removed_repositories(&mut tx, &repository_ids)
         .await
         .map_err(|e| format!("Failed to remove repositories from stale installations: {e}"))?;
 
@@ -1931,7 +1899,7 @@ async fn sync_installation_repos_with_token(
     .fetch_all(&mut *tx)
     .await
     .map_err(map_store_error("Failed to clean up stale repositories"))?;
-    let removed = cleanup_removed_repositories(&mut tx, &repository_ids)
+    let removed = super::cleanup_removed_repositories(&mut tx, &repository_ids)
         .await
         .map_err(map_store_error("Failed to clean up stale repositories"))?;
 

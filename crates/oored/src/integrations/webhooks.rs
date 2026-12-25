@@ -1057,15 +1057,15 @@ async fn process_webhook_event(
 
     if decision == WebhookTriggerDecision::Trigger
         && let Some(repo) = event.repository_full_name.as_deref()
+        && let Some(commit_sha) = event.commit_sha.as_deref()
     {
-        let changes = match (
-            &event.changed_files,
-            event.compare_base.as_deref(),
-            event.commit_sha.as_deref(),
-        ) {
-            (Some(files), _, _) => ChangeSet::Files(files),
-            (None, Some(base), Some(head)) => ChangeSet::Compare { base, head },
-            _ => ChangeSet::Unknown,
+        let changes = match (&event.changed_files, event.compare_base.as_deref()) {
+            (Some(files), _) => ChangeSet::Files(files),
+            (None, Some(base)) => ChangeSet::Compare {
+                base,
+                head: commit_sha,
+            },
+            (None, None) => ChangeSet::Unknown,
         };
         match trigger_build_from_webhook(
             pool,
@@ -1078,7 +1078,7 @@ async fn process_webhook_event(
                 branch: event.branch.as_deref(),
                 tag: event.tag.as_deref(),
                 target_branch: event.target_branch.as_deref(),
-                commit_sha: event.commit_sha.as_deref(),
+                commit_sha,
                 actor: event.actor.as_deref(),
                 changes,
             },

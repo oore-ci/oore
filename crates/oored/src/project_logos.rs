@@ -425,15 +425,12 @@ pub fn start_logo_monitor(state: Arc<AppState>) {
 
 /// Keeps a query on `projects p` to the apps the caller can see.
 fn push_visible(query: &mut QueryBuilder<Sqlite>, auth: &AuthUser) {
-    if auth.0.role != "owner" && auth.0.role != "admin" {
-        query
-            .push(" AND EXISTS (SELECT 1 FROM project_members pm WHERE pm.project_id = p.id AND pm.user_id = ")
-            .push_bind(auth.0.user_id.clone())
-            .push(")");
-    }
-    if let Some(limit) = crate::session::current_project_limit_sql("p.id") {
-        query.push(" AND ").push(limit);
-    }
+    let is_instance_admin = matches!(auth.0.role.as_str(), "owner" | "admin");
+    crate::project_rbac::push_visible_projects(
+        query,
+        "p.id",
+        (!is_instance_admin).then_some(auth.0.user_id.as_str()),
+    );
 }
 
 /// `GET /v1/project-logos`
@@ -752,7 +749,7 @@ mod tests {
                     .iter()
                     .filter(|(path, _)| path.starts_with(below.as_str()))
                     .map(
-                        |(path, _)| serde_json::json!({ "id": path, "path": path, "type": "blob" }),
+                        |(path, _)| serde_json::json!({ "id": path, "name": path.rsplit('/').next(), "path": path, "type": "blob" }),
                     )
                     .collect::<Vec<_>>();
                 if found.is_empty() {
