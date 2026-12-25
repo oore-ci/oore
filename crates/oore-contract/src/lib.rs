@@ -8276,8 +8276,108 @@ pub struct Release {
     /// Off for a release found in the store until a schedule is attached.
     #[serde(default = "default_true")]
     pub auto_rollout: bool,
+    /// App Store: the submission for review someone scheduled, while it
+    /// waits, runs, or has failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submission_schedule: Option<SubmissionSchedule>,
+    /// Whether the caller may schedule this version's submission for review
+    /// now, or move the time it has.
+    #[serde(default)]
+    pub can_schedule_submission: bool,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+/// Where a scheduled submission for App Review stands.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum SubmissionScheduleStatus {
+    /// Waiting for its time.
+    Scheduled,
+    /// Oore is submitting the version now.
+    Submitting,
+    /// The version is with App Review.
+    Submitted,
+    /// The version was not submitted; someone has to act.
+    Failed,
+    Canceled,
+}
+
+impl_string_enum!(SubmissionScheduleStatus, err = "submission schedule status", {
+    Scheduled => "scheduled",
+    Submitting => "submitting",
+    Submitted => "submitted",
+    Failed => "failed",
+    Canceled => "canceled",
+});
+
+/// An App Store version's submission for review at a set time.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct SubmissionSchedule {
+    pub id: String,
+    /// When Oore submits the version, in unix seconds (UTC).
+    pub submit_at: i64,
+    pub status: SubmissionScheduleStatus,
+    /// Why the submission failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Who chose the time. The submission needs their permission when it runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by_email: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct ScheduleSubmissionRequest {
+    /// When to submit, in unix seconds (UTC). In the future, at most a year
+    /// ahead.
+    pub submit_at: i64,
+}
+
+/// What a release calendar entry marks.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ReleaseCalendarKind {
+    /// A scheduled submission for App Review.
+    Submission,
+    /// The date Apple releases an approved version on.
+    StoreRelease,
+    /// The next step of a Google Play rollout.
+    RolloutStep,
+    /// The release first reached users on the store.
+    Live,
+}
+
+/// One dated thing on the release calendar.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct ReleaseCalendarEntry {
+    pub kind: ReleaseCalendarKind,
+    /// Unix seconds (UTC).
+    pub at: i64,
+    pub project_id: String,
+    pub project_name: String,
+    pub release_id: String,
+    pub store: ReleaseStore,
+    pub track: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_name: Option<String>,
+    pub release_state: ReleaseState,
+    /// On `submission` entries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submission_status: Option<SubmissionScheduleStatus>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct ReleaseCalendarResponse {
+    /// Oldest first.
+    pub entries: Vec<ReleaseCalendarEntry>,
 }
 
 /// TestFlight's counts for one build, over all the tester groups that have it.

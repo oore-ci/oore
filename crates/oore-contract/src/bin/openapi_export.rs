@@ -1139,6 +1139,16 @@ define_api! {
             post sync_store_releases "/v1/releases/store-sync" => "Sync store releases" | "Reads Google Play tracks and App Store Connect versions for the apps Oore's pipelines publish, and follows the releases made outside Oore as `adopted` releases. Runs every 15 minutes on its own. Requires maintainer of each project synced.",
                 body = (StoreSyncRequest, "Optional project"),
                 res = [(200, StoreSyncResponse, "What the sync read and adopted"), e403];
+            put schedule_submission "/v1/releases/{release_id}/submission-schedule" => "Schedule an App Store submission" | "Submits the version for App Review at a set time, or moves the time it has. For an App Store version that is ready to submit or was rejected. Requires the project maintainer role. At that time Oore checks again that the person who chose it may manage releases, that no freeze holds the app, and what App Store Connect shows, then submits once. When Oore was not running at the time it still submits up to an hour late; after that, or on any failure, it does not submit and sends a `release_blocked` notification. Once a time was chosen, Oore no longer submits the release automatically.",
+                params = [p("release_id", "Release ID")],
+                body = ScheduleSubmissionRequest,
+                res = [(200, Release, "The release with its schedule"), err(400, "The time is in the past or over a year ahead"), e403, e404, err(409, "The version cannot be submitted, or its submission is running")];
+            delete cancel_submission "/v1/releases/{release_id}/submission-schedule" => "Cancel a scheduled App Store submission" | "Requires the project maintainer role. A submission that already started cannot be canceled; pull the version from review instead.",
+                params = [p("release_id", "Release ID")],
+                res = [(200, Release, "The release without its schedule"), e403, e404, err(409, "Nothing is scheduled, or the submission is running")];
+            get get_release_calendar "/v1/release-calendar" => "Get the release calendar" | "Dated release work across the apps the caller can read: scheduled App Store submissions, dates Apple releases approved versions on, next Google Play rollout steps, and when versions first reached users on the App Store or Google Play production.",
+                params = [q("from", i64, "Start, unix seconds, inclusive"), q("to", i64, "End, unix seconds, exclusive; at most 100 days after from"), q("project_id", Option<String>, "One app only")],
+                res = [(200, ReleaseCalendarResponse, "Calendar entries"), e400];
             get list_release_events "/v1/release-events" => "List release events" | "Recent release history entries across projects the caller can read, newest first.",
                 params = [q("project_id", Option<String>, "Filter by project"), q("limit", Option<i64>, "Page size, 1 to 200 (default 50)")],
                 res = [(200, ListReleaseActivityResponse, "Release activity"), e400];
