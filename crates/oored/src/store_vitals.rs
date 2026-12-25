@@ -8,7 +8,7 @@
 //! stores; a manual refresh marks rows due and wakes it.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::Context;
@@ -19,16 +19,21 @@ use oore_contract::{
     StoreVersionVitals, StoreVital, StoreVitalKind, StoreVitalPoint, StoreVitalsRefresh,
     StoreVitalsResponse,
 };
-use oore_google_play::{PlayErrorIssue, PlayVersionRate, PlayVitalsDay, PlayVitalsKind};
+use oore_google_play::{
+    Pace, PlayApiError, PlayErrorIssue, PlayVersionRate, PlayVitalsDay, PlayVitalsKind,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::{FromRow, QueryBuilder, Sqlite, SqlitePool};
 use tokio::sync::{Notify, broadcast};
+use tokio::task::{Id, JoinSet};
 use tracing::{error, warn};
 
 use crate::AppState;
-use crate::app_store_connect::{AppStoreConnect, AscApi};
+use crate::app_store_connect::{AppStoreConnect, AscApi, AscError};
 use crate::extractors::AuthUser;
+use crate::google_tokens;
+use crate::store_sync::{check_rate_limit, note_rate_limit};
 use crate::util::{ApiFailure, ApiResult, internal_err, map_store_error, now_unix};
 
 const MONITOR_INTERVAL: Duration = Duration::from_secs(5 * 60);
@@ -50,7 +55,21 @@ static MONITOR_WAKE: Notify = Notify::const_new();
 /// Tells waiting refreshes about each row the monitor has read.
 static READ_DONE: LazyLock<broadcast::Sender<FinishedRead>> =
     LazyLock::new(|| broadcast::channel(256).0);
-const REFRESH_BATCH: i64 = 5;
+/// Apps read from the stores at once, as in the store sync.
+const APPS_AT_ONCE: usize = 8;
+/// How long one app may take, waiting for its turns included, so that a store
+/// that hangs for it does not keep its place from the others.
+const APP_READ_LIMIT: Duration = Duration::from_secs(60);
+/// Google allows 10 Reporting API calls a second
+/// (<https://developers.google.com/play/developer/reporting/limits>), and an
+/// app takes seven. Pairs spread over the second stay under that even when
+/// some calls arrive later than others.
+const REPORTING_CALLS: (usize, Duration) = (2, Duration::from_millis(250));
+/// Apple documents an hourly limit per API key, about 3,500
+/// (<https://developer.apple.com/documentation/appstoreconnectapi/identifying-rate-limits>);
+/// developers also report a 429 past some 300 calls a minute. An app takes one
+/// call, or two the first time.
+const APP_STORE_CALLS: (usize, Duration) = (60, Duration::from_secs(15));
 const TOP_ISSUES: u32 = 5;
 /// Days of daily points and between the two 28-day rates compared.
 const PLAY_PERIOD_DAYS: i64 = 28;
@@ -431,8 +450,9 @@ struct StoreRead {
 /// A row claimed for reading: its key, credentials and the claim's
 /// `next_refresh_at`, which tells whether someone asked for a new read while
 /// this one ran.
-#[derive(Debug, FromRow)]
+#[derive(Debug, Clone, FromRow)]
 struct DueRow {
+    rowid: i64,
     project_id: String,
     store: String,
     app_identifier: String,
@@ -441,49 +461,88 @@ struct DueRow {
     claimed_until: i64,
 }
 
-/// Claim up to a batch of due rows by pushing their `next_refresh_at` out, so
-/// no other pass reads them at the same time.
-async fn claim_due(pool: &SqlitePool, now: i64) -> sqlx::Result<Vec<DueRow>> {
+/// Claim up to `limit` due rows by pushing their `next_refresh_at` out, so
+/// no other pass reads them at the same time. A row someone asks for again
+/// while it is in `reading` stays due until that read is over.
+async fn claim_apps(
+    pool: &SqlitePool,
+    now: i64,
+    limit: usize,
+    reading: impl Iterator<Item = i64>,
+) -> sqlx::Result<Vec<DueRow>> {
+    let reading = serde_json::json!(reading.collect::<Vec<_>>()).to_string();
     sqlx::query_as::<_, DueRow>(
         "UPDATE store_app_vitals SET next_refresh_at = ?1 WHERE rowid IN ( \
            SELECT rowid FROM store_app_vitals WHERE next_refresh_at <= ?2 \
+             AND rowid NOT IN (SELECT value FROM json_each(?4)) \
            ORDER BY next_refresh_at LIMIT ?3) \
-         RETURNING project_id, store, app_identifier, pipeline_id, asc_app_id, \
+         RETURNING rowid, project_id, store, app_identifier, pipeline_id, asc_app_id, \
            next_refresh_at AS claimed_until",
     )
     .bind(now + CLAIM_SECS)
     .bind(now)
-    .bind(REFRESH_BATCH)
+    .bind(limit as i64)
+    .bind(reading)
     .fetch_all(pool)
     .await
 }
 
-/// Read every due row, a batch at a time.
-async fn refresh_due(state: &AppState, http: &reqwest::Client) -> sqlx::Result<()> {
+/// Read every due row, a few at a time. A row is claimed when its read
+/// starts, so a stop in the middle leaves the rest due. This task alone
+/// writes, one row after the other.
+async fn refresh_due<F>(pool: &SqlitePool, read: impl Fn(DueRow) -> F) -> sqlx::Result<()>
+where
+    F: Future<Output = anyhow::Result<StoreRead>> + Send + 'static,
+{
+    let mut reads = JoinSet::new();
+    let mut reading: HashMap<Id, (DueRow, i64)> = HashMap::new();
     loop {
-        let rows = claim_due(&state.db, now_unix()).await?;
-        if rows.is_empty() {
-            return Ok(());
-        }
-        for row in rows {
+        let free = APPS_AT_ONCE - reads.len();
+        if free > 0 {
             let started = now_unix();
-            let read = match row.store.as_str() {
-                "google_play" => read_play(state, http, &row).await,
-                _ => read_app_store(state, http, &row).await,
-            };
-            let failed = read.is_err();
-            record_read(&state.db, &row, started, read).await?;
-            // No refresh may be waiting; then nobody hears it.
-            let _ = READ_DONE.send(FinishedRead {
-                app: AppKey {
-                    project_id: row.project_id,
-                    store: row.store,
-                    app_identifier: row.app_identifier,
-                },
-                started,
-                failed,
-            });
+            let busy = reading.values().map(|(row, _)| row.rowid);
+            match claim_apps(pool, started, free, busy).await {
+                Ok(rows) => {
+                    for row in rows {
+                        let read = tokio::time::timeout(APP_READ_LIMIT, read(row.clone()));
+                        reading.insert(reads.spawn(read).id(), (row, started));
+                    }
+                }
+                Err(error) if reads.is_empty() => return Err(error),
+                Err(error) => error!(%error, "store vitals: failed to claim due apps"),
+            }
         }
+        let (id, read) = tokio::select! {
+            done = reads.join_next_with_id() => match done {
+                None => return Ok(()),
+                Some(Ok((id, Ok(read)))) => (id, read),
+                Some(Ok((id, Err(_)))) => (id, Err(anyhow::anyhow!(
+                    "the store did not answer within {} seconds",
+                    APP_READ_LIMIT.as_secs()
+                ))),
+                Some(Err(error)) => (error.id(), Err(error.into())),
+            },
+            // Someone asked for a refresh while a slow store is being read.
+            () = MONITOR_WAKE.notified(), if !reads.is_empty() => continue,
+        };
+        let Some((row, started)) = reading.remove(&id) else {
+            continue;
+        };
+        let failed = read.is_err();
+        if let Err(error) = record_read(pool, &row, started, read).await {
+            error!(%error, app = %row.app_identifier, "store vitals: failed to record a store read");
+            continue;
+        }
+        // No refresh may be waiting; then nobody hears it.
+        let _ = READ_DONE.send(FinishedRead {
+            app: AppKey {
+                project_id: row.project_id,
+                store: row.store,
+                app_identifier: row.app_identifier,
+            },
+            started,
+            failed,
+        });
     }
 }
 
@@ -556,6 +615,32 @@ async fn record_read(
     Ok(())
 }
 
+/// The pace of the calls to one store account, shared by its apps.
+fn pace(account: &str, (calls, window): (usize, Duration)) -> Arc<Pace> {
+    static PACES: LazyLock<Mutex<HashMap<String, Arc<Pace>>>> = LazyLock::new(Mutex::default);
+    let mut paces = PACES.lock().unwrap_or_else(PoisonError::into_inner);
+    let pace = paces.entry(account.to_string());
+    Arc::clone(pace.or_insert_with(|| Arc::new(Pace::new(calls, window))))
+}
+
+/// The account that Google counts Reporting API calls for: the Cloud project,
+/// which the service account's address names after the `@`.
+fn reporting_account(service_account: &str) -> anyhow::Result<String> {
+    let email = oore_google_play::service_account_email(service_account)?;
+    let project = email
+        .split_once('@')
+        .map_or(&*email, |(_, project)| project);
+    Ok(format!("reporting {project}"))
+}
+
+fn note_play_error(account: &str, error: &anyhow::Error) {
+    if let Some(refused) = error.downcast_ref::<PlayApiError>()
+        && refused.status == reqwest::StatusCode::TOO_MANY_REQUESTS
+    {
+        note_rate_limit(account, refused.retry_after);
+    }
+}
+
 async fn read_play(
     state: &AppState,
     http: &reqwest::Client,
@@ -568,21 +653,30 @@ async fn read_play(
         &row.pipeline_id,
     )
     .await?;
-    let token = oore_google_play::access_token_with_scope(
+    let account = &reporting_account(&service_account)?;
+    let pace = &*pace(account, REPORTING_CALLS);
+    let package = &row.app_identifier;
+    let (crash, anr, issues, versions) = google_tokens::with_token(
         http,
         &service_account,
         oore_google_play::REPORTING_SCOPE,
+        |token| async move {
+            check_rate_limit(account)?;
+            let rate = |kind| oore_google_play::app_vitals_rate(http, pace, &token, package, kind);
+            let (crash, anr, issues) = tokio::try_join!(
+                rate(PlayVitalsKind::CrashRate),
+                rate(PlayVitalsKind::AnrRate),
+                oore_google_play::top_error_issues(http, pace, &token, package, TOP_ISSUES),
+            )
+            .inspect_err(|error| note_play_error(account, error))?;
+            let versions = version_vitals(http, pace, &token, package, &crash, &anr).await;
+            Ok((crash, anr, issues, versions))
+        },
     )
     .await?;
-    let package = &row.app_identifier;
-    let (crash, anr, issues) = tokio::try_join!(
-        oore_google_play::app_vitals_rate(http, &token, package, PlayVitalsKind::CrashRate),
-        oore_google_play::app_vitals_rate(http, &token, package, PlayVitalsKind::AnrRate),
-        oore_google_play::top_error_issues(http, &token, package, TOP_ISSUES),
-    )?;
     let names = version_names(&state.db, &row.project_id).await?;
     // The app's own numbers stand without its versions.
-    let versions = match version_vitals(http, &token, package, &crash, &anr).await {
+    let versions = match versions {
         Ok(versions) => Some(
             versions
                 .into_iter()
@@ -593,6 +687,7 @@ async fn read_play(
                 .collect(),
         ),
         Err(error) => {
+            note_play_error(account, &error);
             warn!(%error, app = %package, "store vitals per version could not be read");
             None
         }
@@ -633,37 +728,23 @@ async fn version_names(pool: &SqlitePool, project_id: &str) -> sqlx::Result<Hash
 /// The rates of each version on the newest day of the app's own rates.
 async fn version_vitals(
     http: &reqwest::Client,
+    pace: &Pace,
     token: &str,
     package: &str,
     crash: &[PlayVitalsDay],
     anr: &[PlayVitalsDay],
 ) -> anyhow::Result<Vec<StoreVersionVitals>> {
-    let crash_rates = match crash.last() {
+    let rates = async |days: &[PlayVitalsDay], kind| match days.last() {
         Some(day) => {
-            oore_google_play::version_vitals_rates(
-                http,
-                token,
-                package,
-                PlayVitalsKind::CrashRate,
-                &day.date,
-            )
-            .await?
+            oore_google_play::version_vitals_rates(http, pace, token, package, kind, &day.date)
+                .await
         }
-        None => Vec::new(),
+        None => Ok(Vec::new()),
     };
-    let anr_rates = match anr.last() {
-        Some(day) => {
-            oore_google_play::version_vitals_rates(
-                http,
-                token,
-                package,
-                PlayVitalsKind::AnrRate,
-                &day.date,
-            )
-            .await?
-        }
-        None => Vec::new(),
-    };
+    let (crash_rates, anr_rates) = tokio::try_join!(
+        rates(crash, PlayVitalsKind::CrashRate),
+        rates(anr, PlayVitalsKind::AnrRate),
+    )?;
     Ok(merge_versions(
         crash_rates,
         crash.last().and_then(|day| day.users),
@@ -795,24 +876,32 @@ async fn read_app_store(
     row: &DueRow,
 ) -> anyhow::Result<StoreRead> {
     let creds = crate::app_store_publish::load_credentials(state, &row.pipeline_id).await?;
+    check_rate_limit(&creds.key_id)?;
+    let failed = |error: AscError| {
+        if error.is_rate_limited() {
+            note_rate_limit(&creds.key_id, None);
+        }
+        anyhow::anyhow!(error.0)
+    };
+    let pace = pace(&creds.key_id, APP_STORE_CALLS);
     let asc = AppStoreConnect::new(http, &creds);
     let app_id = match &row.asc_app_id {
         Some(id) => id.clone(),
-        None => asc
-            .find_app_id(&row.app_identifier)
-            .await
-            .map_err(|e| anyhow::anyhow!(e.0))?
-            .with_context(|| {
-                format!(
-                    "no App Store Connect app has bundle id {}",
-                    row.app_identifier
-                )
-            })?,
+        None => {
+            pace.turn().await;
+            asc.find_app_id(&row.app_identifier)
+                .await
+                .map_err(failed)?
+                .with_context(|| {
+                    format!(
+                        "no App Store Connect app has bundle id {}",
+                        row.app_identifier
+                    )
+                })?
+        }
     };
-    let metrics = asc
-        .perf_power_metrics(&app_id)
-        .await
-        .map_err(|e| anyhow::anyhow!(e.0))?;
+    pace.turn().await;
+    let metrics = asc.perf_power_metrics(&app_id).await.map_err(failed)?;
     Ok(StoreRead {
         vitals: parse_xcode_metrics(&metrics),
         versions: None,
@@ -919,11 +1008,20 @@ pub fn start_store_vitals_monitor(state: Arc<AppState>) {
                 return;
             }
         };
+        let read = |row: DueRow| {
+            let (state, http) = (Arc::clone(&state), http.clone());
+            async move {
+                match row.store.as_str() {
+                    "google_play" => read_play(&state, &http, &row).await,
+                    _ => read_app_store(&state, &http, &row).await,
+                }
+            }
+        };
         loop {
             if let Err(error) = discover_apps(&state.db).await {
                 error!(%error, "store vitals: failed to discover apps");
-            } else if let Err(error) = refresh_due(&state, &http).await {
-                error!(%error, "store vitals: failed to record a store read");
+            } else if let Err(error) = refresh_due(&state.db, read).await {
+                error!(%error, "store vitals: failed to claim due apps");
             }
             tokio::select! {
                 _ = tokio::time::sleep(MONITOR_INTERVAL) => {}
@@ -936,6 +1034,11 @@ pub fn start_store_vitals_monitor(state: Arc<AppState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Claims every due row, as one pass alone does.
+    async fn claim_due(pool: &SqlitePool, now: i64) -> sqlx::Result<Vec<DueRow>> {
+        claim_apps(pool, now, 100, std::iter::empty()).await
+    }
 
     async fn pool() -> SqlitePool {
         crate::store::test_db::pool_with_sql(&[
@@ -1668,5 +1771,173 @@ mod tests {
         assert_eq!(vitals[1].kind, StoreVitalKind::LaunchTime);
         assert_eq!(vitals[1].value, Some(640.0));
         assert!(parse_xcode_metrics(&serde_json::json!({})).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod refresh_tests {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use super::*;
+
+    /// A project with `apps` due Google Play apps, the first one due longest.
+    async fn pool(apps: usize) -> SqlitePool {
+        let pool = crate::store::test_db::pool_with_sql(&[
+            "INSERT INTO users (id, email, oidc_subject, role, created_at, updated_at) \
+             VALUES ('u1', 'lead@example.com', 'sub', 'owner', 0, 0)",
+            "INSERT INTO projects (id, name, created_by, created_at, updated_at) \
+             VALUES ('p1', 'Shop', 'u1', 0, 0)",
+            "INSERT INTO pipelines (id, project_id, name, created_at, updated_at) \
+             VALUES ('pl1', 'p1', 'android', 0, 0)",
+        ])
+        .await;
+        for app in 0..apps {
+            sqlx::query(
+                "INSERT INTO store_app_vitals \
+                   (project_id, store, app_identifier, pipeline_id, next_refresh_at) \
+                 VALUES ('p1', 'google_play', ?1, 'pl1', ?2)",
+            )
+            .bind(format!("app{app}"))
+            .bind(app as i64)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        pool
+    }
+
+    fn numbers() -> StoreRead {
+        StoreRead {
+            vitals: Vec::new(),
+            versions: None,
+            issues: Vec::new(),
+            asc_app_id: None,
+        }
+    }
+
+    /// The apps with numbers, and those with an error.
+    async fn outcome(pool: &SqlitePool) -> (i64, Vec<(String, String)>) {
+        let read = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM store_app_vitals WHERE refreshed_at IS NOT NULL",
+        );
+        let failed = sqlx::query_as(
+            "SELECT app_identifier, error FROM store_app_vitals WHERE error IS NOT NULL \
+             ORDER BY next_refresh_at, app_identifier",
+        );
+        (
+            read.fetch_one(pool).await.unwrap(),
+            failed.fetch_all(pool).await.unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn one_app_that_hangs_fails_or_panics_holds_back_none_of_the_others() {
+        let pool = pool(30).await;
+        let running = Arc::new((AtomicUsize::new(0), AtomicUsize::new(0)));
+        let others = Arc::new(tokio::sync::Semaphore::new(0));
+        let read = |row: DueRow| {
+            let (running, others) = (Arc::clone(&running), Arc::clone(&others));
+            async move {
+                let (now, most) = &*running;
+                most.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                tokio::task::yield_now().await;
+                now.fetch_sub(1, Ordering::SeqCst);
+                match row.app_identifier.as_str() {
+                    // Answers only once every other app was read.
+                    "app0" => drop(others.acquire_many(29).await?),
+                    "app1" => {
+                        others.add_permits(1);
+                        anyhow::bail!("no access");
+                    }
+                    "app2" => {
+                        others.add_permits(1);
+                        panic!("a bug in reading app2");
+                    }
+                    _ => others.add_permits(1),
+                }
+                Ok(numbers())
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(30), refresh_due(&pool, read))
+            .await
+            .expect("the app that hangs held back the others")
+            .unwrap();
+
+        let (read, failed) = outcome(&pool).await;
+        assert_eq!(read, 28);
+        assert_eq!(failed.len(), 2);
+        assert_eq!(failed[0], ("app1".to_string(), "no access".to_string()));
+        assert_eq!(failed[1].0, "app2");
+        assert!(running.1.load(Ordering::SeqCst) <= APPS_AT_ONCE);
+    }
+
+    #[tokio::test]
+    async fn a_stop_half_way_leaves_the_apps_not_started_due() {
+        let pool = pool(20).await;
+        let started = Arc::new(AtomicUsize::new(0));
+        let read = |_| {
+            let started = Arc::clone(&started);
+            async move {
+                started.fetch_add(1, Ordering::SeqCst);
+                std::future::pending().await
+            }
+        };
+        tokio::select! {
+            _ = refresh_due(&pool, read) => unreachable!("no app answers"),
+            () = async {
+                while started.load(Ordering::SeqCst) < APPS_AT_ONCE {
+                    tokio::task::yield_now().await;
+                }
+            } => {}
+        }
+
+        let now = now_unix();
+        let due = claim_apps(&pool, now, 100, std::iter::empty()).await;
+        assert_eq!(due.unwrap().len(), 20 - APPS_AT_ONCE);
+        // The others follow once their claim runs out.
+        let due = claim_apps(&pool, now + 2 * CLAIM_SECS, 100, std::iter::empty()).await;
+        assert_eq!(due.unwrap().len(), 20);
+    }
+
+    #[tokio::test]
+    async fn an_app_asked_for_during_its_read_is_read_again_after_it() {
+        let pool = pool(1).await;
+        let reads = Arc::new(AtomicUsize::new(0));
+        let running = Arc::new(AtomicBool::new(false));
+        let read = |_| {
+            let (pool, reads, running) = (pool.clone(), Arc::clone(&reads), Arc::clone(&running));
+            async move {
+                assert!(!running.swap(true, Ordering::SeqCst), "read twice at once");
+                if reads.fetch_add(1, Ordering::SeqCst) == 0 {
+                    sqlx::query("UPDATE store_app_vitals SET next_refresh_at = 0")
+                        .execute(&pool)
+                        .await?;
+                    MONITOR_WAKE.notify_one();
+                    for _ in 0..100 {
+                        tokio::task::yield_now().await;
+                    }
+                }
+                running.store(false, Ordering::SeqCst);
+                Ok(numbers())
+            }
+        };
+        refresh_due(&pool, read).await.unwrap();
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
+        assert_eq!(outcome(&pool).await, (1, Vec::new()));
+    }
+
+    #[test]
+    fn service_accounts_of_one_cloud_project_share_their_quota() {
+        let account = |email: &str| {
+            let key = serde_json::json!({ "client_email": email, "private_key": "" });
+            reporting_account(&key.to_string()).unwrap()
+        };
+        let one = account("ci@shop.iam.gserviceaccount.com");
+        assert_eq!(one, account("play@shop.iam.gserviceaccount.com"));
+        assert_ne!(one, account("ci@other.iam.gserviceaccount.com"));
+        assert!(Arc::ptr_eq(
+            &pace(&one, REPORTING_CALLS),
+            &pace(&one, REPORTING_CALLS)
+        ));
     }
 }

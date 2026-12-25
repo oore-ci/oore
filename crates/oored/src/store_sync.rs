@@ -332,7 +332,7 @@ async fn adopt(deps: ReleaseDeps<'_>, app: &KnownApp, found: Found) -> anyhow::R
 /// Store accounts that answered 429, and when to ask them again.
 static RATE_LIMITED: LazyLock<Mutex<HashMap<String, Instant>>> = LazyLock::new(Mutex::default);
 
-fn note_rate_limit(account: &str, retry_after: Option<Duration>) {
+pub(crate) fn note_rate_limit(account: &str, retry_after: Option<Duration>) {
     let pause = retry_after.unwrap_or(RATE_LIMIT_PAUSE);
     let until = Instant::now() + pause.min(MAX_RATE_LIMIT_PAUSE);
     RATE_LIMITED
@@ -343,7 +343,7 @@ fn note_rate_limit(account: &str, retry_after: Option<Duration>) {
 
 /// Fails while `account` is over its rate limit, so the apps that have not
 /// been read yet do not add to it.
-fn check_rate_limit(account: &str) -> anyhow::Result<()> {
+pub(crate) fn check_rate_limit(account: &str) -> anyhow::Result<()> {
     let now = Instant::now();
     let mut limited = RATE_LIMITED.lock().unwrap_or_else(PoisonError::into_inner);
     limited.retain(|_, until| *until > now);
