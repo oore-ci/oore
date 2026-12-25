@@ -886,7 +886,7 @@ async fn execute_build_insert(
     Ok(true)
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct ListBuildsQuery {
     pub project_id: Option<String>,
     pub pipeline_id: Option<String>,
@@ -1263,7 +1263,8 @@ fn build_list_query(where_clause: &str, order_by: &str, bind_count: usize) -> St
     )
 }
 
-/// The condition of the page indexes (migration 125). It holds for every build.
+/// The condition of the page indexes (migrations 125 and 132). It holds for
+/// every build.
 const PAGE_INDEX_CONDITION: &str = "builds.created_at >= 0";
 
 /// Whether the list should read `idx_builds_status_page` or
@@ -1275,6 +1276,24 @@ fn reads_page_index(params: &ListBuildsQuery) -> bool {
         && params.pipeline_id.is_none()
         && params.actor.is_none()
         && params.trigger.is_none()
+        && crate::session::current_project_limit().is_none()
+}
+
+/// Whether the list should read `idx_builds_project_page` or
+/// `idx_builds_pipeline_page`: one app's or pipeline's builds by date and
+/// nothing else. Another filter may match few builds, and reading in page
+/// order would then look at every build of the app to fill the page.
+fn reads_app_page_index(params: &ListBuildsQuery, order_by: &str) -> bool {
+    (params.project_id.is_some() || params.pipeline_id.is_some())
+        && order_by.starts_with("builds.created_at ")
+        && params.status.is_none()
+        && params.branch.is_none()
+        && params.workflow.is_none()
+        && params.trigger.is_none()
+        && params.actor.is_none()
+        && params.commit_sha.is_none()
+        && params.mine != Some(true)
+        && params.q.is_none()
         && crate::session::current_project_limit().is_none()
 }
 
@@ -1874,7 +1893,7 @@ pub async fn list_builds(
             &mut bind_values,
         );
     }
-    if reads_page_index(&params) {
+    if reads_page_index(&params) || reads_app_page_index(&params, &order_by) {
         conditions.push(PAGE_INDEX_CONDITION.to_string());
     }
 
@@ -4391,6 +4410,140 @@ mod tests {
                 .collect();
             let found = plan.iter().filter(|d| d.contains(index)).count();
             assert_eq!(found, searches, "{index}: {plan:?}");
+        }
+    }
+
+    /// Many builds of `p1`, whose few builds of `pl2` and few queued ones are
+    /// the oldest.
+    async fn long_history() -> sqlx::SqlitePool {
+        let pool = default_pool().await;
+        add_pipeline(&pool, "pl2", None, "{}").await;
+        sqlx::query(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 60) \
+             INSERT INTO builds (id, project_id, pipeline_id, build_number, status, trigger_type, \
+               branch, queued_at, created_at, updated_at) \
+             SELECT printf('h%02d', i), 'p1', CASE WHEN i <= 3 THEN 'pl2' ELSE 'pl1' END, 100 + i, \
+               CASE WHEN i <= 2 THEN 'queued' ELSE 'succeeded' END, 'manual', 'main', i, 1000 + i / 3, i \
+             FROM n",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool
+    }
+
+    /// The `list_builds` page with and without the page index condition, and
+    /// the plan of the first.
+    async fn app_page(
+        pool: &sqlx::SqlitePool,
+        params: &ListBuildsQuery,
+    ) -> (Vec<String>, Vec<String>, Vec<String>) {
+        let order_by =
+            build_order_clause(params.sort.as_deref(), params.direction.as_deref()).unwrap();
+        let (mut conditions, binds) = build_list_conditions(params, None).unwrap();
+        let plain = build_list_query(&where_sql(&conditions), &order_by, binds.len());
+        if reads_page_index(params) || reads_app_page_index(params, &order_by) {
+            conditions.push(PAGE_INDEX_CONDITION.to_string());
+        }
+        let page = build_list_query(&where_sql(&conditions), &order_by, binds.len());
+        let mut answers = Vec::new();
+        for (sql, column) in [
+            (page.clone(), "id"),
+            (plain, "id"),
+            (format!("EXPLAIN QUERY PLAN {page}"), "detail"),
+        ] {
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+            for bind in &binds {
+                query = query.bind(bind);
+            }
+            answers.push(
+                query
+                    .bind(params.limit.unwrap_or(20))
+                    .bind(params.offset.unwrap_or(0))
+                    .fetch_all(pool)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(|row| row.get(column))
+                    .collect::<Vec<String>>(),
+            );
+        }
+        let plan = answers.pop().unwrap();
+        let plain = answers.pop().unwrap();
+        (answers.pop().unwrap(), plain, plan)
+    }
+
+    #[tokio::test]
+    async fn an_app_or_pipeline_page_reads_its_index_and_lists_the_same_builds() {
+        let pool = long_history().await;
+        let app = ListBuildsQuery {
+            project_id: Some("p1".to_string()),
+            ..Default::default()
+        };
+        let pipeline = ListBuildsQuery {
+            pipeline_id: Some("pl1".to_string()),
+            ..Default::default()
+        };
+        let both = ListBuildsQuery {
+            project_id: Some("p1".to_string()),
+            pipeline_id: Some("pl2".to_string()),
+            ..Default::default()
+        };
+        let next = ListBuildsQuery {
+            pipeline_id: Some("pl1".to_string()),
+            created_after: Some(1005),
+            created_before: Some(1015),
+            ..Default::default()
+        };
+        for (params, index) in [
+            (&app, "idx_builds_project_page (project_id=?"),
+            (&pipeline, "idx_builds_pipeline_page (pipeline_id=?"),
+            // A pipeline has fewer builds than its app.
+            (&both, "idx_builds_pipeline_page (pipeline_id=?"),
+            (&next, "idx_builds_pipeline_page (pipeline_id=?"),
+        ] {
+            for (direction, limit, offset) in [("desc", 20, 0), ("asc", 7, 11), ("desc", 200, 0)] {
+                let params = ListBuildsQuery {
+                    direction: Some(direction.to_string()),
+                    limit: Some(limit),
+                    offset: Some(offset),
+                    ..(*params).clone()
+                };
+                let (page, plain, plan) = app_page(&pool, &params).await;
+                assert_eq!(page, plain);
+                assert!(plan.iter().any(|d| d.contains(index)), "{index}: {plan:?}");
+                assert!(!plan.iter().any(|d| d.contains("TEMP B-TREE")), "{plan:?}");
+            }
+        }
+        let (newest, ..) = app_page(&pool, &app).await;
+        assert_eq!(newest[..4], ["h60", "h59", "h58", "h57"]);
+    }
+
+    /// Reading an app in page order looks at all of it when few builds match.
+    #[tokio::test]
+    async fn another_filter_on_an_app_does_not_walk_it_in_page_order() {
+        let pool = long_history().await;
+        let app = || ListBuildsQuery {
+            project_id: Some("p1".to_string()),
+            ..Default::default()
+        };
+        let text = |value: &str| Some(value.to_string());
+        #[rustfmt::skip]
+        let filtered = [
+            ListBuildsQuery { status: text("queued"), ..app() },
+            ListBuildsQuery { branch: text("main"), ..app() },
+            ListBuildsQuery { workflow: text("release"), ..app() },
+            ListBuildsQuery { trigger: text("manual"), ..app() },
+            ListBuildsQuery { actor: text("octocat"), ..app() },
+            ListBuildsQuery { commit_sha: text("abcdef0"), ..app() },
+            ListBuildsQuery { mine: Some(true), ..app() },
+            ListBuildsQuery { q: text("main"), ..app() },
+            ListBuildsQuery { sort: text("status"), ..app() },
+        ];
+        for params in &filtered {
+            let (page, plain, plan) = app_page(&pool, params).await;
+            assert_eq!(page, plain);
+            assert!(!plan.iter().any(|d| d.contains("_page")), "{plan:?}");
         }
     }
 
