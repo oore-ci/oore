@@ -654,7 +654,7 @@ pub async fn delete_signing_identity(
         return Err(conflict(
             "identity_in_use",
             format!(
-                "Pipelines sign with this identity: {}. Pick another in their signing settings first.",
+                "Pipelines sign with this identity: {}. Replace its files instead, or delete those pipelines first.",
                 names.join(", ")
             ),
         ));
@@ -1339,60 +1339,8 @@ pub(crate) async fn pipeline_ios_bundle(
 fn missing_pipeline_identity() -> ApiFailure {
     conflict(
         "signing_identity_missing",
-        "The pipeline's signing identity is missing from the app's signing library; pick another in the pipeline's signing settings",
+        "The pipeline's signing identity is missing from the app's signing library; name one in the workflow file under `signing`",
     )
-}
-
-/// What a pipeline copies from the identity it picks.
-pub(crate) struct PickedIdentity {
-    pub id: String,
-    pub team_id: Option<String>,
-    pub export_method: Option<IosExportMethod>,
-    pub bundle_ids: Vec<String>,
-}
-
-/// Check that `identity_id` is a `kind` identity of the pipeline's app.
-pub(crate) async fn pick_for_pipeline(
-    pool: &SqlitePool,
-    pipeline_id: &str,
-    identity_id: &str,
-    kind: SigningIdentityKind,
-) -> Result<PickedIdentity, ApiFailure> {
-    let row = sqlx::query(
-        "SELECT i.id, i.kind, i.summary FROM project_signing_identities i \
-         JOIN pipelines p ON p.project_id = i.project_id \
-         WHERE p.id = ?1 AND i.id = ?2",
-    )
-    .bind(pipeline_id)
-    .bind(identity_id.trim())
-    .fetch_optional(pool)
-    .await
-    .map_err(map_store_error("Failed to load the signing identity"))?
-    .ok_or_else(|| invalid("The signing identity is not in this app's signing library"))?;
-    if parse_kind(&row.get::<String, _>("kind")) != kind {
-        return Err(invalid(format!("Pick an {} identity here", kind.as_str())));
-    }
-    let summary = parse_summary(&row.get::<String, _>("summary"));
-    Ok(PickedIdentity {
-        id: row.get("id"),
-        team_id: summary.team_id,
-        export_method: summary.export_method,
-        bundle_ids: summary.profiles.into_iter().map(|p| p.bundle_id).collect(),
-    })
-}
-
-/// The name of a library identity, for the pipeline signing responses.
-pub(crate) async fn identity_name(
-    pool: &SqlitePool,
-    identity_id: Option<&str>,
-) -> sqlx::Result<Option<String>> {
-    let Some(identity_id) = identity_id else {
-        return Ok(None);
-    };
-    sqlx::query_scalar("SELECT name FROM project_signing_identities WHERE id = ?1")
-        .bind(identity_id)
-        .fetch_optional(pool)
-        .await
 }
 
 /// Copy an iOS identity's team, export method and bundle IDs onto the

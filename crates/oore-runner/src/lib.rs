@@ -11063,9 +11063,7 @@ mod file_publish_tests {
         let message = format!("{:#}", result.unwrap_err());
         assert!(message.starts_with("publish-play failed: "), "{message}");
         assert!(
-            message.contains(
-                "targets.android.publish.play publishes with the pipeline's Google Play settings, which are off"
-            ),
+            message.contains("targets.android.publish.play names no Google Play service account"),
             "{message}"
         );
         assert_eq!(steps.len(), 1);

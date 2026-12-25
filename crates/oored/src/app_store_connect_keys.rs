@@ -104,9 +104,7 @@ fn key_in_use(pipeline_count: i64) -> ApiFailure {
     };
     conflict(
         "key_in_use",
-        format!(
-            "{pipelines} this key. Switch their iOS signing to another key before deleting it."
-        ),
+        format!("{pipelines} this key. Replace the key instead, or delete those pipelines first."),
     )
 }
 
