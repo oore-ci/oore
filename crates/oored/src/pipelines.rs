@@ -1414,6 +1414,13 @@ pub async fn delete_pipeline(
     check_permission(&state.enforcer, &auth.0.role, "pipelines", "delete").await?;
 
     let pool = &state.db;
+    require_pipeline_project_permission(
+        pool,
+        &auth.0,
+        &pipeline_id,
+        ProjectPermission::ManagePipelines,
+    )
+    .await?;
     let DeletedPipelineFiles {
         artifact_paths,
         screenshot_keys,

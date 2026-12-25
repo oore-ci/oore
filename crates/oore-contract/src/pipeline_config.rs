@@ -494,7 +494,7 @@ impl PlanPublish {
                             ..GooglePlayPublishConfig::from_file_defaults()
                         })),
                         None => Err(format!(
-                            "{} publishes with the pipeline's Google Play settings, which are off. Name the service account secret with `service_account`, or in the pipeline's Publish settings turn on Google Play's \"Upload after each build\" and set its service account secret; the file's track, rollout and draft replace the settings' own",
+                            "{} publishes with the pipeline's Google Play settings, which are off. Name the service account secret with `service_account`, or connect Google Play on the app's Stores tab and turn on \"Publish\" under Google Play in the pipeline's Setup; the file's track, rollout and draft replace the settings' own",
                             play.source
                         )),
                     },
@@ -2181,6 +2181,13 @@ impl ConfigV2 {
             );
             notices.extend(self.publish_notices());
         }
+        for (name, workflow) in self.workflows.iter() {
+            if let Some(targets) = &workflow.targets
+                && let Some(conflict) = self.host_conflict(&targets.0)
+            {
+                notices.push(format!("workflow {name} cannot run: runs_on {conflict}"));
+            }
+        }
         let declares_budgets = targets.iter().any(|target| target.budgets.is_some());
         if declares_budgets {
             notices.push(
@@ -2456,21 +2463,17 @@ impl ConfigV2 {
         if let Err(error) = normalize_runner_labels(&self.runs_on) {
             errors.push(format!("runs_on {error}"));
         } else {
-            let conflict = |targets: &OrderedMap<BuildPlatform, TargetSpec>| {
-                let platforms: Vec<_> = targets.iter().map(|(key, _)| key.clone()).collect();
-                crate::runs_on_host_conflict(&self.runs_on, &platforms, self.isolation)
-            };
-            let in_a_workflow = || {
-                self.workflows.iter().find_map(|(name, workflow)| {
-                    let conflict = conflict(&workflow.targets.as_ref()?.0)?;
-                    Some(format!("{conflict} (workflow {name})"))
-                })
-            };
-            if let Some(conflict) = conflict(&self.targets).or_else(in_a_workflow) {
+            // A workflow's own conflict stops only that workflow, see `notices`.
+            if let Some(conflict) = self.host_conflict(&self.targets) {
                 errors.push(format!("runs_on {conflict}"));
             }
         }
         errors
+    }
+
+    fn host_conflict(&self, targets: &OrderedMap<BuildPlatform, TargetSpec>) -> Option<String> {
+        let platforms: Vec<_> = targets.iter().map(|(key, _)| key.clone()).collect();
+        crate::runs_on_host_conflict(&self.runs_on, &platforms, self.isolation)
     }
 
     fn select_workflow<'a>(
@@ -4088,6 +4091,16 @@ mod tests {
     }
 
     #[test]
+    fn a_workflow_no_linux_runner_can_build_stops_only_itself() {
+        let config = parse_repository_config(&format!(
+            "{BASE}runs_on: linux\nworkflows:\n  apple:\n    targets:\n      ios:\n        build: flutter build ipa\n"
+        ))
+        .unwrap();
+        let notices = config.notices().join("\n");
+        assert!(notices.contains("workflow apple cannot run"), "{notices}");
+    }
+
+    #[test]
     fn step_references_ignore_surrounding_spaces() {
         let yaml = format!(
             "{BASE}steps:\n  - name: 'Get packages '\n    run: flutter pub get\nworkflows:\n  quick:\n    steps: [' Get packages', build]\n"
@@ -4946,7 +4959,10 @@ mod tests {
             ),
             "{play}"
         );
-        assert!(play.contains("\"Upload after each build\""), "{play}");
+        assert!(
+            play.contains("turn on \"Publish\" under Google Play"),
+            "{play}"
+        );
         let app_store = effective.app_store.unwrap_err();
         assert!(
             app_store.contains("Connect App Store Connect in the app's Stores")

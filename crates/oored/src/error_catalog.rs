@@ -704,9 +704,6 @@ mod tests {
                     if prev.is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_') {
                         continue;
                     }
-                    if prev == Some(&b':') && !text[..abs].ends_with("util::") {
-                        continue;
-                    }
                     if let Some(code) = quoted_code(&text[offset..]) {
                         codes.entry(code.to_string()).or_default().insert(status);
                     }

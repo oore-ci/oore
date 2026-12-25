@@ -19,7 +19,10 @@ pub mod build_analysis;
 pub mod build_diagnosis;
 pub mod build_failure_hint;
 pub mod build_feedback;
+pub mod build_history;
 pub mod build_insights;
+#[cfg(test)]
+mod build_list_tests;
 pub mod build_trends;
 pub mod builds;
 pub mod commit_checks;
@@ -32,6 +35,7 @@ pub mod events;
 pub mod extractors;
 pub mod firebase;
 pub mod frontend_pairing;
+mod google_tokens;
 pub mod idempotency;
 pub mod incidents;
 pub mod instance_settings;
@@ -47,6 +51,7 @@ pub mod observability;
 pub mod oidc;
 pub mod operator;
 pub mod personal;
+pub mod phased_release;
 pub mod pipeline_ios_signing;
 pub mod pipeline_publish;
 pub mod pipeline_schedules;
@@ -83,6 +88,7 @@ pub mod store_connections;
 pub mod store_readiness;
 pub mod store_sync;
 pub mod store_vitals;
+pub mod submission_schedule;
 pub mod test_results;
 pub mod testers;
 pub mod testflight_usage;
@@ -158,6 +164,8 @@ pub struct AppState {
     pub stream_tokens: logs::StreamTokenStore,
     /// Live build, runner and release events for `GET /v1/events`.
     pub events: Arc<events::EventHub>,
+    /// Recent builds in memory, for the numbers every open page asks for.
+    pub build_history: build_history::BuildHistory,
     /// Origins allowed for redirect URIs and CORS.
     pub allowed_origins: Arc<RwLock<Vec<String>>>,
     /// Effective public base URL for externally reachable callbacks/download links.
@@ -1903,6 +1911,7 @@ pub async fn build_router_with_recovery(
         storage: Arc::new(RwLock::new(storage_backend)),
         stream_tokens: logs::StreamTokenStore::new(),
         events: Arc::new(events::EventHub::new()),
+        build_history: build_history::BuildHistory::default(),
         allowed_origins: allowed_origins_state.clone(),
         public_url: public_url_state,
         runtime_update: runtime_updates::new_state(),
@@ -1942,6 +1951,7 @@ pub async fn build_router_with_recovery(
         integrations::gitlab::start_credential_health_monitor(shared_state.clone());
         app_store_publish::start_release_monitor(shared_state.clone());
         background::start_release_rollout_monitor(shared_state.clone());
+        submission_schedule::start_submission_monitor(shared_state.clone());
         store_vitals::start_store_vitals_monitor(shared_state.clone());
         version_use::start_version_use_monitor(shared_state.clone());
         store_sync::start_store_sync(shared_state.clone());
@@ -2618,6 +2628,15 @@ pub async fn build_router_with_recovery(
         .route(
             "/v1/releases/{release_id}/{action}",
             post(releases::release_action).layer(idem()),
+        )
+        .route(
+            "/v1/releases/{release_id}/submission-schedule",
+            axum::routing::put(submission_schedule::schedule_submission)
+                .delete(submission_schedule::cancel_submission),
+        )
+        .route(
+            "/v1/release-calendar",
+            get(submission_schedule::get_release_calendar),
         )
         .route("/v1/release-events", get(releases::list_release_activity))
         .route(

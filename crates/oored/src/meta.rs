@@ -32,6 +32,7 @@ const FEATURES: &[&str] = &[
     "approval_requests",
     "signing_expiry",
     "user_projects",
+    "environment_channels",
 ];
 
 /// `GET /v1/openapi.json` — the API contract this daemon serves.

@@ -79,6 +79,7 @@ pub const EXPOSURE: &[(&str, Exposure)] = &[
     ("list_release_events", Read),
     ("list_release_freezes", Read),
     ("get_release", Read),
+    ("get_release_calendar", Read),
     ("list_runners", Read),
     ("get_runner", Read),
     ("get_store_vitals", Read),

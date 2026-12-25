@@ -9116,7 +9116,7 @@
           "Environments"
         ],
         "summary": "Create environment",
-        "description": "Adds an environment at the end of the promotion path. Requires the project maintainer role. A release recorded on the environment's store and track belongs to it.",
+        "description": "Adds an environment at the end of the promotion path. Requires the project maintainer role, and the right to change notification channels to set `notification_channel_id`. A release recorded on the environment's store and track belongs to it.",
         "operationId": "create_project_environment",
         "parameters": [
           {
@@ -9279,7 +9279,7 @@
           "Environments"
         ],
         "summary": "Update environment",
-        "description": "Changes the name, track, approval rule, rollout policy or position. Requires the project maintainer role.",
+        "description": "Changes the name, track, approval rule, rollout policy, notification channel or position. Requires the project maintainer role, and the right to change notification channels to set `notification_channel_id`.",
         "operationId": "update_project_environment",
         "parameters": [
           {
@@ -12230,6 +12230,74 @@
         }
       }
     },
+    "/v1/release-calendar": {
+      "get": {
+        "tags": [
+          "Releases"
+        ],
+        "summary": "Get the release calendar",
+        "description": "Dated release work across the apps the caller can read: scheduled App Store submissions, dates Apple releases approved versions on, next Google Play rollout steps, and when versions first reached users on the App Store or Google Play production.",
+        "operationId": "get_release_calendar",
+        "parameters": [
+          {
+            "name": "from",
+            "in": "query",
+            "description": "Start, unix seconds, inclusive",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "End, unix seconds, exclusive; at most 100 days after from",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "project_id",
+            "in": "query",
+            "description": "One app only",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Calendar entries",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReleaseCalendarResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid input",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
     "/v1/release-events": {
       "get": {
         "tags": [
@@ -14322,6 +14390,160 @@
           },
           "502": {
             "description": "The store rejected the change",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/releases/{release_id}/submission-schedule": {
+      "put": {
+        "tags": [
+          "Releases"
+        ],
+        "summary": "Schedule an App Store submission",
+        "description": "Submits the version for App Review at a set time, or moves the time it has. For an App Store version that is ready to submit or was rejected. Requires the project maintainer role. At that time Oore checks again that the person who chose it may manage releases, that no freeze holds the app, and what App Store Connect shows, then submits once. When Oore was not running at the time it still submits up to an hour late; after that, or on any failure, it does not submit and sends a `release_blocked` notification. Once a time was chosen, Oore no longer submits the release automatically.",
+        "operationId": "schedule_submission",
+        "parameters": [
+          {
+            "name": "release_id",
+            "in": "path",
+            "description": "Release ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ScheduleSubmissionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The release with its schedule",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Release"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The time is in the past or over a year ahead",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The version cannot be submitted, or its submission is running",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      },
+      "delete": {
+        "tags": [
+          "Releases"
+        ],
+        "summary": "Cancel a scheduled App Store submission",
+        "description": "Requires the project maintainer role. A submission that already started cannot be canceled; pull the version from review instead.",
+        "operationId": "cancel_submission",
+        "parameters": [
+          {
+            "name": "release_id",
+            "in": "path",
+            "description": "Release ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The release without its schedule",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Release"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Nothing is scheduled, or the submission is running",
             "content": {
               "application/json": {
                 "schema": {
@@ -20563,6 +20785,17 @@
             "type": "boolean",
             "description": "Release the approved version with Apple's seven-day phased release."
           },
+          "phased_release_policy": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PhasedReleasePolicy",
+                "description": "With `phased_release`: release to everyone early when the version is\nhealthy. Omitted means never. An environment's rollout policy replaces it."
+              }
+            ]
+          },
           "preflight": {
             "$ref": "#/components/schemas/PublishPreflight",
             "description": "Checks before the upload."
@@ -24043,6 +24276,13 @@
           "name": {
             "type": "string"
           },
+          "notification_channel_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Send this environment's release and promotion events to this channel\ninstead of every matching one. It must be for every app or for this\none, and its event filter still applies: events it leaves out go to\nthe other matching channels. Choosing one takes the right to change\nnotification channels."
+          },
           "rollout_policy": {
             "oneOf": [
               {
@@ -24751,6 +24991,27 @@
               "type": "string"
             },
             "description": "User ids of project members who are developers or maintainers. At\nmost 20."
+          }
+        }
+      },
+      "EnvironmentNotificationChannel": {
+        "type": "object",
+        "description": "The notification channel an environment names.",
+        "required": [
+          "id",
+          "name",
+          "enabled"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "description": "While a channel is off, the environment's events go to the other\nmatching channels."
+          },
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
           }
         }
       },
@@ -27922,6 +28183,80 @@
           "all"
         ]
       },
+      "PhasedReleasePolicy": {
+        "type": "object",
+        "description": "When Oore completes an App Store phased release early: from `min_day` on,\nonce Apple's figures for the version being rolled out are within both\nlimits. Missing figures, or figures of another version, never count as\nhealthy. Apple reports no crash rate, so none is checked.",
+        "required": [
+          "max_hang_rate",
+          "max_launch_time_ms"
+        ],
+        "properties": {
+          "max_hang_rate": {
+            "type": "number",
+            "format": "double",
+            "description": "Highest healthy hang rate, in seconds of hang per hour of use, for the\ntypical iPhone user."
+          },
+          "max_launch_time_ms": {
+            "type": "number",
+            "format": "double",
+            "description": "Highest healthy time to first frame at launch, in milliseconds, for\nthe typical iPhone user."
+          },
+          "min_day": {
+            "type": "integer",
+            "format": "int64",
+            "description": "First day of Apple's phased release, 2 to 6, on which Oore may complete it."
+          }
+        }
+      },
+      "PhasedReleaseState": {
+        "type": "string",
+        "enum": [
+          "waiting",
+          "active",
+          "paused"
+        ]
+      },
+      "PhasedReleaseStatus": {
+        "type": "object",
+        "description": "Apple's phased release of one App Store version, as Oore last read it.",
+        "required": [
+          "state",
+          "read_at"
+        ],
+        "properties": {
+          "day": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Day of the phased release, 1 to 7. Absent before it starts."
+          },
+          "percent": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Share of users with automatic updates Apple offers the version to on\nthat day: 1, 2, 5, 10, 20, 50 or 100."
+          },
+          "policy_note": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why `policy.phased_release_policy` has not completed it early. Absent\nwithout a policy."
+          },
+          "read_at": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When Oore read it."
+          },
+          "state": {
+            "$ref": "#/components/schemas/PhasedReleaseState"
+          }
+        }
+      },
       "Pipeline": {
         "type": "object",
         "required": [
@@ -29210,6 +29545,17 @@
           "name": {
             "type": "string"
           },
+          "notification_channel": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/EnvironmentNotificationChannel",
+                "description": "The channel that gets this environment's release and promotion\nevents. Only shown to people who may see notification channels."
+              }
+            ]
+          },
           "position": {
             "type": "integer",
             "format": "int64",
@@ -30012,6 +30358,10 @@
             ],
             "format": "int64"
           },
+          "can_schedule_submission": {
+            "type": "boolean",
+            "description": "Whether the caller may schedule this version's submission for review\nnow, or move the time it has."
+          },
           "console_url": {
             "type": [
               "string",
@@ -30080,6 +30430,17 @@
               "null"
             ]
           },
+          "phased_release": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PhasedReleaseStatus",
+                "description": "Where Apple's seven-day phased release stands. Only on App Store\nreleases that are rolling out or paused in one."
+              }
+            ]
+          },
           "platform": {
             "type": "string",
             "description": "`android` or `ios`, derived from the store."
@@ -30142,6 +30503,17 @@
               "null"
             ],
             "description": "The store's own status for the release, such as App Store Connect's\n`WAITING_FOR_REVIEW` or `IN_REVIEW`, which the release state groups\ntogether. App Store releases only."
+          },
+          "submission_schedule": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SubmissionSchedule",
+                "description": "App Store: the submission for review someone scheduled, while it\nwaits, runs, or has failed."
+              }
+            ]
           },
           "testflight_usage": {
             "oneOf": [
@@ -30292,6 +30664,90 @@
           "before_upload",
           "before_production"
         ]
+      },
+      "ReleaseCalendarEntry": {
+        "type": "object",
+        "description": "One dated thing on the release calendar.",
+        "required": [
+          "kind",
+          "at",
+          "project_id",
+          "project_name",
+          "release_id",
+          "store",
+          "track",
+          "release_state"
+        ],
+        "properties": {
+          "at": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix seconds (UTC)."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/ReleaseCalendarKind"
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "project_name": {
+            "type": "string"
+          },
+          "release_id": {
+            "type": "string"
+          },
+          "release_state": {
+            "$ref": "#/components/schemas/ReleaseState"
+          },
+          "store": {
+            "$ref": "#/components/schemas/ReleaseStore"
+          },
+          "submission_status": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SubmissionScheduleStatus",
+                "description": "On `submission` entries."
+              }
+            ]
+          },
+          "track": {
+            "type": "string"
+          },
+          "version_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "ReleaseCalendarKind": {
+        "type": "string",
+        "description": "What a release calendar entry marks.",
+        "enum": [
+          "submission",
+          "store_release",
+          "rollout_step",
+          "live"
+        ]
+      },
+      "ReleaseCalendarResponse": {
+        "type": "object",
+        "required": [
+          "entries"
+        ],
+        "properties": {
+          "entries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ReleaseCalendarEntry"
+            },
+            "description": "Oldest first."
+          }
+        }
       },
       "ReleaseChangedEvent": {
         "type": "object",
@@ -30533,6 +30989,17 @@
             "type": "number",
             "format": "double",
             "description": "Hours between automatic steps."
+          },
+          "phased_release_policy": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PhasedReleasePolicy",
+                "description": "App Store only: release to everyone before Apple's seven days are over\nwhen the version is healthy. Omitted means never."
+              }
+            ]
           },
           "steps": {
             "type": "array",
@@ -32113,6 +32580,19 @@
           }
         }
       },
+      "ScheduleSubmissionRequest": {
+        "type": "object",
+        "required": [
+          "submit_at"
+        ],
+        "properties": {
+          "submit_at": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When to submit, in unix seconds (UTC). In the future, at most a year\nahead."
+          }
+        }
+      },
       "ScheduleTrigger": {
         "type": "object",
         "description": "A cron schedule that starts a build on a branch.",
@@ -33643,6 +34123,53 @@
           }
         }
       },
+      "SubmissionSchedule": {
+        "type": "object",
+        "description": "An App Store version's submission for review at a set time.",
+        "required": [
+          "id",
+          "submit_at",
+          "status"
+        ],
+        "properties": {
+          "created_by_email": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Who chose the time. The submission needs their permission when it runs."
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the submission failed."
+          },
+          "id": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/SubmissionScheduleStatus"
+          },
+          "submit_at": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When Oore submits the version, in unix seconds (UTC)."
+          }
+        }
+      },
+      "SubmissionScheduleStatus": {
+        "type": "string",
+        "description": "Where a scheduled submission for App Review stands.",
+        "enum": [
+          "scheduled",
+          "submitting",
+          "submitted",
+          "failed",
+          "canceled"
+        ]
+      },
       "SyncInstallationsRequest": {
         "type": "object",
         "properties": {
@@ -34642,6 +35169,13 @@
               "string",
               "null"
             ]
+          },
+          "notification_channel_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Replaces the notification channel; an empty string removes it. Leave\nout (or send null) to keep it. Changing it takes the right to change\nnotification channels."
           },
           "position": {
             "type": [

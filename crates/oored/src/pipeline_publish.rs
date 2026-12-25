@@ -478,6 +478,8 @@ async fn open_and_discard_edit(
     token: &str,
     package_name: &str,
 ) -> anyhow::Result<()> {
+    let lock = crate::release_store::play_edit_lock(package_name);
+    let _edit = lock.lock().await;
     let edits =
         oore_google_play::PlayEdits::insert_at(http, api_base, api_base, token, package_name)
             .await?;
@@ -564,11 +566,13 @@ pub(crate) fn apply_app_store_environment(
         config.destination = oore_contract::AppStoreDestination::AppStore;
         config.submit_for_review = environment.submit_for_review;
         config.phased_release = environment.rollout_policy.steps.len() > 1;
+        config.phased_release_policy = environment.rollout_policy.phased_release_policy.clone();
     } else {
         config.destination = oore_contract::AppStoreDestination::Testflight;
         config.testflight_groups = vec![environment.track.clone()];
         config.submit_for_review = false;
         config.phased_release = false;
+        config.phased_release_policy = None;
     }
 }
 
