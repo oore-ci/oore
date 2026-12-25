@@ -918,10 +918,10 @@ pub(crate) async fn update_environment(
 
 /// Delete an environment. Its releases stay and lose the environment.
 ///
-/// Pending promotions are rejected and audited first, and `promoting` rows
-/// that no call is working on (left by a call that never finished) are marked
-/// failed. A promotion whose store call is running right now still blocks the
-/// delete. The promotion rows then go with the environment.
+/// Its promotions go with it. The audit log says that pending ones were
+/// rejected, and that `promoting` ones no call is working on (left by a call
+/// that never finished) failed. A promotion whose store call is running right
+/// now blocks the delete.
 pub(crate) async fn delete_environment(
     pool: &SqlitePool,
     project_id: &str,
@@ -929,86 +929,50 @@ pub(crate) async fn delete_environment(
     actor: &ReleaseActor,
 ) -> Result<(), EnvironmentError> {
     let current = load_environment(pool, project_id, environment_id).await?;
+    // Writing starts here, so no promotion can be added until the row is gone.
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let open: Vec<(String, String, String)> = sqlx::query_as(
         "SELECT id, build_id, state FROM environment_promotions \
          WHERE environment_id = ?1 AND state IN ('pending', 'promoting')",
     )
     .bind(environment_id)
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await?;
-    // Hold every open promotion's lock until the row is gone, so no request,
-    // approval or store call starts on it in between.
+    // Every lock before any change, so a refused delete leaves the waiting
+    // promotions as they were.
     let mut guards = Vec::with_capacity(open.len());
-    for (id, build_id, state) in &open {
-        let lock = promotion_lock(build_id, environment_id);
-        let Ok(guard) = lock.try_lock_owned() else {
+    for (_, build_id, _) in &open {
+        let Ok(guard) = promotion_lock(build_id, environment_id).try_lock_owned() else {
             return Err(EnvironmentError::conflict(
                 "promotion_in_progress",
                 "A promotion into this environment is in progress; try again when it finishes",
             ));
         };
         guards.push(guard);
-        let still: Option<String> =
-            sqlx::query_scalar("SELECT state FROM environment_promotions WHERE id = ?1")
-                .bind(id)
-                .fetch_optional(pool)
-                .await?;
-        match still.as_deref() {
-            Some("pending") => {
-                sqlx::query(
-                    "UPDATE environment_promotions SET state = 'rejected', decided_by = ?1, \
-                     decided_at = ?2, decision_reason = ?3, updated_at = ?2 \
-                     WHERE id = ?4 AND state = 'pending'",
-                )
-                .bind(actor_id(actor))
-                .bind(now_unix())
-                .bind(ENVIRONMENT_DELETED)
-                .bind(id)
-                .execute(pool)
-                .await?;
-                audit(
-                    pool,
-                    actor,
-                    "promotion_rejected",
-                    "environment_promotion",
-                    id,
-                    serde_json::json!({
-                        "actor_email": actor_email(actor),
-                        "project_id": project_id,
-                        "build_id": build_id,
-                        "environment": current.key,
-                        "reason": ENVIRONMENT_DELETED,
-                    }),
-                )
-                .await;
-            }
-            Some("promoting") => {
-                mark_failed(pool, id, STALE_PROMOTING).await?;
-                audit(
-                    pool,
-                    actor,
-                    "promotion_failed",
-                    "environment_promotion",
-                    id,
-                    serde_json::json!({
-                        "actor_email": actor_email(actor),
-                        "project_id": project_id,
-                        "build_id": build_id,
-                        "environment": current.key,
-                        "error": STALE_PROMOTING,
-                        "previous_state": state,
-                    }),
-                )
-                .await;
-            }
-            _ => {}
-        }
     }
     sqlx::query("DELETE FROM project_environments WHERE id = ?1 AND project_id = ?2")
         .bind(environment_id)
         .bind(project_id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
+    for (id, build_id, state) in &open {
+        let mut details = serde_json::json!({
+            "actor_email": actor_email(actor),
+            "project_id": project_id,
+            "build_id": build_id,
+            "environment": current.key,
+        });
+        let action = if state == "pending" {
+            details["reason"] = ENVIRONMENT_DELETED.into();
+            "promotion_rejected"
+        } else {
+            details["error"] = STALE_PROMOTING.into();
+            details["previous_state"] = state.as_str().into();
+            "promotion_failed"
+        };
+        audit(pool, actor, action, "environment_promotion", id, details).await;
+    }
     audit(
         pool,
         actor,
@@ -1913,7 +1877,6 @@ pub async fn approve_promotion(
     Path((project_id, promotion_id)): Path<(String, String)>,
     body: Option<Json<PromotionDecisionRequest>>,
 ) -> ApiResult<EnvironmentPromotion> {
-    crate::release_freezes::ensure_not_frozen(&state.db, &project_id).await?;
     decide(state, auth, project_id, promotion_id, body, true).await
 }
 
@@ -1947,6 +1910,9 @@ async fn decide(
     approve: bool,
 ) -> ApiResult<EnvironmentPromotion> {
     let role = role_with(&state, &auth, &project_id, ProjectPermission::Read).await?;
+    if approve {
+        crate::release_freezes::ensure_not_frozen(&state.db, &project_id).await?;
+    }
     refuse_api_token(&auth.0.auth_source).map_err(EnvironmentError::into_api)?;
     let request = body.map_or_default(|Json(request)| request);
     decide_promotion(
@@ -2750,6 +2716,20 @@ mod tests {
         let production = ctx.env(&lead, "production", "production", true).await;
         ctx.upload().await;
         let stuck = ctx.stuck_promotion(&production.id).await;
+        // Another build waits for approval, and must keep waiting.
+        sqlx::raw_sql(
+            "INSERT INTO builds (id, project_id, pipeline_id, build_number, status, trigger_type, \
+               queued_at, created_at, updated_at) \
+             SELECT 'b0', project_id, pipeline_id, 999, status, trigger_type, 0, 0, 0 \
+             FROM builds WHERE id = 'b1'; \
+             INSERT INTO environment_promotions (id, project_id, build_id, environment_id, \
+               source_release_id, state, created_at, updated_at) \
+             SELECT '0-waiting', project_id, 'b0', environment_id, source_release_id, 'pending', 0, 0 \
+             FROM environment_promotions WHERE build_id = 'b1'",
+        )
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
         let lock = promotion_lock("b1", &production.id);
         let held = lock.lock().await;
         assert_matches!(
@@ -2761,6 +2741,7 @@ mod tests {
         );
         drop(held);
         assert_eq!(ctx.promotion_state(&stuck).await.0, "promoting");
+        assert_eq!(ctx.promotion_state("0-waiting").await.0, "pending");
     }
 
     #[tokio::test]

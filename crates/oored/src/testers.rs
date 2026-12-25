@@ -530,7 +530,7 @@ pub async fn open_artifact_link(
             ));
         }
         // A one-time link that someone else just used is refused below.
-        if !share.single_use || claim_single_use_token(&state.db, &share.token_hash).await {
+        if !share.single_use || claim_single_use_token(&state.db, &share.token_hash).await? {
             let detail = if share.single_use {
                 "This link works once. Install the app on a registered iPhone before you close this page."
             } else if embedded {

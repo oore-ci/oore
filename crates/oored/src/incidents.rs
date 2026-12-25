@@ -33,22 +33,15 @@ pub(crate) async fn open_incident(
     input: IncidentInput<'_>,
 ) -> anyhow::Result<String> {
     let now = now_unix();
-    let existing =
-        sqlx::query("SELECT id, status FROM operator_incidents WHERE deduplication_key = ?1")
+    let existing: Option<String> =
+        sqlx::query_scalar("SELECT status FROM operator_incidents WHERE deduplication_key = ?1")
             .bind(input.deduplication_key)
             .fetch_optional(pool)
             .await?;
-    let (incident_id, notify) = existing.as_ref().map_or_else(
-        || (Uuid::new_v4().to_string(), true),
-        |row| {
-            (
-                row.get::<String, _>("id"),
-                row.get::<String, _>("status") == "resolved",
-            )
-        },
-    );
+    let notify = existing.is_none_or(|status| status == "resolved");
 
-    sqlx::query(
+    // The stored ID, which is another request's when both report at once.
+    let incident_id: String = sqlx::query_scalar(
         "INSERT INTO operator_incidents (id, deduplication_key, status, severity, reason, \
          resource_kind, resource_id, resource_name, repair_action, repair_url, audience_resource, \
          audience_action, first_occurrence_at, latest_occurrence_at, occurrence_count, created_at, updated_at) \
@@ -57,9 +50,9 @@ pub(crate) async fn open_incident(
          reason = excluded.reason, resource_name = excluded.resource_name, repair_action = excluded.repair_action, \
          repair_url = excluded.repair_url, audience_resource = excluded.audience_resource, \
          audience_action = excluded.audience_action, latest_occurrence_at = excluded.latest_occurrence_at, \
-         occurrence_count = operator_incidents.occurrence_count + 1, resolved_at = NULL, updated_at = excluded.updated_at",
+         occurrence_count = operator_incidents.occurrence_count + 1, resolved_at = NULL, updated_at = excluded.updated_at RETURNING id",
     )
-    .bind(&incident_id)
+    .bind(Uuid::new_v4().to_string())
     .bind(input.deduplication_key)
     .bind(input.severity)
     .bind(input.reason)
@@ -71,10 +64,10 @@ pub(crate) async fn open_incident(
     .bind(input.audience_resource)
     .bind(input.audience_action)
     .bind(now)
-    .execute(pool)
+    .fetch_one(pool)
     .await?;
 
-    if existing.is_none() || notify {
+    if notify {
         let users = sqlx::query(
             "SELECT id FROM users WHERE status = 'active' AND kind = 'person' AND role IN ('owner', 'admin')",
         )

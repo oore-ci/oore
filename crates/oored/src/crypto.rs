@@ -118,11 +118,17 @@ fn write_key_file(path: &Path, key: &[u8]) -> anyhow::Result<()> {
             .with_context(|| format!("failed to create directory: {}", parent.display()))?;
     }
 
-    // Write key with restrictive permissions
-    fs::write(path, key)
+    // Private from the start, so nobody else can read it in between.
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options
+        .open(path)
+        .and_then(|mut file| std::io::Write::write_all(&mut file, key))
         .with_context(|| format!("failed to write encryption key: {}", path.display()))?;
 
-    // Set file permissions to 0o600 (owner read/write only)
+    // A file that was already there keeps its old mode until now.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

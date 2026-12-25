@@ -149,6 +149,18 @@ fn submission_item_versions(items: &Value) -> Vec<Option<String>> {
     })
 }
 
+/// Whether a review submission's items would stop Oore from submitting
+/// `version_id`: anything besides that version.
+fn has_other_items(items: &Value, version_id: Option<&str>) -> bool {
+    submission_item_versions(items)
+        .iter()
+        .any(|item| item.is_none() || item.as_deref() != version_id)
+}
+
+/// Review submissions Oore adds its version to: the open draft, or a rejected
+/// one that is submitted again.
+const OPEN_SUBMISSION_STATES: &str = "READY_FOR_REVIEW,UNRESOLVED_ISSUES";
+
 /// An App Store version as the version list shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AscListedVersion {
@@ -965,7 +977,7 @@ impl<'a> AppStoreConnect<'a> {
                 &[
                     ("filter[app]", app_id),
                     ("filter[platform]", "IOS"),
-                    ("filter[state]", "READY_FOR_REVIEW,UNRESOLVED_ISSUES"),
+                    ("filter[state]", OPEN_SUBMISSION_STATES),
                     ("limit", "1"),
                 ],
             )
@@ -1005,10 +1017,7 @@ impl<'a> AppStoreConnect<'a> {
             )
             .await?;
         let item_versions = submission_item_versions(&items);
-        if item_versions
-            .iter()
-            .any(|item| item.as_deref() != Some(version_id))
-        {
+        if has_other_items(&items, Some(version_id)) {
             if !cancel_previous {
                 return Err(AscError::refused(
                     "App Store Connect already has a draft review submission with other items; submit or remove it in App Store Connect, then Oore retries".to_string(),
@@ -1270,9 +1279,13 @@ impl<'a> AppStoreConnect<'a> {
         .collect())
     }
 
-    /// Whether an open review submission holds items other than App Store
-    /// versions, which would stop Oore's submission.
-    pub async fn open_submission_has_other_items(&self, app_id: &str) -> AscResult<bool> {
+    /// Whether an open review submission holds items other than `version_id`,
+    /// the version Oore would submit, which would stop the submission.
+    pub async fn open_submission_has_other_items(
+        &self,
+        app_id: &str,
+        version_id: Option<&str>,
+    ) -> AscResult<bool> {
         let open: ListEnvelope = self
             .get(
                 "Review submission lookup",
@@ -1280,7 +1293,7 @@ impl<'a> AppStoreConnect<'a> {
                 &[
                     ("filter[app]", app_id),
                     ("filter[platform]", "IOS"),
-                    ("filter[state]", "READY_FOR_REVIEW"),
+                    ("filter[state]", OPEN_SUBMISSION_STATES),
                     ("limit", "1"),
                 ],
             )
@@ -1294,11 +1307,13 @@ impl<'a> AppStoreConnect<'a> {
                 &format!("/v1/reviewSubmissions/{}/items", submission.id),
                 &[
                     ("fields[reviewSubmissionItems]", "appStoreVersion"),
+                    ("include", "appStoreVersion"),
+                    ("fields[appStoreVersions]", "versionString"),
                     ("limit", "50"),
                 ],
             )
             .await?;
-        Ok(submission_item_versions(&items).iter().any(Option::is_none))
+        Ok(has_other_items(&items, version_id))
     }
 
     /// The version's App Store state, preferring `appVersionState` and falling
@@ -1508,6 +1523,12 @@ mod tests {
             vec![Some("v1".to_string()), None]
         );
         assert!(submission_item_versions(&json!({"data": []})).is_empty());
+        assert!(has_other_items(&items, Some("v1")));
+        let own = json!({"data": [items["data"][0]]});
+        assert!(!has_other_items(&own, Some("v1")));
+        assert!(has_other_items(&own, Some("v2")));
+        assert!(has_other_items(&own, None));
+        assert!(!has_other_items(&json!({"data": []}), None));
         assert!(version_is_editable("PREPARE_FOR_SUBMISSION"));
         assert!(version_is_editable("DEVELOPER_REJECTED"));
         assert!(!version_is_editable("READY_FOR_SALE"));
