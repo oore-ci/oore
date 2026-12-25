@@ -281,7 +281,7 @@ fn totals(builds: &[&FinishedBuild]) -> BuildOutcomeTotals {
         }
     }
     let verdicts = totals.succeeded + totals.failed + totals.timed_out;
-    totals.success_rate = (verdicts > 0).then(|| totals.succeeded as f64 / verdicts as f64);
+    totals.success_rate = (verdicts > 0).then_some(totals.succeeded as f64 / verdicts as f64);
     totals
 }
 

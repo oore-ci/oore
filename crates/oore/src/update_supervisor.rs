@@ -2,7 +2,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io::Write;
 #[cfg(target_os = "macos")]
-use std::os::unix::ffi::OsStringExt;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -89,13 +89,11 @@ fn process_executable(pid: u32) -> anyhow::Result<PathBuf> {
         )
     };
     anyhow::ensure!(length > 0, "failed to inspect process {pid}");
-    buffer.truncate(length as usize);
-    let end = buffer
-        .iter()
-        .position(|byte| *byte == 0)
-        .unwrap_or(buffer.len());
-    buffer.truncate(end);
-    Ok(PathBuf::from(std::ffi::OsString::from_vec(buffer)))
+    let written = &buffer[..length as usize];
+    let path = written
+        .split_once(|byte| *byte == 0)
+        .map_or(written, |(path, _)| path);
+    Ok(PathBuf::from(OsStr::from_bytes(path)))
 }
 
 #[cfg(not(target_os = "macos"))]
