@@ -1589,23 +1589,25 @@ async fn workflow_binding(
             })
             .ok()
     });
-    let (signing, app_store, play, environments, review) = plan.map_or_default(|plan| {
-        let review = plan
-            .publish
-            .app_store
-            .as_ref()
-            .filter(|planned| planned.error.is_none())
-            .and_then(|planned| {
-                crate::signing_identities::AppStoreReview::from_spec(&planned.spec)
-            });
-        (
-            plan.signing,
-            plan.publish.needs_app_store_export(),
-            plan.publish.play.is_some(),
-            plan.publish.environments,
-            review,
-        )
-    });
+    let (signing, app_store, play, environments, review, compliance) =
+        plan.map_or_default(|plan| {
+            let app_store = plan
+                .publish
+                .app_store
+                .as_ref()
+                .filter(|planned| planned.error.is_none())
+                .map(|planned| &planned.spec);
+            let review = app_store.and_then(crate::signing_identities::AppStoreReview::from_spec);
+            let compliance = app_store.and_then(|spec| spec.uses_non_exempt_encryption);
+            (
+                plan.signing,
+                plan.publish.needs_app_store_export(),
+                plan.publish.play.is_some(),
+                plan.publish.environments,
+                review,
+                compliance,
+            )
+        });
     let mut binding = crate::signing_identities::resolve_workflow_binding(
         pool,
         project_id,
@@ -1618,6 +1620,7 @@ async fn workflow_binding(
     .await?;
     if !binding.publish_disabled {
         binding.app_store_review = review;
+        binding.export_compliance = compliance;
         binding.play_upload = play;
     }
     Ok(binding)

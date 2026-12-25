@@ -192,7 +192,7 @@ fn full_document() -> Value {
             "android": {
                 "build": "flutter build appbundle --release --flavor ${{ flavor }}",
                 "artifacts": ["build/**/*.aab"],
-                "publish": { "play": { "track": "internal", "rollout": 0.5, "preflight": "warn" } },
+                "publish": { "play": { "track": "internal", "rollout": 0.5, "preflight": "warn", "listing_dir": "fastlane/metadata/android", "in_app_update_priority": 3, "upload_mapping": false } },
                 "budgets": { "mode": "warn", "rules": [{ "kind": "aab", "max_bytes": 1000 }] }
             },
             "ios": {
