@@ -210,6 +210,9 @@ async fn apply_on_edit(
         }
         StoreChange::Halt => (ReleaseStatus::Halted, Some(rollout_fraction)),
         StoreChange::Complete => (ReleaseStatus::Completed, None),
+        StoreChange::CompletePhasedEarly { .. } => {
+            anyhow::bail!("Google Play has no phased release to complete")
+        }
     };
     let staged = async {
         let current = edits.get_track(track).await?;
@@ -317,6 +320,7 @@ fn play_allows(change: StoreChange, current: ReleaseStatus) -> bool {
         StoreChange::Resume { .. } => matches!(current, InProgress | Halted | Draft),
         StoreChange::Halt => matches!(current, InProgress | Halted),
         StoreChange::Complete => matches!(current, InProgress | Draft),
+        StoreChange::CompletePhasedEarly { .. } => false,
         StoreChange::Pause => current != Completed,
     }
 }

@@ -20700,6 +20700,17 @@
             "type": "boolean",
             "description": "Release the approved version with Apple's seven-day phased release."
           },
+          "phased_release_policy": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PhasedReleasePolicy",
+                "description": "With `phased_release`: release to everyone early when the version is\nhealthy. Omitted means never. An environment's rollout policy replaces it."
+              }
+            ]
+          },
           "preflight": {
             "$ref": "#/components/schemas/PublishPreflight",
             "description": "Checks before the upload."
@@ -28087,6 +28098,80 @@
           "all"
         ]
       },
+      "PhasedReleasePolicy": {
+        "type": "object",
+        "description": "When Oore completes an App Store phased release early: from `min_day` on,\nonce Apple's figures for the version being rolled out are within both\nlimits. Missing figures, or figures of another version, never count as\nhealthy. Apple reports no crash rate, so none is checked.",
+        "required": [
+          "max_hang_rate",
+          "max_launch_time_ms"
+        ],
+        "properties": {
+          "max_hang_rate": {
+            "type": "number",
+            "format": "double",
+            "description": "Highest healthy hang rate, in seconds of hang per hour of use, for the\ntypical iPhone user."
+          },
+          "max_launch_time_ms": {
+            "type": "number",
+            "format": "double",
+            "description": "Highest healthy time to first frame at launch, in milliseconds, for\nthe typical iPhone user."
+          },
+          "min_day": {
+            "type": "integer",
+            "format": "int64",
+            "description": "First day of Apple's phased release, 2 to 6, on which Oore may complete it."
+          }
+        }
+      },
+      "PhasedReleaseState": {
+        "type": "string",
+        "enum": [
+          "waiting",
+          "active",
+          "paused"
+        ]
+      },
+      "PhasedReleaseStatus": {
+        "type": "object",
+        "description": "Apple's phased release of one App Store version, as Oore last read it.",
+        "required": [
+          "state",
+          "read_at"
+        ],
+        "properties": {
+          "day": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Day of the phased release, 1 to 7. Absent before it starts."
+          },
+          "percent": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Share of users with automatic updates Apple offers the version to on\nthat day: 1, 2, 5, 10, 20, 50 or 100."
+          },
+          "policy_note": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why `policy.phased_release_policy` has not completed it early. Absent\nwithout a policy."
+          },
+          "read_at": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When Oore read it."
+          },
+          "state": {
+            "$ref": "#/components/schemas/PhasedReleaseState"
+          }
+        }
+      },
       "Pipeline": {
         "type": "object",
         "required": [
@@ -30230,6 +30315,17 @@
               "null"
             ]
           },
+          "phased_release": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PhasedReleaseStatus",
+                "description": "Where Apple's seven-day phased release stands. Only on App Store\nreleases that are rolling out or paused in one."
+              }
+            ]
+          },
           "platform": {
             "type": "string",
             "description": "`android` or `ios`, derived from the store."
@@ -30778,6 +30874,17 @@
             "type": "number",
             "format": "double",
             "description": "Hours between automatic steps."
+          },
+          "phased_release_policy": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PhasedReleasePolicy",
+                "description": "App Store only: release to everyone before Apple's seven days are over\nwhen the version is healthy. Omitted means never."
+              }
+            ]
           },
           "steps": {
             "type": "array",
