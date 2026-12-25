@@ -780,7 +780,7 @@ async fn bundle_api_certificate(
         )
     })?;
 
-    let (mut p12_bytes, mut p12_password) = {
+    let (p12_bytes, p12_password) = {
         let scratch = Arc::clone(&scratch);
         tokio::task::spawn_blocking(move || -> anyhow::Result<(Vec<u8>, String)> {
             let cert_der_path =
@@ -812,49 +812,19 @@ async fn bundle_api_certificate(
         })?
     };
 
-    let mut metadata = parse_p12_metadata(p12_bytes.clone(), p12_password.clone())
+    let metadata = parse_p12_metadata(p12_bytes.clone(), p12_password.clone())
         .await
         .map_err(log_internal_err(
             "ios_signing_error",
             "Failed to inspect generated iOS certificate metadata",
         ))?;
 
-    if let Err(err) =
-        verify_p12_keychain_import_compatibility(p12_bytes.clone(), p12_password.clone()).await
-    {
-        warn!(
-            certificate_id = %created_cert.id,
-            error = %err,
-            "generated API certificate bundle failed keychain import; re-exporting with legacy encoding"
-        );
-        let incompatible = || {
-            internal_err(
-                "ios_signing_error",
-                "Generated iOS certificate bundle is not compatible with macOS keychain import",
-            )
-        };
-        let (reexported_bytes, reexported_password) =
-            reexport_p12_legacy(p12_bytes, p12_password)
-                .await
-                .map_err(|e| {
-                    error!(certificate_id = %created_cert.id, error = %e, "failed to re-export generated API certificate bundle");
-                    incompatible()
-                })?;
-        verify_p12_keychain_import_compatibility(
-            reexported_bytes.clone(),
-            reexported_password.clone(),
-        )
+    verify_p12_keychain_import_compatibility(p12_bytes.clone(), p12_password.clone())
         .await
-        .map_err(|e| {
-            error!(certificate_id = %created_cert.id, error = %e, "re-exported generated API certificate bundle still failed keychain import");
-            incompatible()
-        })?;
-        metadata = parse_p12_metadata(reexported_bytes.clone(), reexported_password.clone())
-            .await
-            .unwrap_or(metadata);
-        p12_bytes = reexported_bytes;
-        p12_password = reexported_password;
-    }
+        .map_err(log_internal_err(
+            "ios_signing_error",
+            "Generated iOS certificate bundle is not compatible with macOS keychain import",
+        ))?;
 
     Ok(GeneratedApiCertificateBundle {
         certificate_id: created_cert.id,
@@ -1350,16 +1320,15 @@ async fn sync_ios_signing_assets(
         && let Some((p12_base64, password)) =
             stored.p12_base64.as_deref().zip(stored.password.as_deref())
     {
-        persist_reexported_ios_certificate(
+        store_p12(
             pool,
             encryption_key,
-            settings,
+            &settings.id,
+            actor_id,
+            None,
             p12_base64,
             password,
-            stored
-                .metadata
-                .as_ref()
-                .and_then(|metadata| metadata.fingerprint.as_deref()),
+            stored.metadata.as_ref(),
         )
         .await?;
     }
@@ -1385,42 +1354,6 @@ async fn sync_ios_signing_assets(
     Ok((bundle_ids.len(), warnings))
 }
 
-async fn persist_reexported_ios_certificate(
-    pool: &SqlitePool,
-    encryption_key: &[u8],
-    settings: &IosSigningSettingsRow,
-    p12_base64: &str,
-    password: &str,
-    fingerprint: Option<&str>,
-) -> Result<(), ApiFailure> {
-    let p12_encrypted = encrypt_secret(
-        p12_base64,
-        encryption_key,
-        "Failed to persist iOS certificate material",
-    )?;
-    let password_encrypted = encrypt_secret(
-        password,
-        encryption_key,
-        "Failed to persist iOS certificate material",
-    )?;
-    sqlx::query(
-        "UPDATE pipeline_ios_signing_settings
-         SET p12_encrypted = ?1, p12_password_encrypted = ?2, p12_fingerprint = ?3, updated_at = ?4
-         WHERE id = ?5",
-    )
-    .bind(p12_encrypted)
-    .bind(password_encrypted)
-    .bind(fingerprint)
-    .bind(now_unix())
-    .bind(&settings.id)
-    .execute(pool)
-    .await
-    .map_err(map_store_error(
-        "Failed to persist iOS certificate material",
-    ))?;
-    Ok(())
-}
-
 async fn store_api_certificate(
     pool: &SqlitePool,
     encryption_key: &[u8],
@@ -1428,35 +1361,51 @@ async fn store_api_certificate(
     actor_id: &str,
     certificate: &GeneratedApiCertificateBundle,
 ) -> Result<(), ApiFailure> {
-    let p12_encrypted = encrypt_secret(
+    store_p12(
+        pool,
+        encryption_key,
+        settings_id,
+        actor_id,
+        Some("ios-distribution-api.p12"),
         &certificate.p12_base64,
-        encryption_key,
-        "Failed to persist iOS certificate material",
-    )?;
-    let password_encrypted = encrypt_secret(
         &certificate.p12_password,
-        encryption_key,
-        "Failed to persist iOS certificate material",
-    )?;
+        Some(&certificate.metadata),
+    )
+    .await
+}
+
+/// Stores a certificate bundle on the pipeline. Without a `filename` or an
+/// expiry date the pipeline keeps the one it has.
+#[allow(clippy::too_many_arguments)]
+async fn store_p12(
+    pool: &SqlitePool,
+    encryption_key: &[u8],
+    settings_id: &str,
+    actor_id: &str,
+    filename: Option<&str>,
+    p12_base64: &str,
+    password: &str,
+    metadata: Option<&ParsedP12Metadata>,
+) -> Result<(), ApiFailure> {
+    let message = "Failed to persist iOS certificate material";
     sqlx::query(
         "UPDATE pipeline_ios_signing_settings
-         SET p12_filename = 'ios-distribution-api.p12',
-             p12_encrypted = ?1, p12_password_encrypted = ?2, p12_fingerprint = ?3,
-             p12_expires_at = ?4, updated_by = ?5, updated_at = ?6
-         WHERE id = ?7",
+         SET p12_filename = COALESCE(?1, p12_filename),
+             p12_encrypted = ?2, p12_password_encrypted = ?3, p12_fingerprint = ?4,
+             p12_expires_at = COALESCE(?5, p12_expires_at), updated_by = ?6, updated_at = ?7
+         WHERE id = ?8",
     )
-    .bind(p12_encrypted)
-    .bind(password_encrypted)
-    .bind(certificate.metadata.fingerprint.as_deref())
-    .bind(certificate.metadata.expires_at)
+    .bind(filename)
+    .bind(encrypt_secret(p12_base64, encryption_key, message)?)
+    .bind(encrypt_secret(password, encryption_key, message)?)
+    .bind(metadata.and_then(|metadata| metadata.fingerprint.as_deref()))
+    .bind(metadata.and_then(|metadata| metadata.expires_at))
     .bind(actor_id)
     .bind(now_unix())
     .bind(settings_id)
     .execute(pool)
     .await
-    .map_err(map_store_error(
-        "Failed to persist iOS certificate material",
-    ))?;
+    .map_err(map_store_error(message))?;
     Ok(())
 }
 
