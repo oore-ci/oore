@@ -53,7 +53,8 @@ impl ChangedBuildView {
     }
 }
 
-fn platform(value: &str) -> Result<BuildPlatform, String> {
+/// Reads a `--platform` value.
+pub fn platform(value: &str) -> Result<BuildPlatform, String> {
     [
         BuildPlatform::Android,
         BuildPlatform::Ios,

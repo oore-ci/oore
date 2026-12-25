@@ -12,7 +12,8 @@ use serde_json::Value;
 use url::Url;
 
 use crate::install_manifest::InstallService;
-use crate::{launchd_xml_escape as xml_escape, paths_refer_to_same_file};
+use crate::paths_refer_to_same_file;
+use crate::sys_util::{self, plist_arguments, xml_escape};
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(30);
@@ -76,7 +77,6 @@ enum PreparedPathKind {
 struct PreparedPathSnapshot {
     path: PathBuf,
     kind: PreparedPathKind,
-    existed: bool,
     mode: Option<u32>,
 }
 
@@ -268,7 +268,7 @@ pub(crate) fn daemon_configuration(root: &Path) -> anyhow::Result<Option<(String
 
     let document = read_plist_document(&definition)?;
     if validate_owned_definition(&root, InstallService::Daemon).is_ok() {
-        let arguments = plist_arguments(&document)?;
+        let arguments = plist_arguments(&document, "service definition")?;
         let listen = option_value(&arguments, "--listen")
             .context("managed daemon service has no listen address")?;
         let state_file = option_value(&arguments, "--state-file")
@@ -279,7 +279,7 @@ pub(crate) fn daemon_configuration(root: &Path) -> anyhow::Result<Option<(String
 
     let owner = service_owner(&root)?;
     validate_legacy_daemon_definition(&root, &owner)?;
-    let arguments = plist_arguments(&document)?;
+    let arguments = plist_arguments(&document, "service definition")?;
     let state_file = owner.home.join("Library/Application Support/oore/oore.db");
     Ok(Some((arguments[3].clone(), state_file)))
 }
@@ -426,7 +426,6 @@ pub(crate) fn remove_service(root: &Path, service: InstallService) -> anyhow::Re
     }
     if service == InstallService::Updater {
         require_privileged_access()?;
-        remove_recovery_sudoers()?;
     }
     let snapshot = capture_snapshot(&root, service)?;
     if snapshot.definition.is_some() {
@@ -457,6 +456,10 @@ pub(crate) fn remove_service(root: &Path, service: InstallService) -> anyhow::Re
                 "failed to remove {}",
                 legacy.path.display()
             );
+        }
+        // Last, so a failed removal puts back a service that can still restart.
+        if service == InstallService::Updater {
+            remove_recovery_sudoers()?;
         }
         Ok(())
     })();
@@ -707,14 +710,7 @@ pub(crate) fn service_is_owned(root: &Path, service: InstallService) -> anyhow::
     require_macos()?;
     let root = validate_install_root(root)?;
     let definition = service.definition();
-    let definition_exists = match fs::symlink_metadata(&definition) {
-        Ok(_) => true,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-        Err(error) => {
-            return Err(error)
-                .with_context(|| format!("failed to inspect {}", definition.display()));
-        }
-    };
+    let definition_exists = sys_util::symlink_metadata_opt(&definition)?.is_some();
     let job = launchd_job_state(service)?;
     let owner = service_owner(&root)?;
     if service == InstallService::Daemon {
@@ -902,20 +898,14 @@ fn display_paths(paths: &[PathBuf]) -> String {
 }
 
 fn capture_snapshot(root: &Path, service: InstallService) -> anyhow::Result<ServiceSnapshot> {
-    let definition = match fs::symlink_metadata(service.definition()) {
-        Ok(metadata) => {
-            let contents = read_system_definition_bytes(&service.definition())?;
-            Some(DefinitionSnapshot {
-                contents,
+    let definition = sys_util::symlink_metadata_opt(&service.definition())?
+        .map(|metadata| {
+            anyhow::Ok(DefinitionSnapshot {
+                contents: read_system_definition_bytes(&service.definition())?,
                 mode: metadata.permissions().mode() & 0o777,
             })
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => {
-            return Err(error)
-                .with_context(|| format!("failed to preserve {}", service.definition().display()));
-        }
-    };
+        })
+        .transpose()?;
     let was_loaded = matches!(launchd_job_state(service)?, LaunchdJobState::Loaded { .. });
     let legacy_web = if service == InstallService::Web {
         let owner = service_owner(root)?;
@@ -1010,7 +1000,12 @@ fn restore_snapshot(service: InstallService, snapshot: &ServiceSnapshot) -> anyh
     }
     if failures.is_empty()
         && snapshot.was_loaded
-        && let Err(error) = start_service(service).and_then(|()| wait_for_service_running(service))
+        && let Err(error) = if service == InstallService::Updater {
+            // It only runs while an update is queued.
+            load_system_definition(service.label(), &service.definition())
+        } else {
+            start_service(service).and_then(|()| wait_for_service_running(service))
+        }
     {
         failures.push(format!("failed to restart the previous service: {error:#}"));
     }
@@ -1165,7 +1160,7 @@ fn validate_legacy_plist_base(
         policy.context
     );
 
-    let arguments = plist_arguments(&document)?;
+    let arguments = plist_arguments(&document, "service definition")?;
     Ok((document, arguments))
 }
 
@@ -1382,13 +1377,7 @@ fn reject_legacy_user_daemon(owner: &ServiceOwner) -> anyhow::Result<()> {
         .home
         .join("Library/LaunchAgents")
         .join(format!("{}.plist", InstallService::Daemon.label()));
-    let definition_exists = match fs::symlink_metadata(&path) {
-        Ok(_) => true,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-        Err(error) => {
-            return Err(error).with_context(|| format!("failed to inspect {}", path.display()));
-        }
-    };
+    let definition_exists = sys_util::symlink_metadata_opt(&path)?.is_some();
     let loaded = matches!(
         user_launchd_job_state(owner.uid, InstallService::Daemon)?,
         LaunchdJobState::Loaded { .. }
@@ -1428,13 +1417,7 @@ fn capture_legacy_web_snapshot(
     let parent = path
         .parent()
         .context("legacy web definition has no parent directory")?;
-    let parent_metadata = match fs::symlink_metadata(parent) {
-        Ok(metadata) => Some(metadata),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => {
-            return Err(error).with_context(|| format!("failed to inspect {}", parent.display()));
-        }
-    };
+    let parent_metadata = sys_util::symlink_metadata_opt(parent)?;
     let job = user_launchd_job_state(owner.uid, InstallService::Web)?;
     let metadata = match fs::symlink_metadata(&path) {
         Ok(metadata) => metadata,
@@ -1607,7 +1590,7 @@ fn validate_owned_definition(root: &Path, service: InstallService) -> anyhow::Re
     let metadata = fs::symlink_metadata(&path)
         .with_context(|| format!("failed to inspect {}", path.display()))?;
     anyhow::ensure!(
-        metadata.file_type().is_file() && !metadata.file_type().is_symlink(),
+        metadata.file_type().is_file(),
         "service definition is not a regular file: {}",
         path.display()
     );
@@ -1662,16 +1645,11 @@ fn validate_owned_document(
         document.get("Label").and_then(Value::as_str) == Some(service.label()),
         "service definition has an unexpected label"
     );
-    match service {
-        InstallService::Runner => anyhow::ensure!(
-            document.get("UserName").is_none(),
-            "runner service must enter the managed account session through its wrapper"
-        ),
-        InstallService::Daemon | InstallService::Updater | InstallService::Web => anyhow::ensure!(
-            document.get("UserName").and_then(Value::as_str) == Some(owner.name.as_str()),
-            "service definition runs as an unexpected account"
-        ),
-    }
+    anyhow::ensure!(
+        service == InstallService::Runner
+            || document.get("UserName").and_then(Value::as_str) == Some(owner.name.as_str()),
+        "service definition runs as an unexpected account"
+    );
     anyhow::ensure!(
         document.get("WorkingDirectory").and_then(Value::as_str)
             == Some(root.to_string_lossy().as_ref()),
@@ -1753,18 +1731,7 @@ fn validate_definition_arguments(
     owner: &ServiceOwner,
     document: &Value,
 ) -> anyhow::Result<()> {
-    let arguments = document
-        .get("ProgramArguments")
-        .and_then(Value::as_array)
-        .context("service definition has no ProgramArguments")?
-        .iter()
-        .map(|value| {
-            value
-                .as_str()
-                .map(str::to_string)
-                .context("service ProgramArguments must contain only strings")
-        })
-        .collect::<anyhow::Result<Vec<_>>>()?;
+    let arguments = plist_arguments(document, "service definition")?;
     match service {
         InstallService::Daemon => {
             let expected = expected_executable(root, service);
@@ -1960,7 +1927,6 @@ fn verify_private_user_file(path: &Path, uid: u32) -> anyhow::Result<()> {
         .with_context(|| format!("failed to inspect {}", path.display()))?;
     anyhow::ensure!(
         metadata.file_type().is_file()
-            && !metadata.file_type().is_symlink()
             && metadata.uid() == uid
             && metadata.permissions().mode() & 0o777 == 0o600,
         "protected file has unsafe ownership or permissions: {}",
@@ -1989,7 +1955,7 @@ async fn verify_daemon_endpoint(
     root: &Path,
     document: &Value,
 ) -> anyhow::Result<()> {
-    let arguments = plist_arguments(document)?;
+    let arguments = plist_arguments(document, "service definition")?;
     let listen =
         option_value(&arguments, "--listen").context("daemon service has no listen address")?;
     let base = local_daemon_service_url(listen)?;
@@ -2018,7 +1984,7 @@ async fn verify_web_endpoint(
     root: &Path,
     document: &Value,
 ) -> anyhow::Result<()> {
-    let arguments = plist_arguments(document)?;
+    let arguments = plist_arguments(document, "service definition")?;
     let listen =
         option_value(&arguments, "--listen").context("web service has no listen address")?;
     let base = local_service_url(listen)?;
@@ -2040,7 +2006,7 @@ async fn verify_web_endpoint(
 
 fn verify_runner_endpoint(root: &Path, document: &Value, pid: Option<u32>) -> anyhow::Result<()> {
     let service_pid = pid.context("managed runner has no process id")?;
-    let arguments = plist_arguments(document)?;
+    let arguments = plist_arguments(document, "service definition")?;
     let config_path =
         option_value(&arguments, "--config").context("runner service has no config path")?;
     let config: oore_runner::RunnerConfig = serde_json::from_slice(
@@ -2076,21 +2042,6 @@ fn verify_runner_endpoint(root: &Path, document: &Value, pid: Option<u32>) -> an
         Duration::from_secs(oore_runner::RUNNER_SERVICE_ACK_MAX_AGE_SECS),
     )
     .map(|_| ())
-}
-
-fn plist_arguments(document: &Value) -> anyhow::Result<Vec<String>> {
-    document
-        .get("ProgramArguments")
-        .and_then(Value::as_array)
-        .context("service definition has no ProgramArguments")?
-        .iter()
-        .map(|value| {
-            value
-                .as_str()
-                .map(str::to_string)
-                .context("service argument is not a string")
-        })
-        .collect()
 }
 
 fn option_value<'a>(arguments: &'a [String], option: &str) -> Option<&'a str> {
@@ -2198,7 +2149,6 @@ fn publish_system_definition(
         .with_context(|| format!("failed to inspect {}", target.display()))?;
     anyhow::ensure!(
         metadata.file_type().is_file()
-            && !metadata.file_type().is_symlink()
             && metadata.uid() == 0
             && metadata.gid() == 0
             && metadata.permissions().mode() & 0o777 == mode,
@@ -2281,7 +2231,10 @@ fn load_system_definition(label: &str, target: &Path) -> anyhow::Result<()> {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    anyhow::bail!("{label} did not reload after rollback")
+    anyhow::bail!(
+        "launchd did not list {label} within {} seconds of loading it",
+        COMMAND_TIMEOUT.as_secs()
+    )
 }
 
 fn stop_service(service: InstallService) -> anyhow::Result<()> {
@@ -2482,18 +2435,11 @@ fn wait_for_user_service_running(uid: u32, service: InstallService) -> anyhow::R
 }
 
 fn launchd_job_state(service: InstallService) -> anyhow::Result<LaunchdJobState> {
-    launchd_job_state_in_domain("system", service)
+    launchd_job_state_for_label("system", service.label())
 }
 
 fn user_launchd_job_state(uid: u32, service: InstallService) -> anyhow::Result<LaunchdJobState> {
-    launchd_job_state_in_domain(&format!("gui/{uid}"), service)
-}
-
-fn launchd_job_state_in_domain(
-    domain: &str,
-    service: InstallService,
-) -> anyhow::Result<LaunchdJobState> {
-    launchd_job_state_for_label(domain, service.label())
+    launchd_job_state_for_label(&format!("gui/{uid}"), service.label())
 }
 
 fn launchd_job_state_for_label(domain: &str, label: &str) -> anyhow::Result<LaunchdJobState> {
@@ -2540,11 +2486,8 @@ fn read_plist_document(path: &Path) -> anyhow::Result<Value> {
     let mut command = Command::new("/usr/bin/plutil");
     command.args(["-convert", "json", "-o", "-"]).arg(path);
     let direct = command_output(command, "reading the launchd service definition")?;
-    let output = if direct.status.success() {
+    let output = if direct.status.success() || fs::File::open(path).is_ok() {
         direct
-    } else if OpenOptions::new().read(true).open(path).is_ok() {
-        ensure_command_success(&direct, "reading the launchd service definition")?;
-        unreachable!("a failed plist read cannot pass success validation")
     } else {
         privileged_output(
             "/usr/bin/plutil",
@@ -2634,7 +2577,7 @@ fn validate_install_root(root: &Path) -> anyhow::Result<PathBuf> {
     let metadata = fs::symlink_metadata(root)
         .with_context(|| format!("failed to inspect install root {}", root.display()))?;
     anyhow::ensure!(
-        metadata.file_type().is_dir() && !metadata.file_type().is_symlink(),
+        metadata.file_type().is_dir(),
         "install root is not a regular directory: {}",
         root.display()
     );
@@ -2674,9 +2617,7 @@ fn service_owner(root: &Path) -> anyhow::Result<ServiceOwner> {
     let home_metadata = fs::symlink_metadata(&home)
         .with_context(|| format!("failed to inspect service account home {}", home.display()))?;
     anyhow::ensure!(
-        home_metadata.file_type().is_dir()
-            && !home_metadata.file_type().is_symlink()
-            && home_metadata.uid() == uid,
+        home_metadata.file_type().is_dir() && home_metadata.uid() == uid,
         "service account home has an unexpected owner or type"
     );
     Ok(ServiceOwner { uid, name, home })
@@ -2688,7 +2629,6 @@ fn validate_installed_executable(root: &Path, uid: u32, name: &str) -> anyhow::R
         .with_context(|| format!("failed to inspect installed executable {}", path.display()))?;
     anyhow::ensure!(
         metadata.file_type().is_file()
-            && !metadata.file_type().is_symlink()
             && metadata.uid() == uid
             && metadata.permissions().mode() & 0o111 != 0
             && metadata.permissions().mode() & 0o022 == 0,
@@ -2737,7 +2677,7 @@ impl ServicePathSnapshot {
             match fs::symlink_metadata(&snapshot.path) {
                 Ok(metadata) => {
                     anyhow::ensure!(
-                        snapshot.existed
+                        snapshot.mode.is_some()
                             && metadata.uid() == uid
                             && metadata.permissions().mode() & 0o777 == snapshot.mode.unwrap_or(0)
                             && prepared_path_kind(&metadata) == Some(snapshot.kind),
@@ -2747,7 +2687,7 @@ impl ServicePathSnapshot {
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                     anyhow::ensure!(
-                        !snapshot.existed,
+                        snapshot.mode.is_none(),
                         "service path disappeared before activation: {}",
                         snapshot.path.display()
                     );
@@ -2766,7 +2706,7 @@ impl ServicePathSnapshot {
         let mut failures = Vec::new();
         let mut preserved = Vec::new();
 
-        for snapshot in self.paths.iter().filter(|snapshot| snapshot.existed) {
+        for snapshot in self.paths.iter().filter(|snapshot| snapshot.mode.is_some()) {
             let result = fs::symlink_metadata(&snapshot.path)
                 .with_context(|| format!("failed to inspect {}", snapshot.path.display()))
                 .and_then(|metadata| {
@@ -2795,7 +2735,7 @@ impl ServicePathSnapshot {
         for snapshot in self
             .paths
             .iter()
-            .filter(|snapshot| !snapshot.existed && snapshot.kind == PreparedPathKind::File)
+            .filter(|snapshot| snapshot.mode.is_none() && snapshot.kind == PreparedPathKind::File)
         {
             let result = match fs::symlink_metadata(&snapshot.path) {
                 Ok(metadata) => {
@@ -2822,7 +2762,9 @@ impl ServicePathSnapshot {
         let mut created_directories = self
             .paths
             .iter()
-            .filter(|snapshot| !snapshot.existed && snapshot.kind == PreparedPathKind::Directory)
+            .filter(|snapshot| {
+                snapshot.mode.is_none() && snapshot.kind == PreparedPathKind::Directory
+            })
             .collect::<Vec<_>>();
         created_directories
             .sort_by_key(|snapshot| std::cmp::Reverse(snapshot.path.components().count()));
@@ -2879,31 +2821,30 @@ fn capture_prepared_path(
     if snapshots.iter().any(|snapshot| snapshot.path == path) {
         return Ok(());
     }
-    let (existed, mode) = match fs::symlink_metadata(path) {
+    let mode = match fs::symlink_metadata(path) {
         Ok(metadata) => {
             anyhow::ensure!(
                 prepared_path_kind(&metadata) == Some(kind),
                 "service path has an unexpected type: {}",
                 path.display()
             );
-            (true, Some(metadata.permissions().mode() & 0o777))
+            Some(metadata.permissions().mode() & 0o777)
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (false, None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(error.into()),
     };
     snapshots.push(PreparedPathSnapshot {
         path: path.to_path_buf(),
         kind,
-        existed,
         mode,
     });
     Ok(())
 }
 
 fn prepared_path_kind(metadata: &fs::Metadata) -> Option<PreparedPathKind> {
-    if metadata.file_type().is_dir() && !metadata.file_type().is_symlink() {
+    if metadata.file_type().is_dir() {
         Some(PreparedPathKind::Directory)
-    } else if metadata.file_type().is_file() && !metadata.file_type().is_symlink() {
+    } else if metadata.file_type().is_file() {
         Some(PreparedPathKind::File)
     } else {
         None
@@ -2920,9 +2861,7 @@ fn validate_user_directory_preflight(
         match fs::symlink_metadata(current) {
             Ok(metadata) => {
                 anyhow::ensure!(
-                    metadata.file_type().is_dir()
-                        && !metadata.file_type().is_symlink()
-                        && metadata.uid() == uid,
+                    metadata.file_type().is_dir() && metadata.uid() == uid,
                     "directory has an unexpected owner or type: {}",
                     current.display()
                 );
@@ -2962,9 +2901,7 @@ fn validate_log_path_preflight(
     let path = service_log_path(root, service);
     match fs::symlink_metadata(&path) {
         Ok(metadata) => anyhow::ensure!(
-            metadata.file_type().is_file()
-                && !metadata.file_type().is_symlink()
-                && metadata.uid() == uid,
+            metadata.file_type().is_file() && metadata.uid() == uid,
             "service log has an unexpected owner or type: {}",
             path.display()
         ),
@@ -2983,9 +2920,7 @@ fn ensure_user_directory(path: &Path, uid: u32, secure_existing: bool) -> anyhow
     let metadata = fs::symlink_metadata(path)
         .with_context(|| format!("failed to inspect directory {}", path.display()))?;
     anyhow::ensure!(
-        metadata.file_type().is_dir()
-            && !metadata.file_type().is_symlink()
-            && metadata.uid() == uid,
+        metadata.file_type().is_dir() && metadata.uid() == uid,
         "directory has an unexpected owner or type: {}",
         path.display()
     );

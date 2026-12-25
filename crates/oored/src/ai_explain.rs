@@ -8,9 +8,6 @@
 //! With `auto_explain` on, the background task explains failures as they
 //! happen, within an hourly cap. Every call counts against a daily limit.
 
-use crate::util::ApiFailure;
-use crate::util::SqliteRowExt;
-use crate::util::{bad_request, conflict, forbidden, not_found};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -36,9 +33,10 @@ use crate::extractors::AuthUser;
 use crate::logs::{load_step_log_rows, require_build_log_read, require_build_permission};
 use crate::project_rbac::ProjectPermission;
 use crate::rbac::check_permission;
-use crate::util::{api_err, map_store_error as store_error, now_unix};
-
-use crate::util::ApiResult;
+use crate::util::{
+    ApiFailure, ApiResult, SqliteRowExt, api_err, bad_request, conflict, forbidden,
+    map_store_error as store_error, not_found, now_unix,
+};
 
 pub const DEFAULT_MODEL: &str = "claude-opus-5-5";
 const ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com";
@@ -110,8 +108,6 @@ Write for a mobile developer who wants to fix it in the next few minutes:
 - relevant_lines: up to five lines from <log> or <earlier_errors> that show the cause, each copied exactly as shown.
 
 Never suggest piping a downloaded script into a shell, turning off signing, code or certificate checks, or printing or sharing secrets and keys.";
-
-// ── Settings ────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone)]
 struct StoredSettings {
@@ -192,8 +188,9 @@ async fn load_settings(pool: &SqlitePool) -> anyhow::Result<StoredSettings> {
     Ok(StoredSettings {
         enabled: row.flag("enabled"),
         auto_explain: row.flag("auto_explain"),
-        provider: AiProvider::parse(&provider)
-            .ok_or_else(|| anyhow::anyhow!("unknown AI provider {provider:?} in ai_settings"))?,
+        provider: provider
+            .parse()
+            .map_err(|_| anyhow::anyhow!("unknown AI provider {provider:?} in ai_settings"))?,
         model: row.get("model"),
         base_url: row.get("base_url"),
         api_key_encrypted: row.get("api_key_encrypted"),
@@ -344,6 +341,7 @@ pub async fn update_ai_settings(
         }
         settings.model = model.to_string();
     }
+    let stored_key = settings.api_key_encrypted.clone();
     let mut base_url_changed = false;
     if let Some(base_url) = req.base_url.as_deref() {
         let base_url = normalize_base_url(base_url)?;
@@ -423,7 +421,7 @@ pub async fn update_ai_settings(
         "provider": settings.provider.as_str(),
         "model": settings.model,
         "auto_explain": settings.auto_explain,
-        "api_key_changed": req.api_key.is_some(),
+        "api_key_changed": settings.api_key_encrypted != stored_key,
     })
     .to_string();
     crate::store::audit_event(
@@ -486,8 +484,6 @@ pub async fn test_ai_settings(
         },
     }))
 }
-
-// ── Provider calls ──────────────────────────────────────────────────────────
 
 #[derive(Debug)]
 struct ProviderError {
@@ -581,10 +577,17 @@ impl Provider {
         schema: Option<&Value>,
         timeout: Duration,
     ) -> Result<Reply, ProviderError> {
-        match self.kind {
+        let reply = match self.kind {
             AiProvider::Anthropic => self.anthropic(system, user, schema, timeout).await,
             AiProvider::OpenaiCompatible => self.openai(system, user, schema, timeout).await,
+        }?;
+        if reply.text.trim().is_empty() {
+            return Err(ProviderError::new(
+                "ai_provider_error",
+                "The answer had no text. Check that the address is an AI provider's.",
+            ));
         }
+        Ok(reply)
     }
 
     async fn anthropic(
@@ -729,10 +732,20 @@ async fn send(request: reqwest::RequestBuilder) -> Result<Value, ProviderError> 
         }
     })?;
     let status = response.status();
-    let body: Value = response.json().await.unwrap_or(Value::Null);
+    let body = response.json::<Value>().await;
     if status.is_success() {
-        return Ok(body);
+        return body.map_err(|e| {
+            if e.is_timeout() {
+                ProviderError::new("ai_timeout", "The provider did not answer in time")
+            } else {
+                ProviderError::new(
+                    "ai_provider_error",
+                    "The answer could not be read as JSON. Check that the address is an AI provider's.",
+                )
+            }
+        });
     }
+    let body = body.unwrap_or(Value::Null);
     let detail = body["error"]["message"]
         .as_str()
         .or_else(|| body["error"].as_str())
@@ -774,8 +787,6 @@ async fn record_call(
         error!(error = %e, "failed to record an AI call");
     }
 }
-
-// ── What the model is told ──────────────────────────────────────────────────
 
 fn explanation_schema() -> Value {
     json!({
@@ -849,14 +860,6 @@ fn lines_in_log(quoted: Vec<String>, log: &[String]) -> Vec<String> {
     found
 }
 
-fn shortened(text: &str) -> String {
-    let text = text.trim_end();
-    if text.chars().count() <= MAX_LINE_CHARS {
-        return text.to_string();
-    }
-    text.chars().take(MAX_LINE_CHARS).collect::<String>() + "…"
-}
-
 fn looks_like_error(line: &str) -> bool {
     let lower = line.to_ascii_lowercase();
     [
@@ -913,7 +916,10 @@ async fn earlier_errors(
         if previous.is_some_and(|p| index != p + 1) {
             out.push("…".to_string());
         }
-        out.push(shortened(lines[index]));
+        out.push(crate::util::shortened(
+            lines[index].trim_end(),
+            MAX_LINE_CHARS,
+        ));
         previous = Some(index);
     }
     Ok(out)
@@ -1020,8 +1026,6 @@ fn prompt(context: &BuildContext, diagnosis: &BuildDiagnosis, earlier: &[String]
     out
 }
 
-// ── Explanations ────────────────────────────────────────────────────────────
-
 fn parse_enum<T: DeserializeOwned>(raw: Option<String>) -> Option<T> {
     raw.and_then(|raw| serde_json::from_value(Value::String(raw)).ok())
 }
@@ -1057,15 +1061,22 @@ async fn load_explanation(
                 .get::<Option<String>, _>("error_message")
                 .unwrap_or_default(),
         });
+    // A row keeps its last answer while a new one is written, and when that
+    // fails.
+    let answered = row.get::<Option<String>, _>("summary").is_some();
     // A pending row nobody finished was lost, say to a restart.
     if status == ExplanationStatus::Pending && requested_at < now_unix() - PENDING_STALE_SECS {
-        status = ExplanationStatus::Failed;
+        status = if answered {
+            ExplanationStatus::Ready
+        } else {
+            ExplanationStatus::Failed
+        };
         error = Some(ExplanationError {
             code: "ai_timeout".into(),
             message: "The explanation was not finished. Try again.".into(),
         });
     }
-    Ok(Some(BuildExplanation {
+    let explanation = BuildExplanation {
         build_id: build_id.to_string(),
         status,
         summary: row.get("summary"),
@@ -1075,13 +1086,26 @@ async fn load_explanation(
         confidence: parse_enum(row.get("confidence")),
         relevant_lines: serde_json::from_str(&row.get::<String, _>("relevant_lines"))
             .unwrap_or_default(),
-        provider: AiProvider::parse(&row.get::<String, _>("provider")).unwrap_or_default(),
+        provider: row.get::<String, _>("provider").parse().unwrap_or_default(),
         model: row.get("model"),
         requested_by: row.get("requested_by"),
         requested_at,
         finished_at: row.get("finished_at"),
         error,
-    }))
+    };
+    if status == ExplanationStatus::Pending {
+        return Ok(Some(BuildExplanation {
+            summary: None,
+            cause: None,
+            fix_steps: Vec::new(),
+            category: None,
+            confidence: None,
+            relevant_lines: Vec::new(),
+            finished_at: None,
+            ..explanation
+        }));
+    }
+    Ok(Some(explanation))
 }
 
 enum StartError {
@@ -1206,11 +1230,9 @@ async fn start(
     let claimed = sqlx::query(
         "INSERT INTO build_explanations (build_id, status, provider, model, requested_by, \
            requested_at) VALUES (?1, 'pending', ?2, ?3, ?4, ?5) \
-         ON CONFLICT(build_id) DO UPDATE SET status = 'pending', provider = excluded.provider, \
-           model = excluded.model, summary = NULL, cause = NULL, fix_steps = '[]', \
-           category = NULL, confidence = NULL, relevant_lines = '[]', error_code = NULL, \
+         ON CONFLICT(build_id) DO UPDATE SET status = 'pending', error_code = NULL, \
            error_message = NULL, requested_by = excluded.requested_by, \
-           requested_at = excluded.requested_at, finished_at = NULL \
+           requested_at = excluded.requested_at \
          WHERE build_explanations.status != 'pending' OR build_explanations.requested_at < ?6",
     )
     .bind(build_id)
@@ -1286,7 +1308,7 @@ async fn run(pool: &SqlitePool, encryption_key: &[u8], job: Job) -> Result<(), P
             sqlx::query(
                 "UPDATE build_explanations SET status = 'ready', model = ?2, summary = ?3, \
                  cause = ?4, fix_steps = ?5, category = ?6, confidence = ?7, \
-                 relevant_lines = ?8, finished_at = ?9 WHERE build_id = ?1",
+                 relevant_lines = ?8, finished_at = ?9, provider = ?10 WHERE build_id = ?1",
             )
             .bind(&job.build_id)
             .bind(&reply.model)
@@ -1297,19 +1319,28 @@ async fn run(pool: &SqlitePool, encryption_key: &[u8], job: Job) -> Result<(), P
             .bind(enum_str(answer.confidence))
             .bind(serde_json::to_string(&relevant).unwrap_or_else(|_| "[]".into()))
             .bind(now)
+            .bind(job.settings.provider.as_str())
             .execute(pool)
             .await
         }
         Err(e) => {
             warn!(build_id = %job.build_id, code = e.code, detail = %e.detail, "AI explanation failed");
+            // An earlier answer stays, with the error beside it.
             sqlx::query(
-                "UPDATE build_explanations SET status = 'failed', error_code = ?2, \
-                 error_message = ?3, finished_at = ?4 WHERE build_id = ?1",
+                "UPDATE build_explanations SET \
+                 status = CASE WHEN summary IS NULL THEN 'failed' ELSE 'ready' END, \
+                 error_code = ?2, error_message = ?3, \
+                 provider = CASE WHEN summary IS NULL THEN ?5 ELSE provider END, \
+                 model = CASE WHEN summary IS NULL THEN ?6 ELSE model END, \
+                 finished_at = CASE WHEN summary IS NULL THEN ?4 ELSE finished_at END \
+                 WHERE build_id = ?1",
             )
             .bind(&job.build_id)
             .bind(e.code)
             .bind(e.public_message())
             .bind(now)
+            .bind(job.settings.provider.as_str())
+            .bind(&job.settings.model)
             .execute(pool)
             .await
         }
@@ -1398,8 +1429,6 @@ pub async fn explain_build(
         }
     }
 }
-
-// ── Explaining failures as they happen ──────────────────────────────────────
 
 /// Unix time until which the background task waits after a provider error.
 static AUTO_PAUSED_UNTIL: AtomicI64 = AtomicI64::new(0);
@@ -1679,6 +1708,62 @@ mod tests {
         let error = explanation.error.unwrap();
         assert_eq!(error.code, "ai_auth_failed");
         assert!(!error.message.contains("overloaded"));
+    }
+
+    #[tokio::test]
+    async fn a_failed_refresh_keeps_the_answer() {
+        let pool = pool().await;
+        failed_build(&pool, "b1", 100, 0).await;
+        let (base_url, _) = fake_anthropic(200, answer()).await;
+        configure(&pool, &base_url, None).await;
+        let first = explain_now(&pool, "b1", false).await;
+        sqlx::raw_sql("UPDATE build_explanations SET finished_at = 1")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let (broken, _) = fake_anthropic(401, answer()).await;
+        sqlx::query("UPDATE ai_settings SET base_url = ?1")
+            .bind(broken)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let Ok(Started::New(job)) = start(&pool, "b1", Some("u1"), true, "manual").await else {
+            panic!("start failed");
+        };
+        let pending = load_explanation(&pool, "b1").await.unwrap().unwrap();
+        assert_eq!(pending.status, ExplanationStatus::Pending);
+        assert_eq!(pending.summary, None);
+        assert!(run(&pool, &KEY, job).await.is_err());
+
+        let after = load_explanation(&pool, "b1").await.unwrap().unwrap();
+        assert_eq!(after.status, ExplanationStatus::Ready);
+        assert_eq!(after.summary, first.summary);
+        assert_eq!(after.finished_at, Some(1));
+        assert_eq!(after.error.unwrap().code, "ai_auth_failed");
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_is_not_from_a_provider_is_an_error() {
+        let app = Router::new()
+            .route("/html/v1/messages", post(|| async { "<html></html>" }))
+            .route("/json/v1/messages", post(|| async { Json(json!({})) }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let pool = pool().await;
+        configure(&pool, "", None).await;
+        for path in ["html", "json"] {
+            let mut settings = load_settings(&pool).await.unwrap();
+            settings.base_url = Some(format!("http://{addr}/{path}"));
+            let error = Provider::from_settings(&settings, &KEY)
+                .unwrap()
+                .complete("s", "u", None, TEST_TIMEOUT)
+                .await
+                .err()
+                .expect("an error");
+            assert_eq!(error.code, "ai_provider_error");
+        }
     }
 
     #[tokio::test]

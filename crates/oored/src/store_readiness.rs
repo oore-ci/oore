@@ -7,8 +7,7 @@
 //! remembered per app here until a later submission goes through, so the
 //! next build's check shows them before the upload.
 
-use crate::util::ApiResult;
-use crate::util::forbidden;
+use std::cmp::Reverse;
 use std::sync::Arc;
 
 use axum::Json;
@@ -23,14 +22,14 @@ use sqlx::SqlitePool;
 use tracing::warn;
 
 use crate::AppState;
-use crate::app_store_connect::AppStoreConnect;
+use crate::app_store_connect::{AppStoreConnect, AscApi};
 use crate::app_store_publish;
 use crate::extractors::AuthUser;
 use crate::pipeline_publish;
 use crate::project_rbac::{ProjectPermission, require_pipeline_project_permission};
 use crate::releases::console_url;
 use crate::runners::{RunnerAuth, require_active_job_signing_grant};
-use crate::util::{map_store_error, now_unix};
+use crate::util::{ApiResult, map_store_error, now_unix};
 
 /// A stable code and a short title for a store's refusal message.
 pub(crate) fn classify_refusal(message: &str) -> (&'static str, &'static str) {
@@ -70,7 +69,6 @@ pub(crate) fn classify_refusal(message: &str) -> (&'static str, &'static str) {
 pub(crate) async fn remember_refusal(
     pool: &SqlitePool,
     project_id: &str,
-    store: &str,
     app_identifier: &str,
     message: &str,
     console_url: Option<&str>,
@@ -81,14 +79,13 @@ pub(crate) async fn remember_refusal(
     sqlx::query(
         "INSERT INTO store_readiness_memory
             (project_id, store, app_identifier, code, title, detail, console_url, recorded_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         VALUES (?1, 'app_store', ?2, ?3, ?4, ?5, ?6, ?7)
          ON CONFLICT (project_id, store, app_identifier, code) DO UPDATE SET
             title = excluded.title, detail = excluded.detail,
             console_url = COALESCE(excluded.console_url, store_readiness_memory.console_url),
             recorded_at = excluded.recorded_at",
     )
     .bind(project_id)
-    .bind(store)
     .bind(app_identifier)
     .bind(code)
     .bind(title)
@@ -104,15 +101,13 @@ pub(crate) async fn remember_refusal(
 pub(crate) async fn forget_refusals(
     pool: &SqlitePool,
     project_id: &str,
-    store: &str,
     app_identifier: &str,
 ) -> sqlx::Result<()> {
     sqlx::query(
         "DELETE FROM store_readiness_memory
-         WHERE project_id = ?1 AND store = ?2 AND app_identifier = ?3",
+         WHERE project_id = ?1 AND store = 'app_store' AND app_identifier = ?2",
     )
     .bind(project_id)
-    .bind(store)
     .bind(app_identifier)
     .execute(pool)
     .await?;
@@ -151,7 +146,6 @@ pub(crate) async fn resolve_preflight(
 
 #[derive(sqlx::FromRow)]
 struct MemoryRow {
-    store: String,
     code: String,
     title: String,
     detail: Option<String>,
@@ -160,7 +154,7 @@ struct MemoryRow {
 
 async fn remembered(pool: &SqlitePool, pipeline_id: &str) -> sqlx::Result<Vec<StoreReadinessItem>> {
     let rows: Vec<MemoryRow> = sqlx::query_as(
-        "SELECT m.store, m.code, m.title, m.detail, m.console_url
+        "SELECT m.code, m.title, m.detail, m.console_url
          FROM store_readiness_memory m
          JOIN pipelines p ON p.project_id = m.project_id
          WHERE p.id = ?1
@@ -177,11 +171,7 @@ async fn remembered(pool: &SqlitePool, pipeline_id: &str) -> sqlx::Result<Vec<St
     Ok(rows
         .into_iter()
         .map(|row| StoreReadinessItem {
-            store: if row.store == "app_store" {
-                ReleaseStore::AppStore
-            } else {
-                ReleaseStore::GooglePlay
-            },
+            store: ReleaseStore::AppStore,
             code: row.code,
             level: ReadinessLevel::Block,
             title: row.title,
@@ -310,7 +300,8 @@ async fn app_store_connect_items(
         }
     }
     if submission.submit_for_review {
-        if let Ok(Some(version)) = asc.find_editable_version(&app_id).await {
+        let editable = asc.find_editable_version(&app_id).await;
+        if let Ok(Some(version)) = &editable {
             match asc.review_detail_gaps(&version.id).await {
                 Ok(gaps) if !gaps.is_empty() => items.push(item(
                     "review_details",
@@ -323,7 +314,17 @@ async fn app_store_connect_items(
                 Err(error) => warn!(%error, pipeline_id, "review details check failed"),
             }
         }
-        match asc.open_submission_has_other_items(&app_id).await {
+        let open_submission = match &editable {
+            Ok(version) => {
+                asc.open_submission_has_other_items(
+                    &app_id,
+                    version.as_ref().map(|version| version.id.as_str()),
+                )
+                .await
+            }
+            Err(error) => Err(error.clone()),
+        };
+        match open_submission {
             Ok(true) => items.push(item(
                 "open_submission",
                 if submission.cancel_previous_submission {
@@ -360,11 +361,7 @@ pub(crate) async fn pipeline_readiness_items(
         items.retain(|item| !(item.store == live.store && item.code == live.code));
         items.push(live);
     }
-    items.sort_by_key(|item| match item.level {
-        ReadinessLevel::Block => 0,
-        ReadinessLevel::Warn => 1,
-        ReadinessLevel::Ok => 2,
-    });
+    items.sort_by_key(|item| Reverse(item.level));
     Ok(items)
 }
 
@@ -378,11 +375,7 @@ pub(crate) async fn promotion_readiness_items(
     version: &str,
     submit_for_review: bool,
 ) -> sqlx::Result<Vec<StoreReadinessItem>> {
-    let mut items: Vec<StoreReadinessItem> = remembered(&state.db, pipeline_id)
-        .await?
-        .into_iter()
-        .filter(|item| item.store == ReleaseStore::AppStore)
-        .collect();
+    let mut items = remembered(&state.db, pipeline_id).await?;
     let cancel_previous_submission = app_store_publish::load_config(&state.db, pipeline_id)
         .await
         .ok()
@@ -402,11 +395,7 @@ pub(crate) async fn promotion_readiness_items(
         items.retain(|item| item.code != live.code);
         items.push(live);
     }
-    items.sort_by_key(|item| match item.level {
-        ReadinessLevel::Block => 0,
-        ReadinessLevel::Warn => 1,
-        ReadinessLevel::Ok => 2,
-    });
+    items.sort_by_key(|item| Reverse(item.level));
     Ok(items)
 }
 
@@ -416,15 +405,8 @@ pub async fn get_pipeline_publish_readiness(
     auth: AuthUser,
     Path(pipeline_id): Path<String>,
 ) -> ApiResult<StoreReadinessResponse> {
-    require_pipeline_project_permission(
-        &state.db,
-        &auth.0.user_id,
-        &auth.0.role,
-        &auth.0.auth_source,
-        &pipeline_id,
-        ProjectPermission::Read,
-    )
-    .await?;
+    require_pipeline_project_permission(&state.db, &auth.0, &pipeline_id, ProjectPermission::Read)
+        .await?;
     let items = pipeline_readiness_items(&state, &pipeline_id)
         .await
         .map_err(map_store_error("Failed to check store readiness"))?;
@@ -522,12 +504,7 @@ pub async fn check_job_app_store_preflight(
     headers: HeaderMap,
     Json(request): Json<RunnerAppStorePreflightRequest>,
 ) -> ApiResult<RunnerAppStorePreflightResponse> {
-    if runner_auth.runner_id != runner_id {
-        return Err(forbidden(
-            "runner_mismatch",
-            "Runner token does not match the requested runner ID",
-        ));
-    }
+    runner_auth.require(&runner_id)?;
     let pipeline_id =
         require_active_job_signing_grant(&state.db, &job_id, &runner_id, &headers).await?;
     Ok(Json(

@@ -2488,6 +2488,7 @@ dependencies = [
 name = "oore-contract"
 version = "0.1.54"
 dependencies = [
+ "chrono",
  "hex",
  "schemars 1.2.1",
  "serde",

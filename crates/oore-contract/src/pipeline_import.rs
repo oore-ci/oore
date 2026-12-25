@@ -19,7 +19,7 @@ use crate::pipeline_config::{
 };
 use crate::pipeline_export::{
     FormSettings, OnSpec, default_artifacts, export_form_settings, map_triggers, on_of,
-    platform_inputs,
+    platform_inputs, play_spec, unique_trimmed,
 };
 use crate::pipeline_migrate::Behaviour;
 use crate::{
@@ -111,11 +111,40 @@ pub fn import_form_settings(yaml: &str, context: ImportContext<'_>) -> Result<Fo
 
     let plan = config.plan(None, None)?;
     let mut notes = Vec::new();
+    if !plan.signing.is_empty() {
+        unsupported.push(
+            "signing: the form cannot name signing identities; the pipeline's signing settings decide"
+                .to_string(),
+        );
+    }
+    if !plan.size_budgets.is_empty() {
+        unsupported.push("budgets: the form has no size limits per target".to_string());
+    }
+    if plan.release_notes.is_some() {
+        unsupported.push("release_notes: the form cannot say where release notes live".to_string());
+    }
+    if plan.publish.app_store.is_some() {
+        unsupported.push(
+            "publish.app_store: set the App Store Connect upload up in the pipeline's Publish settings"
+                .to_string(),
+        );
+    }
+    if !plan.publish.environments.is_empty() {
+        unsupported.push(
+            "publish.environment: the form cannot upload to an environment of the app".to_string(),
+        );
+    }
     let play_upload = context.google_play.filter(|play| play.enabled);
     let app_store = context.app_store.filter(|store| store.enabled);
 
     // Steps around the builds.
     for step in &plan.steps {
+        if step.device.is_some() {
+            unsupported.push(format!(
+                "steps: '{}' runs on a simulator or emulator (device), which the form cannot hold",
+                step.name
+            ));
+        }
         if step.test_report.is_some() {
             unsupported.push(format!(
                 "steps: '{}' reports test results (reports.tests), which the form cannot hold",
@@ -259,6 +288,9 @@ pub fn import_form_settings(yaml: &str, context: ImportContext<'_>) -> Result<Fo
             (None, _) => unsupported.push(
                 "publish.play: turn on Google Play upload in the pipeline's Publish settings; the form cannot".to_string(),
             ),
+            (Some(settings), _) if !same_play_upload(&spec, settings) => unsupported.push(
+                "publish.play: the file's service_account or preflight differs from the pipeline's Google Play settings; change them in the Publish settings".to_string(),
+            ),
             (Some(_), Some(expected)) if !same_play(&spec, &expected) => unsupported.push(format!(
                 "publish.play: the pipeline's Google Play settings upload to {}; change the track, rollout or draft in the Publish settings",
                 describe_play(&expected)
@@ -290,7 +322,6 @@ pub fn import_form_settings(yaml: &str, context: ImportContext<'_>) -> Result<Fo
         testflight = Some(spec);
     }
 
-    // Triggers.
     let file_on = match config.triggers(None) {
         Some(spec) => {
             if matches!(spec.pull_request, Some(BranchTrigger::Branches(_))) {
@@ -474,20 +505,9 @@ fn keep_base<T>(file: T, base: Option<T>, same: impl Fn(&T, &T) -> bool) -> T {
 /// The form's artifact list: the base's when it collects the same patterns
 /// (an empty list collects the defaults), else the file's.
 fn import_artifacts(plan: &PipelinePlan, base: Option<&PipelineExecutionConfig>) -> Vec<String> {
-    let mut patterns: Vec<String> = Vec::new();
-    for pattern in &plan.artifact_patterns {
-        let pattern = pattern.trim().to_string();
-        if !patterns.contains(&pattern) {
-            patterns.push(pattern);
-        }
-    }
+    let patterns = unique_trimmed(&plan.artifact_patterns);
     if let Some(base) = base {
-        let mut listed: Vec<String> = Vec::new();
-        for pattern in trimmed(&base.artifact_patterns) {
-            if !listed.contains(&pattern) {
-                listed.push(pattern);
-            }
-        }
+        let listed = unique_trimmed(&trimmed(&base.artifact_patterns));
         if listed == patterns
             || (listed.is_empty() && patterns == default_artifacts(&plan.platforms))
         {
@@ -568,17 +588,7 @@ fn expected_play(
     let play = play?;
     platforms
         .contains(&BuildPlatform::Android)
-        .then(|| PlayPublishSpec {
-            track: play.track.trim().to_string(),
-            rollout: Some(
-                play.rollout_percent
-                    .filter(|percent| *percent < 100.0)
-                    .map_or(1.0, |percent| (percent * 10_000.0).round() / 1_000_000.0),
-            ),
-            service_account: None,
-            draft: Some(play.draft),
-            preflight: None,
-        })
+        .then(|| play_spec(play))
 }
 
 /// A field the file leaves out is left to the Publish settings, so it
@@ -589,6 +599,16 @@ fn same_play(file: &PlayPublishSpec, settings: &PlayPublishSpec) -> bool {
             .rollout
             .is_none_or(|rollout| Some(rollout) == settings.rollout)
         && file.draft.is_none_or(|draft| Some(draft) == settings.draft)
+}
+
+/// The parts of `publish.play` the export leaves out.
+fn same_play_upload(file: &PlayPublishSpec, settings: &GooglePlayPublishConfig) -> bool {
+    file.service_account
+        .as_deref()
+        .is_none_or(|name| name == settings.service_account_secret.trim())
+        && file
+            .preflight
+            .is_none_or(|preflight| preflight == settings.preflight)
 }
 
 fn describe_play(spec: &PlayPublishSpec) -> String {
@@ -853,6 +873,14 @@ mod tests {
             (
                 format!("{TARGET}  - name: Script\n    run: |\n      echo one\n      echo two\n"),
                 "runs several lines",
+            ),
+            (
+                format!("{TARGET}signing:\n  android: upload-key\n"),
+                "signing: the form",
+            ),
+            (
+                format!("{TARGET}release_notes:\n  changelog: CHANGELOG.md\n"),
+                "release_notes: the form",
             ),
             (
                 "version: 2\ntargets:\n  android:\n    build: flutter build apk --release\n".to_string(),

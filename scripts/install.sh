@@ -1100,6 +1100,12 @@ configure_path() {
     cp -p "$SHELL_RC" "$ACTIVE_STAGED_FILE"
   else
     chmod 0600 "$ACTIVE_STAGED_FILE"
+    if [[ "${SHELL_RC##*/}" == .bash_profile ]]; then
+      # Bash reads only the first of these files, so keep the others working.
+      printf '%s\n' \
+        'if [ -r ~/.bash_login ]; then . ~/.bash_login; elif [ -r ~/.profile ]; then . ~/.profile; fi' \
+        >> "$ACTIVE_STAGED_FILE"
+    fi
   fi
   printf '\n%s\n%s\n%s\n' \
     "$PATH_BLOCK_START" "$PATH_EXPORT_LINE" "$PATH_BLOCK_END" >> "$ACTIVE_STAGED_FILE"

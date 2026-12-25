@@ -66,12 +66,7 @@ type Running = HashMap<Id, (Option<Value>, AbortHandle)>;
 
 pub(crate) async fn handle(args: McpArgs) -> anyhow::Result<()> {
     let api = Api::connect(&args.connection)?;
-    let mut endpoint = url::Url::parse(&api.daemon_url).context("invalid daemon URL")?;
-    endpoint
-        .path_segments_mut()
-        .map_err(|()| anyhow::anyhow!("invalid daemon URL"))?
-        .pop_if_empty()
-        .push("mcp");
+    let endpoint = url::Url::parse(&api.url_with(&["mcp"])?)?;
     let bridge = Arc::new(Bridge {
         api,
         endpoint,
