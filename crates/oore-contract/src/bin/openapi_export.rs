@@ -279,8 +279,8 @@ macro_rules! scoped_secret_ops {
             tag = "Secrets", method = delete, name = $delete_fn, path = concat!($base, "/{name}"),
             summary = [$delete_summary], desc = [],
             clauses = [
-                params = [$(p($parent_param, $parent_desc),)? p("name", "Secret name"), q("force", Option<bool>, "Delete even when Google Play publishing uses the secret")],
-                res = [(200, OkResponse, "Secret deleted"), e403, err(404, "Secret not found"), err(409, "A pipeline uses the secret as its Google Play service account")],
+                params = [$(p($parent_param, $parent_desc),)? p("name", "Secret name"), q("force", Option<bool>, "Delete even when Google Play or Firebase uses the secret")],
+                res = [(200, OkResponse, "Secret deleted"), e403, err(404, "Secret not found"), err(409, "Google Play or Firebase uses the secret as its service account")],
             ]
         );
     };
@@ -827,8 +827,8 @@ define_api! {
                 params = [project_id, p("identity_id", "Identity ID")],
                 body = UpdateSigningIdentityRequest,
                 res = [(200, SigningIdentityResponse, "Identity saved"), e404];
-            delete delete_signing_identity "/v1/projects/{project_id}/signing-identities/{identity_id}" => "Delete a signing identity" | "Refused while a pipeline's workflow settings pick it.",
-                params = [project_id, p("identity_id", "Identity ID")],
+            delete delete_signing_identity "/v1/projects/{project_id}/signing-identities/{identity_id}" => "Delete a signing identity" | "Refused while a pipeline or its workflow settings pick it, unless `force` is set. Then signing is turned off in those pipelines.",
+                params = [project_id, p("identity_id", "Identity ID"), q("force", Option<bool>, "Delete it even when pipelines sign with it")],
                 res = [(200, OkResponse, "Deleted"), err(409, "In use")];
         }
         tag "Project Members" {
@@ -982,20 +982,25 @@ define_api! {
                 res = [(200, ProjectVersionUseResponse, "Use of each version"), e404_app];
         }
         tag "Store Credentials" {
-            get list_app_store_connect_keys "/v1/app-store-connect-keys" => "List shared App Store Connect keys" | "Returns key names, IDs and how many pipelines use each. Private keys are never returned. Requires pipeline read access.",
+            get list_app_store_connect_keys "/v1/app-store-connect-keys" => "List shared App Store Connect keys" | "Returns names and IDs of the keys every app can use, and how many pipelines use each. Keys that belong to one app are in the app's credentials. Private keys are never returned. Requires pipeline read access.",
                 res = [(200, ListAppStoreConnectKeysResponse, "Shared keys"), e403];
-            post create_app_store_connect_key "/v1/app-store-connect-keys" => "Create shared App Store Connect key" | "Stores the `.p8` private key encrypted. Requires instance settings write access.",
+            post create_app_store_connect_key "/v1/app-store-connect-keys" => "Create App Store Connect key" | "Stores the `.p8` private key encrypted. With `project_id` the key belongs to that app and requires the manage pipelines project permission. Without it every app can use the key, which requires instance settings write access.",
                 body = CreateAppStoreConnectKeyRequest,
                 res = [(201, AppStoreConnectKeyResponse, "Key created"), err(400, "Invalid name, ID or private key"), e403, err(409, "A key with this name already exists")];
-            put update_app_store_connect_key "/v1/app-store-connect-keys/{id}" => "Update shared App Store Connect key" | "Renames or replaces the key. Pipelines using it pick up the change on their next build. Requires instance settings write access.",
-                params = [p("id", "Shared key ID")],
+            put update_app_store_connect_key "/v1/app-store-connect-keys/{id}" => "Update App Store Connect key" | "Renames or replaces the key. Pipelines using it pick up the change on their next build. Requires instance settings write access, or for an app's own key the manage pipelines project permission.",
+                params = [p("id", "Key ID")],
                 body = UpdateAppStoreConnectKeyRequest,
                 res = [(200, AppStoreConnectKeyResponse, "Key updated"), err(400, "Invalid name, ID or private key"), e403, err(404, "Key not found"), err(409, "A key with this name already exists")];
-            delete delete_app_store_connect_key "/v1/app-store-connect-keys/{id}" => "Delete shared App Store Connect key" | "Refused while any pipeline uses the key. Requires instance settings write access.",
-                params = [p("id", "Shared key ID")],
-                res = [(200, OkResponse, "Key deleted"), e403, err(404, "Key not found"), err(409, "Pipelines still use this key")];
+            delete delete_app_store_connect_key "/v1/app-store-connect-keys/{id}" => "Delete App Store Connect key" | "Refused while an app or a pipeline uses the key, unless `force` is set. Then those apps are disconnected from App Store Connect, and pipelines that sign with the key stop signing. Requires instance settings write access, or for an app's own key the manage pipelines project permission.",
+                params = [p("id", "Key ID"), q("force", Option<bool>, "Delete it even when apps or pipelines use it")],
+                res = [(200, OkResponse, "Key deleted"), e403, err(404, "Key not found"), err(409, "Apps or pipelines still use this key")];
         }
         tag "Secrets" {
+            get list_instance_credentials "/v1/credentials" => "List the organization's credentials" | "Returns the secrets and App Store Connect keys that every app can use, with the apps and pipelines that use each. Values are never returned. Requires instance settings read access.",
+                res = [(200, ListCredentialsResponse, "Credentials"), e403];
+            get list_project_credentials "/v1/projects/{project_id}/credentials" => "List an app's credentials" | "Returns the secrets, App Store Connect keys and signing identities of the app and its pipelines, and the organization's credentials the app can use, with what uses each in this app. Values are never returned. Requires the manage pipelines project permission.",
+                params = [app_id],
+                res = [(200, ListCredentialsResponse, "Credentials"), e403, e404_app];
             get get_job_secrets "/v1/runners/{runner_id}/jobs/{job_id}/secrets" => "Get job-scoped secrets" | "Returns resolved instance, project and pipeline secrets (narrowest scope\nwins) only to the assigned runner while the job is active. Both the runner\nbearer token and job-scoped signing grant are required.",
                 params = [runner_id, job_id, signing_token],
                 res = [(200, RunnerJobSecretsResponse, "Resolved secrets"), runner_auth, e404_build, e409_job, err(500, "Secrets could not be loaded")];

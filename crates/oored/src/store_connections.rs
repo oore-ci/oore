@@ -600,12 +600,11 @@ pub async fn test_project_google_play_connection(
     Ok(Json(response))
 }
 
-async fn require_key(state: &AppState, key_id: &str) -> Result<(), ApiFailure> {
-    let exists = crate::app_store_connect_keys::load_summary(&state.db, key_id)
+async fn require_key(state: &AppState, project_id: &str, key_id: &str) -> Result<(), ApiFailure> {
+    let usable = crate::app_store_connect_keys::usable_in_project(&state.db, key_id, project_id)
         .await
-        .map_err(|e| store_error("Failed to load the App Store Connect key", e))?
-        .is_some();
-    if exists {
+        .map_err(|e| store_error("Failed to load the App Store Connect key", e))?;
+    if usable {
         Ok(())
     } else {
         Err(bad_request(
@@ -653,7 +652,7 @@ pub async fn update_project_app_store_connection(
     )
     .await?;
     let (key_id, bundle_id) = normalize_app_store_request(&request)?;
-    require_key(&state, &key_id).await?;
+    require_key(&state, &project_id, &key_id).await?;
     save_connection(
         &state.db,
         &project_id,
@@ -727,6 +726,7 @@ pub async fn test_project_app_store_connection(
     )
     .await?;
     let (key_id, bundle_id) = normalize_app_store_request(&request)?;
+    require_key(&state, &project_id, &key_id).await?;
     let credentials =
         crate::app_store_connect_keys::load_credentials(&state.db, &state.encryption_key, &key_id)
             .await

@@ -2273,11 +2273,16 @@ async fn save_ios_signing(
         if requested.is_empty() {
             cur.shared_api_key_id = None;
         } else {
-            let exists = app_store_connect_keys::load_summary(pool, requested)
+            let project_id: String =
+                sqlx::query_scalar("SELECT project_id FROM pipelines WHERE id = ?1")
+                    .bind(pipeline_id)
+                    .fetch_one(pool)
+                    .await
+                    .map_err(map_store_error("Failed to save iOS signing settings"))?;
+            let usable = app_store_connect_keys::usable_in_project(pool, requested, &project_id)
                 .await
-                .map_err(map_store_error("Failed to save iOS signing settings"))?
-                .is_some();
-            if !exists {
+                .map_err(map_store_error("Failed to save iOS signing settings"))?;
+            if !usable {
                 return Err(bad_request(
                     "invalid_api_key",
                     "The selected shared App Store Connect key no longer exists",
