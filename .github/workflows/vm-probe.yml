@@ -1,0 +1,16 @@
+name: Mac VM probe (temporary)
+on:
+  push:
+    branches: [claude/project-thread-jxitka]
+permissions: {}
+jobs:
+  look:
+    runs-on: oore-mac
+    timeout-minutes: 3
+    steps:
+      - run: |
+          export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"
+          sw_vers; sysctl kern.hv_support hw.memsize; df -h "$HOME" /Volumes/Vault | cat
+          command -v tart brew sshpass || true
+          tart --version && tart list || true
+          echo "TART_HOME=${TART_HOME:-}"
