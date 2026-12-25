@@ -19,6 +19,7 @@ use sqlx::Row;
 use crate::AppState;
 use crate::app_icon::RepositoryFile;
 use crate::extractors::AuthUser;
+use crate::integrations::gitlab::with_gitlab_auth;
 use crate::project_rbac::ProjectPermission;
 use crate::util::{
     ApiFailure, ApiResult, api_err, bad_gateway, bad_request, conflict, internal_err,
@@ -271,12 +272,7 @@ async fn gitlab_request(
     token: &str,
     url: url::Url,
 ) -> Result<reqwest::Response, ApiFailure> {
-    let request = client.get(url).header("User-Agent", "oore-ci");
-    let request = if source.auth_mode == "oauth_app" {
-        request.header("Authorization", format!("Bearer {token}"))
-    } else {
-        request.header("PRIVATE-TOKEN", token)
-    };
+    let request = with_gitlab_auth(client.get(url), &source.auth_mode, token);
     request.send().await.map_err(log_bad_gateway(
         "source_api_error",
         "Failed to communicate with GitLab",

@@ -20,14 +20,17 @@ use tracing::{error, info, warn};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use super::{error_page, require_remote_mode, row_to_installation, validate_redirect_origin};
+use super::{
+    callback_state_hash, current_integration_writer, error_page, open_token, require_remote_mode,
+    row_to_installation, seal_token, validate_redirect_origin,
+};
 use crate::AppState;
 use crate::crypto;
 use crate::extractors::AuthUser;
 use crate::incidents::{self, IncidentInput};
 use crate::rbac::check_permission;
 use crate::runners::RunnerAuth;
-use crate::token::{generate_token, hash_token};
+use crate::token::generate_token;
 use crate::util::{
     ApiFailure, ApiResult, bad_gateway, bad_request, conflict, forbidden, internal_err,
     log_bad_gateway, log_internal_err, map_store_error, not_found, now_unix,
@@ -109,30 +112,6 @@ async fn consume_pending_oauth_state(token: &str) -> Option<PendingGitLabState> 
     pending.remove(&callback_state_hash(token))
 }
 
-fn callback_state_hash(token: &str) -> String {
-    hash_token(urlencoding::decode(token).as_deref().unwrap_or(token))
-}
-
-async fn current_integration_writer(
-    state: &AppState,
-    pool: &sqlx::SqlitePool,
-    user_id: &str,
-) -> bool {
-    let role: Option<String> =
-        sqlx::query_scalar("SELECT role FROM users WHERE id = ?1 AND status = 'active'")
-            .bind(user_id)
-            .fetch_optional(pool)
-            .await
-            .ok()
-            .flatten();
-    match role {
-        Some(role) => check_permission(&state.enforcer, &role, "integrations", "write")
-            .await
-            .is_ok(),
-        None => false,
-    }
-}
-
 fn avatar_content_type(declared: Option<&str>, body: &[u8]) -> Option<&'static str> {
     match declared.map(str::trim) {
         Some("image/png") => Some("image/png"),
@@ -174,7 +153,7 @@ fn gitlab_http_client() -> Result<&'static reqwest::Client, ApiFailure> {
     ))
 }
 
-fn with_gitlab_auth(
+pub(crate) fn with_gitlab_auth(
     request: reqwest::RequestBuilder,
     auth_mode: &str,
     token: &str,
@@ -2089,23 +2068,6 @@ struct GitLabOAuthState {
     created_at: i64,
 }
 
-fn seal_gitlab_state(state: &GitLabOAuthState, key: &[u8]) -> Result<String, anyhow::Error> {
-    let json = serde_json::to_string(state)?;
-    let encrypted = crypto::encrypt(&json, key)?;
-    Ok(urlencoding::encode(&encrypted).into_owned())
-}
-
-fn open_gitlab_state(token: &str, key: &[u8]) -> Result<GitLabOAuthState, String> {
-    let decoded = urlencoding::decode(token).map_err(|e| format!("url decode: {e}"))?;
-    let json = crypto::decrypt(&decoded, key).map_err(|e| format!("decrypt: {e}"))?;
-    let state: GitLabOAuthState = serde_json::from_str(&json).map_err(|e| format!("parse: {e}"))?;
-
-    if now_unix() - state.created_at > STATE_MAX_AGE_SECS {
-        return Err("state token expired".into());
-    }
-    Ok(state)
-}
-
 /// `POST /v1/integrations/gitlab/authorize` — generate GitLab OAuth authorize URL.
 ///
 /// The user calls this after `gitlab_start` with `oauth_app` mode. Builds the
@@ -2179,9 +2141,10 @@ pub async fn gitlab_authorize(
         callback_url: callback_url.clone(),
         created_at: now_unix(),
     };
-    let state_token = seal_gitlab_state(&oauth_state, &state.encryption_key).map_err(
-        log_internal_err("encryption_error", "Failed to create state token"),
-    )?;
+    let state_token = seal_token(&oauth_state, &state.encryption_key).map_err(log_internal_err(
+        "encryption_error",
+        "Failed to create state token",
+    ))?;
     register_pending_oauth_state(&state_token, &req.integration_id, &auth.0.user_id).await;
 
     let authorize_url = format!(
@@ -2246,7 +2209,13 @@ pub async fn gitlab_callback(
     };
 
     let expired_msg = "The authorization link has expired. Please go back and start again.";
-    let oauth_state = match open_gitlab_state(&state_token, &state.encryption_key) {
+    let oauth_state: GitLabOAuthState = match open_token(
+        &state_token,
+        &state.encryption_key,
+        STATE_MAX_AGE_SECS,
+        |state: &GitLabOAuthState| state.created_at,
+        "state token expired",
+    ) {
         Ok(s) => s,
         Err(e) => {
             warn!(error = %e, "invalid GitLab callback state token");
@@ -2259,7 +2228,10 @@ pub async fn gitlab_callback(
         warn!("replayed or unissued GitLab callback state token");
         return err_html("Invalid or expired link", expired_msg);
     };
-    if !current_integration_writer(&state, &state.db, &pending_state.user_id).await {
+    if current_integration_writer(&state, &state.db, &pending_state.user_id)
+        .await
+        .is_none()
+    {
         warn!(user_id = %pending_state.user_id, "GitLab callback initiator is no longer authorized");
         return err_html(
             "Authorization expired",
