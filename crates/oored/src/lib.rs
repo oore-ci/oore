@@ -32,6 +32,7 @@ pub mod events;
 pub mod extractors;
 pub mod firebase;
 pub mod frontend_pairing;
+mod google_tokens;
 pub mod idempotency;
 pub mod incidents;
 pub mod instance_settings;
