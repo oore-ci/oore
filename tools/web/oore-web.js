@@ -77,8 +77,7 @@ const CLIENT_CONTROLLED_IDENTITY_HEADERS = [
   'remote-user',
 ]
 
-const parsedString = (v) =>
-  Object.prototype.toString.call(v) === '[object String]' ? String(v) : null
+const parsedString = (v) => (typeof v === 'string' ? v : null)
 const parsedBoolean = (v) => (v === true || v === false ? v : null)
 
 const printHelp = () =>
@@ -210,7 +209,7 @@ function parseListenAddress(raw) {
   return { hostname, port }
 }
 
-export function parseListen(raw, protectedTransport = false) {
+function parseListen(raw, protectedTransport = false) {
   const listen = parseListenAddress(raw)
   if (!isLiteralLoopback(listen.hostname) && !protectedTransport) {
     throw new Error(
@@ -220,7 +219,7 @@ export function parseListen(raw, protectedTransport = false) {
   return listen
 }
 
-export function parseBackendUrl(raw, protectedTransport = false) {
+function parseBackendUrl(raw, protectedTransport = false) {
   const url = new URL(raw)
   if (!['http:', 'https:'].includes(url.protocol)) {
     throw new Error('--backend-url must use http or https')
@@ -357,7 +356,7 @@ export function parseServeArgs(argv) {
   return config
 }
 
-export function validateServeConfig(config) {
+function validateServeConfig(config) {
   const backendUrl = parseBackendUrl(
     config.backendUrl,
     config.backendTransportProtected,
@@ -373,7 +372,7 @@ export function validateServeConfig(config) {
   return { backendUrl, listen, distDir }
 }
 
-export function candidateValidationArgs(config, distDir) {
+function candidateValidationArgs(config, distDir) {
   const args = [
     'validate-config',
     '--listen',
@@ -530,15 +529,11 @@ function compareVersions(a, b) {
   if (a.pre === b.pre) return a.preNumber - b.preNumber
   if (!a.pre) return 1
   if (!b.pre) return -1
-  if (a.pre === 'beta' && b.pre === 'alpha') return 1
-  if (a.pre === 'alpha' && b.pre === 'beta') return -1
   return a.pre.localeCompare(b.pre)
 }
 
 function inferChannelFromVersion(version) {
-  if (version.pre === 'alpha') return 'alpha'
-  if (version.pre === 'beta') return 'beta'
-  return 'stable'
+  return version.pre || 'stable'
 }
 
 export function validateManagedUpdateTransition(
@@ -2204,7 +2199,6 @@ function validateUpdateCandidateSources({
   extractedVersion,
   extractedLicense,
   expectedVersion,
-  requireLicense,
 }) {
   requireRegularFile(extractedBinary, 'candidate launcher', true)
   validateRegularTree(extractedDist, 'candidate web-dist')
@@ -2213,16 +2207,12 @@ function validateUpdateCandidateSources({
     'candidate web-dist/index.html',
   )
   const version = readCandidateVersion(extractedVersion)
-  if (expectedVersion && version !== expectedVersion) {
+  if (version !== expectedVersion) {
     throw new Error(
       `candidate VERSION does not match ${expectedVersion}: ${version}`,
     )
   }
-  const licenseKind = updatePathKind(extractedLicense)
-  if (requireLicense && licenseKind?.kind !== 'file') {
-    throw new Error('candidate LICENSE is not a regular file')
-  }
-  if (licenseKind && licenseKind.kind !== 'file') {
+  if (updatePathKind(extractedLicense)?.kind !== 'file') {
     throw new Error('candidate LICENSE is not a regular file')
   }
 }
@@ -2236,8 +2226,7 @@ export function installUpdateCandidate({
   channel,
   repo,
   activeConfig = null,
-  expectedVersion = null,
-  requireLicense = false,
+  expectedVersion,
 }) {
   recoverInterruptedUpdate(installRoot)
   validateUpdateCandidateSources({
@@ -2246,11 +2235,8 @@ export function installUpdateCandidate({
     extractedVersion,
     extractedLicense,
     expectedVersion,
-    requireLicense,
   })
-  if (expectedVersion) {
-    validateCandidateLauncherVersion(extractedBinary, expectedVersion)
-  }
+  validateCandidateLauncherVersion(extractedBinary, expectedVersion)
   if (activeConfig) {
     validateUpdateCandidate(extractedBinary, extractedDist, activeConfig)
   }
@@ -2280,22 +2266,20 @@ export function installUpdateCandidate({
       kind: 'file',
       contents: `${repo}\n`,
     },
-  ]
-  if (updatePathKind(extractedLicense)?.kind === 'file') {
-    candidates.push({
+    {
       key: 'license',
       relative: 'LICENSE',
       kind: 'file',
       source: extractedLicense,
-    })
-  }
-  candidates.push({
-    key: 'launcher',
-    relative: 'bin/oore-web',
-    kind: 'file',
-    source: extractedBinary,
-    executable: true,
-  })
+    },
+    {
+      key: 'launcher',
+      relative: 'bin/oore-web',
+      kind: 'file',
+      source: extractedBinary,
+      executable: true,
+    },
+  ]
 
   const { transactionRoot, manifest } = prepareUpdateTransaction(
     installRoot,
@@ -2393,7 +2377,6 @@ async function runUpdateWithAcquiredLock(config, activeConfig = null) {
       repo,
       activeConfig,
       expectedVersion: latest.raw,
-      requireLicense: true,
     })
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true })
@@ -2420,9 +2403,6 @@ export function parseSystemctlShow(output) {
   return properties
 }
 
-// Checks an `oore-web.service` unit from `systemctl show`. Returns null when
-// the unit is not installed in that scope. With `pid`, the unit must be the
-// one running this process, so `process.exit(75)` leads to a restart.
 function currentUsername() {
   try {
     return os.userInfo().username
@@ -2431,6 +2411,9 @@ function currentUsername() {
   }
 }
 
+// Checks an `oore-web.service` unit from `systemctl show`. Returns null when
+// the unit is not installed in that scope. With `pid`, the unit must be the
+// one running this process, so `process.exit(75)` leads to a restart.
 export function evaluateSystemdWebUnit(properties, { scope, pid, linger }) {
   if (properties.LoadState !== 'loaded') return null
   const service = `systemd ${scope} unit ${WEB_SYSTEMD_UNIT}`
@@ -2560,7 +2543,7 @@ function detectLaunchdWebService(pid) {
 
 // `pid` is set when the caller is the serving process that will exit after
 // an update; `oore-web update` from a shell only needs the unit to exist.
-export function detectManagedWebService({ pid = null } = {}) {
+function detectManagedWebService({ pid = null } = {}) {
   if (process.platform === 'darwin') return detectLaunchdWebService(pid)
   if (process.platform === 'linux') return detectSystemdWebService(pid)
   return {
@@ -2733,7 +2716,7 @@ function buildBackendHeaders(request, config) {
   return headers
 }
 
-export async function authorizeOwner(
+async function authorizeOwner(
   request,
   backendUrl,
   config,
@@ -2817,14 +2800,7 @@ export function releasesSinceInstalled(history, current, latest, repo) {
   releases.sort((a, b) => compareVersions(b.parsed, a.parsed))
   const latestTag = releases[0]?.tag
   return {
-    releases: releases.map((release) => ({
-      version: release.version,
-      tag: release.tag,
-      published_at: release.published_at,
-      release_name: release.release_name,
-      release_notes: release.release_notes,
-      release_url: release.release_url,
-    })),
+    releases: releases.map(({ parsed: _parsed, ...release }) => release),
     // A compare link only works when the installed version was published.
     compare_url:
       installedTag && latestTag
@@ -2949,7 +2925,7 @@ export function isApiPath(pathname) {
   )
 }
 
-export function acceptsGzip(acceptEncoding) {
+function acceptsGzip(acceptEncoding) {
   const encodings = new Map(
     acceptEncoding
       .toLowerCase()
@@ -2975,7 +2951,7 @@ const UNCOMPRESSED_API_PATHS =
 
 // Whether an API answer may be sent with gzip, before asking the client.
 // Event streams, images and files are left out by their content type.
-export function isCompressibleApiResponse(request, pathname, response) {
+function isCompressibleApiResponse(request, pathname, response) {
   const { headers } = response
   const length = headers.get('content-length')
   return (
@@ -3068,17 +3044,17 @@ export function applyTrustedProxyHeaders(request, headers, config) {
     headers.delete(header)
   }
 
-  if (!trustedProxySecret) return
+  // The proof vouches for every header sent with it.
+  if (
+    !trustedProxySecret ||
+    !upstreamSecret ||
+    !timingSafeStringEqual(inboundUpstreamSecret, upstreamSecret)
+  ) {
+    return
+  }
 
   headers.set(BACKEND_TRUSTED_PROXY_SECRET_HEADER, trustedProxySecret)
-
-  if (
-    upstreamSecret &&
-    inboundIdentity &&
-    timingSafeStringEqual(inboundUpstreamSecret, upstreamSecret)
-  ) {
-    headers.set(identityHeader, inboundIdentity)
-  }
+  if (inboundIdentity) headers.set(identityHeader, inboundIdentity)
 }
 
 async function proxyRequest(request, backendUrl, url, config, peerAddress) {
@@ -3119,7 +3095,7 @@ async function proxyRequest(request, backendUrl, url, config, peerAddress) {
   }
 }
 
-export function spaCacheControl(pathname) {
+function spaCacheControl(pathname) {
   if (pathname.startsWith('/assets/')) {
     return 'public, max-age=31536000, immutable'
   }
@@ -3129,7 +3105,7 @@ export function spaCacheControl(pathname) {
   return 'public, max-age=3600, must-revalidate'
 }
 
-export function spaResponseHeaders(pathname) {
+function spaResponseHeaders(pathname) {
   return {
     'Cache-Control': spaCacheControl(pathname),
     Vary: 'Accept-Encoding',
@@ -3151,9 +3127,7 @@ export function spaFileResponse(filePath, pathname, acceptEncoding = '') {
   ) {
     headers['Content-Encoding'] = 'gzip'
     return new Response(
-      'CompressionStream' in globalThis
-        ? file.stream().pipeThrough(new CompressionStream('gzip'))
-        : Bun.gzipSync(fs.readFileSync(filePath)),
+      file.stream().pipeThrough(new CompressionStream('gzip')),
       { headers },
     )
   }
@@ -3217,7 +3191,7 @@ function parseOrExit(fn, fallbackMessage, showHelp) {
 
 async function main() {
   const parsedCommand = parseCommand(process.argv.slice(2))
-  if (parsedCommand.command === 'help' || parsedCommand.command === '--help') {
+  if (parsedCommand.command === 'help') {
     printHelp()
     return
   }
@@ -3505,11 +3479,7 @@ async function main() {
   }
 
   const shutdown = () => {
-    try {
-      server.stop(true)
-    } catch {
-      // ignore
-    }
+    server.stop(true)
     process.exit(0)
   }
 

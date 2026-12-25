@@ -55,7 +55,6 @@ try {
     activeConfig,
     channel: 'alpha',
     repo,
-    requireLicense: true,
   }
   const index = join(installRoot, 'web-dist/index.html')
   assert.throws(
