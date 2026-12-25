@@ -1028,6 +1028,13 @@ pub struct RecentFeedbackQuery {
     pub days: Option<i64>,
 }
 
+/// Notes since ?1 on builds of the apps ?2, newest first. `CROSS JOIN` starts
+/// at the notes: there are few, and an instance can have many builds.
+const RECENT_FEEDBACK_SQL: &str = "SELECT f.id, b.project_id, b.build_number \
+     FROM build_feedback f CROSS JOIN builds b ON b.id = f.build_id \
+     WHERE f.created_at >= ?1 AND b.project_id IN (SELECT value FROM json_each(?2)) \
+     ORDER BY f.created_at DESC LIMIT 100";
+
 /// `GET /v1/feedback/recent` — tester feedback from the last `days` (1 to
 /// 30, default 7) on apps the caller can see, newest first.
 pub async fn list_recent_feedback(
@@ -1045,17 +1052,12 @@ pub async fn list_recent_feedback(
             .into_iter()
             .collect();
     let project_ids: Vec<&String> = projects.keys().collect();
-    let rows = sqlx::query(
-        "SELECT f.id, b.project_id, b.build_number FROM build_feedback f \
-         JOIN builds b ON b.id = f.build_id WHERE f.created_at >= ?1 \
-         AND b.project_id IN (SELECT value FROM json_each(?2)) \
-         ORDER BY f.created_at DESC LIMIT 100",
-    )
-    .bind(since)
-    .bind(serde_json::json!(project_ids).to_string())
-    .fetch_all(&state.db)
-    .await
-    .map_err(store_error("Failed to load feedback"))?;
+    let rows = sqlx::query(RECENT_FEEDBACK_SQL)
+        .bind(since)
+        .bind(serde_json::json!(project_ids).to_string())
+        .fetch_all(&state.db)
+        .await
+        .map_err(store_error("Failed to load feedback"))?;
     let mut feedback = Vec::new();
     for row in rows {
         let project_id: String = row.get("project_id");
@@ -1153,6 +1155,27 @@ mod tests {
     fn latest_links_are_for_phones() {
         assert_eq!(platform_str(BuildPlatform::Ios).unwrap(), "ios");
         assert!(platform_str(BuildPlatform::Macos).is_err());
+    }
+
+    #[tokio::test]
+    async fn recent_feedback_starts_at_the_notes() {
+        let pool = crate::store::test_db::pool().await;
+        let plan: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN QUERY PLAN {RECENT_FEEDBACK_SQL}"
+        )))
+        .bind(0)
+        .bind("[]")
+        .fetch_all(&pool)
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.get("detail"))
+        .collect();
+        assert!(plan[0].starts_with("SCAN f"), "{plan:#?}");
+        assert!(
+            plan[1].starts_with("SEARCH b USING INDEX sqlite_autoindex_builds_1 (id=?)"),
+            "{plan:#?}"
+        );
     }
 
     /// The daemon with one ad hoc IPA (`ipa`), one App Store IPA
