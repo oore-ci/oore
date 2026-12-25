@@ -2367,6 +2367,10 @@ pub async fn build_router_with_recovery(
                 .delete(pipelines::delete_pipeline),
         )
         .route(
+            "/v1/pipelines/{pipeline_id}/plan",
+            get(pipelines::plan_pipeline_ref),
+        )
+        .route(
             "/v1/pipelines/{pipeline_id}/workflows",
             get(pipelines::list_pipeline_workflows),
         )
@@ -2404,49 +2408,8 @@ pub async fn build_router_with_recovery(
             post(pipelines::import_pipeline_yaml),
         )
         .route(
-            "/v1/pipelines/{pipeline_id}/android-signing",
-            get(pipeline_signing::get_pipeline_android_signing)
-                .put(pipeline_signing::update_pipeline_android_signing),
-        )
-        .route(
-            "/v1/pipelines/{pipeline_id}/ios-signing",
-            get(pipeline_ios_signing::get_pipeline_ios_signing)
-                .put(pipeline_ios_signing::update_pipeline_ios_signing)
-                .layer(DefaultBodyLimit::max(
-                    pipeline_ios_signing::MAX_IOS_SIGNING_REQUEST_BYTES,
-                )),
-        )
-        .route(
-            "/v1/pipelines/{pipeline_id}/publish/app-store",
-            get(app_store_publish::get_pipeline_app_store_publish)
-                .put(app_store_publish::update_pipeline_app_store_publish),
-        )
-        .route(
-            "/v1/pipelines/{pipeline_id}/ios-signing/sync",
-            post(pipeline_ios_signing::sync_pipeline_ios_signing).layer(DefaultBodyLimit::max(
-                pipeline_ios_signing::MAX_IOS_SIGNING_REQUEST_BYTES,
-            )),
-        )
-        .route(
-            "/v1/pipelines/{pipeline_id}/ios-signing/devices",
-            get(pipeline_ios_signing::list_pipeline_ios_devices),
-        )
-        .route(
-            "/v1/pipelines/{pipeline_id}/ios-signing/devices/register",
-            post(pipeline_ios_signing::register_pipeline_ios_device),
-        )
-        .route(
-            "/v1/pipelines/{pipeline_id}/publish/google-play",
-            get(pipeline_publish::get_pipeline_google_play_publish)
-                .put(pipeline_publish::update_pipeline_google_play_publish),
-        )
-        .route(
             "/v1/pipelines/{pipeline_id}/publish/readiness",
             get(store_readiness::get_pipeline_publish_readiness),
-        )
-        .route(
-            "/v1/pipelines/{pipeline_id}/publish/google-play/test-credentials",
-            post(pipeline_publish::test_pipeline_google_play_credentials),
         )
         // Shared App Store Connect API keys (private keys are never returned)
         .route(

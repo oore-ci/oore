@@ -63,21 +63,6 @@ async fn load_row(
     .await
 }
 
-/// The app's Google Play connection.
-pub(crate) async fn google_play_connection(
-    pool: &SqlitePool,
-    project_id: &str,
-) -> sqlx::Result<Option<GooglePlayConnection>> {
-    Ok(load_row(pool, project_id, GOOGLE_PLAY)
-        .await?
-        .and_then(|row| {
-            Some(GooglePlayConnection {
-                service_account_secret: row.service_account_secret?,
-                package_name: row.app_identifier,
-            })
-        }))
-}
-
 /// The Google Play connection of the pipeline's app.
 pub(crate) async fn pipeline_google_play_connection(
     pool: &SqlitePool,
