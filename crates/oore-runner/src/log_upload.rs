@@ -38,11 +38,15 @@ const MAX_QUEUED_LINES: usize = 12_000;
 /// Lines dropped at a time, so a flood of output does not shift the queue for
 /// every line.
 const DROP_LINES: usize = 500;
+/// How often in a row the backend has to answer that it could not store lines
+/// before the last ones are given up. Reached 3.5 seconds after a first
+/// failure; the check and one more attempt take it to 7.5 seconds.
+const FINISH_FAILURES: u32 = 4;
 /// How long the last lines of a build may make no progress before the runner
 /// checks whether the backend is there at all. Longer than half a request
 /// that has to time out first.
 const FINISH_ROUND: Duration = Duration::from_secs(20);
-const FIRST_RETRY_DELAY: Duration = Duration::from_millis(500);
+const FIRST_RETRY_DELAY: Duration = Duration::from_millis(if cfg!(test) { 5 } else { 500 });
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(5);
 
 #[derive(serde::Serialize)]
@@ -64,6 +68,8 @@ struct Queue {
     attempted: i64,
     /// Send without waiting for more lines, until the queue is empty.
     urgent: bool,
+    /// Requests in a row the backend answered with a server error.
+    failures: u32,
 }
 
 /// How many lines a request may carry. The backend stores each request in one
@@ -185,6 +191,7 @@ impl Queue {
     }
 
     fn answered(&mut self) {
+        self.failures = 0;
         self.urgent &= !self.lines.is_empty();
     }
 }
@@ -240,32 +247,36 @@ impl LogUpload {
     /// Waits for the backend to have every line, which it no longer takes once
     /// the build has its final status. An unreachable backend cannot take that
     /// status either, so waiting for it costs nothing until `window` runs out.
-    /// One that answers but keeps failing to store the lines is given up on
-    /// after two rounds of `FINISH_ROUND`.
+    /// One that answers but keeps failing to store the lines is given up on:
+    /// it gets one more attempt after a check that it is there, since a restart
+    /// makes a proxy answer for it. The delivery goes on in the background, so
+    /// this can be called again if the backend does not take the status either.
     pub(super) async fn finish(&self, rjob: RunnerJob<'_>, window: Duration) {
         let deadline = Instant::now() + window;
         let mut stuck = false;
         loop {
-            let next = self.next_unsent();
+            let (next, failures) = (self.next_unsent(), self.queue.borrow().failures);
             let round = deadline.min(Instant::now() + FINISH_ROUND);
             self.queue
                 .send_modify(|queue| queue.urgent = !queue.lines.is_empty());
             let mut changes = self.queue.subscribe();
-            let empty = changes.wait_for(|queue| queue.lines.is_empty());
-            if tokio::time::timeout_at(round, empty).await.is_ok() {
+            let settled = changes.wait_for(|queue| {
+                queue.lines.is_empty() || queue.failures > failures.max(FINISH_FAILURES - 1)
+            });
+            let _ = tokio::time::timeout_at(round, settled).await.map(drop);
+            if self.unsent() == 0 || Instant::now() >= deadline {
                 return;
             }
             let failing = self.next_unsent() == next && backend_answers(rjob).await;
-            if (failing && stuck) || Instant::now() >= deadline {
-                break;
+            if failing && stuck {
+                return;
             }
             stuck = failing;
         }
-        eprintln!(
-            "Gave up sending the last {} log lines of build {}",
-            self.queue.borrow().lines.len(),
-            rjob.build_id
-        );
+    }
+
+    pub(super) fn unsent(&self) -> usize {
+        self.queue.borrow().lines.len()
     }
 
     fn next_unsent(&self) -> Option<i64> {
@@ -352,6 +363,9 @@ async fn deliver(queue: watch::Sender<Queue>, client: reqwest::Client, url: Stri
                 }
             }
             answer => {
+                if matches!(&answer, Ok(response) if response.status().is_server_error()) {
+                    queue.send_modify(|queue| queue.failures += 1);
+                }
                 // On a very slow connection a smaller request may still fit
                 // in the time limit.
                 if answer.is_err_and(|error| error.is_timeout()) {

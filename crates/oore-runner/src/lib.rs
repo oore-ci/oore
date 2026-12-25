@@ -3918,6 +3918,7 @@ async fn execute_claimed_job(
             size_budgets: None,
         },
         RetryPolicy::within(RUNNING_REPORT_WINDOW),
+        None,
     )
     .await?;
 
@@ -3972,10 +3973,8 @@ async fn execute_claimed_job(
     };
     let reported = match &final_report {
         Some(report) => {
-            let finished = Instant::now();
-            log_seq.upload.finish(rjob, FINAL_LOG_WINDOW).await;
-            let window = FINAL_REPORT_WINDOW.saturating_sub(finished.elapsed());
-            rjob.report_status_with_retry(report, RetryPolicy::within(window))
+            let policy = RetryPolicy::within(FINAL_REPORT_WINDOW);
+            rjob.report_status_with_retry(report, policy, Some(&log_seq.upload))
                 .await
         }
         None => Ok(()),
@@ -5266,12 +5265,8 @@ async fn execute_build_steps(
 
     // A failed lookup here is not fatal: the publish step reloads the plan
     // and reports the error where the user looks for it.
-    let fetch_plan = || rjob.fetch_signed::<RunnerPublishPlan>("publish", "publish settings");
-    let mut publish_plan = fetch_plan().await;
-    if publish_plan.is_err() {
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        publish_plan = fetch_plan().await;
-    }
+    let publish_plan: anyhow::Result<RunnerPublishPlan> =
+        rjob.fetch_signed("publish", "publish settings").await;
     let build_play_bundle = match publish_plan {
         Ok(plan) => plan.google_play.is_some(),
         Err(error) => {
@@ -8182,12 +8177,44 @@ impl<'a> RunnerJob<'a> {
             .header("x-oore-signing-token", self.signing_token)
     }
 
+    /// Asks again while the backend is away, for as long as a step may go on
+    /// without it. An error it reports itself is seldom worth a wait, so it gets
+    /// a few seconds.
+    async fn get_signed_with_retry(self, suffix: &str) -> reqwest::Result<reqwest::Response> {
+        let started = Instant::now();
+        let mut delay = Duration::from_secs(1);
+        loop {
+            let answer = self
+                .get_signed(suffix)
+                .timeout(CONTROL_REQUEST_TIMEOUT)
+                .send()
+                .await;
+            let window = match &answer {
+                Ok(response) if !is_transient_authority_status(response.status()) => return answer,
+                Ok(response) if response.status() == reqwest::StatusCode::INTERNAL_SERVER_ERROR => {
+                    Duration::from_secs(3)
+                }
+                _ => CONTROLLER_GRACE,
+            };
+            if started.elapsed() + delay > window {
+                return answer;
+            }
+            eprintln!(
+                "Could not load {suffix} for build {}; retrying in {}s",
+                self.build_id,
+                delay.as_secs()
+            );
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(Duration::from_secs(10));
+        }
+    }
+
     async fn fetch_signed<T: serde::de::DeserializeOwned>(
         self,
         suffix: &str,
         label: &str,
     ) -> anyhow::Result<T> {
-        let resp = self.get_signed(suffix).send().await?;
+        let resp = self.get_signed_with_retry(suffix).await?;
         let status = resp.status();
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
@@ -8355,17 +8382,33 @@ impl<'a> RunnerJob<'a> {
 
     /// Sends a status report until the backend takes it, the backend refuses
     /// it, or `policy.window` runs out. A lost final report would leave the build
-    /// running until it timed out.
+    /// running until it timed out. The lines of `log` go before a final status:
+    /// a backend that takes neither, for example because its disk is full, gets
+    /// both once it recovers.
     async fn report_status_with_retry(
         self,
         report: &StatusReport<'_>,
         policy: RetryPolicy,
+        log: Option<&log_upload::LogUpload>,
     ) -> anyhow::Result<()> {
         let started = Instant::now();
         let mut delay = policy.first_delay;
         loop {
+            if let Some(log) = log {
+                let window = FINAL_LOG_WINDOW.saturating_sub(started.elapsed());
+                log.finish(self, window).await;
+            }
+            let unsent = log.map_or_default(|log| log.unsent());
             let error = match self.report_status(report).await {
-                Ok(()) => return Ok(()),
+                Ok(()) => {
+                    if unsent > 0 {
+                        eprintln!(
+                            "Gave up sending the last {unsent} log lines of build {}",
+                            self.build_id
+                        );
+                    }
+                    return Ok(());
+                }
                 Err(error) if error.downcast_ref::<StatusReportRejected>().is_some() => {
                     return Err(error);
                 }
@@ -10321,10 +10364,81 @@ mod build_lifecycle_tests {
         let config = test_config(&url);
         let client = runner_http_client().unwrap();
         RunnerJob::new(&client, &url, &config, "b1", "")
-            .report_status_with_retry(&succeeded(), quick_retries())
+            .report_status_with_retry(&succeeded(), quick_retries(), None)
             .await
             .unwrap();
         assert_eq!(server.await.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn signed_settings_are_asked_for_again_while_the_backend_is_away() {
+        #[derive(serde::Deserialize)]
+        struct Settings {
+            status: String,
+        }
+        // 0 closes the connection without an answer.
+        let (url, server) = backend(&[0, 200, 403, 200]).await;
+        let config = test_config(&url);
+        let client = runner_http_client().unwrap();
+        let rjob = RunnerJob::new(&client, &url, &config, "b1", "");
+        let settings: Settings = rjob
+            .fetch_signed("publish", "publish settings")
+            .await
+            .unwrap();
+        assert_eq!(settings.status, "running");
+        // A refusal stands.
+        let refused = rjob.fetch_signed::<Settings>("publish", "publish settings");
+        assert!(refused.await.is_err());
+        assert_eq!(server.await.len(), 3);
+    }
+
+    /// The requests of a build that ends with a line to deliver, to a backend
+    /// that fails the first `logs` uploads and the first `statuses` reports:
+    /// `L` for lines, `S` for the status, lower case if refused.
+    async fn end_of_build(logs: usize, statuses: usize) -> String {
+        let answers = Arc::new(std::sync::Mutex::new(String::new()));
+        let seen = answers.clone();
+        let (url, server) = test_support::mock_http(move |_, request| {
+            let mut seen = seen.lock().unwrap();
+            let mut answer = |refused: char, taken: char, failures: usize| {
+                let fails = seen.matches(refused).count() < failures;
+                seen.push(if fails { refused } else { taken });
+                Some((if fails { 500 } else { 200 }, "{}".to_string()))
+            };
+            if request.line.contains("/logs") {
+                answer('l', 'L', logs)
+            } else if request.line.contains("/status") {
+                answer('s', 'S', statuses)
+            } else {
+                Some((200, "{}".to_string()))
+            }
+        })
+        .await;
+        let config = test_config(&url);
+        let client = runner_http_client().unwrap();
+        let rjob = RunnerJob::new(&client, &url, &config, "b1", "");
+        let mut upload = log_upload::LogUpload::default();
+        upload.writer(rjob).push_now("last".to_string(), "stdout");
+        rjob.report_status_with_retry(&succeeded(), quick_retries(), Some(&upload))
+            .await
+            .unwrap();
+        drop(upload);
+        server.await;
+        let answers = answers.lock().unwrap();
+        answers.split_inclusive('S').next().unwrap().to_string()
+    }
+
+    #[tokio::test]
+    async fn the_last_lines_are_given_up_only_if_the_backend_takes_the_status() {
+        // A few failures cost no line.
+        assert_eq!(end_of_build(3, 0).await, "lllLS");
+        // Lines it can never store do not keep the result back.
+        let never = end_of_build(usize::MAX, 0).await;
+        assert!(never.starts_with("lllll"), "{never}");
+        // A backend that can store nothing gets the lines first once it can.
+        let both = end_of_build(6, 1).await;
+        assert!(both.contains('s'), "{both}");
+        assert!(both.ends_with("LS"), "{both}");
     }
 
     #[tokio::test]
@@ -10333,7 +10447,7 @@ mod build_lifecycle_tests {
         let config = test_config(&url);
         let client = runner_http_client().unwrap();
         let error = RunnerJob::new(&client, &url, &config, "b1", "")
-            .report_status_with_retry(&succeeded(), quick_retries())
+            .report_status_with_retry(&succeeded(), quick_retries(), None)
             .await
             .unwrap_err();
         assert!(error.downcast_ref::<StatusReportRejected>().is_some());
