@@ -31,8 +31,6 @@ use crate::util::{
 
 const REDACTED_ENV_VALUE: &str = "[REDACTED]";
 
-// ── Row conversion helpers ──────────────────────────────────────
-
 pub(crate) fn row_to_build(row: &sqlx::sqlite::SqliteRow) -> Build {
     let config_snapshot: serde_json::Value =
         serde_json::from_str(&row.get::<String, _>("config_snapshot"))
@@ -51,19 +49,7 @@ pub(crate) fn row_to_build(row: &sqlx::sqlite::SqliteRow) -> Build {
         pipeline_name: row.try_get("pipeline_name").ok(),
         runner_name: row.try_get("runner_name").ok(),
     };
-    let context = [
-        &context.project_name,
-        &context.repository_id,
-        &context.project_avatar_url,
-        &context.repository_full_name,
-        &context.repository_provider,
-        &context.repository_host_url,
-        &context.pipeline_name,
-        &context.runner_name,
-    ]
-    .iter()
-    .any(|field| field.is_some())
-    .then_some(context);
+    let context = (context != BuildContext::default()).then_some(context);
 
     let approval = row
         .opt_parsed::<BuildApprovalState>("approval_state")
@@ -221,8 +207,6 @@ pub(crate) async fn fetch_build_events(
     Ok(event_rows.iter().map(row_to_build_event).collect())
 }
 
-// ── Build state machine ─────────────────────────────────────────
-
 /// Transition a build to a new status with optimistic locking.
 ///
 /// Uses `WHERE status = ?` in the UPDATE to prevent concurrent transitions.
@@ -292,7 +276,6 @@ pub(crate) async fn transition_build_with_results(
         }
     };
 
-    // Load current build
     let row = sqlx::query("SELECT * FROM builds WHERE id = ?1")
         .bind(build_id)
         .fetch_optional(pool)
@@ -321,7 +304,6 @@ pub(crate) async fn transition_build_with_results(
         }
     }
 
-    // Validate transition
     if !current_status.can_transition_to(target_status) {
         return Err(conflict(
             "invalid_transition",
@@ -420,7 +402,6 @@ pub(crate) async fn transition_build_with_results(
     .await
     .map_err(store_error("Failed to record build event"))?;
 
-    // Reload build
     let updated_row = sqlx::query("SELECT * FROM builds WHERE id = ?1")
         .bind(build_id)
         .fetch_one(&mut *tx)
@@ -474,8 +455,6 @@ fn create_config_snapshot(
     source: (&str, &str),
 ) -> serde_json::Value {
     let (repository_id, repo_url) = source;
-    let ui_execution_config_json =
-        serde_json::to_value(ui_execution_config).unwrap_or_else(|_| serde_json::json!({}));
     serde_json::json!({
         "snapshot_version": 2,
         "config_resolution_policy": "file_first_ui_fallback",
@@ -483,7 +462,7 @@ fn create_config_snapshot(
         // Runners before the config path was always explicit try
         // `.oore.yaml` then `.oore.yml` only when this is false.
         "config_path_explicit": pipeline_config_path.trim() != ".oore.yaml",
-        "ui_execution_config": ui_execution_config_json,
+        "ui_execution_config": ui_execution_config,
         "artifact_patterns": ui_execution_config.artifact_patterns,
         "runs_on": build_scheduling_labels(ui_execution_config),
         "trigger_type": trigger_type,
@@ -727,8 +706,6 @@ async fn fetch_build_project_id(
         .ok_or_else(|| not_found("not_found", "Build not found"))
 }
 
-// ── Build insert with retry ──────────────────────────────────────
-
 /// Maximum number of retry attempts for build inserts.
 ///
 /// Concurrent webhook bursts can cause both SQLITE_BUSY and UNIQUE violations
@@ -908,8 +885,6 @@ async fn execute_build_insert(
     tx.commit().await?;
     Ok(true)
 }
-
-// ── Query parameters ────────────────────────────────────────────
 
 #[derive(Debug, Default, Deserialize)]
 pub struct ListBuildsQuery {
@@ -1426,8 +1401,6 @@ pub(crate) fn changelog_markdown(commits: Vec<crate::integrations::CommitSummary
     markdown.trim_end().to_string()
 }
 
-// ── Handlers ────────────────────────────────────────────────────
-
 /// Release notes written for a build's store uploads. Saved after the
 /// insert: the runner reads them only when it reaches the publish step.
 async fn save_store_notes(
@@ -1700,7 +1673,6 @@ pub async fn create_build(
     }
     let trigger_ref = trigger_ref.or_else(|| branch.clone());
 
-    // Verify pipeline exists and belongs to this project
     let pipeline_row = sqlx::query(
         "SELECT id, config_path, execution_config, concurrency, \
                 timeout_minutes, approval_policy, workflow \
@@ -1921,14 +1893,12 @@ pub async fn list_builds(
     let page_where = merged.as_deref().unwrap_or(&where_clause);
     let list_query = build_list_query(page_where, &order_by, page_binds.len());
 
-    // Execute count query
     let mut count_q = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(count_query));
     for val in &bind_values {
         count_q = count_q.bind(val);
     }
     let total = count_q.fetch_one(pool).await.unwrap_or(0);
 
-    // Execute list query
     let mut list_q = sqlx::query(sqlx::AssertSqlSafe(list_query));
     for val in &page_binds {
         list_q = list_q.bind(val);
@@ -2085,13 +2055,6 @@ impl Drop for BuildWaitSlot {
     }
 }
 
-fn is_finished_status(status: &str) -> bool {
-    matches!(
-        status,
-        "succeeded" | "failed" | "canceled" | "timed_out" | "expired"
-    )
-}
-
 /// Holds a `wait` request until the build changes after `since`, finishes,
 /// or `wait` seconds pass. Wakes on the live event hub, which scans for
 /// changes only while someone listens, so each waiter costs no queries.
@@ -2130,7 +2093,7 @@ async fn wait_for_build_change(
     let status: String = row.get("status");
     let updated_at: i64 = row.get("updated_at");
     let since = since.unwrap_or(updated_at);
-    if is_finished_status(&status) || updated_at > since {
+    if crate::util::is_terminal_build_status(&status) || updated_at > since {
         return Ok(());
     }
     let _slot = BuildWaitSlot::acquire(&auth.0.user_id, &auth.0.limit_key()).ok_or_else(|| {
@@ -2641,7 +2604,6 @@ pub(crate) async fn queue_rerun(
 ) -> Result<Build, ApiFailure> {
     let pool = &state.db;
 
-    // Fetch source build
     let source_row = sqlx::query(
         "SELECT id, project_id, pipeline_id, build_number, status, \
          trigger_ref, commit_sha, branch, changelog, store_notes, config_snapshot, \
@@ -2654,9 +2616,8 @@ pub(crate) async fn queue_rerun(
     .map_err(map_store_error("Failed to fetch build"))?
     .ok_or_else(|| not_found("not_found", "Build not found"))?;
 
-    // Verify source build is terminal
     let source_status: String = source_row.get("status");
-    if !is_finished_status(&source_status) {
+    if !crate::util::is_terminal_build_status(&source_status) {
         return Err(conflict(
             "build_not_terminal",
             "Cannot re-run a build that is still in progress",
@@ -2678,33 +2639,21 @@ pub(crate) async fn queue_rerun(
     // A rerun must remain bound to the exact source an Owner/Admin currently
     // trusts for this project. Legacy snapshots can be upgraded only when
     // their immutable clone URL still matches that source.
-    let current_source = sqlx::query(
-        "SELECT p.repository_id, \
-         CASE \
-           WHEN i.provider = 'local_git' THEN r.html_url \
-           ELSE i.host_url || '/' || r.full_name || '.git' \
-         END AS repo_url \
-         FROM projects p \
-         LEFT JOIN integration_repositories r ON r.id = p.repository_id \
-         LEFT JOIN integration_installations inst ON inst.id = r.installation_id \
-         LEFT JOIN integrations i ON i.id = inst.integration_id \
-         WHERE p.id = ?1",
-    )
-    .bind(&project_id)
-    .fetch_optional(pool)
-    .await
-    .map_err(map_store_error("Failed to resolve project source"))?
-    .ok_or_else(|| not_found("not_found", "Project no longer exists"))?;
-
-    let current_repository_id: String = current_source
-        .get::<Option<String>, _>("repository_id")
-        .ok_or_else(|| {
+    let current_repository_id: String =
+        sqlx::query_scalar::<_, Option<String>>("SELECT repository_id FROM projects WHERE id = ?1")
+            .bind(&project_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(map_store_error("Failed to resolve project source"))?
+            .ok_or_else(|| not_found("not_found", "Project no longer exists"))?
+            .ok_or_else(|| {
             conflict(
                 "source_changed",
                 "This build's source is no longer linked to the project. Choose the intended source, then trigger a new build.",
             )
         })?;
-    let current_repo_url = trim_opt(current_source.get::<Option<String>, _>("repo_url"))
+    let current_repo_url = resolve_repository_clone_url(pool, &current_repository_id)
+        .await?
         .ok_or_else(|| {
             conflict(
                 "source_changed",
@@ -2974,9 +2923,6 @@ async fn pipeline_file_at(
 }
 
 /// Trigger builds from a webhook event.
-///
-/// Called from webhooks.rs after webhook normalization.
-/// Resolves matching projects/pipelines and creates build records.
 pub async fn trigger_build_from_webhook(
     pool: &sqlx::SqlitePool,
     encryption_key: &[u8],
@@ -3002,7 +2948,6 @@ pub async fn trigger_build_from_webhook(
     let canonical_event = TriggerConfig::normalize_event(event_type);
     let trigger_ref = tag.or(branch);
 
-    // Find projects linked to this repository
     let project_rows = sqlx::query(
         "SELECT p.id, p.repository_id, \
                 CASE WHEN source.provider = 'local_git' THEN r.html_url \
@@ -3436,6 +3381,7 @@ pub async fn create_scheduled_build(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::repository_config_files::tests::{commit_files, local_pool};
 
     async fn exec(pool: &sqlx::SqlitePool, sql: &str) {
         sqlx::query(sqlx::AssertSqlSafe(sql.to_string()))
@@ -3491,15 +3437,6 @@ mod tests {
         )
         .await
         .unwrap()
-    }
-
-    async fn load_build(pool: &sqlx::SqlitePool, build_id: &str) -> Build {
-        let row = sqlx::query("SELECT * FROM builds WHERE id = ?1")
-            .bind(build_id)
-            .fetch_one(pool)
-            .await
-            .unwrap();
-        row_to_build(&row)
     }
 
     async fn cancel_event_reason(pool: &sqlx::SqlitePool, build_id: &str) -> Option<String> {
@@ -3685,7 +3622,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(status, "canceled");
-        let build = load_build(&pool, &builds[0].id).await;
+        let build = load_build_row(&pool, &builds[0].id).await.unwrap();
         assert_eq!(build.status, "canceled");
         assert_eq!(build.finished_at, Some(100));
         let approval = build.approval.unwrap();
@@ -3774,7 +3711,10 @@ mod tests {
                 .unwrap(),
             vec![build_id.clone()]
         );
-        assert_eq!(load_build(&pool, build_id).await.status, "timed_out");
+        assert_eq!(
+            load_build_row(&pool, build_id).await.unwrap().status,
+            "timed_out"
+        );
     }
 
     #[tokio::test]
@@ -3881,13 +3821,13 @@ mod tests {
         transition_build(&pool, &canceled[0].id, BuildStatus::Canceled, None, None)
             .await
             .unwrap();
-        let build = load_build(&pool, &canceled[0].id).await;
+        let build = load_build_row(&pool, &canceled[0].id).await.unwrap();
         assert_eq!(build.status, "canceled");
         assert!(build.approval.is_none());
 
         let first = deliver(&pool, "d2", Some("main"), None, ChangeSet::Unknown).await;
         let second = deliver(&pool, "d3", Some("main"), None, ChangeSet::Unknown).await;
-        let superseded = load_build(&pool, &first[0].id).await;
+        let superseded = load_build_row(&pool, &first[0].id).await.unwrap();
         assert_eq!(superseded.status, "canceled");
         assert!(superseded.approval.is_none());
         let replaced_by = superseded
@@ -3905,7 +3845,13 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        assert!(load_build(&pool, &second[0].id).await.approval.is_none());
+        assert!(
+            load_build_row(&pool, &second[0].id)
+                .await
+                .unwrap()
+                .approval
+                .is_none()
+        );
         let requested_at: Option<i64> =
             sqlx::query_scalar("SELECT approval_requested_at FROM builds WHERE id = ?1")
                 .bind(&second[0].id)
@@ -3937,7 +3883,7 @@ mod tests {
                 .unwrap(),
             vec![build_id.clone()]
         );
-        let build = load_build(&pool, build_id).await;
+        let build = load_build_row(&pool, build_id).await.unwrap();
         assert_eq!(build.status, "canceled");
         assert!(build.approval.is_none());
         assert_eq!(
@@ -4469,53 +4415,6 @@ mod tests {
         }
     }
 
-    fn commit_files(repo: &std::path::Path, files: &[(&str, &str)]) -> String {
-        let git = |args: &[&str]| {
-            let output = std::process::Command::new("git")
-                .arg("-C")
-                .arg(repo)
-                .args(["-c", "user.name=Oore", "-c", "user.email=oore@example.com"])
-                .args(args)
-                .output()
-                .unwrap();
-            assert!(output.status.success(), "{output:?}");
-            String::from_utf8(output.stdout).unwrap().trim().to_string()
-        };
-        if !repo.join(".git").exists() {
-            git(&["init", "-q", "-b", "main"]);
-        }
-        for (path, contents) in files {
-            std::fs::write(repo.join(path), contents).unwrap();
-        }
-        git(&["add", "-A"]);
-        git(&["commit", "-q", "-m", "change"]);
-        git(&["rev-parse", "HEAD"])
-    }
-
-    async fn local_pool(repo: &std::path::Path) -> sqlx::SqlitePool {
-        let pool = crate::store::test_db::pool().await;
-        let repo = repo.to_str().unwrap();
-        for statement in [
-            "INSERT INTO users (id, email, oidc_subject, role, created_at, updated_at) \
-             VALUES ('u1', 'lead@example.com', 'sub', 'owner', 0, 0)",
-            "INSERT INTO integrations (id, provider, host_url, auth_mode, created_by, created_at, updated_at) \
-             VALUES ('i1', 'local_git', 'local://filesystem', 'local_path', 'u1', 0, 0)",
-            "INSERT INTO integration_installations (id, integration_id, external_id, account_name, created_at, updated_at) \
-             VALUES ('inst1', 'i1', ?1, 'local', 0, 0)",
-            "INSERT INTO integration_repositories (id, installation_id, external_id, full_name, default_branch, html_url, created_at, updated_at) \
-             VALUES ('r1', 'inst1', ?1, 'app', 'main', ?1, 0, 0)",
-            "INSERT INTO projects (id, name, repository_id, created_by, created_at, updated_at) \
-             VALUES ('p1', 'App', 'r1', 'u1', 0, 0)",
-        ] {
-            sqlx::query(statement)
-                .bind(repo)
-                .execute(&pool)
-                .await
-                .unwrap();
-        }
-        pool
-    }
-
     async fn add_pipeline(
         pool: &sqlx::SqlitePool,
         id: &str,
@@ -4622,8 +4521,8 @@ mod tests {
     #[tokio::test]
     async fn a_v2_file_on_decides_which_workflows_build() {
         let repo = tempfile::tempdir().unwrap();
-        let commit = commit_files(repo.path(), &[(".oore.yaml", V2_FILE)]);
-        let pool = local_pool(repo.path()).await;
+        let commit = commit_files(repo.path(), &[(".oore.yaml", Some(V2_FILE))]);
+        let pool = local_pool(repo.path(), false).await;
         add_pipeline(&pool, "adhoc", Some("adhoc"), PUSH_TO_MAIN).await;
         add_pipeline(&pool, "release", Some("release"), PUSH_TO_MAIN).await;
         add_pipeline(&pool, "fanout", None, PUSH_TO_MAIN).await;
@@ -4662,10 +4561,12 @@ mod tests {
             repo.path(),
             &[(
                 ".oore.yaml",
-                "version: 2\ntargets:\n  android:\n    build: flutter build apk\nworkflows:\n  adhoc: {}\n  release:\n    on:\n      tag: v*\n",
+                Some(
+                    "version: 2\ntargets:\n  android:\n    build: flutter build apk\nworkflows:\n  adhoc: {}\n  release:\n    on:\n      tag: v*\n",
+                ),
             )],
         );
-        let pool = local_pool(repo.path()).await;
+        let pool = local_pool(repo.path(), false).await;
         add_pipeline(&pool, "pl1", None, PUSH_TO_MAIN).await;
         assert_eq!(
             built(&pool, &commit, Revision::push("main")).await,
@@ -4681,21 +4582,24 @@ mod tests {
     async fn v1_and_missing_files_keep_the_trigger_settings() {
         let repo = tempfile::tempdir().unwrap();
         let commits = [
-            commit_files(repo.path(), &[("README.md", "app")]),
+            commit_files(repo.path(), &[("README.md", Some("app"))]),
             commit_files(
                 repo.path(),
-                &[(".oore.yaml", "version: 1\nplatforms: [android]\n")],
+                &[(".oore.yaml", Some("version: 1\nplatforms: [android]\n"))],
             ),
             commit_files(
                 repo.path(),
                 &[(
                     ".oore.yaml",
-                    "version: 2\ntargets:\n  android:\n    build: flutter build apk\n",
+                    Some("version: 2\ntargets:\n  android:\n    build: flutter build apk\n"),
                 )],
             ),
-            commit_files(repo.path(), &[(".oore.yaml", "version: 2\nnope: 1\n")]),
+            commit_files(
+                repo.path(),
+                &[(".oore.yaml", Some("version: 2\nnope: 1\n"))],
+            ),
         ];
-        let pool = local_pool(repo.path()).await;
+        let pool = local_pool(repo.path(), false).await;
         add_pipeline(&pool, "pl1", None, PUSH_TO_MAIN).await;
 
         for commit in &commits {
@@ -4721,10 +4625,12 @@ mod tests {
             repo.path(),
             &[(
                 ".oore/release.yaml",
-                "version: 2\ntargets:\n  android:\n    build: flutter build apk\non:\n  tag: v*\n",
+                Some(
+                    "version: 2\ntargets:\n  android:\n    build: flutter build apk\non:\n  tag: v*\n",
+                ),
             )],
         );
-        let pool = local_pool(repo.path()).await;
+        let pool = local_pool(repo.path(), false).await;
         add_pipeline(&pool, "pl1", None, PUSH_TO_MAIN).await;
         exec(
             &pool,
