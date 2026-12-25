@@ -316,52 +316,6 @@ fn parse_ip_token(raw: &str) -> Option<IpAddr> {
     None
 }
 
-fn parse_x_forwarded_for(headers: &HeaderMap) -> Option<IpAddr> {
-    let raw = headers.get("x-forwarded-for")?.to_str().ok()?;
-    // X-Forwarded-For: client, proxy1, proxy2. When a same-host proxy appends
-    // to a client-provided header, the first element can be attacker-controlled.
-    // For loopback-only enforcement, return a non-loopback IP if any is present.
-    let mut first: Option<IpAddr> = None;
-    for token in raw.split(',') {
-        let Some(ip) = parse_ip_token(token) else {
-            continue;
-        };
-        if first.is_none() {
-            first = Some(ip);
-        }
-        if !ip.is_loopback() {
-            return Some(ip);
-        }
-    }
-    first
-}
-
-fn parse_forwarded_for(headers: &HeaderMap) -> Option<IpAddr> {
-    let raw = headers.get("forwarded")?.to_str().ok()?;
-    // RFC 7239: Forwarded: for=<client-ip>;proto=https;by=<proxy-ip>
-    // Multiple values are comma-separated. The left-most entry can be
-    // attacker-controlled if an upstream proxy appends to an existing header.
-    let mut first: Option<IpAddr> = None;
-    for entry in raw.split(',') {
-        for part in entry.split(';') {
-            let part = part.trim();
-            let Some(rest) = part.strip_prefix("for=") else {
-                continue;
-            };
-            let Some(ip) = parse_ip_token(rest) else {
-                continue;
-            };
-            if first.is_none() {
-                first = Some(ip);
-            }
-            if !ip.is_loopback() {
-                return Some(ip);
-            }
-        }
-    }
-    first
-}
-
 /// Determine the effective client IP address for a request.
 ///
 /// For loopback peers, this optionally consults common forwarded headers that
@@ -378,28 +332,27 @@ pub fn effective_client_ip(peer_addr: SocketAddr, headers: &HeaderMap) -> IpAddr
         return peer_ip;
     }
 
-    // Collect candidates from trusted-by-loopback forwarded headers.
-    let mut candidates = Vec::new();
-
+    // Several values are comma-separated, client first. When a same-host proxy
+    // appends to a client-provided header, the left-most one can be
+    // attacker-controlled.
+    let list = |name| {
+        let value = headers.get(name).and_then(|value| value.to_str().ok());
+        value.unwrap_or_default().split(',')
+    };
     // Cloudflare: the true client IP (when set by a same-host tunnel/proxy).
-    if let Some(ip) = parse_ip_from_header(headers, "cf-connecting-ip") {
-        candidates.push(ip);
-    }
-
-    // RFC 7239
-    if let Some(ip) = parse_forwarded_for(headers) {
-        candidates.push(ip);
-    }
-
-    // De-facto standard
-    if let Some(ip) = parse_x_forwarded_for(headers) {
-        candidates.push(ip);
-    }
-
-    // Common nginx header
-    if let Some(ip) = parse_ip_from_header(headers, "x-real-ip") {
-        candidates.push(ip);
-    }
+    let candidates: Vec<IpAddr> = parse_ip_from_header(headers, "cf-connecting-ip")
+        .into_iter()
+        // RFC 7239: Forwarded: for=<client-ip>;proto=https;by=<proxy-ip>
+        .chain(
+            list("forwarded")
+                .flat_map(|entry| entry.split(';'))
+                .filter_map(|part| parse_ip_token(part.trim().strip_prefix("for=")?)),
+        )
+        // De-facto standard: client, proxy1, proxy2
+        .chain(list("x-forwarded-for").filter_map(parse_ip_token))
+        // Common nginx header
+        .chain(parse_ip_from_header(headers, "x-real-ip"))
+        .collect();
 
     // Prefer any non-loopback claim to prevent spoofed loopback prefixes from
     // bypassing loopback-only endpoints when a proxy appends the real client IP.
@@ -2723,4 +2676,64 @@ pub async fn build_router_with_recovery(
     let _ = shared_state.api_router.set(router.clone());
     // MCP goes last: its tools call the API through every layer above.
     Ok(mcp::mount(router, shared_state))
+}
+
+#[cfg(test)]
+mod client_ip_tests {
+    use super::*;
+
+    #[test]
+    fn a_proxy_on_this_host_cannot_pass_a_remote_client_off_as_loopback() {
+        let client = |peer: &str, headers: &[(&'static str, &str)]| {
+            let headers = headers
+                .iter()
+                .map(|(name, value)| ((*name).try_into().unwrap(), value.parse().unwrap()))
+                .collect::<HeaderMap>();
+            effective_client_ip(SocketAddr::new(peer.parse().unwrap(), 1), &headers).to_string()
+        };
+        // A remote peer cannot choose its own address.
+        assert_eq!(
+            client("203.0.113.9", &[("x-forwarded-for", "127.0.0.1")]),
+            "203.0.113.9"
+        );
+        assert_eq!(client("127.0.0.1", &[]), "127.0.0.1");
+        for (headers, expected) in [
+            (
+                &[("x-forwarded-for", "127.0.0.1, 203.0.113.9, 10.0.0.1")][..],
+                "203.0.113.9",
+            ),
+            (
+                &[(
+                    "forwarded",
+                    "for=127.0.0.1;proto=https, for=\"[2001:db8::1]:44\"",
+                )],
+                "2001:db8::1",
+            ),
+            (
+                &[
+                    ("cf-connecting-ip", "127.0.0.1"),
+                    ("x-real-ip", "203.0.113.9"),
+                ],
+                "203.0.113.9",
+            ),
+            (
+                &[
+                    ("forwarded", "for=198.51.100.7"),
+                    ("x-forwarded-for", "203.0.113.9"),
+                ],
+                "198.51.100.7",
+            ),
+            // Only loopback claims: the first header in the fixed order wins.
+            (
+                &[
+                    ("x-real-ip", "127.0.0.4"),
+                    ("x-forwarded-for", "bad, 127.0.0.3, 127.0.0.2"),
+                ],
+                "127.0.0.3",
+            ),
+            (&[("x-forwarded-for", "unknown")], "127.0.0.1"),
+        ] {
+            assert_eq!(client("127.0.0.1", headers), expected, "{headers:?}");
+        }
+    }
 }
