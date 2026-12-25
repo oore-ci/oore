@@ -447,59 +447,60 @@ impl PlanPublish {
                 error: Some(error), ..
             }) => Err(error.clone()),
             Some(play) => {
-                match google_play {
-                    Some(mut config) => {
-                        config.enabled = true;
-                        config.track = play.spec.track.clone();
-                        if let Some(rollout) = play.spec.rollout {
-                            config.rollout_percent = Some(play_rollout_percent(rollout))
-                                .filter(|percent| *percent < 100.0);
-                        }
-                        if let Some(draft) = play.spec.draft {
-                            config.draft = draft;
-                        }
-                        if let Some(secret) = &play.spec.service_account {
-                            config.service_account_secret = secret.clone();
-                        }
-                        if let Some(preflight) = play.spec.preflight {
-                            config.preflight = preflight;
-                        }
-                        // The rules the settings form enforces, applied to the
-                        // combination instead of failing the upload.
-                        if let Some(percent) = config.rollout_percent.filter(|p| *p < 100.0) {
-                            if config.draft {
-                                notes.push(format!(
-                                    "A draft has no staged rollout; ignoring the {percent}% rollout"
-                                ));
-                                config.rollout_percent = None;
-                            } else if config.track == "internal" {
-                                notes.push(format!(
-                                "The internal track has no staged rollouts; releasing to every internal tester instead of {percent}%"
-                            ));
-                                config.rollout_percent = None;
-                            }
-                        }
-                        Ok(Some(config))
-                    }
+                let spec = &play.spec;
+                let mut config = match google_play {
+                    Some(config) => config,
                     // A file that names its service account needs no settings.
-                    None => match &play.spec.service_account {
-                        Some(secret) => Ok(Some(GooglePlayPublishConfig {
-                            enabled: true,
-                            service_account_secret: secret.clone(),
-                            track: play.spec.track.clone(),
-                            rollout_percent: play.spec.rollout.map(play_rollout_percent).filter(
-                                |percent| *percent < 100.0 && play.spec.track != "internal",
-                            ),
-                            draft: play.spec.draft.unwrap_or(false),
-                            preflight: play.spec.preflight.unwrap_or_default(),
-                            ..GooglePlayPublishConfig::from_file_defaults()
-                        })),
-                        None => Err(format!(
+                    None if spec.service_account.is_some() => {
+                        GooglePlayPublishConfig::from_file_defaults()
+                    }
+                    None => {
+                        return Err(format!(
                             "{} names no Google Play service account and the app has none connected. Connect Google Play on the app's Stores tab, or add `service_account` with the name of the secret that holds the key",
                             play.source
-                        )),
-                    },
+                        ));
+                    }
+                };
+                config.enabled = true;
+                config.track = spec.track.clone();
+                if let Some(rollout) = spec.rollout {
+                    config.rollout_percent =
+                        Some(play_rollout_percent(rollout)).filter(|percent| *percent < 100.0);
                 }
+                if let Some(draft) = spec.draft {
+                    config.draft = draft;
+                }
+                if let Some(secret) = &spec.service_account {
+                    config.service_account_secret = secret.clone();
+                }
+                if let Some(dir) = &spec.listing_dir {
+                    config.listing_dir = Some(dir.clone());
+                }
+                if let Some(priority) = spec.in_app_update_priority {
+                    config.in_app_update_priority = Some(priority);
+                }
+                if let Some(upload) = spec.upload_mapping {
+                    config.upload_mapping = upload;
+                }
+                if let Some(preflight) = spec.preflight {
+                    config.preflight = preflight;
+                }
+                // The rules the settings form enforces, applied to the
+                // combination instead of failing the upload.
+                if let Some(percent) = config.rollout_percent.filter(|p| *p < 100.0) {
+                    if config.draft {
+                        notes.push(format!(
+                            "A draft has no staged rollout; ignoring the {percent}% rollout"
+                        ));
+                        config.rollout_percent = None;
+                    } else if config.track == "internal" {
+                        notes.push(format!(
+                            "The internal track has no staged rollouts; releasing to every internal tester instead of {percent}%"
+                        ));
+                        config.rollout_percent = None;
+                    }
+                }
+                Ok(Some(config))
             }
         }
     }
@@ -523,6 +524,8 @@ impl PlanPublish {
                     earliest_release_date: None,
                     release_notes_dir: None,
                     cancel_previous_submission: None,
+                    listing_dir: None,
+                    uses_non_exempt_encryption: None,
                     preflight: None,
                 },
                 source: testflight.source.clone(),
@@ -564,10 +567,16 @@ impl PlanPublish {
                             if let Some(cancel) = spec.cancel_previous_submission {
                                 plan.config.cancel_previous_submission = cancel;
                             }
+                            if let Some(dir) = &spec.listing_dir {
+                                plan.config.listing_dir = Some(dir.clone());
+                            }
                         }
                     }
                     if let Some(dir) = &spec.release_notes_dir {
                         plan.config.release_notes_dir = Some(dir.clone());
+                    }
+                    if let Some(answer) = spec.uses_non_exempt_encryption {
+                        plan.config.uses_non_exempt_encryption = answer;
                     }
                     if let Some(preflight) = spec.preflight {
                         plan.config.preflight = preflight;
@@ -1147,7 +1156,7 @@ pub struct TargetSpec {
 #[derive(Debug, Clone)]
 pub enum TargetPublish {
     Off,
-    On(PublishSpec),
+    On(Box<PublishSpec>),
 }
 
 impl TargetPublish {
@@ -1187,7 +1196,7 @@ fn deserialize_target_publish<'de, D: Deserializer<'de>>(
 
         fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
             PublishSpec::deserialize(de::value::MapAccessDeserializer::new(map))
-                .map(TargetPublish::On)
+                .map(|spec| TargetPublish::On(Box::new(spec)))
         }
     }
 
@@ -1241,6 +1250,13 @@ pub struct AppStorePublishSpec {
     /// destination app_store.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cancel_previous_submission: Option<bool>,
+    /// Repository directory with the store listing in fastlane's layout, such
+    /// as `fastlane/metadata`, for destination app_store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listing_dir: Option<String>,
+    /// The export compliance answer for builds whose Info.plist gives none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uses_non_exempt_encryption: Option<bool>,
     /// What a failed pre-flight check does: auto, block, warn or off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preflight: Option<PublishPreflight>,
@@ -1293,6 +1309,16 @@ pub struct PlayPublishSpec {
     /// app's Google Play connection decides.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_account: Option<String>,
+    /// Repository directory with the store listing in fastlane's layout, such
+    /// as `fastlane/metadata/android`, sent with every upload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listing_dir: Option<String>,
+    /// How urgent the update is for in-app updates, 0 to 5.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_app_update_priority: Option<u8>,
+    /// Upload R8's `mapping.txt` when the build made one. On by default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload_mapping: Option<bool>,
     /// What a failed pre-flight check does: auto, block, warn or off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preflight: Option<PublishPreflight>,
@@ -3148,6 +3174,14 @@ fn check_flavor_list(
     }
 }
 
+fn check_listing_dir(errors: &mut Vec<String>, path: &str, dir: &Option<String>) {
+    if let Some(dir) = dir
+        && let Err(error) = crate::validate_repository_config_path(dir.trim_end_matches('/'))
+    {
+        errors.push(format!("{path}.listing_dir {error}"));
+    }
+}
+
 fn check_target(
     errors: &mut Vec<String>,
     path: &str,
@@ -3203,6 +3237,15 @@ fn check_target(
                 "{path}.publish.play.rollout must be greater than 0 and at most 1 (0.05 is 5%)"
             ));
         }
+        if play
+            .in_app_update_priority
+            .is_some_and(|priority| priority > 5)
+        {
+            errors.push(format!(
+                "{path}.publish.play.in_app_update_priority must be between 0 and 5"
+            ));
+        }
+        check_listing_dir(errors, &format!("{path}.publish.play"), &play.listing_dir);
     }
     if let Some(testflight) = &publish.testflight {
         if *platform != BuildPlatform::Ios {
@@ -3242,9 +3285,10 @@ fn check_target(
                     || app_store.release_type.is_some()
                     || app_store.earliest_release_date.is_some()
                     || app_store.cancel_previous_submission.is_some()
+                    || app_store.listing_dir.is_some()
                 {
                     errors.push(format!(
-                        "{path}.publish.app_store.submit_for_review, phased_release, release_type, earliest_release_date and cancel_previous_submission apply to destination app_store only"
+                        "{path}.publish.app_store.submit_for_review, phased_release, release_type, earliest_release_date, cancel_previous_submission and listing_dir apply to destination app_store only"
                     ));
                 }
             }
@@ -3273,6 +3317,11 @@ fn check_target(
                 }
             }
         }
+        check_listing_dir(
+            errors,
+            &format!("{path}.publish.app_store"),
+            &app_store.listing_dir,
+        );
         if app_store.groups.iter().any(|group| group.trim().is_empty()) {
             errors.push(format!(
                 "{path}.publish.app_store.groups must not hold empty names"
@@ -4476,6 +4525,9 @@ mod tests {
                 rollout: None,
                 draft: None,
                 service_account: None,
+                listing_dir: None,
+                in_app_update_priority: None,
+                upload_mapping: None,
                 preflight: None,
             }
         );
@@ -4970,6 +5022,57 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(over.service_account_secret, "PLAY_RELEASE");
+    }
+
+    #[test]
+    fn the_file_sets_the_store_listing_and_other_upload_options() {
+        let yaml = |android: &str, ios: &str| {
+            format!(
+                "version: 2\ntargets:\n  android:\n    build: flutter build appbundle\n    publish:\n      play: {{ track: production{android} }}\n  ios:\n    build: flutter build ipa\n    publish:\n      app_store: {{ destination: app_store{ios} }}\n"
+            )
+        };
+        let settings = || RunnerPublishPlan {
+            app_store: Some(app_store_settings()),
+            ..settings(serde_json::json!({}))
+        };
+        let file = yaml(
+            ", listing_dir: fastlane/metadata/android, in_app_update_priority: 4, upload_mapping: false",
+            ", listing_dir: fastlane/metadata, uses_non_exempt_encryption: false",
+        );
+        let set = plan(&file, None).publish.apply(settings());
+        let play = set.google_play.unwrap().unwrap();
+        assert_eq!(
+            play.listing_dir.as_deref(),
+            Some("fastlane/metadata/android")
+        );
+        assert_eq!(play.in_app_update_priority, Some(4));
+        assert!(!play.upload_mapping);
+        let app_store = set.app_store.unwrap().unwrap().config;
+        assert_eq!(app_store.listing_dir.as_deref(), Some("fastlane/metadata"));
+        assert!(!app_store.uses_non_exempt_encryption);
+
+        // Left out, the settings' own values stay.
+        let kept = plan(&yaml("", ""), None).publish.apply(settings());
+        let play = kept.google_play.unwrap().unwrap();
+        assert_eq!(play.upload_mapping, play_settings().upload_mapping);
+        assert_eq!(play.listing_dir, play_settings().listing_dir);
+        assert!(
+            kept.app_store
+                .unwrap()
+                .unwrap()
+                .config
+                .uses_non_exempt_encryption
+        );
+
+        let error =
+            |android: &str, ios: &str| parse_repository_config(&yaml(android, ios)).unwrap_err();
+        assert!(error(", in_app_update_priority: 6", "").contains("must be between 0 and 5"));
+        assert!(
+            error(", listing_dir: ../outside", "").contains("play.listing_dir must not contain")
+        );
+        assert!(
+            error("", ", listing_dir: /etc").contains("app_store.listing_dir must be a relative")
+        );
     }
 
     #[test]

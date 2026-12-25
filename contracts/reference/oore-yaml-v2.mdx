@@ -310,6 +310,9 @@ file with different gates or identities. See
 | `play.rollout`                         | `android` | Staged rollout as a fraction greater than 0 and at most 1, such as `0.05` for 5%. Left out, the Google Play settings decide.                                                  |
 | `play.draft`                           | `android` | `true` creates a draft release in Play Console instead of rolling out. Left out, the Google Play settings decide.                                                             |
 | `play.service_account`                 | `android` | Name of the secret holding the Google service account JSON key. Left out, the account connected on the app's Stores tab is used.                                              |
+| `play.listing_dir`                     | `android` | Repository directory with the store listing in fastlane's layout, such as `fastlane/metadata/android`. Sent with every upload.                                                |
+| `play.in_app_update_priority`          | `android` | How urgent the update is for Google's in-app updates, 0 to 5.                                                                                                                 |
+| `play.upload_mapping`                  | `android` | `false` leaves out R8's `mapping.txt`. Left out, it is uploaded when the build made one.                                                                                      |
 | `testflight.group`                     | `ios`     | The TestFlight group to add the build to: one name, without commas, at most 128 characters, and not `app_store`.                                                              |
 | `app_store.destination`                | `ios`     | `app_store` (default) attaches the build to the App Store version; `testflight` adds it to TestFlight groups.                                                                 |
 | `app_store.groups`                     | `ios`     | TestFlight groups, for `destination: testflight`. Left out, the App Store settings' groups apply.                                                                             |
@@ -320,6 +323,8 @@ file with different gates or identities. See
 | `app_store.earliest_release_date`      | `ios`     | RFC 3339 time such as `2026-12-01T09:00:00Z`, required with `release_type: scheduled` and only allowed with it.                                                               |
 | `app_store.cancel_previous_submission` | `ios`     | `true` cancels another open App Review submission for the app before submitting. Off, the release is blocked until you cancel it.                                             |
 | `app_store.release_notes_dir`          | `ios`     | Repository directory with "What's New" per locale, as `<locale>.txt` or fastlane's `<locale>/release_notes.txt`. The top-level `release_notes` does the same for every store. |
+| `app_store.listing_dir`                | `ios`     | Repository directory with the store listing in fastlane's layout, such as `fastlane/metadata`, for `destination: app_store`. Each submitted version gets it.                  |
+| `app_store.uses_non_exempt_encryption` | `ios`     | The export compliance answer for a build whose `Info.plist` has no `ITSAppUsesNonExemptEncryption`. Left out, the answer is no.                                               |
 | `app_store.preflight`                  | `ios`     | What a failed pre-flight check does: `auto` (default), `block`, `warn` or `off`.                                                                                              |
 | `environment`                          | both      | Key of a [track](/build/distribute/environments) of the app. Not with `play`, `testflight` or `app_store`. See [Publish to a track](#publish-to-a-track).                     |
 
@@ -385,21 +390,20 @@ planned workflow publishes to a store, the file replaces the pipeline's
 Publish settings for that store:
 
 - **Google Play**: the file's `track` replaces the settings' track, and its
-  `rollout`, `draft` and `service_account` replace the settings' own where the
-  file sets them. With `service_account`, the upload needs no Google Play
-  settings; without them it sends the app version's release notes,
-  uploads `mapping.txt` and checks no expected package. Without
-  `service_account`, the pipeline must have saved Google Play settings that are
-  on. When it has, the expected package, release notes, mapping upload, in-app
-  update priority and rollout policy come from them.
+  other fields replace the settings' own where the file sets them. A pipeline
+  needs no saved Google Play settings: the upload then uses
+  `service_account`, or the account connected on the app's **Stores** tab, and
+  sends the app version's release notes. When the pipeline has saved settings
+  that are on, the expected package and rollout policy come from them, and so
+  does each field the file leaves out.
 - **App Store Connect** (`app_store` or `testflight`): the file's destination,
-  groups, `submit_for_review` and `phased_release` replace the settings' own.
+  groups and other fields replace the settings' own.
   The App Store Connect API key comes from the app's App Store Connect
   connection (or the pipeline's own key with `upload_with_signing_key`). The build must export App Store IPAs: the workflow's
   `signing.ios` identity holds App Store profiles, or the pipeline's iOS
   signing exports for the App Store. App Store Connect publishing on the
-  pipeline is optional; when it is on, the export compliance answer comes from
-  it. Release notes come from the app version.
+  pipeline is optional; when it is on, each field the file leaves out comes
+  from it. Release notes come from the app version.
 
 Stores the file does not name, version 1 files and files without `publish`
 keep the pipeline's Publish settings exactly. Turning a workflow's
@@ -412,7 +416,7 @@ artifacts, and only its `publish-play` or `publish-app-store` step fails, with
 a message saying what to fix. That happens when:
 
 - the app has no App Store connection, or a Google Play upload names no
-  `service_account` and the pipeline has no saved settings;
+  `service_account` and the app has no Google Play connection either;
 - the target builds more than one flavor, since a store takes one build
   (narrow it with `flavors: [<one flavor>]` on the workflow);
 - `track` or `group`, once vars are resolved, is not a valid name, or refers

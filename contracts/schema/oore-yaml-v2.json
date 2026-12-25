@@ -163,6 +163,20 @@
               "description": "Name of the secret holding the Google service account JSON key.",
               "type": "string"
             },
+            "listing_dir": {
+              "description": "Repository directory with the store listing in fastlane's layout, such as `fastlane/metadata/android`. Sent with every upload.",
+              "type": "string"
+            },
+            "in_app_update_priority": {
+              "description": "How urgent the update is for Google's in-app updates, 0 to 5.",
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 5
+            },
+            "upload_mapping": {
+              "description": "`false` leaves out R8's `mapping.txt`. On by default when the build made one.",
+              "type": "boolean"
+            },
             "preflight": { "$ref": "#/$defs/preflight" }
           }
         },
@@ -220,6 +234,14 @@
             },
             "cancel_previous_submission": {
               "description": "`true` cancels another open App Review submission before submitting.",
+              "type": "boolean"
+            },
+            "listing_dir": {
+              "description": "Repository directory with the store listing in fastlane's layout, such as `fastlane/metadata`, for destination app_store. Each submitted version gets it.",
+              "type": "string"
+            },
+            "uses_non_exempt_encryption": {
+              "description": "The export compliance answer for a build whose Info.plist has no `ITSAppUsesNonExemptEncryption`. Left out, the answer is no.",
               "type": "boolean"
             },
             "preflight": { "$ref": "#/$defs/preflight" }
