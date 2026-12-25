@@ -29,6 +29,11 @@ impl AscError {
     pub fn is_refusal(&self) -> bool {
         self.1
     }
+
+    /// Whether App Store Connect turned the call down with a 429.
+    pub fn is_rate_limited(&self) -> bool {
+        self.0.contains(" failed (429 ")
+    }
 }
 
 impl std::fmt::Display for AscError {
@@ -36,6 +41,8 @@ impl std::fmt::Display for AscError {
         f.write_str(&self.0)
     }
 }
+
+impl std::error::Error for AscError {}
 
 pub(crate) type AscResult<T> = Result<T, AscError>;
 
@@ -150,12 +157,24 @@ fn submission_item_versions(items: &Value) -> Vec<Option<String>> {
 }
 
 /// Whether a review submission's items would stop Oore from submitting
-/// `version_id`: anything besides that version.
+/// `version_id`: anything besides that version. With no version to compare
+/// (none is editable), a version in the submission is taken as Oore's own:
+/// Apple allows one version in progress, and once it is in the draft its state
+/// is READY_FOR_REVIEW, which is not editable.
 fn has_other_items(items: &Value, version_id: Option<&str>) -> bool {
     submission_item_versions(items)
         .iter()
-        .any(|item| item.is_none() || item.as_deref() != version_id)
+        .any(|item| match (item.as_deref(), version_id) {
+            (Some(item), Some(own)) => item != own,
+            (Some(_), None) => false,
+            (None, _) => true,
+        })
 }
+
+/// What `submit_for_review` fails with after it canceled another submission
+/// and before it submitted this version.
+pub(crate) const CANCELED_PREVIOUS_SUBMISSION: &str =
+    "Canceled the previous review submission in App Store Connect; submitting this version next";
 
 /// Review submissions Oore adds its version to: the open draft, or a rejected
 /// one that is submitted again.
@@ -717,7 +736,8 @@ impl<'a> AppStoreConnect<'a> {
     }
 
     /// Whether an open review submission holds items other than `version_id`,
-    /// the version Oore would submit, which would stop the submission.
+    /// the version Oore would submit, which would stop the submission. `None`
+    /// when the app has no editable version.
     pub async fn open_submission_has_other_items(
         &self,
         app_id: &str,
@@ -813,6 +833,8 @@ pub(crate) trait AscApi {
         release_type: &str,
         earliest_release_date: Option<&str>,
     ) -> AscResult<()>;
+    async fn version_state(&self, version_id: &str) -> AscResult<String>;
+    async fn version_build_id(&self, version_id: &str) -> AscResult<Option<String>>;
     async fn phased_release(&self, version_id: &str) -> AscResult<Option<AscPhasedRelease>>;
     /// Sets the phased release to `ACTIVE`, `PAUSED` or `COMPLETE`.
     async fn set_phased_release_state(&self, phased_id: &str, state: &str) -> AscResult<()>;
@@ -824,6 +846,14 @@ pub(crate) trait AscApi {
 }
 
 impl AscApi for AppStoreConnect<'_> {
+    async fn version_state(&self, version_id: &str) -> AscResult<String> {
+        AppStoreConnect::version_state(self, version_id).await
+    }
+
+    async fn version_build_id(&self, version_id: &str) -> AscResult<Option<String>> {
+        AppStoreConnect::version_build_id(self, version_id).await
+    }
+
     async fn perf_power_metrics(&self, app_id: &str) -> AscResult<Value> {
         let body = self
             .send(
@@ -1284,9 +1314,7 @@ impl AscApi for AppStoreConnect<'_> {
                 json!({ "canceled": true }),
             )
             .await?;
-            return Err(AscError::new(
-                "Canceled the previous review submission in App Store Connect; submitting this version next",
-            ));
+            return Err(AscError::new(CANCELED_PREVIOUS_SUBMISSION));
         }
         if item_versions.is_empty() {
             self.post(
@@ -1413,7 +1441,8 @@ mod tests {
         let own = json!({"data": [items["data"][0]]});
         assert!(!has_other_items(&own, Some("v1")));
         assert!(has_other_items(&own, Some("v2")));
-        assert!(has_other_items(&own, None));
+        assert!(!has_other_items(&own, None));
+        assert!(has_other_items(&items, None));
         assert!(!has_other_items(&json!({"data": []}), None));
         assert!(version_is_editable("PREPARE_FOR_SUBMISSION"));
         assert!(version_is_editable("DEVELOPER_REJECTED"));

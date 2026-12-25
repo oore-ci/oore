@@ -31,6 +31,10 @@ send you fake events.
   `state` in the payload, or fetch the build, rather than relying on order.
 - A channel limited to one app receives only that app's events. Runner
   events go only to channels for all apps.
+- An environment, a step on an app's release path, can name a channel of its
+  own. Its release and promotion events then go to that channel only. The
+  channel's own event filter still applies. Events it does not take, and all
+  of them while it is off or deleted, go to every other matching channel.
 - **Send test** on the channel's page sends a `build.test` event.
 
 ## Check the signature
@@ -94,6 +98,7 @@ added; ignore the ones you do not know.
 | `release.rollout_step_raised`, `release.rollout_halted`, `release.rollout_completed`                                                                                                                                            | `rollout_step_raised`, `rollout_halted`, `rollout_completed`                                                                                                    | [Release](#release-events)      |
 | `signing.expiring`                                                                                                                                                                                                              | `signing_expiring`                                                                                                                                              | [Signing](#signing-expiry)      |
 | `approval.requested`                                                                                                                                                                                                            | `approval_requested`                                                                                                                                            | [Approval](#approval-requested) |
+| `promotion.requested`, `promotion.approved`, `promotion.rejected`                                                                                                                                                               | `promotion_requested`, `promotion_approved`, `promotion_rejected`                                                                                               | [Promotion](#promotion-events)  |
 | `runner.offline`                                                                                                                                                                                                                | `runner_offline`                                                                                                                                                | [Runner](#runner-offline)       |
 | `build.test`                                                                                                                                                                                                                    | sent by **Send test** only                                                                                                                                      | [Build](#build-events)          |
 
@@ -256,6 +261,46 @@ Sent when an API token set to "ask a person first" makes a call that needs
 a person's approval. `project_id` and `project_name` are `null` for a call
 that is not about one app. `web_path` is where in the web UI to approve or
 deny it. See [API tokens](/team/api-tokens#ask-a-person-first).
+
+### Promotion events
+
+```json
+{
+  "event": "promotion.requested",
+  "project_id": "0198f3a0-1b2c-7d3e-8f40-5a6b7c8d9e0f",
+  "project_name": "FlutterShop",
+  "promotion": {
+    "id": "0198f410-1234-7abc-8def-0123456789ab",
+    "build_id": "0198f3c2-7d4e-7a51-9a5e-2f1c0b7d9e11",
+    "build_number": 142,
+    "version_name": "2.4.0",
+    "version_code": 142,
+    "environment_id": "0198f3a5-5555-7666-8777-888899990000",
+    "environment_key": "production",
+    "environment_name": "Production",
+    "store": "google_play",
+    "track": "production",
+    "source_release_id": "0198f400-0a0b-7c0d-8e0f-101112131415",
+    "source_environment_name": "Internal testing",
+    "source_track": "internal",
+    "reason": "QA signed off",
+    "requested_by_email": "dev@example.com",
+    "decision_reason": null,
+    "decided_by_email": null,
+    "web_path": "/apps/0198f3a0-1b2c-7d3e-8f40-5a6b7c8d9e0f?tab=releases"
+  },
+  "timestamp": 1763305200
+}
+```
+
+`promotion.requested` is sent when a promotion into an environment that
+requires approval starts to wait. `promotion.approved` and `promotion.rejected` are
+sent when someone decides, with `decided_by_email` and `decision_reason`
+filled in. Deleting the environment rejects its waiting
+promotions. Approving
+starts the store change; the release events that follow say how it went. A
+promotion that needs no approval sends only release events. `web_path` is
+where in the web UI to decide it.
 
 ### Runner offline
 

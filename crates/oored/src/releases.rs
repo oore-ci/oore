@@ -91,6 +91,17 @@ pub enum StoreObservation {
     Other,
 }
 
+/// Where the store has a version Oore is about to submit for review.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoreSubmission {
+    /// It can be submitted.
+    Ready,
+    /// It is with the store's review, or past it.
+    Submitted,
+    /// It cannot be submitted, and why.
+    Unavailable(String),
+}
+
 /// Outbound store calls made from the daemon host.
 pub trait ReleaseStoreClient: Send + Sync {
     /// The release as the store has it now. `None` when the store is not read.
@@ -115,6 +126,15 @@ pub trait ReleaseStoreClient: Send + Sync {
         action: StoreAction,
     ) -> BoxFuture<'a, anyhow::Result<()>> {
         Box::pin(async move { anyhow::bail!("this store does not support {action:?}") })
+    }
+
+    /// Whether the release's version was submitted for review, as the store
+    /// has it now. Changes nothing.
+    fn submission<'a>(
+        &'a self,
+        _release: &'a Release,
+    ) -> BoxFuture<'a, anyhow::Result<StoreSubmission>> {
+        Box::pin(async { anyhow::bail!("this store has no review submissions") })
     }
 
     /// Current crash rate (0..1) for the release, if the store reports one.
@@ -356,7 +376,7 @@ impl ReleaseChange {
 
 /// One lock per release, held from the read through the store call to the
 /// row update, so two changes to one release never interleave.
-fn release_lock(release_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+pub(crate) fn release_lock(release_id: &str) -> Arc<tokio::sync::Mutex<()>> {
     static LOCKS: LazyLock<Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>> =
         LazyLock::new(Mutex::default);
     let mut locks = LOCKS
@@ -534,6 +554,14 @@ pub(crate) fn allowed_actions(
     actions
 }
 
+/// Fill in what a caller with `role` may do with `release` right now.
+pub(crate) fn set_allowed_actions(role: &EffectiveProjectRole, release: &mut Release) {
+    release.allowed_actions = allowed_actions(role, release);
+    release.can_schedule_submission =
+        check_project_permission(role, ProjectPermission::ManageReleases)
+            && crate::submission_schedule::is_submittable(release);
+}
+
 /// The store console page for a release: its App Store Connect version or
 /// TestFlight build list, or the app in Play Console.
 pub(crate) fn console_url(
@@ -565,6 +593,9 @@ macro_rules! release_columns {
          au.email AS approved_by_email, env.name AS environment_name, \
          asl.last_error AS store_error, asl.failing_since AS store_error_since, asl.store_status, \
          asl.asc_app_id AS asc_app_id, asl.beta_usage_json, \
+         sub.id AS submission_id, sub.submit_at AS submission_at, \
+         sub.status AS submission_status, sub.error AS submission_error, \
+         su.email AS submission_by_email, \
          asl.phased_state, asl.phased_day, asl.phased_read_at, asl.phased_policy_note, \
          (SELECT h.reason FROM release_history h WHERE h.release_id = r.id \
           ORDER BY h.at DESC, h.rowid DESC LIMIT 1) AS state_reason, \
@@ -589,6 +620,10 @@ macro_rules! release_joins {
          LEFT JOIN projects p ON p.id = r.project_id \
          LEFT JOIN builds b ON b.id = r.build_id \
          LEFT JOIN users au ON au.id = r.approved_by \
+         LEFT JOIN submission_schedules sub ON sub.id = (SELECT s2.id FROM submission_schedules s2 \
+             WHERE s2.release_id = r.id ORDER BY s2.created_at DESC, s2.rowid DESC LIMIT 1) \
+             AND sub.status IN ('scheduled', 'submitting', 'failed') \
+         LEFT JOIN users su ON su.id = sub.created_by \
          LEFT JOIN project_environments env ON env.id = r.environment_id"
     };
 }
@@ -679,6 +714,9 @@ pub(crate) fn row_to_release(row: &SqliteRow) -> Result<Release, ReleaseError> {
         phased_release: phased_release_status(row, state),
         testflight_usage: beta_usage.and_then(|raw| serde_json::from_str(&raw).ok()),
         auto_rollout: row.flag("auto_rollout"),
+        submission_schedule: crate::submission_schedule::from_release_row(row)
+            .map_err(parse_err)?,
+        can_schedule_submission: false,
         created_at: row.get("created_at"),
         updated_at: row.get("updated_at"),
     };
@@ -703,7 +741,7 @@ pub(crate) async fn load_release<'e>(
     row_to_release(&row)
 }
 
-fn publish(
+pub(crate) fn publish(
     scheduler: &Scheduler,
     release: &Release,
     kind: ReleaseEventKind,
@@ -728,7 +766,7 @@ fn publish(
     });
 }
 
-async fn audit(
+pub(crate) async fn audit(
     pool: &SqlitePool,
     action: &str,
     release_id: &str,
@@ -1270,7 +1308,7 @@ pub(crate) async fn sync_release_with_store(
 // ── Rollout schedule ────────────────────────────────────────────
 
 /// A history note that the schedule is held or continues, without a change.
-async fn note_rollout_hold(
+pub(crate) async fn note_rollout_hold(
     pool: &SqlitePool,
     release: &Release,
     reason: &str,
@@ -1557,7 +1595,7 @@ fn parse_limit(limit: Option<i64>) -> Result<i64, ApiFailure> {
     Ok(limit)
 }
 
-async fn load_readable_release(
+pub(crate) async fn load_readable_release(
     state: &AppState,
     auth: &AuthUser,
     release_id: &str,
@@ -1672,7 +1710,7 @@ pub async fn list_releases(
     let mut releases = Vec::with_capacity(rows.len());
     for row in &rows {
         let mut release = row_to_release(row).map_err(ReleaseError::into_api)?;
-        release.allowed_actions = allowed_actions(&row_role(&auth, row), &release);
+        set_allowed_actions(&row_role(&auth, row), &mut release);
         releases.push(release);
     }
     Ok(Json(ListReleasesResponse { releases, total }))
@@ -1702,7 +1740,7 @@ pub async fn get_release(
     Path(release_id): Path<String>,
 ) -> ApiResult<ReleaseDetailResponse> {
     let (mut release, role) = load_readable_release(&state, &auth, &release_id).await?;
-    release.allowed_actions = allowed_actions(&role, &release);
+    set_allowed_actions(&role, &mut release);
     let history =
         sqlx::query("SELECT * FROM release_history WHERE release_id = ?1 ORDER BY at, rowid")
             .bind(&release_id)
@@ -1788,7 +1826,7 @@ pub async fn create_release_handler(
     )
     .await
     .map_err(ReleaseError::into_api)?;
-    release.allowed_actions = allowed_actions(&role, &release);
+    set_allowed_actions(&role, &mut release);
     Ok(Json(release))
 }
 
@@ -2003,7 +2041,7 @@ pub async fn release_action(
             release
         }
     };
-    release.allowed_actions = allowed_actions(&role, &release);
+    set_allowed_actions(&role, &mut release);
     Ok(Json(release))
 }
 
@@ -3029,6 +3067,8 @@ pub(crate) mod tests {
             testflight_usage: None,
             console_url: None,
             auto_rollout: true,
+            submission_schedule: None,
+            can_schedule_submission: false,
             created_at: 0,
             updated_at: 0,
         };

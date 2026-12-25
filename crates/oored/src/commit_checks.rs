@@ -4,6 +4,8 @@
 //! A build is due for a report while `scm_reported_status` differs from its
 //! status, so every transition is picked up however it happened.
 
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, SecondsFormat};
@@ -12,6 +14,7 @@ use oore_contract::{
     SizeBudget, SizeBudgetMode, StepResult, TargetSizeBudget, pipeline_config::platform_key,
 };
 use sqlx::{Row, SqlitePool};
+use tokio::task::{Id, JoinError, JoinSet};
 use tracing::{debug, warn};
 use url::Url;
 
@@ -27,9 +30,20 @@ use crate::integrations::{github, gitlab, scm_http_client};
 use crate::util::now_unix;
 
 const REPORT_INTERVAL: Duration = Duration::from_secs(2);
-const REPORT_BATCH_SIZE: i64 = 20;
+/// Builds reported to one source at once.
+///
+/// GitHub asks for few concurrent writes. It allows 100 concurrent requests,
+/// shared by everything the app does, and 900 points a minute, where a write
+/// costs 5 (<https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api>).
+/// Five builds take a small part of the first and get a burst out quickly;
+/// a longer burst that reaches the second pauses the source.
+const REPORTS_PER_SOURCE: usize = 5;
 const MAX_REPORT_ATTEMPTS: i64 = 6;
 const RETRY_BASE_SECS: i64 = 5;
+/// The wait after a rate limit that does not say how long, as GitHub asks.
+/// It doubles while the source keeps limiting.
+const RATE_LIMIT_SECS: i64 = 60;
+const MAX_RATE_LIMIT_SECS: i64 = 60 * 60;
 
 /// A report the source refused for good, such as a read-only credential.
 /// Retrying cannot help, so the build is marked reported at once.
@@ -44,82 +58,318 @@ impl std::fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
+/// The source takes no more requests for now, for `wait_secs` if it said so.
+/// Nothing is wrong with the report, so this does not count as an attempt.
+#[derive(Debug)]
+pub(crate) struct RateLimited {
+    pub wait_secs: Option<i64>,
+}
+
+impl std::fmt::Display for RateLimited {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the source is limiting requests")
+    }
+}
+
+impl std::error::Error for RateLimited {}
+
 pub fn start_commit_check_reporter(pool: SqlitePool, encryption_key: Vec<u8>) {
     tokio::spawn(async move {
+        let mut reporter = Reporter::new(pool, &encryption_key, github::GITHUB_API_BASE_URL);
         loop {
-            tokio::time::sleep(REPORT_INTERVAL).await;
-            if let Err(error) =
-                report_due_builds(&pool, &encryption_key, github::GITHUB_API_BASE_URL).await
-            {
+            // Reports still running, such as those of a source that does not
+            // answer, never hold up the next look for due builds.
+            let next_look = tokio::time::sleep(REPORT_INTERVAL);
+            tokio::pin!(next_look);
+            loop {
+                tokio::select! {
+                    () = &mut next_look => break,
+                    Some(done) = reporter.running.join_next_with_id() => {
+                        reporter.finish(done);
+                        reporter.start_reports();
+                    }
+                }
+            }
+            if let Err(error) = reporter.load_due().await {
                 warn!(%error, "commit check reporter failed");
             }
+            reporter.start_reports();
         }
     });
 }
 
+/// A build due for a report.
+struct DueBuild {
+    id: String,
+    /// The integration it reports to. Empty for a build without a source,
+    /// which only has to be marked.
+    source: String,
+    /// What it writes to on the source. Builds that share one of these
+    /// report one after the other, oldest first.
+    targets: Vec<String>,
+}
+
+/// Reports builds, a few at a time per source.
+struct Reporter {
+    pool: SqlitePool,
+    encryption_key: Arc<[u8]>,
+    github_api_base_url: Arc<str>,
+    /// Builds waiting for their turn, oldest first.
+    queue: Vec<DueBuild>,
+    running: JoinSet<ReportOutcome>,
+    reporting: HashMap<Id, DueBuild>,
+    /// Sources that limit requests: until when, and how often in a row.
+    paused: HashMap<String, (i64, u32)>,
+}
+
+enum ReportOutcome {
+    Reported,
+    Failed,
+    RateLimited { wait_secs: Option<i64> },
+}
+
+impl Reporter {
+    fn new(pool: SqlitePool, encryption_key: &[u8], github_api_base_url: &str) -> Self {
+        Self {
+            pool,
+            encryption_key: encryption_key.into(),
+            github_api_base_url: github_api_base_url.into(),
+            queue: Vec::new(),
+            running: JoinSet::new(),
+            reporting: HashMap::new(),
+            paused: HashMap::new(),
+        }
+    }
+
+    /// Queues every due build that is not being reported.
+    async fn load_due(&mut self) -> anyhow::Result<()> {
+        let rows = sqlx::query(
+            "SELECT b.id, b.pipeline_id, b.commit_sha, i.id AS source, i.provider, \
+                    r.id AS repository_id, r.full_name, \
+                    CAST(json_extract(w.payload, '$.number') AS INTEGER) AS pr_number \
+             FROM builds b \
+             LEFT JOIN projects p ON p.id = b.project_id \
+             LEFT JOIN integration_repositories r ON r.id = p.repository_id \
+             LEFT JOIN integration_installations inst ON inst.id = r.installation_id \
+             LEFT JOIN integrations i ON i.id = inst.integration_id \
+             LEFT JOIN integration_webhooks w \
+               ON w.id = b.webhook_id AND b.trigger_event = 'pull_request' \
+             WHERE b.scm_reported_status IS NOT b.status \
+               AND (b.scm_report_after IS NULL OR b.scm_report_after <= ?1 \
+                    OR b.scm_attempted_status IS NOT b.status) \
+             ORDER BY b.created_at, b.build_number",
+        )
+        .bind(now_unix())
+        .fetch_all(&self.pool)
+        .await?;
+        let reporting: HashSet<&str> = self.reporting.values().map(|b| b.id.as_str()).collect();
+        self.queue = rows
+            .iter()
+            .filter(|row| !reporting.contains(row.get::<&str, _>("id")))
+            .map(|row| {
+                let pipeline: &str = row.get("pipeline_id");
+                let commit: Option<&str> = row.get("commit_sha");
+                let commit = commit.unwrap_or_default();
+                let mut targets = Vec::new();
+                if row.get::<Option<&str>, _>("provider") == Some("gitlab") {
+                    // GitLab answers 409 to two updates of one commit at once.
+                    let repository: &str = row.get("repository_id");
+                    targets.push(format!("commit {repository} {commit}"));
+                } else {
+                    targets.push(format!("check {pipeline} {commit}"));
+                    if let Some(number) = row.get::<Option<i64>, _>("pr_number") {
+                        targets.push(format!("comment {pipeline} {number}"));
+                    }
+                }
+                DueBuild {
+                    id: row.get("id"),
+                    source: row.get::<Option<String>, _>("source").unwrap_or_default(),
+                    targets,
+                }
+            })
+            .collect();
+        Ok(())
+    }
+
+    /// Starts the queued builds whose source and targets are free.
+    fn start_reports(&mut self) {
+        let now = now_unix();
+        let mut running: HashMap<String, usize> = HashMap::new();
+        let mut taken: HashSet<String> = HashSet::new();
+        for build in self.reporting.values() {
+            *running.entry(build.source.clone()).or_default() += 1;
+            taken.extend(build.targets.iter().cloned());
+        }
+        for build in std::mem::take(&mut self.queue) {
+            let on_source = running.entry(build.source.clone()).or_default();
+            let paused = self
+                .paused
+                .get(&build.source)
+                .is_some_and(|(until, _)| *until > now);
+            let free = !paused
+                && *on_source < REPORTS_PER_SOURCE
+                && !build.targets.iter().any(|target| taken.contains(target));
+            // Also when it has to wait, so that no newer build overtakes it.
+            taken.extend(build.targets.iter().cloned());
+            if !free {
+                self.queue.push(build);
+                continue;
+            }
+            *on_source += 1;
+            let task = self.running.spawn(report_due_build(
+                self.pool.clone(),
+                self.encryption_key.clone(),
+                self.github_api_base_url.clone(),
+                build.id.clone(),
+            ));
+            self.reporting.insert(task.id(), build);
+        }
+    }
+
+    /// Frees a finished report's place, and pauses a source that asked for it.
+    fn finish(&mut self, done: Result<(Id, ReportOutcome), JoinError>) {
+        let (id, outcome) = match done {
+            Ok(done) => done,
+            Err(error) => {
+                warn!(%error, "build status report stopped");
+                (error.id(), ReportOutcome::Failed)
+            }
+        };
+        let Some(DueBuild { source, .. }) = self.reporting.remove(&id) else {
+            return;
+        };
+        match outcome {
+            ReportOutcome::Reported => {
+                // Reports sent before the limit may still succeed during it.
+                if self
+                    .paused
+                    .get(&source)
+                    .is_some_and(|(until, _)| *until <= now_unix())
+                {
+                    self.paused.remove(&source);
+                }
+            }
+            ReportOutcome::Failed => {}
+            ReportOutcome::RateLimited { wait_secs } => {
+                let now = now_unix();
+                let (until, times) = self.paused.get(&source).copied().unwrap_or((0, 0));
+                // Reports that were running together count as one.
+                let times = if until > now { times } else { times + 1 };
+                let wait = wait_secs
+                    .unwrap_or(RATE_LIMIT_SECS << (times.saturating_sub(1)).min(6))
+                    .clamp(1, MAX_RATE_LIMIT_SECS);
+                warn!(
+                    source,
+                    wait, "source limits requests; its status reports wait"
+                );
+                self.paused.insert(source, (until.max(now + wait), times));
+            }
+        }
+    }
+}
+
+/// Reports every due build, and waits for the reports.
+#[cfg(test)]
 async fn report_due_builds(
     pool: &SqlitePool,
     encryption_key: &[u8],
     github_api_base_url: &str,
 ) -> anyhow::Result<()> {
-    let now = now_unix();
-    let rows = sqlx::query(
-        "SELECT id, status, scm_reported_status, scm_report_attempts FROM builds \
-         WHERE scm_reported_status IS NOT status \
-           AND (scm_report_after IS NULL OR scm_report_after <= ?1) \
-         ORDER BY created_at LIMIT ?2",
-    )
-    .bind(now)
-    .bind(REPORT_BATCH_SIZE)
-    .fetch_all(pool)
-    .await?;
-
-    for row in rows {
-        let build_id: String = row.get("id");
-        let status: String = row.get("status");
-        let reported: Option<String> = row.get("scm_reported_status");
-        let attempts: i64 = row.get("scm_report_attempts");
-
-        let result = report_build(
-            pool,
-            encryption_key,
-            github_api_base_url,
-            &build_id,
-            reported.as_deref(),
-        )
-        .await;
-        let give_up = match &result {
-            Ok(()) => true,
-            Err(error) if error.downcast_ref::<Refused>().is_some() => {
-                warn!(%error, build_id, "source refused the build status report");
-                true
-            }
-            Err(error) => {
-                warn!(%error, build_id, attempt = attempts + 1, "build status report failed");
-                attempts + 1 >= MAX_REPORT_ATTEMPTS
-            }
-        };
-        if give_up {
-            sqlx::query(
-                "UPDATE builds SET scm_reported_status = ?2, scm_report_attempts = 0, \
-                 scm_report_after = NULL WHERE id = ?1",
-            )
-            .bind(&build_id)
-            .bind(&status)
-            .execute(pool)
-            .await?;
-        } else {
-            sqlx::query(
-                "UPDATE builds SET scm_report_attempts = ?2, scm_report_after = ?3 WHERE id = ?1",
-            )
-            .bind(&build_id)
-            .bind(attempts + 1)
-            .bind(now + RETRY_BASE_SECS * (1 << attempts.min(10)))
-            .execute(pool)
-            .await?;
-        }
+    let mut reporter = Reporter::new(pool.clone(), encryption_key, github_api_base_url);
+    reporter.load_due().await?;
+    reporter.start_reports();
+    while let Some(done) = reporter.running.join_next_with_id().await {
+        reporter.finish(done);
+        reporter.start_reports();
     }
     Ok(())
+}
+
+async fn report_due_build(
+    pool: SqlitePool,
+    encryption_key: Arc<[u8]>,
+    github_api_base_url: Arc<str>,
+    build_id: String,
+) -> ReportOutcome {
+    match try_report_due_build(&pool, &encryption_key, &github_api_base_url, &build_id).await {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            warn!(%error, build_id, "failed to record a build status report");
+            ReportOutcome::Failed
+        }
+    }
+}
+
+async fn try_report_due_build(
+    pool: &SqlitePool,
+    encryption_key: &[u8],
+    github_api_base_url: &str,
+    build_id: &str,
+) -> anyhow::Result<ReportOutcome> {
+    // The build may have moved on while it waited for its turn.
+    let Some(row) = sqlx::query(
+        "SELECT status, scm_reported_status, \
+                iif(scm_attempted_status IS status, scm_report_attempts, 0) AS attempts \
+         FROM builds WHERE id = ?1",
+    )
+    .bind(build_id)
+    .fetch_optional(pool)
+    .await?
+    else {
+        return Ok(ReportOutcome::Reported);
+    };
+    let status: String = row.get("status");
+    let reported: Option<String> = row.get("scm_reported_status");
+    let attempts: i64 = row.get("attempts");
+
+    let result = report_build(
+        pool,
+        encryption_key,
+        github_api_base_url,
+        build_id,
+        reported.as_deref(),
+    )
+    .await;
+    let (settled, outcome) = match &result {
+        Ok(()) => (true, ReportOutcome::Reported),
+        Err(error) => {
+            if let Some(limit) = error.downcast_ref::<RateLimited>() {
+                // Still due: it goes again when the source's pause ends.
+                return Ok(ReportOutcome::RateLimited {
+                    wait_secs: limit.wait_secs,
+                });
+            }
+            if error.downcast_ref::<Refused>().is_some() {
+                warn!(%error, build_id, "source refused the build status report");
+                (true, ReportOutcome::Failed)
+            } else {
+                warn!(%error, build_id, attempt = attempts + 1, "build status report failed");
+                (attempts + 1 >= MAX_REPORT_ATTEMPTS, ReportOutcome::Failed)
+            }
+        }
+    };
+    if settled {
+        sqlx::query(
+            "UPDATE builds SET scm_reported_status = ?2, scm_report_attempts = 0, \
+             scm_report_after = NULL WHERE id = ?1",
+        )
+        .bind(build_id)
+        .bind(&status)
+        .execute(pool)
+        .await?;
+    } else {
+        sqlx::query(
+            "UPDATE builds SET scm_attempted_status = ?2, scm_report_attempts = ?3, \
+             scm_report_after = ?4 WHERE id = ?1",
+        )
+        .bind(build_id)
+        .bind(&status)
+        .bind(attempts + 1)
+        .bind(now_unix() + RETRY_BASE_SECS * (1 << attempts.min(10)))
+        .execute(pool)
+        .await?;
+    }
+    Ok(outcome)
 }
 
 /// Where a check reports a build's state: queued, running or a final result.
@@ -1196,21 +1446,35 @@ async fn report_build(
     match ctx.provider.as_str() {
         "github" => {
             let client = scm_http_client().map_err(|e| anyhow::anyhow!(e))?;
-            let token = github::load_installation_access_token(
-                client,
+            let (integration, installation) = (&ctx.integration_id, &ctx.installation_external_id);
+            let (ctx, reports, artifacts) = (&ctx, &reports, &artifacts);
+            github::with_installation_token(
                 pool,
                 encryption_key,
-                &ctx.integration_id,
-                &ctx.installation_external_id,
+                integration,
+                installation,
+                |token| async move {
+                    report_github(pool, client, github_api_base_url, &token, ctx, reports).await
+                },
             )
-            .await
-            .map_err(|(_, axum::Json(e))| anyhow::anyhow!(e.error))?;
-            report_github(pool, client, github_api_base_url, &token, &ctx, &reports).await?;
+            .await?;
             if ctx.status.is_terminal()
-                && let Err(error) =
-                    report_pr_comment(pool, client, github_api_base_url, &token, &ctx, &artifacts)
-                        .await
+                && let Err(error) = github::with_installation_token(
+                    pool,
+                    encryption_key,
+                    integration,
+                    installation,
+                    |token| async move {
+                        report_pr_comment(pool, client, github_api_base_url, &token, ctx, artifacts)
+                            .await
+                    },
+                )
+                .await
             {
+                // The comment goes again with the checks when the limit ends.
+                if error.downcast_ref::<RateLimited>().is_some() {
+                    return Err(error);
+                }
                 // A missing permission must not fail the checks, which did post.
                 warn!(%error, build_id = %ctx.build_id, "failed to update the pull request comment");
             }
@@ -1219,6 +1483,7 @@ async fn report_build(
         "gitlab" => {
             for report in &reports {
                 let name = format!("Oore: {}", report.name);
+                // GitLab finds a status by its name, so it needs no id.
                 if let CheckOwner::Newer = check_owner(pool, &ctx, &report.platform).await? {
                     continue;
                 }
@@ -1260,6 +1525,11 @@ async fn pull_request_number(pool: &SqlitePool, build_id: &str) -> anyhow::Resul
     .flatten())
 }
 
+/// The hidden line a pipeline's comment starts with.
+fn pr_comment_marker(pipeline_id: &str) -> String {
+    format!("<!-- oore-pr-comment:{pipeline_id} -->")
+}
+
 /// The pull request comment: the build's result and one install link per
 /// installable file, so reviewers do not have to open the checks.
 fn pr_comment_body(ctx: &BuildContext, base: Option<&Url>, artifacts: &[ArtifactLink]) -> String {
@@ -1276,8 +1546,8 @@ fn pr_comment_body(ctx: &BuildContext, base: Option<&Url>, artifacts: &[Artifact
         .unwrap_or_else(|| format!("#{}", ctx.build_number));
     let short_sha: String = ctx.commit_sha.chars().take(7).collect();
     let mut body = format!(
-        "<!-- oore-pr-comment:{} -->\n**Oore · {}**: build {build_link} {status} for {short_sha}.\n",
-        ctx.pipeline_id,
+        "{}\n**Oore · {}**: build {build_link} {status} for {short_sha}.\n",
+        pr_comment_marker(&ctx.pipeline_id),
         markdown_text(&ctx.pipeline_name),
     );
     let installs: Vec<(&ArtifactLink, &String)> = artifacts
@@ -1317,7 +1587,8 @@ async fn report_pr_comment(
         return Ok(());
     };
     let existing = sqlx::query(
-        "SELECT c.external_id, owner.created_at AS owner_created_at FROM scm_pr_comments c \
+        "SELECT c.external_id, c.updated_at, owner.created_at AS owner_created_at, \
+                owner.build_number AS owner_number FROM scm_pr_comments c \
          LEFT JOIN builds owner ON owner.id = c.build_id \
          WHERE c.pipeline_id = ?1 AND c.repository_full_name = ?2 AND c.pr_number = ?3",
     )
@@ -1329,12 +1600,28 @@ async fn report_pr_comment(
     // An older build finishing late leaves a newer build's comment alone.
     if existing
         .as_ref()
-        .and_then(|row| row.get::<Option<i64>, _>("owner_created_at"))
-        .is_some_and(|created_at| created_at > ctx.created_at)
+        .is_some_and(|row| owner_is_newer(row, ctx))
     {
         return Ok(());
     }
-    let existing_id: Option<String> = existing.map(|row| row.get("external_id"));
+    let existing_id = match existing {
+        Some(row) if row.get::<&str, _>("external_id") == OUTCOME_UNKNOWN => {
+            github::find_pr_comment(
+                client,
+                api_base_url,
+                token,
+                &ctx.full_name,
+                pr_number,
+                &pr_comment_marker(&ctx.pipeline_id),
+                row.get("updated_at"),
+            )
+            .await?
+        }
+        row => row.map(|row| row.get("external_id")),
+    };
+    if existing_id.is_none() {
+        record_pr_comment(pool, ctx, pr_number, OUTCOME_UNKNOWN, None).await?;
+    }
     let base = frontend_base_url(pool).await;
     let body = pr_comment_body(ctx, base.as_ref(), artifacts);
     let id = github::upsert_pr_comment(
@@ -1347,6 +1634,16 @@ async fn report_pr_comment(
         &body,
     )
     .await?;
+    record_pr_comment(pool, ctx, pr_number, &id, Some(&ctx.build_id)).await
+}
+
+async fn record_pr_comment(
+    pool: &SqlitePool,
+    ctx: &BuildContext,
+    pr_number: i64,
+    external_id: &str,
+    build_id: Option<&str>,
+) -> anyhow::Result<()> {
     sqlx::query(
         "INSERT INTO scm_pr_comments (pipeline_id, repository_full_name, pr_number, external_id, build_id, updated_at) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
@@ -1356,12 +1653,28 @@ async fn report_pr_comment(
     .bind(&ctx.pipeline_id)
     .bind(&ctx.full_name)
     .bind(pr_number)
-    .bind(&id)
-    .bind(&ctx.build_id)
+    .bind(external_id)
+    .bind(build_id)
     .bind(now_unix())
     .execute(pool)
     .await?;
     Ok(())
+}
+
+/// Recorded as the id of a check or comment just before asking GitHub to make
+/// it. Still there later, GitHub may have made it without us hearing its id,
+/// because the call timed out or the daemon stopped. It is then looked up, so
+/// that there are never two.
+const OUTCOME_UNKNOWN: &str = "";
+
+/// Whether the build that last wrote something is newer than this one. Build
+/// numbers tell apart builds made within one second.
+fn owner_is_newer(row: &sqlx::sqlite::SqliteRow, ctx: &BuildContext) -> bool {
+    let created_at: Option<i64> = row.get("owner_created_at");
+    let number: Option<i64> = row.get("owner_number");
+    created_at
+        .zip(number)
+        .is_some_and(|owner| owner > (ctx.created_at, ctx.build_number))
 }
 
 /// Who reports a platform's check for a pipeline and commit. The newest
@@ -1371,6 +1684,9 @@ enum CheckOwner {
     Newer,
     /// This build may report, updating the existing check if there is one.
     This(Option<String>),
+    /// This build may report. GitHub was asked to make the check for the given
+    /// build, and whether it did is not known.
+    Unknown(Option<String>),
 }
 
 async fn check_owner(
@@ -1379,7 +1695,8 @@ async fn check_owner(
     platform: &str,
 ) -> anyhow::Result<CheckOwner> {
     let Some(row) = sqlx::query(
-        "SELECT c.external_id, c.build_id, owner.created_at AS owner_created_at \
+        "SELECT c.external_id, c.build_id, owner.created_at AS owner_created_at, \
+                owner.build_number AS owner_number \
          FROM scm_check_runs c LEFT JOIN builds owner ON owner.id = c.build_id \
          WHERE c.pipeline_id = ?1 AND c.commit_sha = ?2 AND c.platform = ?3",
     )
@@ -1391,15 +1708,15 @@ async fn check_owner(
     else {
         return Ok(CheckOwner::This(None));
     };
-    let owner: Option<String> = row.get("build_id");
-    let owner_created_at: Option<i64> = row.get("owner_created_at");
-    if owner.as_deref() != Some(ctx.build_id.as_str())
-        && owner_created_at.is_some_and(|created_at| created_at > ctx.created_at)
-    {
+    if owner_is_newer(&row, ctx) {
         debug!(build_id = %ctx.build_id, "a newer build owns this check");
         return Ok(CheckOwner::Newer);
     }
-    Ok(CheckOwner::This(Some(row.get("external_id"))))
+    let external_id: String = row.get("external_id");
+    if external_id == OUTCOME_UNKNOWN {
+        return Ok(CheckOwner::Unknown(row.get("build_id")));
+    }
+    Ok(CheckOwner::This(Some(external_id)))
 }
 
 async fn record_check_owner(
@@ -1436,9 +1753,25 @@ async fn report_github(
     reports: &[PlatformReport],
 ) -> anyhow::Result<()> {
     for report in reports {
-        let CheckOwner::This(existing_id) = check_owner(pool, ctx, &report.platform).await? else {
-            continue;
+        let existing_id = match check_owner(pool, ctx, &report.platform).await? {
+            CheckOwner::Newer => continue,
+            CheckOwner::This(existing_id) => existing_id,
+            CheckOwner::Unknown(made_for) => {
+                github::find_check_run(
+                    client,
+                    api_base_url,
+                    token,
+                    &ctx.full_name,
+                    &ctx.commit_sha,
+                    &report.name,
+                    &[Some(ctx.build_id.as_str()), made_for.as_deref()],
+                )
+                .await?
+            }
         };
+        if existing_id.is_none() {
+            record_check_owner(pool, ctx, &report.platform, OUTCOME_UNKNOWN).await?;
+        }
         let check_run_id = github::upsert_check_run(
             client,
             api_base_url,
@@ -2052,6 +2385,383 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(reported.as_deref(), Some("failed"));
+    }
+
+    /// Answers every request with the status in `status` and counts them.
+    async fn faulty_server(
+        status: Arc<std::sync::atomic::AtomicU16>,
+    ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = calls.clone();
+        let app = axum::Router::new().fallback(move || async move {
+            counted.fetch_add(1, SeqCst);
+            let status = axum::http::StatusCode::from_u16(status.load(SeqCst)).unwrap();
+            (status, axum::Json(serde_json::json!({ "id": 42 })))
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (base, calls)
+    }
+
+    /// Records method, path and body, and answers with `answer`'s status and
+    /// body for them.
+    async fn answering_server(
+        answer: fn(&str, &str) -> (u16, serde_json::Value),
+    ) -> (String, Received) {
+        let received = Received::default();
+        let calls = received.clone();
+        let app = axum::Router::new().fallback(
+            move |method: axum::http::Method, uri: axum::http::Uri, body: axum::body::Bytes| async move {
+                let (status, reply) = answer(method.as_str(), uri.path());
+                calls.lock().unwrap().push((
+                    method.to_string(),
+                    uri.path().to_string(),
+                    serde_json::from_slice(&body).unwrap_or_default(),
+                ));
+                (
+                    axum::http::StatusCode::from_u16(status).unwrap(),
+                    axum::Json(reply),
+                )
+            },
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (base, received)
+    }
+
+    /// A server that takes connections and never answers.
+    async fn silent_server() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut open = Vec::new();
+            while let Ok((connection, _)) = listener.accept().await {
+                open.push(connection);
+            }
+        });
+        base
+    }
+
+    fn being_reported(reporter: &Reporter) -> Vec<&str> {
+        let mut ids: Vec<_> = reporter.reporting.values().map(|b| b.id.as_str()).collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// Waits for one report to end and starts what may follow it.
+    async fn finish_one(reporter: &mut Reporter) {
+        let done = reporter.running.join_next_with_id().await.unwrap();
+        reporter.finish(done);
+        reporter.start_reports();
+    }
+
+    #[tokio::test]
+    async fn a_source_that_does_not_answer_holds_up_only_its_own_builds() {
+        let (base, received) = capture_server().await;
+        let key = vec![7u8; 32];
+        let pool = gitlab_pool(&silent_server().await, &key).await;
+        for statement in [
+            format!(
+                "INSERT INTO integrations (id, provider, host_url, auth_mode, created_by, created_at, updated_at) \
+                 VALUES ('i2', 'gitlab', '{base}', 'personal_token', 'u1', 0, 0)"
+            ),
+            "INSERT INTO integration_installations (id, integration_id, external_id, account_name, created_at, updated_at) \
+             VALUES ('inst2', 'i2', '98', 'other', 0, 0)"
+                .to_string(),
+            "INSERT INTO integration_repositories (id, installation_id, external_id, full_name, created_at, updated_at) \
+             VALUES ('r2', 'inst2', '8', 'other/app', 0, 0)"
+                .to_string(),
+            "INSERT INTO projects (id, name, repository_id, created_by, created_at, updated_at) \
+             VALUES ('p2', 'Other', 'r2', 'u1', 0, 0)"
+                .to_string(),
+            "INSERT INTO pipelines (id, project_id, name, created_at, updated_at) \
+             VALUES ('pl2', 'p2', 'Release', 0, 0)"
+                .to_string(),
+            "INSERT INTO integration_credentials (id, integration_id, credential_type, encrypted_value, created_at, updated_at) \
+             SELECT 'c2', 'i2', credential_type, encrypted_value, 0, 0 FROM integration_credentials WHERE id = 'c1'"
+                .to_string(),
+        ] {
+            sqlx::query(sqlx::AssertSqlSafe(statement))
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        for number in 1..=7 {
+            let id = format!("b{number}");
+            insert_build(&pool, &id, number, number).await;
+            set_commit(&pool, &id, &id).await;
+        }
+        insert_build(&pool, "other", 8, 100).await;
+        sqlx::query("UPDATE builds SET project_id = 'p2', pipeline_id = 'pl2' WHERE id = 'other'")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let mut reporter = Reporter::new(pool.clone(), &key, &base);
+        reporter.load_due().await.unwrap();
+        reporter.start_reports();
+        let hung = ["b1", "b2", "b3", "b4", "b5"];
+        assert_eq!(being_reported(&reporter), [&hung[..], &["other"]].concat());
+
+        finish_one(&mut reporter).await;
+        assert_eq!(received.lock().unwrap().len(), 2);
+        assert_eq!(being_reported(&reporter), hung);
+
+        // Builds being reported are not picked up a second time, and a new
+        // one of the healthy source goes out.
+        set_status(&pool, "other", "succeeded").await;
+        reporter.load_due().await.unwrap();
+        reporter.start_reports();
+        assert_eq!(being_reported(&reporter), [&hung[..], &["other"]].concat());
+        finish_one(&mut reporter).await;
+        assert_eq!(received.lock().unwrap().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn builds_of_one_commit_report_one_after_the_other() {
+        let (base, received) = capture_server().await;
+        let key = vec![7u8; 32];
+        let pool = gitlab_pool(&base, &key).await;
+        // Made in the same second, and the older one ends last.
+        for (id, number) in [("newer", 3), ("older", 2)] {
+            insert_build(&pool, id, number, 100).await;
+        }
+        insert_build(&pool, "apart", 4, 100).await;
+        set_commit(&pool, "apart", "def456").await;
+
+        let mut reporter = Reporter::new(pool.clone(), &key, &base);
+        reporter.load_due().await.unwrap();
+        reporter.start_reports();
+        assert_eq!(being_reported(&reporter), ["apart", "older"]);
+        // The state it is in when its turn comes is the one reported.
+        set_status(&pool, "newer", "succeeded").await;
+        finish_one(&mut reporter).await;
+        finish_one(&mut reporter).await;
+        finish_one(&mut reporter).await;
+        assert!(reporter.reporting.is_empty());
+        set_status(&pool, "older", "failed").await;
+        report_due_builds(&pool, &key, &base).await.unwrap();
+
+        let states: Vec<_> = gitlab_states(&received)
+            .into_iter()
+            .filter(|(title, _)| !title.contains("#4"))
+            .map(|(title, _)| title)
+            .collect();
+        assert_eq!(
+            states,
+            [
+                "Build #2 is queued",
+                "Build #2 is queued",
+                "Build #3 succeeded",
+                "Build #3 succeeded",
+            ]
+        );
+    }
+
+    /// Makes builds of pull request 5, each of its own commit.
+    async fn pull_request_builds(pool: &SqlitePool, ids: &[&str]) {
+        sqlx::query(
+            "INSERT INTO integration_webhooks (id, integration_id, provider_delivery_id, event_type, payload, received_at) \
+             VALUES ('w1', 'i1', 'd1', 'pull_request', '{\"number\":5}', 0)",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        for (number, id) in ids.iter().enumerate() {
+            let number = number as i64 + 1;
+            insert_build(pool, id, number, number).await;
+            set_commit(pool, id, id).await;
+            sqlx::query(
+                "UPDATE builds SET webhook_id = 'w1', trigger_event = 'pull_request' WHERE id = ?1",
+            )
+            .bind(id)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn builds_of_one_pull_request_report_one_after_the_other() {
+        let pool = seeded_pool("github", "https://github.com").await;
+        pull_request_builds(&pool, &["b1", "b2", "b3"]).await;
+        // b4 shares b2's commit only, and still waits behind it.
+        insert_build(&pool, "b4", 4, 4).await;
+        set_commit(&pool, "b4", "b2").await;
+
+        let mut reporter = Reporter::new(pool.clone(), &[7u8; 32], "http://127.0.0.1:9");
+        reporter.load_due().await.unwrap();
+        for turn in ["b1", "b2"] {
+            reporter.start_reports();
+            assert_eq!(being_reported(&reporter), [turn]);
+            let done = reporter.running.join_next_with_id().await.unwrap();
+            reporter.finish(done);
+        }
+        reporter.start_reports();
+        assert_eq!(being_reported(&reporter), ["b3", "b4"]);
+    }
+
+    #[tokio::test]
+    async fn a_rate_limit_pauses_the_source_and_loses_no_report() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let status = Arc::new(std::sync::atomic::AtomicU16::new(429));
+        let (base, calls) = faulty_server(status.clone()).await;
+        let key = vec![7u8; 32];
+        let pool = gitlab_pool(&base, &key).await;
+        for number in 1..=7 {
+            let id = format!("b{number}");
+            insert_build(&pool, &id, number, number).await;
+            set_commit(&pool, &id, &id).await;
+        }
+
+        let mut reporter = Reporter::new(pool.clone(), &key, &base);
+        reporter.load_due().await.unwrap();
+        reporter.start_reports();
+        while !reporter.reporting.is_empty() {
+            finish_one(&mut reporter).await;
+        }
+        assert_eq!(calls.swap(0, SeqCst), REPORTS_PER_SOURCE);
+        assert_eq!(reporter.queue.len(), 2);
+        let (_, times) = reporter.paused["i1"];
+        assert_eq!(times, 1, "limited reports sent together count once");
+
+        // Nothing is counted against the builds, and all go when it ends.
+        status.store(201, SeqCst);
+        reporter.paused.insert("i1".to_string(), (0, times));
+        reporter.load_due().await.unwrap();
+        assert_eq!(reporter.queue.len(), 7);
+        reporter.start_reports();
+        while !reporter.reporting.is_empty() {
+            finish_one(&mut reporter).await;
+        }
+        assert_eq!(calls.load(SeqCst), 14);
+        assert!(reporter.paused.is_empty());
+        reporter.load_due().await.unwrap();
+        assert!(reporter.queue.is_empty());
+    }
+
+    /// A build's check and comment, as [`report_build`] sends them.
+    async fn try_github_report(pool: &SqlitePool, base: &str, id: &str) -> anyhow::Result<()> {
+        let ctx = load_context(pool, id).await?.unwrap();
+        let client = scm_http_client().unwrap();
+        let reports = platform_reports(&ctx, None, &[], None, None);
+        report_github(pool, client, base, "token", &ctx, &reports[..1]).await?;
+        report_pr_comment(pool, client, base, "token", &ctx, &[]).await
+    }
+
+    #[tokio::test]
+    async fn a_github_rate_limit_is_not_a_refusal() {
+        let pool = seeded_pool("github", "https://github.com").await;
+        insert_build(&pool, "b1", 1, 100).await;
+        let (limiting, _) = answering_server(|_, _| {
+            let message = "You have exceeded a secondary rate limit";
+            (403, serde_json::json!({ "message": message }))
+        })
+        .await;
+        let error = try_github_report(&pool, &limiting, "b1").await.unwrap_err();
+        assert!(error.is::<RateLimited>(), "{error}");
+
+        let (refusing, _) = answering_server(|_, _| (403, serde_json::json!({}))).await;
+        let error = try_github_report(&pool, &refusing, "b1").await.unwrap_err();
+        // Which one it is, is decided by `with_installation_token`.
+        assert!(!error.is::<RateLimited>(), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_check_and_a_comment_github_made_without_telling_are_found_again() {
+        let pool = seeded_pool("github", "https://github.com").await;
+        pull_request_builds(&pool, &["b1"]).await;
+        set_status(&pool, "b1", "succeeded").await;
+
+        // GitHub makes the check, but the answer never arrives.
+        let (losing, _) = answering_server(|_, _| (502, serde_json::json!({}))).await;
+        try_github_report(&pool, &losing, "b1").await.unwrap_err();
+        // The same for the comment.
+        let (losing, _) = answering_server(|_, path| match path {
+            "/repos/acme/app/check-runs" => (201, serde_json::json!({ "id": 7 })),
+            "/repos/acme/app/commits/b1/check-runs" => {
+                // Checks of other builds and pipelines can share the name.
+                let runs = serde_json::json!([
+                    { "id": 9, "external_id": "other" },
+                    { "id": 8, "external_id": null },
+                    { "id": 7, "external_id": "b1" },
+                ]);
+                (200, serde_json::json!({ "check_runs": runs }))
+            }
+            "/repos/acme/app/check-runs/7" => (200, serde_json::json!({ "id": 7 })),
+            _ => (502, serde_json::json!({})),
+        })
+        .await;
+        try_github_report(&pool, &losing, "b1").await.unwrap_err();
+
+        let (github, received) = answering_server(|method, path| match (method, path) {
+            ("GET", "/repos/acme/app/issues/5/comments") => (
+                200,
+                serde_json::json!([
+                    { "id": 3, "body": "looks good" },
+                    { "id": 4, "body": "<!-- oore-pr-comment:pl1 -->\nolder text" },
+                ]),
+            ),
+            ("PATCH", _) => (200, serde_json::json!({ "id": 4 })),
+            _ => (500, serde_json::json!({})),
+        })
+        .await;
+        try_github_report(&pool, &github, "b1").await.unwrap();
+        let calls: Vec<_> = received
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(method, path, _)| format!("{method} {path}"))
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                "PATCH /repos/acme/app/check-runs/7",
+                "GET /repos/acme/app/issues/5/comments",
+                "PATCH /repos/acme/app/issues/comments/4",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_reports_of_one_status_do_not_count_against_the_next() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let status = Arc::new(std::sync::atomic::AtomicU16::new(500));
+        let (base, calls) = faulty_server(status.clone()).await;
+        let key = vec![7u8; 32];
+        let pool = gitlab_pool(&base, &key).await;
+        insert_build(&pool, "b1", 1, 100).await;
+        let retry_now = async || {
+            sqlx::query("UPDATE builds SET scm_report_after = NULL")
+                .execute(&pool)
+                .await
+                .unwrap();
+            report_due_builds(&pool, &key, &base).await.unwrap();
+        };
+        // One try short of giving up on "queued".
+        for _ in 1..MAX_REPORT_ATTEMPTS {
+            retry_now().await;
+        }
+        assert_eq!(calls.swap(0, SeqCst), 5);
+
+        // The result is tried at once, not after the wait for "queued".
+        set_status(&pool, "b1", "succeeded").await;
+        report_due_builds(&pool, &key, &base).await.unwrap();
+        assert_eq!(calls.swap(0, SeqCst), 1);
+
+        // Its first failure is not its last.
+        status.store(201, SeqCst);
+        retry_now().await;
+        assert_eq!(calls.load(SeqCst), 2, "one call per platform");
+        let reported: Option<String> =
+            sqlx::query_scalar("SELECT scm_reported_status FROM builds WHERE id = 'b1'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(reported.as_deref(), Some("succeeded"));
     }
 
     const MB: i64 = 1024 * 1024;

@@ -92,22 +92,22 @@ files:
 
 ## Top-level fields
 
-| Field                 | Type     | Required | Default                    |
-| --------------------- | -------- | -------- | -------------------------- |
-| `version`             | integer  | Yes      | Must be `2`                |
-| `name`                | string   | No       | The file's path            |
-| `app`                 | object   | No       | No Flutter pin, no flavors |
-| `targets`             | object   | Yes¹     | No default                 |
-| `steps`               | list     | No       | `[build]`                  |
-| `env`                 | map      | No       | `{}`                       |
-| `vars`                | map      | No       | `{}`                       |
-| `on`                  | object   | No       | Pipeline trigger settings  |
-| `workflows`           | map      | No       | One implicit workflow      |
-| `signing`             | object   | No       | Pipeline signing settings  |
-| `build_number_offset` | integer  | No       | `0`                        |
-| `runs_on`             | string[] | No       | `[macos]`                  |
-| `isolation`           | string   | No       | `host`                     |
-| `release_notes`       | object   | No       | Written in Oore or drafted |
+| Field                 | Type               | Required | Default                    |
+| --------------------- | ------------------ | -------- | -------------------------- |
+| `version`             | integer            | Yes      | Must be `2`                |
+| `name`                | string             | No       | The file's path            |
+| `app`                 | object             | No       | No Flutter pin, no flavors |
+| `targets`             | object             | Yes¹     | No default                 |
+| `steps`               | list               | No       | `[build]`                  |
+| `env`                 | map                | No       | `{}`                       |
+| `vars`                | map                | No       | `{}`                       |
+| `on`                  | object             | No       | Pipeline trigger settings  |
+| `workflows`           | map                | No       | One implicit workflow      |
+| `signing`             | object             | No       | Pipeline signing settings  |
+| `build_number_offset` | integer            | No       | `0`                        |
+| `runs_on`             | string or string[] | No       | `[macos]`                  |
+| `isolation`           | string             | No       | `host`                     |
+| `release_notes`       | object             | No       | Written in Oore or drafted |
 
 ¹ At least one target, at the top level or in a workflow.
 
@@ -186,7 +186,9 @@ a mapping with `platform` and optional `model` and `os`, or a list of these
 (at most 8), which runs the step once per device under names such as
 `UI tests (iOS)`. Plain `flutter test`, `flutter drive` and `patrol test`
 commands get `-d` for the device; other commands read `OORE_DEVICE_ID`.
-Android devices need `isolation: host`. See
+Android devices need `isolation: host`. iOS devices need a macOS runner. `os`
+defaults to the newest version installed on the runner. `model` defaults to the
+newest iPhone that iOS version supports, or to `pixel_7` on Android. See
 [Run UI tests on simulators and emulators](/build/pipelines/ui-tests-on-devices).
 
 ```yaml
@@ -223,7 +225,8 @@ other vars, is rejected with the cycle it forms, such as
 
 `workflows` maps a name to a variant of the top level. Each build runs one
 workflow, and a workflow takes everything it does not set from the top level.
-Workflow names use letters, digits, `-` and `_`.
+Workflow names start with a letter or digit, use letters, digits, `-` and `_`,
+and have at most 64 characters.
 
 ```yaml
 workflows:
@@ -264,15 +267,16 @@ A `targets` map entry overrides one top-level target field by field:
 
 The pipeline can still change a workflow without a commit. Its workflow
 settings, set through the API, can pick other signing identities, turn the
-workflow's publishing off, or change its approval. See
+workflow's publishing off, replace its TestFlight groups, or change its
+approval. See
 [Workflow settings](/reference/config/pipeline-settings#workflow-settings).
 
 ### Which workflow a build runs
 
 Each build runs one workflow, chosen when the build starts:
 
-- **Run build** lists the workflows in the file at the branch or commit being
-  built and starts with the pipeline's **Workflow** selected.
+- **Run build** asks for a workflow when the pipeline has no default workflow
+  and the file on the app's default branch defines more than one.
   `oore build run --workflow NAME` and the build API's `workflow` field name
   one the same way.
 - A build that names none uses the pipeline's default workflow, then the
@@ -349,7 +353,7 @@ workflows:
   its release follows the track's schedule. An App Store upload submits for
   review when the track does, with phased release when its rollout has more
   than one step.
-- Credentials come from the app's connections on its **Settings** tab. The
+- Credentials come from the app's connections on its **Stores** tab. The
   pipeline's Publish settings still supply release notes, the expected
   package and the export compliance answer when they are set; their track,
   rollout and destination do not apply.
@@ -440,8 +444,9 @@ workflow publishes, with the plan's notes.
 
 ## Signing
 
-`signing` names identities from the app's signing library (**App
-settings > Signing**), so each workflow can sign with its own keys:
+`signing` names identities from the app's signing library (**Signing
+and stores** on the app's **Stores** tab), so each workflow can sign with its
+own keys:
 
 ```yaml
 signing:

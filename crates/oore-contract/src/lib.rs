@@ -8335,8 +8335,108 @@ pub struct Release {
     /// Off for a release found in the store until a schedule is attached.
     #[serde(default = "default_true")]
     pub auto_rollout: bool,
+    /// App Store: the submission for review someone scheduled, while it
+    /// waits, runs, or has failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submission_schedule: Option<SubmissionSchedule>,
+    /// Whether the caller may schedule this version's submission for review
+    /// now, or move the time it has.
+    #[serde(default)]
+    pub can_schedule_submission: bool,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+/// Where a scheduled submission for App Review stands.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum SubmissionScheduleStatus {
+    /// Waiting for its time.
+    Scheduled,
+    /// Oore is submitting the version now.
+    Submitting,
+    /// The version is with App Review.
+    Submitted,
+    /// The version was not submitted; someone has to act.
+    Failed,
+    Canceled,
+}
+
+impl_string_enum!(SubmissionScheduleStatus, err = "submission schedule status", {
+    Scheduled => "scheduled",
+    Submitting => "submitting",
+    Submitted => "submitted",
+    Failed => "failed",
+    Canceled => "canceled",
+});
+
+/// An App Store version's submission for review at a set time.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct SubmissionSchedule {
+    pub id: String,
+    /// When Oore submits the version, in unix seconds (UTC).
+    pub submit_at: i64,
+    pub status: SubmissionScheduleStatus,
+    /// Why the submission failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Who chose the time. The submission needs their permission when it runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by_email: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct ScheduleSubmissionRequest {
+    /// When to submit, in unix seconds (UTC). In the future, at most a year
+    /// ahead.
+    pub submit_at: i64,
+}
+
+/// What a release calendar entry marks.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ReleaseCalendarKind {
+    /// A scheduled submission for App Review.
+    Submission,
+    /// The date Apple releases an approved version on.
+    StoreRelease,
+    /// The next step of a Google Play rollout.
+    RolloutStep,
+    /// The release first reached users on the store.
+    Live,
+}
+
+/// One dated thing on the release calendar.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct ReleaseCalendarEntry {
+    pub kind: ReleaseCalendarKind,
+    /// Unix seconds (UTC).
+    pub at: i64,
+    pub project_id: String,
+    pub project_name: String,
+    pub release_id: String,
+    pub store: ReleaseStore,
+    pub track: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_name: Option<String>,
+    pub release_state: ReleaseState,
+    /// On `submission` entries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submission_status: Option<SubmissionScheduleStatus>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct ReleaseCalendarResponse {
+    /// Oldest first.
+    pub entries: Vec<ReleaseCalendarEntry>,
 }
 
 /// Apple's phased release of one App Store version, as Oore last read it.
@@ -8605,6 +8705,10 @@ pub struct ProjectEnvironment {
     /// someone to submit it in App Store Connect.
     #[serde(default)]
     pub submit_for_review: bool,
+    /// The channel that gets this environment's release and promotion
+    /// events. Only shown to people who may see notification channels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notification_channel: Option<EnvironmentNotificationChannel>,
     /// The newest release in this environment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_release: Option<Release>,
@@ -8612,6 +8716,17 @@ pub struct ProjectEnvironment {
     pub promotable: bool,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+/// The notification channel an environment names.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct EnvironmentNotificationChannel {
+    pub id: String,
+    pub name: String,
+    /// While a channel is off, the environment's events go to the other
+    /// matching channels.
+    pub enabled: bool,
 }
 
 /// The lowest project role that may approve promotions into an environment.
@@ -8763,6 +8878,13 @@ pub struct CreateProjectEnvironmentRequest {
     /// Who may approve promotions. Defaults to any project maintainer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approvers: Option<EnvironmentApproversInput>,
+    /// Send this environment's release and promotion events to this channel
+    /// instead of every matching one. It must be for every app or for this
+    /// one, and its event filter still applies: events it leaves out go to
+    /// the other matching channels. Choosing one takes the right to change
+    /// notification channels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notification_channel_id: Option<String>,
 }
 
 /// Changes to an environment. The key and store are fixed once created.
@@ -8785,6 +8907,11 @@ pub struct UpdateProjectEnvironmentRequest {
     /// them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approvers: Option<EnvironmentApproversInput>,
+    /// Replaces the notification channel; an empty string removes it. Leave
+    /// out (or send null) to keep it. Changing it takes the right to change
+    /// notification channels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notification_channel_id: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
