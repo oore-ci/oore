@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
+use oore_contract::install_root::paths_refer_to_same_file;
 use oored::build_router_with_recovery;
 use oored::crypto;
 use oored::local_recovery::{ManagementSocket, RecoveryCapabilityStore, management_socket_path};
@@ -18,8 +19,6 @@ use oored::observability;
 use oored::store::SetupStore;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
-
-// ── CLI ──────────────────────────────────────────────────────────
 
 #[derive(Debug, Parser)]
 #[command(name = "oored")]
@@ -92,13 +91,10 @@ struct UninstallServiceArgs {
     system: bool,
 }
 
-// ── Server bootstrap ─────────────────────────────────────────────
-
 async fn run_server(args: RunArgs) -> anyhow::Result<()> {
     // Initialise tracing (+ optional OTel layer when OTEL_EXPORTER_OTLP_ENDPOINT is set)
     let otel_provider = observability::init_tracing();
 
-    // Install the Prometheus metrics recorder
     let metrics_handle = observability::init_metrics();
 
     let addr: SocketAddr = args
@@ -106,7 +102,6 @@ async fn run_server(args: RunArgs) -> anyhow::Result<()> {
         .parse()
         .with_context(|| format!("invalid listen address: {}", args.listen))?;
 
-    // Resolve database path and connect store
     let db_path = SetupStore::resolve_path(args.state_file.as_deref())
         .context("failed to resolve database path")?;
     info!(path = %db_path.display(), "using database");
@@ -415,7 +410,6 @@ fn service_environment(overrides: &[String]) -> anyhow::Result<BTreeMap<String, 
         "HOME",
         "SHELL",
         "OORED_RUNNER_MODE",
-        "OORED_EMBEDDED_RUNNER_NAME",
         "OORED_DATA_DIR",
         "OORE_DATA_DIR",
         "OORE_SETUP_STATE_FILE",
@@ -427,7 +421,6 @@ fn service_environment(overrides: &[String]) -> anyhow::Result<BTreeMap<String, 
         "OORE_COOKIE_SECURE",
         "OORE_APP_STORE_CONNECT_API_BASE_URL",
         "OTEL_EXPORTER_OTLP_ENDPOINT",
-        "OTEL_SERVICE_NAME",
         "OTEL_RESOURCE_ATTRIBUTES",
     ] {
         if let Ok(value) = std::env::var(key)
@@ -523,10 +516,6 @@ fn verify_regular_file(path: &Path, expected_uid: u32, expected_mode: u32) -> an
         "plist permissions are not {expected_mode:o}"
     );
     Ok(())
-}
-
-fn write_system_plist(path: &Path, contents: &str, expected_uid: u32) -> anyhow::Result<()> {
-    write_system_plist_with_mode(path, contents, expected_uid, 0o600)
 }
 
 fn write_system_plist_with_mode(
@@ -767,13 +756,6 @@ fn launchd_job_state(service: &str, expected_executable: &Path) -> anyhow::Resul
     Ok(Some(running))
 }
 
-fn paths_refer_to_same_file(left: &Path, right: &Path) -> bool {
-    match (fs::canonicalize(left), fs::canonicalize(right)) {
-        (Ok(left), Ok(right)) => left == right,
-        _ => left == right,
-    }
-}
-
 fn read_service_document(path: &Path) -> anyhow::Result<serde_json::Value> {
     let mut command = Command::new("/usr/bin/plutil");
     command.args(["-convert", "json", "-o", "-"]).arg(path);
@@ -895,10 +877,6 @@ fn start_daemon_service(
         std::thread::sleep(Duration::from_millis(100));
     }
     anyhow::bail!("launchd service {service} did not start")
-}
-
-fn write_service_definition(path: &Path, contents: &str, expected_uid: u32) -> anyhow::Result<()> {
-    write_system_plist(path, contents, expected_uid)
 }
 
 fn remove_service_definition(path: &Path) -> anyhow::Result<()> {
@@ -1075,7 +1053,7 @@ fn install_service(args: InstallServiceArgs) -> anyhow::Result<()> {
             !snapshot.was_loaded,
             "--no-start cannot replace a loaded service; stop it first"
         );
-        if let Err(error) = write_service_definition(&plist_path, &plist, expected_uid) {
+        if let Err(error) = write_system_plist_with_mode(&plist_path, &plist, expected_uid, 0o600) {
             if let Err(rollback_error) = restore_service_snapshot(
                 &snapshot,
                 &plist_path,
@@ -1099,7 +1077,7 @@ fn install_service(args: InstallServiceArgs) -> anyhow::Result<()> {
     }
 
     let activation = (|| -> anyhow::Result<()> {
-        write_service_definition(&plist_path, &plist, expected_uid)?;
+        write_system_plist_with_mode(&plist_path, &plist, expected_uid, 0o600)?;
         if snapshot.was_loaded {
             stop_daemon_service(&service, &bin)?;
         }

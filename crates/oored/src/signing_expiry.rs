@@ -84,19 +84,6 @@ pub(crate) enum Source {
     Library(String),
 }
 
-#[derive(Deserialize, Default)]
-struct LibrarySummary {
-    expires_at: Option<i64>,
-    #[serde(default)]
-    profiles: Vec<LibraryProfile>,
-}
-
-#[derive(Deserialize)]
-struct LibraryProfile {
-    bundle_id: String,
-    expires_at: Option<i64>,
-}
-
 /// Every certificate and profile that expires between `from` and `until`,
 /// soonest first.
 pub(crate) async fn expiring(
@@ -157,8 +144,7 @@ pub(crate) async fn expiring(
         let project_id: String = row.get("project_id");
         let project_name: String = row.get("project_name");
         let holder: String = row.get("name");
-        let summary: LibrarySummary =
-            serde_json::from_str(&row.get::<String, _>("summary")).unwrap_or_default();
+        let summary = crate::signing_identities::parse_summary(&row.get::<String, _>("summary"));
         let dates = summary
             .expires_at
             .map(|at| {
@@ -305,8 +291,8 @@ pub(crate) async fn pipeline_files(
                     .bind(&identity_id)
                     .fetch_optional(pool)
                     .await?;
-            let summary: LibrarySummary = summary
-                .and_then(|raw| serde_json::from_str(&raw).ok())
+            let summary = summary
+                .map(|raw| crate::signing_identities::parse_summary(&raw))
                 .unwrap_or_default();
             if let Some(at) = summary.expires_at {
                 files.push(("Distribution certificate".to_string(), at));

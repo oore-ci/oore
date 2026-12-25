@@ -7,16 +7,10 @@
 //! text is kept in `tests/fixtures/pipeline-migrate/<name>.yaml` so reviews
 //! show what users get; run with `UPDATE_GOLDEN=1` to rewrite it.
 
-use std::path::{Path, PathBuf};
-
 use oore_contract::pipeline_migrate::{MigrateOutcome, Migration, migrate_pipeline_config};
 use oore_contract::{BuildPlatform, PipelinePlan, PlanRequest, StepPhase, parse_repository_config};
 
-fn fixture_dir(name: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures")
-        .join(name)
-}
+use super::golden::{check_golden, fixture_dir, fixtures};
 
 fn migrate(raw: &str) -> Migration {
     match migrate_pipeline_config(raw).unwrap_or_else(|error| panic!("{error}\n{raw}")) {
@@ -62,18 +56,11 @@ fn assert_same_inputs(v1: &PipelinePlan, v2: &PipelinePlan, name: &str) {
 
 #[test]
 fn v1_fixtures_migrate_to_files_that_plan_the_same() {
-    let update = std::env::var_os("UPDATE_GOLDEN").is_some();
-    let mut fixtures: Vec<PathBuf> = std::fs::read_dir(fixture_dir("pipeline"))
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .filter(|path| {
-            path.extension().is_some_and(|ext| ext == "yaml")
-                && path
-                    .file_name()
-                    .is_some_and(|name| name.to_string_lossy().starts_with("v1-"))
-        })
-        .collect();
-    fixtures.sort();
+    let mut fixtures = fixtures("pipeline", "yaml");
+    fixtures.retain(|path| {
+        path.file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with("v1-"))
+    });
     assert_eq!(fixtures.len(), 4, "v1 fixtures changed: {fixtures:?}");
 
     for path in fixtures {
@@ -82,14 +69,7 @@ fn v1_fixtures_migrate_to_files_that_plan_the_same() {
         let migration = migrate(&raw);
 
         let golden = fixture_dir("pipeline-migrate").join(format!("{name}.yaml"));
-        if update {
-            std::fs::create_dir_all(golden.parent().unwrap()).unwrap();
-            std::fs::write(&golden, &migration.yaml).unwrap();
-        } else {
-            let expected = std::fs::read_to_string(&golden)
-                .unwrap_or_else(|_| panic!("{} is missing", golden.display()));
-            assert_eq!(migration.yaml, expected, "{} changed", golden.display());
-        }
+        check_golden(&golden, &migration.yaml);
 
         let v1 = plan(&raw, 1);
         let v2 = plan(&migration.yaml, 2);

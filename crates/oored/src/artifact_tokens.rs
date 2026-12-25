@@ -3,9 +3,6 @@
 //! Each token grants access to download a single artifact, with optional
 //! single-use and time-limited expiry. Tokens are DB-backed (survive restarts).
 
-use crate::util::ApiFailure;
-use crate::util::log_internal_err;
-use crate::util::{bad_request, forbidden, not_found, unauthorized};
 use std::sync::Arc;
 
 use axum::Json;
@@ -27,17 +24,16 @@ use crate::project_rbac::{
     ProjectPermission, require_project_permission, resolve_effective_project_role,
 };
 use crate::token::{generate_token, hash_token};
-use crate::util::{api_err, map_store_error, now_unix};
-
-use crate::util::ApiResult;
+use crate::util::{
+    ApiFailure, ApiResult, api_err, bad_request, forbidden, log_internal_err, map_store_error,
+    not_found, now_unix, unauthorized,
+};
 
 /// Default TTL for scoped download tokens: 24 hours.
 const DEFAULT_TTL_SECS: i64 = 86_400;
 
 /// Maximum TTL: 7 days.
 const MAX_TTL_SECS: i64 = 604_800;
-
-// ── DB helpers ──────────────────────────────────────────────────
 
 async fn require_project_artifact_write(
     pool: &SqlitePool,
@@ -122,6 +118,7 @@ pub struct ValidatedDownloadToken {
     pub created_by: String,
     pub purpose: String,
     pub expires_at: i64,
+    pub artifact_expires_at: Option<i64>,
 }
 
 pub async fn validate_download_token(
@@ -132,7 +129,7 @@ pub async fn validate_download_token(
     let now = now_unix();
 
     let row = sqlx::query(
-        "SELECT t.token_hash, t.artifact_id, t.single_use, t.used_at, t.created_by, t.purpose, t.expires_at, \
+        "SELECT t.token_hash, t.artifact_id, t.single_use, t.created_by, t.purpose, t.expires_at, \
                 a.artifact_type, a.file_path, a.name AS artifact_name, a.expires_at AS artifact_expires_at \
          FROM artifact_download_tokens t \
          JOIN artifacts a ON a.id = t.artifact_id \
@@ -157,6 +154,7 @@ pub async fn validate_download_token(
         created_by: r.get("created_by"),
         purpose: r.get("purpose"),
         expires_at: r.get("expires_at"),
+        artifact_expires_at: r.get("artifact_expires_at"),
     }))
 }
 
@@ -183,8 +181,6 @@ pub async fn claim_single_use_token(
     Ok(result.rows_affected() > 0)
 }
 
-// ── Handlers ────────────────────────────────────────────────────
-
 /// `POST /v1/artifacts/{artifact_id}/scoped-token` — create a scoped download token.
 pub async fn create_scoped_token_handler(
     State(state): State<Arc<AppState>>,
@@ -210,15 +206,7 @@ pub async fn create_scoped_token_handler(
 
     let (artifact_expires_at, project_id) = load_artifact_access(&pool, &artifact_id).await?;
     require_project_artifact_write(&pool, &auth, &project_id).await?;
-    if let Some(ea) = artifact_expires_at
-        && ea <= now_unix()
-    {
-        return Err(api_err(
-            StatusCode::GONE,
-            "artifact_expired",
-            "This artifact has expired",
-        ));
-    }
+    crate::artifacts::refuse_expired(artifact_expires_at)?;
 
     let base = crate::testers::public_base(&pool).await?;
     let (id, token, prefix, expires_at) = create_download_token(
@@ -237,7 +225,6 @@ pub async fn create_scoped_token_handler(
 
     let download_url = format!("{base}/install/artifact/{token}");
 
-    // Audit log
     let details = serde_json::json!({
         "artifact_id": artifact_id,
         "token_prefix": prefix,
@@ -339,7 +326,6 @@ pub async fn revoke_scoped_token_handler(
 ) -> ApiResult<RevokeArtifactDownloadTokenResponse> {
     let pool = state.db.clone();
 
-    // Fetch the token to check existence
     let row = sqlx::query(
         "SELECT t.created_by, t.revoked_at, b.project_id \
          FROM artifact_download_tokens t \
@@ -386,7 +372,6 @@ pub async fn revoke_scoped_token_handler(
             "Failed to revoke download token",
         ))?;
 
-    // Audit log
     crate::store::audit_event(
         &pool,
         Some(&auth.0.user_id),
@@ -427,26 +412,8 @@ pub async fn download_via_scoped_token(
         })?;
 
     // Check if the artifact itself has expired
-    let artifact_expires = sqlx::query("SELECT expires_at FROM artifacts WHERE id = ?1")
-        .bind(&validated.artifact_id)
-        .fetch_optional(&pool)
-        .await
-        .map_err(map_store_error("Failed to check artifact"))?;
+    crate::artifacts::refuse_expired(validated.artifact_expires_at)?;
 
-    if let Some(row) = &artifact_expires {
-        let expires_at: Option<i64> = row.get("expires_at");
-        if let Some(ea) = expires_at
-            && ea <= now_unix()
-        {
-            return Err(api_err(
-                StatusCode::GONE,
-                "artifact_expired",
-                "This artifact has expired",
-            ));
-        }
-    }
-
-    // Serve the file via storage backend
     let network_settings =
         crate::instance_settings::load_effective_external_access_network_settings(&pool)
             .await
@@ -484,7 +451,6 @@ pub async fn download_via_scoped_token(
         ))?;
 
     let Some(url) = download_url else {
-        // Storage is disabled
         return Err(api_err(
             StatusCode::SERVICE_UNAVAILABLE,
             "storage_not_configured",

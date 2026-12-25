@@ -151,10 +151,7 @@ pub(crate) fn truncate(value: &str, max_bytes: usize) -> String {
     if value.len() <= max_bytes {
         return value.to_string();
     }
-    let mut end = max_bytes;
-    while !value.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = value.floor_char_boundary(max_bytes);
     format!("{}…", &value[..end])
 }
 
@@ -187,10 +184,8 @@ pub(crate) fn parse_dart_json_report(raw: &str) -> Option<RunnerTestReport> {
         let Ok(event) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
             continue;
         };
-        if let Some(time) = event.get("time").and_then(|t| t.as_i64()) {
-            last_time = last_time.max(time);
-        }
         let time = event.get("time").and_then(|t| t.as_i64()).unwrap_or(0);
+        last_time = last_time.max(time);
         match event.get("type").and_then(|t| t.as_str()) {
             Some("start") => is_test_stream = true,
             Some("suite") => {

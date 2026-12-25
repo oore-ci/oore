@@ -1,6 +1,3 @@
-use crate::util::ApiFailure;
-use crate::util::log_internal_err;
-use crate::util::{bad_request, conflict, forbidden, internal_err, not_found};
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -24,9 +21,11 @@ use super::{delete_integration_records, row_to_integration};
 use crate::AppState;
 use crate::extractors::AuthUser;
 use crate::rbac::check_permission;
-use crate::util::{map_store_error, now_unix};
+use crate::util::{
+    ApiFailure, ApiResult, bad_request, conflict, forbidden, internal_err, log_internal_err,
+    map_store_error, not_found, now_unix,
+};
 
-use crate::util::ApiResult;
 const MAX_BROWSE_DIRECTORY_ENTRIES: usize = 300;
 
 pub(crate) fn normalize_repo_path(raw: &str, field: &str) -> Result<PathBuf, ApiFailure> {
@@ -54,27 +53,21 @@ pub(crate) fn normalize_repo_path(raw: &str, field: &str) -> Result<PathBuf, Api
 pub(crate) fn assert_git_repo(path: &std::path::Path, field: &str) -> Result<(), ApiFailure> {
     let path_str = path.to_string_lossy().into_owned();
 
-    let inside = Command::new("git")
+    // Prints one line per question, and either answer is a repository.
+    let output = Command::new("git")
         .args([
             "-C",
             path_str.as_str(),
             "rev-parse",
             "--is-inside-work-tree",
+            "--is-bare-repository",
         ])
         .output();
-    if let Ok(output) = inside
+    if let Ok(output) = output
         && output.status.success()
-        && String::from_utf8_lossy(&output.stdout).trim() == "true"
-    {
-        return Ok(());
-    }
-
-    let bare = Command::new("git")
-        .args(["-C", path_str.as_str(), "rev-parse", "--is-bare-repository"])
-        .output();
-    if let Ok(output) = bare
-        && output.status.success()
-        && String::from_utf8_lossy(&output.stdout).trim() == "true"
+        && String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .any(|line| line == "true")
     {
         return Ok(());
     }
@@ -231,21 +224,7 @@ pub struct BrowseLocalGitDirectoriesQuery {
 }
 
 fn canonicalize_directory(raw: &str) -> Result<PathBuf, ApiFailure> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(bad_request("invalid_input", "path must not be empty"));
-    }
-
-    let candidate = PathBuf::from(trimmed);
-    if !candidate.is_absolute() {
-        return Err(bad_request(
-            "invalid_input",
-            "path must be an absolute path",
-        ));
-    }
-
-    let canonical = std::fs::canonicalize(&candidate)
-        .map_err(|_| bad_request("invalid_input", "path does not exist or is not accessible"))?;
+    let canonical = normalize_repo_path(raw, "path")?;
     if !canonical.is_dir() {
         return Err(bad_request(
             "invalid_input",

@@ -34,7 +34,7 @@ impl InstallLock {
             .with_context(|| format!("failed to inspect lock directory {}", parent.display()))?;
         anyhow::ensure!(
             parent_metadata.file_type().is_dir()
-                && parent_metadata.uid() == current_effective_uid()
+                && parent_metadata.uid() == crate::current_effective_uid()
                 && parent_metadata.permissions().mode() & 0o022 == 0,
             "installation lock directory has unsafe ownership, type, or permissions: {}",
             parent.display()
@@ -88,7 +88,7 @@ impl InstallLock {
             .metadata()
             .with_context(|| format!("failed to inspect installation lock {}", path.display()))?;
         anyhow::ensure!(
-            metadata.file_type().is_file() && metadata.uid() == current_effective_uid(),
+            metadata.file_type().is_file() && metadata.uid() == crate::current_effective_uid(),
             "installation lock must be a regular file owned by the current user"
         );
 
@@ -138,7 +138,7 @@ fn recover_interrupted_frontend_update(
         .with_context(|| format!("failed to inspect install root {}", install_root.display()))?;
     anyhow::ensure!(
         root_metadata.file_type().is_dir()
-            && root_metadata.uid() == current_effective_uid()
+            && root_metadata.uid() == crate::current_effective_uid()
             && root_metadata.permissions().mode() & 0o022 == 0,
         "install root has unsafe ownership, type, or permissions: {}",
         install_root.display()
@@ -153,7 +153,7 @@ fn recover_interrupted_frontend_update(
     })?;
     anyhow::ensure!(
         launcher_metadata.file_type().is_file()
-            && launcher_metadata.uid() == current_effective_uid()
+            && launcher_metadata.uid() == crate::current_effective_uid()
             && launcher_metadata.permissions().mode() & 0o022 == 0
             && launcher_metadata.permissions().mode() & 0o111 != 0,
         "frontend update recovery launcher has unsafe ownership, type, or permissions: {}",
@@ -195,11 +195,6 @@ impl Drop for InstallLock {
             libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
         }
     }
-}
-
-fn current_effective_uid() -> u32 {
-    // SAFETY: `geteuid` has no arguments, pointer requirements, or failure state.
-    unsafe { libc::geteuid() }
 }
 
 #[cfg(test)]

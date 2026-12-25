@@ -197,15 +197,9 @@ pub(crate) struct BuildExplanation {
     pub(crate) relevant_lines: Vec<String>,
     pub(crate) model: String,
     #[serde(default)]
-    pub(crate) error: Option<ExplanationError>,
+    pub(crate) error: Option<oore_contract::ExplanationError>,
     #[serde(flatten)]
     pub(crate) rest: serde_json::Map<String, serde_json::Value>,
-}
-
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub(crate) struct ExplanationError {
-    pub(crate) code: String,
-    pub(crate) message: String,
 }
 
 /// Model-written text without terminal control characters.

@@ -569,12 +569,7 @@ fn render_readiness(response: &StoreReadinessResponse) -> String {
         return "Nothing to check: this pipeline has no store uploads turned on.\n".to_string();
     }
     let mut items: Vec<_> = response.items.iter().collect();
-    let rank = |level: ReadinessLevel| match level {
-        ReadinessLevel::Block => 0,
-        ReadinessLevel::Warn => 1,
-        ReadinessLevel::Ok => 2,
-    };
-    items.sort_by_key(|item| rank(item.level));
+    items.sort_by_key(|item| std::cmp::Reverse(item.level));
     let problems = items
         .iter()
         .filter(|item| item.level != ReadinessLevel::Ok)

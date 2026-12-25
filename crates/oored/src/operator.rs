@@ -236,7 +236,7 @@ async fn ensure_managed_runner(
         Uuid::parse_str(&proposed_runner_id).is_ok(),
         "proposed managed runner identity is invalid"
     );
-    validate_plaintext_token(&proposed_runner_token)?;
+    validate_hex64(&proposed_runner_token, "proposed runner token")?;
     validate_runner_capabilities(&capabilities)?;
     let name = name.trim();
     anyhow::ensure!(
@@ -505,7 +505,7 @@ async fn load_managed_runner_receipt(
     let runner_id: String = row.get("runner_id");
     let runner_name: String = row.get("runner_name");
     let issued_token_hash: String = row.get("issued_token_hash");
-    validate_token_hash(&issued_token_hash)?;
+    validate_hex64(&issued_token_hash, "runner token hash")?;
     let response_token = existing_token
         .filter(|token| hash_token(token) == issued_token_hash)
         .or_else(|| {
@@ -578,10 +578,10 @@ async fn store_managed_runner_receipt(
     Ok(())
 }
 
-fn validate_plaintext_token(value: &str) -> anyhow::Result<()> {
+fn validate_hex64(value: &str, what: &str) -> anyhow::Result<()> {
     anyhow::ensure!(
         value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()),
-        "proposed runner token is invalid"
+        "{what} is invalid"
     );
     Ok(())
 }
@@ -653,7 +653,7 @@ async fn restore_managed_runner(
     pool: &SqlitePool,
     rollback: ManagedRunnerRollback,
 ) -> anyhow::Result<OperatorResponse> {
-    validate_token_hash(&rollback.issued_token_hash)?;
+    validate_hex64(&rollback.issued_token_hash, "runner token hash")?;
     if let Some(previous) = rollback.previous.as_ref() {
         validate_rollback_record(previous, &rollback.runner_id)?;
     }
@@ -737,19 +737,11 @@ fn validate_rollback_record(record: &ManagedRunnerRecord, runner_id: &str) -> an
         ),
         "rollback runner status is invalid"
     );
-    validate_token_hash(&record.token_hash)?;
+    validate_hex64(&record.token_hash, "runner token hash")?;
     let capabilities: serde_json::Value = serde_json::from_str(&record.capabilities)?;
     anyhow::ensure!(
         capabilities.is_object(),
         "rollback runner capabilities are invalid"
-    );
-    Ok(())
-}
-
-fn validate_token_hash(value: &str) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()),
-        "runner token hash is invalid"
     );
     Ok(())
 }

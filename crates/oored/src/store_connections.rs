@@ -7,8 +7,6 @@
 //! Store Connect); those are listed as overrides. Without a connection,
 //! pipelines keep working with their own settings as before.
 
-use crate::util::ApiFailure;
-use crate::util::{bad_request, conflict, not_found};
 use std::sync::Arc;
 
 use axum::Json;
@@ -23,13 +21,11 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::app_store_connect::AppStoreConnect;
+use crate::app_store_connect::{AppStoreConnect, AscApi};
 use crate::extractors::AuthUser;
 use crate::project_rbac::{ProjectPermission, require_project_permission};
 use crate::secrets::{resolve_secret_value, secret_name_visible, visible_secret_version};
-use crate::util::now_unix;
-
-use crate::util::ApiResult;
+use crate::util::{ApiFailure, ApiResult, bad_request, conflict, not_found, now_unix, store_error};
 
 const GOOGLE_PLAY: &str = "google_play";
 const APP_STORE: &str = "app_store";
@@ -103,8 +99,6 @@ pub(crate) async fn pipeline_google_play_connection(
     ))
 }
 
-use crate::util::store_error;
-
 pub(crate) async fn require_project(
     state: &AppState,
     auth: &AuthUser,
@@ -149,13 +143,6 @@ fn valid_bundle_id(bundle_id: &str) -> bool {
         && bundle_id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
-}
-
-fn optional_trimmed(value: Option<&str>) -> Option<String> {
-    value
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
 }
 
 /// The fingerprint a Google Play check is pinned to: the version of the
@@ -434,7 +421,7 @@ pub async fn update_project_google_play_connection(
             format!("service_account_secret {error}"),
         ));
     }
-    let package = optional_trimmed(request.package_name.as_deref());
+    let package = crate::util::trim_opt(request.package_name.clone());
     if package
         .as_deref()
         .is_some_and(|package| !valid_package(package))
@@ -543,7 +530,7 @@ pub async fn test_project_google_play_connection(
             format!("service_account_secret {error}"),
         ));
     }
-    let requested_package = optional_trimmed(request.package_name.as_deref());
+    let requested_package = crate::util::trim_opt(request.package_name.clone());
     let package_name = match requested_package.clone() {
         Some(package) => Some(package),
         None => sqlx::query_scalar(
@@ -638,7 +625,7 @@ fn normalize_app_store_request(
             "app_store_connect_key_id is required",
         ));
     }
-    let bundle_id = optional_trimmed(request.bundle_id.as_deref());
+    let bundle_id = crate::util::trim_opt(request.bundle_id.clone());
     if bundle_id
         .as_deref()
         .is_some_and(|bundle| !valid_bundle_id(bundle))

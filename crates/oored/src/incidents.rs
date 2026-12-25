@@ -1,4 +1,3 @@
-use crate::util::{bad_request, not_found};
 use std::sync::Arc;
 
 use axum::Json;
@@ -11,9 +10,7 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::extractors::AuthUser;
 use crate::rbac::check_permission;
-use crate::util::{map_store_error, now_unix};
-
-use crate::util::ApiResult;
+use crate::util::{ApiResult, bad_request, map_store_error, not_found, now_unix};
 
 pub(crate) struct IncidentInput<'a> {
     pub deduplication_key: &'a str,

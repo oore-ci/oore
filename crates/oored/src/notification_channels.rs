@@ -1,7 +1,3 @@
-use crate::util::ApiFailure;
-use crate::util::SqliteRowExt;
-use crate::util::log_internal_err;
-use crate::util::{bad_request, not_found};
 use std::sync::Arc;
 
 use axum::Json;
@@ -23,11 +19,10 @@ use crate::crypto;
 use crate::extractors::AuthUser;
 use crate::notification_dispatch::{normalize_slack_identity, parse_slack_mentions};
 use crate::rbac::check_permission;
-use crate::util::{map_store_error, now_unix};
-
-use crate::util::ApiResult;
-
-// ── Row helpers ─────────────────────────────────────────────────
+use crate::util::{
+    ApiFailure, ApiResult, SqliteRowExt, bad_request, log_internal_err, map_store_error, not_found,
+    now_unix,
+};
 
 fn channel_type(row: &sqlx::sqlite::SqliteRow) -> NotificationChannelType {
     row.get::<String, _>("channel_type")
@@ -119,8 +114,6 @@ fn row_to_delivery(row: &sqlx::sqlite::SqliteRow) -> NotificationDelivery {
         delivered_at: row.get("delivered_at"),
     }
 }
-
-// ── Validation ──────────────────────────────────────────────────
 
 const VALID_EVENTS: &[&str] = &[
     "succeeded",
@@ -347,8 +340,6 @@ fn validate_smtp_config(config: &SmtpConfig) -> Result<(), ApiFailure> {
     Ok(())
 }
 
-// ── Handlers ────────────────────────────────────────────────────
-
 /// `POST /v1/settings/notification-channels` — create a notification channel.
 pub async fn create_notification_channel(
     State(state): State<Arc<AppState>>,
@@ -377,7 +368,6 @@ pub async fn create_notification_channel(
     let now = now_unix();
     let channel_type_str = req.channel_type.to_string();
 
-    // Branch on channel type for field validation and encryption
     let (encrypted_url, encrypted_secret, encrypted_config) = match req.channel_type {
         NotificationChannelType::Webhook
         | NotificationChannelType::Mattermost
@@ -400,16 +390,10 @@ pub async fn create_notification_channel(
             let enc_url =
                 crypto::encrypt_api(url, &state.encryption_key, "Failed to encrypt channel URL")?;
 
-            let enc_secret = req
-                .secret
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .map(|s| crypto::encrypt(s, &state.encryption_key))
-                .transpose()
-                .map_err(log_internal_err(
-                    "encryption_error",
-                    "Failed to encrypt channel secret",
-                ))?;
+            let secret = req.secret.as_deref().filter(|s| !s.is_empty());
+            let enc_secret = crypto::encrypt_opt(secret, &state.encryption_key).map_err(
+                log_internal_err("encryption_error", "Failed to encrypt channel secret"),
+            )?;
 
             (Some(enc_url), enc_secret, None)
         }
@@ -609,7 +593,6 @@ pub async fn update_notification_channel(
     let existing = load_channel_row(pool, &id).await?;
     let now = now_unix();
 
-    // Build update fields
     let name = req
         .name
         .as_deref()
@@ -639,7 +622,6 @@ pub async fn update_notification_channel(
         None => existing.opt::<String>("project_id"),
     };
 
-    // Determine existing channel type for field-level validation
     let channel_type = channel_type(&existing);
 
     let slack_mentions_json = match req.slack_mentions.as_deref() {
@@ -710,7 +692,6 @@ pub async fn update_notification_channel(
             }
 
             let enc_config = if let Some(ref update_smtp) = req.smtp_config {
-                // Merge partial update with existing config
                 let existing_config_enc: Option<String> = existing.get("encrypted_config");
                 let mut config: SmtpConfig = if let Some(ref enc) = existing_config_enc {
                     let json = crypto::decrypt_api(
@@ -752,7 +733,6 @@ pub async fn update_notification_channel(
                     ));
                 }
 
-                // Apply partial updates
                 if let Some(ref host) = update_smtp.host {
                     config.host = host.clone();
                 }
@@ -832,12 +812,7 @@ pub async fn update_notification_channel(
 
     info!(channel_id = %id, "notification channel updated");
 
-    // Reload from DB
-    let row = sqlx::query("SELECT * FROM notification_channels WHERE id = ?1")
-        .bind(&id)
-        .fetch_one(pool)
-        .await
-        .map_err(map_store_error("Failed to reload notification channel"))?;
+    let row = load_channel_row(pool, &id).await?;
 
     Ok(Json(NotificationChannelResponse {
         channel: row_to_channel_detail(&row, &state.encryption_key),
@@ -889,26 +864,18 @@ pub async fn test_notification_channel(
 
     let pool = &state.db;
 
-    let row = sqlx::query("SELECT * FROM notification_channels WHERE id = ?1")
-        .bind(&id)
-        .fetch_optional(pool)
-        .await
-        .map_err(map_store_error("Failed to fetch notification channel"))?
-        .ok_or_else(|| not_found("not_found", "Notification channel not found"))?;
+    let row = load_channel_row(pool, &id).await?;
 
     let channel_type = channel_type(&row);
 
+    let decrypted = |column: &str, message: &'static str| {
+        row.get::<Option<String>, _>(column)
+            .map(|value| crypto::decrypt_api(&value, &state.encryption_key, message))
+            .transpose()
+    };
     let result = match channel_type {
         NotificationChannelType::Email => {
-            let encrypted_config: Option<String> = row.get("encrypted_config");
-            let config_json = encrypted_config
-                .as_deref()
-                .map(|ec| crypto::decrypt(ec, &state.encryption_key))
-                .transpose()
-                .map_err(log_internal_err(
-                    "decryption_error",
-                    "Failed to decrypt SMTP config",
-                ))?
+            let config_json = decrypted("encrypted_config", "Failed to decrypt SMTP config")?
                 .ok_or_else(|| bad_request("invalid_state", "Email channel has no SMTP config"))?;
 
             let smtp_config: SmtpConfig = serde_json::from_str(&config_json).map_err(
@@ -918,27 +885,10 @@ pub async fn test_notification_channel(
             crate::notification_dispatch::send_test_email(&smtp_config).await
         }
         _ => {
-            let encrypted_url: Option<String> = row.get("encrypted_url");
-            let encrypted_secret: Option<String> = row.get("encrypted_secret");
-
-            let url = encrypted_url
-                .as_deref()
-                .map(|eu| crypto::decrypt(eu, &state.encryption_key))
-                .transpose()
-                .map_err(log_internal_err(
-                    "decryption_error",
-                    "Failed to decrypt channel URL",
-                ))?
+            let url = decrypted("encrypted_url", "Failed to decrypt channel URL")?
                 .ok_or_else(|| bad_request("invalid_state", "Channel has no URL configured"))?;
 
-            let secret = encrypted_secret
-                .as_deref()
-                .map(|es| crypto::decrypt(es, &state.encryption_key))
-                .transpose()
-                .map_err(log_internal_err(
-                    "decryption_error",
-                    "Failed to decrypt channel secret",
-                ))?;
+            let secret = decrypted("encrypted_secret", "Failed to decrypt channel secret")?;
 
             if channel_type == NotificationChannelType::Slack {
                 let mentions =
@@ -990,7 +940,6 @@ pub async fn list_deliveries(
 
     let pool = &state.db;
 
-    // Verify channel exists
     let exists =
         sqlx::query_scalar::<_, i32>("SELECT COUNT(*) FROM notification_channels WHERE id = ?1")
             .bind(&id)

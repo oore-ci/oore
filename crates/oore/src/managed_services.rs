@@ -13,7 +13,7 @@ use url::Url;
 
 use crate::install_manifest::InstallService;
 use crate::paths_refer_to_same_file;
-use crate::sys_util::xml_escape;
+use crate::sys_util::{self, plist_arguments, xml_escape};
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(30);
@@ -268,7 +268,7 @@ pub(crate) fn daemon_configuration(root: &Path) -> anyhow::Result<Option<(String
 
     let document = read_plist_document(&definition)?;
     if validate_owned_definition(&root, InstallService::Daemon).is_ok() {
-        let arguments = plist_arguments(&document)?;
+        let arguments = plist_arguments(&document, "service definition")?;
         let listen = option_value(&arguments, "--listen")
             .context("managed daemon service has no listen address")?;
         let state_file = option_value(&arguments, "--state-file")
@@ -279,7 +279,7 @@ pub(crate) fn daemon_configuration(root: &Path) -> anyhow::Result<Option<(String
 
     let owner = service_owner(&root)?;
     validate_legacy_daemon_definition(&root, &owner)?;
-    let arguments = plist_arguments(&document)?;
+    let arguments = plist_arguments(&document, "service definition")?;
     let state_file = owner.home.join("Library/Application Support/oore/oore.db");
     Ok(Some((arguments[3].clone(), state_file)))
 }
@@ -710,14 +710,7 @@ pub(crate) fn service_is_owned(root: &Path, service: InstallService) -> anyhow::
     require_macos()?;
     let root = validate_install_root(root)?;
     let definition = service.definition();
-    let definition_exists = match fs::symlink_metadata(&definition) {
-        Ok(_) => true,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-        Err(error) => {
-            return Err(error)
-                .with_context(|| format!("failed to inspect {}", definition.display()));
-        }
-    };
+    let definition_exists = sys_util::symlink_metadata_opt(&definition)?.is_some();
     let job = launchd_job_state(service)?;
     let owner = service_owner(&root)?;
     if service == InstallService::Daemon {
@@ -905,20 +898,14 @@ fn display_paths(paths: &[PathBuf]) -> String {
 }
 
 fn capture_snapshot(root: &Path, service: InstallService) -> anyhow::Result<ServiceSnapshot> {
-    let definition = match fs::symlink_metadata(service.definition()) {
-        Ok(metadata) => {
-            let contents = read_system_definition_bytes(&service.definition())?;
-            Some(DefinitionSnapshot {
-                contents,
+    let definition = sys_util::symlink_metadata_opt(&service.definition())?
+        .map(|metadata| {
+            anyhow::Ok(DefinitionSnapshot {
+                contents: read_system_definition_bytes(&service.definition())?,
                 mode: metadata.permissions().mode() & 0o777,
             })
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => {
-            return Err(error)
-                .with_context(|| format!("failed to preserve {}", service.definition().display()));
-        }
-    };
+        })
+        .transpose()?;
     let was_loaded = matches!(launchd_job_state(service)?, LaunchdJobState::Loaded { .. });
     let legacy_web = if service == InstallService::Web {
         let owner = service_owner(root)?;
@@ -1173,7 +1160,7 @@ fn validate_legacy_plist_base(
         policy.context
     );
 
-    let arguments = plist_arguments(&document)?;
+    let arguments = plist_arguments(&document, "service definition")?;
     Ok((document, arguments))
 }
 
@@ -1390,13 +1377,7 @@ fn reject_legacy_user_daemon(owner: &ServiceOwner) -> anyhow::Result<()> {
         .home
         .join("Library/LaunchAgents")
         .join(format!("{}.plist", InstallService::Daemon.label()));
-    let definition_exists = match fs::symlink_metadata(&path) {
-        Ok(_) => true,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-        Err(error) => {
-            return Err(error).with_context(|| format!("failed to inspect {}", path.display()));
-        }
-    };
+    let definition_exists = sys_util::symlink_metadata_opt(&path)?.is_some();
     let loaded = matches!(
         user_launchd_job_state(owner.uid, InstallService::Daemon)?,
         LaunchdJobState::Loaded { .. }
@@ -1436,13 +1417,7 @@ fn capture_legacy_web_snapshot(
     let parent = path
         .parent()
         .context("legacy web definition has no parent directory")?;
-    let parent_metadata = match fs::symlink_metadata(parent) {
-        Ok(metadata) => Some(metadata),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => {
-            return Err(error).with_context(|| format!("failed to inspect {}", parent.display()));
-        }
-    };
+    let parent_metadata = sys_util::symlink_metadata_opt(parent)?;
     let job = user_launchd_job_state(owner.uid, InstallService::Web)?;
     let metadata = match fs::symlink_metadata(&path) {
         Ok(metadata) => metadata,
@@ -1756,18 +1731,7 @@ fn validate_definition_arguments(
     owner: &ServiceOwner,
     document: &Value,
 ) -> anyhow::Result<()> {
-    let arguments = document
-        .get("ProgramArguments")
-        .and_then(Value::as_array)
-        .context("service definition has no ProgramArguments")?
-        .iter()
-        .map(|value| {
-            value
-                .as_str()
-                .map(str::to_string)
-                .context("service ProgramArguments must contain only strings")
-        })
-        .collect::<anyhow::Result<Vec<_>>>()?;
+    let arguments = plist_arguments(document, "service definition")?;
     match service {
         InstallService::Daemon => {
             let expected = expected_executable(root, service);
@@ -1991,7 +1955,7 @@ async fn verify_daemon_endpoint(
     root: &Path,
     document: &Value,
 ) -> anyhow::Result<()> {
-    let arguments = plist_arguments(document)?;
+    let arguments = plist_arguments(document, "service definition")?;
     let listen =
         option_value(&arguments, "--listen").context("daemon service has no listen address")?;
     let base = local_daemon_service_url(listen)?;
@@ -2020,7 +1984,7 @@ async fn verify_web_endpoint(
     root: &Path,
     document: &Value,
 ) -> anyhow::Result<()> {
-    let arguments = plist_arguments(document)?;
+    let arguments = plist_arguments(document, "service definition")?;
     let listen =
         option_value(&arguments, "--listen").context("web service has no listen address")?;
     let base = local_service_url(listen)?;
@@ -2042,7 +2006,7 @@ async fn verify_web_endpoint(
 
 fn verify_runner_endpoint(root: &Path, document: &Value, pid: Option<u32>) -> anyhow::Result<()> {
     let service_pid = pid.context("managed runner has no process id")?;
-    let arguments = plist_arguments(document)?;
+    let arguments = plist_arguments(document, "service definition")?;
     let config_path =
         option_value(&arguments, "--config").context("runner service has no config path")?;
     let config: oore_runner::RunnerConfig = serde_json::from_slice(
@@ -2078,21 +2042,6 @@ fn verify_runner_endpoint(root: &Path, document: &Value, pid: Option<u32>) -> an
         Duration::from_secs(oore_runner::RUNNER_SERVICE_ACK_MAX_AGE_SECS),
     )
     .map(|_| ())
-}
-
-fn plist_arguments(document: &Value) -> anyhow::Result<Vec<String>> {
-    document
-        .get("ProgramArguments")
-        .and_then(Value::as_array)
-        .context("service definition has no ProgramArguments")?
-        .iter()
-        .map(|value| {
-            value
-                .as_str()
-                .map(str::to_string)
-                .context("service argument is not a string")
-        })
-        .collect()
 }
 
 fn option_value<'a>(arguments: &'a [String], option: &str) -> Option<&'a str> {
@@ -2486,18 +2435,11 @@ fn wait_for_user_service_running(uid: u32, service: InstallService) -> anyhow::R
 }
 
 fn launchd_job_state(service: InstallService) -> anyhow::Result<LaunchdJobState> {
-    launchd_job_state_in_domain("system", service)
+    launchd_job_state_for_label("system", service.label())
 }
 
 fn user_launchd_job_state(uid: u32, service: InstallService) -> anyhow::Result<LaunchdJobState> {
-    launchd_job_state_in_domain(&format!("gui/{uid}"), service)
-}
-
-fn launchd_job_state_in_domain(
-    domain: &str,
-    service: InstallService,
-) -> anyhow::Result<LaunchdJobState> {
-    launchd_job_state_for_label(domain, service.label())
+    launchd_job_state_for_label(&format!("gui/{uid}"), service.label())
 }
 
 fn launchd_job_state_for_label(domain: &str, label: &str) -> anyhow::Result<LaunchdJobState> {

@@ -1,8 +1,5 @@
 //! Build retention policy settings and cleanup endpoints.
 
-use crate::util::ApiFailure;
-use crate::util::log_internal_err;
-use crate::util::{bad_request, not_found};
 use std::str::FromStr;
 
 use axum::Json;
@@ -18,12 +15,9 @@ use crate::AppState;
 use crate::extractors::AuthUser;
 use crate::project_rbac::ProjectPermission;
 use crate::rbac::check_permission;
-use crate::util::{map_store_error, now_unix};
+use crate::util::{ApiFailure, ApiResult, bad_request, log_internal_err, now_unix};
 
-use crate::util::ApiResult;
 const RETENTION_PERMISSION_RESOURCE: &str = "instance_settings";
-
-// ── Helpers ──────────────────────────────────────────────────────
 
 fn default_policy() -> RetentionPolicy {
     RetentionPolicy {
@@ -73,14 +67,7 @@ async fn project_pool_with_permission(
 
     crate::project_rbac::require_project_access(&pool, &auth.0, project_id, permission).await?;
 
-    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1)")
-        .bind(project_id)
-        .fetch_one(&pool)
-        .await
-        .map_err(map_store_error("Failed to verify project"))?;
-    if !exists {
-        return Err(not_found("not_found", "Project not found"));
-    }
+    crate::project_rbac::require_project_exists(&pool, project_id).await?;
 
     Ok(pool)
 }
@@ -110,26 +97,15 @@ pub async fn load_global_policy(pool: &sqlx::SqlitePool) -> Result<RetentionPoli
     })
 }
 
-/// Load the effective retention policy for a project (global merged with project override).
-///
-/// Used by artifact creation to compute per-artifact expiry and by the background
-/// cleanup task.  Falls back to the global policy when no project override exists.
-pub async fn load_effective_policy(
+async fn load_project_override(
     pool: &sqlx::SqlitePool,
     project_id: &str,
-) -> Result<RetentionPolicy, sqlx::Error> {
-    let global = load_global_policy(pool).await?;
-
+) -> Result<Option<ProjectRetentionOverride>, sqlx::Error> {
     let row = sqlx::query("SELECT * FROM project_retention_overrides WHERE project_id = ?1")
         .bind(project_id)
         .fetch_optional(pool)
         .await?;
-
-    let Some(row) = row else {
-        return Ok(global);
-    };
-
-    let ovr = ProjectRetentionOverride {
+    Ok(row.map(|row| ProjectRetentionOverride {
         project_id: project_id.to_string(),
         enabled: row.get::<Option<i32>, _>("enabled").map(|v| v != 0),
         max_age_days: row.get("max_age_days"),
@@ -143,9 +119,23 @@ pub async fn load_effective_policy(
             .and_then(|s| serde_json::from_str(&s).ok()),
         artifact_ttl_days: row.get("artifact_ttl_days"),
         updated_at: Some(row.get::<i64, _>("updated_at")),
-    };
+    }))
+}
 
-    Ok(merge_override(&global, &ovr))
+/// Load the effective retention policy for a project (global merged with project override).
+///
+/// Used by artifact creation to compute per-artifact expiry and by the background
+/// cleanup task.  Falls back to the global policy when no project override exists.
+pub async fn load_effective_policy(
+    pool: &sqlx::SqlitePool,
+    project_id: &str,
+) -> Result<RetentionPolicy, sqlx::Error> {
+    let global = load_global_policy(pool).await?;
+
+    Ok(match load_project_override(pool, project_id).await? {
+        Some(ovr) => merge_override(&global, &ovr),
+        None => global,
+    })
 }
 
 fn merge_override(global: &RetentionPolicy, ovr: &ProjectRetentionOverride) -> RetentionPolicy {
@@ -167,8 +157,6 @@ fn merge_override(global: &RetentionPolicy, ovr: &ProjectRetentionOverride) -> R
         updated_at: ovr.updated_at.or(global.updated_at),
     }
 }
-
-// ── Global retention policy ──────────────────────────────────────
 
 pub async fn get_retention_policy(
     State(state): State<std::sync::Arc<AppState>>,
@@ -282,8 +270,6 @@ pub async fn update_retention_policy(
     Ok(Json(RetentionPolicyResponse { policy }))
 }
 
-// ── Per-project retention overrides ──────────────────────────────
-
 pub async fn get_project_retention(
     State(state): State<std::sync::Arc<AppState>>,
     auth: AuthUser,
@@ -297,32 +283,15 @@ pub async fn get_project_retention(
         "Failed to load retention policy",
     ))?;
 
-    let row = sqlx::query("SELECT * FROM project_retention_overrides WHERE project_id = ?1")
-        .bind(&project_id)
-        .fetch_optional(&pool)
-        .await
-        .map_err(log_internal_err(
-            "internal_error",
-            "Failed to load project retention override",
-        ))?;
+    let project_override =
+        load_project_override(&pool, &project_id)
+            .await
+            .map_err(log_internal_err(
+                "internal_error",
+                "Failed to load project retention override",
+            ))?;
 
-    if let Some(row) = row {
-        let ovr = ProjectRetentionOverride {
-            project_id: project_id.clone(),
-            enabled: row.get::<Option<i32>, _>("enabled").map(|v| v != 0),
-            max_age_days: row.get("max_age_days"),
-            max_builds_per_project: row.get("max_builds_per_project"),
-            max_artifact_size_bytes: row.get("max_artifact_size_bytes"),
-            cleanup_target: row
-                .get::<Option<String>, _>("cleanup_target")
-                .and_then(|s| RetentionCleanupTarget::from_str(&s).ok()),
-            keep_statuses: row
-                .get::<Option<String>, _>("keep_statuses")
-                .and_then(|s| serde_json::from_str(&s).ok()),
-            artifact_ttl_days: row.get("artifact_ttl_days"),
-            updated_at: Some(row.get::<i64, _>("updated_at")),
-        };
-
+    if let Some(ovr) = project_override {
         let effective = merge_override(&global, &ovr);
         Ok(Json(EffectiveProjectRetentionResponse {
             effective,
@@ -430,8 +399,6 @@ pub async fn delete_project_retention(
 
     get_project_retention(State(state), auth, Path(project_id)).await
 }
-
-// ── Last cleanup summary ─────────────────────────────────────────
 
 pub async fn get_last_cleanup(
     State(state): State<std::sync::Arc<AppState>>,

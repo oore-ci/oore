@@ -16,13 +16,10 @@
 //! The same module also fills in a build's own Changes (its commit list)
 //! for every trigger, not only for builds started from the web.
 
-use crate::util::ApiFailure;
-use crate::util::{bad_request, conflict};
 use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
 use oore_contract::{
     AppStoreReleaseNote, ReleaseNotesDraftResponse, ReleaseNotesLocale, ReleaseNotesSource,
     RepositoryReleaseNotes, UpdateVersionReleaseNotesRequest, VersionReleaseNotes,
@@ -35,9 +32,9 @@ use crate::extractors::AuthUser;
 use crate::integrations::CommitSummary;
 use crate::project_rbac::{ProjectPermission, require_project_permission};
 use crate::releases::project_role;
-use crate::util::{api_err, map_store_error as store_err, now_unix};
-
-use crate::util::ApiResult;
+use crate::util::{
+    ApiFailure, ApiResult, bad_request, conflict, map_store_error as store_err, not_found, now_unix,
+};
 
 /// The longest notes any store takes (App Store Connect's "What's New").
 pub(crate) const MAX_NOTES_CHARS: usize = 4000;
@@ -199,8 +196,6 @@ async fn upsert(
     Ok(result.rows_affected() > 0)
 }
 
-// ── Drafts ──────────────────────────────────────────────────────
-
 /// Commit titles as notes people read: one line each, merges and repeats
 /// left out, no authors.
 pub(crate) fn notes_from_commits(commits: &[CommitSummary]) -> String {
@@ -327,8 +322,6 @@ async fn draft(
     })
 }
 
-// ── After the runner reports a build's identity ─────────────────
-
 /// What the runner reported that the notes need.
 pub(crate) struct ReportedIdentity {
     pub build_id: String,
@@ -406,7 +399,6 @@ async fn refresh(
     let Some(version) = build.version_name.as_deref() else {
         return Ok(());
     };
-    let saved = |what| store_err(what);
 
     // The repository is the source of truth whenever it holds the notes.
     if let Some(notes) = &reported.release_notes {
@@ -429,7 +421,7 @@ async fn refresh(
             ],
         )
         .await
-        .map_err(saved("Failed to save the release notes"))?;
+        .map_err(store_err("Failed to save the release notes"))?;
         return Ok(());
     }
 
@@ -450,13 +442,13 @@ async fn refresh(
             &[ReleaseNotesSource::Commits, ReleaseNotesSource::Manual],
         )
         .await
-        .map_err(saved("Failed to save the release notes"))?;
+        .map_err(store_err("Failed to save the release notes"))?;
         return Ok(());
     }
 
     let existing = load(pool, &build.project_id, version)
         .await
-        .map_err(saved("Failed to load the release notes"))?;
+        .map_err(store_err("Failed to load the release notes"))?;
     if existing
         .as_ref()
         .is_some_and(|notes| notes.source != ReleaseNotesSource::Commits)
@@ -469,7 +461,7 @@ async fn refresh(
     if existing.is_none() && first_notes_of_project(pool, &build.project_id).await? {
         let saved_notes = crate::app_store_publish::load_config(pool, &build.pipeline_id)
             .await
-            .map_err(saved("Failed to load the App Store settings"))?
+            .map_err(store_err("Failed to load the App Store settings"))?
             .map(|(config, _)| config.release_notes)
             .unwrap_or_default();
         if let Some((text, locales)) = split_saved_notes(&saved_notes) {
@@ -488,7 +480,7 @@ async fn refresh(
                 &[ReleaseNotesSource::Commits],
             )
             .await
-            .map_err(saved("Failed to save the release notes"))?;
+            .map_err(store_err("Failed to save the release notes"))?;
             return Ok(());
         }
     }
@@ -517,7 +509,7 @@ async fn refresh(
         &[ReleaseNotesSource::Commits],
     )
     .await
-    .map_err(saved("Failed to save the release notes"))?;
+    .map_err(store_err("Failed to save the release notes"))?;
     Ok(())
 }
 
@@ -605,8 +597,6 @@ async fn fill_build_changes(
     Ok(())
 }
 
-// ── Handlers ────────────────────────────────────────────────────
-
 async fn require(
     state: &AppState,
     auth: &AuthUser,
@@ -618,9 +608,8 @@ async fn require(
     require_project_permission(&role, permission)
 }
 
-fn not_found(version_name: &str) -> ApiFailure {
-    api_err(
-        StatusCode::NOT_FOUND,
+fn no_notes(version_name: &str) -> ApiFailure {
+    not_found(
         "not_found",
         format!("Version {version_name} has no release notes yet"),
     )
@@ -637,7 +626,7 @@ pub async fn get_release_notes(
         .await
         .map_err(store_err("Failed to load the release notes"))?
         .map(Json)
-        .ok_or_else(|| not_found(&version_name))
+        .ok_or_else(|| no_notes(&version_name))
 }
 
 fn validate(request: &UpdateVersionReleaseNotesRequest) -> Result<(), ApiFailure> {
@@ -702,8 +691,7 @@ pub async fn update_release_notes(
     .await
     .map_err(store_err("Failed to load the release notes"))?;
     if !known {
-        return Err(api_err(
-            StatusCode::NOT_FOUND,
+        return Err(not_found(
             "not_found",
             format!("No build of this app is version {version_name}"),
         ));
@@ -759,7 +747,7 @@ pub async fn update_release_notes(
         .await
         .map_err(store_err("Failed to load the release notes"))?
         .map(Json)
-        .ok_or_else(|| not_found(&version_name))
+        .ok_or_else(|| no_notes(&version_name))
 }
 
 /// `GET /v1/projects/{project_id}/release-notes/{version_name}/draft` —
@@ -782,8 +770,7 @@ pub async fn draft_release_notes(
     .await
     .map_err(store_err("Failed to load the version's builds"))?;
     let Some((commit, repository_id)) = newest else {
-        return Err(api_err(
-            StatusCode::NOT_FOUND,
+        return Err(not_found(
             "not_found",
             format!("No build of this app is version {version_name}"),
         ));

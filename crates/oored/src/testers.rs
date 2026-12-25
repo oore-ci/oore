@@ -2,9 +2,6 @@
 //! groups a build is sent to, who installed what, recent tester feedback,
 //! and keeping a build from retention.
 
-use crate::util::ApiFailure;
-use crate::util::SqliteRowExt;
-use crate::util::{bad_request, conflict, forbidden, internal_err, not_found};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -33,9 +30,10 @@ use crate::extractors::AuthUser;
 use crate::personal::{queue_email, visible_projects};
 use crate::project_rbac::{ProjectPermission, require_pipeline_project_permission};
 use crate::token::{generate_token, hash_token};
-use crate::util::{html_escape, map_store_error, now_unix};
-
-use crate::util::ApiResult;
+use crate::util::{
+    ApiFailure, ApiResult, SqliteRowExt, bad_request, conflict, forbidden, html_escape,
+    internal_err, map_store_error, not_found, now_unix,
+};
 
 const MAX_GROUP_NAME: usize = 80;
 const MAX_SHARE_MESSAGE: usize = 1000;
@@ -53,19 +51,12 @@ async fn require_build_permission(
     build_id: &str,
     permission: ProjectPermission,
 ) -> Result<String, ApiFailure> {
-    let project_id: String = sqlx::query_scalar("SELECT project_id FROM builds WHERE id = ?1")
-        .bind(build_id)
-        .fetch_optional(&state.db)
-        .await
-        .map_err(store_error("Failed to load the build"))?
-        .ok_or_else(|| not_found("not_found", "Build not found"))?;
+    let project_id = crate::logs::load_build_project_id(&state.db, build_id).await?;
     crate::project_rbac::require_project_access(&state.db, &auth.0, &project_id, permission)
         .await
         .map_err(crate::project_rbac::hide_build)?;
     Ok(project_id)
 }
-
-// ── Installs ────────────────────────────────────────────────────
 
 /// Record an install through a download token, once per token. Install page
 /// tokens belong to the person installing; a share or latest link could be
@@ -118,8 +109,6 @@ pub async fn list_build_installs(
             .collect(),
     }))
 }
-
-// ── Latest links ────────────────────────────────────────────────
 
 fn platform_str(platform: BuildPlatform) -> Result<&'static str, ApiFailure> {
     match platform {
@@ -180,9 +169,7 @@ pub async fn list_latest_links(
 ) -> ApiResult<ListLatestInstallLinksResponse> {
     require_pipeline_project_permission(
         &state.db,
-        &auth.0.user_id,
-        &auth.0.role,
-        &auth.0.auth_source,
+        &auth.0,
         &pipeline_id,
         ProjectPermission::ReadArtifacts,
     )
@@ -210,18 +197,13 @@ pub async fn create_latest_link(
 ) -> ApiResult<LatestInstallLink> {
     let project_id = require_pipeline_project_permission(
         &state.db,
-        &auth.0.user_id,
-        &auth.0.role,
-        &auth.0.auth_source,
+        &auth.0,
         &pipeline_id,
         ProjectPermission::WriteArtifacts,
     )
     .await?;
     let platform = platform_str(req.platform)?;
-    let branch = req
-        .branch
-        .map(|branch| branch.trim().to_string())
-        .filter(|branch| !branch.is_empty());
+    let branch = crate::util::trim_opt(req.branch);
     if branch
         .as_ref()
         .is_some_and(|branch| branch.len() > MAX_BRANCH)
@@ -291,9 +273,7 @@ pub async fn delete_latest_link(
             .ok_or_else(|| not_found("not_found", "Link not found"))?;
     require_pipeline_project_permission(
         &state.db,
-        &auth.0.user_id,
-        &auth.0.role,
-        &auth.0.auth_source,
+        &auth.0,
         &pipeline_id,
         ProjectPermission::WriteArtifacts,
     )
@@ -349,7 +329,7 @@ async fn newest_artifact(
     }))
 }
 
-fn install_page(title: &str, detail: &str, button: Option<(&str, &str)>) -> Response {
+pub(crate) fn install_page(title: &str, detail: &str, button: Option<(&str, &str)>) -> Response {
     let button = button.map_or_default(|(href, label)| {
         format!(
             "<a href=\"{}\" style=\"display:inline-block;margin-top:20px;padding:12px 22px;\
@@ -463,8 +443,6 @@ pub async fn open_latest_link(
     install_page(&title, &detail, Some((&link.install_url, label)))
 }
 
-// ── Share links ─────────────────────────────────────────────────
-
 /// The browser a person opens a link with on an iPhone or iPad.
 #[derive(Debug, PartialEq, Eq)]
 enum IphoneBrowser {
@@ -550,8 +528,6 @@ pub async fn open_artifact_link(
     }
     download_via_scoped_token(State(state), Path(token)).await
 }
-
-// ── Tester groups ───────────────────────────────────────────────
 
 async fn load_groups(
     pool: &SqlitePool,
@@ -776,8 +752,6 @@ pub async fn delete_tester_group(
     Ok(StatusCode::NO_CONTENT)
 }
 
-// ── Sending a build to a group ──────────────────────────────────
-
 async fn load_shares(pool: &SqlitePool, build_id: &str) -> Result<Vec<BuildShare>, sqlx::Error> {
     let shares = sqlx::query(
         "SELECT s.id, s.build_id, s.group_id, g.name AS group_name, s.message, s.sent_at, \
@@ -902,10 +876,7 @@ pub async fn send_build_to_group(
     let project_id =
         require_build_permission(&state, &auth, &build_id, ProjectPermission::WriteArtifacts)
             .await?;
-    let message = req
-        .message
-        .map(|message| message.trim().to_string())
-        .filter(|message| !message.is_empty());
+    let message = crate::util::trim_opt(req.message);
     if message
         .as_ref()
         .is_some_and(|message| message.chars().count() > MAX_SHARE_MESSAGE)
@@ -1052,8 +1023,6 @@ pub async fn send_build_to_group(
         .ok_or_else(|| internal_err("store_error", "Failed to load the share"))
 }
 
-// ── Recent feedback ─────────────────────────────────────────────
-
 #[derive(Debug, Deserialize)]
 pub struct RecentFeedbackQuery {
     pub days: Option<i64>,
@@ -1108,8 +1077,6 @@ pub async fn list_recent_feedback(
     }
     Ok(Json(ListRecentFeedbackResponse { feedback }))
 }
-
-// ── Keeping a build ─────────────────────────────────────────────
 
 /// `PUT /v1/builds/{build_id}/keep` — retention never removes this build.
 pub async fn keep_build(

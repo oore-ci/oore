@@ -107,16 +107,11 @@ pub(crate) fn android_sdk_roots() -> Vec<PathBuf> {
     if let Some(home) = std::env::var_os("HOME") {
         // Android Studio's default SDK folder on macOS and on Linux.
         let home = PathBuf::from(home);
-        roots.push(home.join(if IS_MACOS {
-            "Library/Android/sdk"
-        } else {
-            "Android/Sdk"
-        }));
-        roots.push(home.join(if IS_MACOS {
-            "Android/Sdk"
-        } else {
-            "Library/Android/sdk"
-        }));
+        let mut folders = ["Library/Android/sdk", "Android/Sdk"];
+        if !IS_MACOS {
+            folders.reverse();
+        }
+        roots.extend(folders.map(|folder| home.join(folder)));
     }
     roots
 }

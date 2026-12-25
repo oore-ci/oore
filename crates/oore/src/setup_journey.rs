@@ -11,7 +11,6 @@ use oore_cli_ui::{PromptResult, SelectChoice, Terminal};
 use oore_contract::{
     FrontendPairRequest, FrontendPairResponse, RemoteAuthMode, RuntimeMode, SetupState, SetupStatus,
 };
-use rand::RngCore;
 use serde::Deserialize;
 use tokio::process::Command;
 use tokio::time::{Instant, sleep, timeout};
@@ -84,17 +83,9 @@ struct JourneyOptions {
     pairing_code: Option<String>,
     browser_transport_protected: bool,
     backend_transport_protected: bool,
-    trusted_proxy: TrustedProxyOptions,
+    trusted_proxy: TrustedProxyFile,
     plan_only: bool,
     json: bool,
-}
-
-#[derive(Debug, Default)]
-struct TrustedProxyOptions {
-    user_email_header: Option<String>,
-    trusted_proxy_cidrs: Option<Vec<String>>,
-    shared_secret_file: Option<PathBuf>,
-    upstream_shared_secret_file: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -264,7 +255,6 @@ impl JourneyOptions {
                 "Oore API or session token",
             )?,
         };
-        let trusted_proxy_file = file.trusted_proxy.unwrap_or_default();
         let mut options = Self {
             interface,
             access: args.access.or(file.access),
@@ -283,12 +273,7 @@ impl JourneyOptions {
                 || file.browser_transport_protected.unwrap_or(false),
             backend_transport_protected: args.backend_transport_protected
                 || file.backend_transport_protected.unwrap_or(false),
-            trusted_proxy: TrustedProxyOptions {
-                user_email_header: trusted_proxy_file.user_email_header,
-                trusted_proxy_cidrs: trusted_proxy_file.trusted_proxy_cidrs,
-                shared_secret_file: trusted_proxy_file.shared_secret_file,
-                upstream_shared_secret_file: trusted_proxy_file.upstream_shared_secret_file,
-            },
+            trusted_proxy: file.trusted_proxy.unwrap_or_default(),
             plan_only: args.plan,
             json: args.json,
         };
@@ -703,11 +688,15 @@ async fn setup_runner(
     Ok(Some(backend_url))
 }
 
-async fn runner_registration_is_valid(config: &oore_runner::RunnerConfig) -> anyhow::Result<bool> {
-    let client = super::endpoint_http_client_builder(&config.daemon_url)
-        .timeout(Duration::from_secs(10))
+fn http_client(url: &str, timeout_secs: u64) -> anyhow::Result<reqwest::Client> {
+    super::endpoint_http_client_builder(url)
+        .timeout(Duration::from_secs(timeout_secs))
         .build()
-        .context("failed to prepare the runner registration check")?;
+        .context("failed to prepare the connection")
+}
+
+async fn runner_registration_is_valid(config: &oore_runner::RunnerConfig) -> anyhow::Result<bool> {
+    let client = http_client(&config.daemon_url, 10)?;
     let response = client
         .post(format!(
             "{}/v1/runners/{}/heartbeat",
@@ -810,10 +799,7 @@ async fn setup_cli_only(
         .clone()
         .context("CLI setup is missing its control-plane URL")?;
 
-    let client = super::endpoint_http_client_builder(&daemon_url)
-        .timeout(Duration::from_secs(10))
-        .build()
-        .context("failed to prepare the control-plane connection")?;
+    let client = http_client(&daemon_url, 10)?;
     let status = super::fetch_setup_status(&client, &daemon_url).await?;
     anyhow::ensure!(
         status.state == SetupState::Ready,
@@ -879,10 +865,7 @@ async fn validated_saved_cli_token_for_backend(
         return Ok(None);
     };
 
-    let client = super::endpoint_http_client_builder(backend_url)
-        .timeout(Duration::from_secs(10))
-        .build()
-        .context("failed to prepare the saved token check")?;
+    let client = http_client(backend_url, 10)?;
     match super::fetch_user_profile(&client, backend_url, &token).await {
         Ok(profile) => Ok(Some((token, profile.user.role))),
         Err(_) => Ok(None),
@@ -1002,9 +985,7 @@ fn ensure_upstream_proxy_proof(
         .context("the paired web service is missing its identity header")?;
     let identity_header = nonempty(
         String::from_utf8(identity_header)
-            .context("the paired web identity header is not UTF-8")?
-            .trim()
-            .to_string(),
+            .context("the paired web identity header is not UTF-8")?,
         "paired web identity header",
     )?;
     let existing = read_existing_private_value(&destination)?;
@@ -1017,14 +998,12 @@ fn ensure_upstream_proxy_proof(
         (None, Some(value)) => (
             nonempty(
                 String::from_utf8(value)
-                    .context("the stored upstream trusted proxy proof is not UTF-8")?
-                    .trim()
-                    .to_string(),
+                    .context("the stored upstream trusted proxy proof is not UTF-8")?,
                 "upstream trusted proxy proof",
             )?,
             false,
         ),
-        (None, None) => (generate_proxy_proof(), true),
+        (None, None) => (super::random_secret(), true),
     };
     write_private_value(&secrets, WEB_UPSTREAM_PROOF_FILE, &value)?;
     let generated_note = if generated {
@@ -1076,10 +1055,7 @@ async fn complete_access_in_terminal(
     daemon_url: &str,
     terminal: Terminal,
 ) -> anyhow::Result<bool> {
-    let client = super::endpoint_http_client_builder(daemon_url)
-        .timeout(Duration::from_secs(10))
-        .build()
-        .context("failed to prepare the setup connection")?;
+    let client = http_client(daemon_url, 10)?;
     let setup_status = super::fetch_setup_status(&client, daemon_url).await?;
     if setup_status.state == SetupState::Ready {
         ensure_persisted_access_matches(options.access, &setup_status)?;
@@ -1247,7 +1223,7 @@ async fn setup_trusted_proxy(
         validate_secret_file(path, "Oore web-to-control-plane proof")?;
         (None, Some(path.display().to_string()))
     } else {
-        (Some(generate_proxy_proof()), None)
+        (Some(super::random_secret()), None)
     };
 
     super::handle_setup_init_via_daemon(
@@ -1290,7 +1266,7 @@ fn prepare_control_plane_proxy_proof(
     if let Some(value) = read_existing_private_value(&destination)? {
         let value = String::from_utf8(value)
             .context("the stored control-plane proxy proof is not UTF-8")?;
-        nonempty(value.trim().to_string(), "stored control-plane proxy proof")?;
+        nonempty(value, "stored control-plane proxy proof")?;
         return Ok(ControlPlaneProxyProof {
             path: destination,
             source: ControlPlaneProxyProofSource::Stored,
@@ -1300,7 +1276,7 @@ fn prepare_control_plane_proxy_proof(
     write_private_value(
         &secrets,
         CONTROL_PLANE_PROXY_PROOF_FILE,
-        &generate_proxy_proof(),
+        &super::random_secret(),
     )?;
     Ok(ControlPlaneProxyProof {
         path: destination,
@@ -1393,10 +1369,7 @@ async fn wait_until_setup_ready(
     requested_access: Option<SetupAccess>,
     terminal: Terminal,
 ) -> anyhow::Result<bool> {
-    let client = super::endpoint_http_client_builder(daemon_url)
-        .timeout(Duration::from_secs(5))
-        .build()
-        .context("failed to prepare the setup status check")?;
+    let client = http_client(daemon_url, 5)?;
     let deadline = Instant::now() + SETUP_WAIT_TIMEOUT;
     let operation = terminal.operation("Waiting for browser setup to finish");
     loop {
@@ -1472,10 +1445,7 @@ fn ensure_persisted_access_matches(
 }
 
 async fn pair_frontend(backend_url: &str, code: &str) -> anyhow::Result<FrontendPairResponse> {
-    let client = super::endpoint_http_client_builder(backend_url)
-        .timeout(Duration::from_secs(15))
-        .build()
-        .context("failed to prepare frontend pairing")?;
+    let client = http_client(backend_url, 15)?;
     let response = client
         .post(format!(
             "{}/v1/frontend/pair",
@@ -2229,10 +2199,7 @@ fn ssh_web_tunnel_command(web_listen: &str) -> anyhow::Result<String> {
 }
 
 async fn verify_daemon_instance(daemon_url: &str) -> anyhow::Result<SetupStatus> {
-    let client = super::endpoint_http_client_builder(daemon_url)
-        .timeout(Duration::from_secs(10))
-        .build()
-        .context("failed to prepare the setup status check")?;
+    let client = http_client(daemon_url, 10)?;
     super::fetch_setup_status(&client, daemon_url).await
 }
 
@@ -2266,12 +2233,6 @@ fn nonempty(value: String, label: &str) -> anyhow::Result<String> {
 fn nonempty_optional(value: String) -> Option<String> {
     let trimmed = value.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_string())
-}
-
-fn generate_proxy_proof() -> String {
-    let mut bytes = [0_u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut bytes);
-    hex::encode(bytes)
 }
 
 fn profile_label(profile: InstallProfile) -> &'static str {

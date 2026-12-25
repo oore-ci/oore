@@ -65,8 +65,6 @@ const POLL_REJECTED_SECS: i64 = 15 * 60;
 /// What the first read after the v0.1.51 upgrade writes to the history.
 const REMAP_REASON: &str = "Re-read from App Store Connect after upgrade";
 
-// ── Settings ────────────────────────────────────────────────────
-
 fn is_valid_locale(locale: &str) -> bool {
     !locale.is_empty()
         && locale.len() <= MAX_LOCALE_LEN
@@ -339,15 +337,8 @@ pub async fn get_pipeline_app_store_publish(
     auth: AuthUser,
     Path(pipeline_id): Path<String>,
 ) -> ApiResult<PipelineAppStorePublishResponse> {
-    require_pipeline_project_permission(
-        &state.db,
-        &auth.0.user_id,
-        &auth.0.role,
-        &auth.0.auth_source,
-        &pipeline_id,
-        ProjectPermission::Read,
-    )
-    .await?;
+    require_pipeline_project_permission(&state.db, &auth.0, &pipeline_id, ProjectPermission::Read)
+        .await?;
     Ok(Json(
         build_response(&state.db, &pipeline_id)
             .await
@@ -363,9 +354,7 @@ pub async fn update_pipeline_app_store_publish(
 ) -> ApiResult<PipelineAppStorePublishResponse> {
     require_pipeline_project_permission(
         &state.db,
-        &auth.0.user_id,
-        &auth.0.role,
-        &auth.0.auth_source,
+        &auth.0,
         &pipeline_id,
         ProjectPermission::ManagePipelines,
     )
@@ -544,8 +533,6 @@ pub(crate) async fn publishing_enabled(
             signing.is_some_and(|row| row.api_private_key_encrypted.is_some())
         }))
 }
-
-// ── Upload outcome ──────────────────────────────────────────────
 
 /// App identity of the build's IPA, read from the metadata the runner
 /// attached when it signed the archive.
@@ -829,8 +816,6 @@ async fn insert_release_link(
     .await?;
     Ok(())
 }
-
-// ── Release monitor ─────────────────────────────────────────────
 
 /// Where an `app_store` release is in Oore's flow. Stored in
 /// `app_store_release_links.stage`.
@@ -1150,7 +1135,16 @@ async fn advance(asc: &AppStoreConnect<'_>, link: &LinkRow) -> Result<Step, AscE
                     distribute_testflight(asc, &app_id, &build_id, &beta, &config, step).await
                 }
                 AppStoreDestination::AppStore => {
-                    distribute_app_store(asc, &app_id, &build_id, link, &config, step).await
+                    distribute_app_store(
+                        asc,
+                        &app_id,
+                        &build_id,
+                        &link.version,
+                        link.asc_version_id.clone(),
+                        &config,
+                        step,
+                    )
+                    .await
                 }
             }
         }
@@ -1320,14 +1314,15 @@ async fn distribute_app_store(
     asc: &impl AscApi,
     app_id: &str,
     build_id: &str,
-    link: &LinkRow,
+    version: &str,
+    version_id: Option<String>,
     config: &AppStorePublishConfig,
     mut step: Step,
 ) -> Result<Step, AscError> {
-    let version_id = match link.asc_version_id.clone() {
+    let version_id = match version_id {
         Some(id) => id,
         None => {
-            let id = asc.find_or_create_version(app_id, &link.version).await?;
+            let id = asc.find_or_create_version(app_id, version).await?;
             step.asc_version_id = Some(id.clone());
             id
         }
@@ -1382,10 +1377,7 @@ async fn distribute_app_store(
         step.transition = Some((
             ReleaseState::InReview,
             None,
-            format!(
-                "Submitted version {} for App Store review{suffix}",
-                link.version
-            ),
+            format!("Submitted version {} for App Store review{suffix}", version),
         ));
     } else {
         step.store_status = Some("PREPARE_FOR_SUBMISSION".to_string());
@@ -1394,7 +1386,7 @@ async fn distribute_app_store(
             None,
             format!(
                 "Ready to submit: build attached, but nobody has submitted version {} for review yet. Submit it in App Store Connect.{suffix}",
-                link.version
+                version
             ),
         ));
     }
@@ -1846,8 +1838,6 @@ pub fn start_release_monitor(state: Arc<AppState>) {
     });
 }
 
-// ── Release controls ────────────────────────────────────────────
-
 /// Applies release controls to App Store Connect.
 ///
 /// The monitor also records changes it read from Apple, so every call is
@@ -1998,8 +1988,6 @@ impl AppStoreReleaseClient {
         promote_with(&self.pool, &asc, source, target).await
     }
 }
-
-// ── Promotion ───────────────────────────────────────────────────
 
 /// The release track of App Store versions; any other App Store track names
 /// TestFlight groups.
@@ -2276,28 +2264,19 @@ pub(crate) async fn promote_with(
         )
         .await?;
         asc_version_id = Some(version_id.clone());
-        let now = now_unix();
-        let new_link = LinkRow {
-            release_id: String::new(),
-            pipeline_id: link.pipeline_id.clone(),
-            bundle_id: link.bundle_id.clone(),
-            version: link.version.clone(),
-            build_number: link.build_number.clone(),
-            config: String::new(),
-            stage: Stage::Distribute.as_str().to_string(),
-            asc_app_id: Some(app_id.clone()),
-            asc_build_id: Some(build_id.clone()),
-            asc_version_id: Some(version_id),
-            created_at: now,
-            release_state: ReleaseState::Processing.as_str().to_string(),
-            rollout_fraction: 0.0,
-            failing_since: None,
-            remapped_at: Some(now),
-        };
         config.destination = AppStoreDestination::AppStore;
         config.submit_for_review = target.submit_for_review;
         config.phased_release = target.phased_release;
-        distribute_app_store(asc, &app_id, &build_id, &new_link, &config, Step::wait(0)).await
+        distribute_app_store(
+            asc,
+            &app_id,
+            &build_id,
+            &link.version,
+            Some(version_id),
+            &config,
+            Step::wait(0),
+        )
+        .await
     } else {
         config.destination = AppStoreDestination::Testflight;
         config.testflight_groups = track_groups(target.track);
@@ -3168,8 +3147,6 @@ mod tests {
             both
         );
     }
-
-    // ── Promotion ───────────────────────────────────────────────
 
     #[derive(Default)]
     struct FakeAsc {

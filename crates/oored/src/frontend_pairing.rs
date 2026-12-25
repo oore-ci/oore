@@ -1,5 +1,3 @@
-use crate::util::log_internal_err;
-use crate::util::{conflict, forbidden, unauthorized};
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -11,9 +9,9 @@ use tracing::warn;
 use crate::AppState;
 use crate::instance_settings;
 use crate::token::hash_token;
-use crate::util::{map_store_error, now_unix};
-
-use crate::util::ApiResult;
+use crate::util::{
+    ApiResult, conflict, forbidden, log_internal_err, map_store_error, now_unix, unauthorized,
+};
 
 pub async fn pair(
     State(state): State<Arc<AppState>>,
@@ -28,13 +26,7 @@ pub async fn pair(
         ));
     }
 
-    let setup = {
-        let store = state.store.lock().await;
-        store
-            .load()
-            .await
-            .map_err(map_store_error("Failed to load setup state"))?
-    };
+    let setup = crate::load_setup_state(&*state.store.lock().await).await?;
     if setup.setup_state != SetupState::Ready {
         return Err(conflict(
             "setup_incomplete",

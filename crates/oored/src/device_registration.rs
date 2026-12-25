@@ -4,14 +4,13 @@
 //! registers it with Apple and refreshes the pipeline's profiles, so the
 //! next ad hoc build installs on it.
 
-use crate::util::{bad_request, conflict, not_found};
 use std::sync::Arc;
 
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::{HeaderValue, StatusCode, header};
-use axum::response::{Html, IntoResponse, Response};
+use axum::response::{IntoResponse, Response};
 use oore_contract::{CreateDeviceRegistrationRequest, DeviceRegistration, DeviceRegistrationState};
 use sqlx::{Row, SqlitePool};
 use tracing::{error, info, warn};
@@ -21,9 +20,9 @@ use crate::AppState;
 use crate::extractors::AuthUser;
 use crate::project_rbac::{ProjectPermission, require_pipeline_project_permission};
 use crate::token::{generate_token, hash_token};
-use crate::util::{api_err, html_escape, map_store_error, now_unix};
-
-use crate::util::ApiResult;
+use crate::util::{
+    ApiResult, api_err, bad_request, conflict, html_escape, map_store_error, not_found, now_unix,
+};
 
 const REGISTRATION_TTL_SECS: i64 = 30 * 60;
 const MAX_DEVICE_NAME: usize = 50;
@@ -57,17 +56,12 @@ pub async fn create_registration(
 ) -> ApiResult<DeviceRegistration> {
     require_pipeline_project_permission(
         &state.db,
-        &auth.0.user_id,
-        &auth.0.role,
-        &auth.0.auth_source,
+        &auth.0,
         &pipeline_id,
         ProjectPermission::ReadArtifacts,
     )
     .await?;
-    let device_name = req
-        .device_name
-        .map(|name| name.trim().to_string())
-        .filter(|name| !name.is_empty());
+    let device_name = crate::util::trim_opt(req.device_name);
     if device_name
         .as_ref()
         .is_some_and(|name| name.chars().count() > MAX_DEVICE_NAME)
@@ -217,23 +211,7 @@ async fn pending_registration(
 }
 
 fn page(title: &str, detail: &str) -> Response {
-    let body = format!(
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
-         <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
-         <meta name=\"robots\" content=\"noindex\"><title>{title}</title></head>\
-         <body style=\"font-family:-apple-system,BlinkMacSystemFont,sans-serif;margin:0;\
-         padding:48px 24px;text-align:center;color:#1a1a1a\">\
-         <h1 style=\"font-size:22px;margin:0 0 8px\">{title}</h1>\
-         <p style=\"margin:0;color:#555\">{detail}</p></body></html>",
-        title = html_escape(title),
-        detail = html_escape(detail),
-    );
-    let mut response = Html(body).into_response();
-    response.headers_mut().insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("private, no-store"),
-    );
-    response
+    crate::testers::install_page(title, detail, None)
 }
 
 /// `GET /install/register-device/{token}/profile.mobileconfig`

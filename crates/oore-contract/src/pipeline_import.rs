@@ -19,7 +19,7 @@ use crate::pipeline_config::{
 };
 use crate::pipeline_export::{
     FormSettings, OnSpec, default_artifacts, export_form_settings, map_triggers, on_of,
-    platform_inputs,
+    platform_inputs, play_spec, unique_trimmed,
 };
 use crate::pipeline_migrate::Behaviour;
 use crate::{
@@ -322,7 +322,6 @@ pub fn import_form_settings(yaml: &str, context: ImportContext<'_>) -> Result<Fo
         testflight = Some(spec);
     }
 
-    // Triggers.
     let file_on = match config.triggers(None) {
         Some(spec) => {
             if matches!(spec.pull_request, Some(BranchTrigger::Branches(_))) {
@@ -506,20 +505,9 @@ fn keep_base<T>(file: T, base: Option<T>, same: impl Fn(&T, &T) -> bool) -> T {
 /// The form's artifact list: the base's when it collects the same patterns
 /// (an empty list collects the defaults), else the file's.
 fn import_artifacts(plan: &PipelinePlan, base: Option<&PipelineExecutionConfig>) -> Vec<String> {
-    let mut patterns: Vec<String> = Vec::new();
-    for pattern in &plan.artifact_patterns {
-        let pattern = pattern.trim().to_string();
-        if !patterns.contains(&pattern) {
-            patterns.push(pattern);
-        }
-    }
+    let patterns = unique_trimmed(&plan.artifact_patterns);
     if let Some(base) = base {
-        let mut listed: Vec<String> = Vec::new();
-        for pattern in trimmed(&base.artifact_patterns) {
-            if !listed.contains(&pattern) {
-                listed.push(pattern);
-            }
-        }
+        let listed = unique_trimmed(&trimmed(&base.artifact_patterns));
         if listed == patterns
             || (listed.is_empty() && patterns == default_artifacts(&plan.platforms))
         {
@@ -600,17 +588,7 @@ fn expected_play(
     let play = play?;
     platforms
         .contains(&BuildPlatform::Android)
-        .then(|| PlayPublishSpec {
-            track: play.track.trim().to_string(),
-            rollout: Some(
-                play.rollout_percent
-                    .filter(|percent| *percent < 100.0)
-                    .map_or(1.0, |percent| (percent * 10_000.0).round() / 1_000_000.0),
-            ),
-            service_account: None,
-            draft: Some(play.draft),
-            preflight: None,
-        })
+        .then(|| play_spec(play))
 }
 
 /// A field the file leaves out is left to the Publish settings, so it

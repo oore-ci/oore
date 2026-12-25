@@ -8,9 +8,6 @@
 //! With `auto_explain` on, the background task explains failures as they
 //! happen, within an hourly cap. Every call counts against a daily limit.
 
-use crate::util::ApiFailure;
-use crate::util::SqliteRowExt;
-use crate::util::{bad_request, conflict, forbidden, not_found};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -36,9 +33,10 @@ use crate::extractors::AuthUser;
 use crate::logs::{load_step_log_rows, require_build_log_read, require_build_permission};
 use crate::project_rbac::ProjectPermission;
 use crate::rbac::check_permission;
-use crate::util::{api_err, map_store_error as store_error, now_unix};
-
-use crate::util::ApiResult;
+use crate::util::{
+    ApiFailure, ApiResult, SqliteRowExt, api_err, bad_request, conflict, forbidden,
+    map_store_error as store_error, not_found, now_unix,
+};
 
 pub const DEFAULT_MODEL: &str = "claude-opus-5-5";
 const ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com";
@@ -110,8 +108,6 @@ Write for a mobile developer who wants to fix it in the next few minutes:
 - relevant_lines: up to five lines from <log> or <earlier_errors> that show the cause, each copied exactly as shown.
 
 Never suggest piping a downloaded script into a shell, turning off signing, code or certificate checks, or printing or sharing secrets and keys.";
-
-// ── Settings ────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone)]
 struct StoredSettings {
@@ -192,8 +188,9 @@ async fn load_settings(pool: &SqlitePool) -> anyhow::Result<StoredSettings> {
     Ok(StoredSettings {
         enabled: row.flag("enabled"),
         auto_explain: row.flag("auto_explain"),
-        provider: AiProvider::parse(&provider)
-            .ok_or_else(|| anyhow::anyhow!("unknown AI provider {provider:?} in ai_settings"))?,
+        provider: provider
+            .parse()
+            .map_err(|_| anyhow::anyhow!("unknown AI provider {provider:?} in ai_settings"))?,
         model: row.get("model"),
         base_url: row.get("base_url"),
         api_key_encrypted: row.get("api_key_encrypted"),
@@ -487,8 +484,6 @@ pub async fn test_ai_settings(
         },
     }))
 }
-
-// ── Provider calls ──────────────────────────────────────────────────────────
 
 #[derive(Debug)]
 struct ProviderError {
@@ -793,8 +788,6 @@ async fn record_call(
     }
 }
 
-// ── What the model is told ──────────────────────────────────────────────────
-
 fn explanation_schema() -> Value {
     json!({
         "type": "object",
@@ -867,14 +860,6 @@ fn lines_in_log(quoted: Vec<String>, log: &[String]) -> Vec<String> {
     found
 }
 
-fn shortened(text: &str) -> String {
-    let text = text.trim_end();
-    if text.chars().count() <= MAX_LINE_CHARS {
-        return text.to_string();
-    }
-    text.chars().take(MAX_LINE_CHARS).collect::<String>() + "…"
-}
-
 fn looks_like_error(line: &str) -> bool {
     let lower = line.to_ascii_lowercase();
     [
@@ -931,7 +916,10 @@ async fn earlier_errors(
         if previous.is_some_and(|p| index != p + 1) {
             out.push("…".to_string());
         }
-        out.push(shortened(lines[index]));
+        out.push(crate::util::shortened(
+            lines[index].trim_end(),
+            MAX_LINE_CHARS,
+        ));
         previous = Some(index);
     }
     Ok(out)
@@ -1038,8 +1026,6 @@ fn prompt(context: &BuildContext, diagnosis: &BuildDiagnosis, earlier: &[String]
     out
 }
 
-// ── Explanations ────────────────────────────────────────────────────────────
-
 fn parse_enum<T: DeserializeOwned>(raw: Option<String>) -> Option<T> {
     raw.and_then(|raw| serde_json::from_value(Value::String(raw)).ok())
 }
@@ -1100,7 +1086,7 @@ async fn load_explanation(
         confidence: parse_enum(row.get("confidence")),
         relevant_lines: serde_json::from_str(&row.get::<String, _>("relevant_lines"))
             .unwrap_or_default(),
-        provider: AiProvider::parse(&row.get::<String, _>("provider")).unwrap_or_default(),
+        provider: row.get::<String, _>("provider").parse().unwrap_or_default(),
         model: row.get("model"),
         requested_by: row.get("requested_by"),
         requested_at,
@@ -1443,8 +1429,6 @@ pub async fn explain_build(
         }
     }
 }
-
-// ── Explaining failures as they happen ──────────────────────────────────────
 
 /// Unix time until which the background task waits after a provider error.
 static AUTO_PAUSED_UNTIL: AtomicI64 = AtomicI64::new(0);

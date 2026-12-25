@@ -344,7 +344,6 @@ pub struct SessionStore {
 }
 
 impl SessionStore {
-    /// Create a new session store backed by the given SQLite pool.
     pub fn new(pool: SqlitePool) -> Self {
         Self { pool }
     }

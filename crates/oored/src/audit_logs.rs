@@ -1,9 +1,6 @@
 //! The audit log: who did what, read back with the names of the records
 //! each entry refers to so a reader never has to decode an id.
 
-use crate::util::ApiFailure;
-use crate::util::SqliteRowExt;
-use crate::util::{bad_request, forbidden};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
@@ -19,9 +16,9 @@ use sqlx::{Row, SqlitePool};
 use crate::AppState;
 use crate::extractors::AuthUser;
 use crate::rbac::check_permission;
-use crate::util::{map_store_error, now_unix};
-
-use crate::util::ApiResult;
+use crate::util::{
+    ApiFailure, ApiResult, SqliteRowExt, bad_request, forbidden, map_store_error, now_unix,
+};
 
 const SECONDS_PER_DAY: i64 = 86_400;
 const DEFAULT_ACTIVITY_DAYS: i64 = 14;
@@ -143,16 +140,7 @@ fn audit_log_order_clause(
             ));
         }
     };
-    let direction = match direction.unwrap_or("desc") {
-        "asc" => "ASC",
-        "desc" => "DESC",
-        _ => {
-            return Err(bad_request(
-                "invalid_input",
-                "direction must be asc or desc",
-            ));
-        }
-    };
+    let direction = crate::util::sort_direction(direction)?;
 
     Ok(format!("{column} {direction}, a.id {direction}"))
 }

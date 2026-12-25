@@ -31,10 +31,6 @@ mod client_metadata;
 #[cfg(test)]
 pub(crate) use client_metadata::allow_origin_for_tests;
 
-use crate::util::ApiFailure;
-use crate::util::ApiResult;
-use crate::util::conflict;
-use crate::util::log_internal_err;
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -67,7 +63,7 @@ use crate::device_login::{admit, prune};
 use crate::extractors::AuthUser;
 use crate::session::Ability;
 use crate::token::{generate_token, hash_token};
-use crate::util::{api_err, now_unix};
+use crate::util::{ApiFailure, ApiResult, api_err, conflict, log_internal_err, now_unix};
 
 use client_metadata::ClientCache;
 pub use client_metadata::is_loopback_url;
@@ -101,8 +97,6 @@ const MAX_AUTHORIZE_TOTAL: usize = 300;
 /// Token requests per address per window.
 const TOKEN_WINDOW_SECS: i64 = 60;
 const MAX_TOKEN_PER_SOURCE: usize = 30;
-
-// ── Shared state ─────────────────────────────────────────────────
 
 /// Rate limits on the endpoints that need no sign-in, and the cache of
 /// client metadata documents.
@@ -150,8 +144,6 @@ impl OAuthState {
         )
     }
 }
-
-// ── Addresses ────────────────────────────────────────────────────
 
 /// This daemon's address as clients reach it: the External Access public
 /// URL when one is set, otherwise `http://` and the `Host` the request came
@@ -262,8 +254,6 @@ fn host_of(raw: &str) -> String {
         .unwrap_or_default()
 }
 
-// ── Protocol router ──────────────────────────────────────────────
-
 /// The OAuth protocol endpoints. They are not REST operations, sit outside
 /// the API's layers like `/mcp`, and allow any origin (no cookies are
 /// involved), so browser-based MCP clients can read the metadata and trade
@@ -357,8 +347,6 @@ async fn authorization_server_metadata(
     }))
     .into_response()
 }
-
-// ── Authorize ────────────────────────────────────────────────────
 
 /// A page for the person when the request cannot go back to the client:
 /// an unknown client or redirect URI must never be redirected to.
@@ -584,8 +572,6 @@ async fn authorize(
     redirect(&consent_url(&state, &request).await)
 }
 
-// ── Token ────────────────────────────────────────────────────────
-
 fn oauth_error(status: StatusCode, error: &str, description: &str) -> Response {
     no_store(
         (
@@ -593,6 +579,14 @@ fn oauth_error(status: StatusCode, error: &str, description: &str) -> Response {
             Json(json!({"error": error, "error_description": description})),
         )
             .into_response(),
+    )
+}
+
+fn server_error() -> Response {
+    oauth_error(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "server_error",
+        "Try again",
     )
 }
 
@@ -707,11 +701,7 @@ async fn token(
         Ok(None) => return invalid_grant("The authorization code is not valid"),
         Err(e) => {
             error!(error = %e, "failed to load MCP authorization code");
-            return oauth_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "server_error",
-                "Try again",
-            );
+            return server_error();
         }
     };
     let id: String = row.get("id");
@@ -723,11 +713,7 @@ async fn token(
         Ok(tx) => tx,
         Err(e) => {
             error!(error = %e, "failed to start MCP token transaction");
-            return oauth_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "server_error",
-                "Try again",
-            );
+            return server_error();
         }
     };
     let claimed = sqlx::query(
@@ -746,11 +732,7 @@ async fn token(
         }
         Err(e) => {
             error!(error = %e, "failed to claim MCP authorization code");
-            return oauth_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "server_error",
-                "Try again",
-            );
+            return server_error();
         }
     }
 
@@ -824,11 +806,7 @@ async fn token(
             Ok(created) => created,
             Err(e) => {
                 error!(error = %e, "failed to create MCP API token");
-                return oauth_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "server_error",
-                    "Try again",
-                );
+                return server_error();
             }
         };
     // The token is for this MCP server only: the API refuses it unless one
@@ -839,11 +817,7 @@ async fn token(
         .await;
     if let Err(e) = scoped {
         error!(error = %e, "failed to limit MCP API token to /mcp");
-        return oauth_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "server_error",
-            "Try again",
-        );
+        return server_error();
     }
     let linked = sqlx::query("UPDATE mcp_oauth_requests SET api_token_id = ?1 WHERE id = ?2")
         .bind(&created.id)
@@ -852,19 +826,11 @@ async fn token(
         .await;
     if let Err(e) = linked {
         error!(error = %e, "failed to link MCP API token");
-        return oauth_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "server_error",
-            "Try again",
-        );
+        return server_error();
     }
     if let Err(e) = tx.commit().await {
         error!(error = %e, "failed to commit MCP API token");
-        return oauth_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "server_error",
-            "Try again",
-        );
+        return server_error();
     }
 
     let scope = abilities
@@ -945,8 +911,6 @@ async fn code_reused(state: &AppState, id: &str, client_name: &str, source: IpAd
     }
     invalid_grant("The authorization code was already used")
 }
-
-// ── Consent page endpoints (signed-in people) ────────────────────
 
 /// Only a person in a browser session may connect a client: an API token
 /// must not be able to mint more tokens through a side door.

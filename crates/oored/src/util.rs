@@ -7,6 +7,19 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use oore_contract::ApiError;
 
+/// The longest start of `text` that fits in `max_bytes`.
+pub fn truncate_bytes(text: &str, max_bytes: usize) -> &str {
+    &text[..text.floor_char_boundary(max_bytes)]
+}
+
+/// `text` cut to `max` characters, with an ellipsis when something was cut.
+pub fn shortened(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    text.chars().take(max).collect::<String>() + "…"
+}
+
 /// Current UNIX timestamp in seconds.
 pub fn now_unix() -> i64 {
     SystemTime::now()
@@ -26,7 +39,6 @@ pub fn resolve_oored_data_dir() -> anyhow::Result<PathBuf> {
         .context("could not determine platform data directory (dirs::data_dir)")
 }
 
-/// Extract a Bearer token from the Authorization header.
 pub fn extract_bearer(headers: &HeaderMap) -> Option<&str> {
     headers
         .get("authorization")
@@ -49,13 +61,10 @@ pub fn limit_reached_response(
         .into_response()
 }
 
-/// Standard failure response type for HTTP handlers.
 pub type ApiFailure = (StatusCode, Json<ApiError>);
 
-/// Standard JSON handler result type.
 pub type ApiResult<T> = Result<Json<T>, ApiFailure>;
 
-/// Convenience error constructor for API error responses.
 pub fn api_err(status: StatusCode, code: &str, message: impl Into<String>) -> ApiFailure {
     (status, Json(ApiError::new(code, message)))
 }
@@ -116,6 +125,25 @@ impl SqliteRowExt for sqlx::sqlite::SqliteRow {
         use sqlx::Row;
         self.get::<i64, _>(col) != 0
     }
+}
+
+/// The SQL direction for a list's `direction` parameter. Newest first by default.
+pub fn sort_direction(direction: Option<&str>) -> Result<&'static str, ApiFailure> {
+    match direction.unwrap_or("desc") {
+        "asc" => Ok("ASC"),
+        "desc" => Ok("DESC"),
+        _ => Err(bad_request(
+            "invalid_input",
+            "direction must be asc or desc",
+        )),
+    }
+}
+
+/// Whether a stored build status is final. An unknown one is not.
+pub fn is_terminal_build_status(status: &str) -> bool {
+    status
+        .parse::<oore_contract::BuildStatus>()
+        .is_ok_and(|status| status.is_terminal())
 }
 
 /// Decodes a standard base64 payload, returning a 400 API failure on invalid input.
@@ -187,7 +215,6 @@ pub fn map_store_error<E: std::fmt::Display>(
     move |error| store_error(message, error)
 }
 
-/// Constant-time byte comparison.
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;

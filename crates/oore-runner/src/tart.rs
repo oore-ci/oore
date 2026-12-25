@@ -931,14 +931,6 @@ pub(crate) fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', r"'\''"))
 }
 
-fn is_env_key(key: &str) -> bool {
-    let mut chars = key.chars();
-    chars
-        .next()
-        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-}
-
 /// The script fed to the guest login shell on stdin. Values travel over the
 /// agent's channel only, so secrets never land on the shared disk or in argv.
 pub(crate) fn guest_step_script(
@@ -949,7 +941,10 @@ pub(crate) fn guest_step_script(
     let mut script = String::from("set -e\n");
     script.push_str(&format!("cd {}\n", shell_quote(guest_workspace)));
     for (key, value) in env {
-        anyhow::ensure!(is_env_key(key), "invalid environment variable name '{key}'");
+        anyhow::ensure!(
+            oore_contract::is_valid_pipeline_env_key(key),
+            "invalid environment variable name '{key}'"
+        );
         script.push_str(&format!("export {key}={}\n", shell_quote(value)));
     }
     // Same shell semantics as host mode, which runs `/bin/sh -c`.
@@ -1040,6 +1035,26 @@ pub(crate) struct TartVm {
 }
 
 impl TartVm {
+    fn new(tart: PathBuf, name: String, caches_on_disk: bool) -> Self {
+        Self {
+            tart,
+            name,
+            run: None,
+            run_stderr: Arc::new(Mutex::new(String::new())),
+            guest_workspace: String::new(),
+            guest_share: String::new(),
+            guest_env: Vec::new(),
+            gradle_sync: None,
+            derived_data_sync: None,
+            android_sdk_sync: None,
+            cache_notes: Vec::new(),
+            setup_times: Vec::new(),
+            released: false,
+            copy_timeout: VM_COPY_TIMEOUT,
+            caches_on_disk,
+        }
+    }
+
     /// Clones `image`, boots it headless with `workspace` shared, and waits
     /// until the guest agent answers and the workspace is mounted. The caller
     /// holds a [`VmSlot`] for as long as the VM lives, and ends the VM with
@@ -1083,23 +1098,8 @@ impl TartVm {
                 format!("failed to clone VM image {image}; build or pull it on this runner first")
             })?;
 
-        let mut vm = Self {
-            tart,
-            name,
-            run: None,
-            run_stderr: Arc::new(Mutex::new(String::new())),
-            guest_workspace: String::new(),
-            guest_share: String::new(),
-            guest_env: Vec::new(),
-            gradle_sync: None,
-            derived_data_sync: None,
-            android_sdk_sync: None,
-            cache_notes: Vec::new(),
-            setup_times: vec![("clone", clone_started.elapsed())],
-            released: false,
-            copy_timeout: VM_COPY_TIMEOUT,
-            caches_on_disk,
-        };
+        let mut vm = Self::new(tart, name, caches_on_disk);
+        vm.setup_times.push(("clone", clone_started.elapsed()));
         match vm.boot(&dir_args, workspace.is_some(), shares).await {
             Ok(()) => Ok(vm),
             Err(error) => {
@@ -1613,23 +1613,9 @@ mod tests {
     }
 
     fn test_vm(tart: PathBuf, caches_on_disk: bool) -> TartVm {
-        TartVm {
-            tart,
-            name: "oore-r1-build".to_string(),
-            run: None,
-            run_stderr: Arc::new(Mutex::new(String::new())),
-            guest_workspace: String::new(),
-            guest_share: String::new(),
-            guest_env: Vec::new(),
-            gradle_sync: None,
-            derived_data_sync: None,
-            android_sdk_sync: None,
-            cache_notes: Vec::new(),
-            setup_times: Vec::new(),
-            released: false,
-            copy_timeout: Duration::from_secs(1),
-            caches_on_disk,
-        }
+        let mut vm = TartVm::new(tart, "oore-r1-build".to_string(), caches_on_disk);
+        vm.copy_timeout = Duration::from_secs(1);
+        vm
     }
 
     #[test]

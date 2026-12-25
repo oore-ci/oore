@@ -25,8 +25,6 @@ fn schema() -> Value {
         .unwrap_or_else(|error| panic!("{} is not JSON: {error}", path.display()))
 }
 
-// ── A small JSON Schema validator for the keywords the schema uses ──────
-
 fn resolve<'a>(root: &'a Value, schema: &'a Value) -> &'a Value {
     match schema.get("$ref").and_then(Value::as_str) {
         Some(reference) => {
@@ -183,8 +181,6 @@ fn schema_errors(document: &Value) -> Vec<String> {
 fn yaml_to_json(raw: &str) -> Value {
     serde_yaml::from_str(raw).expect("YAML parses")
 }
-
-// ── Reading what the parser accepts ─────────────────────────────────────
 
 /// A v2 file that reaches every object the schema describes.
 fn full_document() -> Value {
@@ -431,14 +427,7 @@ fn collect_mdx(dir: &Path, out: &mut Vec<PathBuf>) {
 /// Every `version: 2` YAML block in the docs and every v2 fixture.
 fn v2_examples() -> Vec<(String, String)> {
     let mut examples = Vec::new();
-    let fixtures = repo_root().join("crates/oore-contract/tests/fixtures/pipeline");
-    let mut paths: Vec<PathBuf> = std::fs::read_dir(&fixtures)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "yaml"))
-        .collect();
-    paths.sort();
-    for path in paths {
+    for path in super::golden::fixtures("pipeline", "yaml") {
         let raw = std::fs::read_to_string(&path).unwrap();
         if raw.lines().any(|line| line.trim() == "version: 2") {
             examples.push((path.display().to_string(), raw));

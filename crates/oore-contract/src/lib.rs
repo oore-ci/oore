@@ -88,8 +88,6 @@ macro_rules! impl_redacted_debug {
     };
 }
 
-// ── Setup state machine ─────────────────────────────────────────
-
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(rename_all = "snake_case")]
@@ -109,8 +107,6 @@ impl_string_enum!(SetupState, err = "setup state", {
     OwnerCreated => "owner_created",
     Ready => "ready",
 });
-
-// ── Instance meta (agents and tools) ────────────────────────────
 
 /// How people sign in to this instance.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -142,8 +138,7 @@ pub struct InstanceMeta {
     pub channel: Option<String>,
 }
 
-// ── Public setup status (non-sensitive) ─────────────────────────
-
+// Served without a sign-in, so nothing sensitive belongs here.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct SetupStatus {
@@ -188,8 +183,6 @@ impl SetupStatus {
         }
     }
 }
-
-// ── API request/response types ──────────────────────────────────
 
 #[derive(Debug, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
@@ -482,8 +475,6 @@ pub struct SetupSummaryResponse {
     pub owner_email: Option<String>,
 }
 
-// ── Structured API error ────────────────────────────────────────
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct OkResponse {
@@ -573,8 +564,7 @@ impl ApiError {
     }
 }
 
-// ── State file model (shared between CLI and daemon) ────────────
-
+// Written and read by both the CLI and the daemon.
 #[derive(Debug, Clone)]
 pub struct SetupStateFile {
     pub schema_version: u32,
@@ -630,8 +620,6 @@ pub struct OwnerRecord {
     pub oidc_subject: Option<String>,
     pub created_at: i64,
 }
-
-// ── Auth response types ─────────────────────────────────────────
 
 #[derive(Debug, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
@@ -825,8 +813,6 @@ pub struct DeferredRuntimeUpdateRequest {
     pub status: PathBuf,
 }
 
-// ── User management types ───────────────────────────────────────
-
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(rename_all = "snake_case")]
@@ -977,8 +963,6 @@ pub struct UserProfileResponse {
     pub user: User,
 }
 
-// ── SCM Integration types ──────────────────────────────────────
-
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(rename_all = "snake_case")]
@@ -1071,8 +1055,6 @@ pub struct IntegrationRepository {
     pub created_at: i64,
     pub updated_at: i64,
 }
-
-// ── SCM Integration API types ──────────────────────────────────
 
 #[derive(Debug, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
@@ -1315,8 +1297,6 @@ pub struct ListSourceRepositoriesResponse {
     pub total: i64,
 }
 
-// ── Build domain types ─────────────────────────────────────────
-
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -1348,7 +1328,6 @@ impl_string_enum!(RunnerPolicyBlockReason, err = "runner policy block reason", {
 });
 
 impl BuildStatus {
-    /// Returns true if this status is a terminal state (no further transitions).
     pub fn is_terminal(self) -> bool {
         matches!(
             self,
@@ -1356,7 +1335,6 @@ impl BuildStatus {
         )
     }
 
-    /// Returns the set of valid statuses this status can transition to.
     pub fn valid_transitions(self) -> &'static [BuildStatus] {
         match self {
             Self::Queued => &[Self::Scheduled, Self::Canceled, Self::Expired],
@@ -1374,7 +1352,6 @@ impl BuildStatus {
         }
     }
 
-    /// Check if transitioning from this status to `target` is valid.
     pub fn can_transition_to(self, target: BuildStatus) -> bool {
         self.valid_transitions().contains(&target)
     }
@@ -1411,8 +1388,6 @@ pub struct ConcurrencyPolicy {
     #[serde(default)]
     pub max_concurrent: Option<u32>,
 }
-
-// ── Trigger config ──────────────────────────────────────────────
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
@@ -1671,35 +1646,7 @@ impl TriggerConfig {
 
     /// Simple glob match supporting `*` (any chars) and `?` (single char).
     pub fn glob_match(pattern: &str, value: &str) -> bool {
-        Self::glob_match_inner(pattern.as_bytes(), value.as_bytes())
-    }
-
-    fn glob_match_inner(pattern: &[u8], value: &[u8]) -> bool {
-        let (mut pi, mut vi) = (0, 0);
-        let (mut star_pi, mut star_vi) = (usize::MAX, 0);
-
-        while vi < value.len() {
-            if pi < pattern.len() && (pattern[pi] == b'?' || pattern[pi] == value[vi]) {
-                pi += 1;
-                vi += 1;
-            } else if pi < pattern.len() && pattern[pi] == b'*' {
-                star_pi = pi;
-                star_vi = vi;
-                pi += 1;
-            } else if star_pi != usize::MAX {
-                pi = star_pi + 1;
-                star_vi += 1;
-                vi = star_vi;
-            } else {
-                return false;
-            }
-        }
-
-        while pi < pattern.len() && pattern[pi] == b'*' {
-            pi += 1;
-        }
-
-        pi == pattern.len()
+        segment_matches(pattern.as_bytes(), value.as_bytes())
     }
 
     /// Determine whether a webhook event should trigger this pipeline.
@@ -1714,7 +1661,6 @@ impl TriggerConfig {
         branch: Option<&str>,
         tag: Option<&str>,
     ) -> bool {
-        // Check event filter
         if !self.events.is_empty() {
             let canonical = Self::normalize_event(event_type);
             if !self
@@ -2116,8 +2062,6 @@ pub struct BuildEvent {
     pub created_at: i64,
 }
 
-// ── Build API types ────────────────────────────────────────────
-
 #[derive(Debug, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct CreateBuildRequest {
@@ -2499,20 +2443,10 @@ pub enum AiProvider {
     OpenaiCompatible,
 }
 
-impl_string_enum!(AiProvider, as_str, {
+impl_string_enum!(AiProvider, err = "AI provider", {
     Anthropic => "anthropic",
     OpenaiCompatible => "openai_compatible",
 });
-
-impl AiProvider {
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw {
-            "anthropic" => Some(Self::Anthropic),
-            "openai_compatible" => Some(Self::OpenaiCompatible),
-            _ => None,
-        }
-    }
-}
 
 /// `GET /v1/settings/ai`: whether failed builds can be explained by a
 /// language model, and with which one. The API key itself is never returned.
@@ -2760,8 +2694,6 @@ pub struct RetryBuildStepRequest {
     /// One of the build's `retryable_steps`, such as `publish-play`.
     pub step: String,
 }
-
-// ── Runner domain types ─────────────────────────────────────────
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
@@ -3092,8 +3024,6 @@ where
     })
 }
 
-// ── Runner API types ────────────────────────────────────────────
-
 #[derive(Debug, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct RegisterRunnerRequest {
@@ -3233,8 +3163,6 @@ pub struct StepResult {
     pub publish_from_file: bool,
 }
 
-// ── Analyzer ────────────────────────────────────────────────────
-
 /// Severity of a `dart analyze` diagnostic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
@@ -3310,8 +3238,6 @@ pub struct BuildAnalysisResponse {
     pub base_branch: Option<String>,
     pub baseline: Option<BuildAnalysisBaseline>,
 }
-
-// ── Test results ────────────────────────────────────────────────
 
 /// Test results parsed by the runner from one build step.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -3413,8 +3339,6 @@ pub struct BuildTestResultsResponse {
     /// How many recent test-reporting builds the history and flaky check cover.
     pub history_window: i64,
 }
-
-// ── Tester feedback ─────────────────────────────────────────────
 
 /// Largest accepted feedback message, in characters.
 pub const BUILD_FEEDBACK_MAX_MESSAGE_CHARS: usize = 4000;
@@ -3538,8 +3462,6 @@ pub struct JobStatusResponse {
     pub status: String,
 }
 
-// ── Artifact domain types ────────────────────────────────────
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct Artifact {
@@ -3644,8 +3566,6 @@ pub struct ArtifactInstallLinkResponse {
     pub expires_at: i64,
 }
 
-// ── Scoped download token types ─────────────────────────────────
-
 #[derive(Debug, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct CreateScopedDownloadTokenRequest {
@@ -3699,8 +3619,6 @@ pub struct ListArtifactDownloadTokensResponse {
 pub struct RevokeArtifactDownloadTokenResponse {
     pub revoked: bool,
 }
-
-// ── Artifact storage settings types ─────────────────────────────
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
@@ -3994,8 +3912,6 @@ pub struct UpdateInstancePreferencesRequest {
     pub mcp_enabled: Option<bool>,
 }
 
-// ── Project API types ───────────────────────────────────────────
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct Project {
@@ -4064,6 +3980,12 @@ pub enum ProjectLogoSource {
     /// The picture of the repository or of who owns it.
     Repository,
 }
+
+impl_string_enum!(ProjectLogoSource, err = "project logo source", {
+    Custom => "custom",
+    App => "app",
+    Repository => "repository",
+});
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
@@ -4318,8 +4240,6 @@ pub struct ListProjectsResponse {
     pub total: i64,
 }
 
-// ── Project member / per-project RBAC types ─────────────────────
-
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -4406,8 +4326,6 @@ pub struct ProjectMemberCandidate {
 pub struct ListProjectMemberCandidatesResponse {
     pub candidates: Vec<ProjectMemberCandidate>,
 }
-
-// ── Pipeline API types ──────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
@@ -4924,23 +4842,9 @@ pub fn store_version_code(build_number: i64, offset: i64) -> Result<i64, String>
 
 pub fn validate_artifact_pattern(pattern: &str) -> Result<(), String> {
     let pattern = pattern.trim();
-    if pattern.is_empty() {
-        return Err("must not be empty".to_string());
-    }
-    if pattern.len() > 512 {
-        return Err("is too long (max 512 chars)".to_string());
-    }
+    validate_repository_config_path(pattern)?;
     if !pattern.contains(['*', '?']) {
         return Err("must contain '*' or '?'".to_string());
-    }
-    if pattern.contains('\\') || pattern.starts_with('/') {
-        return Err("must be a workspace-relative path using '/' separators".to_string());
-    }
-    if pattern
-        .split('/')
-        .any(|part| part.is_empty() || part == "." || part == "..")
-    {
-        return Err("must not contain empty, '.' or '..' path segments".to_string());
     }
     Ok(())
 }
@@ -4954,7 +4858,7 @@ pub fn validate_repository_config_path(path: &str) -> Result<(), String> {
         return Err("is too long (max 512 chars)".to_string());
     }
     if path.starts_with('/') {
-        return Err("must be a repository-relative path".to_string());
+        return Err("must be a relative path".to_string());
     }
     if path.contains('\\') {
         return Err("must use '/' separators".to_string());
@@ -4968,31 +4872,32 @@ pub fn validate_repository_config_path(path: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub fn artifact_pattern_matches(pattern: &str, relative_path: &str) -> bool {
-    fn segment_matches(pattern: &[u8], value: &[u8]) -> bool {
-        let (mut p, mut v, mut star, mut retry) = (0, 0, None, 0);
-        while v < value.len() {
-            if p < pattern.len() && (pattern[p] == b'?' || pattern[p] == value[v]) {
-                p += 1;
-                v += 1;
-            } else if p < pattern.len() && pattern[p] == b'*' {
-                star = Some(p);
-                p += 1;
-                retry = v;
-            } else if let Some(star_pos) = star {
-                p = star_pos + 1;
-                retry += 1;
-                v = retry;
-            } else {
-                return false;
-            }
-        }
-        while p < pattern.len() && pattern[p] == b'*' {
+/// Matches `*` (any characters) and `?` (one character).
+fn segment_matches(pattern: &[u8], value: &[u8]) -> bool {
+    let (mut p, mut v, mut star, mut retry) = (0, 0, None, 0);
+    while v < value.len() {
+        if p < pattern.len() && (pattern[p] == b'?' || pattern[p] == value[v]) {
             p += 1;
+            v += 1;
+        } else if p < pattern.len() && pattern[p] == b'*' {
+            star = Some(p);
+            p += 1;
+            retry = v;
+        } else if let Some(star_pos) = star {
+            p = star_pos + 1;
+            retry += 1;
+            v = retry;
+        } else {
+            return false;
         }
-        p == pattern.len()
     }
+    while p < pattern.len() && pattern[p] == b'*' {
+        p += 1;
+    }
+    p == pattern.len()
+}
 
+pub fn artifact_pattern_matches(pattern: &str, relative_path: &str) -> bool {
     fn path_matches(pattern: &[&str], path: &[&str]) -> bool {
         match pattern.split_first() {
             None => path.is_empty(),
@@ -5501,8 +5406,6 @@ pub struct ImportPipelineYamlResponse {
     pub testflight_group: Option<String>,
 }
 
-// ── Secret types ────────────────────────────────────────────────
-
 /// Maximum secret value size. Large enough for a Google Play service account JSON.
 pub const MAX_SECRET_VALUE_BYTES: usize = 64 * 1024;
 /// Maximum secret name length.
@@ -5700,8 +5603,6 @@ pub fn replace_secret_references(
     out.push_str(&text[cursor..]);
     Ok(out)
 }
-
-// ── Pipeline publish types ──────────────────────────────────────
 
 /// Where Google Play release notes come from.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -5957,7 +5858,7 @@ pub struct GooglePlayCredentialsTestResponse {
 }
 
 /// Publish work for the runner, fetched with the job-scoped grant.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct RunnerPublishPlan {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -6142,8 +6043,6 @@ pub struct RunnerPublishResult {
     pub listing: Option<Vec<AppStoreListing>>,
 }
 
-// ── Pipeline Android signing types ──────────────────────────────
-
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(rename_all = "snake_case")]
@@ -6235,8 +6134,6 @@ pub struct RunnerAndroidSigningResponse {
     pub release: Option<RunnerAndroidSigningProfile>,
 }
 
-// ── Project credential library ──────────────────────────────────
-
 /// What a signing identity in a project's credential library signs with.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
@@ -6247,6 +6144,11 @@ pub enum SigningIdentityKind {
     /// An iOS distribution certificate (.p12) with provisioning profiles.
     IosDistribution,
 }
+
+impl_string_enum!(SigningIdentityKind, err = "signing identity kind", {
+    AndroidKeystore => "android_keystore",
+    IosDistribution => "ios_distribution",
+});
 
 /// Where a signing identity is used.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -6474,8 +6376,6 @@ pub struct UpdatePipelineWorkflowSettingsRequest {
     pub testflight_groups: Option<Vec<String>>,
 }
 
-// ── Pipeline iOS signing types ──────────────────────────────────
-
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(rename_all = "snake_case")]
@@ -6606,7 +6506,7 @@ pub struct IosProvisioningProfileSummary {
     pub checksum: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct PipelineIosSigningResponse {
     pub pipeline_id: String,
@@ -6736,8 +6636,6 @@ pub struct SyncPipelineIosSigningResponse {
     pub warnings: Vec<String>,
 }
 
-// ── Shared App Store Connect API keys ──────────────────────────
-
 /// An App Store Connect API key stored once for the instance. Pipelines that
 /// sign or publish for the same Apple team can use it instead of their own key.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -6795,8 +6693,6 @@ pub struct UpdateAppStoreConnectKeyRequest {
 }
 
 impl_redacted_debug!(UpdateAppStoreConnectKeyRequest { name, key_id, issuer_id, redacted_opt private_key_base64 });
-
-// ── App store connections ───────────────────────────────────────
 
 /// An app's Google Play connection: the service account key its pipelines
 /// upload with, and the app's package.
@@ -7027,8 +6923,6 @@ pub struct AppStoreConnectionTestResponse {
     pub checked_at: i64,
 }
 
-// ── Pipeline App Store publishing types ─────────────────────────
-
 /// Where an App Store Connect upload goes once Apple finishes processing it.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
@@ -7209,8 +7103,6 @@ pub struct RunnerAppStorePublishPlan {
     pub credentials: RunnerAppStoreUploadCredentials,
 }
 
-// ── Build log types ─────────────────────────────────────────────
-
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(rename_all = "snake_case")]
@@ -7227,8 +7119,6 @@ pub struct BuildLogChunk {
     #[cfg_attr(feature = "openapi", schema(value_type = BuildLogStream))]
     pub stream: String,
 }
-
-// ── Live events (SSE) ───────────────────────────────────────────
 
 /// `build` event on `GET /v1/events`: a build was created or changed.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -7307,8 +7197,6 @@ pub struct BuildLogsResponse {
     pub logs: Vec<BuildLogChunk>,
     pub total: i64,
 }
-
-// ── Retention policy types ───────────────────────────────────────
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
@@ -7443,8 +7331,6 @@ pub struct RetentionCleanupSummaryResponse {
     pub last_cleanup: Option<RetentionCleanupSummary>,
 }
 
-// ── Audit Logs ──────────────────────────────────────────────────
-
 /// The kind of activity an audit entry records. The audit log filters on it.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
@@ -7540,10 +7426,6 @@ pub struct AuditLogActivityResponse {
     /// Entries that record something blocked or failed.
     pub problems: i64,
 }
-
-// ── Tests ──────────────────────────────────────────────────────
-
-// ── Notification channel types ──────────────────────────────────
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
@@ -7810,8 +7692,6 @@ pub struct ListNotificationDeliveriesResponse {
     pub deliveries: Vec<NotificationDelivery>,
     pub total: i64,
 }
-
-// ── Release domain types ────────────────────────────────────────
 
 /// A store health metric shown on Home.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -8526,7 +8406,7 @@ pub struct StoreSyncResponse {
 }
 
 /// How serious a store readiness finding is.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
@@ -8537,6 +8417,12 @@ pub enum ReadinessLevel {
     /// The store will refuse it.
     Block,
 }
+
+impl_string_enum!(ReadinessLevel, err = "readiness level", {
+    Ok => "ok",
+    Warn => "warn",
+    Block => "block",
+});
 
 /// One store readiness finding for a pipeline's publishing.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -8596,8 +8482,6 @@ pub struct CreateReleaseRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
-
-// ── Project environments ────────────────────────────────────────
 
 /// A release environment on a project, such as `internal` or `production`,
 /// with its store target, rollout policy and approval rule.
@@ -8831,8 +8715,6 @@ pub struct PromotionDecisionRequest {
     pub reason: Option<String>,
 }
 
-// ── API Tokens ──────────────────────────────────────────────────
-
 /// What an API token may do, on top of its role. A token may do the least
 /// of its creator's own rights, its role, its abilities and its app list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -9015,6 +8897,15 @@ pub enum ApprovalRequestStatus {
     Expired,
 }
 
+impl_string_enum!(ApprovalRequestStatus, err = "approval request status", {
+    Pending => "pending",
+    Running => "running",
+    Approved => "approved",
+    Failed => "failed",
+    Denied => "denied",
+    Expired => "expired",
+});
+
 /// The answer of an approved call, as the API gave it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
@@ -9088,8 +8979,6 @@ pub struct ListApiTokensResponse {
 pub struct RevokeApiTokenResponse {
     pub revoked: bool,
 }
-
-// ── Sign in from another device ─────────────────────────────────
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
@@ -9176,8 +9065,6 @@ pub struct ApproveDeviceLoginRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_abilities: Option<Vec<TokenAbility>>,
 }
-
-// ── MCP sign-in with OAuth ───────────────────────────────────────
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
@@ -9633,8 +9520,6 @@ mod tests {
         }
     }
 }
-
-// ── Testers: latest links, groups, installs, device registration ──
 
 /// A link that always installs the newest succeeded build of a pipeline,
 /// optionally only from one branch.

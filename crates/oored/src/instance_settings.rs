@@ -61,15 +61,6 @@ fn warpgate_ticket_from_env() -> anyhow::Result<Option<String>> {
 }
 
 #[derive(Debug, Clone)]
-pub struct EffectiveExternalAccessNetworkSettings {
-    pub public_url: Option<String>,
-    pub artifact_delivery_url: Option<String>,
-    pub allowed_origins: Vec<String>,
-    pub source: ExternalAccessNetworkSource,
-    pub updated_at: Option<i64>,
-}
-
-#[derive(Debug, Clone)]
 pub struct EffectiveTrustedProxySettings {
     pub user_email_header: String,
     pub setup_owner_email: Option<String>,
@@ -221,7 +212,7 @@ pub(crate) fn normalize_requested_trusted_proxy_cidrs(
 
 pub async fn load_effective_external_access_network_settings(
     pool: &sqlx::SqlitePool,
-) -> anyhow::Result<EffectiveExternalAccessNetworkSettings> {
+) -> anyhow::Result<ExternalAccessNetworkSettings> {
     let env_public_url = env_trimmed("OORE_PUBLIC_URL");
     let env_artifact_delivery_url = env_trimmed("OORE_ARTIFACT_DELIVERY_URL");
     let row = sqlx::query(
@@ -240,7 +231,7 @@ pub async fn load_effective_external_access_network_settings(
             .ok()
             .map_or_default(|value| parse_db_allowed_origins(&value));
 
-        return Ok(EffectiveExternalAccessNetworkSettings {
+        return Ok(ExternalAccessNetworkSettings {
             public_url,
             artifact_delivery_url,
             allowed_origins: with_local_defaults(allowed_origins),
@@ -262,7 +253,7 @@ pub async fn load_effective_external_access_network_settings(
         ),
     };
 
-    Ok(EffectiveExternalAccessNetworkSettings {
+    Ok(ExternalAccessNetworkSettings {
         public_url: env_public_url,
         artifact_delivery_url: env_artifact_delivery_url,
         allowed_origins,
@@ -354,28 +345,10 @@ pub fn validate_external_access_public_url(raw: &str) -> Result<url::Url, &'stat
     Ok(parsed)
 }
 
-async fn runtime_network_settings(state: &Arc<AppState>) -> EffectiveExternalAccessNetworkSettings {
-    EffectiveExternalAccessNetworkSettings {
-        public_url: state.public_url.read().await.clone(),
-        artifact_delivery_url: None,
-        allowed_origins: state.allowed_origins.read().await.clone(),
-        source: ExternalAccessNetworkSource::Database,
-        updated_at: None,
-    }
-}
-
 fn network_settings_response(
-    settings: EffectiveExternalAccessNetworkSettings,
+    settings: ExternalAccessNetworkSettings,
 ) -> ExternalAccessNetworkSettingsResponse {
-    ExternalAccessNetworkSettingsResponse {
-        settings: ExternalAccessNetworkSettings {
-            public_url: settings.public_url,
-            artifact_delivery_url: settings.artifact_delivery_url,
-            allowed_origins: settings.allowed_origins,
-            source: settings.source,
-            updated_at: settings.updated_at,
-        },
-    }
+    ExternalAccessNetworkSettingsResponse { settings }
 }
 
 fn normalize_requested_allowed_origins(values: Vec<String>) -> Result<Vec<String>, ApiFailure> {
@@ -606,14 +579,9 @@ async fn evaluate_external_access_preflight(
     state: &Arc<AppState>,
     remote_auth_mode_override: Option<RemoteAuthMode>,
 ) -> Result<ExternalAccessPreflightResponse, ApiFailure> {
-    let setup_state = {
-        let store = state.store.lock().await;
-        store
-            .load()
-            .await
-            .map_err(map_store_error("Failed to load setup state"))?
-            .setup_state
-    };
+    let setup_state = crate::load_setup_state(&*state.store.lock().await)
+        .await?
+        .setup_state;
     let remote_auth_mode = match remote_auth_mode_override {
         Some(mode) => mode,
         None => load_remote_auth_mode(&state.db)
@@ -672,9 +640,10 @@ async fn evaluate_external_access_preflight(
         }
     }
 
-    let network_settings = runtime_network_settings(state).await;
+    let public_url = state.public_url.read().await.clone();
+    let allowed_origins = state.allowed_origins.read().await.clone();
     let mut parsed_public_url: Option<url::Url> = None;
-    let (url_ok, url_msg, url_code) = match network_settings.public_url.as_deref() {
+    let (url_ok, url_msg, url_code) = match public_url.as_deref() {
         None => (
             false,
             "Set External Access public URL to a non-loopback HTTPS URL before enabling External Access.",
@@ -713,7 +682,7 @@ async fn evaluate_external_access_preflight(
     let (origin_ok, origin_msg, origin_code) = match parsed_public_url.as_ref() {
         Some(public_url) => {
             let origin = public_url.origin().ascii_serialization();
-            if network_settings.allowed_origins.contains(&origin) {
+            if allowed_origins.contains(&origin) {
                 (
                     true,
                     "Public origin is present in allowed CORS origins.".to_string(),
@@ -748,8 +717,7 @@ async fn evaluate_external_access_preflight(
                     "{}/auth/callback",
                     public_url.origin().ascii_serialization()
                 );
-                match crate::validate_redirect_uri(&redirect_uri, &network_settings.allowed_origins)
-                {
+                match crate::validate_redirect_uri(&redirect_uri, &allowed_origins) {
                     Ok(()) => (
                         true,
                         "Redirect URI policy is consistent with current origin rules.".to_string(),
@@ -1330,13 +1298,7 @@ pub async fn get_external_access_oidc(
     auth: AuthUser,
 ) -> ApiResult<GetExternalAccessOidcResponse> {
     check_permission(&state.enforcer, &auth.0.role, "instance_settings", "read").await?;
-    let sf = {
-        let store = state.store.lock().await;
-        store
-            .load()
-            .await
-            .map_err(map_store_error("Failed to load setup state"))?
-    };
+    let sf = crate::load_setup_state(&*state.store.lock().await).await?;
     if sf.setup_state != SetupState::Ready {
         return Err(conflict(
             "invalid_state",
@@ -1674,12 +1636,11 @@ pub async fn update_instance_preferences(
         .await;
     }
 
-    let mut persisted = load_stored_preferences(&state.db)
+    let persisted = load_stored_preferences(&state.db)
         .await
         .map_err(map_store_error(
             "Failed to load updated instance preferences",
         ))?;
-    persisted.updated_at = Some(now);
 
     let mut details_value = serde_json::json!({
         "key_storage_mode": KeyStorageMode::File.to_string(),

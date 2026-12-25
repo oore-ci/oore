@@ -4,9 +4,6 @@
 //! and each pipeline's iOS signing points at it instead of storing a copy. A
 //! pipeline can still keep its own key, which wins when no shared key is set.
 
-use crate::util::ApiFailure;
-use crate::util::log_internal_err;
-use crate::util::{bad_request, conflict, not_found};
 use std::sync::Arc;
 
 use axum::Json;
@@ -27,9 +24,10 @@ use crate::apple_api::AppleApiCredentials;
 use crate::crypto;
 use crate::extractors::AuthUser;
 use crate::rbac::check_permission;
-use crate::util::{is_foreign_key_violation, is_unique_violation, now_unix};
-
-use crate::util::ApiResult;
+use crate::util::{
+    ApiFailure, ApiResult, bad_request, conflict, is_foreign_key_violation, is_unique_violation,
+    log_internal_err, not_found, now_unix, store_error,
+};
 
 const MAX_NAME_LEN: usize = 64;
 const MAX_ID_LEN: usize = 128;
@@ -86,8 +84,6 @@ impl From<KeyRow> for AppStoreConnectKeySummary {
         }
     }
 }
-
-use crate::util::store_error;
 
 fn invalid(message: impl Into<String>) -> ApiFailure {
     bad_request("invalid_input", message)
