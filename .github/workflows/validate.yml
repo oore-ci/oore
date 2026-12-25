@@ -11,6 +11,9 @@ on:
     branches: [alpha, beta, stable]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 # Same-repo branches run on the self-hosted oore-linux (x64) and oore-mac
 # (arm64) runners. Fork PRs never reach them: they fall back to GitHub-hosted
 # images so untrusted code cannot touch the persistent hosts.
@@ -35,6 +38,8 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         id: filter
         with:
@@ -148,6 +153,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/setup-js
 
       - name: Format check
@@ -173,6 +180,8 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/setup-rust
         with:
           components: rustfmt, clippy
@@ -207,6 +216,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/setup-rust
 
       - name: Install, update and uninstall through the bootstrap scripts
@@ -224,6 +235,8 @@ jobs:
       OORE_CI_TART_ROOT: /Volumes/Vault/CI/tart
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/setup-rust
 
       - name: Install, update and uninstall through the bootstrap scripts
@@ -242,6 +255,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Read pinned Rust toolchain
         id: rust-toolchain
@@ -268,6 +283,8 @@ jobs:
       SHELLCHECK_SHA256: 8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/setup-js
 
       - name: Install actionlint and ShellCheck

@@ -137,7 +137,7 @@ async fn require_enabled(pool: &sqlx::SqlitePool) -> Result<(), ApiFailure> {
 /// from this computer, the public URL or an allowed frontend origin. The
 /// request's own `Host` says nothing: with DNS rebinding a hostile page
 /// chooses that too.
-async fn origin_allowed(state: &AppState, headers: &axum::http::HeaderMap) -> bool {
+pub(crate) async fn origin_allowed(state: &AppState, headers: &axum::http::HeaderMap) -> bool {
     let Some(origin) = headers.get(header::ORIGIN) else {
         return true;
     };

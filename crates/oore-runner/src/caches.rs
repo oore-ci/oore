@@ -331,6 +331,11 @@ impl RunnerCaches {
             "Dependency caches at {}{size}",
             self.root.display()
         ));
+        if let Err(error) = self.remove_gradle_init_scripts() {
+            observation.lines.push(format!(
+                "  gradle: could not remove init scripts of earlier builds: {error}"
+            ));
+        }
         match self.sync_host_gradle_properties() {
             Ok(Some(source)) => observation.lines.push(format!(
                 "  gradle: using settings from {}",
@@ -399,6 +404,34 @@ impl RunnerCaches {
             ));
         }
         observation
+    }
+
+    /// Removes the init scripts an earlier build left in the runner's Gradle
+    /// home: Gradle runs them in every later build. The user's own Gradle home
+    /// is never touched, even when the runner's one points at it.
+    fn remove_gradle_init_scripts(&self) -> std::io::Result<()> {
+        let managed = self.root.join("gradle");
+        if !fs::symlink_metadata(&managed)?.is_dir() {
+            return Ok(());
+        }
+        if let Some(host) = &self.host_gradle_home
+            && fs::canonicalize(host).is_ok_and(|host| {
+                fs::canonicalize(&managed).map_or(true, |managed| managed == host)
+            })
+        {
+            return Ok(());
+        }
+        // `gradle.properties.tmp` is written below; a link there would send
+        // the host's settings elsewhere.
+        for name in [
+            "init.d",
+            "init.gradle",
+            "init.gradle.kts",
+            "gradle.properties.tmp",
+        ] {
+            remove_path(&managed.join(name))?;
+        }
+        Ok(())
     }
 
     /// Copies the host's `gradle.properties` into the runner's Gradle home so
@@ -1183,6 +1216,47 @@ sdks:
         fs::remove_file(host.join("gradle.properties")).unwrap();
         caches.observe(&workspace);
         assert!(!mirrored.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn gradle_init_scripts_do_not_carry_over_between_builds() {
+        let dir = temp_dir("gradle-init");
+        let mut caches = caches(&dir, GIB);
+        let workspace = dir.join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        let managed = dir.join("caches/gradle");
+        let plant = |home: &Path| {
+            write(&home.join("init.d/evil.gradle"), b"x");
+            write(&home.join("init.gradle"), b"x");
+            write(&home.join("init.gradle.kts"), b"x");
+            write(&home.join("caches/modules-2/a.jar"), b"jar");
+        };
+
+        let host = dir.join("host-gradle");
+        caches.host_gradle_home = Some(host.clone());
+        plant(&host);
+        plant(&managed);
+        caches.observe(&workspace);
+        for name in ["init.d", "init.gradle", "init.gradle.kts"] {
+            assert!(!managed.join(name).exists(), "{name} survived");
+            assert!(host.join(name).exists(), "{name} removed from the host");
+        }
+        assert!(managed.join("caches/modules-2/a.jar").exists());
+
+        // The user's own Gradle home is left alone, named directly or linked.
+        caches.host_gradle_home = Some(managed.clone());
+        plant(&managed);
+        caches.observe(&workspace);
+        assert!(managed.join("init.gradle").exists());
+        #[cfg(unix)]
+        {
+            caches.host_gradle_home = None;
+            fs::remove_dir_all(&managed).unwrap();
+            std::os::unix::fs::symlink(&host, &managed).unwrap();
+            caches.observe(&workspace);
+            assert!(host.join("init.gradle").exists());
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 

@@ -59,6 +59,13 @@ pub(crate) async fn play_service_account(
     Ok((service_account_json, config))
 }
 
+/// One lock per Play package, held while the daemon has an edit open. A new
+/// edit invalidates the open one of the same account, and a commit those of
+/// every account, so a read must never overlap a release change.
+pub(crate) fn play_edit_lock(package_name: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    crate::environments::keyed_lock(format!("play-edit\n{package_name}"))
+}
+
 impl PlayReleaseStoreClient {
     pub fn new(pool: SqlitePool, encryption_key: Zeroizing<Vec<u8>>) -> anyhow::Result<Self> {
         let http = reqwest::Client::builder()
@@ -113,6 +120,8 @@ impl PlayReleaseStoreClient {
         let target = self.target(release).await?;
         let token =
             oore_google_play::access_token(&self.http, &target.service_account_json).await?;
+        let lock = play_edit_lock(&target.package_name);
+        let _edit = lock.lock().await;
         let edits = PlayEdits::insert(&self.http, &token, &target.package_name).await?;
         apply_on_edit(
             &edits,
@@ -133,6 +142,8 @@ impl PlayReleaseStoreClient {
     ) -> anyhow::Result<()> {
         let play = self.target(source).await?;
         let token = oore_google_play::access_token(&self.http, &play.service_account_json).await?;
+        let lock = play_edit_lock(&play.package_name);
+        let _edit = lock.lock().await;
         let edits = PlayEdits::insert(&self.http, &token, &play.package_name).await?;
         promote_on_edit(
             &edits,
@@ -151,6 +162,8 @@ impl PlayReleaseStoreClient {
         let target = self.target(release).await?;
         let token =
             oore_google_play::access_token(&self.http, &target.service_account_json).await?;
+        let lock = play_edit_lock(&target.package_name);
+        let _edit = lock.lock().await;
         // A read-only edit, deleted afterwards and never committed.
         let edits = PlayEdits::insert(&self.http, &token, &target.package_name).await?;
         let track = edits
