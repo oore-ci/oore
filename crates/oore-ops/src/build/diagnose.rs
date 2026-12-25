@@ -251,10 +251,10 @@ fn render(diagnosis: &Diagnosis) -> String {
         out.push_str(&format!(
             "\nLast {} lines{}:\n",
             diagnosis.log_tail.len(),
-            if diagnosis.log_tail_truncated {
-                " of the step"
-            } else {
-                ""
+            match (diagnosis.log_tail_truncated, &diagnosis.failed_step) {
+                (true, Some(_)) => " of the step",
+                (true, None) => " of the log",
+                (false, _) => "",
             }
         ));
         for line in &diagnosis.log_tail {

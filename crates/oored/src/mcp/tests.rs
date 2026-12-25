@@ -66,14 +66,8 @@ pub(super) async fn daemon() -> Daemon {
     }
 }
 
-/// Turns MCP on. Adds the preference column when this database does not
-/// have it yet.
+/// Turns MCP on.
 async fn enable(pool: &sqlx::SqlitePool) {
-    let _ = sqlx::query(
-        "ALTER TABLE instance_preferences ADD COLUMN mcp_enabled INTEGER NOT NULL DEFAULT 0",
-    )
-    .execute(pool)
-    .await;
     sqlx::query(
         "INSERT INTO instance_preferences (id, created_at, updated_at, mcp_enabled) VALUES (1, 0, 0, 1) \
          ON CONFLICT(id) DO UPDATE SET mcp_enabled = 1",
@@ -85,7 +79,7 @@ async fn enable(pool: &sqlx::SqlitePool) {
 
 const VERSION: &str = "2026-07-28";
 
-fn rpc(method: &str, params: Value) -> Value {
+pub(super) fn rpc(method: &str, params: Value) -> Value {
     let mut params = params;
     params["_meta"] = json!({
         "io.modelcontextprotocol/protocolVersion": VERSION,
@@ -95,11 +89,15 @@ fn rpc(method: &str, params: Value) -> Value {
     json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
 }
 
-async fn post(d: &Daemon, token: Option<&str>, body: &Value) -> reqwest::Response {
+pub(super) async fn post(
+    http: &reqwest::Client,
+    base: &str,
+    token: Option<&str>,
+    body: &Value,
+) -> reqwest::Response {
     let method = body["method"].as_str().unwrap_or_default().to_string();
-    let mut request = d
-        .http
-        .post(format!("{}/mcp", d.base))
+    let mut request = http
+        .post(format!("{base}/mcp"))
         .header("accept", "application/json, text/event-stream")
         .header("mcp-protocol-version", VERSION)
         .header("mcp-method", method)
@@ -113,8 +111,18 @@ async fn post(d: &Daemon, token: Option<&str>, body: &Value) -> reqwest::Respons
     request.send().await.unwrap()
 }
 
+/// The listed tool with this name.
+fn listed_tool<'a>(reply: &'a Value, name: &str) -> &'a Value {
+    reply["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == name)
+        .unwrap()
+}
+
 /// The JSON-RPC answer, from a JSON or an event-stream body.
-async fn answer(response: reqwest::Response) -> Value {
+pub(super) async fn answer(response: reqwest::Response) -> Value {
     let status = response.status();
     let text = response.text().await.unwrap();
     assert!(status.is_success(), "{status}: {text}");
@@ -133,7 +141,7 @@ async fn answer(response: reqwest::Response) -> Value {
 async fn ask(d: &Daemon, token: &str, body: &Value) -> Value {
     match std::env::var_os("OORE_BRIDGE") {
         Some(oore) => through_bridge(&oore, d, token, body).await,
-        None => answer(post(d, Some(token), body).await).await,
+        None => answer(post(&d.http, &d.base, Some(token), body).await).await,
     }
 }
 
@@ -190,15 +198,21 @@ fn tool_names(reply: &Value) -> Vec<String> {
 async fn mcp_is_hidden_until_an_owner_turns_it_on() {
     let d = daemon().await;
     let body = rpc("tools/list", json!({}));
-    assert_eq!(post(&d, Some(&d.dev), &body).await.status(), 404);
+    assert_eq!(
+        post(&d.http, &d.base, Some(&d.dev), &body).await.status(),
+        404
+    );
 
     enable(&d.pool).await;
-    let anonymous = post(&d, None, &body).await;
+    let anonymous = post(&d.http, &d.base, None, &body).await;
     assert_eq!(anonymous.status(), 401);
     assert!(anonymous.headers().contains_key("www-authenticate"));
-    let bad = post(&d, Some("not-a-token"), &body).await;
+    let bad = post(&d.http, &d.base, Some("not-a-token"), &body).await;
     assert_eq!(bad.status(), 401);
-    assert_eq!(post(&d, Some(&d.dev), &body).await.status(), 200);
+    assert_eq!(
+        post(&d.http, &d.base, Some(&d.dev), &body).await.status(),
+        200
+    );
 }
 
 #[tokio::test]
@@ -261,7 +275,11 @@ async fn wrong_arguments_are_refused_not_ignored() {
         assert!(text.contains("invalid_arguments"));
     }
     let prompt = rpc("prompts/get", json!({"name": "diagnose_build"}));
-    let reply = post(&d, Some(&d.dev), &prompt).await.text().await.unwrap();
+    let reply = post(&d.http, &d.base, Some(&d.dev), &prompt)
+        .await
+        .text()
+        .await
+        .unwrap();
     assert!(reply.contains("build is required"), "{reply}");
 }
 
@@ -275,7 +293,7 @@ async fn too_many_calls_are_refused_per_caller() {
         json!({"name": "list_builds", "arguments": {"limit": 0}}),
     );
     for _ in 0..super::MAX_CALLS {
-        answer(post(&d, Some(&d.dev), &body).await).await;
+        answer(post(&d.http, &d.base, Some(&d.dev), &body).await).await;
     }
     let refused = call(&d, &d.dev, "get_build", json!({"build_id": "b1"})).await;
     assert_eq!(refused["isError"], true);
@@ -345,30 +363,12 @@ async fn tools_are_listed_by_what_the_caller_may_do() {
     assert!(!qa.contains(&"cancel_build".to_string()));
 
     let listed = ask(&d, &d.dev, &body).await;
-    let get_build = listed["result"]["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|tool| tool["name"] == "get_build")
-        .unwrap()
-        .clone();
+    let get_build = listed_tool(&listed, "get_build");
     assert_eq!(get_build["annotations"]["readOnlyHint"], true);
-    let cancel = listed["result"]["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|tool| tool["name"] == "cancel_build")
-        .unwrap()
-        .clone();
+    let cancel = listed_tool(&listed, "cancel_build");
     assert_eq!(cancel["annotations"]["destructiveHint"], true);
     // It makes a link anyone can use, so it is not a read-only tool.
-    let link = listed["result"]["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|tool| tool["name"] == "get_install_link")
-        .unwrap()
-        .clone();
+    let link = listed_tool(&listed, "get_install_link");
     assert_eq!(link["annotations"]["readOnlyHint"], false);
 }
 
@@ -583,12 +583,7 @@ async fn release_tools_need_a_token_with_the_ability() {
     let operate = tool_names(&listed);
     for tool in OPERATE_TOOLS {
         assert!(operate.contains(&tool.to_string()), "{tool} missing");
-        let described = listed["result"]["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|t| t["name"] == tool)
-            .unwrap();
+        let described = listed_tool(&listed, tool);
         assert_eq!(described["annotations"]["destructiveHint"], true);
         assert_eq!(described["annotations"]["readOnlyHint"], false);
     }

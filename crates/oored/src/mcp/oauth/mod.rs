@@ -31,10 +31,6 @@ mod client_metadata;
 #[cfg(test)]
 pub(crate) use client_metadata::allow_origin_for_tests;
 
-use crate::util::ApiFailure;
-use crate::util::ApiResult;
-use crate::util::conflict;
-use crate::util::log_internal_err;
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -67,7 +63,7 @@ use crate::device_login::{admit, prune};
 use crate::extractors::AuthUser;
 use crate::session::Ability;
 use crate::token::{generate_token, hash_token};
-use crate::util::{api_err, now_unix};
+use crate::util::{ApiFailure, ApiResult, api_err, conflict, log_internal_err, now_unix};
 
 use client_metadata::ClientCache;
 pub use client_metadata::is_loopback_url;
@@ -101,8 +97,6 @@ const MAX_AUTHORIZE_TOTAL: usize = 300;
 /// Token requests per address per window.
 const TOKEN_WINDOW_SECS: i64 = 60;
 const MAX_TOKEN_PER_SOURCE: usize = 30;
-
-// ── Shared state ─────────────────────────────────────────────────
 
 /// Rate limits on the endpoints that need no sign-in, and the cache of
 /// client metadata documents.
@@ -150,8 +144,6 @@ impl OAuthState {
         )
     }
 }
-
-// ── Addresses ────────────────────────────────────────────────────
 
 /// This daemon's address as clients reach it: the External Access public
 /// URL when one is set, otherwise `http://` and the `Host` the request came
@@ -262,8 +254,6 @@ fn host_of(raw: &str) -> String {
         .unwrap_or_default()
 }
 
-// ── Protocol router ──────────────────────────────────────────────
-
 /// The OAuth protocol endpoints. They are not REST operations, sit outside
 /// the API's layers like `/mcp`, and allow any origin (no cookies are
 /// involved), so browser-based MCP clients can read the metadata and trade
@@ -313,8 +303,8 @@ async fn protected_resource_metadata(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Response {
-    if !super::mcp_enabled(&state.db).await {
-        return not_found();
+    if let Err(error) = super::require_enabled(&state.db).await {
+        return error.into_response();
     }
     let Some(issuer) = issuer(&state, &headers).await else {
         return not_found();
@@ -335,8 +325,8 @@ async fn authorization_server_metadata(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Response {
-    if !super::mcp_enabled(&state.db).await {
-        return not_found();
+    if let Err(error) = super::require_enabled(&state.db).await {
+        return error.into_response();
     }
     let Some(issuer) = issuer(&state, &headers).await else {
         return not_found();
@@ -357,8 +347,6 @@ async fn authorization_server_metadata(
     }))
     .into_response()
 }
-
-// ── Authorize ────────────────────────────────────────────────────
 
 /// A page for the person when the request cannot go back to the client:
 /// an unknown client or redirect URI must never be redirected to.
@@ -412,8 +400,8 @@ async fn authorize(
     headers: HeaderMap,
     RawQuery(query): RawQuery,
 ) -> Response {
-    if !super::mcp_enabled(&state.db).await {
-        return not_found();
+    if let Err(error) = super::require_enabled(&state.db).await {
+        return error.into_response();
     }
     let source = crate::effective_client_ip(peer_addr, &headers);
     let now = now_unix();
@@ -584,8 +572,6 @@ async fn authorize(
     redirect(&consent_url(&state, &request).await)
 }
 
-// ── Token ────────────────────────────────────────────────────────
-
 fn oauth_error(status: StatusCode, error: &str, description: &str) -> Response {
     no_store(
         (
@@ -593,6 +579,14 @@ fn oauth_error(status: StatusCode, error: &str, description: &str) -> Response {
             Json(json!({"error": error, "error_description": description})),
         )
             .into_response(),
+    )
+}
+
+fn server_error() -> Response {
+    oauth_error(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "server_error",
+        "Try again",
     )
 }
 
@@ -618,8 +612,8 @@ async fn token(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if !super::mcp_enabled(&state.db).await {
-        return not_found();
+    if let Err(error) = super::require_enabled(&state.db).await {
+        return error.into_response();
     }
     let source = crate::effective_client_ip(peer_addr, &headers);
     let now = now_unix();
@@ -707,11 +701,7 @@ async fn token(
         Ok(None) => return invalid_grant("The authorization code is not valid"),
         Err(e) => {
             error!(error = %e, "failed to load MCP authorization code");
-            return oauth_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "server_error",
-                "Try again",
-            );
+            return server_error();
         }
     };
     let id: String = row.get("id");
@@ -723,11 +713,7 @@ async fn token(
         Ok(tx) => tx,
         Err(e) => {
             error!(error = %e, "failed to start MCP token transaction");
-            return oauth_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "server_error",
-                "Try again",
-            );
+            return server_error();
         }
     };
     let claimed = sqlx::query(
@@ -746,11 +732,7 @@ async fn token(
         }
         Err(e) => {
             error!(error = %e, "failed to claim MCP authorization code");
-            return oauth_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "server_error",
-                "Try again",
-            );
+            return server_error();
         }
     }
 
@@ -814,7 +796,7 @@ async fn token(
         &abilities,
     );
     let limits = TokenLimits {
-        abilities: Some(abilities.clone()),
+        abilities: abilities.clone(),
         project_ids: project_ids.clone(),
         approval_abilities,
     };
@@ -824,11 +806,7 @@ async fn token(
             Ok(created) => created,
             Err(e) => {
                 error!(error = %e, "failed to create MCP API token");
-                return oauth_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "server_error",
-                    "Try again",
-                );
+                return server_error();
             }
         };
     // The token is for this MCP server only: the API refuses it unless one
@@ -839,11 +817,7 @@ async fn token(
         .await;
     if let Err(e) = scoped {
         error!(error = %e, "failed to limit MCP API token to /mcp");
-        return oauth_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "server_error",
-            "Try again",
-        );
+        return server_error();
     }
     let linked = sqlx::query("UPDATE mcp_oauth_requests SET api_token_id = ?1 WHERE id = ?2")
         .bind(&created.id)
@@ -852,19 +826,11 @@ async fn token(
         .await;
     if let Err(e) = linked {
         error!(error = %e, "failed to link MCP API token");
-        return oauth_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "server_error",
-            "Try again",
-        );
+        return server_error();
     }
     if let Err(e) = tx.commit().await {
         error!(error = %e, "failed to commit MCP API token");
-        return oauth_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "server_error",
-            "Try again",
-        );
+        return server_error();
     }
 
     let scope = abilities
@@ -903,59 +869,47 @@ async fn token(
     no_store(Json(body).into_response())
 }
 
+/// Revokes the token a code's first use made. `None` when there is none, or
+/// it was revoked before.
+async fn revoke_first_token(state: &AppState, request_id: &str) -> sqlx::Result<Option<String>> {
+    sqlx::query_scalar(
+        "UPDATE api_tokens SET revoked_at = ?1 WHERE revoked_at IS NULL \
+         AND id = (SELECT api_token_id FROM mcp_oauth_requests WHERE id = ?2) RETURNING id",
+    )
+    .bind(now_unix())
+    .bind(request_id)
+    .fetch_optional(&state.db)
+    .await
+}
+
 /// A code used a second time: someone else may have it. Revoke the token
 /// the first use made (OAuth 2.1 §4.1.3) and refuse.
 async fn code_reused(state: &AppState, id: &str, client_name: &str, source: IpAddr) -> Response {
-    let token_id: Option<String> =
-        sqlx::query_scalar("SELECT api_token_id FROM mcp_oauth_requests WHERE id = ?1")
-            .bind(id)
-            .fetch_optional(&state.db)
-            .await
-            .ok()
-            .flatten()
-            .flatten();
-    let now = now_unix();
-    if let Some(token_id) = &token_id {
-        match sqlx::query(
-            "UPDATE api_tokens SET revoked_at = ?1 WHERE id = ?2 AND revoked_at IS NULL",
-        )
-        .bind(now)
-        .bind(token_id)
-        .execute(&state.db)
-        .await
-        {
-            Ok(done) if done.rows_affected() == 1 => {
-                let details = json!({
-                    "client_name": client_name,
-                    "token_id": token_id,
-                    "ip": source.to_string(),
-                });
-                crate::store::audit_event(
-                    &state.db,
-                    None,
-                    "mcp_oauth_code_reused",
-                    "api_token",
-                    Some(token_id),
-                    Some(&details.to_string()),
-                )
-                .await;
-            }
-            Ok(_) => {}
-            Err(e) => error!(error = %e, "failed to revoke token of a reused MCP code"),
+    warn!(request_id = %id, source_ip = %source, "MCP authorization code used again");
+    match revoke_first_token(state, id).await {
+        Ok(Some(token_id)) => {
+            warn!(request_id = %id, %token_id, "revoked the token of a reused MCP code");
+            let details = json!({
+                "client_name": client_name,
+                "token_id": token_id,
+                "ip": source.to_string(),
+            });
+            crate::store::audit_event(
+                &state.db,
+                None,
+                "mcp_oauth_code_reused",
+                "api_token",
+                Some(&token_id),
+                Some(&details.to_string()),
+            )
+            .await;
+        }
+        Ok(None) => {}
+        Err(e) => {
+            error!(error = %e, request_id = %id, "failed to revoke the token of a reused MCP code");
         }
     }
-    warn!(request_id = %id, source_ip = %source, "MCP authorization code used again; its token is revoked");
     invalid_grant("The authorization code was already used")
-}
-
-// ── Consent page endpoints (signed-in people) ────────────────────
-
-async fn require_enabled(state: &AppState) -> Result<(), ApiFailure> {
-    if super::mcp_enabled(&state.db).await {
-        Ok(())
-    } else {
-        Err(api_err(StatusCode::NOT_FOUND, "not_found", "Not found"))
-    }
 }
 
 /// Only a person in a browser session may connect a client: an API token
@@ -1052,7 +1006,7 @@ pub async fn get_request(
     auth: AuthUser,
     Path(request): Path<String>,
 ) -> ApiResult<McpOAuthRequestSummary> {
-    require_enabled(&state).await?;
+    super::require_enabled(&state.db).await?;
     require_person(&state, &auth).await?;
     let row = load(&state, &request).await?;
     Ok(Json(summary(&row, &auth.0.role, now_unix())))
@@ -1065,7 +1019,7 @@ pub async fn approve(
     Path(request): Path<String>,
     body: Option<Json<ApproveMcpOAuthRequest>>,
 ) -> ApiResult<McpOAuthDecision> {
-    require_enabled(&state).await?;
+    super::require_enabled(&state.db).await?;
     require_person(&state, &auth).await?;
     let req = body.map(|Json(body)| body).unwrap_or_default();
     let now = now_unix();
@@ -1109,10 +1063,7 @@ pub async fn approve(
     )
     .execute(&state.db)
     .await
-    .map_err(log_internal_err(
-        "db_error",
-        "Failed to load the connection request",
-    ))?;
+    .map_err(log_internal_err("db_error", "Failed to save the decision"))?;
     if updated.rows_affected() != 1 {
         return Err(conflict(
             "mcp_oauth_not_pending",
@@ -1166,7 +1117,7 @@ pub async fn deny(
     auth: AuthUser,
     Path(request): Path<String>,
 ) -> ApiResult<McpOAuthDecision> {
-    require_enabled(&state).await?;
+    super::require_enabled(&state.db).await?;
     require_person(&state, &auth).await?;
     let now = now_unix();
     let row = load(&state, &request).await?;
@@ -1181,10 +1132,7 @@ pub async fn deny(
     .bind(&id)
     .execute(&state.db)
     .await
-    .map_err(log_internal_err(
-        "db_error",
-        "Failed to load the connection request",
-    ))?;
+    .map_err(log_internal_err("db_error", "Failed to save the decision"))?;
     if updated.rows_affected() != 1 {
         return Err(conflict(
             "mcp_oauth_not_pending",

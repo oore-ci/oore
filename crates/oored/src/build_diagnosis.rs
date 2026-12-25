@@ -2,7 +2,6 @@
 //! it, the end of that step's log and the failed tests. Built for agents and
 //! the CLI, which would otherwise need four calls and the whole log.
 
-use crate::util::{bad_request, not_found};
 use std::sync::Arc;
 
 use axum::Json;
@@ -15,8 +14,7 @@ use sqlx::{Row, SqlitePool};
 use crate::AppState;
 use crate::extractors::AuthUser;
 use crate::logs::{load_step_log_rows, require_build_log_read};
-
-use crate::util::ApiResult;
+use crate::util::{ApiResult, bad_request, not_found};
 
 const DEFAULT_TAIL: usize = 40;
 const MAX_TAIL: i64 = 200;
@@ -93,14 +91,6 @@ pub(crate) fn step_label<'a>(name: &str, step_names: impl IntoIterator<Item = &'
     } else {
         stage_label.to_string()
     }
-}
-
-fn shortened(text: &str, max: usize) -> String {
-    let text = text.trim_end();
-    if text.chars().count() <= max {
-        return text.to_string();
-    }
-    text.chars().take(max).collect::<String>() + "…"
 }
 
 /// `GET /v1/builds/{build_id}/diagnosis`
@@ -199,7 +189,7 @@ pub(crate) async fn load_diagnosis(
         .iter()
         .map(|line| match StepMarker::parse(line) {
             Some(marker) => in_words(&marker),
-            None => shortened(line, MAX_LINE_CHARS),
+            None => crate::util::shortened(line.trim_end(), MAX_LINE_CHARS),
         })
         .collect();
 
@@ -233,7 +223,7 @@ pub(crate) async fn load_diagnosis(
             },
             message: row
                 .get::<Option<String>, _>("message")
-                .map(|message| shortened(&message, MAX_MESSAGE_CHARS)),
+                .map(|message| crate::util::shortened(message.trim_end(), MAX_MESSAGE_CHARS)),
         }
     })
     .collect();

@@ -629,6 +629,11 @@ pub(crate) async fn notify_signing_expiry(
 ) -> anyhow::Result<Vec<String>> {
     let mut deliveries = Vec::new();
     for (expiry, band) in crate::signing_expiry::due_reminders(pool, now).await? {
+        // Marked and queued together, so a failure in between loses nothing.
+        let mut tx = pool.begin().await?;
+        if !crate::signing_expiry::mark_reminded(&mut tx, &expiry, band, now).await? {
+            continue;
+        }
         let notification = Notification {
             event_type: SIGNING_EXPIRING_EVENT.to_string(),
             category: SIGNING_CATEGORY.to_string(),
@@ -641,7 +646,9 @@ pub(crate) async fn notify_signing_expiry(
             email_recipients: Vec::new(),
             payload: signing_notification_payload(&expiry, band, now),
         };
-        deliveries.extend(enqueue(pool, &notification).await?);
+        let queued = enqueue_on(&mut tx, &notification).await?;
+        tx.commit().await?;
+        deliveries.extend(queued);
     }
     Ok(deliveries)
 }
@@ -1255,7 +1262,7 @@ fn runner_mattermost_payload(payload: &serde_json::Value) -> serde_json::Value {
 }
 
 fn runner_summary(payload: &serde_json::Value, bold: &str) -> String {
-    let runner_name = payload["runner"]["name"].as_str().unwrap_or("Unknown");
+    let runner_name = slack_escape(payload["runner"]["name"].as_str().unwrap_or("Unknown"));
     let from_status = payload["runner"]["from_status"]
         .as_str()
         .unwrap_or("unknown");
@@ -1925,15 +1932,7 @@ async fn slack_release_thread(
         None => None,
     };
     let ts = match ts {
-        Some(ts) => {
-            slack_api(
-                post.token,
-                "chat.postMessage",
-                &with_channel(thread_reply, serde_json::json!({ "thread_ts": ts })),
-            )
-            .await?;
-            ts
-        }
+        Some(ts) => ts,
         None => {
             let response = slack_api(
                 post.token,
@@ -1941,19 +1940,14 @@ async fn slack_release_thread(
                 &with_channel(message, serde_json::json!({})),
             )
             .await?;
-            let ts = response["ts"]
+            response["ts"]
                 .as_str()
                 .ok_or_else(|| anyhow::anyhow!("Slack returned no message timestamp"))?
-                .to_string();
-            slack_api(
-                post.token,
-                "chat.postMessage",
-                &with_channel(thread_reply, serde_json::json!({ "thread_ts": ts })),
-            )
-            .await?;
-            ts
+                .to_string()
         }
     };
+    // Saved before the reply: when that fails, the retry must find this
+    // message instead of posting another.
     let now = now_unix();
     sqlx::query(
         "INSERT INTO slack_release_messages \
@@ -1969,6 +1963,12 @@ async fn slack_release_thread(
     .bind(&ts)
     .bind(now)
     .execute(pool)
+    .await?;
+    slack_api(
+        post.token,
+        "chat.postMessage",
+        &with_channel(thread_reply, serde_json::json!({ "thread_ts": ts })),
+    )
     .await?;
     Ok(())
 }
@@ -2258,24 +2258,22 @@ async fn send_email_notification(
         .parse()
         .map_err(|e| anyhow::anyhow!("invalid from address '{}': {e}", config.from_address))?;
 
-    let creds = Credentials::new(config.username.clone(), config.password.clone());
-
-    let transport = match config.tls_mode {
-        SmtpTlsMode::Tls => AsyncSmtpTransport::<Tokio1Executor>::relay(&config.host)?
-            .port(config.port)
-            .credentials(creds)
-            .build(),
+    let mut builder = match config.tls_mode {
+        SmtpTlsMode::Tls => AsyncSmtpTransport::<Tokio1Executor>::relay(&config.host)?,
         SmtpTlsMode::StartTls => {
             AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&config.host)?
-                .port(config.port)
-                .credentials(creds)
-                .build()
         }
-        SmtpTlsMode::None => AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&config.host)
-            .port(config.port)
-            .credentials(creds)
-            .build(),
-    };
+        SmtpTlsMode::None => AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&config.host),
+    }
+    .port(config.port);
+    // With credentials, sending fails on a server that offers no sign-in.
+    if !config.username.is_empty() {
+        builder = builder.credentials(Credentials::new(
+            config.username.clone(),
+            config.password.clone(),
+        ));
+    }
+    let transport = builder.build();
 
     let send = async |recipient: &str| -> anyhow::Result<()> {
         let to: Mailbox = recipient
@@ -2599,6 +2597,12 @@ mod tests {
     }
 
     #[test]
+    fn a_runner_name_cannot_mention_anyone() {
+        let payload = serde_json::json!({ "runner": { "name": "<!channel>" } });
+        assert!(runner_summary(&payload, "*").contains("*&lt;!channel&gt;*"));
+    }
+
+    #[test]
     fn builds_mention_the_signed_in_email_or_the_git_username() {
         let actor = |actor: &str| Some(actor.to_string());
         assert_eq!(
@@ -2776,7 +2780,7 @@ mod tests {
                 "holder": "Release",
                 "band": "week",
                 "when": "expires in 6 days",
-                "path": "/projects/p1/pipelines/pl1/edit?signing=ios",
+                "path": "/apps/p1/pipelines/pl1",
             },
         });
         let mut notification = notification(None, None);
@@ -2785,7 +2789,7 @@ mod tests {
         let link = notification_link(Some("https://oore.example.com/"), &notification);
         assert_eq!(
             link.as_deref(),
-            Some("https://oore.example.com/projects/p1/pipelines/pl1/edit?signing=ios")
+            Some("https://oore.example.com/apps/p1/pipelines/pl1")
         );
 
         let slack = slack_message(SIGNING_CATEGORY, &payload, link.as_deref(), None);
@@ -2802,7 +2806,7 @@ mod tests {
             "Shop <iOS>: distribution certificate expires in 6 days (Release)"
         );
         assert!(html.contains("Shop &lt;iOS&gt;"));
-        assert!(html.contains("edit?signing=ios"));
+        assert!(html.contains("/apps/p1/pipelines/pl1"));
 
         let mattermost = signing_mattermost_payload(&payload, link.as_deref());
         assert!(
