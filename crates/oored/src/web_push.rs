@@ -343,22 +343,27 @@ async fn subscribers_for_project(
     .await
 }
 
+/// Installable builds that succeeded since `?1` and were not announced yet.
+///
+/// A build gets `finished_at` in the same write that makes it succeed, so the
+/// time range alone finds them. The unary `+` keeps SQLite from using a status
+/// index, which would read every succeeded build instead.
+const NEW_BUILDS_SQL: &str = "SELECT b.id, b.project_id, b.build_number, b.version_name, b.branch, p.name AS project_name \
+     FROM builds b JOIN projects p ON p.id = b.project_id \
+     WHERE +b.status = 'succeeded' AND b.tester_pushed_at IS NULL \
+       AND b.finished_at >= ?1 \
+       AND EXISTS (SELECT 1 FROM artifacts a WHERE a.build_id = b.id \
+         AND a.state = 'available' AND a.artifact_type IN ('apk', 'ipa')) \
+     ORDER BY b.finished_at LIMIT 50";
+
 /// Tell subscribed testers about builds that just succeeded with something
 /// to install.
 async fn announce_new_builds(pool: &SqlitePool, encryption_key: &[u8]) -> anyhow::Result<()> {
     let now = now_unix();
-    let rows = sqlx::query(
-        "SELECT b.id, b.project_id, b.build_number, b.version_name, b.branch, p.name AS project_name \
-         FROM builds b JOIN projects p ON p.id = b.project_id \
-         WHERE b.status = 'succeeded' AND b.tester_pushed_at IS NULL \
-           AND COALESCE(b.finished_at, b.updated_at) >= ?1 \
-           AND EXISTS (SELECT 1 FROM artifacts a WHERE a.build_id = b.id \
-             AND a.state = 'available' AND a.artifact_type IN ('apk', 'ipa')) \
-         ORDER BY b.finished_at LIMIT 50",
-    )
-    .bind(now - ANNOUNCE_WINDOW_SECS)
-    .fetch_all(pool)
-    .await?;
+    let rows = sqlx::query(NEW_BUILDS_SQL)
+        .bind(now - ANNOUNCE_WINDOW_SECS)
+        .fetch_all(pool)
+        .await?;
     for row in rows {
         let build_id: String = row.get("id");
         let marked = sqlx::query(
@@ -611,5 +616,124 @@ mod tests {
         let header = vapid_authorization(&key, "https://push.example", 0).unwrap();
         assert!(header.starts_with("vapid t="));
         assert!(header.ends_with(&format!("k={}", key.public_b64)));
+    }
+
+    async fn announce_pool() -> SqlitePool {
+        crate::store::test_db::pool_with_sql(&[
+            "INSERT INTO users (id, email, oidc_subject, created_at, updated_at) \
+             VALUES ('u1', 'dev@example.com', 'sub', 0, 0)",
+            "INSERT INTO projects (id, name, created_by, created_at, updated_at) \
+             VALUES ('p1', 'Kite', 'u1', 0, 0)",
+            "INSERT INTO pipelines (id, project_id, name, created_at, updated_at) \
+             VALUES ('pl1', 'p1', 'Android', 0, 0)",
+        ])
+        .await
+    }
+
+    async fn build(pool: &SqlitePool, id: &str, status: &str, finished_at: Option<i64>) {
+        sqlx::query(
+            "INSERT INTO builds (id, project_id, pipeline_id, build_number, status, trigger_type, \
+                 config_snapshot, queued_at, finished_at, created_at, updated_at) \
+             VALUES (?1, 'p1', 'pl1', (SELECT COUNT(*) + 1 FROM builds), ?2, 'manual', '{}', 0, ?3, 0, 0)",
+        )
+        .bind(id)
+        .bind(status)
+        .bind(finished_at)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn artifact(pool: &SqlitePool, build_id: &str, artifact_type: &str, state: &str) {
+        sqlx::query(
+            "INSERT INTO artifacts (id, build_id, name, artifact_type, file_path, created_at, state) \
+             VALUES ('art-' || ?1, ?1, 'app', ?2, 'k', 0, ?3)",
+        )
+        .bind(build_id)
+        .bind(artifact_type)
+        .bind(state)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    /// Runs one scan and returns every build announced so far, by name.
+    async fn announced(pool: &SqlitePool) -> Vec<String> {
+        announce_new_builds(pool, &[7u8; 32]).await.unwrap();
+        sqlx::query_scalar("SELECT id FROM builds WHERE tester_pushed_at IS NOT NULL ORDER BY id")
+            .fetch_all(pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_announcement_scan_reads_only_recently_finished_builds() {
+        let pool = announce_pool().await;
+        let plan: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN QUERY PLAN {NEW_BUILDS_SQL}"
+        )))
+        .bind(0_i64)
+        .fetch_all(&pool)
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.get("detail"))
+        .collect();
+        assert_eq!(
+            plan[0], "SEARCH b USING INDEX idx_builds_finished_at (finished_at>?)",
+            "{plan:#?}"
+        );
+        assert!(
+            !plan.iter().any(|detail| detail.contains("TEMP B-TREE")),
+            "{plan:#?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn only_new_installable_successes_are_announced() {
+        let pool = announce_pool().await;
+        let recent = Some(now_unix() - 60);
+        let old = Some(now_unix() - 2 * ANNOUNCE_WINDOW_SECS);
+        for (id, status, finished_at, artifact_type, state) in [
+            ("apk", "succeeded", recent, "apk", "available"),
+            ("ipa", "succeeded", recent, "ipa", "available"),
+            ("aab", "succeeded", recent, "aab", "available"),
+            ("uploading", "succeeded", recent, "apk", "pending"),
+            ("failed", "failed", recent, "apk", "available"),
+            ("old", "succeeded", old, "apk", "available"),
+        ] {
+            build(&pool, id, status, finished_at).await;
+            artifact(&pool, id, artifact_type, state).await;
+        }
+        assert_eq!(announced(&pool).await, ["apk", "ipa"]);
+
+        // The scan finds a build by finished_at, so succeeding must set it.
+        build(&pool, "running", "running", None).await;
+        artifact(&pool, "running", "apk", "available").await;
+        assert_eq!(announced(&pool).await, ["apk", "ipa"]);
+        crate::builds::transition_build(
+            &pool,
+            "running",
+            oore_contract::BuildStatus::Succeeded,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(announced(&pool).await, ["apk", "ipa", "running"]);
+    }
+
+    #[tokio::test]
+    async fn a_backlog_is_announced_oldest_first_in_batches() {
+        let pool = announce_pool().await;
+        let now = now_unix();
+        for number in 1..=52 {
+            let id = format!("b{number:02}");
+            build(&pool, &id, "succeeded", Some(now - number)).await;
+            artifact(&pool, &id, "apk", "available").await;
+        }
+        let ids = |from: i64| -> Vec<String> { (from..=52).map(|n| format!("b{n:02}")).collect() };
+        assert_eq!(announced(&pool).await, ids(3));
+        assert_eq!(announced(&pool).await, ids(1));
     }
 }
