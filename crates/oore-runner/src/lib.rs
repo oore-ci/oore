@@ -1925,7 +1925,7 @@ impl Drop for IosSigningCleanup {
 /// in this runner or another runner process of the account, take turns
 /// through this lock from keychain setup to cleanup.
 struct IosSigningLock {
-    _file: fs::File,
+    file: fs::File,
 }
 
 impl IosSigningLock {
@@ -1942,7 +1942,17 @@ impl IosSigningLock {
             .with_context(|| format!("failed to open iOS signing lock {}", path.display()))?;
         file.lock()
             .with_context(|| format!("failed to lock {}", path.display()))?;
-        Ok(Self { _file: file })
+        Ok(Self { file })
+    }
+}
+
+impl Drop for IosSigningLock {
+    /// Closing the file is not enough: a process that another thread is just
+    /// starting holds a copy of it for a moment, and the lock with it.
+    fn drop(&mut self) {
+        if let Err(error) = self.file.unlock() {
+            eprintln!("Warning: failed to release the iOS signing lock: {error}");
+        }
     }
 }
 
@@ -4398,8 +4408,7 @@ fn read_fvmrc_version(workspace: &Path) -> anyhow::Result<Option<String>> {
     if !fvmrc_path.exists() {
         return Ok(None);
     }
-    let raw = fs::read_to_string(&fvmrc_path)
-        .map_err(|e| anyhow::anyhow!("failed to read {}: {e}", fvmrc_path.display()))?;
+    let raw = publish::read_workspace_text(workspace, &fvmrc_path)?;
     let trimmed = raw.trim();
     anyhow::ensure!(!trimmed.is_empty(), "{} is empty", fvmrc_path.display());
 
@@ -4808,18 +4817,30 @@ if ! git submodule update --init --recursive; then
 fi
 "#;
     let (preview_prefix, fetch_script, checkout_script, extra_env) = if let Some(sha) = commit_sha {
+        anyhow::ensure!(
+            matches!(sha.len(), 40 | 64) && sha.bytes().all(|byte| byte.is_ascii_hexdigit()),
+            "Build commit is not a full commit SHA (40 or 64 hexadecimal characters) — cannot checkout source"
+        );
+        let sha = sha.to_ascii_lowercase();
         (
             format!("git fetch --depth 1 <repo> {sha} && git checkout FETCH_HEAD"),
-            "git init\ngit fetch --depth 1 \"$OORE_REPO\" \"$OORE_SHA\"\n",
-            "git checkout FETCH_HEAD\n",
+            "git init\ngit fetch --depth 1 -- \"$OORE_REPO\" \"$OORE_SHA\"\n",
+            // Also after a fetch through the source cache. FETCH_HEAD, not
+            // HEAD: an annotated tag's SHA is not its commit's.
+            r#"if [ "$(git rev-parse --verify FETCH_HEAD)" != "$OORE_SHA" ]; then
+  echo "[oore-checkout] the repository returned a different commit than $OORE_SHA" >&2
+  exit 93
+fi
+git checkout FETCH_HEAD
+"#,
             ("OORE_SHA", sha),
         )
     } else if let Some(branch) = branch {
         (
             format!("git clone --depth 1 --branch {branch} <repo> ."),
-            "git clone --depth 1 --branch \"$OORE_BRANCH\" \"$OORE_REPO\" .\n",
+            "git clone --depth 1 --branch \"$OORE_BRANCH\" -- \"$OORE_REPO\" .\n",
             "",
-            ("OORE_BRANCH", branch),
+            ("OORE_BRANCH", branch.to_string()),
         )
     } else {
         anyhow::bail!("Build has neither commit_sha nor branch — cannot checkout source");
@@ -4830,7 +4851,7 @@ fi
         finish_script: format!("{checkout_script}{SUBMODULE_SCRIPT}"),
         env: vec![
             ("OORE_REPO".to_string(), repo_url.to_string()),
-            (extra_env.0.to_string(), extra_env.1.to_string()),
+            (extra_env.0.to_string(), extra_env.1),
         ],
     })
 }
@@ -7628,6 +7649,20 @@ async fn remove_leftover_device(workspace: &Path, step_stem: &str) {
     let _ = tokio::time::timeout(Duration::from_secs(60), command.status()).await;
 }
 
+/// The capture a device step saved. The step controls the workspace, so a
+/// link, or a path that leaves the workspace, is refused: the runner would
+/// upload one of its own files.
+fn device_capture_path(workspace: &Path, file_name: &str) -> Option<PathBuf> {
+    let path = workspace.join(devices::CAPTURES_SUBDIR).join(file_name);
+    if !fs::symlink_metadata(&path).ok()?.is_file() {
+        return None;
+    }
+    let resolved = path.canonicalize().ok()?;
+    resolved
+        .starts_with(workspace.canonicalize().ok()?)
+        .then_some(resolved)
+}
+
 /// Uploads the screenshot a failed device step saved, as a build artifact,
 /// since the build stops before the artifacts step.
 async fn upload_device_capture(
@@ -7637,10 +7672,9 @@ async fn upload_device_capture(
     step_stem: &str,
 ) {
     let file_name = format!("{step_stem}.png");
-    let path = workspace.join(devices::CAPTURES_SUBDIR).join(&file_name);
-    if !path.is_file() {
+    let Some(path) = device_capture_path(workspace, &file_name) else {
         return;
-    }
+    };
     let name = format!("device-failure-{file_name}");
     let line = match upload_artifact_file(
         rjob,
@@ -7672,17 +7706,16 @@ fn copy_declared_test_report(
             "step '{step_name}' declares reports.tests {report}, but the file was not written"
         ));
     }
-    let inside_workspace = matches!(
-        (source.canonicalize(), workspace.canonicalize()),
-        (Ok(s), Ok(w)) if s.starts_with(&w)
-    );
-    if !inside_workspace {
-        return Err(format!(
-            "step '{step_name}' declares reports.tests {report}, which resolves outside the workspace"
-        ));
-    }
+    let resolved = match (source.canonicalize(), workspace.canonicalize()) {
+        (Ok(s), Ok(w)) if s.starts_with(&w) => s,
+        _ => {
+            return Err(format!(
+                "step '{step_name}' declares reports.tests {report}, which resolves outside the workspace"
+            ));
+        }
+    };
     // The collector skips larger reports anyway; do not copy them first.
-    if fs::metadata(&source).map_or(0, |meta| meta.len()) > test_reports::MAX_REPORT_FILE_BYTES {
+    if fs::metadata(&resolved).map_or(0, |meta| meta.len()) > test_reports::MAX_REPORT_FILE_BYTES {
         return Err(format!(
             "step '{step_name}' declares reports.tests {report}, which is larger than {} MiB and is skipped",
             test_reports::MAX_REPORT_FILE_BYTES / (1024 * 1024)
@@ -7692,15 +7725,29 @@ fn copy_declared_test_report(
         .extension()
         .and_then(|ext| ext.to_str())
         .unwrap_or("json");
+    if test_reports::is_linked_dir(reports_dir) {
+        return Err(format!(
+            "could not read reports.tests {report}: the reports directory is a link"
+        ));
+    }
+    let target = reports_dir.join(format!(
+        "{}-declared.{extension}",
+        report_file_stem(step_name)
+    ));
+    // The step may have left a link at the target. Remove it and create a new
+    // file, so the copy never writes through it.
     fs::create_dir_all(reports_dir)
+        .and_then(|_| match fs::remove_file(&target) {
+            Err(error) if error.kind() != ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        })
         .and_then(|_| {
-            fs::copy(
-                &source,
-                reports_dir.join(format!(
-                    "{}-declared.{extension}",
-                    report_file_stem(step_name)
-                )),
-            )
+            let mut from = fs::File::open(&resolved)?;
+            let mut to = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&target)?;
+            std::io::copy(&mut from, &mut to)
         })
         .map(|_| ())
         .map_err(|error| format!("could not read reports.tests {report}: {error}"))
@@ -8100,6 +8147,20 @@ fn is_flutter_build_command(command: &str) -> bool {
     args.windows(2).any(|window| window == ["flutter", "build"])
 }
 
+/// `command` without the `\` that joins its last line to the next, so that a
+/// flag can follow it.
+fn without_line_continuation(command: &str) -> &str {
+    let mut body = command;
+    while let Some(rest) = body.strip_suffix('\\') {
+        let escaped = rest.len() - rest.trim_end_matches('\\').len();
+        if escaped % 2 == 1 {
+            break;
+        }
+        body = rest.trim_end();
+    }
+    body
+}
+
 /// Applies `edit` to each command of a shell text, leaving what joins them
 /// (`&&`, `;`, `|`, line ends, comments) and the blanks around them alone.
 fn edit_each_command(
@@ -8108,7 +8169,7 @@ fn edit_each_command(
 ) -> anyhow::Result<String> {
     let mut out = String::with_capacity(text.len());
     let mut finish = |out: &mut String, command: &str| -> anyhow::Result<()> {
-        let body = command.trim();
+        let body = without_line_continuation(command.trim());
         let start = command.len() - command.trim_start().len();
         out.push_str(&command[..start]);
         if !body.is_empty() {
@@ -8120,6 +8181,9 @@ fn edit_each_command(
     let mut start = 0;
     let mut quote = None;
     let mut comment = false;
+    // What closes each open `$(…)`, `<(…)` and `${…}`. They belong to the
+    // command around them, so nothing splits inside.
+    let mut open = Vec::new();
     let mut previous = '\n';
     let mut chars = text.char_indices().peekable();
     while let Some((index, c)) = chars.next() {
@@ -8136,14 +8200,22 @@ fn edit_each_command(
             chars.next();
             continue;
         }
-        if let Some(open) = quote {
-            if c == open {
+        if let Some(mark) = quote {
+            if c == mark {
                 quote = None;
             }
             continue;
         }
         match c {
-            '\'' | '"' => quote = Some(c),
+            '\'' | '"' | '`' => quote = Some(c),
+            '{' if before == '$' => open.push('}'),
+            '(' if matches!(before, '$' | '<' | '>') || open.last() == Some(&')') => {
+                open.push(')');
+            }
+            _ if open.last() == Some(&c) => {
+                open.pop();
+            }
+            _ if !open.is_empty() => {}
             '#' if before.is_whitespace() => {
                 finish(&mut out, &text[start..index])?;
                 start = index;
@@ -9357,6 +9429,8 @@ mod ios_signing_lock_tests {
         let held = super::IosSigningLock::acquire_at(&path).unwrap();
         let other = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
         std::assert_matches!(other.try_lock(), Err(std::fs::TryLockError::WouldBlock));
+        // A process that is just being started still has a copy of the file.
+        let _copy = held.file.try_clone().unwrap();
         drop(held);
         other.try_lock().unwrap();
     }
@@ -9546,13 +9620,13 @@ mod tests {
     #[test]
     fn declared_test_reports_are_copied_for_collection() {
         let workspace = TempDir::new("oore-declared-report-ws");
-        let reports = TempDir::new("oore-declared-report-out");
+        let reports = workspace.join(super::test_reports::TEST_REPORTS_SUBDIR);
         workspace.write("build/tests.json", "{}");
 
         super::copy_declared_test_report(
             workspace.path(),
             "build/tests.json",
-            reports.path(),
+            &reports,
             "Unit tests",
         )
         .unwrap();
@@ -9561,7 +9635,7 @@ mod tests {
         let error = super::copy_declared_test_report(
             workspace.path(),
             "build/missing.xml",
-            reports.path(),
+            &reports,
             "Unit tests",
         )
         .unwrap_err();
@@ -9573,13 +9647,9 @@ mod tests {
             .unwrap()
             .set_len(super::test_reports::MAX_REPORT_FILE_BYTES + 1)
             .unwrap();
-        let error = super::copy_declared_test_report(
-            workspace.path(),
-            "build/huge.json",
-            reports.path(),
-            "Huge",
-        )
-        .unwrap_err();
+        let error =
+            super::copy_declared_test_report(workspace.path(), "build/huge.json", &reports, "Huge")
+                .unwrap_err();
         assert!(
             error.contains("larger than 64 MiB and is skipped"),
             "{error}"
@@ -9590,6 +9660,177 @@ mod tests {
             super::report_file_stem("Build iOS (pro)"),
             "Build-iOS--pro-"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn declared_test_reports_never_write_through_links() {
+        use std::os::unix::fs::symlink;
+
+        let outside = TempDir::new("oore-declared-report-outside");
+        let victim = outside.write("victim.json", "original");
+        let copy = |workspace: &TempDir| {
+            super::copy_declared_test_report(
+                workspace.path(),
+                "tests.json",
+                &workspace.join(super::test_reports::TEST_REPORTS_SUBDIR),
+                "Unit",
+            )
+        };
+
+        let workspace = TempDir::new("oore-declared-report-link");
+        workspace.write("tests.json", "{}");
+        let target = workspace.join(".oore/test-reports/Unit-declared.json");
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        symlink(&victim, &target).unwrap();
+        let file_link = copy(&workspace);
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "original");
+        file_link.unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "{}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_report_directories_are_refused() {
+        use std::os::unix::fs::symlink;
+
+        for (link, to) in [(".oore/test-reports", "reports"), (".oore", "")] {
+            let outside = TempDir::new("oore-report-dir-outside");
+            let kept = outside.write("reports/kept.json", "original");
+            let workspace = TempDir::new("oore-report-dir-link");
+            workspace.write("tests.json", "{}");
+            let link = workspace.join(link);
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            symlink(outside.join(to), &link).unwrap();
+            let reports = workspace.join(super::test_reports::TEST_REPORTS_SUBDIR);
+            let result =
+                super::copy_declared_test_report(workspace.path(), "tests.json", &reports, "Unit");
+            assert!(result.is_err(), "copied through {}", link.display());
+            super::test_reports::collect_test_reports(
+                &reports,
+                &[workspace.path().to_path_buf()],
+                "Unit",
+                str::to_string,
+            );
+            assert!(kept.exists(), "removed through {}", link.display());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn device_captures_stay_in_the_workspace() {
+        use std::os::unix::fs::symlink;
+
+        let outside = TempDir::new("oore-capture-outside");
+        let secret = outside.write("ui.png", "host file");
+        let workspace = TempDir::new("oore-capture-ws");
+        let captures = workspace.join(super::devices::CAPTURES_SUBDIR);
+        workspace.write(".oore/device-captures/ok.png", "png");
+        assert!(super::device_capture_path(workspace.path(), "ok.png").is_some());
+
+        symlink(&secret, captures.join("ui.png")).unwrap();
+        assert_eq!(
+            super::device_capture_path(workspace.path(), "ui.png"),
+            None,
+            "linked file"
+        );
+        std::fs::remove_dir_all(&captures).unwrap();
+        symlink(outside.path(), &captures).unwrap();
+        assert_eq!(
+            super::device_capture_path(workspace.path(), "ui.png"),
+            None,
+            "linked directory"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fvmrc_links_out_of_the_workspace_are_refused() {
+        let outside = TempDir::new("oore-fvmrc-outside");
+        let secret = outside.write("secret", "host-secret");
+        let workspace = TempDir::new("oore-fvmrc-ws");
+        std::os::unix::fs::symlink(&secret, workspace.join(".fvmrc")).unwrap();
+        let error = super::read_fvmrc_version(workspace.path())
+            .unwrap_err()
+            .to_string();
+        assert!(!error.contains("host-secret"), "{error}");
+    }
+
+    /// Runs the runner's checkout script against a local repository.
+    #[cfg(unix)]
+    fn run_checkout_script(
+        dir: &TempDir,
+        name: &str,
+        sha: &str,
+    ) -> anyhow::Result<std::process::Output> {
+        let checkout = super::build_checkout_invocation(
+            &dir.join("origin").to_string_lossy(),
+            Some(sha),
+            None,
+        )?;
+        let workspace = dir.join(name);
+        std::fs::create_dir_all(&workspace)?;
+        Ok(std::process::Command::new("sh")
+            .args([
+                "-c",
+                &format!(
+                    "set -eu\n{}{}",
+                    checkout.fetch_script, checkout.finish_script
+                ),
+            ])
+            .envs(checkout.env)
+            .current_dir(workspace)
+            .output()?)
+    }
+
+    #[cfg(unix)]
+    fn checkout_origin(dir: &TempDir) -> String {
+        let script = "set -eu; git init -q -b main origin; cd origin; \
+            git config user.name t; git config user.email t@example.com; \
+            git config commit.gpgsign false; git config tag.gpgsign false; \
+            echo a > a; git add a; git commit -qm a; git tag -am v1 v1; git rev-parse HEAD v1";
+        let output = std::process::Command::new("sh")
+            .args(["-c", script])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checkout_commit_is_never_a_git_option() {
+        let dir = TempDir::new("oore-checkout-option");
+        checkout_origin(&dir);
+        let marker = dir.join("marker");
+        let sha = format!(
+            "--upload-pack=touch '{}'; git-upload-pack",
+            marker.display()
+        );
+        let result = run_checkout_script(&dir, "ws", &sha);
+        assert!(!marker.exists(), "the commit value ran a command");
+        assert!(result.is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checkout_takes_only_a_full_commit_sha() {
+        let dir = TempDir::new("oore-checkout-sha");
+        let shas = checkout_origin(&dir);
+        // The commit, and the annotated tag object a tag push reports.
+        for (index, sha) in shas.lines().enumerate() {
+            let output = run_checkout_script(&dir, &format!("ok{index}"), sha).unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert!(dir.join(format!("ok{index}/a")).is_file());
+        }
+        let short = &shas[..12];
+        for sha in ["main", "refs/heads/main", "", short, &format!("{short}\n")] {
+            assert!(
+                run_checkout_script(&dir, "refused", sha).is_err(),
+                "accepted {sha:?}"
+            );
+        }
     }
 
     #[test]
@@ -9800,6 +10041,44 @@ mod tests {
             format!(
                 "make icons\nflutter build ipa --release {define} --no-codesign && ./after.sh --fast"
             )
+        );
+        // Text inside an expansion belongs to the command around it.
+        for args in [
+            "--build-number=$(git rev-list --count HEAD | tail -1)",
+            "--build-number=$((BASE + (2 * 3)))",
+            "--build-name=${V:-a;b} --release",
+            "--build-name=$(echo ${V:-1.2})",
+            "--build-number=`git rev-list HEAD | wc -l`",
+            "--build-number=\"$(date +%s)\"",
+        ] {
+            assert_eq!(
+                run(&format!("flutter build apk {args} && echo done"), None),
+                format!("flutter build apk {args} {define} && echo done")
+            );
+            assert_eq!(
+                run(
+                    &format!("flutter build ipa {args}; echo done"),
+                    Some(IosExportMethod::AppStore)
+                ),
+                format!("flutter build ipa {args} {define} --no-codesign; echo done")
+            );
+        }
+        // The flag goes before a line continuation, not after it.
+        for next in [
+            "&& flutter pub get",
+            "| tee log",
+            "; echo done",
+            "",
+            "\\\n && ls",
+        ] {
+            assert_eq!(
+                run(&format!("flutter build apk --release \\\n  {next}"), None),
+                format!("flutter build apk --release {define} \\\n  {next}")
+            );
+        }
+        assert_eq!(
+            run("flutter build apk --name=a\\\\", None),
+            format!("flutter build apk --name=a\\\\ {define}")
         );
     }
 

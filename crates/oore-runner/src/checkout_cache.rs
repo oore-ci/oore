@@ -26,8 +26,9 @@ const LOCK_POLL: Duration = Duration::from_millis(100);
 /// and from there into the current directory.
 ///
 /// - The clone's settings live in its config because the `upload-pack` that
-///   serves the workspace ignores `git -c`. The version comes last, so a clone
-///   without it was cut off while being created.
+///   serves the workspace ignores `git -c`. They are written anew each time, so
+///   nothing an earlier build put there is followed. The version comes last, so
+///   a clone without it was cut off while being created.
 /// - Lock and temporary files are leftovers of a canceled or killed build: only
 ///   one build at a time gets here.
 /// - `FETCH_HEAD` moves to the workspace: it names the repository the way a
@@ -43,8 +44,12 @@ cache=$OORE_SOURCE_CACHE
 if [ "$(git --git-dir="$cache" config --get oore.version 2>/dev/null)" != 1 ]; then
   rm -rf "$cache"
   git init --quiet --bare --template= "$cache"
-  cat >> "$cache/config" <<'EOF'
+fi
+rm -f "$cache/config"
+cat > "$cache/config" <<'EOF'
 [core]
+	repositoryformatversion = 0
+	bare = true
 	logAllRefUpdates = false
 	hooksPath = /dev/null
 [fetch]
@@ -58,12 +63,11 @@ if [ "$(git --git-dir="$cache" config --get oore.version 2>/dev/null)" != 1 ]; t
 [oore]
 	version = 1
 EOF
-fi
 find "$cache" -type f \( -name '*.lock' -o -name 'tmp_*' \) -exec rm -f {} +
 git --git-dir="$cache" fetch --no-tags --no-prune --no-recurse-submodules --depth 1 \
-  "$OORE_REPO" "+$OORE_SHA:refs/oore/$(date +%s)-$OORE_SHA"
+  -- "$OORE_REPO" "+$OORE_SHA:refs/oore/$(date +%s)-$OORE_SHA"
 git init
-git fetch --quiet --no-tags --depth 1 "$cache" "$OORE_SHA"
+git fetch --quiet --no-tags --depth 1 -- "$cache" "$OORE_SHA"
 mv -f "$cache/FETCH_HEAD" .git/FETCH_HEAD
 tidy() {
   git --git-dir="$cache" for-each-ref --sort=-refname --format='%(refname)' refs/oore/ |
@@ -374,6 +378,26 @@ mod tests {
         let second = fixture.commit("two");
         assert!(matches!(fixture.fetch("w2", &second).await, Fetch::Fetched));
         assert!(!partial.exists());
+        assert_eq!(fixture.clone_git(&["for-each-ref"]).lines().count(), 2);
+    }
+
+    #[tokio::test]
+    async fn settings_an_earlier_build_left_in_the_clone_are_dropped() {
+        let fixture = Fixture::new();
+        let first = fixture.commit("one");
+        assert!(matches!(fixture.fetch("w1", &first).await, Fetch::Fetched));
+        let elsewhere = format!("url.file:///nowhere.insteadOf={}", fixture.url);
+        let (key, value) = elsewhere.rsplit_once('=').unwrap();
+        fixture.clone_git(&["config", key, value]);
+        // An annotated tag's object works like a commit.
+        fixture.commit("two");
+        let origin = fixture.dir.join("origin");
+        git(&origin, &["tag", "-am", "v2", "v2"]);
+        let tag = git(&origin, &["rev-parse", "v2"]);
+        assert!(matches!(fixture.fetch("w2", &tag).await, Fetch::Fetched));
+        let workspace = fixture.dir.join("w2");
+        assert_eq!(git(&workspace, &["rev-parse", "FETCH_HEAD"]), tag);
+        // The clone was kept, not made again.
         assert_eq!(fixture.clone_git(&["for-each-ref"]).lines().count(), 2);
     }
 
