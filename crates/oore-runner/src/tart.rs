@@ -2309,6 +2309,50 @@ mod tests {
         );
     }
 
+    /// What `tart` does when a good build from the plain or the warm image ends.
+    async fn end_of_good_build(from_warm_image: bool) -> Vec<String> {
+        let dir = TempDir::new("oore-tart-end");
+        let log = shell_quote(dir.join("calls.log").to_str().unwrap());
+        let tart = dir.write_exec(
+            "tart",
+            &format!(
+                "#!/bin/sh\ncase \"$1 $*\" in exec*ditto-or-copy*) echo save;; exec*) echo exec;; *) echo \"$1\";; esac >> {log}\n"
+            ),
+        );
+        let mut vm = test_vm(tart, from_warm_image);
+        if !from_warm_image {
+            vm.derived_data_sync = Some(("/ditto-or-copy".to_string(), "/local".to_string()));
+        }
+        let config = crate::test_support::runner_config(&crate::test_support::unreachable_url());
+        let client = crate::runner_http_client().unwrap();
+        let rjob = crate::RunnerJob::new(&client, &config.daemon_url, &config, "b1", "");
+        let build_vm = crate::BuildVm {
+            vm,
+            warm: Some(crate::WarmImage {
+                lock_dir: dir.path().to_path_buf(),
+                name: "oore-flutter-warm-x".to_string(),
+                created: 1,
+            }),
+            _slot: try_acquire_slot(dir.path(), 1).unwrap().unwrap(),
+        };
+        let mut log_seq = crate::BuildLogCursor::default();
+        crate::shutdown_build_vm(build_vm, true, true, rjob, &mut log_seq).await;
+        assert_eq!(
+            read_warm_created(dir.path(), "oore-flutter-warm-x"),
+            Some(1)
+        );
+        fake_tart_calls(&dir)
+    }
+
+    #[tokio::test]
+    async fn a_build_from_the_plain_image_saves_its_caches_before_its_vm_is_kept() {
+        let kept = ["exec", "exec", "stop", "list", "rename"];
+        assert_eq!(end_of_good_build(true).await, kept);
+        let saved = end_of_good_build(false).await;
+        assert_eq!(saved[0], "save");
+        assert_eq!(saved[1..], kept);
+    }
+
     #[tokio::test]
     async fn prunes_built_images_unused_for_the_max_age() {
         let dir = TempDir::new("oore-tart-prune");

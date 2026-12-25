@@ -6,7 +6,7 @@ pub mod webhooks;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
-/// One connection-pooled client for GitHub and GitLab API and smart-HTTP traffic.
+/// One connection-pooled client for GitHub and GitLab API traffic.
 /// Notification delivery deliberately uses its own per-destination clients so
 /// its DNS validation remains part of the SSRF boundary.
 static SCM_HTTP_CLIENT: LazyLock<Result<reqwest::Client, String>> = LazyLock::new(|| {
@@ -22,6 +22,27 @@ pub(crate) fn scm_http_client() -> Result<&'static reqwest::Client, &'static str
         Ok(client) => Ok(client),
         Err(error) => Err(error.as_str()),
     }
+}
+
+/// How long GitLab may be silent during a Git transfer. Git reports progress
+/// or sends a keepalive every five seconds while the server packs, so this only
+/// ends a transfer that is stuck.
+const SCM_TRANSFER_SILENCE: Duration = Duration::from_secs(120);
+
+/// For Git transfers, which take as long as the repository is big. The API
+/// client's limit includes the body, so it would cut them. Callers set the
+/// longest time for the whole transfer on the request.
+static SCM_TRANSFER_CLIENT: LazyLock<Result<reqwest::Client, String>> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(SCM_TRANSFER_SILENCE)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|error| error.to_string())
+});
+
+pub(crate) fn scm_transfer_client() -> Result<&'static reqwest::Client, &'static str> {
+    SCM_TRANSFER_CLIENT.as_ref().map_err(String::as_str)
 }
 
 const FAVICON_DATA_URI: &str = "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyMTQgMjE0IiByb2xlPSJpbWciIGFyaWEtbGFiZWxsZWRieT0idGl0bGUgZGVzY3JpcHRpb24iPgogIDx0aXRsZSBpZD0idGl0bGUiPk9vcmU8L3RpdGxlPgogIDxkZXNjIGlkPSJkZXNjcmlwdGlvbiI+VHdvIGNpcmNsZXM6IGFuIG9wZW4gcmluZyBmb3IgdGhlIHNvdXJjZSBhbmQgYSBzb2xpZCBkaXNjIGZvciB0aGUgYnVpbGQuPC9kZXNjPgogIDxzdHlsZT5jaXJjbGV7Y29sb3I6IzE3MTcxN31AbWVkaWEgKHByZWZlcnMtY29sb3Itc2NoZW1lOmRhcmspe2NpcmNsZXtjb2xvcjojZjJmMmYyfX08L3N0eWxlPgogIDxjaXJjbGUgY3g9IjUwIiBjeT0iMTA3IiByPSIzOCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSJjdXJyZW50Q29sb3IiIHN0cm9rZS13aWR0aD0iMjQiIC8+PGNpcmNsZSBjeD0iMTY0IiBjeT0iMTA3IiByPSI1MCIgZmlsbD0iY3VycmVudENvbG9yIiAvPgo8L3N2Zz4K";
