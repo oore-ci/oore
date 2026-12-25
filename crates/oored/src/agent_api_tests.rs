@@ -713,3 +713,112 @@ async fn an_empty_description_or_branch_clears_it() {
     let cleared = patch(serde_json::json!({ "description": "", "default_branch": "" })).await;
     assert!(cleared["description"].is_null() && cleared["default_branch"].is_null());
 }
+
+#[tokio::test]
+async fn a_page_from_another_site_cannot_sign_in_locally() {
+    let daemon = daemon().await;
+    let login = async |origin: Option<String>| {
+        let mut request = reqwest::Client::new()
+            .post(format!("{}/v1/auth/local/login", daemon.base))
+            .json(&serde_json::json!({ "email": "owner@example.com" }));
+        if let Some(origin) = origin {
+            let host = origin.trim_start_matches("http://").to_string();
+            request = request.header("origin", origin).header("host", host);
+        }
+        request.send().await.unwrap().status().as_u16()
+    };
+    assert_eq!(login(None).await, 200);
+    assert_eq!(login(Some(daemon.base.clone())).await, 200);
+    assert_eq!(login(Some("http://evil.example:8787".into())).await, 403);
+}
+
+#[tokio::test]
+async fn a_token_for_one_app_cannot_delete_another_apps_pipeline() {
+    let daemon = daemon().await;
+    let client = reqwest::Client::new();
+    let created: Value = client
+        .post(format!("{}/v1/api-tokens", daemon.base))
+        .bearer_auth(&daemon.owner)
+        .json(&serde_json::json!({
+            "name": "kite", "role": "admin", "abilities": ["read", "build", "manage"], "project_ids": ["p1"],
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let token = created["token"].as_str().expect("a token").to_string();
+    let delete = async |pipeline: &str| {
+        client
+            .delete(format!("{}/v1/pipelines/{pipeline}", daemon.base))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16()
+    };
+    assert_eq!(delete("pl3").await, 404);
+    assert_eq!(delete("missing").await, 404);
+}
+
+#[tokio::test]
+async fn a_rerun_of_a_held_build_is_held_again() {
+    let daemon = daemon().await;
+    for statement in [
+        "INSERT INTO integrations (id, provider, host_url, auth_mode, created_by, created_at, updated_at) \
+         VALUES ('i1', 'github', 'https://github.com', 'github_app', 'owner', 0, 0)",
+        "INSERT INTO integration_installations (id, integration_id, external_id, account_name, created_at, updated_at) \
+         VALUES ('inst1', 'i1', '99', 'acme', 0, 0)",
+        "INSERT INTO integration_repositories (id, installation_id, external_id, full_name, created_at, updated_at) \
+         VALUES ('r1', 'inst1', '7', 'acme/app', 0, 0)",
+        "UPDATE projects SET repository_id = 'r1' WHERE id = 'p1'",
+        // Its workflow asked for approval, and it was canceled while waiting.
+        "UPDATE builds SET config_snapshot = '{\"repository_id\":\"r1\"}', status = 'canceled', \
+           approval_requested_at = 1 WHERE id = 'b1'",
+    ] {
+        sqlx::query(statement).execute(&daemon.pool).await.unwrap();
+    }
+    let client = reqwest::Client::new();
+    let rerun = client
+        .post(format!("{}/v1/builds/b1/rerun", daemon.base))
+        .bearer_auth(&daemon.owner)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rerun.status(), 201);
+    let held: Option<String> =
+        sqlx::query_scalar("SELECT approval_state FROM builds WHERE id NOT IN ('b1', 'b2')")
+            .fetch_one(&daemon.pool)
+            .await
+            .unwrap();
+    assert_eq!(held.as_deref(), Some("pending"));
+}
+
+#[tokio::test]
+async fn a_build_starts_only_from_a_full_commit() {
+    let daemon = daemon().await;
+    for statement in [
+        "INSERT INTO integrations (id, provider, host_url, auth_mode, created_by, created_at, updated_at) \
+         VALUES ('i1', 'github', 'https://github.com', 'github_app', 'owner', 0, 0)",
+        "INSERT INTO integration_installations (id, integration_id, external_id, account_name, created_at, updated_at) \
+         VALUES ('inst1', 'i1', '99', 'acme', 0, 0)",
+        "INSERT INTO integration_repositories (id, installation_id, external_id, full_name, created_at, updated_at) \
+         VALUES ('r1', 'inst1', '7', 'acme/app', 0, 0)",
+        "UPDATE projects SET repository_id = 'r1' WHERE id = 'p1'",
+    ] {
+        sqlx::query(statement).execute(&daemon.pool).await.unwrap();
+    }
+    let client = reqwest::Client::new();
+    for commit in ["main", "--upload-pack=x", "abc1234"] {
+        let started = client
+            .post(format!("{}/v1/projects/p1/builds", daemon.base))
+            .bearer_auth(&daemon.owner)
+            .json(&serde_json::json!({ "pipeline_id": "pl1", "commit_sha": commit }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(started.status(), 400, "{commit}");
+    }
+}
