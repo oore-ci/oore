@@ -789,7 +789,11 @@ struct GitHubRepositoryOwner {
     avatar_url: Option<String>,
 }
 
-fn generate_github_jwt(app_id: &str, private_key_pem: &str) -> Result<String, ApiFailure> {
+fn generate_github_jwt(
+    app_id: &str,
+    private_key_pem: &str,
+    now: i64,
+) -> Result<String, ApiFailure> {
     use jsonwebtoken::{Algorithm, EncodingKey, Header};
 
     #[derive(Serialize)]
@@ -799,7 +803,6 @@ fn generate_github_jwt(app_id: &str, private_key_pem: &str) -> Result<String, Ap
         iss: String,
     }
 
-    let now = now_unix();
     let claims = Claims {
         iat: now - 60,
         // GitHub allows ten minutes; one is left for a clock that runs ahead.
@@ -829,6 +832,12 @@ pub(crate) fn api_base_url() -> Cow<'static, str> {
 /// so that a slow run of calls does not outlive its token.
 const TOKEN_REFRESH_MARGIN_SECS: i64 = 10 * 60;
 
+/// A clock that differs by less from GitHub's is close enough.
+const CLOCK_SLACK_SECS: i64 = 30;
+
+/// The error code when GitHub limits the requests for tokens.
+const RATE_LIMITED_CODE: &str = "github_rate_limited";
+
 /// The body tokens are requested with. Empty asks for every repository and
 /// permission of the installation. It is part of the cache key, so a narrower
 /// token would never be mixed up with these.
@@ -846,6 +855,7 @@ struct TokenSlot {
 #[derive(Clone)]
 struct MintedToken {
     secret: String,
+    /// By this machine's clock.
     expires_at: i64,
 }
 
@@ -905,24 +915,52 @@ async fn mint_installation_token(
         expires_at: Option<String>,
     }
 
-    let jwt = generate_github_jwt(app_id, private_key)?;
-    let response = github_request(
-        client.post(format!(
-            "{}/app/installations/{installation_id}/access_tokens",
-            api_base_url()
-        )),
-        Some(&format!("Bearer {jwt}")),
-    )
-    .body(WHOLE_INSTALLATION)
-    .send()
-    .await
-    .map_err(log_bad_gateway(
-        "github_api_error",
-        "Failed to authenticate with GitHub",
-    ))?;
-    if !response.status().is_success() {
-        return Err(bad_gateway(
+    let request = async |now: i64| {
+        let jwt = generate_github_jwt(app_id, private_key, now)?;
+        github_request(
+            client.post(format!(
+                "{}/app/installations/{installation_id}/access_tokens",
+                api_base_url()
+            )),
+            Some(&format!("Bearer {jwt}")),
+        )
+        .body(WHOLE_INSTALLATION)
+        .send()
+        .await
+        .map_err(log_bad_gateway(
             "github_api_error",
+            "Failed to authenticate with GitHub",
+        ))
+    };
+    let mut response = request(now_unix()).await?;
+    // How far GitHub's clock is ahead of this machine's.
+    let clock_offset = response
+        .headers()
+        .get("date")
+        .and_then(|date| chrono::DateTime::parse_from_rfc2822(date.to_str().ok()?).ok())
+        .map_or(0, |date| date.timestamp() - now_unix());
+    // GitHub takes the request for a token only for a few minutes around the
+    // time it was signed.
+    if response.status() == StatusCode::UNAUTHORIZED && clock_offset.abs() >= CLOCK_SLACK_SECS {
+        warn!(
+            clock_offset,
+            "this machine's clock differs from GitHub's; using GitHub's time"
+        );
+        response = request(now_unix() + clock_offset).await?;
+    }
+    if !response.status().is_success() {
+        let (response, turned_down) = turned_token_down(response).await;
+        let limited = match response.status() {
+            StatusCode::TOO_MANY_REQUESTS => true,
+            StatusCode::FORBIDDEN => !turned_down,
+            _ => false,
+        };
+        return Err(bad_gateway(
+            if limited {
+                RATE_LIMITED_CODE
+            } else {
+                "github_api_error"
+            },
             format!("GitHub returned {} for access token", response.status()),
         ));
     }
@@ -940,7 +978,7 @@ async fn mint_installation_token(
         expires_at: response
             .expires_at
             .and_then(|at| chrono::DateTime::parse_from_rfc3339(&at).ok())
-            .map_or(0, |at| at.timestamp()),
+            .map_or(0, |at| at.timestamp() - clock_offset),
     })
 }
 
@@ -1061,8 +1099,13 @@ pub(crate) async fn send_as_installation(
         };
         let (response, turned_down) = turned_token_down(response).await;
         if turned_down {
-            forget_token(integration_id, installation_id, &token).await;
-            if reused && !retried {
+            let retry = reused && !retried;
+            // A new token without a permission is as good as the next one,
+            // and other calls may do with it.
+            if retry || response.status() == StatusCode::UNAUTHORIZED {
+                forget_token(integration_id, installation_id, &token).await;
+            }
+            if retry {
                 retried = true;
                 continue;
             }
@@ -1114,15 +1157,21 @@ where
             installation_id,
         )
         .await
-        .map_err(|(_, Json(error))| anyhow::anyhow!(error.error))?;
+        .map_err(|(_, Json(error))| {
+            if error.code == RATE_LIMITED_CODE {
+                crate::commit_checks::RateLimited { wait_secs: None }.into()
+            } else {
+                anyhow::anyhow!(error.error)
+            }
+        })?;
         let error = match work(token.clone()).await {
             Ok(done) => return Ok(done),
             Err(error) => error.downcast::<TokenTurnedDown>()?,
         };
-        forget_token(integration_id, installation_id, &token).await;
         if !reused || retried {
             return Err(error.0);
         }
+        forget_token(integration_id, installation_id, &token).await;
         retried = true;
     }
 }
@@ -1750,7 +1799,7 @@ pub(crate) async fn perform_sync(
 
     let private_key = crypto::decrypt(&encrypted_key, encryption_key)
         .map_err(|e| format!("Failed to decrypt credentials: {e}"))?;
-    let jwt = generate_github_jwt(&app_id, &private_key)
+    let jwt = generate_github_jwt(&app_id, &private_key, now_unix())
         .map_err(|(_, e)| format!("JWT generation failed: {}", e.0.error))?;
     let client =
         super::scm_http_client().map_err(|e| format!("failed to build HTTP client: {e}"))?;
@@ -2007,8 +2056,25 @@ Ca9NLm1llkTwYvKN5lGqSCKyAqDEZ029jVqLK/OKhcKFlj0f3lhSEg==
         pub(crate) minted: AtomicUsize,
         mint_status: AtomicU16,
         token_lifetime_secs: AtomicI64,
+        /// How far its clock is ahead.
+        clock_offset: AtomicI64,
         calls: Mutex<Vec<String>>,
         answer: Answer,
+    }
+
+    /// GitHub's rule for the times in a request for a token.
+    fn signed_in_time(jwt: &str, now: i64) -> bool {
+        use base64::Engine;
+        let claims = jwt.split('.').nth(1).unwrap();
+        let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(claims)
+            .unwrap();
+        let claims: serde_json::Value = serde_json::from_slice(&claims).unwrap();
+        let (iat, exp) = (
+            claims["iat"].as_i64().unwrap(),
+            claims["exp"].as_i64().unwrap(),
+        );
+        iat <= now && exp > now && exp <= now + 600
     }
 
     impl FakeGitHub {
@@ -2017,6 +2083,7 @@ Ca9NLm1llkTwYvKN5lGqSCKyAqDEZ029jVqLK/OKhcKFlj0f3lhSEg==
                 minted: AtomicUsize::new(0),
                 mint_status: AtomicU16::new(201),
                 token_lifetime_secs: AtomicI64::new(3600),
+                clock_offset: AtomicI64::new(0),
                 calls: Mutex::default(),
                 answer,
             });
@@ -2036,14 +2103,23 @@ Ca9NLm1llkTwYvKN5lGqSCKyAqDEZ029jVqLK/OKhcKFlj0f3lhSEg==
             uri: axum::http::Uri,
         ) -> Response {
             let path = uri.path_and_query().unwrap().as_str();
+            let now = now_unix() + github.clock_offset.load(Ordering::SeqCst);
+            let date = chrono::DateTime::from_timestamp(now, 0).unwrap();
+            let date = date.format("%a, %d %b %Y %H:%M:%S GMT").to_string();
             let (status, body) = if path.ends_with("/access_tokens") {
                 // Long enough for callers to pile up behind this request.
                 tokio::time::sleep(Duration::from_millis(30)).await;
                 let minted = github.minted.fetch_add(1, Ordering::SeqCst) + 1;
                 let lifetime = github.token_lifetime_secs.load(Ordering::SeqCst);
-                let expires_at = chrono::DateTime::from_timestamp(now_unix() + lifetime, 0);
+                let expires_at = chrono::DateTime::from_timestamp(now + lifetime, 0);
+                let jwt = headers["authorization"].to_str().unwrap();
+                let signed_in_time = signed_in_time(jwt.trim_start_matches("Bearer "), now);
                 (
-                    github.mint_status.load(Ordering::SeqCst),
+                    if signed_in_time {
+                        github.mint_status.load(Ordering::SeqCst)
+                    } else {
+                        401
+                    },
                     serde_json::json!({
                         "token": format!("t{minted}"),
                         "expires_at": expires_at.unwrap().to_rfc3339(),
@@ -2055,7 +2131,12 @@ Ca9NLm1llkTwYvKN5lGqSCKyAqDEZ029jVqLK/OKhcKFlj0f3lhSEg==
                 let token = headers["authorization"].to_str().unwrap();
                 (github.answer)(path, token.rsplit(' ').next().unwrap())
             };
-            (StatusCode::from_u16(status).unwrap(), body).into_response()
+            (
+                StatusCode::from_u16(status).unwrap(),
+                [("date", date)],
+                body,
+            )
+                .into_response()
         }
 
         pub(crate) fn minted(&self) -> usize {
@@ -2284,5 +2365,97 @@ Ca9NLm1llkTwYvKN5lGqSCKyAqDEZ029jVqLK/OKhcKFlj0f3lhSEg==
                 .is_some()
         );
         assert_eq!((github.take_calls().len(), github.minted()), (1, 3));
+    }
+
+    #[tokio::test]
+    async fn a_clock_that_is_off_neither_stops_tokens_nor_keeps_them_too_long() {
+        let github = FakeGitHub::start(|_, _| (200, COMMIT.into())).await;
+        for offset in [-7200, -300, 300, 7200] {
+            let (pool, id) = github_pool().await;
+            github.clock_offset.store(offset, Ordering::SeqCst);
+            let first = token(&pool, &id, "9").await.unwrap();
+            assert_eq!(token(&pool, &id, "9").await.unwrap(), first, "{offset}");
+            let kept = match &*token_slot(&id, "9").lock().await {
+                Some(TokenSlot {
+                    answer: Ok(kept), ..
+                }) => kept.expires_at - now_unix(),
+                _ => panic!("no token kept"),
+            };
+            assert!((3590..=3610).contains(&kept), "{offset}: {kept}");
+        }
+    }
+
+    #[tokio::test]
+    async fn two_integrations_never_share_a_token() {
+        let github = FakeGitHub::start(|_, _| (200, COMMIT.into())).await;
+        let (a, b) = (github_pool().await, github_pool().await);
+        assert_eq!(token(&a.0, &a.1, "9").await.unwrap(), "t1");
+        assert_eq!(token(&b.0, &b.1, "9").await.unwrap(), "t2");
+        forget_installation_tokens(&a.1);
+        assert_eq!(token(&b.0, &b.1, "9").await.unwrap(), "t2");
+        assert_eq!(token(&a.0, &a.1, "9").await.unwrap(), "t3");
+        assert_eq!(github.minted(), 3);
+    }
+
+    #[tokio::test]
+    async fn many_callers_with_a_dead_token_make_one_new_one() {
+        // Revoked (401), and then without a permission (403).
+        for status in [401, 403] {
+            let github = FakeGitHub::start(match status {
+                401 => |_, token| match token {
+                    "t1" => (401, String::new()),
+                    _ => (200, COMMIT.into()),
+                },
+                _ => |_, _| (403, "{}".into()),
+            })
+            .await;
+            let (pool, id) = github_pool().await;
+            token(&pool, &id, "9").await.unwrap();
+            let heads = futures_util::future::join_all((0..40).map(|_| head(&pool, &id))).await;
+            assert!(heads.iter().all(|head| head.is_ok() == (status == 401)));
+            assert!(github.take_calls().len() <= 80);
+            let minted = github.minted();
+            assert!(minted == 2 || status == 403, "{minted}");
+            // The new token stays for the calls it is good for.
+            let kept = token(&pool, &id, "9").await.unwrap();
+            assert_eq!(kept, format!("t{minted}"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_suspended_installation_works_again_once_it_is_back() {
+        let github = FakeGitHub::start(|_, token| match token {
+            "t1" => (
+                403,
+                r#"{"message":"This installation has been suspended"}"#.into(),
+            ),
+            _ => (200, COMMIT.into()),
+        })
+        .await;
+        let (pool, id) = github_pool().await;
+        token(&pool, &id, "9").await.unwrap();
+        github.mint_status.store(403, Ordering::SeqCst);
+        for _ in 0..2 {
+            let error = head(&pool, &id).await.unwrap_err();
+            assert!(error.contains("403"), "{error}");
+        }
+        // The dead token was tried once only.
+        assert_eq!(github.take_calls().len(), 1);
+        github.mint_status.store(201, Ordering::SeqCst);
+        assert_eq!(head(&pool, &id).await.unwrap(), "abc");
+    }
+
+    #[tokio::test]
+    async fn a_limit_on_token_requests_is_not_a_failed_report() {
+        let github = FakeGitHub::start(|_, _| (200, COMMIT.into())).await;
+        let (pool, id) = github_pool().await;
+        for (status, limited) in [(429, true), (500, false), (401, false)] {
+            github.mint_status.store(status, Ordering::SeqCst);
+            let error = with_installation_token(&pool, &KEY, &id, "9", async |_| Ok(()))
+                .await
+                .unwrap_err();
+            let is_limit = error.is::<crate::commit_checks::RateLimited>();
+            assert_eq!(is_limit, limited, "{status}");
+        }
     }
 }
