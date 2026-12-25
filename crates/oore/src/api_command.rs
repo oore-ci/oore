@@ -420,15 +420,16 @@ pub(crate) async fn handle_api(args: ApiArgs) -> anyhow::Result<()> {
                 break;
             }
         }
-        return print_json(&merged.unwrap_or(serde_json::Value::Null));
+        let merged = merged.unwrap_or(serde_json::Value::Null);
+        return match &args.output {
+            Some(output) => save(output, &serde_json::to_vec_pretty(&merged)?),
+            None => print_json(&merged),
+        };
     }
 
     let Answer { is_json, bytes } = call(&api, &method, &path, &query, body.as_deref()).await?;
     if let Some(output) = &args.output {
-        std::fs::write(output, &bytes)
-            .with_context(|| format!("failed to write {}", output.display()))?;
-        eprintln!("Saved {} ({} bytes)", output.display(), bytes.len());
-        return Ok(());
+        return save(output, &bytes);
     }
     if bytes.is_empty() {
         return Ok(());
@@ -442,6 +443,13 @@ pub(crate) async fn handle_api(args: ApiArgs) -> anyhow::Result<()> {
     if !bytes.ends_with(b"\n") {
         writeln!(stdout)?;
     }
+    Ok(())
+}
+
+fn save(output: &std::path::Path, bytes: &[u8]) -> anyhow::Result<()> {
+    std::fs::write(output, bytes)
+        .with_context(|| format!("failed to write {}", output.display()))?;
+    eprintln!("Saved {} ({} bytes)", output.display(), bytes.len());
     Ok(())
 }
 

@@ -111,11 +111,40 @@ pub fn import_form_settings(yaml: &str, context: ImportContext<'_>) -> Result<Fo
 
     let plan = config.plan(None, None)?;
     let mut notes = Vec::new();
+    if !plan.signing.is_empty() {
+        unsupported.push(
+            "signing: the form cannot name signing identities; the pipeline's signing settings decide"
+                .to_string(),
+        );
+    }
+    if !plan.size_budgets.is_empty() {
+        unsupported.push("budgets: the form has no size limits per target".to_string());
+    }
+    if plan.release_notes.is_some() {
+        unsupported.push("release_notes: the form cannot say where release notes live".to_string());
+    }
+    if plan.publish.app_store.is_some() {
+        unsupported.push(
+            "publish.app_store: set the App Store Connect upload up in the pipeline's Publish settings"
+                .to_string(),
+        );
+    }
+    if !plan.publish.environments.is_empty() {
+        unsupported.push(
+            "publish.environment: the form cannot upload to an environment of the app".to_string(),
+        );
+    }
     let play_upload = context.google_play.filter(|play| play.enabled);
     let app_store = context.app_store.filter(|store| store.enabled);
 
     // Steps around the builds.
     for step in &plan.steps {
+        if step.device.is_some() {
+            unsupported.push(format!(
+                "steps: '{}' runs on a simulator or emulator (device), which the form cannot hold",
+                step.name
+            ));
+        }
         if step.test_report.is_some() {
             unsupported.push(format!(
                 "steps: '{}' reports test results (reports.tests), which the form cannot hold",
@@ -258,6 +287,9 @@ pub fn import_form_settings(yaml: &str, context: ImportContext<'_>) -> Result<Fo
         match (play_upload, expected_play(play_upload, &plan.platforms)) {
             (None, _) => unsupported.push(
                 "publish.play: turn on Google Play upload in the pipeline's Publish settings; the form cannot".to_string(),
+            ),
+            (Some(settings), _) if !same_play_upload(&spec, settings) => unsupported.push(
+                "publish.play: the file's service_account or preflight differs from the pipeline's Google Play settings; change them in the Publish settings".to_string(),
             ),
             (Some(_), Some(expected)) if !same_play(&spec, &expected) => unsupported.push(format!(
                 "publish.play: the pipeline's Google Play settings upload to {}; change the track, rollout or draft in the Publish settings",
@@ -591,6 +623,16 @@ fn same_play(file: &PlayPublishSpec, settings: &PlayPublishSpec) -> bool {
         && file.draft.is_none_or(|draft| Some(draft) == settings.draft)
 }
 
+/// The parts of `publish.play` the export leaves out.
+fn same_play_upload(file: &PlayPublishSpec, settings: &GooglePlayPublishConfig) -> bool {
+    file.service_account
+        .as_deref()
+        .is_none_or(|name| name == settings.service_account_secret.trim())
+        && file
+            .preflight
+            .is_none_or(|preflight| preflight == settings.preflight)
+}
+
 fn describe_play(spec: &PlayPublishSpec) -> String {
     let rollout = spec.rollout.unwrap_or(1.0);
     let mut text = format!("the {} track", spec.track);
@@ -853,6 +895,14 @@ mod tests {
             (
                 format!("{TARGET}  - name: Script\n    run: |\n      echo one\n      echo two\n"),
                 "runs several lines",
+            ),
+            (
+                format!("{TARGET}signing:\n  android: upload-key\n"),
+                "signing: the form",
+            ),
+            (
+                format!("{TARGET}release_notes:\n  changelog: CHANGELOG.md\n"),
+                "release_notes: the form",
             ),
             (
                 "version: 2\ntargets:\n  android:\n    build: flutter build apk --release\n".to_string(),

@@ -778,7 +778,13 @@ pub async fn get_build_logs(
         let in_scope: Vec<StepLogRow> = rows
             .into_iter()
             .filter(|row| row.sequence > after_seq)
-            .filter(|row| step.is_none_or(|step| row.step.as_deref() == Some(step)))
+            .filter(|row| {
+                step.is_none_or(|step| {
+                    row.step
+                        .as_deref()
+                        .is_some_and(|name| name.eq_ignore_ascii_case(step.trim()))
+                })
+            })
             .collect();
         let matching = filter_with_context(in_scope, search.as_deref(), context);
         let total = matching.len() as i64;

@@ -104,6 +104,9 @@ pub(crate) fn normalize_config(
         }
         if group.chars().count() > MAX_GROUP_NAME_LEN {
             errors.push(format!("TestFlight group '{group}' is too long"));
+        } else if group.eq_ignore_ascii_case("app_store") {
+            // The release track of App Store uploads.
+            errors.push("A TestFlight group cannot be named app_store".to_string());
         } else if !groups.iter().any(|existing| existing == group) {
             groups.push(group.to_string());
         }

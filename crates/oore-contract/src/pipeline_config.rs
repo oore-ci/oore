@@ -2496,14 +2496,17 @@ impl ConfigV2 {
         if let Err(error) = normalize_runner_labels(&self.runs_on) {
             errors.push(format!("runs_on {error}"));
         } else {
-            let platforms = self
-                .targets
-                .iter()
-                .map(|(platform, _)| platform.clone())
-                .collect::<Vec<_>>();
-            if let Some(conflict) =
+            let conflict = |targets: &OrderedMap<BuildPlatform, TargetSpec>| {
+                let platforms: Vec<_> = targets.iter().map(|(key, _)| key.clone()).collect();
                 crate::runs_on_host_conflict(&self.runs_on, &platforms, self.isolation)
-            {
+            };
+            let in_a_workflow = || {
+                self.workflows.iter().find_map(|(name, workflow)| {
+                    let conflict = conflict(&workflow.targets.as_ref()?.0)?;
+                    Some(format!("{conflict} (workflow {name})"))
+                })
+            };
+            if let Some(conflict) = conflict(&self.targets).or_else(in_a_workflow) {
                 errors.push(format!("runs_on {conflict}"));
             }
         }
@@ -2774,6 +2777,10 @@ impl ConfigV2 {
                 publish.play = Some(PlannedPublish {
                     spec: PlayPublishSpec {
                         track: track.unwrap_or_else(|_| play.track.trim().to_string()),
+                        service_account: play
+                            .service_account
+                            .as_deref()
+                            .map(|name| name.trim().to_string()),
                         ..play.clone()
                     },
                     source: format!("{path}.play"),
@@ -2818,6 +2825,11 @@ impl ConfigV2 {
                         Ok(group) if group.contains(',') => {
                             error.get_or_insert(format!(
                                 "{path}.app_store.groups[{index}] '{group}' must be one group name, without commas"
+                            ));
+                        }
+                        Ok(group) if group.eq_ignore_ascii_case("app_store") => {
+                            error.get_or_insert(format!(
+                                "{path}.app_store.groups[{index}] cannot be named app_store"
                             ));
                         }
                         Ok(group) if group.chars().count() > MAX_TESTFLIGHT_GROUP_LENGTH => {

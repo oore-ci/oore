@@ -326,6 +326,11 @@ pub async fn invite_user(
         ));
     }
 
+    // Only the owner can invite admins, as with promoting a user to admin
+    if role == "admin" {
+        auth.require_owner()?;
+    }
+
     let pool = &state.db;
 
     // Check for duplicate email
