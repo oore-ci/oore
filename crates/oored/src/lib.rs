@@ -47,6 +47,7 @@ pub mod observability;
 pub mod oidc;
 pub mod operator;
 pub mod personal;
+pub mod phased_release;
 pub mod pipeline_ios_signing;
 pub mod pipeline_publish;
 pub mod pipeline_schedules;
