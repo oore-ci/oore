@@ -1,7 +1,3 @@
-use crate::util::{
-    ApiFailure, ApiResult, bad_gateway, bad_request, conflict, forbidden, internal_err,
-    log_bad_gateway, log_internal_err, unauthorized,
-};
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
 use std::net::SocketAddr;
@@ -29,8 +25,9 @@ use crate::AppState;
 use crate::session::DEFAULT_SESSION_TTL;
 use crate::store::write_audit_log;
 use crate::util::{
-    api_err, extract_bearer, local_subject_for_email, map_store_error, now_unix,
-    trusted_proxy_subject_for_email,
+    ApiFailure, ApiResult, api_err, bad_gateway, bad_request, conflict, extract_bearer, forbidden,
+    internal_err, local_subject_for_email, log_bad_gateway, log_internal_err, map_store_error,
+    now_unix, trusted_proxy_subject_for_email, unauthorized,
 };
 
 /// Maximum lifetime of a pending OIDC auth request before it expires (10 minutes).
@@ -401,8 +398,6 @@ async fn auto_complete_local_setup_if_needed(
     Ok(())
 }
 
-// ── Helpers ──────────────────────────────────────────────────────
-
 /// Build the HTTP client used for OIDC discovery and token exchange.
 pub fn build_http_client() -> Result<reqwest::Client, ApiFailure> {
     reqwest::Client::builder()
@@ -451,13 +446,7 @@ async fn load_oidc_config_inner(
     state: &AppState,
     allow_setup: bool,
 ) -> Result<OidcConfig, ApiFailure> {
-    let sf = {
-        let store = state.store.lock().await;
-        store
-            .load()
-            .await
-            .map_err(map_store_error("Failed to load setup state"))?
-    };
+    let sf = crate::load_setup_state(&*state.store.lock().await).await?;
 
     let state_ok = if allow_setup {
         sf.setup_state == SetupState::Ready || sf.setup_state == SetupState::IdpConfigured
@@ -653,8 +642,6 @@ pub(crate) async fn exchange_oidc_code(
     Ok((email, subject, picture_url, email_verified))
 }
 
-// ── Handlers ─────────────────────────────────────────────────────
-
 /// `GET /v1/auth/oidc/start`
 ///
 /// Initiates the OIDC authorization code flow with PKCE. Only works when
@@ -670,7 +657,6 @@ pub async fn oidc_start(
     let oidc_config = load_oidc_config(&state).await?;
     require_oidc_access(&state.db).await?;
 
-    // Determine redirect URI
     let redirect_uri = params
         .redirect_uri
         .unwrap_or_else(|| "http://127.0.0.1:8787/v1/auth/oidc/callback".to_string());
@@ -791,7 +777,6 @@ pub async fn oidc_callback(
         })?
     };
 
-    // Check if the pending auth has expired
     if now_unix() - pending.created_at >= PENDING_AUTH_TTL_SECS {
         return Err(bad_request(
             "auth_expired",
@@ -817,7 +802,6 @@ pub async fn oidc_callback(
     )
     .await?;
 
-    // Look up user by oidc_subject
     let pool = &state.db;
 
     let user_row = sqlx::query(
@@ -1191,14 +1175,9 @@ pub async fn trusted_proxy_login(
     ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> ApiResult<LocalLoginResponse> {
-    let setup_state = {
-        let store = state.store.lock().await;
-        let sf = store
-            .load()
-            .await
-            .map_err(map_store_error("Failed to load setup state"))?;
-        sf.setup_state
-    };
+    let setup_state = crate::load_setup_state(&*state.store.lock().await)
+        .await?
+        .setup_state;
 
     if setup_state != SetupState::Ready {
         return Err(conflict(

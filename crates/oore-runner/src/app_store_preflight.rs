@@ -31,9 +31,7 @@ pub(crate) enum BuildNumberSource {
 
 fn pubspec_version(workspace: &Path) -> Option<String> {
     let raw = fs::read_to_string(workspace.join("pubspec.yaml")).ok()?;
-    let value = raw.lines().find_map(|line| line.strip_prefix("version:"))?;
-    let value = value.split(" #").next()?.trim().trim_matches(['"', '\'']);
-    (!value.is_empty()).then(|| value.to_string())
+    crate::pubspec_version_raw(&raw).map(str::to_string)
 }
 
 /// Where `build_number` came from: pubspec.yaml when it matches the `+N`

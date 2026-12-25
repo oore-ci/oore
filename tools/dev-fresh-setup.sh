@@ -58,12 +58,13 @@ validate_safe_dev_dir() {
 }
 
 stop_pid_file() {
-  local pid_file="$1" label="$2" pid=""
+  local pid_file="$1" must_contain="$2" label="$3" pid=""
   [[ -f "$pid_file" ]] || return 0
   pid="$(cat "$pid_file" 2>/dev/null || true)"
   rm -f "$pid_file"
   [[ -n "$pid" ]] || return 0
-  if kill -0 "$pid" >/dev/null 2>&1; then
+  # The number may belong to another process by now.
+  if [[ "$(ps -p "$pid" -o command= 2>/dev/null || true)" == *"$must_contain"* ]]; then
     log "Stopping previous $label PID $pid..."
     kill "$pid" >/dev/null 2>&1 || true
     sleep 1
@@ -316,8 +317,8 @@ main() {
   have_cmd cargo || die "cargo is required"
   have_cmd curl || die "curl is required"
 
-  stop_pid_file "$OORE_DEV_TUNNEL_PID_FILE" 'Cloudflare tunnel'
-  stop_pid_file "$OORE_DEV_DAEMON_PID_FILE" 'dev daemon'
+  stop_pid_file "$OORE_DEV_TUNNEL_PID_FILE" "cloudflared tunnel --url $OORE_DEV_DAEMON_URL" 'Cloudflare tunnel'
+  stop_pid_file "$OORE_DEV_DAEMON_PID_FILE" "--listen $OORED_DEV_LISTEN_ADDR" 'dev daemon'
   assert_listen_port_free
   clean_dev_state
   mark_no_spotlight_index

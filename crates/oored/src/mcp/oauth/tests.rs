@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
 
+use crate::mcp::tests::{answer, post, rpc};
 use crate::util::now_unix;
 
 const VERIFIER: &str = "dBjftJeZ4CVP-mJ92K9b3_Q9kx1q0Vq5Hrc8Wf3s1ZpX";
@@ -44,11 +45,6 @@ async fn client_server(mut doc: Value) -> String {
 }
 
 async fn enable(pool: &SqlitePool, on: bool) {
-    let _ = sqlx::query(
-        "ALTER TABLE instance_preferences ADD COLUMN mcp_enabled INTEGER NOT NULL DEFAULT 0",
-    )
-    .execute(pool)
-    .await;
     sqlx::query(
         "INSERT INTO instance_preferences (id, created_at, updated_at, mcp_enabled) VALUES (1, 0, 0, ?1) \
          ON CONFLICT(id) DO UPDATE SET mcp_enabled = ?1",
@@ -234,61 +230,24 @@ impl Daemon {
     }
 
     async fn mcp_tools(&self, token: Option<&str>) -> reqwest::Response {
-        let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {"_meta": {
-            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-            "io.modelcontextprotocol/clientInfo": {"name": "test", "version": "1"},
-            "io.modelcontextprotocol/clientCapabilities": {},
-        }}});
-        let mut request = self
-            .client
-            .post(format!("{}/mcp", self.base))
-            .header("accept", "application/json, text/event-stream")
-            .header("mcp-protocol-version", "2026-07-28")
-            .header("mcp-method", "tools/list")
-            .json(&body);
-        if let Some(token) = token {
-            request = request.bearer_auth(token);
-        }
-        request.send().await.unwrap()
+        post(
+            &self.client,
+            &self.base,
+            token,
+            &rpc("tools/list", json!({})),
+        )
+        .await
     }
 
     /// Calls one MCP tool.
     async fn mcp_send(&self, token: &str, tool: &str, arguments: Value) -> reqwest::Response {
-        let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
-            "name": tool,
-            "arguments": arguments,
-            "_meta": {
-                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-                "io.modelcontextprotocol/clientInfo": {"name": "test", "version": "1"},
-                "io.modelcontextprotocol/clientCapabilities": {},
-            },
-        }});
-        self.client
-            .post(format!("{}/mcp", self.base))
-            .header("accept", "application/json, text/event-stream")
-            .header("mcp-protocol-version", "2026-07-28")
-            .header("mcp-method", "tools/call")
-            .header("mcp-name", tool)
-            .bearer_auth(token)
-            .json(&body)
-            .send()
-            .await
-            .unwrap()
+        let body = rpc("tools/call", json!({"name": tool, "arguments": arguments}));
+        post(&self.client, &self.base, Some(token), &body).await
     }
 
     /// Calls one MCP tool and returns its JSON-RPC result.
     async fn mcp_call(&self, token: &str, tool: &str, arguments: Value) -> Value {
-        let response = self.mcp_send(token, tool, arguments).await;
-        let status = response.status();
-        let text = response.text().await.unwrap();
-        assert!(status.is_success(), "{status}: {text}");
-        let reply: Value = serde_json::from_str(&text).unwrap_or_else(|_| {
-            text.lines()
-                .filter_map(|line| line.strip_prefix("data:"))
-                .filter_map(|data| serde_json::from_str::<Value>(data.trim()).ok())
-                .find(|value| value.get("id").is_some())
-                .unwrap_or_else(|| panic!("no JSON-RPC answer in {text}"))
-        });
+        let reply = answer(self.mcp_send(token, tool, arguments).await).await;
         reply
             .get("result")
             .cloned()

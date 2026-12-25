@@ -694,6 +694,11 @@ async fn exchange_and_store(
         .unwrap_or_else(|| conversion.name.clone());
 
     let pool = state.db.clone();
+    // The source and its credentials together, or neither.
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| format!("Failed to create integration: {e}"))?;
     sqlx::query(
         "INSERT INTO integrations (id, provider, host_url, auth_mode, status, display_name, app_id, app_slug, created_by, created_at, updated_at) \
          VALUES (?1, 'github', 'https://github.com', 'github_app', 'active', ?2, ?3, ?4, ?5, ?6, ?6)",
@@ -704,7 +709,7 @@ async fn exchange_and_store(
     .bind(&conversion.slug)
     .bind(user_id)
     .bind(now)
-    .execute(&pool)
+    .execute(&mut *tx)
     .await
     .map_err(|e| format!("Failed to create integration: {e}"))?;
 
@@ -729,10 +734,13 @@ async fn exchange_and_store(
         .bind(cred_type)
         .bind(&encrypted)
         .bind(now)
-        .execute(&pool)
+        .execute(&mut *tx)
         .await
         .map_err(|e| format!("Failed to store {cred_type}: {e}"))?;
     }
+    tx.commit()
+        .await
+        .map_err(|e| format!("Failed to create integration: {e}"))?;
 
     let details = serde_json::json!({
         "provider": "github",
@@ -855,7 +863,8 @@ fn generate_github_jwt(app_id: &str, private_key_pem: &str) -> Result<String, Ap
     let now = now_unix();
     let claims = Claims {
         iat: now - 60,
-        exp: now + (10 * 60),
+        // GitHub allows ten minutes; one is left for a clock that runs ahead.
+        exp: now + (9 * 60),
         iss: app_id.to_string(),
     };
     let key = EncodingKey::from_rsa_pem(private_key_pem.as_bytes()).map_err(log_internal_err(
@@ -1214,7 +1223,11 @@ pub(crate) async fn resolve_branch_commit(
         "github_api_error",
         "Failed to resolve the GitHub branch",
     ))?;
-    if response.status() == StatusCode::NOT_FOUND {
+    // GitHub answers 422 when no commit goes by that name.
+    if matches!(
+        response.status(),
+        StatusCode::NOT_FOUND | StatusCode::UNPROCESSABLE_ENTITY
+    ) {
         return Err(bad_request(
             "invalid_ref",
             format!("Branch '{branch}' was not found in the linked repository"),
@@ -1686,12 +1699,12 @@ pub(crate) async fn perform_sync(
         let external_id = gh_inst.id.to_string();
         synced_external_ids.push(external_id.clone());
 
-        let actual_id: String = sqlx::query_scalar(
+        let (actual_id, created_at): (String, i64) = sqlx::query_as(
             "INSERT INTO integration_installations (id, integration_id, external_id, account_name, account_type, created_at, updated_at) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6) \
              ON CONFLICT(integration_id, external_id) DO UPDATE SET \
              account_name = excluded.account_name, account_type = excluded.account_type, updated_at = excluded.updated_at \
-             RETURNING id",
+             RETURNING id, created_at",
         )
         .bind(Uuid::new_v4().to_string())
         .bind(integration_id)
@@ -1709,7 +1722,7 @@ pub(crate) async fn perform_sync(
             external_id,
             account_name: gh_inst.account.login.clone(),
             account_type: gh_inst.target_type.clone(),
-            created_at: now,
+            created_at,
         });
 
         // GitHub refuses a suspended installation; its repositories stay as

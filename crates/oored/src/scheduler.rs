@@ -1,9 +1,6 @@
 //! In-process build event bus using tokio broadcast channel (ADR-0003).
 //!
 //! Job claims go directly through SQLite with optimistic locking (see `runners::claim_job`).
-//! The scheduler provides:
-//! - `tokio::sync::broadcast` for build state event fan-out (used by SSE in Phase 4)
-//! - Startup recovery: reloads pending builds from DB (transitions stale 'scheduled' back to 'queued')
 
 use std::sync::Arc;
 
@@ -110,7 +107,6 @@ pub struct Scheduler {
 }
 
 impl Scheduler {
-    /// Create a new scheduler with the given event bus capacity.
     pub fn new(capacity: usize) -> Arc<Self> {
         let (event_tx, _) = broadcast::channel(capacity);
         let (log_event_tx, _) = broadcast::channel(capacity);
@@ -124,43 +120,35 @@ impl Scheduler {
         })
     }
 
-    /// Subscribe to build state events.
     pub fn subscribe_events(&self) -> broadcast::Receiver<BuildStateEvent> {
         self.event_tx.subscribe()
     }
 
-    /// Publish a build state event to all subscribers.
     pub fn publish_event(&self, event: BuildStateEvent) {
         // Ignore send errors (no active subscribers is OK)
         let _ = self.event_tx.send(event);
     }
 
-    /// Subscribe to committed build-log notifications.
     pub fn subscribe_log_events(&self) -> broadcast::Receiver<BuildLogEvent> {
         self.log_event_tx.subscribe()
     }
 
-    /// Publish a committed build-log notification to all subscribers.
     pub fn publish_log_event(&self, event: BuildLogEvent) {
         let _ = self.log_event_tx.send(event);
     }
 
-    /// Subscribe to runner state events.
     pub fn subscribe_runner_events(&self) -> broadcast::Receiver<RunnerStateEvent> {
         self.runner_event_tx.subscribe()
     }
 
-    /// Publish a runner state event to all subscribers.
     pub fn publish_runner_event(&self, event: RunnerStateEvent) {
         let _ = self.runner_event_tx.send(event);
     }
 
-    /// Subscribe to release and rollout events.
     pub fn subscribe_release_events(&self) -> broadcast::Receiver<ReleaseEvent> {
         self.release_event_tx.subscribe()
     }
 
-    /// Publish a release or rollout event to all subscribers.
     pub fn publish_release_event(&self, event: ReleaseEvent) {
         let _ = self.release_event_tx.send(event);
     }

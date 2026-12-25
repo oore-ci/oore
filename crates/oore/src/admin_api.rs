@@ -69,13 +69,9 @@ pub(crate) fn with_forbidden_hint(error: anyhow::Error, hint: &str) -> anyhow::E
 
 /// `<daemon>/v1/<segments...>` with each segment escaped.
 pub(crate) fn api_url(api: &Api, segments: &[&str]) -> anyhow::Result<url::Url> {
-    let mut url = url::Url::parse(&api.daemon_url).context("invalid daemon URL")?;
-    url.path_segments_mut()
-        .map_err(|()| anyhow::anyhow!("invalid daemon URL"))?
-        .pop_if_empty()
-        .push("v1")
-        .extend(segments.iter().map(|segment| segment.trim()));
-    Ok(url)
+    let mut path = vec!["v1"];
+    path.extend(segments.iter().map(|segment| segment.trim()));
+    Ok(url::Url::parse(&api.url_with(&path)?)?)
 }
 
 /// One call to the daemon. Answers `Value::Null` for an empty body.
@@ -90,11 +86,6 @@ pub(crate) async fn call(
         .client
         .request(method.clone(), url)
         .bearer_auth(api.token());
-    if method != reqwest::Method::GET {
-        // Replays of the same write are safe once the daemon keeps keys
-        // (A2); until then the header is ignored.
-        request = request.header("Idempotency-Key", uuid::Uuid::new_v4().to_string());
-    }
     if let Some(body) = body {
         request = request.json(body);
     }
@@ -149,6 +140,42 @@ pub(crate) async fn call(
 
 pub(crate) async fn get(api: &Api, url: url::Url, what: &str) -> anyhow::Result<Value> {
     call(api, reqwest::Method::GET, url, None, what).await
+}
+
+/// Reads every page of a list endpoint into the first page's answer.
+pub(crate) async fn get_all(
+    api: &Api,
+    url: url::Url,
+    list: &str,
+    what: &str,
+) -> anyhow::Result<Value> {
+    let mut all: Option<Value> = None;
+    let mut read = 0;
+    loop {
+        let mut page_url = url.clone();
+        page_url
+            .query_pairs_mut()
+            .append_pair("limit", "100")
+            .append_pair("offset", &read.to_string());
+        let page = get(api, page_url, what).await?;
+        let items = page[list].as_array().cloned().unwrap_or_default();
+        let total = page["total"].as_u64().unwrap_or(0);
+        read += items.len();
+        let done = items.is_empty() || read as u64 >= total;
+        let merged = match all.take() {
+            None => page,
+            Some(mut merged) => {
+                if let Some(rows) = merged[list].as_array_mut() {
+                    rows.extend(items);
+                }
+                merged
+            }
+        };
+        if done {
+            return Ok(merged);
+        }
+        all = Some(merged);
+    }
 }
 
 /// Decodes a response for the human output, keeping `--json` output as the
@@ -248,18 +275,6 @@ impl std::fmt::Display for UsageError {
 
 impl std::error::Error for UsageError {}
 
-#[cfg(test)]
-/// The exit code for an error from these commands, per the CLI's table.
-pub(crate) fn exit_code_for(error: &anyhow::Error) -> i32 {
-    if let Some(failure) = error.downcast_ref::<ApiFailure>() {
-        return failure.exit_code();
-    }
-    if error.downcast_ref::<UsageError>().is_some() {
-        return 64;
-    }
-    1
-}
-
 /// The CLI's shared error for a failure from these commands, so `--json`
 /// prints the error object and the exit code follows the table.
 pub(crate) fn into_cli_error(error: anyhow::Error) -> anyhow::Error {
@@ -310,16 +325,6 @@ mod tests {
             hint: None,
         }
         .into()
-    }
-
-    #[test]
-    fn exit_codes_follow_the_table() {
-        assert_eq!(exit_code_for(&failure(403)), 4);
-        assert_eq!(exit_code_for(&failure(401)), 4);
-        assert_eq!(exit_code_for(&failure(404)), 5);
-        assert_eq!(exit_code_for(&failure(500)), 1);
-        assert_eq!(exit_code_for(&UsageError("bad".into()).into()), 64);
-        assert_eq!(exit_code_for(&anyhow::anyhow!("other")), 1);
     }
 
     #[test]

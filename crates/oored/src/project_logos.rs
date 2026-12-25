@@ -59,8 +59,6 @@ const MONITOR_EVERY: Duration = Duration::from_secs(5 * 60);
 /// One look at a time: the pictures are large and nobody waits for them.
 static REFRESH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-// ── Pictures ────────────────────────────────────────────────────
-
 /// Decodes a PNG, JPEG or WebP image and gives it back as a square PNG of at
 /// most [`SIDE`] pixels. A picture that is not square is centred on nothing.
 fn small_png(bytes: &[u8]) -> Result<Vec<u8>, image::ImageError> {
@@ -131,16 +129,6 @@ async fn shrink(bytes: Vec<u8>) -> Option<Vec<u8>> {
         .flatten()
 }
 
-// ── Store ───────────────────────────────────────────────────────
-
-fn source_name(source: ProjectLogoSource) -> &'static str {
-    match source {
-        ProjectLogoSource::Custom => "custom",
-        ProjectLogoSource::App => "app",
-        ProjectLogoSource::Repository => "repository",
-    }
-}
-
 /// Keeps a picture. The same picture again keeps its address, so nobody
 /// downloads it twice.
 async fn save<'e, E>(
@@ -160,7 +148,7 @@ where
          WHERE project_logos.image <> excluded.image",
     )
     .bind(project_id)
-    .bind(source_name(source))
+    .bind(source.as_str())
     .bind(Uuid::new_v4().simple().to_string())
     .bind(image)
     .bind(now_unix())
@@ -172,19 +160,16 @@ where
 fn row_to_logo(row: &sqlx::sqlite::SqliteRow) -> ProjectLogo {
     ProjectLogo {
         project_id: row.get("project_id"),
-        source: match row.get::<String, _>("source").as_str() {
-            "custom" => ProjectLogoSource::Custom,
-            "app" => ProjectLogoSource::App,
-            _ => ProjectLogoSource::Repository,
-        },
+        source: row
+            .get::<String, _>("source")
+            .parse()
+            .unwrap_or(ProjectLogoSource::Repository),
         url: format!(
             "/v1/public/project-logos/{}",
             row.get::<String, _>("image_key")
         ),
     }
 }
-
-// ── Looking in the source ───────────────────────────────────────
 
 /// The app's own icon at `sha`, made small. `Ok(None)` when the repository
 /// has none that can be read.
@@ -305,7 +290,7 @@ async fn keep(
     }
     let (sha, error) = match seen {
         Ok(Seen { sha, logo }) => {
-            let found = logo.as_ref().map(|(source, _)| source_name(*source));
+            let found = logo.as_ref().map(|(source, _)| source.as_str());
             sqlx::query(
                 "DELETE FROM project_logos \
                  WHERE project_id = ?1 AND source <> 'custom' AND source IS NOT ?2",
@@ -370,7 +355,7 @@ pub(crate) async fn refresh(
         }
     };
     if let Ok(Seen { sha, logo }) = &seen {
-        let found = logo.as_ref().map(|(source, _)| source_name(*source));
+        let found = logo.as_ref().map(|(source, _)| source.as_str());
         info!(project_id, commit = %sha, found, "looked for a project's logo");
     }
     if let Err(e) = keep(pool, project_id, &repository_id, seen).await {
@@ -437,8 +422,6 @@ pub fn start_logo_monitor(state: Arc<AppState>) {
         }
     });
 }
-
-// ── Handlers ────────────────────────────────────────────────────
 
 /// Keeps a query on `projects p` to the apps the caller can see.
 fn push_visible(query: &mut QueryBuilder<Sqlite>, auth: &AuthUser) {
