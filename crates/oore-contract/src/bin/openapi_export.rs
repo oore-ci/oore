@@ -876,6 +876,9 @@ define_api! {
             get list_pipeline_workflows "/v1/pipelines/{pipeline_id}/workflows" => "List a pipeline's workflows" | "Reads the pipeline's repository file at `ref` and lists the version 2\nworkflows a build can name, with the platforms, triggers and store\nuploads of each. A missing, invalid or unreachable file is reported in\n`state`, not as an error.",
                 params = [pipeline_id, q("ref", Option<String>, "Branch, tag, or commit; defaults to the project default branch")],
                 res = [(200, PipelineWorkflowsResponse, "Workflows in the pipeline file"), err(400, "Invalid ref"), e404_pipeline];
+            get plan_pipeline_ref "/v1/pipelines/{pipeline_id}/plan" => "Plan a pipeline at a branch" | "Reads the pipeline's repository file at `ref` and resolves the steps a\nbuild would run there. Without a file, the pipeline's own settings are\nplanned. A file that does not validate is reported in `result.errors`.\nEnvironment values are never returned and secret references stay as\nwritten.",
+                params = [pipeline_id, q("ref", Option<String>, "Branch, tag, or commit; defaults to the project default branch"), q("workflow", Option<String>, "Version 2 workflow; defaults to the pipeline's default workflow, then the file's first"), q("platform", Option<BuildPlatform>, "Plan only this platform")],
+                res = [(200, PipelineRefPlanResponse, "Plan or validation errors"), err(400, "Invalid ref"), e404_pipeline];
             get list_pipeline_workflow_settings "/v1/pipelines/{pipeline_id}/workflow-settings" => "List a pipeline's workflow settings" | "Per-workflow overrides of the pipeline's v2 file: signing identities,\npublishing on or off, and the approval gate.",
                 params = [pipeline_id],
                 res = [(200, ListPipelineWorkflowSettingsResponse, "Workflow settings"), e404_pipeline];
