@@ -1283,6 +1283,66 @@ fn build_list_query(where_clause: &str, order_by: &str, bind_count: usize) -> St
     )
 }
 
+/// The condition of the page indexes (migration 125). It holds for every build.
+const PAGE_INDEX_CONDITION: &str = "builds.created_at >= 0";
+
+/// Whether the list should read `idx_builds_status_page` or
+/// `idx_builds_branch_page`. An app, pipeline, person or trigger has its own
+/// index, which leaves fewer builds to read.
+fn reads_page_index(params: &ListBuildsQuery) -> bool {
+    (params.status.is_some() || params.branch.is_some())
+        && params.project_id.is_none()
+        && params.pipeline_id.is_none()
+        && params.actor.is_none()
+        && params.trigger.is_none()
+        && crate::session::current_project_limit().is_none()
+}
+
+/// WHERE clause naming the builds of one page when `status` lists several
+/// values. SQLite cannot merge statuses in date order, so it would sort every
+/// match; this takes the first `offset + limit` builds of each status and
+/// sorts only those. `None` when the plain query already reads in page order.
+fn merged_status_page(
+    params: &ListBuildsQuery,
+    where_clause: &str,
+    order_by: &str,
+    limit: i64,
+    offset: i64,
+    binds: &mut Vec<String>,
+) -> Option<String> {
+    let statuses = split_filter_values(params.status.as_deref()?);
+    if statuses.len() < 2
+        || params.branch.is_some()
+        || !reads_page_index(params)
+        || !order_by.starts_with("builds.created_at ")
+    {
+        return None;
+    }
+    let mut bind = |value: String| {
+        binds.push(value);
+        binds.len()
+    };
+    let reach = bind(offset.saturating_add(limit).to_string());
+    let limit = bind(limit.to_string());
+    let offset = bind(offset.to_string());
+    let newest = statuses
+        .into_iter()
+        .map(|status| {
+            format!(
+                "SELECT * FROM (SELECT builds.id, builds.created_at FROM builds \
+                 {where_clause} AND builds.status = ?{} \
+                 ORDER BY {order_by} LIMIT CAST(?{reach} AS INTEGER))",
+                bind(status.to_string())
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" UNION ALL ");
+    Some(format!(
+        "WHERE builds.id IN (SELECT builds.id FROM ({newest}) AS builds ORDER BY {order_by} \
+         LIMIT CAST(?{limit} AS INTEGER) OFFSET CAST(?{offset} AS INTEGER))"
+    ))
+}
+
 fn build_order_clause(sort: Option<&str>, direction: Option<&str>) -> Result<String, ApiFailure> {
     let column = match sort.unwrap_or("created_at") {
         "created_at" => "builds.created_at",
@@ -1583,6 +1643,11 @@ pub async fn create_build(
 
     let requested_branch = trim_opt(req.branch);
     let mut commit_sha = trim_opt(req.commit_sha);
+    if commit_sha.as_deref().is_some_and(|sha| {
+        !matches!(sha.len(), 40 | 64) || !sha.bytes().all(|b| b.is_ascii_hexdigit())
+    }) {
+        return Err(invalid_input("commit_sha must be a full commit hash"));
+    }
     let trigger_ref = trim_opt(req.trigger_ref);
     let changelog = trim_opt(req.changelog);
     if changelog
@@ -1830,11 +1895,26 @@ pub async fn list_builds(
             &mut bind_values,
         );
     }
+    if reads_page_index(&params) {
+        conditions.push(PAGE_INDEX_CONDITION.to_string());
+    }
 
     let where_clause = where_sql(&conditions);
 
     let count_query = format!("SELECT COUNT(*) FROM builds {where_clause}");
-    let list_query = build_list_query(&where_clause, &order_by, bind_values.len());
+    let mut page_binds = bind_values.clone();
+    let merged = merged_status_page(
+        &params,
+        &where_clause,
+        &order_by,
+        limit,
+        offset,
+        &mut page_binds,
+    );
+    // The merged clause already skipped to the page.
+    let offset = if merged.is_some() { 0 } else { offset };
+    let page_where = merged.as_deref().unwrap_or(&where_clause);
+    let list_query = build_list_query(page_where, &order_by, page_binds.len());
 
     // Execute count query
     let mut count_q = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(count_query));
@@ -1845,7 +1925,7 @@ pub async fn list_builds(
 
     // Execute list query
     let mut list_q = sqlx::query(sqlx::AssertSqlSafe(list_query));
-    for val in &bind_values {
+    for val in &page_binds {
         list_q = list_q.bind(val);
     }
     list_q = list_q.bind(limit).bind(offset);
@@ -2681,10 +2761,9 @@ pub(crate) async fn queue_rerun(
     let (timeout_minutes, approval_policy) = pipeline_gates(&pipeline_row);
     // `approval_requested_at` outlives the approval state, which is cleared
     // when a pending build ends without a decision.
-    // A store upload retried on its own stays gated whenever its source
-    // was, since that gate may have come from the workflow rather than the
-    // pipeline (a rehearsal's release goes through here). An environment's
-    // approval rule follows the build into its rerun.
+    // The gate may have come from the workflow rather than the pipeline, so
+    // the pipeline's policy alone cannot lift it. An environment's approval
+    // rule follows the build into its rerun.
     let source_gated = source_row
         .get::<Option<i64>, _>("approval_requested_at")
         .is_some();
@@ -2693,7 +2772,7 @@ pub(crate) async fn queue_rerun(
             .get("environment_approval")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false)
-        || (source_gated && (approval_policy.required || retry_steps.is_some()));
+        || source_gated;
     if let Some(snapshot) = config_snapshot.as_object_mut() {
         snapshot.insert(
             "timeout_secs".to_string(),
@@ -4332,6 +4411,55 @@ mod tests {
                 !plan.iter().any(|d| d.contains("TEMP B-TREE")),
                 "{index} sorts the whole set: {plan:?}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn status_and_branch_pages_read_the_page_indexes() {
+        let pool = default_pool().await;
+        let by = |status: Option<&str>, branch: Option<&str>, project_id: Option<&str>| {
+            ListBuildsQuery {
+                status: status.map(str::to_string),
+                branch: branch.map(str::to_string),
+                project_id: project_id.map(str::to_string),
+                ..Default::default()
+            }
+        };
+        let two = Some("failed,timed_out");
+        for (params, index, searches) in [
+            (by(Some("failed"), None, None), "idx_builds_status_page", 1),
+            (by(two, None, None), "idx_builds_status_page", 2),
+            (by(None, Some("main"), None), "idx_builds_branch_page", 1),
+            (by(two, Some("main"), None), "idx_builds_branch_page", 1),
+            // An app has fewer builds than a status or a branch.
+            (by(two, None, Some("p1")), "_page", 0),
+            (by(two, Some("main"), Some("p1")), "_page", 0),
+        ] {
+            let (mut conditions, mut binds) = build_list_conditions(&params, None).unwrap();
+            if reads_page_index(&params) {
+                conditions.push(PAGE_INDEX_CONDITION.to_string());
+            }
+            let order_by = build_order_clause(None, None).unwrap();
+            let mut page = where_sql(&conditions);
+            if let Some(merged) = merged_status_page(&params, &page, &order_by, 20, 0, &mut binds) {
+                page = merged;
+            }
+            let sql = build_list_query(&page, &order_by, binds.len());
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")));
+            for bind in &binds {
+                query = query.bind(bind);
+            }
+            let plan: Vec<String> = query
+                .bind(20_i64)
+                .bind(0_i64)
+                .fetch_all(&pool)
+                .await
+                .unwrap()
+                .iter()
+                .map(|row| row.get("detail"))
+                .collect();
+            let found = plan.iter().filter(|d| d.contains(index)).count();
+            assert_eq!(found, searches, "{index}: {plan:?}");
         }
     }
 

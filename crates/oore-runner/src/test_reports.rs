@@ -49,6 +49,12 @@ pub(crate) fn with_test_file_reporter(command: &str, report_path: &Path) -> Stri
     )
 }
 
+/// Whether `dir` or its parent is a link. The build controls both, and through
+/// a link the runner would read, write or remove files outside the workspace.
+pub(crate) fn is_linked_dir(dir: &Path) -> bool {
+    dir.is_symlink() || dir.parent().is_some_and(Path::is_symlink)
+}
+
 /// Parse and remove every report in `dir`. Returns `None` when the step
 /// wrote no reports, and the names of the files that were none. Paths under any of `workspaces` (the host workspace and,
 /// for a VM build, its guest path) are made relative. Failure text goes
@@ -60,6 +66,9 @@ pub(crate) fn collect_test_reports(
     step: &str,
     mask: impl Fn(&str) -> String,
 ) -> (Option<RunnerTestReport>, Vec<String>) {
+    if is_linked_dir(dir) {
+        return (None, Vec::new());
+    }
     let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
         .into_iter()
         .flatten()
@@ -79,9 +88,9 @@ pub(crate) fn collect_test_reports(
     let mut found = false;
     let mut unreadable = Vec::new();
     for file in files {
-        let parsed = std::fs::metadata(&file)
+        let parsed = std::fs::symlink_metadata(&file)
             .ok()
-            .filter(|meta| meta.len() <= MAX_REPORT_FILE_BYTES)
+            .filter(|meta| meta.is_file() && meta.len() <= MAX_REPORT_FILE_BYTES)
             .and_then(|_| std::fs::read_to_string(&file).ok())
             .and_then(|raw| match file.extension().and_then(|ext| ext.to_str()) {
                 Some("json") => parse_dart_json_report(&raw),

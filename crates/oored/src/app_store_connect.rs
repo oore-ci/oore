@@ -155,11 +155,18 @@ fn submission_item_versions(items: &Value) -> Vec<Option<String>> {
 }
 
 /// Whether a review submission's items would stop Oore from submitting
-/// `version_id`: anything besides that version.
+/// `version_id`: anything besides that version. With no version to compare
+/// (none is editable), a version in the submission is taken as Oore's own:
+/// Apple allows one version in progress, and once it is in the draft its state
+/// is READY_FOR_REVIEW, which is not editable.
 fn has_other_items(items: &Value, version_id: Option<&str>) -> bool {
     submission_item_versions(items)
         .iter()
-        .any(|item| item.is_none() || item.as_deref() != version_id)
+        .any(|item| match (item.as_deref(), version_id) {
+            (Some(item), Some(own)) => item != own,
+            (Some(_), None) => false,
+            (None, _) => true,
+        })
 }
 
 /// Review submissions Oore adds its version to: the open draft, or a rejected
@@ -779,7 +786,8 @@ impl<'a> AppStoreConnect<'a> {
     }
 
     /// Whether an open review submission holds items other than `version_id`,
-    /// the version Oore would submit, which would stop the submission.
+    /// the version Oore would submit, which would stop the submission. `None`
+    /// when the app has no editable version.
     pub async fn open_submission_has_other_items(
         &self,
         app_id: &str,
@@ -875,9 +883,19 @@ pub(crate) trait AscApi {
         release_type: &str,
         earliest_release_date: Option<&str>,
     ) -> AscResult<()>;
+    async fn version_state(&self, version_id: &str) -> AscResult<String>;
+    async fn version_build_id(&self, version_id: &str) -> AscResult<Option<String>>;
 }
 
 impl AscApi for AppStoreConnect<'_> {
+    async fn version_state(&self, version_id: &str) -> AscResult<String> {
+        AppStoreConnect::version_state(self, version_id).await
+    }
+
+    async fn version_build_id(&self, version_id: &str) -> AscResult<Option<String>> {
+        AppStoreConnect::version_build_id(self, version_id).await
+    }
+
     async fn find_app_id(&self, bundle_id: &str) -> AscResult<Option<String>> {
         let apps: ListEnvelope = self
             .get(
@@ -1399,7 +1417,8 @@ mod tests {
         let own = json!({"data": [items["data"][0]]});
         assert!(!has_other_items(&own, Some("v1")));
         assert!(has_other_items(&own, Some("v2")));
-        assert!(has_other_items(&own, None));
+        assert!(!has_other_items(&own, None));
+        assert!(has_other_items(&items, None));
         assert!(!has_other_items(&json!({"data": []}), None));
         assert!(version_is_editable("PREPARE_FOR_SUBMISSION"));
         assert!(version_is_editable("DEVELOPER_REJECTED"));
