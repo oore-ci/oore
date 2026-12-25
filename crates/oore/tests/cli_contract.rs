@@ -290,6 +290,44 @@ fn a_backup_succeeds_after_one_that_was_stopped_midway() {
 }
 
 #[test]
+fn a_backup_to_a_bare_file_name_lands_in_the_current_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("oore.db"), b"").unwrap();
+    std::fs::write(dir.path().join("encryption.key"), [7u8; 32]).unwrap();
+
+    let created = Command::new(env!("CARGO_BIN_EXE_oore"))
+        .args(["backup", "create", "--output", "b.tar.gz"])
+        .args(["--state-file", "oore.db", "--key-file", "encryption.key"])
+        .current_dir(dir.path())
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("HOME", dir.path())
+        .env("OORE_INSTALL_ROOT", dir.path().join(".oore"))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(created.status.success(), "{created:?}");
+    assert!(dir.path().join("b.tar.gz").is_file());
+}
+
+#[test]
+fn notes_draft_reads_the_draft_route() {
+    let (url, head) = one_shot_server("200 OK", r#"{"text":"- Faster sync"}"#);
+    let output = oore(
+        &["notes", "draft", "--project", "p1", "--version", "2.5.1"],
+        &[("OORE_URL", &url), ("OORE_TOKEN", "oore_test")],
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"- Faster sync\n");
+    let head = head.recv().unwrap();
+    // The daemon answers this path to GET only.
+    assert!(
+        head.starts_with("GET /v1/projects/p1/release-notes/2.5.1/draft "),
+        "{head}"
+    );
+}
+
+#[test]
 fn a_rejected_login_token_exits_4() {
     let (url, _request) = one_shot_server(
         "401 Unauthorized",

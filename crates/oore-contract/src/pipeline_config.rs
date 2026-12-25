@@ -494,7 +494,7 @@ impl PlanPublish {
                             ..GooglePlayPublishConfig::from_file_defaults()
                         })),
                         None => Err(format!(
-                            "{} publishes with the pipeline's Google Play settings, which are off. Name the service account secret with `service_account`, or in the pipeline's Publish settings turn on Google Play's \"Upload after each build\" and set its service account secret; the file's track, rollout and draft replace the settings' own",
+                            "{} publishes with the pipeline's Google Play settings, which are off. Name the service account secret with `service_account`, or connect Google Play on the app's Stores tab and turn on \"Publish\" under Google Play in the pipeline's Setup; the file's track, rollout and draft replace the settings' own",
                             play.source
                         )),
                     },
@@ -4946,7 +4946,10 @@ mod tests {
             ),
             "{play}"
         );
-        assert!(play.contains("\"Upload after each build\""), "{play}");
+        assert!(
+            play.contains("turn on \"Publish\" under Google Play"),
+            "{play}"
+        );
         let app_store = effective.app_store.unwrap_err();
         assert!(
             app_store.contains("Connect App Store Connect in the app's Stores")

@@ -1128,7 +1128,7 @@ pub(crate) async fn resolve_workflow_binding(
         let Some(identity) = lookup else {
             return Err(match named {
                 Some(name) if picked.is_none() => format!(
-                    "{scope} signs {platform} with '{name}', which is not in the project's signing identities; add it under Project settings > Signing, or fix signing.{platform}"
+                    "{scope} signs {platform} with '{name}', which is not in the project's signing identities; add it under Signing and stores on the app's Stores tab, or fix signing.{platform}"
                 ),
                 _ => format!(
                     "{scope}'s {platform} signing identity was deleted; pick another in the pipeline's workflow settings"
