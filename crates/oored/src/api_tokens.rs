@@ -373,17 +373,17 @@ pub async fn create_api_token_handler(
         return Err(bad_request("invalid_name", "Token name must not be empty"));
     }
 
-    if !VALID_ROLES.contains(&req.role.as_str()) {
+    if let Some(role) = req.role.as_deref()
+        && !VALID_ROLES.contains(&role)
+    {
         return Err(bad_request(
             "invalid_role",
-            format!(
-                "Invalid role '{}'. Must be one of: owner, admin, developer, qa_viewer",
-                req.role
-            ),
+            format!("Invalid role '{role}'. Must be one of: owner, admin, developer, qa_viewer"),
         ));
     }
 
-    if role_level(&req.role) > role_level(&auth.0.role) {
+    let mut role = req.role.clone().unwrap_or_else(|| auth.0.role.clone());
+    if role_level(&role) > role_level(&auth.0.role) {
         return Err(forbidden(
             "role_escalation",
             "Cannot create a token with a higher role than your own",
@@ -432,13 +432,17 @@ pub async fn create_api_token_handler(
                 ));
             }
             let account_role: String = row.get("role");
-            if role_level(&req.role) > role_level(&account_role) {
-                return Err(bad_request(
-                    "role_escalation",
-                    format!(
-                        "The service account's role is {account_role}, so its token cannot have a higher role"
-                    ),
-                ));
+            if role_level(&role) > role_level(&account_role) {
+                if req.role.is_none() {
+                    role = account_role;
+                } else {
+                    return Err(bad_request(
+                        "role_escalation",
+                        format!(
+                            "The service account's role is {account_role}, so its token cannot have a higher role"
+                        ),
+                    ));
+                }
             }
             Some(row.get::<String, _>("id"))
         }
@@ -458,7 +462,7 @@ pub async fn create_api_token_handler(
         &pool,
         service_account.as_deref().unwrap_or(&auth.0.user_id),
         name,
-        &req.role,
+        &role,
         expires_at,
         &limits,
         service_account.is_some().then_some(auth.0.user_id.as_str()),
@@ -470,7 +474,7 @@ pub async fn create_api_token_handler(
     let mut details = format!(
         "name={}, role={}, prefix={}, abilities={}",
         name,
-        req.role,
+        role,
         created.prefix,
         abilities
             .iter()
@@ -508,7 +512,7 @@ pub async fn create_api_token_handler(
     info!(
         user_id = %auth.0.user_id,
         token_id = %created.id,
-        role = %req.role,
+        role = %role,
         "API token created"
     );
 
@@ -516,7 +520,7 @@ pub async fn create_api_token_handler(
         id: created.id,
         name: name.to_string(),
         prefix: created.prefix,
-        role: req.role,
+        role,
         created_at: created.created_at,
         expires_at,
         abilities,
@@ -853,6 +857,25 @@ mod tests {
         assert!(created["prefix"].as_str().unwrap().starts_with("oore_"));
         assert_eq!(created["abilities"], json!(["read", "build"]));
         assert_eq!(created["project_ids"], json!([]));
+
+        // Without a role the token has its maker's, so an admin's reaches
+        // the apps the admin does.
+        let own = d.token(json!({"name": "agent"})).await;
+        assert_eq!(own["role"], "admin");
+        let token = own["token"].as_str().unwrap();
+        let (_, apps) = d.send("GET", token, "/v1/projects", json!({})).await;
+        assert_eq!(ids(&apps, "projects"), ["p1", "p2"]);
+        sqlx::query(
+            "INSERT INTO users (id, email, oidc_subject, role, kind, created_at, updated_at) \
+             VALUES ('bot', 'bot', 'bot', 'developer', 'service', 0, 0)",
+        )
+        .execute(&d.pool)
+        .await
+        .unwrap();
+        let bot = d
+            .token(json!({"name": "bot", "service_account_id": "bot"}))
+            .await;
+        assert_eq!(bot["role"], "developer");
 
         // `read` is always included; an empty list is refused.
         let chosen = d

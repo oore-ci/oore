@@ -532,9 +532,9 @@ release_action! {
     tool: "retry_release",
     command: "release retry",
     call: "retry_release",
-    effect: ReleaseManage,
+    effect: ReleaseOperate,
     title: "Retry a release",
-    about: "Retry a release the store refused or that failed. Needs release_manage.",
+    about: "Retry a release the store refused or that failed. Needs release_operate.",
     for_agents: "",
 }
 

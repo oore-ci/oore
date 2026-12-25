@@ -87,9 +87,10 @@ pub(crate) struct TokenCreateArgs {
     #[arg(long)]
     name: String,
 
-    /// The token's role. It can never do more than you can.
-    #[arg(long, value_enum, default_value = "developer")]
-    role: TokenRole,
+    /// The token's role, which can't be above yours. Without it the token
+    /// has your role, or the service account's when that is lower.
+    #[arg(long, value_enum)]
+    role: Option<TokenRole>,
 
     /// How long the token lives, such as 30d or 12h, or `never`.
     #[arg(long, default_value = DEFAULT_EXPIRY, value_name = "DURATION")]
@@ -179,7 +180,10 @@ pub(crate) async fn handle(args: TokenArgs) -> anyhow::Result<()> {
 }
 
 fn create_body(args: &TokenCreateArgs, name: &str, now: i64) -> anyhow::Result<Value> {
-    let mut body = json!({ "name": name, "role": args.role.as_str() });
+    let mut body = json!({ "name": name });
+    if let Some(role) = args.role {
+        body["role"] = json!(role.as_str());
+    }
     if let Some(at) = expires_at(&args.expires, now)? {
         body["expires_at"] = json!(at);
     }
@@ -409,7 +413,7 @@ mod tests {
         use oore_contract::TokenAbility::{Build, Read};
         let args = |apps: Vec<&str>, abilities: Vec<TokenAbility>| TokenCreateArgs {
             name: "agent".into(),
-            role: TokenRole::Developer,
+            role: None,
             expires: "never".into(),
             apps: apps.into_iter().map(str::to_string).collect(),
             abilities,
@@ -419,7 +423,11 @@ mod tests {
             json: false,
         };
         let plain = create_body(&args(vec![], vec![]), "agent", 0).unwrap();
-        assert_eq!(plain, json!({ "name": "agent", "role": "developer" }));
+        assert_eq!(plain, json!({ "name": "agent" }));
+        let mut tester = args(vec![], vec![]);
+        tester.role = Some(TokenRole::QaViewer);
+        let tester = create_body(&tester, "agent", 0).unwrap();
+        assert_eq!(tester["role"], "qa_viewer");
         let narrow = create_body(
             &args(
                 vec!["proj_1", " "],

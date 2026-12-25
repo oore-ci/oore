@@ -7222,6 +7222,13 @@ fn backup_restore(args: BackupRestoreArgs) -> anyhow::Result<()> {
         );
     }
 
+    admin_api::confirm(
+        args.yes,
+        &format!(
+            "Replace the Oore state in {} with this backup?",
+            database.display()
+        ),
+    )?;
     let outcome = restore_verified_backup(&args.input, &database, &key)?;
     println!("Restored backup: {}", args.input.display());
     print_managed_runner_recovery(&outcome);
