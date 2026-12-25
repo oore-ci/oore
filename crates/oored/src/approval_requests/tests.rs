@@ -416,7 +416,7 @@ async fn an_approved_call_does_no_more_than_the_approver_could() {
     // Both may make tokens, but not one above their own role.
     for approver in ["adm", "dev"] {
         let d = daemon().await;
-        let (id, _) = owner_asks(&d, "/v1/api-tokens", child.clone()).await;
+        let (id, agent) = owner_asks(&d, "/v1/api-tokens", child.clone()).await;
         sqlx::query("UPDATE project_members SET role = 'maintainer' WHERE id = 'm1'")
             .execute(&d.pool)
             .await
@@ -434,11 +434,12 @@ async fn an_approved_call_does_no_more_than_the_approver_could() {
                 json!({}),
             )
             .await;
-        assert_eq!(approved.body["result"]["status"], json!(403), "{approver}");
-        assert_eq!(
-            approved.body["result"]["body"]["code"],
-            json!("role_escalation")
-        );
+        assert_eq!(approved.status, 403, "{approver}");
+        assert_eq!(approved.body["code"], json!("approval_not_allowed"));
+        // It still waits for somebody who can.
+        let (_, waiting) = d.get(&agent, &format!("/v1/approval-requests/{id}")).await;
+        assert_eq!(waiting["status"], json!("pending"), "{approver}");
+        assert!(waiting["decided_at"].is_null());
     }
 
     // The owner's own yes still makes it.
@@ -564,6 +565,32 @@ async fn a_retry_with_the_same_key_finds_the_same_request() {
     // Without a key, a second call asks again.
     let third = d.post(&token, "/v1/builds/b1/cancel", json!({})).await;
     assert_ne!(third.body["id"], first.body["id"]);
+}
+
+#[test]
+fn hidden_values_leave_what_a_decision_needs() {
+    let mut call = json!({
+        "secret": {"name": "PLAY_KEY", "value": "s3cret"},
+        "has_secret": true,
+        "trigger_token_id": "t1",
+        "token_name": "agent",
+        "token": "oore_abc",
+        "credentials": {"user": "u", "pin": "1234"},
+        "tokens": ["oore_def"],
+    });
+    super::redact(&mut call);
+    assert_eq!(
+        call,
+        json!({
+            "secret": {"name": "PLAY_KEY", "value": "(hidden)"},
+            "has_secret": true,
+            "trigger_token_id": "t1",
+            "token_name": "agent",
+            "token": "(hidden)",
+            "credentials": "(hidden)",
+            "tokens": "(hidden)",
+        })
+    );
 }
 
 #[test]

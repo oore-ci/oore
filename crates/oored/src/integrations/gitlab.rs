@@ -189,6 +189,7 @@ fn with_gitlab_auth(
 
 #[derive(Deserialize)]
 struct GitLabUser {
+    id: i64,
     username: String,
     name: Option<String>,
 }
@@ -2305,7 +2306,8 @@ pub async fn gitlab_callback(
     }
 
     match exchange_gitlab_code(
-        &state,
+        &state.db,
+        &state.encryption_key,
         &code,
         &oauth_state.integration_id,
         &oauth_state.callback_url,
@@ -2339,17 +2341,78 @@ pub async fn gitlab_callback(
 /// in.
 const UNKNOWN_OAUTH_ACCOUNT: &str = "oauth-user";
 
+/// Checks that `user` may reconnect a source, because a second account would
+/// list every repository again beside the first's. Returns the installation to
+/// rename when it is saved under a name the account no longer has.
+///
+/// Only usernames are saved, so a new name is accepted when GitLab says the
+/// saved one is this same account, or that nobody has it any more.
+async fn check_oauth_account(
+    pool: &sqlx::SqlitePool,
+    client: &reqwest::Client,
+    host_url: &str,
+    access_token: &str,
+    integration_id: &str,
+    user: &GitLabUser,
+) -> Result<Option<String>, String> {
+    // The account that connected last comes first. Older versions could save
+    // more than one.
+    let saved: Vec<(String, String)> = sqlx::query_as(
+        "SELECT id, external_id FROM integration_installations \
+         WHERE integration_id = ?1 ORDER BY updated_at DESC, created_at DESC",
+    )
+    .bind(integration_id)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| format!("Failed to check the source's account: {e}"))?;
+    let username = &user.username;
+    if saved.iter().any(|(_, name)| name == username) {
+        return Ok(None);
+    }
+    let Some((installation_id, saved_name)) = saved.into_iter().next() else {
+        return Ok(None);
+    };
+    if saved_name != UNKNOWN_OAUTH_ACCOUNT {
+        let holders: Vec<GitLabUser> = async {
+            client
+                .get(format!("{host_url}/api/v4/users"))
+                .query(&[("username", saved_name.as_str())])
+                .header("Authorization", format!("Bearer {access_token}"))
+                .header("User-Agent", "oore-ci")
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await
+        }
+        .await
+        .map_err(|e: reqwest::Error| {
+            format!("Failed to check whether '{saved_name}' is now '{username}' on GitLab: {e}")
+        })?;
+        if holders.iter().any(|holder| holder.id != user.id) {
+            return Err(format!(
+                "This source is connected as '{saved_name}', not '{username}'. Sign in to GitLab as '{saved_name}', or add '{username}' as a new source"
+            ));
+        }
+        info!(
+            integration_id,
+            saved_name, username, "GitLab account has a new username"
+        );
+    }
+    Ok(Some(installation_id))
+}
+
 /// Exchange a GitLab authorization code for access + refresh tokens.
 ///
 /// Stores both tokens encrypted, activates the integration, creates an
 /// installation entry, and syncs projects.
 async fn exchange_gitlab_code(
-    app_state: &Arc<AppState>,
+    pool: &sqlx::SqlitePool,
+    encryption_key: &[u8],
     code: &str,
     integration_id: &str,
     callback_url: &str,
 ) -> Result<(), String> {
-    let pool = &app_state.db;
     let row = sqlx::query("SELECT host_url, auth_mode, status FROM integrations WHERE id = ?1")
         .bind(integration_id)
         .fetch_optional(pool)
@@ -2370,7 +2433,7 @@ async fn exchange_gitlab_code(
 
     let creds = load_decrypted_credentials(
         pool,
-        &app_state.encryption_key,
+        encryption_key,
         integration_id,
         &["oauth_client_id", "oauth_client_secret"],
     )
@@ -2413,48 +2476,27 @@ async fn exchange_gitlab_code(
         .json()
         .await
         .map_err(|e| format!("Failed to read GitLab user: {e}"))?;
+    let renamed_installation = check_oauth_account(
+        pool,
+        http_client,
+        &host_url,
+        &tokens.access_token,
+        integration_id,
+        &user,
+    )
+    .await?;
     let username = user.username;
     let display_name = user.name.unwrap_or_else(|| username.clone());
 
-    // A second account would list every repository again beside the first's.
-    let saved_account: Option<String> = sqlx::query_scalar(
-        "SELECT account_name FROM integration_installations \
-         WHERE integration_id = ?1 ORDER BY created_at LIMIT 1",
-    )
-    .bind(integration_id)
-    .fetch_optional(pool)
-    .await
-    .map_err(|e| format!("Failed to check the source's account: {e}"))?;
-    match saved_account {
-        Some(saved) if saved == UNKNOWN_OAUTH_ACCOUNT => {
-            sqlx::query(
-                "UPDATE integration_installations SET external_id = ?1, account_name = ?1 \
-                 WHERE integration_id = ?2 AND external_id = ?3",
-            )
-            .bind(&username)
-            .bind(integration_id)
-            .bind(UNKNOWN_OAUTH_ACCOUNT)
-            .execute(pool)
-            .await
-            .map_err(|e| format!("Failed to save the source's account: {e}"))?;
-        }
-        Some(saved) if saved != username => {
-            return Err(format!(
-                "This source is connected as '{saved}', not '{username}'. Sign in to GitLab as '{saved}', or add '{username}' as a new source"
-            ));
-        }
-        _ => {}
-    }
-
     // Integration stays `inactive` until ALL writes succeed.
     let now = now_unix();
-    let encrypted_access_token = crypto::encrypt(&tokens.access_token, &app_state.encryption_key)
+    let encrypted_access_token = crypto::encrypt(&tokens.access_token, encryption_key)
         .map_err(|e| format!("Failed to encrypt access_token: {e}"))?;
     let refresh_token = tokens
         .refresh_token
         .as_deref()
         .ok_or_else(|| "GitLab OAuth response omitted refresh_token".to_string())?;
-    let encrypted_refresh = crypto::encrypt(refresh_token, &app_state.encryption_key)
+    let encrypted_refresh = crypto::encrypt(refresh_token, encryption_key)
         .map_err(|e| format!("Failed to encrypt refresh_token: {e}"))?;
     let expires_at = tokens.expires_in.map(|seconds| now + seconds);
 
@@ -2483,6 +2525,18 @@ async fn exchange_gitlab_code(
     .await
     .map_err(|e| format!("Failed to store refresh_token: {e}"))?;
 
+    // The upsert below then finds the row, and the apps linked to its
+    // repositories stay linked.
+    if let Some(installation_id) = renamed_installation {
+        sqlx::query(
+            "UPDATE integration_installations SET external_id = ?1, account_name = ?1 WHERE id = ?2",
+        )
+        .bind(&username)
+        .bind(&installation_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| format!("Failed to save the source's account: {e}"))?;
+    }
     let inst_id: String = sqlx::query_scalar(
         "INSERT INTO integration_installations (id, integration_id, external_id, account_name, account_type, created_at, updated_at) \
          VALUES (?1, ?2, ?3, ?4, 'user', ?5, ?5) \

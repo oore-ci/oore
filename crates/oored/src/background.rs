@@ -110,6 +110,7 @@ struct CleanupArtifact {
 
 #[derive(Default)]
 struct CleanupTotals {
+    any_policy_enabled: bool,
     builds_expired: i64,
     artifacts_deleted: i64,
     bytes_reclaimed: i64,
@@ -614,7 +615,8 @@ async fn run_retention_cleanup(
         tokio::task::yield_now().await;
     }
 
-    if totals.builds_expired > 0 || policy.dry_run {
+    // With cleanup off everywhere there is nothing to report.
+    if totals.builds_expired > 0 || (policy.dry_run && totals.any_policy_enabled) {
         let summary = serde_json::json!({
             "builds_expired": totals.builds_expired,
             "artifacts_deleted": totals.artifacts_deleted,
@@ -665,6 +667,7 @@ async fn cleanup_project(
             cleaned: 0,
         });
     }
+    totals.any_policy_enabled = true;
 
     let candidate_ids = collect_retention_candidates(pool, project_id, &policy, now).await?;
     let candidate_count = candidate_ids.len();
@@ -1303,6 +1306,31 @@ mod tests {
             .fetch_optional(pool)
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_dry_run_reports_only_when_cleanup_is_on() {
+        let pool = pool().await;
+        set_policy(&pool, "count", "full").await;
+        let (storage, _dir) = folder();
+        let storage = Arc::new(RwLock::new(storage));
+        for (enabled, reports) in [(0, 0), (1, 1)] {
+            sqlx::query("UPDATE retention_policy SET enabled = ?1, dry_run = 1")
+                .bind(enabled)
+                .execute(&pool)
+                .await
+                .unwrap();
+            run_retention_cleanup(&pool, &storage).await.unwrap();
+            assert_eq!(
+                count(
+                    &pool,
+                    "SELECT COUNT(*) FROM audit_logs WHERE action = ?1",
+                    "retention_cleanup_completed"
+                )
+                .await,
+                reports
+            );
+        }
     }
 
     #[tokio::test]

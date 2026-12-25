@@ -1583,6 +1583,11 @@ pub async fn create_build(
 
     let requested_branch = trim_opt(req.branch);
     let mut commit_sha = trim_opt(req.commit_sha);
+    if commit_sha.as_deref().is_some_and(|sha| {
+        !matches!(sha.len(), 40 | 64) || !sha.bytes().all(|b| b.is_ascii_hexdigit())
+    }) {
+        return Err(invalid_input("commit_sha must be a full commit hash"));
+    }
     let trigger_ref = trim_opt(req.trigger_ref);
     let changelog = trim_opt(req.changelog);
     if changelog
@@ -2681,10 +2686,9 @@ pub(crate) async fn queue_rerun(
     let (timeout_minutes, approval_policy) = pipeline_gates(&pipeline_row);
     // `approval_requested_at` outlives the approval state, which is cleared
     // when a pending build ends without a decision.
-    // A store upload retried on its own stays gated whenever its source
-    // was, since that gate may have come from the workflow rather than the
-    // pipeline (a rehearsal's release goes through here). An environment's
-    // approval rule follows the build into its rerun.
+    // The gate may have come from the workflow rather than the pipeline, so
+    // the pipeline's policy alone cannot lift it. An environment's approval
+    // rule follows the build into its rerun.
     let source_gated = source_row
         .get::<Option<i64>, _>("approval_requested_at")
         .is_some();
@@ -2693,7 +2697,7 @@ pub(crate) async fn queue_rerun(
             .get("environment_approval")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false)
-        || (source_gated && (approval_policy.required || retry_steps.is_some()));
+        || source_gated;
     if let Some(snapshot) = config_snapshot.as_object_mut() {
         snapshot.insert(
             "timeout_secs".to_string(),
