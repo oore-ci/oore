@@ -257,26 +257,51 @@ pub(crate) fn sudo_checked(tool: &str, args: &[&OsStr], action: &str) -> anyhow:
     ensure_command_success(&output, action)
 }
 
-pub(crate) fn sudo_install_file(
-    source: &Path,
+/// Puts a root-owned file in place: stage it, let `validator` accept the
+/// stage, then rename it over `target`. A failure removes the stage.
+pub(crate) fn publish_root_file(
+    contents: &[u8],
+    stage: &Path,
     target: &Path,
     mode: &str,
-    action: &str,
+    validator: &[&str],
+    what: &str,
 ) -> anyhow::Result<()> {
-    sudo_checked(
-        "/usr/bin/install",
-        &[
-            OsStr::new("-o"),
-            OsStr::new("root"),
-            OsStr::new("-g"),
-            OsStr::new("wheel"),
-            OsStr::new("-m"),
-            OsStr::new(mode),
-            source.as_os_str(),
-            target.as_os_str(),
-        ],
-        action,
-    )
+    let mut source =
+        tempfile::NamedTempFile::new().with_context(|| format!("failed to stage {what}"))?;
+    source
+        .as_file()
+        .set_permissions(fs::Permissions::from_mode(0o600))?;
+    source.write_all(contents)?;
+    source.as_file_mut().sync_all()?;
+    let publish = (|| -> anyhow::Result<()> {
+        sudo_checked(
+            "/usr/bin/install",
+            &[
+                OsStr::new("-o"),
+                OsStr::new("root"),
+                OsStr::new("-g"),
+                OsStr::new("wheel"),
+                OsStr::new("-m"),
+                OsStr::new(mode),
+                source.path().as_os_str(),
+                stage.as_os_str(),
+            ],
+            &format!("staging {what}"),
+        )?;
+        let mut arguments: Vec<_> = validator[1..].iter().map(OsStr::new).collect();
+        arguments.push(stage.as_os_str());
+        sudo_checked(validator[0], &arguments, &format!("validating {what}"))?;
+        sudo_checked(
+            "/bin/mv",
+            &[OsStr::new("-f"), stage.as_os_str(), target.as_os_str()],
+            &format!("publishing {what}"),
+        )
+    })();
+    if publish.is_err() {
+        let _ = sudo_output("/bin/rm", &[OsStr::new("-f"), stage.as_os_str()]);
+    }
+    publish
 }
 
 pub(crate) fn sudo_rm_f(target: &Path, action: &str) -> anyhow::Result<()> {

@@ -15,10 +15,7 @@ use crate::install_manifest::{
     InstallComponent, InstallManifest, InstallProfile, InstallService, validate_repository,
     validate_sha256,
 };
-use crate::managed_services::{
-    legacy_v0141_service_is_owned, legacy_v0141_updater_is_owned, remove_legacy_v0141_updater,
-    remove_service, service_is_owned,
-};
+use crate::managed_services::{legacy_v0141_service_is_owned, remove_service, service_is_owned};
 use crate::sys_util::{self, path_exists};
 
 const PATH_BLOCK_START: &str = "# >>> oore PATH >>>";
@@ -62,7 +59,6 @@ struct RemovalPlan {
     path_edits: Vec<PathEdit>,
     component_targets: Vec<OwnedTarget>,
     purge_roots: Vec<PathBuf>,
-    legacy_updater: bool,
     updater_preserved: bool,
 }
 
@@ -89,7 +85,6 @@ struct BootstrapInstall {
 struct LegacyInstall {
     mode: LegacyInstallMode,
     services: Vec<InstallService>,
-    updater: bool,
     shell_path_files: Vec<String>,
     targets: Vec<OwnedTarget>,
 }
@@ -131,7 +126,7 @@ pub(crate) fn handle(args: UninstallArgs, terminal: Terminal) -> anyhow::Result<
     refuse_update_state(&install_root)?;
     let manifest_path = install_root.join("install-manifest.json");
     let mut sudo_keepalive = None;
-    let (installation, recorded_services, shell_path_files, component_targets, legacy_updater) =
+    let (installation, recorded_services, shell_path_files, component_targets) =
         match fs::symlink_metadata(&manifest_path) {
             Ok(_) => {
                 anyhow::ensure!(
@@ -159,7 +154,6 @@ pub(crate) fn handle(args: UninstallArgs, terminal: Terminal) -> anyhow::Result<
                             services,
                             manifest.shell_path_files,
                             targets,
-                            false,
                         )
                     }
                     Err(error) if args.ignore_invalid_manifest => {
@@ -178,7 +172,6 @@ pub(crate) fn handle(args: UninstallArgs, terminal: Terminal) -> anyhow::Result<
                             ALL_SERVICES.to_vec(),
                             SHELL_PATH_FILES.map(String::from).to_vec(),
                             targets,
-                            false,
                         )
                     }
                     Err(error) => return Err(error),
@@ -206,7 +199,6 @@ pub(crate) fn handle(args: UninstallArgs, terminal: Terminal) -> anyhow::Result<
                         legacy.services,
                         legacy.shell_path_files,
                         legacy.targets,
-                        legacy.updater,
                     )
                 } else {
                     let bootstrap = preflight_bootstrap_files(&install_root)?;
@@ -215,7 +207,6 @@ pub(crate) fn handle(args: UninstallArgs, terminal: Terminal) -> anyhow::Result<
                         Vec::new(),
                         bootstrap.shell_path_files,
                         bootstrap.targets,
-                        false,
                     )
                 }
             }
@@ -230,9 +221,8 @@ pub(crate) fn handle(args: UninstallArgs, terminal: Terminal) -> anyhow::Result<
     } else {
         preflight_path_edits(&install_root, &shell_path_files)?
     };
-    let updater_preserved = updater_service_present()?
-        && !legacy_updater
-        && !services.contains(&InstallService::Updater);
+    let updater_preserved =
+        updater_service_present()? && !services.contains(&InstallService::Updater);
     let purge_roots = if args.purge {
         preflight_purge_roots(&install_root)?
     } else {
@@ -249,7 +239,6 @@ pub(crate) fn handle(args: UninstallArgs, terminal: Terminal) -> anyhow::Result<
         path_edits,
         component_targets,
         purge_roots,
-        legacy_updater,
         updater_preserved,
     };
     terminal.note("Removal plan", format_plan(&plan, args.purge))?;
@@ -257,43 +246,15 @@ pub(crate) fn handle(args: UninstallArgs, terminal: Terminal) -> anyhow::Result<
         terminal.outro("No changes were made.")?;
         return Ok(());
     }
-    if (!plan.services.is_empty() || plan.legacy_updater) && !args.legacy_v0_1_41 {
+    if !plan.services.is_empty() && !args.legacy_v0_1_41 {
         sudo_keepalive = Some(crate::authorize_system_service_restart()?);
     }
     let _sudo_keepalive = sudo_keepalive;
 
     apply_path_edits(&mut plan.path_edits)?;
-    if plan.legacy_updater
-        && let Err(error) = remove_legacy_updater(&plan.install_root, terminal)
-    {
-        return match rollback_path_edits(&mut plan.path_edits) {
-            Ok(()) => Err(error.context("installed component files remain")),
-            Err(rollback_error) => Err(error.context(format!(
-                "updater removal failed, and restoring the shell PATH also failed: {rollback_error:#}"
-            ))),
-        };
-    }
-    if plan.legacy_updater
-        && let Err(error) = verify_legacy_updater_absent(&plan.install_root)
-    {
-        return match rollback_path_edits(&mut plan.path_edits) {
-            Ok(()) => Err(error.context(
-                "legacy updater removal could not be verified; installed component files remain",
-            )),
-            Err(rollback_error) => Err(error.context(format!(
-                "legacy updater removal could not be verified, and restoring the shell PATH also failed: {rollback_error:#}"
-            ))),
-        };
-    }
     if let Err(error) = remove_services(&plan.install_root, &plan.services, terminal) {
         return match rollback_path_edits(&mut plan.path_edits) {
-            Ok(()) if plan.legacy_updater => Err(error.context(
-                "the legacy updater was already removed; installed component files remain",
-            )),
             Ok(()) => Err(error),
-            Err(rollback_error) if plan.legacy_updater => Err(error.context(format!(
-                "the legacy updater was already removed, and restoring the shell PATH also failed: {rollback_error:#}"
-            ))),
             Err(rollback_error) => Err(error.context(format!(
                 "restoring the shell PATH also failed: {rollback_error:#}"
             ))),
@@ -301,15 +262,9 @@ pub(crate) fn handle(args: UninstallArgs, terminal: Terminal) -> anyhow::Result<
     }
     if let Err(error) = verify_services_absent(&plan.install_root, &plan.services) {
         return match rollback_path_edits(&mut plan.path_edits) {
-            Ok(()) if plan.legacy_updater => Err(error.context(
-                "service removal could not be verified; the legacy updater was already removed, and installed component files remain",
-            )),
             Ok(()) => Err(error.context(
                 "service removal could not be verified; installed component files remain",
             )),
-            Err(rollback_error) if plan.legacy_updater => Err(error.context(format!(
-                "service removal could not be verified; the legacy updater was already removed, and restoring the shell PATH also failed: {rollback_error:#}"
-            ))),
             Err(rollback_error) => Err(error.context(format!(
                 "service removal could not be verified, and restoring the shell PATH also failed: {rollback_error:#}"
             ))),
@@ -867,15 +822,22 @@ fn preflight_legacy_v0141(root: &Path) -> anyhow::Result<LegacyInstall> {
 
     let expected_services = match mode {
         LegacyInstallMode::All => &[
+            InstallService::Updater,
             InstallService::Web,
             InstallService::Runner,
             InstallService::Daemon,
         ][..],
-        LegacyInstallMode::Backend => &[InstallService::Runner, InstallService::Daemon][..],
+        LegacyInstallMode::Backend => &[
+            InstallService::Updater,
+            InstallService::Runner,
+            InstallService::Daemon,
+        ][..],
         LegacyInstallMode::Frontend => &[InstallService::Web][..],
     };
     let mut services = Vec::new();
+    // The updater goes first, so that it cannot act on a half-removed install.
     for service in [
+        InstallService::Updater,
         InstallService::Web,
         InstallService::Runner,
         InstallService::Daemon,
@@ -904,21 +866,6 @@ fn preflight_legacy_v0141(root: &Path) -> anyhow::Result<LegacyInstall> {
         }
     }
 
-    let updater = legacy_v0141_updater_is_owned(root)
-        .context("cannot prove exact v0.1.41 ownership of the updater service")?;
-    if has_control_plane {
-        anyhow::ensure!(
-            updater,
-            "the service-managed v0.1.41 {} installation requires the exact {UPDATER_SERVICE_LABEL} definition",
-            legacy_mode_label(mode)
-        );
-    } else {
-        anyhow::ensure!(
-            !updater,
-            "the v0.1.41 frontend installation does not own an updater service"
-        );
-    }
-
     let mut paths = BTreeSet::from(["INSTALL_MODE"]);
     if path_exists(&root.join("LICENSE"))? {
         paths.insert("LICENSE");
@@ -943,7 +890,6 @@ fn preflight_legacy_v0141(root: &Path) -> anyhow::Result<LegacyInstall> {
     Ok(LegacyInstall {
         mode,
         services,
-        updater,
         shell_path_files: Vec::new(),
         targets,
     })
@@ -1266,10 +1212,7 @@ fn format_plan(plan: &RemovalPlan, purge: bool) -> String {
             "  {} installed component path(s)",
             plan.component_targets.len()
         ),
-        format!(
-            "  {} managed service(s)",
-            plan.services.len() + usize::from(plan.legacy_updater)
-        ),
+        format!("  {} managed service(s)", plan.services.len()),
         format!("  {} verified shell PATH block(s)", plan.path_edits.len()),
     ];
     if purge {
@@ -1463,20 +1406,6 @@ fn remove_services(
     Ok(())
 }
 
-fn remove_legacy_updater(root: &Path, terminal: Terminal) -> anyhow::Result<()> {
-    let operation = terminal.operation(format!("Removing service {UPDATER_SERVICE_LABEL}"));
-    match remove_legacy_v0141_updater(root) {
-        Ok(()) => {
-            operation.done(format!("Removed service {UPDATER_SERVICE_LABEL}"));
-            Ok(())
-        }
-        Err(error) => {
-            operation.failed(format!("Could not remove service {UPDATER_SERVICE_LABEL}"));
-            Err(error).context("legacy updater removal stopped")
-        }
-    }
-}
-
 fn remove_component_targets(
     plan: &RemovalPlan,
     terminal: Terminal,
@@ -1603,15 +1532,6 @@ fn verify_services_absent(root: &Path, services: &[InstallService]) -> anyhow::R
             service.label()
         );
     }
-    Ok(())
-}
-
-fn verify_legacy_updater_absent(root: &Path) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        !legacy_v0141_updater_is_owned(root)
-            .context("could not verify removal of the legacy updater")?,
-        "legacy updater still exists after removal"
-    );
     Ok(())
 }
 

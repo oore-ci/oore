@@ -64,12 +64,6 @@ struct ServiceSnapshot {
     legacy_web: Option<LegacyWebSnapshot>,
 }
 
-#[derive(Debug)]
-struct LegacyUpdaterSnapshot {
-    definition: DefinitionSnapshot,
-    was_loaded: bool,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PreparedPathKind {
     Directory,
@@ -178,48 +172,20 @@ fn install_recovery_sudoers(user: &str) -> anyhow::Result<()> {
     if read_system_definition_bytes(target).is_ok_and(|current| current == contents.as_bytes()) {
         return Ok(());
     }
-    let mut source = tempfile::NamedTempFile::new().context("failed to stage the sudoers rule")?;
-    source
-        .as_file()
-        .set_permissions(fs::Permissions::from_mode(0o600))?;
-    source.write_all(contents.as_bytes())?;
-    source.as_file_mut().sync_all()?;
     // sudo skips sudoers.d files whose names contain a dot, so the stage stays
     // inert until the final rename.
     let stage = Path::new("/etc/sudoers.d").join(format!(
         ".oore-update-recovery.{}",
         uuid::Uuid::new_v4().simple()
     ));
-    let publish = (|| -> anyhow::Result<()> {
-        sudo_checked(
-            "/usr/bin/install",
-            &[
-                OsStr::new("-o"),
-                OsStr::new("root"),
-                OsStr::new("-g"),
-                OsStr::new("wheel"),
-                OsStr::new("-m"),
-                OsStr::new("0440"),
-                source.path().as_os_str(),
-                stage.as_os_str(),
-            ],
-            "staging the sudoers rule",
-        )?;
-        sudo_checked(
-            "/usr/sbin/visudo",
-            &[OsStr::new("-c"), OsStr::new("-f"), stage.as_os_str()],
-            "validating the sudoers rule",
-        )?;
-        sudo_checked(
-            "/bin/mv",
-            &[OsStr::new("-f"), stage.as_os_str(), target.as_os_str()],
-            "publishing the sudoers rule",
-        )
-    })();
-    if publish.is_err() {
-        let _ = sudo_output("/bin/rm", &[OsStr::new("-f"), stage.as_os_str()]);
-    }
-    publish
+    sys_util::publish_root_file(
+        contents.as_bytes(),
+        &stage,
+        target,
+        "0440",
+        &["/usr/sbin/visudo", "-c", "-f"],
+        "the sudoers rule",
+    )
 }
 
 fn remove_recovery_sudoers() -> anyhow::Result<()> {
@@ -579,134 +545,6 @@ pub(crate) fn launchd_job_exists(label: &str) -> anyhow::Result<bool> {
         launchd_job_state_for_label(&domain, label)?,
         LaunchdJobState::Loaded { .. }
     ))
-}
-
-pub(crate) fn legacy_v0141_updater_is_owned(root: &Path) -> anyhow::Result<bool> {
-    require_macos()?;
-    let root = validate_install_root(root)?;
-    let definition = legacy_updater_definition();
-    let definition_exists = definition
-        .try_exists()
-        .with_context(|| format!("failed to inspect {}", definition.display()))?;
-    let job = launchd_job_state_for_label("system", UPDATE_SERVICE_LABEL)?;
-    if !definition_exists {
-        return match job {
-            LaunchdJobState::Absent => Ok(false),
-            LaunchdJobState::Loaded { .. } => anyhow::bail!(
-                "{UPDATE_SERVICE_LABEL} is loaded without its service definition; refusing an ambiguous operation"
-            ),
-        };
-    }
-
-    let owner = service_owner(&root)?;
-    validate_legacy_updater_definition(&root, &owner)?;
-    if let LaunchdJobState::Loaded { program, .. } = job {
-        let expected = root.join("bin/oore");
-        anyhow::ensure!(
-            paths_refer_to_same_file(&program, &expected),
-            "loaded legacy updater job uses foreign executable {}",
-            program.display()
-        );
-    }
-    Ok(true)
-}
-
-pub(crate) fn remove_legacy_v0141_updater(root: &Path) -> anyhow::Result<()> {
-    require_macos()?;
-    let root = validate_install_root(root)?;
-    if !legacy_v0141_updater_is_owned(&root)? {
-        return Ok(());
-    }
-    require_privileged_access()?;
-
-    let definition_path = legacy_updater_definition();
-    let metadata = fs::symlink_metadata(&definition_path)?;
-    let snapshot = LegacyUpdaterSnapshot {
-        definition: DefinitionSnapshot {
-            contents: read_system_definition_bytes(&definition_path)?,
-            mode: metadata.permissions().mode() & 0o777,
-        },
-        was_loaded: matches!(
-            launchd_job_state_for_label("system", UPDATE_SERVICE_LABEL)?,
-            LaunchdJobState::Loaded { .. }
-        ),
-    };
-    ensure_legacy_updater_snapshot_unchanged(&root, &snapshot)?;
-
-    let removal = (|| -> anyhow::Result<()> {
-        stop_system_job(UPDATE_SERVICE_LABEL)?;
-        remove_system_definition(&definition_path)?;
-        anyhow::ensure!(
-            !definition_path.exists(),
-            "failed to remove {}",
-            definition_path.display()
-        );
-        Ok(())
-    })();
-    if let Err(error) = removal {
-        if let Err(rollback_error) = restore_legacy_updater_snapshot(&snapshot) {
-            anyhow::bail!(
-                "{error:#}; restoring the previous updater service also failed: {rollback_error:#}"
-            );
-        }
-        return Err(error);
-    }
-    Ok(())
-}
-
-fn ensure_legacy_updater_snapshot_unchanged(
-    root: &Path,
-    snapshot: &LegacyUpdaterSnapshot,
-) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        legacy_v0141_updater_is_owned(root)?,
-        "legacy updater ownership changed before removal"
-    );
-    let path = legacy_updater_definition();
-    let metadata = fs::symlink_metadata(&path)?;
-    anyhow::ensure!(
-        metadata.permissions().mode() & 0o777 == snapshot.definition.mode
-            && read_system_definition_bytes(&path)? == snapshot.definition.contents,
-        "legacy updater definition changed before removal"
-    );
-    let loaded = matches!(
-        launchd_job_state_for_label("system", UPDATE_SERVICE_LABEL)?,
-        LaunchdJobState::Loaded { .. }
-    );
-    anyhow::ensure!(
-        loaded == snapshot.was_loaded,
-        "legacy updater loaded state changed before removal"
-    );
-    Ok(())
-}
-
-fn restore_legacy_updater_snapshot(snapshot: &LegacyUpdaterSnapshot) -> anyhow::Result<()> {
-    let mut failures = Vec::new();
-    if let Err(error) = stop_system_job(UPDATE_SERVICE_LABEL) {
-        failures.push(format!("failed to stop the replacement updater: {error:#}"));
-    }
-    let path = legacy_updater_definition();
-    if let Err(error) = publish_system_definition(
-        UPDATE_SERVICE_LABEL,
-        &path,
-        &snapshot.definition.contents,
-        snapshot.definition.mode,
-    ) {
-        failures.push(format!(
-            "failed to restore the updater definition: {error:#}"
-        ));
-    }
-    if failures.is_empty()
-        && snapshot.was_loaded
-        && let Err(error) = load_system_definition(UPDATE_SERVICE_LABEL, &path)
-    {
-        failures.push(format!("failed to reload the previous updater: {error:#}"));
-    }
-    if failures.is_empty() {
-        Ok(())
-    } else {
-        anyhow::bail!(failures.join("; "))
-    }
 }
 
 pub(crate) fn service_is_owned(root: &Path, service: InstallService) -> anyhow::Result<bool> {
@@ -1313,10 +1151,6 @@ fn validate_legacy_runner_definition(root: &Path, owner: &ServiceOwner) -> anyho
     Ok(())
 }
 
-fn legacy_updater_definition() -> PathBuf {
-    Path::new("/Library/LaunchDaemons").join(format!("{UPDATE_SERVICE_LABEL}.plist"))
-}
-
 fn validate_legacy_updater_definition(root: &Path, owner: &ServiceOwner) -> anyhow::Result<()> {
     const KEYS: &[&str] = &[
         "Label",
@@ -1329,7 +1163,7 @@ fn validate_legacy_updater_definition(root: &Path, owner: &ServiceOwner) -> anyh
         "StandardErrorPath",
     ];
     let (document, arguments) = validate_legacy_plist_base(
-        &legacy_updater_definition(),
+        &InstallService::Updater.definition(),
         None,
         &LegacyPlistPolicy {
             label: UPDATE_SERVICE_LABEL,
@@ -2081,66 +1915,25 @@ fn publish_definition_with_mode(
     contents: &[u8],
     mode: u32,
 ) -> anyhow::Result<()> {
-    publish_system_definition(service.label(), &service.definition(), contents, mode)
-}
-
-fn publish_system_definition(
-    label: &str,
-    target: &Path,
-    contents: &[u8],
-    mode: u32,
-) -> anyhow::Result<()> {
     let mode_argument = match mode {
         0o600 => "0600",
         0o644 => "0644",
         _ => anyhow::bail!("refusing to publish an unsupported service definition mode {mode:o}"),
     };
-    let mut source =
-        tempfile::NamedTempFile::new().context("failed to stage service definition")?;
-    source
-        .as_file()
-        .set_permissions(fs::Permissions::from_mode(0o600))?;
-    source.write_all(contents)?;
-    source.as_file_mut().sync_all()?;
-    let protected_stage = Path::new("/Library/LaunchDaemons").join(format!(
+    let target = &service.definition();
+    let stage = Path::new("/Library/LaunchDaemons").join(format!(
         ".{}.{}.plist",
-        label,
+        service.label(),
         uuid::Uuid::new_v4()
     ));
-    let publish = (|| -> anyhow::Result<()> {
-        sudo_checked(
-            "/usr/bin/install",
-            &[
-                OsStr::new("-o"),
-                OsStr::new("root"),
-                OsStr::new("-g"),
-                OsStr::new("wheel"),
-                OsStr::new("-m"),
-                OsStr::new(mode_argument),
-                source.path().as_os_str(),
-                protected_stage.as_os_str(),
-            ],
-            "staging the launchd service definition",
-        )?;
-        sudo_checked(
-            "/usr/bin/plutil",
-            &[OsStr::new("-lint"), protected_stage.as_os_str()],
-            "validating the launchd service definition",
-        )?;
-        sudo_checked(
-            "/bin/mv",
-            &[
-                OsStr::new("-f"),
-                protected_stage.as_os_str(),
-                target.as_os_str(),
-            ],
-            "publishing the launchd service definition",
-        )
-    })();
-    if publish.is_err() {
-        let _ = sudo_output("/bin/rm", &[OsStr::new("-f"), protected_stage.as_os_str()]);
-    }
-    publish?;
+    sys_util::publish_root_file(
+        contents,
+        &stage,
+        target,
+        mode_argument,
+        &["/usr/bin/plutil", "-lint"],
+        "the launchd service definition",
+    )?;
     let metadata = fs::symlink_metadata(target)
         .with_context(|| format!("failed to inspect {}", target.display()))?;
     anyhow::ensure!(
@@ -2170,14 +1963,9 @@ fn read_system_definition_bytes(path: &Path) -> anyhow::Result<Vec<u8>> {
 }
 
 fn remove_definition(service: InstallService) -> anyhow::Result<()> {
-    let target = service.definition();
-    remove_system_definition(&target)
-}
-
-fn remove_system_definition(target: &Path) -> anyhow::Result<()> {
     sudo_checked(
         "/bin/rm",
-        &[OsStr::new("-f"), target.as_os_str()],
+        &[OsStr::new("-f"), service.definition().as_os_str()],
         "removing the launchd service definition",
     )
 }
@@ -2234,10 +2022,7 @@ fn load_system_definition(label: &str, target: &Path) -> anyhow::Result<()> {
 }
 
 fn stop_service(service: InstallService) -> anyhow::Result<()> {
-    stop_system_job(service.label())
-}
-
-fn stop_system_job(label: &str) -> anyhow::Result<()> {
+    let label = service.label();
     if matches!(
         launchd_job_state_for_label("system", label)?,
         LaunchdJobState::Absent
