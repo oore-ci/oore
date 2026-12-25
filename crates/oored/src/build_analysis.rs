@@ -1,7 +1,6 @@
 //! `dart analyze` summaries reported by runners, and how they compare with
 //! the baseline build on the base branch.
 
-use crate::util::{conflict, forbidden, not_found};
 use std::sync::Arc;
 
 use axum::Json;
@@ -17,28 +16,15 @@ use crate::artifact_sizes::{BaselineData, find_baseline};
 use crate::extractors::AuthUser;
 use crate::logs::require_build_log_read;
 use crate::runners::RunnerAuth;
-use crate::util::now_unix;
-
-use crate::util::ApiResult;
+use crate::util::{
+    ApiResult, conflict, forbidden, not_found, now_unix, store_error, truncate_bytes,
+};
 
 /// Diagnostics kept per build; the counts include every diagnostic.
 const MAX_DIAGNOSTICS: usize = 50;
 const MAX_MESSAGE_BYTES: usize = 1024;
 const MAX_FILE_BYTES: usize = 512;
 const MAX_CODE_BYTES: usize = 128;
-
-use crate::util::store_error;
-
-fn truncate(value: &str, max_bytes: usize) -> String {
-    if value.len() <= max_bytes {
-        return value.to_string();
-    }
-    let mut end = max_bytes;
-    while !value.is_char_boundary(end) {
-        end -= 1;
-    }
-    value[..end].to_string()
-}
 
 /// `POST /v1/runners/{runner_id}/jobs/{job_id}/analysis`
 pub async fn report_job_analysis(
@@ -47,12 +33,7 @@ pub async fn report_job_analysis(
     runner_auth: RunnerAuth,
     Json(report): Json<RunnerAnalyzerReport>,
 ) -> ApiResult<OkResponse> {
-    if runner_auth.runner_id != runner_id {
-        return Err(forbidden(
-            "runner_mismatch",
-            "Runner token does not match the requested runner ID",
-        ));
-    }
+    runner_auth.require(&runner_id)?;
     let row = sqlx::query("SELECT runner_id, status FROM builds WHERE id = ?1")
         .bind(&job_id)
         .fetch_optional(&state.db)
@@ -90,9 +71,9 @@ pub(crate) async fn record_analysis(
         .take(MAX_DIAGNOSTICS)
         .map(|diagnostic| AnalyzerDiagnostic {
             severity: diagnostic.severity,
-            code: truncate(&diagnostic.code, MAX_CODE_BYTES),
-            message: truncate(&diagnostic.message, MAX_MESSAGE_BYTES),
-            file: truncate(&diagnostic.file, MAX_FILE_BYTES),
+            code: truncate_bytes(&diagnostic.code, MAX_CODE_BYTES).to_string(),
+            message: truncate_bytes(&diagnostic.message, MAX_MESSAGE_BYTES).to_string(),
+            file: truncate_bytes(&diagnostic.file, MAX_FILE_BYTES).to_string(),
             line: diagnostic.line.max(0),
             column: diagnostic.column.max(0),
         })

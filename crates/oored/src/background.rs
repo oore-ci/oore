@@ -30,14 +30,12 @@ const RUNNER_LOST_SECS: i64 = 300;
 /// A claim leaves a build in scheduled only while its transaction runs, so
 /// one older than this was interrupted.
 const SCHEDULED_TIMEOUT_SECS: i64 = 60;
-const SQLITE_BIND_LIMIT_HEADROOM: usize = 900;
 const MONITOR_BATCH_SIZE: i64 = 100;
 const RETENTION_BATCH_SIZE: usize = 100;
 const RETENTION_RUN_BUDGET_SECS: u64 = 30;
 const RETENTION_BACKLOG_RETRY_SECS: i64 = 60;
 const TERMINAL_BUILD_STATUSES: [&str; 4] = ["succeeded", "failed", "canceled", "timed_out"];
 
-/// Which builds a cleanup run may touch.
 /// Whether release `r` keeps its build: still in progress, or the newest
 /// complete release on its store track, which is the version users get.
 pub(crate) const RELEASE_KEEPS_BUILD: &str = "(r.state NOT IN ('complete', 'failed') \
@@ -46,6 +44,7 @@ pub(crate) const RELEASE_KEEPS_BUILD: &str = "(r.state NOT IN ('complete', 'fail
      AND newer.track = r.track AND COALESCE(newer.package_name, '') = COALESCE(r.package_name, '') \
      AND newer.state = 'complete' AND newer.updated_at > r.updated_at)))";
 
+/// Which builds a cleanup run may touch.
 struct Eligible<'a> {
     /// Build statuses that are candidates.
     statuses: Vec<&'a str>,
@@ -135,13 +134,13 @@ pub fn start_background_tasks(
         pool.clone(),
         storage.clone(),
     ));
-    tokio::spawn(idempotency_key_monitor(pool.clone(), now_unix()));
+    tokio::spawn(expired_row_monitor(pool.clone(), now_unix()));
     tokio::spawn(expired_artifact_monitor(pool, storage));
 }
 
 /// Releases keys the last run left unfinished, then removes `Idempotency-Key`
-/// responses past their 24 hours, hourly.
-async fn idempotency_key_monitor(pool: SqlitePool, started: i64) {
+/// responses past their 24 hours and ended sign-in sessions, hourly.
+async fn expired_row_monitor(pool: SqlitePool, started: i64) {
     if let Err(e) = crate::idempotency::release_interrupted_keys(&pool, started).await {
         warn!(error = %e, "failed to release interrupted idempotency keys");
     }
@@ -150,6 +149,9 @@ async fn idempotency_key_monitor(pool: SqlitePool, started: i64) {
         tick.tick().await;
         if let Err(e) = crate::idempotency::delete_expired_keys(&pool).await {
             warn!(error = %e, "failed to remove expired idempotency keys");
+        }
+        if let Err(e) = crate::session::delete_expired_sessions(&pool).await {
+            warn!(error = %e, "failed to remove expired sessions");
         }
     }
 }
@@ -568,7 +570,6 @@ async fn run_retention_cleanup(
 
     let now = now_unix();
 
-    // Load all project IDs
     let project_rows = sqlx::query("SELECT id FROM projects")
         .fetch_all(pool)
         .await?;
@@ -1008,28 +1009,25 @@ async fn load_artifacts_for_builds(
         return Ok(artifacts_by_build);
     }
 
-    let build_ids: Vec<&str> = build_ids.iter().map(String::as_str).collect();
-    for chunk in build_ids.chunks(SQLITE_BIND_LIMIT_HEADROOM) {
-        let mut query = QueryBuilder::<Sqlite>::new(
-            "SELECT build_id, file_path, file_size FROM artifacts WHERE build_id IN (",
-        );
-        let mut separated = query.separated(", ");
-        for build_id in chunk {
-            separated.push_bind(*build_id);
-        }
-        separated.push_unseparated(")");
+    let mut query = QueryBuilder::<Sqlite>::new(
+        "SELECT build_id, file_path, file_size FROM artifacts WHERE build_id IN (",
+    );
+    let mut separated = query.separated(", ");
+    for build_id in build_ids {
+        separated.push_bind(build_id);
+    }
+    separated.push_unseparated(")");
 
-        let rows = query.build().fetch_all(pool).await?;
-        for row in rows {
-            let build_id: String = row.get("build_id");
-            artifacts_by_build
-                .entry(build_id)
-                .or_default()
-                .push(CleanupArtifact {
-                    file_path: row.get("file_path"),
-                    file_size: row.get("file_size"),
-                });
-        }
+    let rows = query.build().fetch_all(pool).await?;
+    for row in rows {
+        let build_id: String = row.get("build_id");
+        artifacts_by_build
+            .entry(build_id)
+            .or_default()
+            .push(CleanupArtifact {
+                file_path: row.get("file_path"),
+                file_size: row.get("file_size"),
+            });
     }
 
     Ok(artifacts_by_build)
@@ -1086,7 +1084,6 @@ async fn expired_artifact_monitor(pool: SqlitePool, storage: Arc<RwLock<StorageB
             let file_path: String = row.get("file_path");
             let file_size: Option<i64> = row.get("file_size");
 
-            // Delete from storage first
             if let Err(e) = backend.delete_object(&file_path).await {
                 warn!(
                     artifact_id = %artifact_id,

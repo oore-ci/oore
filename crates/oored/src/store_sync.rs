@@ -26,7 +26,7 @@ use sqlx::{FromRow, SqlitePool};
 use tracing::{error, info, warn};
 
 use crate::AppState;
-use crate::app_store_connect::{AppStoreConnect, AscListedVersion};
+use crate::app_store_connect::{AppStoreConnect, AscApi, AscListedVersion};
 use crate::app_store_publish;
 use crate::extractors::AuthUser;
 use crate::project_rbac::{
@@ -389,6 +389,10 @@ pub(crate) async fn sync(
             }
         };
         for found in found {
+            // One sync at a time from the check to the insert, so two running
+            // together do not both add it.
+            static ADOPTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+            let _adopting = ADOPTING.lock().await;
             if already_known(&state.db, &app, &found).await? {
                 continue;
             }

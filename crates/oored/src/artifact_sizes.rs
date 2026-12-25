@@ -1,21 +1,18 @@
 //! Artifact sizes per build and their change from a baseline build: the latest
 //! earlier successful build of the same pipeline on the base branch.
 
-use crate::util::{internal_err, not_found};
 use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::{Path, State};
 use oore_contract::{ArtifactSizeComparison, BuildSizeBaseline, BuildSizeReport, SizeBudget};
 use sqlx::{Row, SqlitePool};
-use tracing::{error, warn};
+use tracing::warn;
 
 use crate::AppState;
 use crate::artifacts::require_project_artifact_read;
 use crate::extractors::AuthUser;
-use crate::util::now_unix;
-
-use crate::util::ApiResult;
+use crate::util::{ApiResult, map_store_error, not_found, now_unix};
 
 /// Remember an artifact's size once its upload is finished. Best effort: a
 /// missing size only leaves a gap in the comparison.
@@ -41,20 +38,11 @@ pub async fn get_build_size_report(
     auth: AuthUser,
     Path(build_id): Path<String>,
 ) -> ApiResult<BuildSizeReport> {
-    let store_error = |e: sqlx::Error| {
-        error!(error = %e, "failed to load artifact sizes");
-        internal_err("store_error", "Failed to load artifact sizes")
-    };
-    let project_id: String = sqlx::query_scalar("SELECT project_id FROM builds WHERE id = ?1")
-        .bind(&build_id)
-        .fetch_optional(&state.db)
-        .await
-        .map_err(store_error)?
-        .ok_or_else(|| not_found("not_found", "Build not found"))?;
+    let project_id = crate::logs::load_build_project_id(&state.db, &build_id).await?;
     require_project_artifact_read(&state.db, &auth, &project_id).await?;
     load_size_report(&state.db, &build_id)
         .await
-        .map_err(store_error)?
+        .map_err(map_store_error("Failed to load artifact sizes"))?
         .map(Json)
         .ok_or_else(|| not_found("not_found", "Build not found"))
 }

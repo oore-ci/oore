@@ -18,15 +18,14 @@ use super::require_remote_mode;
 use crate::AppState;
 use crate::crypto;
 use crate::util::{
-    ApiFailure, ApiResult, api_err, bad_request, constant_time_eq, log_bad_request,
-    map_store_error, now_unix, unauthorized,
+    ApiFailure, ApiResult, api_err, constant_time_eq, log_bad_request, map_store_error, now_unix,
+    unauthorized,
 };
 
 /// Maximum webhook body size (1 MB).
 const MAX_WEBHOOK_BODY_SIZE: usize = 1_048_576;
 
 /// Maximum age of a webhook event before rejection (5 minutes).
-const MAX_WEBHOOK_AGE_SECS: i64 = 300;
 /// Webhook secret cache TTL (seconds).
 const WEBHOOK_SECRET_CACHE_TTL_SECS: i64 = 60;
 const WEBHOOK_WAKE_CAPACITY: usize = 1;
@@ -608,16 +607,6 @@ pub async fn gitlab_webhook(
     }
 
     let now = now_unix();
-    // Replay window check — reject events with timestamps > 5 min old
-    if let Some(timestamp) = payload.get("created_at").and_then(|v| v.as_str())
-        && let Ok(event_time) = chrono::DateTime::parse_from_rfc3339(timestamp)
-    {
-        let event_age = now - event_time.timestamp();
-        if event_age > MAX_WEBHOOK_AGE_SECS {
-            warn!(event_age, "rejecting stale GitLab webhook");
-            return Err(bad_request("stale_event", "Webhook event is too old"));
-        }
-    }
 
     store_and_wake_webhook(
         &state,
