@@ -7472,6 +7472,91 @@
         ]
       }
     },
+    "/v1/pipelines/{pipeline_id}/plan": {
+      "get": {
+        "tags": [
+          "Pipelines"
+        ],
+        "summary": "Plan a pipeline at a branch",
+        "description": "Reads the pipeline's repository file at `ref` and resolves the steps a\nbuild would run there. Without a file, the pipeline's own settings are\nplanned. A file that does not validate is reported in `result.errors`.\nEnvironment values are never returned and secret references stay as\nwritten.",
+        "operationId": "plan_pipeline_ref",
+        "parameters": [
+          {
+            "name": "pipeline_id",
+            "in": "path",
+            "description": "Pipeline ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "ref",
+            "in": "query",
+            "description": "Branch, tag, or commit; defaults to the project default branch",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "workflow",
+            "in": "query",
+            "description": "Version 2 workflow; defaults to the pipeline's default workflow, then the file's first",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "platform",
+            "in": "query",
+            "description": "Plan only this platform",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/BuildPlatform"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Plan or validation errors",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PipelineRefPlanResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid ref",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Pipeline not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
     "/v1/pipelines/{pipeline_id}/publish/app-store": {
       "get": {
         "tags": [
@@ -28784,6 +28869,36 @@
               "null"
             ],
             "description": "Test report the step writes, when it declares one."
+          }
+        }
+      },
+      "PipelineRefPlanResponse": {
+        "type": "object",
+        "description": "`GET /v1/pipelines/{pipeline_id}/plan`: what a build would run at a ref.",
+        "required": [
+          "pipeline_id",
+          "result"
+        ],
+        "properties": {
+          "path": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The repository file that was planned. Left out when there is none, and\nthe pipeline's own settings were planned instead."
+          },
+          "pipeline_id": {
+            "type": "string"
+          },
+          "ref": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The branch, tag or commit that was read. Left out when none was asked\nfor and the app has no default branch."
+          },
+          "result": {
+            "$ref": "#/components/schemas/PlanPipelineResponse"
           }
         }
       },

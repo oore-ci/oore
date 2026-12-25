@@ -57,6 +57,7 @@ pub const EXPOSURE: &[(&str, Exposure)] = &[
     ("get_pipeline_app_store_publish", Read),
     ("get_pipeline_google_play_publish", Read),
     ("list_pipeline_workflow_settings", Read),
+    ("plan_pipeline_ref", Read),
     ("get_project", Read),
     ("detect_project_app", Read),
     ("list_project_artifacts", Read),
