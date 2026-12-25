@@ -140,6 +140,9 @@ struct DueBuild {
     /// The integration it reports to. Empty for a build without a source,
     /// which only has to be marked.
     source: String,
+    /// The account on the source. One of them can be suspended while the
+    /// others work.
+    installation: String,
     /// What it writes to on the source. Builds that share one of these
     /// report one after the other, in the queue's order.
     targets: Vec<String>,
@@ -177,9 +180,9 @@ struct Reporter {
     /// Sources that limit requests: until when, and how often in a row.
     paused: HashMap<String, (i64, u32)>,
     paces: HashMap<String, Arc<WritePace>>,
-    /// Sources whose last report failed because of them.
+    /// Installations whose last report failed because of the source.
     down: HashSet<String>,
-    /// Sources that took a report again after that.
+    /// Installations that took a report again after that.
     recovered: HashSet<String>,
 }
 
@@ -216,21 +219,21 @@ impl Reporter {
     /// Queues every due build that is not being reported.
     async fn load_due(&mut self) -> anyhow::Result<()> {
         // What waits for its next try need not wait for a source that is back.
-        for source in std::mem::take(&mut self.recovered) {
+        for installation in std::mem::take(&mut self.recovered) {
             sqlx::query(
                 "UPDATE builds SET scm_report_after = NULL \
                  WHERE scm_reported_status IS NOT status AND scm_report_after IS NOT NULL \
                    AND project_id IN (SELECT p.id FROM projects p \
                      JOIN integration_repositories r ON r.id = p.repository_id \
-                     JOIN integration_installations inst ON inst.id = r.installation_id \
-                     WHERE inst.integration_id = ?1)",
+                     WHERE r.installation_id = ?1)",
             )
-            .bind(source)
+            .bind(installation)
             .execute(&self.pool)
             .await?;
         }
         let rows = sqlx::query(
             "SELECT b.id, b.pipeline_id, b.commit_sha, i.id AS source, i.provider, \
+                    r.installation_id, \
                     r.id AS repository_id, r.full_name, \
                     CAST(json_extract(w.payload, '$.number') AS INTEGER) AS pr_number \
              FROM builds b \
@@ -271,6 +274,9 @@ impl Reporter {
                 DueBuild {
                     id: row.get("id"),
                     source: row.get::<Option<String>, _>("source").unwrap_or_default(),
+                    installation: row
+                        .get::<Option<String>, _>("installation_id")
+                        .unwrap_or_default(),
                     targets,
                 }
             })
@@ -323,13 +329,18 @@ impl Reporter {
                 (error.id(), ReportOutcome::Failed)
             }
         };
-        let Some(DueBuild { source, .. }) = self.reporting.remove(&id) else {
+        let Some(DueBuild {
+            source,
+            installation,
+            ..
+        }) = self.reporting.remove(&id)
+        else {
             return;
         };
         match outcome {
             ReportOutcome::Reported { sent } => {
-                if sent && self.down.remove(&source) {
-                    self.recovered.insert(source.clone());
+                if sent && self.down.remove(&installation) {
+                    self.recovered.insert(installation);
                 }
                 // Reports sent before the limit may still succeed during it.
                 if self
@@ -342,7 +353,7 @@ impl Reporter {
             }
             ReportOutcome::Failed => {}
             ReportOutcome::SourceDown => {
-                self.down.insert(source);
+                self.down.insert(installation);
             }
             ReportOutcome::RateLimited { wait_secs } => {
                 let now = now_unix();
@@ -2877,6 +2888,29 @@ mod tests {
         look(&mut reporter).await;
         assert_eq!(reported_status(&pool).await.as_deref(), Some("succeeded"));
         assert!(calls.load(SeqCst) < 40);
+    }
+
+    #[tokio::test]
+    async fn an_account_that_works_does_not_hurry_one_that_is_suspended() {
+        let key = vec![7u8; 32];
+        let pool = gitlab_pool("http://127.0.0.1:9", &key).await;
+        let mut reporter = Reporter::new(pool, &key, "");
+        for (installation, outcome) in [
+            ("suspended", ReportOutcome::SourceDown),
+            ("busy", ReportOutcome::Reported { sent: true }),
+        ] {
+            let task = reporter.running.spawn(async move { outcome });
+            let build = DueBuild {
+                id: installation.to_string(),
+                source: "i1".to_string(),
+                installation: installation.to_string(),
+                targets: Vec::new(),
+            };
+            reporter.reporting.insert(task.id(), build);
+            finish_one(&mut reporter).await;
+        }
+        assert!(reporter.recovered.is_empty());
+        assert!(reporter.down.contains("suspended"));
     }
 
     #[tokio::test]
