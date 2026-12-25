@@ -2355,7 +2355,7 @@ pub async fn build_router_with_recovery(
         )
         .route(
             "/v1/builds/{build_id}/retry-step",
-            post(step_retry::retry_build_step),
+            post(step_retry::retry_build_step).layer(idem()),
         )
         .route(
             "/v1/builds/{build_id}/tests",

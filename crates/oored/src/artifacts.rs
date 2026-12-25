@@ -1,8 +1,9 @@
+use std::ops::Range;
 use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::{Path, Query, Request, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use oore_contract::{
     Artifact, ArtifactDownloadLinkResponse, CompleteArtifactRequest, CompleteArtifactResponse,
@@ -575,12 +576,64 @@ pub async fn upload_local_artifact(
     }
 }
 
+/// The part of a file a request asks for. `None` for all of it, also when the
+/// range is malformed, is a list, or belongs to other bytes than `etag`.
+/// `Some(None)` when the file has no such part.
+fn requested_range(headers: &HeaderMap, size: u64, etag: &str) -> Option<Option<Range<u64>>> {
+    let mut values = headers.get_all(header::RANGE).iter();
+    let value = values.next()?.to_str().ok()?;
+    let other_bytes = headers
+        .get(header::IF_RANGE)
+        .is_some_and(|known| known != etag);
+    if values.next().is_some() || other_bytes || size == 0 {
+        return None;
+    }
+    let number = |text: &str| {
+        let digits = !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+        digits.then(|| text.parse().unwrap_or(u64::MAX))
+    };
+    let (unit, range) = value.split_once('=')?;
+    let (first, last) = range.trim().split_once('-')?;
+    if !unit.trim().eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    if first.is_empty() {
+        let length: u64 = number(last)?;
+        return Some((length > 0).then(|| size.saturating_sub(length)..size));
+    }
+    let start = number(first)?;
+    let end = if last.is_empty() {
+        size
+    } else {
+        let last = number(last)?;
+        if last < start {
+            return None;
+        }
+        last.saturating_add(1).min(size)
+    };
+    Some((start < size).then_some(start..end))
+}
+
+/// Whether the client continues other bytes than `etag`. Android's download
+/// manager sends `If-Match` to resume.
+fn wants_other_bytes(headers: &HeaderMap, etag: &str) -> bool {
+    let mut known = headers.get_all(header::IF_MATCH).iter().peekable();
+    known.peek().is_some()
+        && !known
+            .filter_map(|value| value.to_str().ok())
+            .flat_map(|value| value.split(','))
+            .any(|known| ["*", etag].contains(&known.trim()))
+}
+
 /// `GET /v1/artifacts/local-download/{token}` — signed local artifact download endpoint.
 ///
-/// Used only when local artifact storage backend is active.
+/// Used only when local artifact storage backend is active. A client whose
+/// connection broke can ask for the rest with `Range`, as long as the link works.
 pub async fn download_local_artifact(
     State(state): State<Arc<AppState>>,
     Path(token): Path<String>,
+    method: Method,
+    headers: HeaderMap,
 ) -> Result<Response, ApiFailure> {
     let client = {
         let storage = state.storage.read().await;
@@ -601,16 +654,54 @@ pub async fn download_local_artifact(
         ));
     };
 
+    let size = payload.size;
+    let etag = HeaderValue::from_str(&payload.etag).expect("a quoted hash is a header value");
+    if wants_other_bytes(&headers, &payload.etag) {
+        return Ok((StatusCode::PRECONDITION_FAILED, [(header::ETAG, etag)]).into_response());
+    }
+    // `Range` only has a meaning for GET.
+    let range = match requested_range(&headers, size, &payload.etag) {
+        Some(range) if method == Method::GET => range.map(Some),
+        _ => Some(None),
+    };
+    let Some(range) = range else {
+        let content_range = format!("bytes */{size}");
+        return Ok((
+            StatusCode::RANGE_NOT_SATISFIABLE,
+            [(header::CONTENT_RANGE, content_range)],
+        )
+            .into_response());
+    };
+    let status = if range.is_some() {
+        StatusCode::PARTIAL_CONTENT
+    } else {
+        StatusCode::OK
+    };
+    let content_range = range
+        .as_ref()
+        .map(|range| format!("bytes {}-{}/{size}", range.start, range.end - 1));
+    let range = range.unwrap_or(0..size);
+    let length = range.end - range.start;
     let disposition = format!("attachment; filename=\"{}\"", payload.file_name);
-    let mut response = (StatusCode::OK, payload.bytes).into_response();
-    response.headers_mut().insert(
+    let body = payload
+        .into_body(range)
+        .await
+        .map_err(log_internal_err("storage_error", "Failed to load artifact"))?;
+
+    let mut response = (status, body).into_response();
+    let response_headers = response.headers_mut();
+    response_headers.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/octet-stream"),
     );
     if let Ok(value) = HeaderValue::from_str(&disposition) {
-        response
-            .headers_mut()
-            .insert(header::CONTENT_DISPOSITION, value);
+        response_headers.insert(header::CONTENT_DISPOSITION, value);
+    }
+    response_headers.insert(header::CONTENT_LENGTH, length.into());
+    response_headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    response_headers.insert(header::ETAG, etag);
+    if let Some(value) = content_range.and_then(|value| value.parse().ok()) {
+        response_headers.insert(header::CONTENT_RANGE, value);
     }
     Ok(response)
 }
@@ -709,5 +800,246 @@ mod migration_tests {
             count(&pool, "SELECT COUNT(*) FROM artifact_download_tokens").await,
             0
         );
+    }
+}
+
+#[cfg(test)]
+mod download_tests {
+    use reqwest::header::{HeaderMap, HeaderValue};
+    use reqwest::{Method, Response};
+    use sqlx::SqlitePool;
+
+    use crate::testers::tests::daemon_with_files;
+
+    async fn send(method: Method, url: &str, headers: &[(&'static str, &str)]) -> Response {
+        let mut sent = HeaderMap::new();
+        for (name, value) in headers {
+            sent.append(*name, HeaderValue::from_str(value).unwrap());
+        }
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let request = client.request(method, url).headers(sent);
+        request.send().await.unwrap()
+    }
+
+    async fn get(url: &str, headers: &[(&'static str, &str)]) -> Response {
+        send(Method::GET, url, headers).await
+    }
+
+    fn header<'a>(response: &'a Response, name: &str) -> &'a str {
+        response
+            .headers()
+            .get(name)
+            .map_or("", |value| value.to_str().unwrap())
+    }
+
+    /// A link as a person shares it.
+    async fn share(base: &str, pool: &SqlitePool, artifact: &str, once: bool) -> String {
+        let token = crate::artifact_tokens::create_download_token(
+            pool,
+            artifact,
+            "dev",
+            600,
+            once,
+            "share_link",
+        )
+        .await
+        .unwrap()
+        .1;
+        format!("{base}/install/artifact/{token}")
+    }
+
+    /// The file behind a link, on this daemon instead of its public address.
+    async fn file_behind(base: &str, link: &str) -> String {
+        let response = get(link, &[]).await;
+        assert_eq!(response.status(), 307);
+        let file = header(&response, "location");
+        format!(
+            "{base}{}",
+            file.strip_prefix("https://oore.example.com").unwrap()
+        )
+    }
+
+    fn store(dir: &tempfile::TempDir, artifact: &str, bytes: &[u8]) -> std::path::PathBuf {
+        let path = dir.path().join("artifacts/x").join(artifact);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // A new file in its place, like an upload.
+        std::fs::write(path.with_extension("tmp"), bytes).unwrap();
+        std::fs::rename(path.with_extension("tmp"), &path).unwrap();
+        path
+    }
+
+    #[tokio::test]
+    async fn a_download_answers_ranges_like_any_file_server() {
+        let (base, pool, dir) = daemon_with_files().await;
+        store(&dir, "apk", b"0123456789");
+        let url = file_behind(&base, &share(&base, &pool, "apk", false).await).await;
+        let full = get(&url, &[]).await;
+        let etag = header(&full, "etag").to_string();
+        assert_eq!(full.status(), 200);
+        assert_eq!(header(&full, "content-length"), "10");
+        assert_eq!(header(&full, "accept-ranges"), "bytes");
+        assert_eq!(header(&full, "content-type"), "application/octet-stream");
+        assert_eq!(
+            header(&full, "content-disposition"),
+            "attachment; filename=\"apk\""
+        );
+        assert_eq!(full.bytes().await.unwrap(), &b"0123456789"[..]);
+
+        for (range, part, content_range) in [
+            ("bytes=4-", "456789", "bytes 4-9/10"),
+            ("bytes=0-", "0123456789", "bytes 0-9/10"),
+            ("bytes=2-4", "234", "bytes 2-4/10"),
+            ("bytes=9-9", "9", "bytes 9-9/10"),
+            ("bytes=7-99999999999999999999999", "789", "bytes 7-9/10"),
+            ("bytes=-3", "789", "bytes 7-9/10"),
+            ("bytes=-30", "0123456789", "bytes 0-9/10"),
+            ("Bytes = 4-5", "45", "bytes 4-5/10"),
+        ] {
+            let response = get(&url, &[("range", range), ("if-range", &etag)]).await;
+            assert_eq!(response.status(), 206, "{range}");
+            assert_eq!(header(&response, "content-range"), content_range);
+            assert_eq!(header(&response, "etag"), etag);
+            assert_eq!(header(&response, "content-disposition"), {
+                "attachment; filename=\"apk\""
+            });
+            assert_eq!(response.content_length(), Some(part.len() as u64));
+            assert_eq!(response.text().await.unwrap(), part, "{range}");
+        }
+        for range in ["bytes=10-", "bytes=99999999999999999999999-", "bytes=-0"] {
+            let response = get(&url, &[("range", range)]).await;
+            assert_eq!(response.status(), 416, "{range}");
+            assert_eq!(header(&response, "content-range"), "bytes */10");
+        }
+        // The whole file, as before, for what is not one plain range.
+        for range in [
+            "bytes=0-1,4-5",
+            "bytes=5-2",
+            "bytes=-",
+            "bytes=",
+            "bytes",
+            "bytes=+1-2",
+            "bytes=a-b",
+            "items=0-1",
+            "",
+        ] {
+            let response = get(&url, &[("range", range)]).await;
+            assert_eq!(response.status(), 200, "{range}");
+            assert_eq!(header(&response, "content-range"), "");
+            assert_eq!(response.text().await.unwrap(), "0123456789", "{range}");
+        }
+        let twice = get(&url, &[("range", "bytes=1-2"), ("range", "bytes=3-4")]).await;
+        assert_eq!(twice.status(), 200);
+
+        let head = send(Method::HEAD, &url, &[("range", "bytes=4-")]).await;
+        assert_eq!(head.status(), 200);
+        assert_eq!(header(&head, "content-length"), "10");
+        assert_eq!(header(&head, "etag"), etag);
+
+        store(&dir, "apk", b"");
+        for range in [&[][..], &[("range", "bytes=0-")], &[("range", "bytes=-5")]] {
+            let empty = get(&url, range).await;
+            assert_eq!(empty.status(), 200);
+            assert_eq!(header(&empty, "content-length"), "0");
+            assert_eq!(empty.bytes().await.unwrap().len(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_resumed_install_link_counts_once_and_keeps_its_limits() {
+        let (base, pool, dir) = daemon_with_files().await;
+        store(&dir, "apk", b"0123456789");
+        let installs = || async {
+            let count = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM artifact_installs");
+            count.fetch_one(&pool).await.unwrap()
+        };
+        // Android's download manager resumes from the link, not from the file.
+        let link = share(&base, &pool, "apk", false).await;
+        let etag = {
+            let file = file_behind(&base, &link).await;
+            header(&get(&file, &[]).await, "etag").to_string()
+        };
+        assert_eq!(installs().await, 1);
+        let resume = [("range", "bytes=6-"), ("if-match", etag.as_str())];
+        let redirect = get(&link, &resume).await;
+        assert_eq!(redirect.status(), 307);
+        let file = file_behind(&base, &link).await;
+        let rest = get(&file, &resume).await;
+        assert_eq!(rest.status(), 206);
+        assert_eq!(rest.text().await.unwrap(), "6789");
+        assert_eq!(installs().await, 1);
+
+        // A one-time link stays used. A browser goes on with the file's link.
+        let once = share(&base, &pool, "apk", true).await;
+        let file = file_behind(&base, &once).await;
+        assert_eq!(get(&file, &resume).await.status(), 206);
+        assert_eq!(get(&once, &resume).await.status(), 401);
+        assert_eq!(installs().await, 2);
+
+        // A revoked or expired link does not resume either.
+        sqlx::query("UPDATE artifact_download_tokens SET expires_at = 1")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(get(&link, &resume).await.status(), 401);
+        let unknown = format!("{base}/install/download/unknown");
+        let refused = get(&unknown, &resume).await;
+        assert_eq!(refused.status(), 404);
+        assert_eq!(header(&refused, "accept-ranges"), "");
+    }
+
+    #[tokio::test]
+    async fn a_resumed_download_never_mixes_two_files() {
+        let (base, pool, dir) = daemon_with_files().await;
+        let path = store(&dir, "ipa", b"0123456789");
+        let url = file_behind(&base, &share(&base, &pool, "ipa", false).await).await;
+        let etag = header(&get(&url, &[]).await, "etag").to_string();
+        let weak = format!("W/{etag}");
+        for known in [weak.as_str(), "\"other\"", "Wed, 21 Oct 2026 07:28:00 GMT"] {
+            let response = get(&url, &[("range", "bytes=4-"), ("if-range", known)]).await;
+            assert_eq!(response.status(), 200, "{known}");
+            assert_eq!(response.text().await.unwrap(), "0123456789");
+        }
+        let any = format!("\"other\", {etag}");
+        for known in [any.as_str(), "*"] {
+            let response = get(&url, &[("range", "bytes=4-"), ("if-match", known)]).await;
+            assert_eq!(response.status(), 206, "{known}");
+        }
+
+        store(&dir, "ipa", b"abcdefghij");
+        let restarted = get(&url, &[("range", "bytes=4-"), ("if-range", &etag)]).await;
+        assert_eq!(restarted.status(), 200);
+        assert_ne!(header(&restarted, "etag"), etag);
+        assert_eq!(restarted.text().await.unwrap(), "abcdefghij");
+        let refused = get(&url, &[("range", "bytes=4-"), ("if-match", &etag)]).await;
+        assert_eq!(refused.status(), 412);
+
+        std::fs::remove_file(path).unwrap();
+        let gone = get(&url, &[("range", "bytes=4-"), ("if-range", &etag)]).await;
+        assert_eq!(gone.status(), 404);
+    }
+
+    #[tokio::test]
+    async fn a_file_that_changes_during_a_download_is_whole_or_an_error() {
+        // More than the sockets and buffers on the way hold.
+        const SIZE: usize = 32 * 1024 * 1024;
+        let (base, pool, dir) = daemon_with_files().await;
+        let url = file_behind(&base, &share(&base, &pool, "ipa", false).await).await;
+
+        let path = store(&dir, "ipa", &vec![1; SIZE]);
+        let replaced = get(&url, &[]).await;
+        store(&dir, "ipa", &vec![2; SIZE]);
+        let deleted = get(&url, &[]).await;
+        std::fs::remove_file(&path).unwrap();
+        assert!(replaced.bytes().await.unwrap() == vec![1; SIZE]);
+        assert!(deleted.bytes().await.unwrap() == vec![2; SIZE]);
+
+        store(&dir, "ipa", &vec![3; SIZE]);
+        let truncated = get(&url, &[]).await;
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(10).unwrap();
+        assert!(truncated.bytes().await.is_err());
     }
 }

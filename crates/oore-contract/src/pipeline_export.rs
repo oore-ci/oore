@@ -81,6 +81,9 @@ pub(crate) fn play_spec(upload: &GooglePlayPublishConfig) -> PlayPublishSpec {
                 .map_or(1.0, |percent| (percent * 10_000.0).round() / 1_000_000.0),
         ),
         service_account: None,
+        listing_dir: None,
+        in_app_update_priority: None,
+        upload_mapping: None,
         draft: Some(upload.draft),
         preflight: None,
     }

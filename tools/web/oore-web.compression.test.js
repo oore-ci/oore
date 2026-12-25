@@ -270,6 +270,20 @@ beforeAll(async () => {
           { headers: { 'content-type': 'text/plain' } },
         )
       }
+      if (pathname === '/install/download/token') {
+        const range = request.headers.get('range')
+        const resumed =
+          range === 'bytes=4-' && request.headers.get('if-range') === '"v1"'
+        return new Response(resumed ? '456789' : '0123456789', {
+          status: resumed ? 206 : 200,
+          headers: {
+            'content-type': 'application/octet-stream',
+            'accept-ranges': 'bytes',
+            etag: '"v1"',
+            ...(resumed && { 'content-range': 'bytes 4-9/10' }),
+          },
+        })
+      }
       if (pathname === '/v1/encoded') {
         const accepted = request.headers.get('accept-encoding') || ''
         const encode = accepted.includes('gzip')
@@ -337,6 +351,22 @@ test('an answer the daemon already compressed passes through as it is', async ()
   })
   assert.equal(plain.headers.get('content-encoding'), null)
   assert.equal(await plain.text(), TEXT)
+})
+
+test('a cut download resumes through the web server', async () => {
+  const url = `${servers[0].url}/install/download/token`
+  const full = await fetch(url, gzip)
+  assert.equal(full.headers.get('accept-ranges'), 'bytes')
+  assert.equal(full.headers.get('etag'), '"v1"')
+  assert.equal(await full.text(), '0123456789')
+  const rest = await fetch(url, {
+    headers: { ...gzip.headers, range: 'bytes=4-', 'if-range': '"v1"' },
+  })
+  assert.equal(rest.status, 206)
+  assert.equal(rest.headers.get('content-range'), 'bytes 4-9/10')
+  assert.equal(rest.headers.get('etag'), '"v1"')
+  assert.equal(rest.headers.get('content-encoding'), null)
+  assert.equal(await rest.text(), '456789')
 })
 
 test('an answer cut short by the daemon does not look complete', async () => {

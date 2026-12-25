@@ -593,7 +593,7 @@ Create an API token. It is printed once and never again.
 | Flag | What it does |
 | --- | --- |
 | `--name <NAME>` | A name that says who or what uses the token, such as "release agent". Required. |
-| `--role <ROLE>` | The token's role. It can never do more than you can. Default `developer`. One of `owner`, `admin`, `developer`, `qa-viewer`. |
+| `--role <ROLE>` | The token's role, which can't be above yours. Without it the token has your role, or the service account's when that is lower. One of `owner`, `admin`, `developer`, `qa-viewer`. |
 | `--expires <DURATION>` | How long the token lives, such as 30d or 12h, or `never`. Default `90d`. |
 | `--app <PROJECT_ID>` | Limit the token to this app. Repeat for several. Without it the token reaches every app you can. |
 | `--ability <ABILITY>` | What the token may do. Repeat for several. Without it the token may read and build. `read` is always included. One of `read`, `read-admin`, `build`, `release-operate`, `release-manage`, `manage`. |
@@ -878,7 +878,7 @@ Release an approved App Store version now. Needs release_manage.
 
 ## `oore release retry`
 
-Retry a release the store refused or that failed. Needs release_manage.
+Retry a release the store refused or that failed. Needs release_operate.
 
 | Flag | What it does |
 | --- | --- |
