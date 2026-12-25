@@ -5,9 +5,6 @@
 //! Messages are encrypted per RFC 8291 (`aes128gcm`) and signed with the
 //! instance's VAPID key (RFC 8292), which is created on first use.
 
-use crate::util::ApiFailure;
-use crate::util::log_internal_err;
-use crate::util::{bad_gateway, bad_request};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -28,9 +25,10 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::crypto;
 use crate::extractors::AuthUser;
-use crate::util::{map_store_error, now_unix};
-
-use crate::util::ApiResult;
+use crate::util::{
+    ApiFailure, ApiResult, bad_gateway, bad_request, log_internal_err,
+    map_store_error as store_error, now_unix,
+};
 
 const RECORD_SIZE: u32 = 4096;
 const PUSH_TTL_SECS: u32 = 24 * 60 * 60;
@@ -49,10 +47,6 @@ pub struct PushMessage {
     /// A path in the web app, such as `/builds/b1`.
     pub url: String,
 }
-
-use map_store_error as store_error;
-
-// ── Keys ────────────────────────────────────────────────────────
 
 struct VapidKey {
     pair: EcdsaKeyPair,
@@ -120,8 +114,6 @@ fn vapid_authorization(key: &VapidKey, audience: &str, now: i64) -> anyhow::Resu
         key.public_b64
     ))
 }
-
-// ── Encryption (RFC 8291) ───────────────────────────────────────
 
 struct Len(usize);
 
@@ -202,14 +194,9 @@ fn encrypt(plaintext: &[u8], p256dh: &str, auth: &str) -> anyhow::Result<Vec<u8>
     encrypt_with(plaintext, &ua_public, &auth_secret, as_private, salt)
 }
 
-// ── Sending ─────────────────────────────────────────────────────
-
 fn audience(endpoint: &str) -> Option<String> {
     let url = url::Url::parse(endpoint).ok()?;
-    Some(format!("{}://{}", url.scheme(), url.host_str()?)).map(|origin| match url.port() {
-        Some(port) => format!("{origin}:{port}"),
-        None => origin,
-    })
+    Some(url.origin().ascii_serialization())
 }
 
 async fn send_to_users(
@@ -306,9 +293,6 @@ pub async fn push_now(
     user_ids: &[String],
     message: &PushMessage,
 ) {
-    if user_ids.is_empty() {
-        return;
-    }
     if let Err(error) = send_to_users(pool, encryption_key, user_ids, message).await {
         warn!(%error, "failed to send web push notifications");
     }
@@ -322,9 +306,7 @@ pub fn push_to_users(state: &AppState, user_ids: &[String], message: &PushMessag
     let user_ids = user_ids.to_vec();
     let message = message.clone();
     tokio::spawn(async move {
-        if let Err(error) = send_to_users(&pool, &key, &user_ids, &message).await {
-            warn!(%error, "failed to send web push notifications");
-        }
+        push_now(&pool, &key, &user_ids, &message).await;
     });
 }
 
@@ -411,8 +393,6 @@ pub fn start_web_push_notifier(pool: SqlitePool, encryption_key: Vec<u8>) {
         }
     });
 }
-
-// ── Handlers ────────────────────────────────────────────────────
 
 #[derive(Debug, Deserialize)]
 pub struct WebPushConfigQuery {
