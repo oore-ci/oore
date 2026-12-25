@@ -404,8 +404,8 @@ async fn write_cache(
     for file in found {
         sqlx::query(
             "INSERT INTO repository_config_files \
-             (project_id, branch, path, sha, valid, workflows, errors, seen_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+             (project_id, branch, path, sha, valid, workflows, errors, seen_at, credentials) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         )
         .bind(project_id)
         .bind(branch)
@@ -415,6 +415,7 @@ async fn write_cache(
         .bind(serde_json::to_string(&file.workflows).unwrap_or_else(|_| "[]".into()))
         .bind(serde_json::to_string(&file.errors).unwrap_or_else(|_| "[]".into()))
         .bind(previous_seen.get(&file.path).copied().unwrap_or(now))
+        .bind(serde_json::to_string(&file.credentials).unwrap_or_else(|_| "[]".into()))
         .execute(&mut *tx)
         .await?;
     }
@@ -616,6 +617,30 @@ pub(crate) fn spawn_refresh(pool: sqlx::SqlitePool, encryption_key: Vec<u8>, pro
         if let Err((status, body)) = refresh(&pool, &encryption_key, &project_id, None, false).await
         {
             warn!(project_id = %project_id, status = %status, error = %body.0.error, "repository config refresh failed");
+        }
+    });
+}
+
+/// Reads the files of projects that were last read before Oore noted which
+/// credentials a file names, one project after another.
+pub(crate) fn spawn_note_credentials(pool: sqlx::SqlitePool, encryption_key: Vec<u8>) {
+    tokio::spawn(async move {
+        let projects: Vec<String> = match sqlx::query_scalar(
+            "SELECT DISTINCT project_id FROM repository_config_files WHERE credentials IS NULL",
+        )
+        .fetch_all(&pool)
+        .await
+        {
+            Ok(projects) => projects,
+            Err(error) => {
+                warn!(%error, "failed to find config files to read again");
+                return;
+            }
+        };
+        for project_id in projects {
+            if let Err((_, body)) = refresh(&pool, &encryption_key, &project_id, None, true).await {
+                warn!(project_id = %project_id, error = %body.0.error, "could not read which credentials the config files name");
+            }
         }
     });
 }

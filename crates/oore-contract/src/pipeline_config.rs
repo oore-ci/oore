@@ -5,7 +5,7 @@
 //! build inputs around them. The runner, the CLI and the daemon only read
 //! plans, so the two file versions never fork the execution path.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fmt;
 use std::marker::PhantomData;
 
@@ -14,11 +14,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     AppStoreDestination, AppStoreReleaseType, BuildIsolation, BuildPlatform,
-    GooglePlayPublishConfig, PipelineCommandStages, PipelineEnvVar, PipelineExecutionConfig,
-    PlatformBuildArgs, PlatformBuildCommands, PublishPreflight, RunnerAppStorePublishPlan,
-    RunnerPublishPlan, SizeBudget, TargetSizeBudget, default_artifact_patterns_for_platforms,
-    is_valid_pipeline_env_key, normalize_runner_labels, parse_repository_pipeline_yaml,
-    validate_artifact_pattern, validate_build_number_offset, validate_repository_config_path,
+    GooglePlayPublishConfig, NamedCredential, NamedCredentialKind, PipelineCommandStages,
+    PipelineEnvVar, PipelineExecutionConfig, PlatformBuildArgs, PlatformBuildCommands,
+    PublishPreflight, RunnerAppStorePublishPlan, RunnerPublishPlan, SizeBudget, TargetSizeBudget,
+    default_artifact_patterns_for_platforms, is_valid_pipeline_env_key, normalize_runner_labels,
+    parse_repository_pipeline_yaml, validate_artifact_pattern, validate_build_number_offset,
+    validate_repository_config_path,
 };
 
 /// Longest step name a v2 file may use.
@@ -709,6 +710,53 @@ pub fn parse_repository_config(raw: &str) -> Result<RepositoryConfig, String> {
             "unsupported config version {other}, expected 1 or 2"
         )),
     }
+}
+
+/// The secrets and signing identities a pipeline file of either version
+/// names, in any workflow. A file with other mistakes is still read, so a
+/// broken file does not hide what it needs; one that is not YAML names none.
+pub fn named_credentials(raw: &str) -> Vec<NamedCredential> {
+    fn add(found: &mut BTreeSet<NamedCredential>, kind: NamedCredentialKind, name: &str) {
+        let name = name.trim();
+        if !name.is_empty() {
+            found.insert(NamedCredential {
+                kind,
+                name: name.to_string(),
+            });
+        }
+    }
+    fn walk(value: &serde_yaml::Value, found: &mut BTreeSet<NamedCredential>) {
+        match value {
+            serde_yaml::Value::String(text) => {
+                for reference in crate::parse_secret_references(text).unwrap_or_default() {
+                    add(found, NamedCredentialKind::Secret, &reference.name);
+                }
+            }
+            serde_yaml::Value::Sequence(items) => items.iter().for_each(|item| walk(item, found)),
+            serde_yaml::Value::Mapping(entries) => {
+                for (key, value) in entries {
+                    match (key.as_str(), value) {
+                        (Some("service_account"), serde_yaml::Value::String(name)) => {
+                            add(found, NamedCredentialKind::Secret, name);
+                        }
+                        (Some("signing"), serde_yaml::Value::Mapping(platforms)) => platforms
+                            .values()
+                            .filter_map(serde_yaml::Value::as_str)
+                            .for_each(|name| {
+                                add(found, NamedCredentialKind::SigningIdentity, name);
+                            }),
+                        _ => walk(value, found),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut found = BTreeSet::new();
+    if let Ok(document) = serde_yaml::from_str::<serde_yaml::Value>(raw) {
+        walk(&document, &mut found);
+    }
+    found.into_iter().collect()
 }
 
 impl RepositoryConfig {
@@ -3409,6 +3457,41 @@ mod tests {
                 ..PlanRequest::default()
             })
             .unwrap()
+    }
+
+    #[test]
+    fn a_file_says_which_credentials_it_names() {
+        let named = |yaml: &str| {
+            named_credentials(yaml)
+                .into_iter()
+                .map(|credential| (credential.kind, credential.name))
+                .collect::<Vec<_>>()
+        };
+        use NamedCredentialKind::{Secret, SigningIdentity};
+        assert_eq!(
+            named(
+                "version: 2\nenv:\n  SENTRY: ${{ secrets.SENTRY_TOKEN }}\nsigning:\n  android: upload\n\
+                 workflows:\n  store:\n    signing:\n      ios: coin-store\n    targets:\n      android:\n\
+                 \x20       publish:\n          play:\n            service_account: PLAY\n\
+                 \x20           track: internal\n    steps:\n\
+                 \x20     - run: ./up.sh ${{ secrets.SENTRY_TOKEN }} ${{ secrets.CDN }}\n"
+            ),
+            [
+                (Secret, "CDN".to_string()),
+                (Secret, "PLAY".to_string()),
+                (Secret, "SENTRY_TOKEN".to_string()),
+                (SigningIdentity, "coin-store".to_string()),
+                (SigningIdentity, "upload".to_string()),
+            ]
+        );
+        // Version 1, and a file that has another mistake.
+        assert_eq!(
+            named(
+                "version: 1\nplatforms: [toaster]\nenv:\n  - key: A\n    value: ${{ secrets.B }}\n"
+            ),
+            [(Secret, "B".to_string())]
+        );
+        assert!(named("a: [").is_empty());
     }
 
     #[test]

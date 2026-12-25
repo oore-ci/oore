@@ -4480,6 +4480,9 @@ pub struct RepositoryWorkflowPreview {
     #[serde(default)]
     #[cfg_attr(feature = "openapi", schema(required = true))]
     pub workflows: Vec<String>,
+    /// Secrets and signing identities the file names.
+    #[serde(default)]
+    pub credentials: Vec<NamedCredential>,
 }
 
 /// Pipeline behavior safe to show before import. Environment values are never returned.
@@ -5527,6 +5530,17 @@ pub struct CredentialUse {
     pub pipeline_name: Option<String>,
 }
 
+/// A pipeline file that names a stored credential, as Oore last read it on
+/// the app's default branch. Oore cannot change the file.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct CredentialMention {
+    pub project_id: String,
+    pub project_name: String,
+    /// The file's path in the app's repository.
+    pub path: String,
+}
+
 /// A stored credential. Its value is never returned.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
@@ -5539,6 +5553,8 @@ pub struct Credential {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pipeline_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -5556,18 +5572,75 @@ pub struct Credential {
     /// The app has a secret of the same name, which wins over this one.
     #[serde(default)]
     pub overridden: bool,
-    /// Connections and pipeline settings that use it. Pipeline files and
-    /// commands that name it are not listed.
+    /// Connections and pipeline settings that use it. It cannot be deleted
+    /// until it is removed from all of them.
     #[serde(default)]
     pub used_by: Vec<CredentialUse>,
+    /// Pipeline files that name it. They do not stop a deletion, but builds
+    /// from them fail once it is gone or renamed.
+    #[serde(default)]
+    pub named_in: Vec<CredentialMention>,
     pub created_at: i64,
     pub updated_at: i64,
+    /// The name or email of who added or last changed it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_by: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ListCredentialsResponse {
     pub credentials: Vec<Credential>,
+}
+
+/// Rename a stored credential, or change who can use it. What uses it
+/// follows the new name.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct UpdateCredentialRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// `true` shares it with every app of the organization.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared: Option<bool>,
+    /// The one app that keeps it. Refused while another app uses it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+}
+
+/// Remove a stored credential from what uses it, without deleting it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct DetachCredentialRequest {
+    /// The app to remove it from. Without it, every app.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct DetachCredentialResponse {
+    /// The uses it was removed from.
+    pub removed: Vec<CredentialUse>,
+}
+
+/// What a pipeline file calls a stored credential.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum NamedCredentialKind {
+    Secret,
+    SigningIdentity,
+}
+
+/// A secret or signing identity that a pipeline file names.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct NamedCredential {
+    pub kind: NamedCredentialKind,
+    pub name: String,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -6336,17 +6409,53 @@ pub struct CreateSigningIdentityRequest {
     pub ios: Option<IosDistributionInput>,
 }
 
-/// Rename an identity, or replace its material (the whole input for its
-/// kind).
+/// Change a stored Android keystore. What is left out stays as it is.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct UpdateAndroidKeystoreInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keystore_filename: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keystore_base64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_password: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_alias: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_password: Option<String>,
+}
+
+/// Change a stored iOS certificate or its profiles. What is left out stays
+/// as it is.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct UpdateIosDistributionInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p12_filename: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p12_base64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p12_password: Option<String>,
+    /// New provisioning profiles. They take the place of all stored ones,
+    /// except those `keep_bundle_ids` names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profiles: Option<Vec<IosProfileInput>>,
+    /// Bundle IDs whose stored profile stays. A new profile for the same
+    /// bundle ID wins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_bundle_ids: Option<Vec<String>>,
+}
+
+/// Rename an identity, or change its material.
 #[derive(Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct UpdateSigningIdentityRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub android: Option<AndroidKeystoreInput>,
+    pub android: Option<UpdateAndroidKeystoreInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ios: Option<IosDistributionInput>,
+    pub ios: Option<UpdateIosDistributionInput>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

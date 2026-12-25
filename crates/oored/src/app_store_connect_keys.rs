@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use base64::Engine;
 use jsonwebtoken::EncodingKey;
@@ -17,21 +17,20 @@ use oore_contract::{
     Credential, CredentialKind, CredentialPurpose, CredentialUse, ListAppStoreConnectKeysResponse,
     OkResponse, SecretScope, UpdateAppStoreConnectKeyRequest,
 };
-use sqlx::{FromRow, SqlitePool};
+use sqlx::{FromRow, SqliteConnection, SqlitePool};
 use tracing::info;
 use uuid::Uuid;
 
 use crate::AppState;
 use crate::apple_api::AppleApiCredentials;
-use crate::credentials::name_uses;
+use crate::credentials::{Holder, Stored, changed_by};
 use crate::crypto;
 use crate::extractors::AuthUser;
 use crate::project_rbac::ProjectPermission;
 use crate::rbac::check_permission;
-use crate::signing_identities::ForceQuery;
 use crate::util::{
-    ApiFailure, ApiResult, bad_request, conflict, is_foreign_key_violation, is_unique_violation,
-    log_internal_err, not_found, now_unix, store_error, trim_opt,
+    ApiFailure, ApiResult, bad_request, conflict, is_unique_violation, log_internal_err, not_found,
+    now_unix, store_error, trim_opt,
 };
 
 const MAX_NAME_LEN: usize = 64;
@@ -99,28 +98,12 @@ fn invalid(message: impl Into<String>) -> ApiFailure {
 fn name_taken(name: &str) -> ApiFailure {
     conflict(
         "key_exists",
-        format!("A shared key named '{name}' already exists"),
-    )
-}
-
-fn key_in_use(uses: &[CredentialUse]) -> ApiFailure {
-    let by = if uses.is_empty() {
-        // Something started using the key while it was being deleted.
-        "An app or a pipeline".to_string()
-    } else {
-        name_uses(uses)
-    };
-    conflict(
-        "key_in_use",
-        format!(
-            "This key is in use: {by}. Pick another key there first, or delete it anyway with \
-             `force`: they stop working until they have a new one."
-        ),
+        format!("There is already an App Store Connect key named '{name}'"),
     )
 }
 
 /// A failed write, as a conflict when a concurrent request took the name.
-fn save_error(name: &str, e: sqlx::Error) -> ApiFailure {
+pub(crate) fn save_error(name: &str, e: sqlx::Error) -> ApiFailure {
     if is_unique_violation(&e) {
         return name_taken(name);
     }
@@ -195,44 +178,102 @@ async fn uses(
         .collect())
 }
 
-/// The keys an app can use, or with no app the ones every app can use.
+#[derive(Debug, FromRow)]
+struct ListedKey {
+    #[sqlx(flatten)]
+    key: KeyRow,
+    project_name: Option<String>,
+    updated_by: Option<String>,
+}
+
+/// The keys `holder` can use, as the credentials list shows them.
 pub(crate) async fn credentials(
     pool: &SqlitePool,
-    project_id: Option<&str>,
+    holder: Holder<'_>,
 ) -> sqlx::Result<Vec<Credential>> {
-    let rows = sqlx::query_as::<_, KeyRow>(summary_query!(
-        "WHERE k.project_id IS NULL OR k.project_id = ?1 ORDER BY k.name COLLATE NOCASE"
+    let rows = sqlx::query_as::<_, ListedKey>(concat!(
+        "SELECT k.id, k.name, k.key_id, k.issuer_id, k.project_id, k.created_at, k.updated_at, ",
+        "0 AS pipeline_count, pr.name AS project_name, ",
+        changed_by!("u"),
+        " AS updated_by FROM app_store_connect_keys k ",
+        "LEFT JOIN projects pr ON pr.id = k.project_id LEFT JOIN users u ON u.id = k.updated_by ",
+        "WHERE ?2 OR k.project_id IS NULL OR k.project_id = ?1 ORDER BY k.name COLLATE NOCASE"
     ))
-    .bind(project_id)
+    .bind(holder.app())
+    .bind(holder.everyone())
     .fetch_all(pool)
     .await?;
-    let uses = uses(pool, None, project_id).await?;
+    let uses = uses(pool, None, holder.app()).await?;
     Ok(rows
         .into_iter()
-        .map(|key| Credential {
-            used_by: uses
-                .iter()
-                .filter(|(used, _)| *used == key.id)
-                .map(|(_, using)| using.clone())
-                .collect(),
-            id: key.id,
-            kind: CredentialKind::AppStoreConnectKey,
-            scope: match key.project_id {
-                Some(_) => SecretScope::Project,
-                None => SecretScope::Instance,
+        .map(
+            |ListedKey {
+                 key,
+                 project_name,
+                 updated_by,
+             }| Credential {
+                used_by: uses
+                    .iter()
+                    .filter(|(used, _)| *used == key.id)
+                    .map(|(_, using)| using.clone())
+                    .collect(),
+                id: key.id,
+                kind: CredentialKind::AppStoreConnectKey,
+                scope: match key.project_id {
+                    Some(_) => SecretScope::Project,
+                    None => SecretScope::Instance,
+                },
+                name: key.name,
+                project_id: key.project_id,
+                project_name,
+                pipeline_id: None,
+                pipeline_name: None,
+                detail: Some(key.key_id),
+                issuer_id: Some(key.issuer_id),
+                expires_at: None,
+                overridden: false,
+                named_in: Vec::new(),
+                created_at: key.created_at,
+                updated_at: key.updated_at,
+                updated_by,
             },
-            name: key.name,
-            project_id: key.project_id,
-            pipeline_id: None,
-            pipeline_name: None,
-            detail: Some(key.key_id),
-            issuer_id: Some(key.issuer_id),
-            expires_at: None,
-            overridden: false,
-            created_at: key.created_at,
-            updated_at: key.updated_at,
-        })
+        )
         .collect())
+}
+
+/// Everything that uses one key.
+pub(crate) async fn uses_of_key(pool: &SqlitePool, id: &str) -> sqlx::Result<Vec<CredentialUse>> {
+    Ok(uses(pool, Some(id), None)
+        .await?
+        .into_iter()
+        .map(|(_, using)| using)
+        .collect())
+}
+
+/// Takes a key away from one app, or from all: the apps are disconnected from
+/// App Store Connect and pipelines that sign with the key stop signing. A
+/// pipeline that only uploads with it keeps signing with its own files.
+pub(crate) async fn detach_key(
+    connection: &mut SqliteConnection,
+    id: &str,
+    project_id: Option<&str>,
+) -> sqlx::Result<()> {
+    for sql in [
+        "DELETE FROM project_store_connections \
+         WHERE app_store_connect_key_id = ?1 AND (?2 IS NULL OR project_id = ?2)",
+        "UPDATE pipeline_ios_signing_settings SET \
+           enabled = CASE WHEN mode IN ('api', 'hybrid') THEN 0 ELSE enabled END, \
+           shared_api_key_id = NULL \
+         WHERE shared_api_key_id = ?1 AND (?2 IS NULL OR pipeline_id IN \
+           (SELECT id FROM pipelines WHERE project_id = ?2))",
+    ] {
+        sqlx::query(sql)
+            .bind(id)
+            .bind(project_id)
+            .execute(&mut *connection)
+            .await?;
+    }
+    Ok(())
 }
 
 /// Whether an app may use the key: its own, or one of the organization.
@@ -308,7 +349,7 @@ pub(crate) async fn load_credentials(
     }))
 }
 
-fn normalize_name(raw: &str) -> Result<String, ApiFailure> {
+pub(crate) fn normalize_name(raw: &str) -> Result<String, ApiFailure> {
     let name = raw.trim();
     if name.is_empty() || name.chars().count() > MAX_NAME_LEN {
         return Err(invalid(format!(
@@ -348,7 +389,7 @@ fn parse_private_key(base64_payload: &str) -> Result<String, ApiFailure> {
     Ok(pem)
 }
 
-async fn audit(pool: &SqlitePool, auth: &AuthUser, action: &str, id: &str, name: &str) {
+pub(crate) async fn audit(pool: &SqlitePool, auth: &AuthUser, action: &str, id: &str, name: &str) {
     let details = serde_json::json!({ "name": name, "actor": &auth.0.email }).to_string();
     crate::store::audit_event(
         pool,
@@ -516,63 +557,27 @@ pub async fn update_app_store_connect_key(
     Ok(Json(AppStoreConnectKeyResponse { key }))
 }
 
-/// `DELETE /v1/app-store-connect-keys/{id}` — remove a key. One in use needs
-/// `force`.
+/// `DELETE /v1/app-store-connect-keys/{id}`. Refused while something uses it.
 pub async fn delete_app_store_connect_key(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
     Path(id): Path<String>,
-    Query(query): Query<ForceQuery>,
 ) -> ApiResult<OkResponse> {
     let existing = load_owned(&state, &auth, &id).await?;
-    if !query.force {
-        let uses: Vec<CredentialUse> = uses(&state.db, Some(&id), None)
-            .await
-            .map_err(|e| store_error("Failed to check where the key is used", e))?
-            .into_iter()
-            .map(|(_, using)| using)
-            .collect();
-        if !uses.is_empty() {
-            return Err(key_in_use(&uses));
-        }
-    }
-    delete_key(&state.db, &id, query.force).await?;
-
-    audit(
-        &state.db,
+    crate::credentials::release(
+        &state,
         &auth,
-        "app_store_connect_key_deleted",
-        &id,
-        &existing.name,
+        &Stored::AppleKey {
+            id,
+            name: existing.name,
+        },
     )
-    .await;
-    info!(name = %existing.name, actor = %auth.0.email, "deleted shared App Store Connect key");
-    Ok(Json(OkResponse { ok: true }))
+    .await
 }
 
-/// Deletes a key, first clearing it from pipelines that only keep it as their
-/// choice for later. With `force` it is also taken from what uses it: apps
-/// are disconnected and pipelines stop signing with it.
-pub(crate) async fn delete_key(pool: &SqlitePool, id: &str, force: bool) -> Result<(), ApiFailure> {
-    let delete_error = |e| store_error("Failed to delete the App Store Connect key", e);
-    let mut transaction = pool.begin().await.map_err(delete_error)?;
-    if force {
-        for sql in [
-            "DELETE FROM project_store_connections WHERE app_store_connect_key_id = ?1",
-            // Signing that needs the key stops; a pipeline that only uploads
-            // with it keeps signing with its own files.
-            "UPDATE pipeline_ios_signing_settings SET enabled = 0 \
-             WHERE shared_api_key_id = ?1 AND mode IN ('api', 'hybrid')",
-            "UPDATE pipeline_ios_signing_settings SET shared_api_key_id = NULL \
-             WHERE shared_api_key_id = ?1",
-        ] {
-            sqlx::query(sql)
-                .bind(id)
-                .execute(&mut *transaction)
-                .await
-                .map_err(delete_error)?;
-        }
-    }
+/// Deletes a key that nothing uses, first clearing it from pipelines that
+/// only keep it as their choice for later.
+pub(crate) async fn delete_key(connection: &mut SqliteConnection, id: &str) -> sqlx::Result<()> {
     sqlx::query(concat!(
         "UPDATE pipeline_ios_signing_settings AS s SET shared_api_key_id = NULL ",
         "WHERE s.shared_api_key_id = ?1 AND NOT EXISTS ",
@@ -581,21 +586,13 @@ pub(crate) async fn delete_key(pool: &SqlitePool, id: &str, force: bool) -> Resu
         ")"
     ))
     .bind(id)
-    .execute(&mut *transaction)
-    .await
-    .map_err(delete_error)?;
+    .execute(&mut *connection)
+    .await?;
     sqlx::query("DELETE FROM app_store_connect_keys WHERE id = ?1")
         .bind(id)
-        .execute(&mut *transaction)
-        .await
-        .map_err(|e| {
-            if is_foreign_key_violation(&e) {
-                key_in_use(&[])
-            } else {
-                delete_error(e)
-            }
-        })?;
-    transaction.commit().await.map_err(delete_error)
+        .execute(&mut *connection)
+        .await?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -761,7 +758,9 @@ u7FtNIKhMcPaYJ6YVeHr1zsO6PJMj5yCh1gv5ufc+cP0Yj4BubQIax4E
             .await
             .unwrap();
 
-        delete_key(&pool, "team", false).await.unwrap();
+        delete_key(&mut pool.acquire().await.unwrap(), "team")
+            .await
+            .unwrap();
         assert!(load_summary(&pool, "team").await.unwrap().is_none());
         let remaining: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM pipeline_ios_signing_settings WHERE shared_api_key_id IS NOT NULL",
@@ -780,9 +779,10 @@ u7FtNIKhMcPaYJ6YVeHr1zsO6PJMj5yCh1gv5ufc+cP0Yj4BubQIax4E
         // Attached after the handler's count found no pipelines.
         insert_signing(&pool, &encryption_key, "pl1", Some("team")).await;
 
-        let (status, Json(error)) = delete_key(&pool, "team", false).await.unwrap_err();
-        assert_eq!(status, StatusCode::CONFLICT);
-        assert_eq!(error.code, "key_in_use");
+        let refused = delete_key(&mut pool.acquire().await.unwrap(), "team")
+            .await
+            .unwrap_err();
+        assert!(crate::util::is_foreign_key_violation(&refused));
         assert!(load_summary(&pool, "team").await.unwrap().is_some());
     }
 

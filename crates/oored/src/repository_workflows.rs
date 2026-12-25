@@ -154,6 +154,7 @@ fn preview_execution(config: RepositoryConfig) -> Result<PipelineExecutionConfig
 }
 
 fn preview(path: String, raw: &str) -> RepositoryWorkflowPreview {
+    let credentials = oore_contract::pipeline_config::named_credentials(raw);
     let parsed = parse_repository_config(raw).and_then(|config| {
         let workflows = config
             .workflow_names()
@@ -168,6 +169,7 @@ fn preview(path: String, raw: &str) -> RepositoryWorkflowPreview {
             valid: true,
             errors: Vec::new(),
             workflows,
+            credentials,
             execution: Some(RepositoryWorkflowExecutionPreview {
                 platforms: config.platforms,
                 flutter_version: config.flutter_version,
@@ -196,6 +198,7 @@ fn preview(path: String, raw: &str) -> RepositoryWorkflowPreview {
             },
             execution: None,
             workflows: Vec::new(),
+            credentials,
         },
     }
 }
