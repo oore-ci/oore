@@ -30,7 +30,7 @@ pub struct DiagnosisQuery {
 
 /// Labels for the steps the runner adds around a pipeline's own steps. Keep
 /// in step with `RUNNER_LABELS` in `oore-ci/oore-web/src/data/steps.ts`.
-const RUNNER_STEP_LABELS: &[(&str, &str)] = &[
+pub(crate) const RUNNER_STEP_LABELS: &[(&str, &str)] = &[
     ("checkout", "Check out code"),
     ("vm-start", "Start VM"),
     ("flutter-version", "Set up Flutter"),
@@ -50,7 +50,6 @@ const STAGE_LABELS: &[(&str, &str)] = &[
     ("post_build", "Post-build"),
 ];
 
-/// `pre_build-1` as (`pre_build`, `1`).
 /// A step marker as words, such as "== step started: Build Android".
 fn in_words(marker: &StepMarker) -> String {
     let Some(status) = &marker.status else {
@@ -63,7 +62,9 @@ fn in_words(marker: &StepMarker) -> String {
     }
 }
 
-fn numbered_step(name: &str) -> Option<(&str, &str)> {
+/// `pre_build-1`, a name the v1 file gives its unnamed commands, as
+/// (`pre_build`, `1`).
+pub(crate) fn numbered_step(name: &str) -> Option<(&str, &str)> {
     let (stage, index) = name.rsplit_once('-')?;
     (STAGE_LABELS.iter().any(|(known, _)| *known == stage)
         && !index.is_empty()

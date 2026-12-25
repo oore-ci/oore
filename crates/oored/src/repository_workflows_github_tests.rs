@@ -131,7 +131,6 @@ fn source(integration_id: String) -> ProjectSource {
         full_name: "acme/app".into(),
         host_url: "https://github.com".into(),
         auth_mode: "github_app".into(),
-        local_path: None,
         default_reference: Some("main".into()),
     }
 }

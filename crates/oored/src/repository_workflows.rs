@@ -1,6 +1,3 @@
-use crate::util::ApiFailure;
-use crate::util::{bad_gateway, bad_request, conflict, internal_err, not_found};
-use crate::util::{log_bad_gateway, log_internal_err};
 use std::collections::HashSet;
 use std::io::Read;
 use std::process::{Command, Stdio};
@@ -23,9 +20,10 @@ use crate::AppState;
 use crate::app_icon::RepositoryFile;
 use crate::extractors::AuthUser;
 use crate::project_rbac::ProjectPermission;
-use crate::util::{api_err, map_store_error};
-
-use crate::util::ApiResult;
+use crate::util::{
+    ApiFailure, ApiResult, api_err, bad_gateway, bad_request, conflict, internal_err,
+    log_bad_gateway, log_internal_err, map_store_error, not_found,
+};
 
 const MAX_WORKFLOW_FILES: usize = 16;
 const MAX_WORKFLOW_BYTES: usize = 128 * 1024;
@@ -50,7 +48,6 @@ pub(crate) struct ProjectSource {
     full_name: String,
     host_url: String,
     auth_mode: String,
-    local_path: Option<String>,
     pub(crate) default_reference: Option<String>,
 }
 
@@ -94,13 +91,13 @@ fn workflow_candidates(
 
 /// Whether a repository root entry is a config file such as
 /// `.oore.release.yaml`. `.oore.yaml` and `.oore.yml` are always tried first.
-fn is_root_config_name(name: &str) -> bool {
+pub(crate) fn is_root_config_name(name: &str) -> bool {
     name.starts_with(".oore.")
         && (name.ends_with(".yaml") || name.ends_with(".yml"))
         && !name.contains('/')
 }
 
-fn is_yaml_name(name: &str) -> bool {
+pub(crate) fn is_yaml_name(name: &str) -> bool {
     name.ends_with(".yaml") || name.ends_with(".yml")
 }
 
@@ -914,7 +911,6 @@ pub(crate) async fn load_project_source(
             "The linked repository provider does not support workflow discovery",
         )
     })?;
-    let repository_external_id: String = row.get("repository_external_id");
     let project_default: Option<String> = row.get("project_default_branch");
     let repository_default: Option<String> = row.get("repository_default_branch");
     let set = |branch: &String| !branch.trim().is_empty();
@@ -926,11 +922,10 @@ pub(crate) async fn load_project_source(
         provider,
         integration_id: row.get("integration_id"),
         installation_external_id: row.get("installation_external_id"),
-        repository_external_id: repository_external_id.clone(),
+        repository_external_id: row.get("repository_external_id"),
         full_name: row.get("full_name"),
         host_url: row.get("host_url"),
         auth_mode: row.get("auth_mode"),
-        local_path: (provider == ScmProvider::LocalGit).then_some(repository_external_id),
         default_reference,
     })
 }
@@ -961,12 +956,7 @@ pub(crate) async fn discover_at(
             discover_gitlab(pool, encryption_key, source, reference, explicit_path).await
         }
         ScmProvider::LocalGit => {
-            discover_local(
-                source.local_path.as_deref().unwrap_or_default(),
-                reference,
-                explicit_path,
-            )
-            .await
+            discover_local(&source.repository_external_id, reference, explicit_path).await
         }
     }
 }
@@ -982,8 +972,6 @@ pub(crate) async fn resolve_source_branch(
     crate::integrations::resolve_branch_commit(pool, encryption_key, &source.repository_id, &branch)
         .await
 }
-
-// ── Reading one pipeline file ───────────────────────────────────
 
 /// Paths the runner tries, in order, for a pipeline's repository file:
 /// `config_path`, then the legacy `.oore.yml` when it is `.oore.yaml`.
@@ -1072,7 +1060,7 @@ pub(crate) async fn read_repository_bytes(
             response_bytes(response, max_bytes).await?
         }
         ScmProvider::LocalGit => {
-            let repo_path = source.local_path.clone().unwrap_or_default();
+            let repo_path = source.repository_external_id.clone();
             let object = format!("{reference}:{path}");
             let body = tokio::task::spawn_blocking(move || {
                 let mut cat = Command::new("git");
@@ -1151,7 +1139,7 @@ pub(crate) async fn list_repository_files(
             Ok(files)
         }
         ScmProvider::LocalGit => {
-            let repo_path = source.local_path.clone().unwrap_or_default();
+            let repo_path = source.repository_external_id.clone();
             let sha = sha.to_string();
             let output = tokio::task::spawn_blocking(move || {
                 let mut tree = Command::new("git");
@@ -1422,33 +1410,14 @@ pub async fn discover_repository_workflows(
     // A missing ref and a valid repository with no workflow files both produce
     // provider 404s. Resolve only the empty result so the latter stays a normal
     // empty discovery response while invalid refs get an actionable error.
-    if workflows.is_empty() {
-        match source.provider {
-            ScmProvider::Github => {
-                crate::integrations::github::resolve_branch_commit(
-                    &pool,
-                    &state.encryption_key,
-                    &source.integration_id,
-                    &source.installation_external_id,
-                    &source.full_name,
-                    &reference,
-                )
-                .await?;
-            }
-            ScmProvider::Gitlab => {
-                crate::integrations::gitlab::resolve_branch_commit(
-                    &pool,
-                    &state.encryption_key,
-                    &source.integration_id,
-                    &source.host_url,
-                    &source.auth_mode,
-                    &source.repository_external_id,
-                    &reference,
-                )
-                .await?;
-            }
-            ScmProvider::LocalGit => {}
-        }
+    if workflows.is_empty() && source.provider != ScmProvider::LocalGit {
+        crate::integrations::resolve_branch_commit(
+            &pool,
+            &state.encryption_key,
+            &source.repository_id,
+            &reference,
+        )
+        .await?;
     }
 
     Ok(Json(DiscoverRepositoryWorkflowsResponse {

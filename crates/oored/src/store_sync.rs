@@ -10,8 +10,6 @@
 //! rollouts start without a schedule (`auto_rollout` off); attaching one
 //! hands their steps to Oore.
 
-use crate::util::ApiResult;
-use crate::util::forbidden;
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -38,7 +36,7 @@ use crate::project_rbac::{
 };
 use crate::release_store::{play_edit_lock, play_service_account};
 use crate::releases::{self, NewRelease, ReleaseActor, ReleaseDeps};
-use crate::util::{map_store_error, now_unix};
+use crate::util::{ApiResult, forbidden, map_store_error, now_unix};
 
 /// How often the background sync reads the stores.
 const SYNC_INTERVAL: Duration = Duration::from_secs(15 * 60);
@@ -232,11 +230,7 @@ async fn already_known(pool: &SqlitePool, app: &KnownApp, found: &Found) -> sqlx
 }
 
 async fn adopt(deps: ReleaseDeps<'_>, app: &KnownApp, found: Found) -> anyhow::Result<()> {
-    let store = if app.store == "app_store" {
-        ReleaseStore::AppStore
-    } else {
-        ReleaseStore::GooglePlay
-    };
+    let store: ReleaseStore = app.store.parse().map_err(anyhow::Error::msg)?;
     let mut tx = deps.pool.begin_with("BEGIN IMMEDIATE").await?;
     let created = releases::insert_release(
         &mut tx,
@@ -559,14 +553,6 @@ pub(crate) async fn sync(
     Ok(response)
 }
 
-fn sync_http_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(60))
-        .build()
-        .expect("failed to build the store sync HTTP client")
-}
-
 /// `POST /v1/releases/store-sync`: read the stores now. Maintainers of a
 /// project may sync it; instance admins may sync every project.
 pub async fn sync_store_releases(
@@ -604,17 +590,24 @@ pub async fn sync_store_releases(
     }
     // On its own task: a client that hangs up must not leave edits open on
     // Google Play or an adoption half announced.
-    tokio::spawn(async move { sync(&state, &sync_http_client(), Some(&allowed)).await })
+    tokio::spawn(async move {
+        sync(
+            &state,
+            &app_store_publish::app_store_http_client(),
+            Some(&allowed),
+        )
         .await
-        .map_err(anyhow::Error::from)
-        .flatten()
-        .map(Json)
-        .map_err(map_store_error("Failed to sync store releases"))
+    })
+    .await
+    .map_err(anyhow::Error::from)
+    .flatten()
+    .map(Json)
+    .map_err(map_store_error("Failed to sync store releases"))
 }
 
 pub fn start_store_sync(state: Arc<AppState>) {
     tokio::spawn(async move {
-        let http = sync_http_client();
+        let http = app_store_publish::app_store_http_client();
         // The first read soon after start, so an upgrade or restart shows
         // store releases within a minute instead of a full interval.
         tokio::time::sleep(FIRST_SYNC_DELAY).await;
