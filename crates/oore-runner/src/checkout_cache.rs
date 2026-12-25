@@ -230,10 +230,7 @@ mod tests {
         async fn fetch(&self, workspace: &str, sha: &str) -> Fetch {
             let workspace = self.dir.join(workspace);
             fs::create_dir(&workspace).unwrap();
-            let (url, server) = mock_http(Duration::from_secs(30), |_, _| {
-                Some((200, "{}".to_string()))
-            })
-            .await;
+            let (url, server) = mock_http(|_, _| Some((200, "{}".to_string()))).await;
             let config = runner_config(&url);
             let client = reqwest::Client::new();
             let job = claimed_job("b1", serde_json::json!({}), None);
@@ -249,7 +246,7 @@ mod tests {
                 &Arc::new(BuildAuthorityState::default()),
             )
             .await;
-            server.abort();
+            server.await;
             fetched
         }
 
