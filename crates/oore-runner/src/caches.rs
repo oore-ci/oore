@@ -61,14 +61,22 @@ struct CacheDirSpec {
     /// Anything outside them is counted but never evicted.
     units: &'static [(&'static str, usize)],
     stops_gradle: bool,
+    /// Whether build steps get the directory. The runner keeps the rest to
+    /// itself, so they are never shared into a VM.
+    for_steps: bool,
 }
 
-const CACHE_DIRS: [CacheDirSpec; 6] = [
+/// Holds one bare clone per project and repository (see
+/// [`RunnerCaches::source_dir`]).
+const SOURCE_CACHE: &str = "source";
+
+const CACHE_DIRS: [CacheDirSpec; 7] = [
     CacheDirSpec {
         name: "pub",
         env: Some("PUB_CACHE"),
         units: &[("hosted", 2), ("hosted-hashes", 2), ("git", 1)],
         stops_gradle: false,
+        for_steps: true,
     },
     CacheDirSpec {
         name: "gradle",
@@ -81,24 +89,28 @@ const CACHE_DIRS: [CacheDirSpec; 6] = [
             ("native", 1),
         ],
         stops_gradle: true,
+        for_steps: true,
     },
     CacheDirSpec {
         name: "cocoapods",
         env: Some("CP_CACHE_DIR"),
         units: &[("Pods", 2)],
         stops_gradle: false,
+        for_steps: true,
     },
     CacheDirSpec {
         name: "cocoapods-specs",
         env: Some("CP_HOME_DIR"),
         units: &[("repos", 1)],
         stops_gradle: false,
+        for_steps: true,
     },
     CacheDirSpec {
         name: "derived-data",
         env: None,
         units: &[(".", 1)],
         stops_gradle: false,
+        for_steps: true,
     },
     // Android SDK packages VM builds installed; a host build installs into
     // the host's SDK, which persists on its own.
@@ -112,6 +124,14 @@ const CACHE_DIRS: [CacheDirSpec; 6] = [
             ("cmake", 1),
         ],
         stops_gradle: false,
+        for_steps: true,
+    },
+    CacheDirSpec {
+        name: SOURCE_CACHE,
+        env: None,
+        units: &[(".", 1)],
+        stops_gradle: false,
+        for_steps: false,
     },
 ];
 
@@ -279,10 +299,11 @@ impl RunnerCaches {
         &self.root
     }
 
-    /// Every cache directory, for sharing into a VM.
+    /// Every cache directory build steps use, for sharing into a VM.
     pub(crate) fn mounts(&self) -> Vec<CacheMount> {
         CACHE_DIRS
             .iter()
+            .filter(|spec| spec.for_steps)
             .map(|spec| CacheMount {
                 name: spec.name,
                 env: spec.env,
@@ -304,6 +325,19 @@ impl RunnerCaches {
                 })
             })
             .collect()
+    }
+
+    /// Where the runner keeps its clone of `repo_url` for one project. Projects
+    /// never share a clone, even of the same repository, so a build cannot see
+    /// objects that only another project's credentials could fetch.
+    pub(crate) fn source_dir(&self, project_id: &str, repo_url: &str) -> std::io::Result<PathBuf> {
+        let digest = Sha256::digest(format!("{project_id}\0{repo_url}"));
+        let dir = self
+            .root
+            .join(SOURCE_CACHE)
+            .join(hex::encode(&digest[..16]));
+        create_private_dir_all(&dir)?;
+        Ok(dir)
     }
 
     /// The last measurement, so a restarted runner reports sizes at once.
@@ -629,7 +663,7 @@ fn create_private_dir_all(path: &Path) -> std::io::Result<()> {
     builder.create(path)
 }
 
-fn remove_path(path: &Path) -> std::io::Result<()> {
+pub(crate) fn remove_path(path: &Path) -> std::io::Result<()> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
@@ -1102,6 +1136,43 @@ sdks:
         assert!(stats.evicted_bytes > 0);
         assert!(stats.total_bytes <= cap);
         assert_eq!(caches.last_stats(), Some(stats));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn source_clones_are_private_to_a_project_and_to_the_runner() {
+        let dir = temp_dir("source");
+        let caches = caches(&dir, GIB);
+        let url = "https://github.com/acme/app.git";
+        let clone = caches.source_dir("p1", url).unwrap();
+        assert_eq!(clone, caches.source_dir("p1", url).unwrap());
+        assert_ne!(clone, caches.source_dir("p2", url).unwrap());
+        assert_ne!(clone, caches.source_dir("p1", "https://x/y.git").unwrap());
+        // Never shared into a VM, where every project's source would be readable.
+        assert!(
+            caches
+                .mounts()
+                .iter()
+                .all(|mount| !clone.starts_with(&mount.host_dir))
+        );
+
+        write(&clone.join("repo.git/pack"), &vec![1u8; 1024 * 1024]);
+        let stats = caches.maintain(1);
+        let source = stats.kinds.iter().find(|kind| kind.name == "source");
+        assert!(source.unwrap().bytes >= 1024 * 1024);
+        caches.purge(2, 3).unwrap();
+        assert!(!clone.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn eviction_drops_a_source_clone_as_a_whole() {
+        let dir = temp_dir("source-evict");
+        let caches = caches(&dir, 1024 * 1024);
+        let clone = caches.source_dir("p1", "https://x/y.git").unwrap();
+        write(&clone.join("repo.git/pack"), &vec![1u8; 2 * 1024 * 1024]);
+        assert!(caches.maintain(1).evicted_bytes >= 2 * 1024 * 1024);
+        assert!(!clone.exists());
         fs::remove_dir_all(dir).unwrap();
     }
 
