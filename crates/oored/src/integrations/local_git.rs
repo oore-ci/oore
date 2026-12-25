@@ -1,6 +1,3 @@
-use crate::util::ApiFailure;
-use crate::util::log_internal_err;
-use crate::util::{bad_request, conflict, forbidden, internal_err, not_found};
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -24,9 +21,11 @@ use super::{delete_integration_records, row_to_integration};
 use crate::AppState;
 use crate::extractors::AuthUser;
 use crate::rbac::check_permission;
-use crate::util::{map_store_error, now_unix};
+use crate::util::{
+    ApiFailure, ApiResult, bad_request, conflict, forbidden, internal_err, log_internal_err,
+    map_store_error, not_found, now_unix,
+};
 
-use crate::util::ApiResult;
 const MAX_BROWSE_DIRECTORY_ENTRIES: usize = 300;
 
 pub(crate) fn normalize_repo_path(raw: &str, field: &str) -> Result<PathBuf, ApiFailure> {
@@ -54,27 +53,21 @@ pub(crate) fn normalize_repo_path(raw: &str, field: &str) -> Result<PathBuf, Api
 pub(crate) fn assert_git_repo(path: &std::path::Path, field: &str) -> Result<(), ApiFailure> {
     let path_str = path.to_string_lossy().into_owned();
 
-    let inside = Command::new("git")
+    // Prints one line per question, and either answer is a repository.
+    let output = Command::new("git")
         .args([
             "-C",
             path_str.as_str(),
             "rev-parse",
             "--is-inside-work-tree",
+            "--is-bare-repository",
         ])
         .output();
-    if let Ok(output) = inside
+    if let Ok(output) = output
         && output.status.success()
-        && String::from_utf8_lossy(&output.stdout).trim() == "true"
-    {
-        return Ok(());
-    }
-
-    let bare = Command::new("git")
-        .args(["-C", path_str.as_str(), "rev-parse", "--is-bare-repository"])
-        .output();
-    if let Ok(output) = bare
-        && output.status.success()
-        && String::from_utf8_lossy(&output.stdout).trim() == "true"
+        && String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .any(|line| line == "true")
     {
         return Ok(());
     }
@@ -231,21 +224,7 @@ pub struct BrowseLocalGitDirectoriesQuery {
 }
 
 fn canonicalize_directory(raw: &str) -> Result<PathBuf, ApiFailure> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(bad_request("invalid_input", "path must not be empty"));
-    }
-
-    let candidate = PathBuf::from(trimmed);
-    if !candidate.is_absolute() {
-        return Err(bad_request(
-            "invalid_input",
-            "path must be an absolute path",
-        ));
-    }
-
-    let canonical = std::fs::canonicalize(&candidate)
-        .map_err(|_| bad_request("invalid_input", "path does not exist or is not accessible"))?;
+    let canonical = normalize_repo_path(raw, "path")?;
     if !canonical.is_dir() {
         return Err(bad_request(
             "invalid_input",
@@ -363,10 +342,6 @@ pub async fn browse_local_git_directories(
                 path: canonical.to_string_lossy().into_owned(),
                 is_git_repository: looks_like_git_repository(&canonical),
             });
-
-            if directories.len() >= MAX_BROWSE_DIRECTORY_ENTRIES {
-                break;
-            }
         }
 
         directories.sort_by(|a, b| {
@@ -374,6 +349,7 @@ pub async fn browse_local_git_directories(
                 .cmp(&a.is_git_repository)
                 .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
         });
+        directories.truncate(MAX_BROWSE_DIRECTORY_ENTRIES);
 
         let current_path_str = current_path.to_string_lossy().into_owned();
         let parent_path = current_path
@@ -442,6 +418,10 @@ pub async fn create_local_git_integration(
     let installation_id = Uuid::new_v4().to_string();
     let repository_id = Uuid::new_v4().to_string();
 
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(map_store_error("Failed to create integration"))?;
     sqlx::query(
         "INSERT INTO integrations (id, provider, host_url, auth_mode, status, display_name, created_by, created_at, updated_at) \
          VALUES (?1, 'local_git', 'local://filesystem', 'local_path', 'active', ?2, ?3, ?4, ?4)",
@@ -450,7 +430,7 @@ pub async fn create_local_git_integration(
     .bind(&display_name)
     .bind(&auth.0.user_id)
     .bind(now)
-    .execute(&pool)
+    .execute(&mut *tx)
     .await
     .map_err(map_store_error("Failed to create integration"))?;
 
@@ -462,7 +442,7 @@ pub async fn create_local_git_integration(
     .bind(&integration_id)
     .bind(&canonical_str)
     .bind(now)
-    .execute(&pool)
+    .execute(&mut *tx)
     .await
     .map_err(map_store_error("Failed to create integration installation"))?;
 
@@ -477,9 +457,12 @@ pub async fn create_local_git_integration(
     .bind(&default_branch)
     .bind(&canonical_str)
     .bind(now)
-    .execute(&pool)
+    .execute(&mut *tx)
     .await
     .map_err(map_store_error("Failed to register repository"))?;
+    tx.commit()
+        .await
+        .map_err(map_store_error("Failed to create integration"))?;
 
     let details = serde_json::json!({
         "provider": "local_git",
@@ -590,6 +573,7 @@ pub async fn delete_local_git_integration(
 
     let display_name: Option<String> = row.get("display_name");
 
+    super::refuse_with_active_builds(&pool, &id).await?;
     delete_integration_records(&pool, &id)
         .await
         .map_err(map_store_error("Failed to delete integration"))?;

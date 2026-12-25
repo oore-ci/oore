@@ -455,7 +455,7 @@ pub(crate) async fn publish_to_google_play(
         (ReleaseStatus::Draft, _) => format!("[oore-publish] Created a draft release on {track}"),
         (_, Some(fraction)) => format!(
             "[oore-publish] Rolling out to {}% of {track} users",
-            fraction * 100.0
+            oore_contract::pipeline_config::play_rollout_percent(fraction)
         ),
         _ => format!("[oore-publish] Released to 100% of {track} users"),
     });

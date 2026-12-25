@@ -103,7 +103,6 @@ pub(crate) fn write_atomic_file(
         .persist(path)
         .map_err(|error| error.error)
         .with_context(|| format!("failed to publish {label} {}", path.display()))?;
-    fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
     Ok(())
 }
 
@@ -111,9 +110,7 @@ pub(crate) fn secure_private_directory(path: &Path) -> anyhow::Result<()> {
     let metadata = fs::symlink_metadata(path)
         .with_context(|| format!("failed to inspect private directory {}", path.display()))?;
     anyhow::ensure!(
-        metadata.file_type().is_dir()
-            && !metadata.file_type().is_symlink()
-            && metadata.uid() == current_effective_uid(),
+        metadata.file_type().is_dir() && metadata.uid() == current_effective_uid(),
         "private directory has unsafe ownership or type: {}",
         path.display()
     );
@@ -122,9 +119,7 @@ pub(crate) fn secure_private_directory(path: &Path) -> anyhow::Result<()> {
 }
 
 pub(crate) fn sync_file_contents(path: &Path) -> anyhow::Result<()> {
-    OpenOptions::new()
-        .read(true)
-        .open(path)
+    fs::File::open(path)
         .with_context(|| format!("failed to open {} for sync", path.display()))?
         .sync_all()
         .with_context(|| format!("failed to sync {}", path.display()))

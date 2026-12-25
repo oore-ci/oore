@@ -1,6 +1,3 @@
-use crate::util::ApiFailure;
-use crate::util::SqliteRowExt;
-use crate::util::{bad_request, forbidden, internal_err};
 use std::sync::Arc;
 
 use axum::Json;
@@ -24,16 +21,12 @@ use crate::releases::{
 };
 use crate::runners::{RunnerAuth, require_active_job_signing_grant};
 use crate::secrets::{resolve_secret_value, secret_name_visible, visible_secret_version};
-use crate::util::now_unix;
-
-use crate::util::ApiResult;
+use crate::util::{ApiResult, SqliteRowExt, bad_request, internal_err, now_unix, store_error};
 
 const GOOGLE_PLAY: &str = "google_play";
 pub(crate) const PLAY_API_BASE: &str =
     "https://androidpublisher.googleapis.com/androidpublisher/v3/applications";
 pub(crate) const PLAY_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-
-use crate::util::store_error;
 
 /// The pipeline's Google Play settings as uploads use them: an empty service
 /// account secret or a missing package is filled in from the app's Google
@@ -188,9 +181,7 @@ pub async fn get_pipeline_google_play_publish(
 ) -> ApiResult<PipelineGooglePlayPublishResponse> {
     let project_id = require_pipeline_project_permission(
         &state.db,
-        &auth.0.user_id,
-        &auth.0.role,
-        &auth.0.auth_source,
+        &auth.0,
         &pipeline_id,
         ProjectPermission::Read,
     )
@@ -207,9 +198,7 @@ pub async fn update_pipeline_google_play_publish(
 ) -> ApiResult<PipelineGooglePlayPublishResponse> {
     let project_id = require_pipeline_project_permission(
         &state.db,
-        &auth.0.user_id,
-        &auth.0.role,
-        &auth.0.auth_source,
+        &auth.0,
         &pipeline_id,
         ProjectPermission::ManagePipelines,
     )
@@ -294,9 +283,7 @@ pub async fn test_pipeline_google_play_credentials(
 ) -> ApiResult<GooglePlayCredentialsTestResponse> {
     let project_id = require_pipeline_project_permission(
         &state.db,
-        &auth.0.user_id,
-        &auth.0.role,
-        &auth.0.auth_source,
+        &auth.0,
         &pipeline_id,
         ProjectPermission::ManagePipelines,
     )
@@ -502,16 +489,6 @@ async fn open_and_discard_edit(
     Ok(())
 }
 
-fn require_runner(runner_auth: &RunnerAuth, runner_id: &str) -> Result<(), ApiFailure> {
-    if runner_auth.runner_id != runner_id {
-        return Err(forbidden(
-            "runner_mismatch",
-            "Runner token does not match the requested runner ID",
-        ));
-    }
-    Ok(())
-}
-
 /// The environment a build's `publish.environment` names for `platform`,
 /// read now so its current track and policy apply: `None` when it names
 /// none, `Some(None)` when the environment was deleted since, so the upload
@@ -603,7 +580,7 @@ pub async fn get_job_publish_plan(
     runner_auth: RunnerAuth,
     headers: HeaderMap,
 ) -> ApiResult<RunnerPublishPlan> {
-    require_runner(&runner_auth, &runner_id)?;
+    runner_auth.require(&runner_id)?;
     let pipeline_id =
         require_active_job_signing_grant(&state.db, &job_id, &runner_id, &headers).await?;
     let disabled = crate::signing_identities::job_publish_disabled(&state.db, &job_id).await?;
@@ -696,13 +673,12 @@ pub async fn get_job_publish_plan(
         .await;
     }
 
-    let (project_id, snapshot): (Option<String>, Option<String>) =
+    let (project_id, snapshot): (String, Option<String>) =
         sqlx::query_as("SELECT project_id, config_snapshot FROM builds WHERE id = ?1")
             .bind(&job_id)
-            .fetch_optional(&state.db)
+            .fetch_one(&state.db)
             .await
-            .map_err(|e| store_error("Failed to load publish settings", e))?
-            .unwrap_or_default();
+            .map_err(|e| store_error("Failed to load publish settings", e))?;
     let rehearsal = snapshot
         .and_then(|snapshot| serde_json::from_str::<serde_json::Value>(&snapshot).ok())
         .is_some_and(|snapshot| crate::builds::snapshot_rehearsal(&snapshot));
@@ -722,13 +698,10 @@ pub async fn get_job_publish_plan(
             }),
         }));
     }
-    let frozen = match project_id {
-        Some(project_id) => crate::release_freezes::active_freeze(&state.db, &project_id)
-            .await
-            .map_err(|e| store_error("Failed to load release freezes", e))?
-            .map(|freeze| freeze.reason),
-        None => None,
-    };
+    let frozen = crate::release_freezes::active_freeze(&state.db, &project_id)
+        .await
+        .map_err(|e| store_error("Failed to load release freezes", e))?
+        .map(|freeze| freeze.reason);
     let held = disabled || frozen.is_some();
     Ok(Json(RunnerPublishPlan {
         changelog,
@@ -752,7 +725,7 @@ pub async fn report_job_publish_result(
     headers: HeaderMap,
     Json(result): Json<RunnerPublishResult>,
 ) -> ApiResult<OkResponse> {
-    require_runner(&runner_auth, &runner_id)?;
+    runner_auth.require(&runner_id)?;
     let pipeline_id =
         require_active_job_signing_grant(&state.db, &job_id, &runner_id, &headers).await?;
     info!(

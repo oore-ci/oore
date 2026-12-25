@@ -85,18 +85,15 @@ pub(crate) struct NotesSetArgs {
 }
 
 fn notes_url(api: &Api, version: &VersionArgs) -> anyhow::Result<url::Url> {
-    let mut url = url::Url::parse(&api.daemon_url).context("invalid daemon URL")?;
-    url.path_segments_mut()
-        .map_err(|()| anyhow::anyhow!("invalid daemon URL"))?
-        .pop_if_empty()
-        .extend([
-            "v1",
+    crate::admin_api::api_url(
+        api,
+        &[
             "projects",
-            version.app.trim(),
+            &version.app,
             "release-notes",
-            version.version_name.trim(),
-        ]);
-    Ok(url)
+            &version.version_name,
+        ],
+    )
 }
 
 fn source_label(notes: &VersionReleaseNotes) -> String {

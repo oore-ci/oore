@@ -98,8 +98,6 @@ impl ClientCache {
     }
 }
 
-// ── Test-only local servers ──────────────────────────────────────
-
 #[cfg(test)]
 static TEST_ORIGINS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
@@ -127,8 +125,6 @@ fn allowed_for_tests(url: &Url) -> bool {
 fn allowed_for_tests(_url: &Url) -> bool {
     false
 }
-
-// ── Checks ───────────────────────────────────────────────────────
 
 /// The `client_id` as a URL, if it may be one: HTTPS, a path, no user name,
 /// password or fragment, and written exactly as the parser writes it back
@@ -279,8 +275,6 @@ fn cache_duration(headers: &reqwest::header::HeaderMap) -> Duration {
     }
     Duration::from_secs(secs.min(MAX_CACHE_SECS))
 }
-
-// ── Fetch ────────────────────────────────────────────────────────
 
 /// The client's metadata, from the cache or fetched now.
 pub async fn resolve(

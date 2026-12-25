@@ -2509,7 +2509,20 @@ function detectSystemdWebService(pid) {
   )
 }
 
-function detectLaunchdWebService() {
+function launchdJobPid() {
+  for (const domain of ['system', `gui/${process.getuid()}`]) {
+    const result = spawnSync(
+      '/bin/launchctl',
+      ['print', `${domain}/${WEB_LAUNCHD_LABEL}`],
+      { encoding: 'utf8', timeout: 5000 },
+    )
+    const pid = /^\s*pid = (\d+)$/m.exec(result.stdout ?? '')?.[1]
+    if (pid) return Number(pid)
+  }
+  return null
+}
+
+function detectLaunchdWebService(pid) {
   // The installer writes a LaunchDaemon; older installs used a LaunchAgent.
   // Both set KeepAlive, so exiting after an update restarts the launcher.
   const definitions = [
@@ -2523,6 +2536,14 @@ function detectLaunchdWebService() {
   ]
   const definition = definitions.find(fileExists)
   if (definition) {
+    const jobPid = pid === null ? null : launchdJobPid()
+    if (jobPid !== null && jobPid !== pid) {
+      return {
+        managed: false,
+        service: null,
+        reason: `This oore-web was not started by launchd. The managed one is process ${jobPid}.`,
+      }
+    }
     return {
       managed: true,
       service: `launchd job ${WEB_LAUNCHD_LABEL}`,
@@ -2540,7 +2561,7 @@ function detectLaunchdWebService() {
 // `pid` is set when the caller is the serving process that will exit after
 // an update; `oore-web update` from a shell only needs the unit to exist.
 export function detectManagedWebService({ pid = null } = {}) {
-  if (process.platform === 'darwin') return detectLaunchdWebService()
+  if (process.platform === 'darwin') return detectLaunchdWebService(pid)
   if (process.platform === 'linux') return detectSystemdWebService(pid)
   return {
     managed: false,
@@ -2844,7 +2865,10 @@ export async function getWebUpdateStatus(updateState, searchParams, deps = {}) {
   const fetchHistory = deps.fetchHistory ?? fetchChannelHistory
   const now = deps.now ?? (() => Date.now())
   const metadata = readInstalledMetadata()
-  const current = parseVersion(searchParams.get('current') || metadata.version)
+  const current = parseVersion(
+    searchParams.get('current') ||
+      (metadata.version === 'unknown' ? '0.0.0' : metadata.version),
+  )
   const channel = parseChannel(
     searchParams.get('channel') ||
       metadata.channel ||
@@ -2925,10 +2949,88 @@ export function isApiPath(pathname) {
   )
 }
 
-function withProxyHeader(response) {
+export function acceptsGzip(acceptEncoding) {
+  const encodings = new Map(
+    acceptEncoding
+      .toLowerCase()
+      .split(',')
+      .map((part) => {
+        const [name, ...parameters] = part.trim().split(';')
+        const quality = parameters.find((parameter) =>
+          parameter.trim().startsWith('q='),
+        )
+        return [name.trim(), quality ? Number(quality.trim().slice(2)) : 1]
+      }),
+  )
+  const quality = encodings.get('gzip') ?? encodings.get('*') ?? 0
+  return quality > 0 && quality <= 1
+}
+
+// The size of a compressed answer tells something about its content (BREACH),
+// so routes whose answers can hold a token, a link that works without signing
+// in, or key material stay uncompressed. Add new routes of that kind here.
+// Answers to POST, where most secrets are handed out, are never compressed.
+const UNCOMPRESSED_API_PATHS =
+  /^\/(?:install|v1\/(?:api-tokens|artifacts|auth|device-registrations|mcp|setup))(?:\/|$)|\/(?:android-signing|ios-signing|jobs|latest-links|secrets)(?:\/|$)/
+
+// Whether an API answer may be sent with gzip, before asking the client.
+// Event streams, images and files are left out by their content type.
+export function isCompressibleApiResponse(request, pathname, response) {
+  const { headers } = response
+  const length = headers.get('content-length')
+  return (
+    request.method === 'GET' &&
+    response.status === 200 &&
+    !request.headers.has('range') &&
+    !headers.has('content-encoding') &&
+    /^(?:application\/(?:[\w.-]+\+)?json|text\/plain)\s*(?:;|$)/i.test(
+      headers.get('content-type') || '',
+    ) &&
+    !/\bno-transform\b/i.test(headers.get('cache-control') || '') &&
+    (length === null || Number(length) >= 1024) &&
+    !UNCOMPRESSED_API_PATHS.test(pathname)
+  )
+}
+
+// A browser on this machine gains nothing from compression and would only wait
+// for it. A reverse proxy or tunnel on this machine also connects from
+// loopback, but passes the public host name or a forwarding header.
+export function isLocalClient(request, peerAddress = '') {
+  const forwarded = ['forwarded', 'via', 'x-forwarded-for', 'x-real-ip']
+  const { hostname } = new URL(request.url)
+  return (
+    isLiteralLoopback(peerAddress.replace(/^::ffff:/i, '')) &&
+    (hostname === 'localhost' || isLiteralLoopback(hostname)) &&
+    !forwarded.some((header) => request.headers.has(header))
+  )
+}
+
+export function proxyResponse(
+  request,
+  pathname,
+  response,
+  { localClient = false } = {},
+) {
   const headers = new Headers(response.headers)
   headers.set('x-oore-web-proxy', '1')
-  return new Response(response.body, {
+  let body = response.body
+  if (body && isCompressibleApiResponse(request, pathname, response)) {
+    const vary = headers.get('vary') || ''
+    if (!/(?:^|,)\s*(?:\*|accept-encoding)\s*(?:,|$)/i.test(vary)) {
+      headers.append('vary', 'Accept-Encoding')
+    }
+    if (
+      !localClient &&
+      acceptsGzip(request.headers.get('accept-encoding') || '')
+    ) {
+      headers.set('content-encoding', 'gzip')
+      headers.delete('content-length')
+      const etag = headers.get('etag')
+      if (etag?.startsWith('"')) headers.set('etag', `W/${etag}`)
+      body = body.pipeThrough(new CompressionStream('gzip'))
+    }
+  }
+  return new Response(body, {
     status: response.status,
     statusText: response.statusText,
     headers,
@@ -2979,14 +3081,21 @@ export function applyTrustedProxyHeaders(request, headers, config) {
   }
 }
 
-async function proxyRequest(request, backendUrl, url, config) {
+async function proxyRequest(request, backendUrl, url, config, peerAddress) {
   const upstream = new URL(`${url.pathname}${url.search}`, backendUrl)
   const headers = buildBackendHeaders(request, config)
+
+  // Bun asks for compressed answers on its own when the client did not.
+  if (!headers.has('accept-encoding'))
+    headers.set('accept-encoding', 'identity')
 
   const init = {
     method: request.method,
     headers,
     redirect: 'manual',
+    // Pass an already compressed answer through as it is. Bun would unpack the
+    // body and keep its Content-Encoding header.
+    decompress: false,
   }
 
   if (request.method !== 'GET' && request.method !== 'HEAD') {
@@ -2995,7 +3104,9 @@ async function proxyRequest(request, backendUrl, url, config) {
 
   try {
     const response = await fetch(upstream, init)
-    return withProxyHeader(response)
+    return proxyResponse(request, url.pathname, response, {
+      localClient: isLocalClient(request, peerAddress),
+    })
   } catch (error) {
     return Response.json(
       {
@@ -3033,22 +3144,8 @@ export function spaFileResponse(filePath, pathname, acceptEncoding = '') {
     ...spaResponseHeaders(pathname),
     'Content-Type': file.type,
   }
-  const encodings = new Map(
-    acceptEncoding
-      .toLowerCase()
-      .split(',')
-      .map((part) => {
-        const [name, ...parameters] = part.trim().split(';')
-        const quality = parameters.find((parameter) =>
-          parameter.trim().startsWith('q='),
-        )
-        return [name.trim(), quality ? Number(quality.trim().slice(2)) : 1]
-      }),
-  )
-  const gzipQuality = encodings.get('gzip') ?? encodings.get('*') ?? 0
   if (
-    gzipQuality > 0 &&
-    gzipQuality <= 1 &&
+    acceptsGzip(acceptEncoding) &&
     file.size >= 1024 &&
     /\.(?:html|js|css|json|svg|txt|xml)$/.test(filePath)
   ) {
@@ -3357,7 +3454,13 @@ async function main() {
         // Bun closes a connection idle for 10 seconds. The daemon can take
         // longer to answer, and event streams stay quiet between keepalives.
         server.timeout(request, 0)
-        return proxyRequest(request, backendUrl, url, config)
+        return proxyRequest(
+          request,
+          backendUrl,
+          url,
+          config,
+          server.requestIP(request)?.address,
+        )
       }
 
       const acceptHeader = request.headers.get('accept') || ''
