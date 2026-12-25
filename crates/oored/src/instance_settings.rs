@@ -428,12 +428,6 @@ pub async fn load_remote_auth_mode(pool: &sqlx::SqlitePool) -> anyhow::Result<Re
     Ok(load_stored_preferences(pool).await?.remote_auth_mode)
 }
 
-pub async fn load_direct_macos_runner_paused(pool: &sqlx::SqlitePool) -> anyhow::Result<bool> {
-    Ok(load_stored_preferences(pool)
-        .await?
-        .direct_macos_runner_paused)
-}
-
 /// Whether an owner turned on the MCP server at `/mcp`. Off when unset.
 pub async fn load_mcp_enabled(pool: &sqlx::SqlitePool) -> anyhow::Result<bool> {
     Ok(load_stored_preferences(pool).await?.mcp_enabled)
@@ -663,9 +657,7 @@ async fn evaluate_external_access_preflight(
             let proxy_settings = load_effective_trusted_proxy_settings(&state.db)
                 .await
                 .map_err(map_store_error("Failed to load trusted proxy settings"))?;
-            let configured = proxy_settings.configured
-                && proxy_settings.has_shared_secret
-                && normalize_header_name(&proxy_settings.user_email_header).is_some();
+            let configured = proxy_settings.has_shared_secret;
             checks.push(build_external_access_check(
                 "trusted_proxy_configured",
                 "Trusted proxy settings are configured",

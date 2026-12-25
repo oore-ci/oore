@@ -93,12 +93,12 @@ pub async fn authenticate_bearer(
     }
 
     let pool = state.db.clone();
-    let api_token_result = crate::api_tokens::validate_api_token(&pool, token)
+    let hash = hash_token(token);
+    let api_token_result = crate::api_tokens::validate_api_token_hash(&pool, &hash)
         .await
         .map_err(log_internal_err("token_error", "Token validation failed"))?;
     if api_token_result.is_some() {
         // Fire-and-forget last_used update
-        let hash = hash_token(token);
         tokio::spawn(async move {
             crate::api_tokens::update_last_used(&pool, &hash).await;
         });

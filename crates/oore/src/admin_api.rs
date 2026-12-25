@@ -90,11 +90,6 @@ pub(crate) async fn call(
         .client
         .request(method.clone(), url)
         .bearer_auth(api.token());
-    if method != reqwest::Method::GET {
-        // Replays of the same write are safe once the daemon keeps keys
-        // (A2); until then the header is ignored.
-        request = request.header("Idempotency-Key", uuid::Uuid::new_v4().to_string());
-    }
     if let Some(body) = body {
         request = request.json(body);
     }

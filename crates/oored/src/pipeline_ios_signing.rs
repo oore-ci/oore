@@ -1,6 +1,5 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
-#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Component, Path as FsPath, PathBuf};
 use std::process::{Command, Output};
@@ -35,7 +34,7 @@ use crate::project_rbac::{ProjectPermission, require_pipeline_project_permission
 use crate::runners::{RunnerAuth, require_active_job_signing_grant};
 use crate::util::{
     ApiFailure, ApiResult, bad_gateway, bad_request, forbidden, internal_err,
-    is_foreign_key_violation, log_internal_err, map_store_error, not_found, now_unix, trim_opt,
+    is_foreign_key_violation, log_internal_err, map_store_error, now_unix, trim_opt,
 };
 
 pub const MAX_IOS_SIGNING_REQUEST_BYTES: usize = 10 * 1024 * 1024;
@@ -229,10 +228,7 @@ struct SigningScratch {
 impl SigningScratch {
     fn new() -> anyhow::Result<Self> {
         let dir = std::env::temp_dir().join(format!("oore-ios-signing-{}", Uuid::new_v4()));
-        #[cfg(unix)]
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
-        #[cfg(not(unix))]
-        fs::create_dir(&dir)?;
         Ok(Self {
             dir,
             keychain: None,
@@ -479,10 +475,7 @@ pub(crate) async fn inspect_p12(
 }
 
 fn set_strict_permissions(path: &FsPath) {
-    #[cfg(unix)]
-    {
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
-    }
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
 }
 
 fn random_secret_hex() -> String {
@@ -1844,12 +1837,7 @@ async fn generate_ios_profiles(
     let mut warnings = Vec::new();
     let certificate_ids = [certificate_id.to_string()];
     for bundle_id in bundle_ids {
-        let bundle_record = bundle_records.get(bundle_id).ok_or_else(|| {
-            bad_request(
-                "invalid_state",
-                format!("Bundle identifier '{bundle_id}' is not available in Apple account"),
-            )
-        })?;
+        let bundle_record = &bundle_records[bundle_id];
         let created = apple_api::create_profile(
             client,
             creds,
@@ -2019,7 +2007,6 @@ async fn require_pipeline_manage(
     pool: &SqlitePool,
     auth: &AuthUser,
     pipeline_id: &str,
-    store_err_msg: &'static str,
 ) -> Result<(), ApiFailure> {
     require_pipeline_project_permission(
         pool,
@@ -2030,12 +2017,6 @@ async fn require_pipeline_manage(
         ProjectPermission::ManagePipelines,
     )
     .await?;
-    if !crate::util::pipeline_exists(pool, pipeline_id)
-        .await
-        .map_err(map_store_error(store_err_msg))?
-    {
-        return Err(not_found("not_found", "Pipeline not found"));
-    }
     Ok(())
 }
 
@@ -2089,13 +2070,7 @@ pub async fn get_pipeline_ios_signing(
     auth: AuthUser,
     Path(pipeline_id): Path<String>,
 ) -> ApiResult<PipelineIosSigningResponse> {
-    require_pipeline_manage(
-        &state.db,
-        &auth,
-        &pipeline_id,
-        "Failed to load iOS signing settings",
-    )
-    .await?;
+    require_pipeline_manage(&state.db, &auth, &pipeline_id).await?;
     build_public_response(&state.db, &pipeline_id)
         .await
         .map_err(map_store_error("Failed to load iOS signing settings"))
@@ -2108,13 +2083,7 @@ pub async fn update_pipeline_ios_signing(
     Path(pipeline_id): Path<String>,
     Json(req): Json<UpdatePipelineIosSigningRequest>,
 ) -> ApiResult<PipelineIosSigningResponse> {
-    require_pipeline_manage(
-        &state.db,
-        &auth,
-        &pipeline_id,
-        "Failed to save iOS signing settings",
-    )
-    .await?;
+    require_pipeline_manage(&state.db, &auth, &pipeline_id).await?;
 
     let saved = save_ios_signing(
         &state.db,
@@ -2678,7 +2647,7 @@ pub async fn list_pipeline_ios_devices(
     auth: AuthUser,
     Path(pipeline_id): Path<String>,
 ) -> ApiResult<ListPipelineIosDevicesResponse> {
-    require_pipeline_manage(&state.db, &auth, &pipeline_id, "Failed to load iOS devices").await?;
+    require_pipeline_manage(&state.db, &auth, &pipeline_id).await?;
     let devices = load_ios_devices(&state.db, &pipeline_id)
         .await
         .map_err(map_store_error("Failed to load iOS devices"))?;
@@ -2711,13 +2680,7 @@ pub async fn register_pipeline_ios_device(
         ));
     }
 
-    require_pipeline_manage(
-        &state.db,
-        &auth,
-        &pipeline_id,
-        "Failed to register iOS device",
-    )
-    .await?;
+    require_pipeline_manage(&state.db, &auth, &pipeline_id).await?;
 
     register_device_for_pipeline(
         &state,
@@ -2879,13 +2842,7 @@ pub async fn sync_pipeline_ios_signing(
     auth: AuthUser,
     Path(pipeline_id): Path<String>,
 ) -> ApiResult<SyncPipelineIosSigningResponse> {
-    require_pipeline_manage(
-        &state.db,
-        &auth,
-        &pipeline_id,
-        "Failed to sync iOS signing settings",
-    )
-    .await?;
+    require_pipeline_manage(&state.db, &auth, &pipeline_id).await?;
     let (settings, creds) = load_pipeline_api_context(
         &state.db,
         &state.encryption_key,
@@ -3200,7 +3157,6 @@ mod tests {
                 .push(apple_api::AppleCertificateRecord {
                     certificate_id: self.certificate.certificate_id.clone(),
                     certificate_content: None,
-                    certificate_type: Some("DISTRIBUTION".to_string()),
                     serial_number: self.certificate.metadata.serial_number.clone(),
                     expiration_date: None,
                 });

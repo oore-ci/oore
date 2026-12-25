@@ -3,6 +3,7 @@
 //! private directory only for the duration of the upload.
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -53,35 +54,27 @@ fn write_private_key(
             key_dir.display()
         )
     })?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(key_dir, fs::Permissions::from_mode(0o700))?;
-    }
+    fs::set_permissions(key_dir, fs::Permissions::from_mode(0o700))?;
     let path = key_dir.join(format!("AuthKey_{}.p8", credentials.key_id));
     crate::write_private_file(&path, credentials.private_key_pem.as_bytes())
         .map_err(|error| anyhow::anyhow!("failed to write App Store Connect API key: {error}"))?;
     Ok(PrivateKeyFile(path))
 }
 
-fn altool_upload_args(ipa: &Path, credentials: &RunnerAppStoreUploadCredentials) -> Vec<String> {
-    altool_args("--upload-app", ipa, credentials)
-}
-
-/// `--validate-app` runs App Store Connect's checks on the IPA without
-/// uploading it, so it uses no build number.
-fn altool_validate_args(ipa: &Path, credentials: &RunnerAppStoreUploadCredentials) -> Vec<String> {
-    altool_args("--validate-app", ipa, credentials)
-}
-
 fn altool_args(
-    action: &str,
+    action: AltoolAction,
     ipa: &Path,
     credentials: &RunnerAppStoreUploadCredentials,
 ) -> Vec<String> {
     vec![
         "altool".to_string(),
-        action.to_string(),
+        match action {
+            AltoolAction::Upload => "--upload-app",
+            // App Store Connect's checks alone: nothing is uploaded, so it
+            // uses no build number.
+            AltoolAction::Validate => "--validate-app",
+        }
+        .to_string(),
         "--type".to_string(),
         "ios".to_string(),
         "--file".to_string(),
@@ -105,16 +98,9 @@ fn altool_result(stdout: &str) -> Option<Value> {
         .filter(Value::is_object)
 }
 
-/// Apple's product errors from altool's result. altool sometimes reports them
-/// with exit status 0, so an upload is only a success without any.
-fn altool_product_errors(result: Option<&Value>) -> Vec<String> {
-    product_errors(result)
-        .into_iter()
-        .map(|(_, text)| text)
-        .collect()
-}
-
-/// Each product error's bare message and its text with Apple's reasons.
+/// Apple's product errors from altool's result, each with its bare message and
+/// its text with Apple's reasons. altool sometimes reports them with exit
+/// status 0, so an upload is only a success without any.
 /// App Store Connect's validation errors (409) often carry only "Validation
 /// failed" at the top level and put the reason in `detail`, inside
 /// `NSUnderlyingError`, or in altool 26's nested `underlying-errors`.
@@ -403,7 +389,8 @@ pub(crate) async fn upload_ipa(
     credentials: &RunnerAppStoreUploadCredentials,
     key_dir: &Path,
 ) -> anyhow::Result<String> {
-    upload_ipa_with(
+    run_altool_with_retry(
+        AltoolAction::Upload,
         Path::new("xcrun"),
         ipa,
         credentials,
@@ -451,15 +438,12 @@ async fn run_altool_with_retry(
     let mut maybe_uploaded = false;
     let mut attempt = 1;
     loop {
-        let args = match action {
-            AltoolAction::Upload => altool_upload_args(ipa, credentials),
-            AltoolAction::Validate => altool_validate_args(ipa, credentials),
-        };
+        let args = altool_args(action, ipa, credentials);
         let output = run_altool(action, program, args, key_dir, limit).await?;
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
         let result = altool_result(&stdout);
-        if output.status.success() && altool_product_errors(result.as_ref()).is_empty() {
+        if output.status.success() && product_errors(result.as_ref()).is_empty() {
             let default_msg = match action {
                 AltoolAction::Upload => "Uploaded to App Store Connect",
                 AltoolAction::Validate => "App Store Connect validated the IPA",
@@ -509,26 +493,6 @@ async fn run_altool_with_retry(
     }
 }
 
-async fn upload_ipa_with(
-    program: &Path,
-    ipa: &Path,
-    credentials: &RunnerAppStoreUploadCredentials,
-    key_dir: &Path,
-    limit: Duration,
-    retry_delay: Duration,
-) -> anyhow::Result<String> {
-    run_altool_with_retry(
-        AltoolAction::Upload,
-        program,
-        ipa,
-        credentials,
-        key_dir,
-        limit,
-        retry_delay,
-    )
-    .await
-}
-
 /// How to fix a build number Apple already has, for either way of
 /// numbering builds.
 const DUPLICATE_BUILD_HINT: &str = ". Bump the +N in pubspec.yaml and commit it. If the build sets this number with --build-number=$OORE_VERSION_CODE, raise build_number_offset instead";
@@ -540,33 +504,14 @@ pub(crate) async fn validate_ipa(
     credentials: &RunnerAppStoreUploadCredentials,
     key_dir: &Path,
 ) -> anyhow::Result<String> {
-    validate_ipa_with(
+    run_altool_with_retry(
+        AltoolAction::Validate,
         Path::new("xcrun"),
         ipa,
         credentials,
         key_dir,
         ALTOOL_TIMEOUT,
         ALTOOL_RETRY_DELAY,
-    )
-    .await
-}
-
-async fn validate_ipa_with(
-    program: &Path,
-    ipa: &Path,
-    credentials: &RunnerAppStoreUploadCredentials,
-    key_dir: &Path,
-    limit: Duration,
-    retry_delay: Duration,
-) -> anyhow::Result<String> {
-    run_altool_with_retry(
-        AltoolAction::Validate,
-        program,
-        ipa,
-        credentials,
-        key_dir,
-        limit,
-        retry_delay,
     )
     .await
 }
@@ -847,7 +792,11 @@ mod tests {
 
     #[test]
     fn upload_args_never_contain_the_private_key() {
-        let args = altool_upload_args(Path::new("/tmp/Runner.ipa"), &credentials());
+        let args = altool_args(
+            AltoolAction::Upload,
+            Path::new("/tmp/Runner.ipa"),
+            &credentials(),
+        );
         assert!(
             args.windows(2)
                 .any(|pair| pair == ["--apiKey", "ABC123DEF4"])
@@ -984,14 +933,17 @@ mod tests {
         let stdout = "2026-10-21 Running altool...\n{\n  \"product-errors\": [{\"message\": \"Redundant Binary Upload.\", \"userInfo\": {\"NSLocalizedFailureReason\": \"You've already uploaded a build with build number '21'.\"}}]\n}\n";
         let result = altool_result(stdout);
         assert_eq!(
-            altool_product_errors(result.as_ref()),
+            product_errors(result.as_ref())
+                .into_iter()
+                .map(|(_, text)| text)
+                .collect::<Vec<_>>(),
             vec![
                 "Redundant Binary Upload. You've already uploaded a build with build number '21'."
                     .to_string()
             ]
         );
         let ok = altool_result("note: uploading\n{\"success-message\": \"No errors uploading\"}");
-        assert!(altool_product_errors(ok.as_ref()).is_empty());
+        assert!(product_errors(ok.as_ref()).is_empty());
         assert_eq!(ok.unwrap()["success-message"], "No errors uploading");
     }
 
@@ -1078,7 +1030,6 @@ mod tests {
     }
 
     fn fake_xcrun(dir: &Path, script: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         fs::create_dir_all(dir).unwrap();
         let path = dir.join("xcrun");
         fs::write(
@@ -1103,7 +1054,8 @@ mod tests {
         let dir = test_dir("hang");
         let program = fake_xcrun(&dir, "echo $$ > altool.pid\nexec sleep 600");
         let key_dir = dir.join("keys");
-        let error = upload_ipa_with(
+        let error = run_altool_with_retry(
+            AltoolAction::Upload,
             &program,
             Path::new("/tmp/Runner.ipa"),
             &credentials(),
@@ -1158,7 +1110,8 @@ touch first
 echo 'The request timed out.' >&2
 exit 1"#,
         );
-        let message = upload_ipa_with(
+        let message = run_altool_with_retry(
+            AltoolAction::Upload,
             &program,
             Path::new("/tmp/Runner.ipa"),
             &credentials(),
@@ -1188,7 +1141,8 @@ touch first
 echo 'Unable to authenticate. (-19209)' >&2
 exit 1"#,
         );
-        let error = upload_ipa_with(
+        let error = run_altool_with_retry(
+            AltoolAction::Upload,
             &program,
             Path::new("/tmp/Runner.ipa"),
             &credentials(),
@@ -1216,7 +1170,8 @@ esac
 echo '{"product-errors":[{"message":"Invalid Bundle. The bundle version must be higher than the previously uploaded version: 41."}]}'
 exit 1"#,
         );
-        let error = validate_ipa_with(
+        let error = run_altool_with_retry(
+            AltoolAction::Validate,
             &program,
             Path::new("/tmp/Runner.ipa"),
             &credentials(),

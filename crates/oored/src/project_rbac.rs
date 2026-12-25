@@ -363,15 +363,6 @@ pub async fn require_pipeline_project_permission(
     Ok(project_id)
 }
 
-/// Return the project role string for inclusion in API responses.
-pub fn effective_role_string(effective_role: &EffectiveProjectRole) -> Option<String> {
-    match effective_role {
-        EffectiveProjectRole::InstanceAdmin => Some("maintainer".to_string()),
-        EffectiveProjectRole::Member(role) => Some(role.to_string()),
-        EffectiveProjectRole::None => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

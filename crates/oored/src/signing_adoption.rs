@@ -473,18 +473,14 @@ mod tests {
         .unwrap();
     }
 
-    async fn linked(pool: &SqlitePool, table: &str, id_column: &str, id: &str) -> Option<String> {
-        let sql = match (table, id_column) {
-            ("pipeline_android_signing_profiles", "id") => {
-                "SELECT identity_id FROM pipeline_android_signing_profiles WHERE id = ?1"
-            }
-            _ => "SELECT identity_id FROM pipeline_ios_signing_settings WHERE id = ?1",
-        };
-        sqlx::query_scalar(sql)
-            .bind(id)
-            .fetch_one(pool)
-            .await
-            .unwrap()
+    async fn android_link(pool: &SqlitePool, id: &str) -> Option<String> {
+        sqlx::query_scalar(
+            "SELECT identity_id FROM pipeline_android_signing_profiles WHERE id = ?1",
+        )
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
     }
 
     async fn identity_names(pool: &SqlitePool, project: &str) -> Vec<String> {
@@ -582,46 +578,15 @@ mod tests {
             ]
         );
         // One identity for the shared keystore; the other app reuses its own.
-        let release = linked(
-            &pool,
-            "pipeline_android_signing_profiles",
-            "id",
-            "pl1-release",
-        )
-        .await;
+        let release = android_link(&pool, "pl1-release").await;
         assert!(release.is_some());
+        assert_eq!(android_link(&pool, "pl2-release").await, release);
         assert_eq!(
-            linked(
-                &pool,
-                "pipeline_android_signing_profiles",
-                "id",
-                "pl2-release"
-            )
-            .await,
-            release
-        );
-        assert_eq!(
-            linked(
-                &pool,
-                "pipeline_android_signing_profiles",
-                "id",
-                "pl3-release"
-            )
-            .await
-            .as_deref(),
+            android_link(&pool, "pl3-release").await.as_deref(),
             Some("lib-p2")
         );
         assert_eq!(identity_names(&pool, "p2").await, ["upload"]);
-        assert_eq!(
-            linked(
-                &pool,
-                "pipeline_android_signing_profiles",
-                "id",
-                "pl4-release"
-            )
-            .await,
-            None
-        );
+        assert_eq!(android_link(&pool, "pl4-release").await, None);
         // The pipeline's own columns stay stored.
         let kept: Option<String> = sqlx::query_scalar(
             "SELECT keystore_encrypted FROM pipeline_android_signing_profiles WHERE id = 'pl1-release'",
@@ -686,9 +651,12 @@ mod tests {
 
         // iOS: the certificate and profile became one identity, and the
         // pipeline follows its team, export method and bundles.
-        let ios_identity = linked(&pool, "pipeline_ios_signing_settings", "id", "ios1")
-            .await
-            .unwrap();
+        let ios_identity: String = sqlx::query_scalar(
+            "SELECT identity_id FROM pipeline_ios_signing_settings WHERE id = 'ios1'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
         let summary: String =
             sqlx::query_scalar("SELECT summary FROM project_signing_identities WHERE id = ?1")
                 .bind(&ios_identity)

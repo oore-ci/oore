@@ -29,16 +29,23 @@ use crate::util::ApiResult;
 
 // ── Row helpers ─────────────────────────────────────────────────
 
+fn channel_type(row: &sqlx::sqlite::SqliteRow) -> NotificationChannelType {
+    row.get::<String, _>("channel_type")
+        .parse()
+        .unwrap_or(NotificationChannelType::Webhook)
+}
+
+fn events_json(events: &[String]) -> Option<String> {
+    (!events.is_empty()).then(|| serde_json::json!(events).to_string())
+}
+
 fn row_to_channel(row: &sqlx::sqlite::SqliteRow) -> NotificationChannel {
     let events_json: Option<String> = row.get("event_filter_json");
     let events: Vec<String> = events_json
         .and_then(|j| serde_json::from_str(&j).ok())
         .unwrap_or_default();
 
-    let channel_type_str: String = row.get("channel_type");
-    let channel_type = channel_type_str
-        .parse::<NotificationChannelType>()
-        .unwrap_or(NotificationChannelType::Webhook);
+    let channel_type = channel_type(row);
 
     let enabled_int: i32 = row.get("enabled");
     let encrypted_url: Option<String> = row.get("encrypted_url");
@@ -435,11 +442,7 @@ pub async fn create_notification_channel(
         }
     };
 
-    let events_json = if req.events.is_empty() {
-        None
-    } else {
-        Some(serde_json::to_string(&req.events).unwrap_or_else(|_| "[]".to_string()))
-    };
+    let events_json = events_json(&req.events);
 
     sqlx::query(
         "INSERT INTO notification_channels \
@@ -626,11 +629,7 @@ pub async fn update_notification_channel(
 
     let events_json = if let Some(ref events) = req.events {
         validate_events(events)?;
-        if events.is_empty() {
-            None
-        } else {
-            Some(serde_json::to_string(events).unwrap_or_else(|_| "[]".to_string()))
-        }
+        events_json(events)
     } else {
         existing.get::<Option<String>, _>("event_filter_json")
     };
@@ -641,10 +640,7 @@ pub async fn update_notification_channel(
     };
 
     // Determine existing channel type for field-level validation
-    let channel_type_str: String = existing.get("channel_type");
-    let channel_type = channel_type_str
-        .parse::<NotificationChannelType>()
-        .unwrap_or(NotificationChannelType::Webhook);
+    let channel_type = channel_type(&existing);
 
     let slack_mentions_json = match req.slack_mentions.as_deref() {
         Some(mentions) => validate_slack_mentions(channel_type, mentions)?,
@@ -900,10 +896,7 @@ pub async fn test_notification_channel(
         .map_err(map_store_error("Failed to fetch notification channel"))?
         .ok_or_else(|| not_found("not_found", "Notification channel not found"))?;
 
-    let channel_type_str: String = row.get("channel_type");
-    let channel_type = channel_type_str
-        .parse::<NotificationChannelType>()
-        .unwrap_or(NotificationChannelType::Webhook);
+    let channel_type = channel_type(&row);
 
     let result = match channel_type {
         NotificationChannelType::Email => {

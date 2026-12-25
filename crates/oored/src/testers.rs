@@ -1283,7 +1283,7 @@ mod tests {
     }
 
     async fn token(pool: &SqlitePool, artifact: &str, ttl: i64, once: bool, for_: &str) -> String {
-        crate::artifact_tokens::create_download_token_for(pool, artifact, "dev", ttl, once, for_)
+        crate::artifact_tokens::create_download_token(pool, artifact, "dev", ttl, once, for_)
             .await
             .unwrap()
             .1

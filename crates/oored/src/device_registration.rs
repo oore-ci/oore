@@ -30,8 +30,6 @@ const MAX_DEVICE_NAME: usize = 50;
 /// Profile service callbacks are small signed plists.
 pub const MAX_CALLBACK_BYTES: usize = 64 * 1024;
 
-use map_store_error as store_error;
-
 fn parse_state(value: &str) -> DeviceRegistrationState {
     match value {
         "registered" => DeviceRegistrationState::Registered,
@@ -110,7 +108,7 @@ pub async fn create_registration(
     .bind(expires_at)
     .execute(&state.db)
     .await
-    .map_err(store_error("Failed to start the device registration"))?;
+    .map_err(map_store_error("Failed to start the device registration"))?;
     Ok(Json(DeviceRegistration {
         id,
         pipeline_id,
@@ -140,7 +138,7 @@ pub async fn get_registration(
     .bind(&auth.0.user_id)
     .fetch_optional(&state.db)
     .await
-    .map_err(store_error("Failed to load the device registration"))?
+    .map_err(map_store_error("Failed to load the device registration"))?
     .ok_or_else(|| not_found("not_found", "Device registration not found"))?;
     let expires_at: i64 = row.get("expires_at");
     let mut registration_state = parse_state(&row.get::<String, _>("state"));
@@ -157,10 +155,6 @@ pub async fn get_registration(
         created_at: row.get("created_at"),
         expires_at,
     }))
-}
-
-fn escape_xml(value: &str) -> String {
-    html_escape(value)
 }
 
 /// The Profile Service payload: iOS asks to install it, then posts the
@@ -199,10 +193,10 @@ fn profile_service_plist(registration_id: &str, callback_url: &str, app_name: &s
 </dict>
 </plist>
 "#,
-        callback = escape_xml(callback_url),
-        app = escape_xml(app_name),
+        callback = html_escape(callback_url),
+        app = html_escape(app_name),
         uuid = Uuid::new_v4().to_string().to_uppercase(),
-        id = escape_xml(registration_id),
+        id = html_escape(registration_id),
     )
 }
 

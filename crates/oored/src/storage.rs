@@ -325,20 +325,6 @@ pub enum LocalUploadOutcome {
 
 impl LocalStorageClient {
     pub fn new(base_dir: PathBuf, public_base_url: Option<String>) -> anyhow::Result<Self> {
-        Self::new_with_limits(
-            base_dir,
-            public_base_url,
-            MAX_LOCAL_TOKENS,
-            MAX_CONCURRENT_LOCAL_DOWNLOADS,
-        )
-    }
-
-    fn new_with_limits(
-        base_dir: PathBuf,
-        public_base_url: Option<String>,
-        token_capacity: usize,
-        download_concurrency: usize,
-    ) -> anyhow::Result<Self> {
         std::fs::create_dir_all(&base_dir).with_context(|| {
             format!(
                 "failed to create local artifacts directory: {}",
@@ -359,9 +345,9 @@ impl LocalStorageClient {
         Ok(Self {
             base_dir,
             public_base_url,
-            upload_tokens: Mutex::new(LocalTokenStore::new(token_capacity)),
-            download_tokens: Mutex::new(LocalTokenStore::new(token_capacity)),
-            download_slots: Arc::new(Semaphore::new(download_concurrency)),
+            upload_tokens: Mutex::new(LocalTokenStore::new(MAX_LOCAL_TOKENS)),
+            download_tokens: Mutex::new(LocalTokenStore::new(MAX_LOCAL_TOKENS)),
+            download_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_LOCAL_DOWNLOADS)),
         })
     }
 
@@ -641,10 +627,6 @@ impl LocalStorageClient {
                 .with_context(|| format!("failed to delete local artifact: {}", path.display())),
         }
     }
-
-    pub fn base_dir(&self) -> String {
-        self.base_dir.to_string_lossy().to_string()
-    }
 }
 
 pub struct LocalDownloadPayload {
@@ -753,16 +735,6 @@ impl StorageBackend {
         }
     }
 
-    pub async fn handle_local_download(
-        &self,
-        token: &str,
-    ) -> anyhow::Result<Option<LocalDownloadPayload>> {
-        match self {
-            Self::Local(client) => client.handle_download(token).await,
-            _ => Ok(None),
-        }
-    }
-
     /// Store a small object the daemon holds in memory, such as a feedback
     /// screenshot. Fails when storage is disabled.
     pub async fn put_object(
@@ -836,13 +808,10 @@ impl EffectiveStorageConfig {
 }
 
 fn default_local_artifacts_dir() -> PathBuf {
-    match resolve_oored_data_dir() {
-        Ok(root) => root.join("artifacts"),
-        Err(_) => {
-            let base = dirs::data_dir().unwrap_or_else(|| PathBuf::from("."));
-            base.join("oore").join("artifacts")
-        }
-    }
+    resolve_oored_data_dir().map_or_else(
+        |_| PathBuf::from("./oore/artifacts"),
+        |root| root.join("artifacts"),
+    )
 }
 
 pub fn build_backend_from_config(

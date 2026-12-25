@@ -18,7 +18,7 @@ pub struct AppleApiCredentials {
     pub private_key_pem: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct AppleDeviceRecord {
     pub device_id: String,
     pub udid: String,
@@ -31,14 +31,12 @@ pub struct AppleDeviceRecord {
 pub struct AppleBundleIdRecord {
     pub bundle_id_id: String,
     pub identifier: String,
-    pub platform: String,
 }
 
 #[derive(Debug, Clone)]
 pub struct AppleCertificateRecord {
     pub certificate_id: String,
     pub certificate_content: Option<String>,
-    pub certificate_type: Option<String>,
     pub serial_number: Option<String>,
     pub expiration_date: Option<String>,
 }
@@ -100,7 +98,6 @@ struct AppleBundleIdData {
 #[derive(Debug, Deserialize)]
 struct AppleBundleIdAttributes {
     identifier: String,
-    platform: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -113,8 +110,6 @@ struct AppleCertificateData {
 struct AppleCertificateAttributes {
     #[serde(rename = "certificateContent")]
     certificate_content: Option<String>,
-    #[serde(rename = "certificateType")]
-    certificate_type: Option<String>,
     #[serde(rename = "serialNumber")]
     serial_number: Option<String>,
     #[serde(rename = "expirationDate")]
@@ -301,7 +296,6 @@ fn to_bundle_id_record(data: AppleBundleIdData) -> AppleBundleIdRecord {
     AppleBundleIdRecord {
         bundle_id_id: data.id,
         identifier: data.attributes.identifier,
-        platform: data.attributes.platform,
     }
 }
 
@@ -309,7 +303,6 @@ fn to_certificate_record(data: AppleCertificateData) -> AppleCertificateRecord {
     AppleCertificateRecord {
         certificate_id: data.id,
         certificate_content: data.attributes.certificate_content,
-        certificate_type: data.attributes.certificate_type,
         serial_number: data.attributes.serial_number,
         expiration_date: data.attributes.expiration_date,
     }

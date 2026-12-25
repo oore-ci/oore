@@ -446,9 +446,7 @@ struct PipelineBuildConfig {
 
 impl PipelineBuildConfig {
     fn from_row(row: &sqlx::sqlite::SqliteRow) -> Self {
-        let execution_config_json: String = row
-            .try_get("execution_config")
-            .unwrap_or_else(|_| "{}".to_string());
+        let execution_config_json: String = row.get("execution_config");
         let concurrency_json: String = row.get("concurrency");
         let (timeout_minutes, approval_policy) = pipeline_gates(row);
         Self {
@@ -463,7 +461,6 @@ impl PipelineBuildConfig {
 }
 
 /// Create a config snapshot capturing pipeline config at build creation time.
-#[allow(clippy::too_many_arguments)]
 fn create_config_snapshot(
     pipeline_config_path: &str,
     ui_execution_config: &PipelineExecutionConfig,
@@ -559,17 +556,12 @@ fn parse_execution_config(raw: &str) -> PipelineExecutionConfig {
 
 /// Timeout and approval policy from a `pipelines` row.
 fn pipeline_gates(row: &sqlx::sqlite::SqliteRow) -> (u32, ApprovalPolicy) {
-    let timeout_minutes = row
-        .try_get::<i64, _>("timeout_minutes")
+    let timeout_minutes = u32::try_from(row.get::<i64, _>("timeout_minutes"))
         .ok()
-        .and_then(|minutes| u32::try_from(minutes).ok())
         .filter(|minutes| *minutes > 0)
         .unwrap_or(DEFAULT_BUILD_TIMEOUT_MINUTES);
-    let approval = row
-        .try_get::<String, _>("approval_policy")
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default();
+    let approval =
+        serde_json::from_str(&row.get::<String, _>("approval_policy")).unwrap_or_default();
     (timeout_minutes, approval)
 }
 
@@ -1767,10 +1759,6 @@ pub async fn create_build(
     let mut build = load_build_row(&pool, &build_id).await?;
     build.runner_policy_block_reason =
         runner_policy_block_reason_for_project(&pool, &project_id).await?;
-    if build.trigger_token_id.is_none() {
-        build.trigger_token_id = auth.0.token_id().map(str::to_owned);
-        build.trigger_token_name = auth.0.token_name().map(str::to_owned);
-    }
 
     let details = serde_json::json!({
         "project_id": project_id,
@@ -2780,10 +2768,6 @@ pub(crate) async fn queue_rerun(
     let mut build = load_build_row(pool, &new_build_id).await?;
     build.runner_policy_block_reason =
         runner_policy_block_reason_for_project(pool, &project_id).await?;
-    if build.trigger_token_id.is_none() {
-        build.trigger_token_id = auth.0.token_id().map(str::to_owned);
-        build.trigger_token_name = auth.0.token_name().map(str::to_owned);
-    }
 
     let base_reason = match &retry_steps {
         Some(steps) => format!(
@@ -4280,8 +4264,9 @@ mod tests {
             mcp_only: false,
         };
         assert_eq!(
-            crate::session::scope_request_grant(
+            crate::session::scope_request(
                 Some(Arc::new(grant)),
+                Arc::default(),
                 query_build_actors(&pool, &all, None)
             )
             .await

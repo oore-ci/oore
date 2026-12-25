@@ -474,10 +474,6 @@ impl<'a> PlayEdits<'a> {
         })
     }
 
-    pub fn edit_id(&self) -> &str {
-        &self.edit_id
-    }
-
     fn api(&self, path: &str) -> String {
         format!(
             "{}/{}/edits/{}{path}",

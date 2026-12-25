@@ -11,7 +11,7 @@ use oore_contract::{
     UpdateProjectRequest,
 };
 use serde::Deserialize;
-use sqlx::{QueryBuilder, Row, Sqlite};
+use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool};
 use tracing::{info, warn};
 use uuid::Uuid;
 
@@ -20,9 +20,7 @@ use crate::extractors::AuthUser;
 use crate::integrations::local_git::{
     assert_git_repo, normalize_repo_path, resolve_default_branch,
 };
-use crate::project_rbac::{
-    EffectiveProjectRole, ProjectPermission, effective_member_role, resolve_effective_project_role,
-};
+use crate::project_rbac::{EffectiveProjectRole, ProjectPermission, effective_member_role};
 use crate::rbac::check_permission;
 use crate::util::{map_store_error, now_unix};
 
@@ -201,6 +199,19 @@ async fn ensure_local_repository_for_project(
     Ok((repository_id, default_branch))
 }
 
+async fn require_local_mode(pool: &SqlitePool) -> Result<(), ApiFailure> {
+    let mode = crate::instance_settings::load_runtime_mode(pool)
+        .await
+        .map_err(map_store_error("Failed to determine runtime mode"))?;
+    if mode != RuntimeMode::Local {
+        return Err(forbidden(
+            "mode_restricted",
+            "Local repositories are only available in local mode",
+        ));
+    }
+    Ok(())
+}
+
 async fn require_repository_attachable(
     pool: &sqlx::SqlitePool,
     repository_id: &str,
@@ -217,16 +228,8 @@ async fn require_repository_attachable(
     .ok_or_else(|| bad_request("invalid_repository", "Repository not found"))?;
 
     let provider: String = repository.get("provider");
-    if provider == "local_git"
-        && crate::instance_settings::load_runtime_mode(pool)
-            .await
-            .map_err(map_store_error("Failed to determine runtime mode"))?
-            != RuntimeMode::Local
-    {
-        return Err(forbidden(
-            "mode_restricted",
-            "Local repositories are only available in local mode",
-        ));
+    if provider == "local_git" {
+        require_local_mode(pool).await?;
     }
 
     Ok(repository.get("full_name"))
@@ -348,27 +351,6 @@ pub async fn create_project(
 
     let pool = state.db.clone();
 
-    if req.repository_id.is_some() && req.local_repository_path.is_some() {
-        return Err(bad_request(
-            "invalid_input",
-            "Provide either repository_id or local_repository_path, not both",
-        ));
-    }
-
-    if req.local_repository_path.is_some() {
-        check_permission(&state.enforcer, &auth.0.role, "integrations", "write").await?;
-        if crate::instance_settings::load_runtime_mode(&pool)
-            .await
-            .map_err(map_store_error("Failed to determine runtime mode"))?
-            != RuntimeMode::Local
-        {
-            return Err(forbidden(
-                "mode_restricted",
-                "Local repositories are only available in local mode",
-            ));
-        }
-    }
-
     let (repository_id, inferred_default_branch) = match (
         req.repository_id.clone(),
         req.local_repository_path.as_deref(),
@@ -378,6 +360,8 @@ pub async fn create_project(
             (Some(repo_id), None)
         }
         (None, Some(local_repo_path)) => {
+            check_permission(&state.enforcer, &auth.0.role, "integrations", "write").await?;
+            require_local_mode(&pool).await?;
             let (repo_id, branch) =
                 ensure_local_repository_for_project(&pool, &auth.0.user_id, local_repo_path)
                     .await?;
@@ -390,8 +374,10 @@ pub async fn create_project(
             ));
         }
         (Some(_), Some(_)) => {
-            // Already validated above.
-            unreachable!("validated mutually exclusive repository inputs")
+            return Err(bad_request(
+                "invalid_input",
+                "Provide either repository_id or local_repository_path, not both",
+            ));
         }
     };
 
@@ -434,32 +420,7 @@ pub async fn create_project(
     )
     .await;
 
-    // Auto-add creator as project maintainer (only for non-admin/non-owner users
-    // who will need explicit membership; admins/owners bypass membership checks).
-    if auth.0.role != "owner" && auth.0.role != "admin" {
-        let member_id = Uuid::new_v4().to_string();
-        sqlx::query(
-            "INSERT INTO project_members (id, project_id, user_id, role, created_by, created_at, updated_at) \
-             VALUES (?1, ?2, ?3, 'maintainer', ?3, ?4, ?4)",
-        )
-        .bind(&member_id)
-        .bind(&project_id)
-        .bind(&auth.0.user_id)
-        .bind(now)
-        .execute(&pool)
-        .await
-        .map_err(map_store_error("Failed to add creator as project member"))?;
-    }
-
-    let effective = resolve_effective_project_role(
-        &pool,
-        &auth.0.user_id,
-        &auth.0.role,
-        &project_id,
-        &auth.0.auth_source,
-    )
-    .await?;
-    let current_user_role = project_role_for_response(&effective)?;
+    let current_user_role = ProjectRole::Maintainer;
 
     info!(project_id = %project_id, name = %name, "project created");
     // Read the repository's config files so pipelines can be added from them,

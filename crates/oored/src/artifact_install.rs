@@ -17,7 +17,7 @@ use url::Url;
 
 use crate::AppState;
 use crate::artifact_tokens::{
-    ValidatedDownloadToken, create_download_token_for, validate_download_token,
+    ValidatedDownloadToken, create_download_token, validate_download_token,
 };
 use crate::extractors::AuthUser;
 use crate::instance_settings::{
@@ -358,7 +358,7 @@ async fn mint_install_link(
         .map(|expires_at| (expires_at - now).min(INSTALL_TOKEN_TTL_SECS))
         .unwrap_or(INSTALL_TOKEN_TTL_SECS);
     let (token_id, token, prefix, expires_at) =
-        create_download_token_for(&pool, &artifact.id, user_id, ttl_secs, false, purpose)
+        create_download_token(&pool, &artifact.id, user_id, ttl_secs, false, purpose)
             .await
             .map_err(log_internal_err(
                 "db_error",

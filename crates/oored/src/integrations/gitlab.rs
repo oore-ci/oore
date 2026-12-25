@@ -176,12 +176,8 @@ fn sniff_avatar_content_type(body: &[u8]) -> Option<&'static str> {
     }
 }
 
-fn build_http_client() -> Result<&'static reqwest::Client, &'static str> {
-    super::scm_http_client()
-}
-
 fn gitlab_http_client() -> Result<&'static reqwest::Client, ApiFailure> {
-    build_http_client().map_err(log_internal_err(
+    super::scm_http_client().map_err(log_internal_err(
         "http_client_error",
         "Failed to create GitLab client",
     ))
@@ -398,7 +394,8 @@ async fn probe_gitlab_get<T: serde::de::DeserializeOwned>(
     token: &str,
     path: &str,
 ) -> Result<T, GitLabPersonalTokenProbeError> {
-    let client = build_http_client().map_err(|_| GitLabPersonalTokenProbeError::Unavailable)?;
+    let client =
+        super::scm_http_client().map_err(|_| GitLabPersonalTokenProbeError::Unavailable)?;
     let origin = normalize_gitlab_host_url(host_url)
         .map_err(|_| GitLabPersonalTokenProbeError::Unavailable)?;
     let response = client
@@ -730,7 +727,7 @@ async fn refresh_oauth_access_token(
     let client_secret = values
         .get("oauth_client_secret")
         .context("GitLab OAuth client secret is missing")?;
-    let client = build_http_client().map_err(anyhow::Error::msg)?;
+    let client = super::scm_http_client().map_err(anyhow::Error::msg)?;
     let tokens = post_oauth_token(
         client,
         &host_url,
@@ -985,7 +982,7 @@ pub(crate) async fn changed_files(
     let token = access_token(pool, encryption_key, integration_id)
         .await
         .map_err(|(_, body)| anyhow::anyhow!(body.0.error))?;
-    let client = build_http_client().map_err(anyhow::Error::msg)?;
+    let client = super::scm_http_client().map_err(anyhow::Error::msg)?;
     let response = with_gitlab_auth(
         client
             .get(format!(
@@ -1041,7 +1038,7 @@ pub(crate) async fn set_commit_status(
     let token = access_token(pool, encryption_key, integration_id)
         .await
         .map_err(|(_, Json(e))| anyhow::anyhow!(e.error))?;
-    let client = build_http_client().map_err(anyhow::Error::msg)?;
+    let client = super::scm_http_client().map_err(anyhow::Error::msg)?;
     let mut body = serde_json::json!({
         "state": status.state,
         "name": status.name,
@@ -1766,11 +1763,6 @@ pub async fn rotate_repository_webhook_secret(
         "Failed to rotate webhook token",
     )?;
     let now = now_unix();
-    let mut tx = pool
-        .begin()
-        .await
-        .map_err(map_store_error("Failed to rotate webhook token"))?;
-
     sqlx::query(
         "INSERT INTO integration_repository_webhook_secrets \
          (repository_id, encrypted_secret, created_at, updated_at) \
@@ -1781,21 +1773,9 @@ pub async fn rotate_repository_webhook_secret(
     .bind(&repository_id)
     .bind(&encrypted_secret)
     .bind(now)
-    .execute(&mut *tx)
+    .execute(pool)
     .await
     .map_err(map_store_error("Failed to rotate webhook token"))?;
-
-    sqlx::query(
-        "DELETE FROM integration_credentials \
-         WHERE integration_id = ?1 AND credential_type = 'webhook_secret'",
-    )
-    .bind(&integration_id)
-    .execute(&mut *tx)
-    .await
-    .map_err(map_store_error("Failed to rotate webhook token"))?;
-    tx.commit()
-        .await
-        .map_err(map_store_error("Failed to rotate webhook token"))?;
 
     super::webhooks::invalidate_webhook_secret_cache(super::webhooks::WebhookProvider::Gitlab)
         .await;
@@ -2162,7 +2142,6 @@ struct GitLabOAuthState {
     integration_id: String,
     user_id: String,
     redirect_url: String,
-    #[serde(default)]
     callback_url: String,
     created_at: i64,
 }
@@ -2178,16 +2157,7 @@ fn seal_gitlab_state(state: &GitLabOAuthState, key: &[u8]) -> Result<String, any
 fn open_gitlab_state(token: &str, key: &[u8]) -> Result<GitLabOAuthState, String> {
     let decoded = urlencoding::decode(token).map_err(|e| format!("url decode: {e}"))?;
     let json = crypto::decrypt(&decoded, key).map_err(|e| format!("decrypt: {e}"))?;
-    let mut state: GitLabOAuthState =
-        serde_json::from_str(&json).map_err(|e| format!("parse: {e}"))?;
-
-    if state.callback_url.is_empty() {
-        let parsed = url::Url::parse(&state.redirect_url).map_err(|e| format!("redirect: {e}"))?;
-        state.callback_url = format!(
-            "{}/v1/integrations/gitlab/callback",
-            parsed.origin().ascii_serialization()
-        );
-    }
+    let state: GitLabOAuthState = serde_json::from_str(&json).map_err(|e| format!("parse: {e}"))?;
 
     if now_unix() - state.created_at > STATE_MAX_AGE_SECS {
         return Err("state token expired".into());
@@ -2447,7 +2417,7 @@ async fn exchange_gitlab_code(
         .ok_or_else(|| "OAuth client_secret not found".to_string())?;
 
     let http_client =
-        build_http_client().map_err(|e| format!("failed to build HTTP client: {e}"))?;
+        super::scm_http_client().map_err(|e| format!("failed to build HTTP client: {e}"))?;
     let tokens = post_oauth_token(
         http_client,
         &host_url,

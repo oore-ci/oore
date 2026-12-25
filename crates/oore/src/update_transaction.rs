@@ -272,7 +272,7 @@ fn apply_recovery(
                 restore_database(database)?;
             }
             crate::restore_release_snapshot(install_root, &previous)?;
-            crate::restore_runner_release_marker(install_root)?;
+            crate::publish_runner_release_marker(install_root)?;
             let mut outcome = format!(
                 "Restored {} after the update to {} was interrupted.",
                 journal.from_version, journal.to_version

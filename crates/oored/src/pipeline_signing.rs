@@ -1,6 +1,6 @@
 use crate::util::ApiFailure;
 use crate::util::log_internal_err;
-use crate::util::{bad_request, forbidden, internal_err, not_found};
+use crate::util::{bad_request, forbidden, internal_err};
 use std::sync::Arc;
 
 use axum::Json;
@@ -388,13 +388,6 @@ pub async fn get_pipeline_android_signing(
     )
     .await?;
 
-    if !crate::util::pipeline_exists(&pool, &pipeline_id)
-        .await
-        .map_err(map_store_error("Failed to load Android signing settings"))?
-    {
-        return Err(not_found("not_found", "Pipeline not found"));
-    }
-
     let (debug_row, release_row) = load_profile_rows(&pool, &pipeline_id)
         .await
         .map_err(map_store_error("Failed to load Android signing settings"))?;
@@ -457,13 +450,6 @@ pub async fn update_pipeline_android_signing(
         ProjectPermission::ManagePipelines,
     )
     .await?;
-
-    if !crate::util::pipeline_exists(&pool, &pipeline_id)
-        .await
-        .map_err(map_store_error("Failed to save Android signing settings"))?
-    {
-        return Err(not_found("not_found", "Pipeline not found"));
-    }
 
     let debug_updated = req.debug.is_some();
     let release_updated = req.release.is_some();

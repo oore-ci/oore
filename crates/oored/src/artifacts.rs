@@ -1,6 +1,6 @@
 use crate::util::ApiFailure;
 use crate::util::log_internal_err;
-use crate::util::{bad_request, conflict, forbidden, internal_err, not_found, unauthorized};
+use crate::util::{bad_request, conflict, forbidden, not_found, unauthorized};
 use std::sync::Arc;
 
 use axum::Json;
@@ -49,13 +49,6 @@ const MAX_PROJECT_ARTIFACT_HISTORY_LIMIT: i64 = 200;
 #[derive(Debug, Deserialize)]
 pub struct ListProjectArtifactsQuery {
     pub limit: Option<i64>,
-}
-
-fn is_unique_constraint(err: &sqlx::Error) -> bool {
-    match err {
-        sqlx::Error::Database(db_err) => db_err.message().contains("UNIQUE constraint failed"),
-        _ => false,
-    }
 }
 
 // ── Row conversion ──────────────────────────────────────────────
@@ -216,7 +209,7 @@ pub async fn create_artifact(
     };
 
     // Insert artifact row only after URL generation succeeds
-    let insert_result = sqlx::query(
+    sqlx::query(
         "INSERT INTO artifacts (id, build_id, name, artifact_type, file_path, file_size, checksum, metadata, created_at, expires_at, state) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'pending')",
     )
@@ -231,38 +224,8 @@ pub async fn create_artifact(
     .bind(now)
     .bind(expires_at)
     .execute(&pool)
-    .await;
-
-    if let Err(e) = insert_result {
-        // If another request inserted the same checksum concurrently, return the existing artifact.
-        if is_unique_constraint(&e)
-            && let Some(checksum_value) = &checksum
-            && let Some(existing_row) = sqlx::query(
-                "SELECT * FROM artifacts WHERE build_id = ?1 AND checksum = ?2 AND state = 'available' \
-                 ORDER BY created_at ASC LIMIT 1",
-            )
-            .bind(&build_id)
-            .bind(checksum_value)
-            .fetch_optional(&pool)
-            .await
-            .map_err(map_store_error("Failed to create artifact"))?
-        {
-            let artifact = row_to_artifact(&existing_row);
-            info!(
-                build_id = %build_id,
-                checksum = %checksum_value,
-                artifact_id = %artifact.id,
-                "artifact deduplicated by checksum after concurrent insert"
-            );
-            return Ok(Json(CreateArtifactResponse {
-                artifact,
-                upload_url: String::new(),
-            }));
-        }
-
-        error!(error = %e, "failed to insert artifact");
-        return Err(internal_err("store_error", "Failed to create artifact"));
-    }
+    .await
+    .map_err(map_store_error("Failed to create artifact"))?;
 
     info!(
         artifact_id = %artifact_id,

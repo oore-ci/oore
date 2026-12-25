@@ -814,7 +814,7 @@ async fn token(
         &abilities,
     );
     let limits = TokenLimits {
-        abilities: Some(abilities.clone()),
+        abilities: abilities.clone(),
         project_ids: project_ids.clone(),
         approval_abilities,
     };

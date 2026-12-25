@@ -74,27 +74,9 @@ async fn load_artifact_access(
     Ok((row.get("expires_at"), row.get("project_id")))
 }
 
-pub async fn create_download_token(
-    pool: &SqlitePool,
-    artifact_id: &str,
-    created_by: &str,
-    ttl_secs: i64,
-    single_use: bool,
-) -> Result<(String, String, String, i64), sqlx::Error> {
-    create_download_token_for(
-        pool,
-        artifact_id,
-        created_by,
-        ttl_secs,
-        single_use,
-        "share_link",
-    )
-    .await
-}
-
 /// A download token for `purpose`: `share_link`, `install_page` or
 /// `latest_link`, which decides how an install through it is recorded.
-pub async fn create_download_token_for(
+pub async fn create_download_token(
     pool: &SqlitePool,
     artifact_id: &str,
     created_by: &str,
@@ -239,13 +221,19 @@ pub async fn create_scoped_token_handler(
     }
 
     let base = crate::testers::public_base(&pool).await?;
-    let (id, token, prefix, expires_at) =
-        create_download_token(&pool, &artifact_id, &auth.0.user_id, ttl, req.single_use)
-            .await
-            .map_err(log_internal_err(
-                "db_error",
-                "Failed to create download token",
-            ))?;
+    let (id, token, prefix, expires_at) = create_download_token(
+        &pool,
+        &artifact_id,
+        &auth.0.user_id,
+        ttl,
+        req.single_use,
+        "share_link",
+    )
+    .await
+    .map_err(log_internal_err(
+        "db_error",
+        "Failed to create download token",
+    ))?;
 
     let download_url = format!("{base}/install/artifact/{token}");
 

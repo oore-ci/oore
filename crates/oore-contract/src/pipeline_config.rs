@@ -1017,10 +1017,6 @@ where
                 Ok(OrderedMap::default())
             }
 
-            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
-                Ok(OrderedMap::default())
-            }
-
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let mut entries: Vec<(K, V)> = Vec::new();
                 let mut seen = HashSet::new();
@@ -1146,10 +1142,6 @@ fn deserialize_target_publish<'de, D: Deserializer<'de>>(
         }
 
         fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-            Ok(TargetPublish::Off)
-        }
-
-        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
             Ok(TargetPublish::Off)
         }
 
@@ -2083,12 +2075,6 @@ impl ConfigV2 {
     pub fn parse(raw: &str) -> Result<Self, String> {
         let mut config: ConfigV2 =
             serde_yaml::from_str(raw).map_err(|error| format!("YAML parse error: {error}"))?;
-        if config.version != 2 {
-            return Err(format!(
-                "unsupported config version {}, expected 2",
-                config.version
-            ));
-        }
         // Sizes first: the other checks are cheap only within these limits.
         let size_errors = config.size_errors();
         if !size_errors.is_empty() {

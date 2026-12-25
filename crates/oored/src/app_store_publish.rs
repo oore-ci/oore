@@ -36,7 +36,7 @@ use crate::releases::{
 };
 use crate::signing_identities::JobAppStore;
 use crate::store_readiness;
-use crate::util::{ApiFailure, ApiResult, bad_request, map_store_error, not_found, now_unix};
+use crate::util::{ApiResult, bad_request, map_store_error, now_unix};
 
 const STORE: &str = "app_store";
 const MAX_GROUPS: usize = 20;
@@ -334,15 +334,6 @@ async fn build_response(
     })
 }
 
-async fn ensure_pipeline_exists(pool: &SqlitePool, pipeline_id: &str) -> Result<(), ApiFailure> {
-    let exists = crate::util::pipeline_exists(pool, pipeline_id)
-        .await
-        .map_err(map_store_error("Failed to load App Store publish settings"))?;
-    exists
-        .then_some(())
-        .ok_or_else(|| not_found("not_found", "Pipeline not found"))
-}
-
 pub async fn get_pipeline_app_store_publish(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
@@ -357,7 +348,6 @@ pub async fn get_pipeline_app_store_publish(
         ProjectPermission::Read,
     )
     .await?;
-    ensure_pipeline_exists(&state.db, &pipeline_id).await?;
     Ok(Json(
         build_response(&state.db, &pipeline_id)
             .await
@@ -380,7 +370,6 @@ pub async fn update_pipeline_app_store_publish(
         ProjectPermission::ManagePipelines,
     )
     .await?;
-    ensure_pipeline_exists(&state.db, &pipeline_id).await?;
 
     let config = normalize_config(request)
         .map_err(|errors| bad_request("invalid_publish_config", errors.join("; ")))?;
@@ -1050,18 +1039,12 @@ struct LinkRow {
     remapped_at: Option<i64>,
 }
 
-/// Why a distribution stopped before it changed anything in App Store
-/// Connect, so promotion can tell the user.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StepRefusal {
-    TestflightGroupNotFound,
-}
-
 /// What one monitor pass decided for a release.
 #[derive(Debug, Default)]
 struct Step {
     stage: Option<Stage>,
-    refusal: Option<StepRefusal>,
+    /// The TestFlight group was missing, so nothing changed in App Store Connect.
+    group_not_found: bool,
     transition: Option<(ReleaseState, Option<f64>, String)>,
     next_poll_in: i64,
     asc_app_id: Option<String>,
@@ -1291,7 +1274,7 @@ async fn distribute_testflight(
     }
     if !missing.is_empty() {
         step.stage = Some(Stage::Done);
-        step.refusal = Some(StepRefusal::TestflightGroupNotFound);
+        step.group_not_found = true;
         step.transition = Some((
             ReleaseState::Failed,
             None,
@@ -1487,8 +1470,7 @@ async fn apply_step(deps: ReleaseDeps<'_>, link: &LinkRow, step: Step) -> anyhow
                 .fetch_optional(deps.pool)
                 .await?;
         if let Some(project_id) = project_id {
-            store_readiness::forget_refusals(deps.pool, &project_id, "app_store", &link.bundle_id)
-                .await?;
+            store_readiness::forget_refusals(deps.pool, &project_id, &link.bundle_id).await?;
         }
     }
     if let Some((target, target_fraction, reason)) = transition
@@ -1648,7 +1630,6 @@ async fn try_record_poll_error(
         store_readiness::remember_refusal(
             deps.pool,
             &release.project_id,
-            "app_store",
             &bundle_id,
             message,
             release.console_url.as_deref(),
@@ -2327,12 +2308,11 @@ pub(crate) async fn promote_with(
     let Some((state, fraction, detail)) = step.transition else {
         anyhow::bail!("App Store Connect distribution returned no outcome");
     };
-    match step.refusal {
-        Some(StepRefusal::TestflightGroupNotFound) => {
-            return Err(refused("testflight_group_not_found", detail));
-        }
-        None if state == ReleaseState::Failed => anyhow::bail!(detail),
-        None => {}
+    if step.group_not_found {
+        return Err(refused("testflight_group_not_found", detail));
+    }
+    if state == ReleaseState::Failed {
+        anyhow::bail!(detail);
     }
     Ok(Promoted {
         start: Some((state, fraction.unwrap_or(0.0))),

@@ -9,7 +9,7 @@
 use axum::Json;
 use axum::body::{Body, to_bytes};
 use axum::extract::Request;
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use oore_contract::{ApiError, ApiErrorField};
@@ -520,14 +520,8 @@ pub async fn enrich_api_errors(request: Request, next: Next) -> Response {
         error.retryable =
             Some(advice.map_or_else(|| retryable_by_status(status), |advice| advice.retryable));
     }
-    let Ok(body) = serde_json::to_vec(&error) else {
-        return Response::from_parts(parts, Body::from(bytes));
-    };
+    let body = serde_json::to_vec(&error).expect("an API error serializes");
     parts.headers.remove(header::CONTENT_LENGTH);
-    parts.headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/json"),
-    );
     Response::from_parts(parts, Body::from(body))
 }
 

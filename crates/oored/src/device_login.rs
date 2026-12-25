@@ -479,7 +479,7 @@ async fn issue_token(
         &abilities,
     );
     let limits = TokenLimits {
-        abilities: Some(abilities.clone()),
+        abilities: abilities.clone(),
         project_ids: project_ids.clone(),
         approval_abilities,
     };
@@ -763,19 +763,9 @@ mod tests {
     }
 
     impl Daemon {
-        async fn call(
-            &self,
-            method: &str,
-            token: Option<&str>,
-            path: &str,
-            body: Option<Value>,
-        ) -> (u16, Value) {
-            self.inner.request(method, token, path, body).await
-        }
-
         async fn start(&self) -> Value {
             let (status, body) = self
-                .call(
+                .request(
                     "POST",
                     None,
                     "/v1/auth/device/start",
@@ -787,7 +777,7 @@ mod tests {
         }
 
         async fn poll(&self, device_code: &str) -> (u16, Value) {
-            self.call(
+            self.request(
                 "POST",
                 None,
                 "/v1/auth/device/token",
@@ -857,7 +847,7 @@ mod tests {
     #[tokio::test]
     async fn start_and_the_meta_feature() {
         let d = daemon().await;
-        let (_, meta) = d.call("GET", None, "/v1/meta", None).await;
+        let (_, meta) = d.request("GET", None, "/v1/meta", None).await;
         assert!(
             meta["features"]
                 .as_array()
@@ -887,7 +877,7 @@ mod tests {
 
         // The approval page sees which device asks.
         let (status, request) = d
-            .call("GET", Some(&d.admin), &path(&start["user_code"], ""), None)
+            .request("GET", Some(&d.admin), &path(&start["user_code"], ""), None)
             .await;
         assert_eq!(status, 200, "{request}");
         assert_eq!(request["client_name"], json!("oore CLI on build-box"));
@@ -896,7 +886,7 @@ mod tests {
         // Typed in lower case without the dash works too.
         let typed = code.replace('-', "").to_lowercase();
         let (status, _) = d
-            .call(
+            .request(
                 "GET",
                 Some(&d.admin),
                 &format!("/v1/auth/device/requests/{typed}"),
@@ -905,7 +895,7 @@ mod tests {
             .await;
         assert_eq!(status, 200);
         let (status, _) = d
-            .call(
+            .request(
                 "GET",
                 Some(&d.admin),
                 "/v1/auth/device/requests/BBBB-BBBB",
@@ -915,7 +905,7 @@ mod tests {
         assert_eq!(status, 404);
         // Signed out: no.
         let (status, _) = d
-            .call("GET", None, &path(&start["user_code"], ""), None)
+            .request("GET", None, &path(&start["user_code"], ""), None)
             .await;
         assert_eq!(status, 401);
     }
@@ -940,7 +930,7 @@ mod tests {
         );
 
         let (status, denied) = d
-            .call(
+            .request(
                 "POST",
                 Some(&d.admin),
                 &path(&start["user_code"], "/deny"),
@@ -957,7 +947,7 @@ mod tests {
         );
         // A denied code cannot be approved after all.
         let (status, _) = d
-            .call(
+            .request(
                 "POST",
                 Some(&d.admin),
                 &path(&start["user_code"], "/approve"),
@@ -979,7 +969,7 @@ mod tests {
         let device_code = start["device_code"].as_str().unwrap();
 
         let (status, approved) = d
-            .call(
+            .request(
                 "POST",
                 Some(&d.admin),
                 &path(&start["user_code"], "/approve"),
@@ -1001,15 +991,19 @@ mod tests {
         assert!((expires_at - now_unix() - DEFAULT_API_TOKEN_TTL_SECS).abs() < 60);
 
         // The token works, belongs to the approver, and reaches only p1.
-        let (status, me) = d.call("GET", Some(token), "/v1/users/me", None).await;
+        let (status, me) = d.request("GET", Some(token), "/v1/users/me", None).await;
         assert_eq!(status, 200, "{me}");
         assert_eq!(me["user"]["email"], json!("admin@example.com"));
         assert_eq!(
-            d.call("GET", Some(token), "/v1/projects/p1", None).await.0,
+            d.request("GET", Some(token), "/v1/projects/p1", None)
+                .await
+                .0,
             200
         );
         assert_eq!(
-            d.call("GET", Some(token), "/v1/projects/p2", None).await.0,
+            d.request("GET", Some(token), "/v1/projects/p2", None)
+                .await
+                .0,
             404
         );
 
@@ -1022,7 +1016,9 @@ mod tests {
         );
 
         // It shows in the token list and can be revoked there.
-        let (_, list) = d.call("GET", Some(&d.admin), "/v1/api-tokens", None).await;
+        let (_, list) = d
+            .request("GET", Some(&d.admin), "/v1/api-tokens", None)
+            .await;
         let listed = list["tokens"]
             .as_array()
             .unwrap()
@@ -1044,7 +1040,7 @@ mod tests {
             .unwrap();
         assert_eq!(status, 200);
         assert_eq!(
-            d.call("GET", Some(token), "/v1/users/me", None).await.0,
+            d.request("GET", Some(token), "/v1/users/me", None).await.0,
             401
         );
 
@@ -1077,11 +1073,11 @@ mod tests {
             (400, json!("expired_token"))
         );
         let (status, request) = d
-            .call("GET", Some(&d.admin), &path(&start["user_code"], ""), None)
+            .request("GET", Some(&d.admin), &path(&start["user_code"], ""), None)
             .await;
         assert_eq!((status, request["status"].clone()), (200, json!("expired")));
         let (status, body) = d
-            .call(
+            .request(
                 "POST",
                 Some(&d.admin),
                 &path(&start["user_code"], "/approve"),
@@ -1102,7 +1098,7 @@ mod tests {
 
         // A developer's role does not hold release_manage.
         let (status, body) = d
-            .call(
+            .request(
                 "POST",
                 Some(&d.developer),
                 &approve,
@@ -1115,7 +1111,7 @@ mod tests {
         );
         // Unknown apps and silly expiries are refused.
         let (status, _) = d
-            .call(
+            .request(
                 "POST",
                 Some(&d.admin),
                 &approve,
@@ -1124,7 +1120,7 @@ mod tests {
             .await;
         assert_eq!(status, 400);
         let (status, _) = d
-            .call(
+            .request(
                 "POST",
                 Some(&d.admin),
                 &approve,
@@ -1135,7 +1131,7 @@ mod tests {
 
         // An API token, even an admin's with every ability, cannot approve.
         let (status, created) = d
-            .call(
+            .request(
                 "POST",
                 Some(&d.admin),
                 "/v1/api-tokens",
@@ -1146,7 +1142,7 @@ mod tests {
         let api_token = created["token"].as_str().unwrap();
         for (method, action) in [("GET", ""), ("POST", "/approve"), ("POST", "/deny")] {
             let (status, body) = d
-                .call(
+                .request(
                     method,
                     Some(api_token),
                     &path(&start["user_code"], action),
@@ -1163,7 +1159,7 @@ mod tests {
         // Still pending after all that, and a developer may approve within
         // their role: the token is theirs.
         let (status, _) = d
-            .call(
+            .request(
                 "POST",
                 Some(&d.developer),
                 &approve,
@@ -1193,7 +1189,7 @@ mod tests {
             d.start().await;
         }
         let (status, body) = d
-            .call("POST", None, "/v1/auth/device/start", Some(json!({})))
+            .request("POST", None, "/v1/auth/device/start", Some(json!({})))
             .await;
         assert_eq!((status, body["code"].clone()), (429, json!("rate_limited")));
     }

@@ -169,10 +169,6 @@ fn expires_at(value: &str, now: i64) -> anyhow::Result<Option<i64>> {
     Ok(Some(now.saturating_add(seconds)))
 }
 
-fn now() -> i64 {
-    chrono::Utc::now().timestamp()
-}
-
 pub(crate) async fn handle(args: TokenArgs) -> anyhow::Result<()> {
     match args.command {
         TokenSubcommand::Create(args) => create(args).await,
@@ -236,7 +232,7 @@ fn create_body(args: &TokenCreateArgs, name: &str, now: i64) -> anyhow::Result<V
 async fn create(args: TokenCreateArgs) -> anyhow::Result<()> {
     let name = args.name.trim();
     anyhow::ensure!(!name.is_empty(), "--name must not be empty");
-    let mut body = create_body(&args, name, now())?;
+    let mut body = create_body(&args, name, chrono::Utc::now().timestamp())?;
     let api = Api::connect(&args.connection)?;
     if let Some(account) = args
         .service_account
