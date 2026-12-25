@@ -8,7 +8,7 @@ import {
   clearWebUpdateStatusCache,
   evaluateSystemdWebUnit,
   getWebUpdateStatus,
-  isEventStreamRequest,
+  isApiPath,
   ownerCheckFailureReason,
   parseCommand,
   parseSavedWebUpdateState,
@@ -178,12 +178,15 @@ test('the owner check explains identity headers stripped behind a trusted proxy'
   )
 })
 
-test('SSE requests are recognised so they skip the idle timeout', () => {
-  assert.equal(isEventStreamRequest('/v1/events'), true)
-  assert.equal(isEventStreamRequest('/v1/builds/b1/logs/stream'), true)
-  assert.equal(isEventStreamRequest('/v1/projects', 'text/event-stream'), true)
-  assert.equal(isEventStreamRequest('/v1/builds/b1/logs'), false)
-  assert.equal(isEventStreamRequest('/v1/builds', 'application/json'), false)
+test('agents reach the MCP server and its sign-in through the launcher', () => {
+  for (const path of [
+    '/mcp',
+    '/oauth/token',
+    '/.well-known/oauth-protected-resource/mcp',
+  ]) {
+    assert.equal(isApiPath(path), true, path)
+  }
+  assert.equal(isApiPath('/settings/mcp'), false)
 })
 
 const REPO = 'oore-ci/oore.build'
