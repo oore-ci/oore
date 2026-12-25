@@ -22,6 +22,10 @@ pub const SETTINGS_KEYS: &[(&str, &str)] = &[
         "OORE_RUNNER_CACHE_MAX_GB",
         "Largest size of the build caches, in GB",
     ),
+    (
+        "OORE_RUNNER_SOURCE_CACHE_DAYS",
+        "Days the runner keeps an app's source after its last build; 0 keeps none",
+    ),
     ("OORE_TART_BIN", "Path to the tart binary"),
     ("OORE_TART_IMAGE", "VM image to clone for each build"),
     (

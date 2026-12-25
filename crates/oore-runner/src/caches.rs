@@ -26,6 +26,10 @@ use sha2::{Digest, Sha256};
 
 pub(crate) const CACHE_DIR_ENV: &str = "OORE_RUNNER_CACHE_DIR";
 pub(crate) const CACHE_MAX_GB_ENV: &str = "OORE_RUNNER_CACHE_MAX_GB";
+/// Days a project's source clone is kept after its last build. With 0 the
+/// runner keeps no source.
+pub(crate) const SOURCE_CACHE_DAYS_ENV: &str = "OORE_RUNNER_SOURCE_CACHE_DAYS";
+const DEFAULT_SOURCE_DAYS: u32 = 14;
 const DEFAULT_MAX_BYTES: u64 = 50 * GIB;
 const GIB: u64 = 1024 * 1024 * 1024;
 const STATE_FILE: &str = "state.json";
@@ -269,6 +273,7 @@ pub(crate) struct CacheObservation {
 pub(crate) struct RunnerCaches {
     root: PathBuf,
     max_bytes: u64,
+    source_days: u32,
     /// Xcode's default DerivedData folder. Host builds leave DerivedData
     /// there; folders whose workspace is one of this runner's are ours.
     xcode_derived_data: Option<PathBuf>,
@@ -311,6 +316,12 @@ impl RunnerCaches {
             .as_ref()
             .map(|home| home.join("Library/Developer/Xcode/DerivedData"));
         let mut caches = Self::new(root, max_bytes, xcode_derived_data, workspace_prefix)?;
+        if let Some(days) = std::env::var(SOURCE_CACHE_DAYS_ENV)
+            .ok()
+            .and_then(|value| value.trim().parse().ok())
+        {
+            caches.source_days = days;
+        }
         caches.host_gradle_home = std::env::var_os("GRADLE_USER_HOME")
             .filter(|value| !value.is_empty())
             .map(PathBuf::from)
@@ -334,6 +345,7 @@ impl RunnerCaches {
         let caches = Self {
             root,
             max_bytes,
+            source_days: DEFAULT_SOURCE_DAYS,
             xcode_derived_data,
             host_gradle_home: None,
             workspace_marker: format!("/{workspace_prefix}"),
@@ -428,15 +440,36 @@ impl RunnerCaches {
 
     /// Where the runner keeps its clone of `repo_url` for one project. Projects
     /// never share a clone, even of the same repository, so a build cannot see
-    /// objects that only another project's credentials could fetch.
-    pub(crate) fn source_dir(&self, project_id: &str, repo_url: &str) -> std::io::Result<PathBuf> {
+    /// objects that only another project's credentials could fetch. `None` if
+    /// the runner keeps no source.
+    pub(crate) fn source_dir(&self, project_id: &str, repo_url: &str) -> Option<PathBuf> {
+        if self.source_days == 0 {
+            return None;
+        }
         let digest = Sha256::digest(format!("{project_id}\0{repo_url}"));
         let dir = self
             .root
             .join(SOURCE_CACHE)
             .join(hex::encode(&digest[..16]));
-        create_private_dir_all(&dir)?;
-        Ok(dir)
+        create_private_dir_all(&dir).ok()?;
+        Some(dir)
+    }
+
+    /// Deletes the clones no build used for `source_days`. The runner is not
+    /// told when a project is deleted, so this is what ends its source.
+    fn remove_old_source(&self, now: i64) {
+        let oldest = now - i64::from(self.source_days) * 24 * 60 * 60;
+        let (_, clones) = measure_cache_dir(&self.root.join(SOURCE_CACHE), &[(".", 1)]);
+        for clone in clones {
+            if (self.source_days == 0 || clone.last_used < oldest)
+                && let Err(error) = remove_path(&clone.path)
+            {
+                eprintln!(
+                    "Warning: could not remove {}: {error}",
+                    clone.path.display()
+                );
+            }
+        }
     }
 
     /// The last measurement, so a restarted runner reports sizes at once.
@@ -652,9 +685,10 @@ impl RunnerCaches {
         }
     }
 
-    /// Measures every cache, evicts least recently used entries above the cap,
-    /// and stores the result.
+    /// Removes old source, measures every cache, evicts least recently used
+    /// entries above the cap, and stores the result.
     pub(crate) fn maintain(&self, now: i64) -> CacheStats {
+        self.remove_old_source(now);
         let mut units = Vec::new();
         let mut kinds: Vec<CacheUsage> = CACHE_DIRS
             .iter()
@@ -1470,6 +1504,34 @@ sdks:
         assert!(!root.join("android-sdk").exists());
         assert!(!own.join("pub").exists());
         assert!(root.join("pub/hosted/pub.dev/args-2.5.0/lib.dart").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn source_goes_some_time_after_the_last_build_or_is_never_kept() {
+        let dir = temp_dir("source-age");
+        let mut caches = caches(&dir, GIB);
+        let clone = caches.source_dir("p1", "https://x/y.git").unwrap();
+        write(&clone.join("repo.git/pack"), b"source");
+        write(&dir.join("caches/pub/hosted/pub.dev/a-1/a.dart"), b"a");
+        let built = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let day = 24 * 60 * 60;
+        caches.maintain(built + 13 * day);
+        assert!(clone.exists());
+        caches.maintain(built + 15 * day);
+        assert!(!clone.exists());
+        // Only source goes by age.
+        assert!(dir.join("caches/pub/hosted/pub.dev/a-1").exists());
+
+        let clone = caches.source_dir("p1", "https://x/y.git").unwrap();
+        write(&clone.join("repo.git/pack"), b"source");
+        caches.source_days = 0;
+        assert_eq!(caches.source_dir("p1", "https://x/y.git"), None);
+        caches.maintain(built);
+        assert!(!clone.exists());
         fs::remove_dir_all(dir).unwrap();
     }
 
