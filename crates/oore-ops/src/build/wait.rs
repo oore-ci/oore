@@ -252,7 +252,6 @@ impl WaitForBuild {
 #[derive(Default)]
 struct Steps {
     stream: Option<Box<dyn Events>>,
-    over: bool,
     last_sequence: Option<i64>,
 }
 
@@ -267,7 +266,7 @@ impl Steps {
     ) -> Result<bool, OpError> {
         let running =
             !is_finished(&build.status) && !matches!(build.status.as_str(), "queued" | "pending");
-        if self.stream.is_none() && running && !self.over {
+        if self.stream.is_none() && running {
             let request =
                 Request::get(&["v1", "builds", &build.id, "logs", "stream"], "log stream");
             self.stream = cx.api.events(request, self.last_sequence).await;
@@ -278,9 +277,10 @@ impl Steps {
         let until = Instant::now() + pause;
         while let Ok(event) = tokio::time::timeout_at(until, stream.next()).await {
             let Some(event) = event.filter(|event| event.event != "done") else {
+                // Ended or cut while the build may still run: the next call
+                // goes on from the last line, once the build has been read.
                 self.stream = None;
-                self.over = true;
-                break;
+                return Ok(false);
             };
             if event.event != "log" {
                 continue;
@@ -316,7 +316,8 @@ mod tests {
     /// Answers each call with the next build, and the last one from then on.
     struct Script {
         builds: Mutex<VecDeque<Value>>,
-        events: Mutex<Option<VecDeque<ServerEvent>>>,
+        /// One entry per stream the operation opens.
+        events: Mutex<VecDeque<VecDeque<ServerEvent>>>,
         asked: Mutex<Vec<String>>,
     }
 
@@ -352,7 +353,7 @@ mod tests {
         }
 
         fn events(&self, _: Request, _: Option<i64>) -> BoxFuture<'_, Option<Box<dyn Events>>> {
-            let events = self.events.lock().unwrap().take();
+            let events = self.events.lock().unwrap().pop_front();
             Box::pin(std::future::ready(
                 events.map(|events| Box::new(Told(events)) as Box<dyn Events>),
             ))
@@ -446,25 +447,36 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn it_tells_steps_from_the_live_log() {
-        let api = Script::new(vec![build("running", 1), build("succeeded", 2)]);
+        let api = Script::new(vec![
+            build("running", 1),
+            build("running", 2),
+            build("succeeded", 3),
+        ]);
         let log = |sequence: i64, content: &str| ServerEvent {
             event: "log".into(),
             data: json!({"sequence": sequence, "stream": "stdout", "content": content}).to_string(),
             id: None,
         };
-        *api.events.lock().unwrap() = Some(
-            [
+        // The daemon ends the first stream before the build does.
+        let ended = ServerEvent {
+            event: "done".into(),
+            data: "authorization_ended".into(),
+            id: None,
+        };
+        *api.events.lock().unwrap() = [
+            VecDeque::from([
                 log(
                     1,
                     "[oore-step] {\"event\":\"start\",\"name\":\"Build\"}\nCompiling",
                 ),
-                log(
-                    2,
-                    "[oore-step] {\"event\":\"end\",\"name\":\"Build\",\"status\":\"succeeded\"}",
-                ),
-            ]
-            .into(),
-        );
+                ended,
+            ]),
+            VecDeque::from([log(
+                2,
+                "[oore-step] {\"event\":\"end\",\"name\":\"Build\",\"status\":\"succeeded\"}",
+            )]),
+        ]
+        .into();
         let (_, told) = run(&wait(false), &api, None).await;
         assert_eq!(
             told,

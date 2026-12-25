@@ -2248,22 +2248,16 @@ impl ConfigV2 {
                 continue;
             };
             let scope = workflow.map_or_default(|name| format!("workflow {name}: "));
-            for error in [
-                &plan.publish.play.as_ref().and_then(|p| p.error.clone()),
-                &plan
-                    .publish
-                    .testflight
-                    .as_ref()
-                    .and_then(|p| p.error.clone()),
-                &plan
-                    .publish
-                    .app_store
-                    .as_ref()
-                    .and_then(|p| p.error.clone()),
+            let publish = &plan.publish;
+            let errors = [
+                publish.play.as_ref().and_then(|p| p.error.as_ref()),
+                publish.testflight.as_ref().and_then(|p| p.error.as_ref()),
+                publish.app_store.as_ref().and_then(|p| p.error.as_ref()),
             ]
             .into_iter()
-            .flatten()
-            {
+            .chain(publish.environments.iter().map(|p| p.error.as_ref()))
+            .flatten();
+            for error in errors {
                 push_unique(
                     &mut notices,
                     format!("{scope}{error}; the build runs, and its publish step fails"),
@@ -4767,10 +4761,15 @@ mod tests {
                 .contains("publish.environment is only available for android and ios")
         );
         // A key the environments API would refuse fails only the publish step.
-        let bad = publish_of(
-            "version: 2\ntargets:\n  android:\n    build: flutter build appbundle\n    publish: { environment: Beta }\n",
-            None,
+        let bad = "version: 2\ntargets:\n  android:\n    build: flutter build appbundle\n    publish: { environment: Beta }\n";
+        let notices = parse_repository_config(bad).unwrap().notices();
+        assert!(
+            notices
+                .iter()
+                .any(|notice| notice.contains("'Beta' must be an environment key")),
+            "{notices:?}"
         );
+        let bad = publish_of(bad, None);
         assert!(
             bad.environments[0]
                 .error

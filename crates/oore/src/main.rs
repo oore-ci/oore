@@ -3346,7 +3346,15 @@ async fn send_daemon_json<T: serde::de::DeserializeOwned>(
         .send()
         .await
         .with_context(|| format!("failed to reach daemon at {daemon_url}"))?;
+    read_daemon_json(response, daemon_url, parse_ctx, fail_prefix).await
+}
 
+async fn read_daemon_json<T: serde::de::DeserializeOwned>(
+    response: reqwest::Response,
+    daemon_url: &str,
+    parse_ctx: &str,
+    fail_prefix: &str,
+) -> anyhow::Result<T> {
     if response.status().is_success() {
         return response
             .json()
@@ -3417,20 +3425,29 @@ async fn fetch_build_list(
     .await
 }
 
+/// The runner list, or `None` for a role that may not read it.
 async fn fetch_runner_list(
     client: &reqwest::Client,
     daemon_url: &str,
     token: &str,
-) -> anyhow::Result<ListRunnersResponse> {
-    send_daemon_json(
-        client
-            .get(endpoint_url(daemon_url, "/v1/runners"))
-            .bearer_auth(token),
+) -> anyhow::Result<Option<ListRunnersResponse>> {
+    let response = client
+        .get(endpoint_url(daemon_url, "/v1/runners"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .with_context(|| format!("failed to reach daemon at {daemon_url}"))?;
+    if response.status() == reqwest::StatusCode::FORBIDDEN {
+        return Ok(None);
+    }
+    read_daemon_json(
+        response,
         daemon_url,
         "/v1/runners response",
         "failed to fetch runners",
     )
     .await
+    .map(Some)
 }
 
 /// Acquire a session token by generating a bootstrap token and verifying it with the daemon.
@@ -4306,7 +4323,7 @@ async fn handle_status(args: StatusArgs) -> anyhow::Result<()> {
                 summary.queue_depth = Some(queued.total);
                 summary.active_builds = Some(queued.total + running.total);
                 summary.recent_builds = Some(recent.builds);
-                summary.runners = Some(runners.runners);
+                summary.runners = runners.map(|list| list.runners);
             }
             Err(err) if args.token.is_some() => return Err(err),
             Err(err) => eprintln!("Warning: stored token is invalid or expired ({err})"),
