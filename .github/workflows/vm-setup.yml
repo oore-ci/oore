@@ -1,29 +1,23 @@
-name: Set up the CI VM (temporary)
+name: Try the installer check in a VM (temporary)
 on:
   push:
     branches: [claude/project-thread-jxitka]
-permissions: {}
+permissions:
+  contents: read
 jobs:
-  setup:
+  try:
     runs-on: oore-mac
-    timeout-minutes: 5
+    timeout-minutes: 12
     env:
-      TART_VERSION: 2.43.0
-      TART_SHA256: 5816bc7d7c292bea1255a0f6a394d3765b07fe776ed899cf8e8de4459a2c1411
-      IMAGE: ghcr.io/cirruslabs/macos-tahoe-base@sha256:4aaa751fa7538902d73c767f27a066fc87e83f183069da4e4b5022863abd4c77
+      OORE_CI_TART_ROOT: /Volumes/Vault/CI/tart
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: claude/project-thread-jxitka-installer-vm
       - run: |
-          set -euo pipefail
-          root=/Volumes/Vault/CI/tart; app="$root/$TART_VERSION"
-          mkdir -p "$root/home"
-          if [[ ! -x "$app/tart.app/Contents/MacOS/tart" ]]; then
-            curl -fsSL -o "$RUNNER_TEMP/tart.tgz" "https://github.com/openai/tart/releases/download/$TART_VERSION/tart.tar.gz"
-            printf '%s  %s\n' "$TART_SHA256" "$RUNNER_TEMP/tart.tgz" | shasum -a 256 -c -
-            mkdir -p "$app"; tar -xzf "$RUNNER_TEMP/tart.tgz" -C "$app"
-          fi
-          tart="$app/tart.app/Contents/MacOS/tart"; "$tart" --version
-          export TART_HOME="$root/home"
-          if ! pgrep -f "tart pull" >/dev/null; then
-            RUNNER_TRACKING_ID="" nohup "$tart" pull "$IMAGE" > "$root/pull.log" 2>&1 < /dev/null &
-          fi
-          for i in 1 2 3; do sleep 25; du -sh "$TART_HOME"; tail -c 200 "$root/pull.log"; echo; done
+          tail -c 120 "$OORE_CI_TART_ROOT/pull.log"; echo; du -sh "$OORE_CI_TART_ROOT/home"
+          if pgrep -fl "tart pull"; then echo "STILL PULLING"; exit 1; fi
+      - uses: ./.github/actions/setup-rust
+      - run: |
+          for i in 1 2; do s=$(date +%s); bash tools/install-smoke-vm.sh; echo "PROBE vm $(( $(date +%s) - s ))s"; done
+          TART_HOME="$OORE_CI_TART_ROOT/home" "$OORE_CI_TART_ROOT"/*/tart.app/Contents/MacOS/tart list
