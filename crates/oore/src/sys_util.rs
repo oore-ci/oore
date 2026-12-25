@@ -126,6 +126,12 @@ pub(crate) fn sync_file_contents(path: &Path) -> anyhow::Result<()> {
 }
 
 pub(crate) fn sync_directory(path: &Path) -> anyhow::Result<()> {
+    // `Path::parent` of a bare file name is empty: the current directory.
+    let path = if path.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        path
+    };
     fs::File::open(path)
         .with_context(|| format!("failed to open directory {} for sync", path.display()))?
         .sync_all()

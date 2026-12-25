@@ -174,7 +174,7 @@ pub fn export_form_settings(settings: FormSettings<'_>) -> Result<FormExport, St
         .any(|t| t.play.is_some() || t.testflight.is_some())
     {
         notes.push(
-            "Store credentials and release notes stay in the pipeline's Publish settings; the file's publish says where each build uploads. Keep the store's \"Upload after each build\" on: turned off later, the publish step fails".to_string(),
+            "Store credentials and release notes stay in the pipeline's Publish settings; the file's publish says where each build uploads. Keep the store's \"Publish\" on: turned off later, the publish step fails".to_string(),
         );
     }
 

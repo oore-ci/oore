@@ -1120,7 +1120,7 @@ print_next_step() {
   printf '\nOore CLI %s is ready.\n' "$RELEASE_VERSION"
   if [[ "$RELEASE_OS" == linux ]]; then
     # Linux has no device roles to set up: this is the cli-only profile.
-    printf 'On Linux, Oore installs the CLI only. The control plane, runners and web node need macOS.\n'
+    printf 'On Linux, Oore installs the CLI only. It can run a runner for Android builds. The control plane and iOS builds need macOS.\n'
     subcommand=login
   elif [[ "$GUIDED_INSTALL_SUPPORTED" -eq 0 ]]; then
     printf 'This release predates guided device setup.\n'
