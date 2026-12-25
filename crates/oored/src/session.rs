@@ -99,14 +99,6 @@ impl SessionInfo {
             None => format!("user:{}", self.user_id),
         }
     }
-
-    /// The abilities this session holds, in their fixed order.
-    pub fn abilities(&self) -> Vec<Ability> {
-        match &self.token {
-            Some(grant) => grant.abilities.clone(),
-            None => Ability::ALL.to_vec(),
-        }
-    }
 }
 
 // ── Per-request token grant ─────────────────────────────────────
@@ -161,12 +153,24 @@ pub struct GatedCall {
     pub check: GateCheck,
 }
 
+/// The person behind an approved replay. The call acts as its token, but
+/// every permission check must also hold for them.
+#[derive(Debug, Clone)]
+pub struct Approver {
+    pub user_id: String,
+    pub role: String,
+    /// The token's own role, before it was lowered to the approver's.
+    pub token_role: String,
+}
+
 /// Per-request state for approval gates.
 #[derive(Debug, Default)]
 pub struct RequestGate {
     /// Whether gated abilities stop the request: a mutating request signed
     /// in with a token that has gates, and not an approved replay.
     enforce: bool,
+    /// Who approved this call, when it is an approved replay.
+    approver: Option<Approver>,
     gated: std::sync::Mutex<Option<GatedCall>>,
     last_project: std::sync::Mutex<Option<String>>,
 }
@@ -177,6 +181,18 @@ impl RequestGate {
             enforce,
             ..Self::default()
         }
+    }
+
+    /// The gate of an approved replay: open, but bound to who approved it.
+    pub fn approved_by(approver: Approver) -> Self {
+        Self {
+            approver: Some(approver),
+            ..Self::default()
+        }
+    }
+
+    pub fn approver(&self) -> Option<&Approver> {
+        self.approver.as_ref()
     }
 
     pub fn enforced(&self) -> bool {
@@ -206,12 +222,6 @@ pub enum AbilityCheck {
     Gated,
 }
 
-/// Run `fut` with `grant` as the current request's token grant. Gates are
-/// not enforced; see [`scope_request`].
-pub async fn scope_request_grant<F: Future>(grant: Option<Arc<TokenGrant>>, fut: F) -> F::Output {
-    scope_request(grant, Arc::new(RequestGate::default()), fut).await
-}
-
 /// Run `fut` as a request with `grant` and its approval gate state.
 pub async fn scope_request<F: Future>(
     grant: Option<Arc<TokenGrant>>,
@@ -219,6 +229,19 @@ pub async fn scope_request<F: Future>(
     fut: F,
 ) -> F::Output {
     REQUEST_GRANT.scope(RequestGrant { grant, gate }, fut).await
+}
+
+/// `fut` with the current request's grant and gate, for a part of the request
+/// that runs in a task of its own. Task-locals do not follow `tokio::spawn`,
+/// and without them a token would lose its limits.
+pub fn keep_request_scope<F: Future>(fut: F) -> impl Future<Output = F::Output> {
+    let scope = REQUEST_GRANT.try_with(Clone::clone).ok();
+    async move {
+        match scope {
+            Some(scope) => REQUEST_GRANT.scope(scope, fut).await,
+            None => fut.await,
+        }
+    }
 }
 
 /// Whether the caller runs inside a request scope set by the auth layer.
@@ -321,7 +344,6 @@ pub struct SessionStore {
 }
 
 impl SessionStore {
-    /// Create a new session store backed by the given SQLite pool.
     pub fn new(pool: SqlitePool) -> Self {
         Self { pool }
     }
@@ -393,31 +415,25 @@ impl SessionStore {
             .await?;
         Ok(result.rows_affected() > 0)
     }
+}
 
-    /// Revoke all sessions for a given user.
-    pub async fn revoke_user_sessions(&self, user_id: &str) -> Result<u64, sqlx::Error> {
-        let result = sqlx::query("DELETE FROM sessions WHERE user_id = ?1")
-            .bind(user_id)
-            .execute(&self.pool)
-            .await?;
-        Ok(result.rows_affected())
-    }
+/// Remove the sessions that ended by themselves.
+pub(crate) async fn delete_expired_sessions(
+    executor: impl sqlx::SqliteExecutor<'_>,
+) -> Result<u64, sqlx::Error> {
+    let result = sqlx::query("DELETE FROM sessions WHERE expires_at <= ?1")
+        .bind(now_unix())
+        .execute(executor)
+        .await?;
+    Ok(result.rows_affected())
+}
 
-    /// Revoke every active session in the instance.
-    pub async fn revoke_all_sessions(&self) -> Result<u64, sqlx::Error> {
-        let result = sqlx::query("DELETE FROM sessions")
-            .execute(&self.pool)
-            .await?;
-        Ok(result.rows_affected())
-    }
-
-    /// Remove all expired sessions from the store.
-    pub async fn cleanup_expired(&self) -> Result<u64, sqlx::Error> {
-        let now = now_unix();
-        let result = sqlx::query("DELETE FROM sessions WHERE expires_at <= ?1")
-            .bind(now)
-            .execute(&self.pool)
-            .await?;
-        Ok(result.rows_affected())
-    }
+/// End every session in the instance.
+pub(crate) async fn revoke_all_sessions(
+    executor: impl sqlx::SqliteExecutor<'_>,
+) -> Result<u64, sqlx::Error> {
+    let result = sqlx::query("DELETE FROM sessions")
+        .execute(executor)
+        .await?;
+    Ok(result.rows_affected())
 }

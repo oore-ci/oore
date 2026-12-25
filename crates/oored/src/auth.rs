@@ -1,7 +1,3 @@
-use crate::util::{
-    ApiFailure, ApiResult, bad_gateway, bad_request, conflict, forbidden, internal_err,
-    log_bad_gateway, log_internal_err, unauthorized,
-};
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
 use std::net::SocketAddr;
@@ -29,8 +25,9 @@ use crate::AppState;
 use crate::session::DEFAULT_SESSION_TTL;
 use crate::store::write_audit_log;
 use crate::util::{
-    api_err, extract_bearer, local_subject_for_email, map_store_error, now_unix,
-    trusted_proxy_subject_for_email,
+    ApiFailure, ApiResult, api_err, bad_gateway, bad_request, conflict, extract_bearer, forbidden,
+    internal_err, local_subject_for_email, log_bad_gateway, log_internal_err, map_store_error,
+    now_unix, trusted_proxy_subject_for_email, unauthorized,
 };
 
 /// Maximum lifetime of a pending OIDC auth request before it expires (10 minutes).
@@ -401,8 +398,6 @@ async fn auto_complete_local_setup_if_needed(
     Ok(())
 }
 
-// ── Helpers ──────────────────────────────────────────────────────
-
 /// Build the HTTP client used for OIDC discovery and token exchange.
 pub fn build_http_client() -> Result<reqwest::Client, ApiFailure> {
     reqwest::Client::builder()
@@ -424,6 +419,24 @@ async fn load_oidc_config(state: &AppState) -> Result<OidcConfig, ApiFailure> {
     load_oidc_config_inner(state, false).await
 }
 
+/// Refuse the provider's sign-in once the instance uses another access method.
+/// The OIDC configuration stays stored after a switch.
+async fn require_oidc_access(pool: &sqlx::SqlitePool) -> Result<(), ApiFailure> {
+    let runtime_mode = crate::instance_settings::load_runtime_mode(pool)
+        .await
+        .map_err(map_store_error("Failed to determine runtime mode"))?;
+    let remote_auth_mode = crate::instance_settings::load_remote_auth_mode(pool)
+        .await
+        .map_err(map_store_error("Failed to determine remote auth mode"))?;
+    if runtime_mode != RuntimeMode::Remote || remote_auth_mode != RemoteAuthMode::Oidc {
+        return Err(forbidden(
+            "mode_restricted",
+            "Identity provider sign-in is not enabled for this instance",
+        ));
+    }
+    Ok(())
+}
+
 /// Load OIDC config, optionally allowing setup states (`IdpConfigured`).
 pub async fn load_oidc_config_for_setup(state: &AppState) -> Result<OidcConfig, ApiFailure> {
     load_oidc_config_inner(state, true).await
@@ -433,13 +446,7 @@ async fn load_oidc_config_inner(
     state: &AppState,
     allow_setup: bool,
 ) -> Result<OidcConfig, ApiFailure> {
-    let sf = {
-        let store = state.store.lock().await;
-        store
-            .load()
-            .await
-            .map_err(map_store_error("Failed to load setup state"))?
-    };
+    let sf = crate::load_setup_state(&*state.store.lock().await).await?;
 
     let state_ok = if allow_setup {
         sf.setup_state == SetupState::Ready || sf.setup_state == SetupState::IdpConfigured
@@ -635,8 +642,6 @@ pub(crate) async fn exchange_oidc_code(
     Ok((email, subject, picture_url, email_verified))
 }
 
-// ── Handlers ─────────────────────────────────────────────────────
-
 /// `GET /v1/auth/oidc/start`
 ///
 /// Initiates the OIDC authorization code flow with PKCE. Only works when
@@ -650,8 +655,8 @@ pub async fn oidc_start(
     Query(params): Query<OidcStartParams>,
 ) -> ApiResult<OidcStartResponse> {
     let oidc_config = load_oidc_config(&state).await?;
+    require_oidc_access(&state.db).await?;
 
-    // Determine redirect URI
     let redirect_uri = params
         .redirect_uri
         .unwrap_or_else(|| "http://127.0.0.1:8787/v1/auth/oidc/callback".to_string());
@@ -702,6 +707,51 @@ pub async fn oidc_start(
     }
 }
 
+/// Give the account with this verified email its provider `subject`: an
+/// invited person, or an active one who has only signed in on this machine
+/// or through the trusted proxy so far. Someone already linked to another
+/// provider identity is never matched. Returns the id, email and role.
+async fn link_person_by_email(
+    pool: &sqlx::SqlitePool,
+    email: &str,
+    subject: &str,
+    picture_url: Option<&str>,
+) -> Result<Option<(String, String, String)>, ApiFailure> {
+    let row = sqlx::query(
+        "SELECT id, email, role, status FROM users \
+         WHERE lower(email) = lower(?1) AND kind = 'person' \
+           AND (status = 'invited' OR (status = 'active' AND oidc_subject IN (?2, ?3)))",
+    )
+    .bind(email)
+    .bind(local_subject_for_email(email))
+    .bind(trusted_proxy_subject_for_email(email))
+    .fetch_optional(pool)
+    .await
+    .map_err(map_store_error("Failed to look up user"))?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let user_id: String = row.get("id");
+    sqlx::query(
+        "UPDATE users SET oidc_subject = ?1, status = 'active', \
+           avatar_url = COALESCE(?2, avatar_url), updated_at = ?3 WHERE id = ?4",
+    )
+    .bind(subject)
+    .bind(picture_url)
+    .bind(now_unix())
+    .bind(&user_id)
+    .execute(pool)
+    .await
+    .map_err(map_store_error("Failed to activate user"))?;
+    let action = if row.get::<String, _>("status") == "invited" {
+        "user_activated"
+    } else {
+        "user_identity_linked"
+    };
+    crate::store::audit_event(pool, Some(&user_id), action, "user", Some(&user_id), None).await;
+    Ok(Some((user_id, row.get("email"), row.get("role"))))
+}
+
 /// `POST /v1/auth/oidc/callback`
 ///
 /// Handles the OIDC callback from the identity provider. Exchanges the
@@ -727,7 +777,6 @@ pub async fn oidc_callback(
         })?
     };
 
-    // Check if the pending auth has expired
     if now_unix() - pending.created_at >= PENDING_AUTH_TTL_SECS {
         return Err(bad_request(
             "auth_expired",
@@ -743,6 +792,7 @@ pub async fn oidc_callback(
     }
 
     let oidc_config = load_oidc_config(&state).await?;
+    require_oidc_access(&state.db).await?;
     let (email, subject, picture_url, email_verified) = exchange_oidc_code(
         oidc_config,
         &pending.redirect_uri,
@@ -752,7 +802,6 @@ pub async fn oidc_callback(
     )
     .await?;
 
-    // Look up user by oidc_subject
     let pool = &state.db;
 
     let user_row = sqlx::query(
@@ -763,7 +812,7 @@ pub async fn oidc_callback(
     .await
     .map_err(map_store_error("Failed to look up user"))?;
 
-    // If not found by subject, check for invited user by email and activate
+    // Not signed in with this provider before: match the verified email.
     let (user_id, user_email, user_role, user_avatar_url) = if let Some(row) = user_row {
         let uid: String = row.get("id");
         let uemail: String = row.get("email");
@@ -789,43 +838,16 @@ pub async fn oidc_callback(
         }
         require_verified_invitation_email(email_verified)?;
 
-        // Check for invited user by email
-        let invited = sqlx::query(
-            "SELECT id, email, role FROM users WHERE lower(email) = lower(?1) AND status = 'invited' AND kind = 'person'",
-        )
-        .bind(&email)
-        .fetch_optional(pool)
-        .await
-        .map_err(map_store_error("Failed to look up user"))?;
-
-        if let Some(inv_row) = invited {
-            let uid: String = inv_row.get("id");
-            let uemail: String = inv_row.get("email");
-            let urole: String = inv_row.get("role");
-            // Activate the invited user and set their oidc_subject + avatar_url
-            let now = now_unix();
-            sqlx::query(
-                "UPDATE users SET oidc_subject = ?1, status = 'active', avatar_url = ?2, updated_at = ?3 WHERE id = ?4",
-            )
-            .bind(&subject)
-            .bind(&picture_url)
-            .bind(now)
-            .bind(&uid)
-            .execute(pool)
-            .await
-            .map_err(map_store_error("Failed to activate user"))?;
-
-            let _ =
-                write_audit_log(pool, Some(&uid), "user_activated", "user", Some(&uid), None).await;
-
-            (uid, uemail, urole, picture_url)
-        } else {
-            // No matching user — reject login
-            warn!(email = %email, subject = %subject, "OIDC login rejected: no matching user");
-            return Err(forbidden(
-                "user_not_found",
-                "No user account exists for this identity. Contact an administrator.",
-            ));
+        match link_person_by_email(pool, &email, &subject, picture_url.as_deref()).await? {
+            Some((uid, uemail, urole)) => (uid, uemail, urole, picture_url),
+            None => {
+                // No matching user — reject login
+                warn!(email = %email, subject = %subject, "OIDC login rejected: no matching user");
+                return Err(forbidden(
+                    "user_not_found",
+                    "No user account exists for this identity. Contact an administrator.",
+                ));
+            }
         }
     };
     let (session_token, session_info) = issue_session(&state.sessions, &user_id).await?;
@@ -951,6 +973,12 @@ pub async fn local_login(
         return Err(forbidden(
             "local_login_loopback_required",
             "Local login is only available from loopback clients",
+        ));
+    }
+    if mode == RuntimeMode::Local && !crate::mcp::origin_allowed(&state, &headers).await {
+        return Err(forbidden(
+            "local_login_loopback_required",
+            "Local login is not available to pages from another site",
         ));
     }
     if sf.setup_state != SetupState::Ready {
@@ -1153,14 +1181,9 @@ pub async fn trusted_proxy_login(
     ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> ApiResult<LocalLoginResponse> {
-    let setup_state = {
-        let store = state.store.lock().await;
-        let sf = store
-            .load()
-            .await
-            .map_err(map_store_error("Failed to load setup state"))?;
-        sf.setup_state
-    };
+    let setup_state = crate::load_setup_state(&*state.store.lock().await)
+        .await?
+        .setup_state;
 
     if setup_state != SetupState::Ready {
         return Err(conflict(
@@ -1305,4 +1328,76 @@ pub async fn trusted_proxy_login(
             avatar_url,
         },
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_verified_email_links_local_and_invited_accounts_only() {
+        let pool = crate::store::test_db::pool().await;
+        sqlx::query(
+            "INSERT INTO users (id, email, oidc_subject, role, status, created_at, updated_at) \
+             VALUES ('own', 'Owner@example.com', 'local::owner@example.com', 'owner', 'active', 0, 0), \
+                    ('inv', 'new@example.com', 'invited:1', 'developer', 'invited', 0, 0), \
+                    ('oth', 'other@example.com', 'provider-9', 'admin', 'active', 0, 0), \
+                    ('off', 'off@example.com', 'local::off@example.com', 'admin', 'disabled', 0, 0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let link = async |email: &str, subject: &str| {
+            link_person_by_email(&pool, email, subject, None)
+                .await
+                .unwrap()
+                .map(|(id, ..)| id)
+        };
+
+        // The owner set up in Local Only signs in with the provider.
+        assert_eq!(
+            link("owner@example.com", "sub-1").await.as_deref(),
+            Some("own")
+        );
+        let subject: String = sqlx::query_scalar("SELECT oidc_subject FROM users WHERE id = 'own'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(subject, "sub-1");
+        // Once linked, another identity with that email does not take it over.
+        assert_eq!(link("owner@example.com", "sub-2").await, None);
+
+        assert_eq!(
+            link("new@example.com", "sub-3").await.as_deref(),
+            Some("inv")
+        );
+        assert_eq!(link("other@example.com", "sub-4").await, None);
+        assert_eq!(link("off@example.com", "sub-5").await, None);
+    }
+
+    #[tokio::test]
+    async fn the_identity_provider_signs_people_in_only_while_it_is_the_access_method() {
+        let pool = crate::store::test_db::pool().await;
+        for (runtime_mode, remote_auth_mode, allowed) in [
+            ("remote", "oidc", true),
+            ("remote", "trusted_proxy", false),
+            ("local", "oidc", false),
+        ] {
+            sqlx::query(
+                "INSERT OR REPLACE INTO instance_preferences \
+                 (id, runtime_mode, remote_auth_mode, created_at, updated_at) \
+                 VALUES (1, ?1, ?2, 0, 0)",
+            )
+            .bind(runtime_mode)
+            .bind(remote_auth_mode)
+            .execute(&pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                require_oidc_access(&pool).await.is_ok(),
+                allowed,
+                "{runtime_mode} {remote_auth_mode}"
+            );
+        }
+    }
 }

@@ -49,8 +49,14 @@ pub(crate) fn with_test_file_reporter(command: &str, report_path: &Path) -> Stri
     )
 }
 
+/// Whether `dir` or its parent is a link. The build controls both, and through
+/// a link the runner would read, write or remove files outside the workspace.
+pub(crate) fn is_linked_dir(dir: &Path) -> bool {
+    dir.is_symlink() || dir.parent().is_some_and(Path::is_symlink)
+}
+
 /// Parse and remove every report in `dir`. Returns `None` when the step
-/// wrote no reports. Paths under any of `workspaces` (the host workspace and,
+/// wrote no reports, and the names of the files that were none. Paths under any of `workspaces` (the host workspace and,
 /// for a VM build, its guest path) are made relative. Failure text goes
 /// through `mask` before it is cut to size, so a secret that straddles the
 /// cut is still masked whole.
@@ -59,9 +65,13 @@ pub(crate) fn collect_test_reports(
     workspaces: &[PathBuf],
     step: &str,
     mask: impl Fn(&str) -> String,
-) -> Option<RunnerTestReport> {
+) -> (Option<RunnerTestReport>, Vec<String>) {
+    if is_linked_dir(dir) {
+        return (None, Vec::new());
+    }
     let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
-        .ok()?
+        .into_iter()
+        .flatten()
         .filter_map(|entry| entry.ok().map(|entry| entry.path()))
         .filter(|path| path.is_file())
         .collect();
@@ -76,10 +86,11 @@ pub(crate) fn collect_test_reports(
         ..Default::default()
     };
     let mut found = false;
+    let mut unreadable = Vec::new();
     for file in files {
-        let parsed = std::fs::metadata(&file)
+        let parsed = std::fs::symlink_metadata(&file)
             .ok()
-            .filter(|meta| meta.len() <= MAX_REPORT_FILE_BYTES)
+            .filter(|meta| meta.is_file() && meta.len() <= MAX_REPORT_FILE_BYTES)
             .and_then(|_| std::fs::read_to_string(&file).ok())
             .and_then(|raw| match file.extension().and_then(|ext| ext.to_str()) {
                 Some("json") => parse_dart_json_report(&raw),
@@ -87,7 +98,10 @@ pub(crate) fn collect_test_reports(
                 _ => None,
             });
         let _ = std::fs::remove_file(&file);
-        let Some(parsed) = parsed else { continue };
+        let Some(parsed) = parsed else {
+            unreadable.extend(file.file_name().map(|name| name.display().to_string()));
+            continue;
+        };
         found = true;
         report.total += parsed.total;
         report.passed += parsed.passed;
@@ -97,12 +111,12 @@ pub(crate) fn collect_test_reports(
         report.failures.extend(parsed.failures);
     }
     if !found {
-        return None;
+        return (None, unreadable);
     }
     report.failures.truncate(MAX_FAILURES_PER_REPORT);
     for failure in &mut report.failures {
-        failure.suite = strip_prefixes(&failure.suite, &prefixes);
-        failure.name = strip_prefixes(&failure.name, &prefixes);
+        failure.suite = mask(&strip_prefixes(&failure.suite, &prefixes));
+        failure.name = mask(&strip_prefixes(&failure.name, &prefixes));
         failure.message = failure
             .message
             .take()
@@ -112,7 +126,7 @@ pub(crate) fn collect_test_reports(
             .take()
             .map(|stack| truncate(&mask(&stack), MAX_STACK_TRACE_BYTES));
     }
-    Some(report)
+    (Some(report), unreadable)
 }
 
 pub(crate) fn summary_line(report: &RunnerTestReport) -> String {
@@ -146,10 +160,7 @@ pub(crate) fn truncate(value: &str, max_bytes: usize) -> String {
     if value.len() <= max_bytes {
         return value.to_string();
     }
-    let mut end = max_bytes;
-    while !value.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = value.floor_char_boundary(max_bytes);
     format!("{}…", &value[..end])
 }
 
@@ -182,10 +193,8 @@ pub(crate) fn parse_dart_json_report(raw: &str) -> Option<RunnerTestReport> {
         let Ok(event) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
             continue;
         };
-        if let Some(time) = event.get("time").and_then(|t| t.as_i64()) {
-            last_time = last_time.max(time);
-        }
         let time = event.get("time").and_then(|t| t.as_i64()).unwrap_or(0);
+        last_time = last_time.max(time);
         match event.get("type").and_then(|t| t.as_str()) {
             Some("start") => is_test_stream = true,
             Some("suite") => {
@@ -548,13 +557,18 @@ mod tests {
         std::fs::write(dir.join("notes.txt"), "ignored").unwrap();
 
         let workspaces = [workspace];
-        let report = collect_test_reports(&dir, &workspaces, "build-2", str::to_string).unwrap();
+        let (report, unreadable) =
+            collect_test_reports(&dir, &workspaces, "build-2", str::to_string);
+        assert_eq!(unreadable, ["notes.txt"]);
+        let report = report.unwrap();
         assert_eq!(report.step, "build-2");
         assert_eq!((report.total, report.passed, report.failed), (5, 2, 2));
         assert_eq!(report.failures[0].suite, "test/login_test.dart");
         assert_eq!(report.failures[1].name, "loading test/broken_test.dart");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
-        assert!(collect_test_reports(&dir, &workspaces, "build-3", str::to_string).is_none());
+        let (report, unreadable) =
+            collect_test_reports(&dir, &workspaces, "build-3", str::to_string);
+        assert!(report.is_none() && unreadable.is_empty());
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -568,13 +582,15 @@ mod tests {
         std::fs::write(
             dir.join("r.xml"),
             format!(
-                r#"<testsuite name="s"><testcase name="t"><failure message="{message}">{message}</failure></testcase></testsuite>"#
+                r#"<testsuite name="s"><testcase name="t {secret}"><failure message="{message}">{message}</failure></testcase></testsuite>"#
             ),
         )
         .unwrap();
-        let report =
-            collect_test_reports(&dir, &[], "build-1", |text| text.replace(secret, "***")).unwrap();
+        let report = collect_test_reports(&dir, &[], "build-1", |text| text.replace(secret, "***"))
+            .0
+            .unwrap();
         let failure = &report.failures[0];
+        assert_eq!(failure.name, "t ***");
         for text in [&failure.message, &failure.stack_trace] {
             let text = text.as_deref().unwrap();
             assert!(!text.contains(&secret[..8]), "secret prefix leaked");

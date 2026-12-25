@@ -203,11 +203,7 @@ impl Api {
         request: reqwest::RequestBuilder,
         what: &str,
     ) -> anyhow::Result<Option<T>> {
-        let response = request
-            .bearer_auth(&self.token)
-            .send()
-            .await
-            .with_context(|| format!("failed to reach daemon at {}", self.daemon_url))?;
+        let response = self.execute(request).await?;
         let status = response.status();
         if status == reqwest::StatusCode::FORBIDDEN {
             return Ok(None);
@@ -333,7 +329,11 @@ pub(crate) async fn handle_artifact_download(args: ArtifactDownloadArgs) -> anyh
         stdout.flush().await?;
         return Ok(());
     }
-    let staged = args.output.with_extension("oore-download");
+    let staged = {
+        let mut name = args.output.as_os_str().to_owned();
+        name.push(format!(".{}.oore-download", std::process::id()));
+        std::path::PathBuf::from(name)
+    };
     let mut file = tokio::fs::File::create(&staged)
         .await
         .with_context(|| format!("failed to create {}", staged.display()))?;

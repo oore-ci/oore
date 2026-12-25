@@ -39,7 +39,7 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Minimum seconds between crash-rate checks of one release.
 pub(crate) const HEALTH_CHECK_INTERVAL_SECS: i64 = 15 * 60;
-const MAX_REASON_LEN: usize = 500;
+pub(crate) const MAX_REASON_LEN: usize = 500;
 
 // ── Store seam ──────────────────────────────────────────────────
 
@@ -170,31 +170,6 @@ impl std::fmt::Display for PromotionRefused {
 
 impl std::error::Error for PromotionRefused {}
 
-/// Records changes without calling a store. Used until a store client is configured.
-pub struct NoopReleaseStoreClient;
-
-impl ReleaseStoreClient for NoopReleaseStoreClient {
-    fn apply<'a>(&'a self, _: &'a Release, _: StoreChange) -> BoxFuture<'a, anyhow::Result<()>> {
-        Box::pin(async { Ok(()) })
-    }
-
-    fn act<'a>(&'a self, _: &'a Release, _: StoreAction) -> BoxFuture<'a, anyhow::Result<()>> {
-        Box::pin(async { Ok(()) })
-    }
-
-    fn crash_rate<'a>(&'a self, _: &'a Release) -> BoxFuture<'a, anyhow::Result<Option<f64>>> {
-        Box::pin(async { Ok(None) })
-    }
-
-    fn promote<'a>(
-        &'a self,
-        _: &'a Release,
-        _: PromotionTarget<'a>,
-    ) -> BoxFuture<'a, anyhow::Result<Promoted>> {
-        Box::pin(async { Ok(Promoted::default()) })
-    }
-}
-
 /// What release operations need from the daemon.
 #[derive(Clone, Copy)]
 pub struct ReleaseDeps<'a> {
@@ -223,14 +198,14 @@ pub enum ReleaseActor {
 }
 
 impl ReleaseActor {
-    fn user_id(&self) -> Option<&str> {
+    pub(crate) fn user_id(&self) -> Option<&str> {
         match self {
             Self::System => None,
             Self::User { user_id, .. } => Some(user_id),
         }
     }
 
-    fn email(&self) -> Option<&str> {
+    pub(crate) fn email(&self) -> Option<&str> {
         match self {
             Self::System => None,
             Self::User { email, .. } => Some(email),
@@ -621,8 +596,8 @@ pub(crate) fn row_to_release(row: &SqliteRow) -> Result<Release, ReleaseError> {
     let origin: ReleaseOrigin = row.get::<String, _>("origin").parse().map_err(parse_err)?;
     let track: String = row.get("track");
     let package_name: Option<String> = row.get("package_name");
-    let asc_app_id: Option<String> = row.opt("asc_app_id");
-    let beta_usage: Option<String> = row.opt("beta_usage_json");
+    let asc_app_id: Option<String> = row.get("asc_app_id");
+    let beta_usage: Option<String> = row.get("beta_usage_json");
     let mut release = Release {
         id: row.get("id"),
         project_id: row.get("project_id"),
@@ -658,12 +633,11 @@ pub(crate) fn row_to_release(row: &SqliteRow) -> Result<Release, ReleaseError> {
         environment_id: row.get("environment_id"),
         environment_name: row.get("environment_name"),
         promoted_from_release_id: row.get("promoted_from_release_id"),
-        // Only queries that join the App Store link select these.
-        store_error: row.opt("store_error"),
-        store_error_since: row.opt("store_error_since"),
-        store_status: row.opt("store_status"),
-        state_reason: row.opt("state_reason"),
-        typical_review_seconds: row.opt("typical_review_seconds"),
+        store_error: row.get("store_error"),
+        store_error_since: row.get("store_error_since"),
+        store_status: row.get("store_status"),
+        state_reason: row.get("state_reason"),
+        typical_review_seconds: row.get("typical_review_seconds"),
         testflight_usage: beta_usage.and_then(|raw| serde_json::from_str(&raw).ok()),
         auto_rollout: row.flag("auto_rollout"),
         created_at: row.get("created_at"),
@@ -743,7 +717,7 @@ fn validate_fraction(fraction: f64) -> Result<(), ReleaseError> {
     }
 }
 
-fn clean_reason(reason: Option<&str>) -> Option<String> {
+pub(crate) fn clean_reason(reason: Option<&str>) -> Option<String> {
     reason
         .map(str::trim)
         .filter(|reason| !reason.is_empty())
@@ -1401,6 +1375,14 @@ pub(crate) async fn run_rollout_tick(
                             .await
                             {
                                 warn!(release_id = %release.id, error = ?error, "rollout monitor: halt failed");
+                                // Check and halt again on the next tick, before
+                                // a due step can raise the rollout.
+                                sqlx::query(
+                                    "UPDATE releases SET crash_rate_checked_at = NULL WHERE id = ?1",
+                                )
+                                .bind(&release.id)
+                                .execute(deps.pool)
+                                .await?;
                             }
                             continue;
                         }
@@ -1571,6 +1553,9 @@ pub async fn list_releases(
     let mut binds: Vec<String> = vec![auth.0.user_id.clone()];
     if auth.0.role != "owner" && auth.0.role != "admin" {
         conditions.push("pm.user_id IS NOT NULL".to_string());
+    }
+    if let Some(limit) = crate::session::current_project_limit_sql("r.project_id") {
+        conditions.push(limit);
     }
     let mut push_eq = |col: &str, val: String| {
         binds.push(val);
@@ -1936,7 +1921,6 @@ pub async fn release_action(
                 },
                 ReleaseAction::Halt => ReleaseChange::new(ReleaseState::Halted, "release_halted"),
                 ReleaseAction::Complete => ReleaseChange {
-                    to_fraction: Some(1.0),
                     expect: seen,
                     ..ReleaseChange::new(ReleaseState::Complete, "release_completed")
                 },
@@ -1959,7 +1943,6 @@ pub async fn release_action(
                     deps,
                     &release_id,
                     ReleaseChange {
-                        to_fraction: Some(1.0),
                         expect: Some((release.state, release.rollout_fraction)),
                         from_store: true,
                         ..ReleaseChange::new(
@@ -2108,7 +2091,9 @@ pub async fn list_release_activity(
     let admin = auth.0.role == "owner" || auth.0.role == "admin";
     // Finding a release made outside Oore is not a change to it; its later
     // changes are.
-    let rows = sqlx::query(
+    let token_limit =
+        crate::session::current_project_limit_sql("r.project_id").unwrap_or_else(|| "1".into());
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT h.*, r.project_id, r.build_id, r.store, r.track, r.version_name, p.name AS project_name \
          FROM release_history h \
          JOIN releases r ON r.id = h.release_id \
@@ -2117,8 +2102,9 @@ pub async fn list_release_activity(
                 WHERE pm.project_id = r.project_id AND pm.user_id = ?2)) \
            AND (?3 IS NULL OR r.project_id = ?3) \
            AND NOT (r.origin = 'adopted' AND h.from_state IS NULL) \
-         ORDER BY h.at DESC, h.rowid DESC LIMIT ?4",
-    )
+           AND {token_limit} \
+         ORDER BY h.at DESC, h.rowid DESC LIMIT ?4"
+    )))
     .bind(admin)
     .bind(&auth.0.user_id)
     .bind(params.project_id)
@@ -2129,7 +2115,6 @@ pub async fn list_release_activity(
 
     let events = rows
         .iter()
-        .filter(|row| crate::session::current_allows_project(&row.get::<String, _>("project_id")))
         .filter_map(|row| {
             let store = row.get::<String, _>("store").parse().ok()?;
             Some(ReleaseActivityEvent {
@@ -2163,6 +2148,7 @@ pub(crate) mod tests {
         pub(crate) promotions: Mutex<Vec<(String, String, Option<f64>)>>,
         pub(crate) promote_fails: Mutex<bool>,
         crash_rate: Mutex<Option<f64>>,
+        apply_fails: Mutex<bool>,
         crash_rate_fails: Mutex<bool>,
         observed: Mutex<Option<StoreObservation>>,
         /// When set, the next `apply` signals `entered`, then waits for this before recording.
@@ -2185,7 +2171,11 @@ pub(crate) mod tests {
             change: StoreChange,
         ) -> BoxFuture<'a, anyhow::Result<()>> {
             let gate = self.gate.lock().unwrap().take();
+            let fails = *self.apply_fails.lock().unwrap();
             Box::pin(async move {
+                if fails {
+                    anyhow::bail!("Google Play is unavailable");
+                }
                 if let Some(gate) = gate {
                     self.entered.notify_one();
                     gate.notified().await;
@@ -2846,6 +2836,27 @@ pub(crate) mod tests {
             (after.state, after.rollout_fraction),
             (ReleaseState::Halted, 0.05)
         );
+    }
+
+    #[tokio::test]
+    async fn a_failed_halt_is_tried_again_before_the_next_step() {
+        let ctx = ReleaseCtx::new().await;
+        let policy = ReleasePolicy {
+            crash_rate_threshold: Some(0.02),
+            ..ReleasePolicy::default()
+        };
+        let release = ctx.create(new_release("production", policy)).await;
+        let due = release.next_step_at.unwrap();
+
+        *ctx.store.crash_rate.lock().unwrap() = Some(0.03);
+        *ctx.store.apply_fails.lock().unwrap() = true;
+        ctx.tick(due).await;
+        assert_eq!(ctx.load(&release.id).await.state, ReleaseState::Rolling);
+
+        *ctx.store.apply_fails.lock().unwrap() = false;
+        ctx.tick(due + 60).await;
+        assert_eq!(ctx.load(&release.id).await.state, ReleaseState::Halted);
+        assert_eq!(ctx.changes(), [StoreChange::Halt]);
     }
 
     #[tokio::test]

@@ -1,15 +1,11 @@
-use crate::util::ApiFailure;
-use crate::util::{forbidden, internal_err, not_found};
 use oore_contract::ProjectRole;
 use sqlx::Row;
 
 use crate::session::{
     Ability, AbilityCheck, AuthSource, GateCheck, current_ability_check, current_allows_project,
-    last_project, note_project, record_gated,
+    current_gate, last_project, note_project, record_gated,
 };
-use crate::util::map_store_error;
-
-// ── Effective project role ──────────────────────────────────────
+use crate::util::{ApiFailure, forbidden, internal_err, map_store_error, not_found};
 
 /// The resolved permission level a user has on a specific project.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,7 +18,17 @@ pub enum EffectiveProjectRole {
     None,
 }
 
-// ── Project permissions ─────────────────────────────────────────
+impl EffectiveProjectRole {
+    fn level(&self) -> u8 {
+        match self {
+            Self::None => 0,
+            Self::Member(ProjectRole::Viewer) => 1,
+            Self::Member(ProjectRole::Developer) => 2,
+            Self::Member(ProjectRole::Maintainer) => 3,
+            Self::InstanceAdmin => 4,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProjectPermission {
@@ -86,8 +92,6 @@ impl ProjectPermission {
     }
 }
 
-// ── Resolution ──────────────────────────────────────────────────
-
 /// Apply instance-role limits to an existing project membership.
 /// Owner/admin bypass belongs to callers; this also serves project-list responses.
 pub(crate) fn effective_member_role(
@@ -131,6 +135,39 @@ pub async fn resolve_effective_project_role(
         return Ok(EffectiveProjectRole::None);
     }
     note_project(project_id);
+    // An approved call may do only what both its token and the person who
+    // approved it could do on this app.
+    let gate = current_gate();
+    if *auth_source == AuthSource::ApiToken
+        && let Some(approver) = gate.as_ref().and_then(|gate| gate.approver())
+    {
+        let token =
+            stored_project_role(pool, user_id, &approver.token_role, project_id, auth_source)
+                .await?;
+        let person = stored_project_role(
+            pool,
+            &approver.user_id,
+            &approver.role,
+            project_id,
+            &AuthSource::Session,
+        )
+        .await?;
+        return Ok(if person.level() < token.level() {
+            person
+        } else {
+            token
+        });
+    }
+    stored_project_role(pool, user_id, instance_role, project_id, auth_source).await
+}
+
+async fn stored_project_role(
+    pool: &sqlx::SqlitePool,
+    user_id: &str,
+    instance_role: &str,
+    project_id: &str,
+    auth_source: &AuthSource,
+) -> Result<EffectiveProjectRole, ApiFailure> {
     if instance_role == "owner" || instance_role == "admin" {
         return Ok(EffectiveProjectRole::InstanceAdmin);
     }
@@ -185,8 +222,6 @@ pub(crate) async fn person_project_role(
             ))
         }))
 }
-
-// ── Permission check ────────────────────────────────────────────
 
 /// Check whether the effective project role grants the requested permission.
 pub fn check_project_permission(
@@ -243,7 +278,15 @@ fn role_has_permission(role: &ProjectRole, perm: ProjectPermission) -> bool {
     }
 }
 
-// ── Convenience: require permission or 404 ──────────────────────
+/// The answer for a build whose project the caller cannot see: the same as
+/// for a build that does not exist.
+pub fn hide_build(error: ApiFailure) -> ApiFailure {
+    if error.0 == axum::http::StatusCode::NOT_FOUND {
+        not_found("not_found", "Build not found")
+    } else {
+        error
+    }
+}
 
 /// Require a specific project permission, returning 404 if the user has no
 /// access at all (to avoid leaking project existence) or 403 if they have
@@ -263,6 +306,21 @@ pub fn require_project_permission(
             "You do not have permission to perform this action on this project",
         ))
     }
+}
+
+pub(crate) async fn require_project_exists<'e>(
+    db: impl sqlx::Executor<'e, Database = sqlx::Sqlite>,
+    project_id: &str,
+) -> Result<(), ApiFailure> {
+    let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM projects WHERE id = ?1)")
+        .bind(project_id)
+        .fetch_one(db)
+        .await
+        .map_err(map_store_error("Failed to load the project"))?;
+    if !exists {
+        return Err(not_found("not_found", "Project not found"));
+    }
+    Ok(())
 }
 
 /// Resolve the caller's effective project role and require `permission` in one call.
@@ -288,9 +346,7 @@ pub async fn require_project_access(
 /// requested project permission. Returns the pipeline's project id.
 pub async fn require_pipeline_project_permission(
     pool: &sqlx::SqlitePool,
-    user_id: &str,
-    instance_role: &str,
-    auth_source: &AuthSource,
+    session: &crate::session::SessionInfo,
     pipeline_id: &str,
     permission: ProjectPermission,
 ) -> Result<String, ApiFailure> {
@@ -301,20 +357,8 @@ pub async fn require_pipeline_project_permission(
         .map_err(map_store_error("Failed to check pipeline access"))?
         .ok_or_else(|| not_found("not_found", "Pipeline not found"))?;
 
-    let effective =
-        resolve_effective_project_role(pool, user_id, instance_role, &project_id, auth_source)
-            .await?;
-    require_project_permission(&effective, permission)?;
+    require_project_access(pool, session, &project_id, permission).await?;
     Ok(project_id)
-}
-
-/// Return the project role string for inclusion in API responses.
-pub fn effective_role_string(effective_role: &EffectiveProjectRole) -> Option<String> {
-    match effective_role {
-        EffectiveProjectRole::InstanceAdmin => Some("maintainer".to_string()),
-        EffectiveProjectRole::Member(role) => Some(role.to_string()),
-        EffectiveProjectRole::None => None,
-    }
 }
 
 #[cfg(test)]

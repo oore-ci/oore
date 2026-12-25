@@ -1,5 +1,3 @@
-use crate::util::log_internal_err;
-use crate::util::{bad_request, conflict, forbidden, not_found};
 use std::sync::Arc;
 
 use axum::Json;
@@ -19,11 +17,9 @@ use crate::extractors::AuthUser;
 use crate::rbac;
 use crate::session::{Ability, AuthSource, SessionInfo, TokenGrant};
 use crate::token::{api_token_display_prefix, generate_api_token, hash_token};
-use crate::util::now_unix;
+use crate::util::{bad_request, conflict, forbidden, log_internal_err, not_found, now_unix};
 
-// ── Role hierarchy ───────────────────────────────────────────────
-
-fn role_level(role: &str) -> u8 {
+pub(crate) fn role_level(role: &str) -> u8 {
     match role {
         "owner" => 4,
         "admin" => 3,
@@ -50,17 +46,13 @@ fn effective_token_role(token_role: &str, current_role: &str) -> Option<String> 
     )
 }
 
-// ── DB helpers ───────────────────────────────────────────────────
-
 /// Abilities a new token gets when none are chosen.
 pub const DEFAULT_ABILITIES: [Ability; 2] = [Ability::Read, Ability::Build];
 
 /// What a new token is limited to, beyond its role.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TokenLimits {
-    /// `None` stores no list, so the role implies the abilities, as for
-    /// tokens made before abilities existed.
-    pub abilities: Option<Vec<Ability>>,
+    pub abilities: Vec<Ability>,
     /// Empty means every app the creator reaches.
     pub project_ids: Vec<String>,
     /// Abilities whose calls wait for a person to approve them.
@@ -98,10 +90,7 @@ where
     let hashed = hash_token(&token);
     let prefix = api_token_display_prefix(&token);
     let now = now_unix();
-    let abilities = limits
-        .abilities
-        .as_ref()
-        .map(|abilities| encode_list(abilities.iter().map(|a| a.as_str())));
+    let abilities = encode_list(limits.abilities.iter().map(|a| a.as_str()));
     let project_ids = (!limits.project_ids.is_empty())
         .then(|| encode_list(limits.project_ids.iter().map(String::as_str)));
     let approval_abilities = (!limits.approval_abilities.is_empty())
@@ -165,14 +154,6 @@ pub(crate) fn decode_approval_abilities(raw: Option<&str>, held: &[Ability]) -> 
 /// Abilities a token holds: the stored list, or what its role implies.
 pub(crate) fn token_abilities(stored: Option<&str>, role: &str) -> Vec<Ability> {
     decode_abilities(stored).unwrap_or_else(|| Ability::implied_by_role(role))
-}
-
-pub async fn validate_api_token(
-    pool: &SqlitePool,
-    token: &str,
-) -> Result<Option<SessionInfo>, sqlx::Error> {
-    let hashed = hash_token(token);
-    validate_api_token_hash(pool, &hashed).await
 }
 
 pub(crate) async fn validate_api_token_hash(
@@ -261,8 +242,6 @@ pub async fn update_last_used(pool: &SqlitePool, token_hash: &str) {
     }
 }
 
-// ── Handlers ─────────────────────────────────────────────────────
-
 #[derive(Debug, Deserialize)]
 pub struct ListApiTokensQuery {
     pub q: Option<String>,
@@ -303,21 +282,24 @@ pub async fn list_api_tokens_handler(
         "DESC"
     };
 
-    let mut count = QueryBuilder::<Sqlite>::new(
-        "SELECT COUNT(*) FROM api_tokens t JOIN users u ON u.id = t.created_by WHERE 1 = 1",
-    );
-    if !is_admin {
-        count
-            .push(" AND t.created_by = ")
-            .push_bind(&auth.0.user_id);
-    }
-    if let Some(search) = search {
-        count
+    let push_filters = |query: &mut QueryBuilder<Sqlite>| {
+        if !is_admin {
+            query
+                .push(" AND t.created_by = ")
+                .push_bind(&auth.0.user_id);
+        }
+        if let Some(search) = search {
+            query
             .push(" AND lower(t.name || ' ' || t.prefix || ' ' || t.role || ' ' || u.email || ' ' || COALESCE(u.display_name, '') || ' ' || ")
             .push(&status_sql)
             .push(") LIKE ")
-            .push_bind(format!("%{}%", search.to_lowercase()));
-    }
+            .push_bind(crate::util::like_contains(&search.to_lowercase())).push(" ESCAPE '\\'");
+        }
+    };
+    let mut count = QueryBuilder::<Sqlite>::new(
+        "SELECT COUNT(*) FROM api_tokens t JOIN users u ON u.id = t.created_by WHERE 1 = 1",
+    );
+    push_filters(&mut count);
     let total: i64 = count
         .build_query_scalar()
         .fetch_one(&pool)
@@ -327,18 +309,7 @@ pub async fn list_api_tokens_handler(
     let mut query = QueryBuilder::<Sqlite>::new(
         "SELECT t.id, t.name, t.prefix, t.role, t.created_by, t.created_at, t.expires_at, t.last_used_at, t.revoked_at, t.abilities, t.project_ids, t.approval_abilities, CASE WHEN u.kind = 'service' THEN COALESCE(u.display_name, u.email) ELSE u.email END AS created_by_email, u.kind AS created_by_kind, ib.email AS issued_by_email FROM api_tokens t JOIN users u ON u.id = t.created_by LEFT JOIN users ib ON ib.id = t.issued_by WHERE 1 = 1",
     );
-    if !is_admin {
-        query
-            .push(" AND t.created_by = ")
-            .push_bind(&auth.0.user_id);
-    }
-    if let Some(search) = search {
-        query
-            .push(" AND lower(t.name || ' ' || t.prefix || ' ' || t.role || ' ' || u.email || ' ' || COALESCE(u.display_name, '') || ' ' || ")
-            .push(&status_sql)
-            .push(") LIKE ")
-            .push_bind(format!("%{}%", search.to_lowercase()));
-    }
+    push_filters(&mut query);
     query
         .push(" ORDER BY ")
         .push(order)
@@ -395,13 +366,11 @@ pub async fn create_api_token_handler(
 ) -> Result<Json<CreateApiTokenResponse>, (StatusCode, Json<oore_contract::ApiError>)> {
     rbac::check_permission(&state.enforcer, &auth.0.role, "api_tokens", "write").await?;
 
-    // Validate name
     let name = req.name.trim();
     if name.is_empty() {
         return Err(bad_request("invalid_name", "Token name must not be empty"));
     }
 
-    // Validate role
     if !VALID_ROLES.contains(&req.role.as_str()) {
         return Err(bad_request(
             "invalid_role",
@@ -412,7 +381,6 @@ pub async fn create_api_token_handler(
         ));
     }
 
-    // Cannot create a token with a higher role than your own
     if role_level(&req.role) > role_level(&auth.0.role) {
         return Err(forbidden(
             "role_escalation",
@@ -428,6 +396,16 @@ pub async fn create_api_token_handler(
             "Token expiry must be in the future",
         ));
     }
+
+    // A token made with another token never outlives it.
+    let expires_at = if auth.0.token.is_some() && auth.0.expires_at < i64::MAX {
+        Some(
+            req.expires_at
+                .map_or(auth.0.expires_at, |at| at.min(auth.0.expires_at)),
+        )
+    } else {
+        req.expires_at
+    };
 
     let pool = state.db.clone();
 
@@ -479,7 +457,7 @@ pub async fn create_api_token_handler(
         service_account.as_deref().unwrap_or(&auth.0.user_id),
         name,
         &req.role,
-        req.expires_at,
+        expires_at,
         &limits,
     )
     .await
@@ -493,12 +471,8 @@ pub async fn create_api_token_handler(
     {
         error!(error = %e, "failed to record who made a service account token");
     }
-    let abilities = limits
-        .abilities
-        .clone()
-        .unwrap_or_else(|| Ability::implied_by_role(&req.role));
+    let abilities = limits.abilities;
 
-    // Audit log
     let mut details = format!(
         "name={}, role={}, prefix={}, abilities={}",
         name,
@@ -550,7 +524,7 @@ pub async fn create_api_token_handler(
         prefix: created.prefix,
         role: req.role,
         created_at: created.created_at,
-        expires_at: req.expires_at,
+        expires_at,
         abilities,
         project_ids: limits.project_ids,
         approval_abilities: limits.approval_abilities,
@@ -571,7 +545,7 @@ pub(crate) async fn resolve_token_limits(
 ) -> Result<TokenLimits, (StatusCode, Json<oore_contract::ApiError>)> {
     let caller = creator.token.as_deref();
 
-    let mut abilities: Option<Vec<Ability>> = match abilities {
+    let abilities: Vec<Ability> = match abilities {
         Some(list) => {
             if list.is_empty() {
                 return Err(bad_request(
@@ -584,20 +558,18 @@ pub(crate) async fn resolve_token_limits(
             list.push(Ability::Read);
             list.sort();
             list.dedup();
-            Some(list)
+            list
         }
         // New tokens default to reading and building. Anything more must be
         // chosen.
-        None => Some(
-            DEFAULT_ABILITIES
-                .iter()
-                .copied()
-                .filter(|a| caller.is_none_or(|grant| grant.has_ability(*a)))
-                .collect(),
-        ),
+        None => DEFAULT_ABILITIES
+            .iter()
+            .copied()
+            .filter(|a| caller.is_none_or(|grant| grant.has_ability(*a)))
+            .collect(),
     };
-    if let (Some(list), Some(grant)) = (abilities.as_mut(), caller)
-        && let Some(extra) = list.iter().find(|a| !grant.has_ability(**a))
+    if let Some(grant) = caller
+        && let Some(extra) = abilities.iter().find(|a| !grant.has_ability(**a))
     {
         return Err(forbidden(
             "ability_escalation",
@@ -658,7 +630,6 @@ pub(crate) async fn resolve_token_limits(
 
     // "Ask a person first": only abilities the token holds, never `read`.
     // A token made by a gated token keeps the caller's gates.
-    let held = abilities.clone().unwrap_or_default();
     let mut gates: Vec<Ability> = approval_abilities.unwrap_or_default().to_vec();
     if let Some(bad) = gates.iter().find(|a| !GATEABLE_ABILITIES.contains(a)) {
         return Err(bad_request(
@@ -669,7 +640,7 @@ pub(crate) async fn resolve_token_limits(
             ),
         ));
     }
-    if let Some(missing) = gates.iter().find(|a| !held.contains(a)) {
+    if let Some(missing) = gates.iter().find(|a| !abilities.contains(a)) {
         return Err(bad_request(
             "invalid_approval_abilities",
             format!(
@@ -684,7 +655,7 @@ pub(crate) async fn resolve_token_limits(
                 .approval_abilities
                 .iter()
                 .copied()
-                .filter(|a| held.contains(a)),
+                .filter(|a| abilities.contains(a)),
         );
     }
     gates.sort();
@@ -744,7 +715,7 @@ pub(crate) async fn validate_delegated_token_grant(
     }
     let limits =
         resolve_token_limits(pool, creator, abilities, project_ids, approval_abilities).await?;
-    let abilities = limits.abilities.clone().unwrap_or_default();
+    let abilities = limits.abilities.clone();
     let expires_at = expires_at.unwrap_or(now + crate::token::DEFAULT_API_TOKEN_TTL_SECS);
     if expires_at <= now || expires_at > now + MAX_DELEGATED_TOKEN_TTL_SECS {
         return Err(bad_request(
@@ -768,7 +739,6 @@ pub async fn revoke_api_token_handler(
 
     let pool = state.db.clone();
 
-    // Fetch the token to check ownership
     let row = sqlx::query("SELECT created_by, revoked_at FROM api_tokens WHERE id = ?1")
         .bind(&token_id)
         .fetch_optional(&pool)
@@ -784,7 +754,6 @@ pub async fn revoke_api_token_handler(
         return Ok(Json(RevokeApiTokenResponse { revoked: true }));
     }
 
-    // Non-admin users can only revoke their own tokens
     let is_admin = auth.0.role == "owner" || auth.0.role == "admin";
     if !is_admin && created_by != auth.0.user_id {
         return Err(forbidden(
@@ -801,7 +770,6 @@ pub async fn revoke_api_token_handler(
         .await
         .map_err(log_internal_err("db_error", "Failed to revoke API token"))?;
 
-    // Audit log
     crate::store::audit_event(
         &pool,
         Some(&auth.0.user_id),
@@ -1129,10 +1097,11 @@ mod tests {
                     abilities_chosen: true,
                     mcp_only: false,
                 };
-                let allowed = crate::session::scope_request_grant(Some(Arc::new(grant)), async {
-                    check_project_permission(&EffectiveProjectRole::InstanceAdmin, permission)
-                })
-                .await;
+                let allowed =
+                    crate::session::scope_request(Some(Arc::new(grant)), Arc::default(), async {
+                        check_project_permission(&EffectiveProjectRole::InstanceAdmin, permission)
+                    })
+                    .await;
                 assert_eq!(allowed, held == needed, "{permission:?} with {held:?}");
             }
             // Outside a token, the role alone decides.

@@ -4,14 +4,13 @@
 //! registers it with Apple and refreshes the pipeline's profiles, so the
 //! next ad hoc build installs on it.
 
-use crate::util::{bad_request, conflict, not_found};
 use std::sync::Arc;
 
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::{HeaderValue, StatusCode, header};
-use axum::response::{Html, IntoResponse, Redirect, Response};
+use axum::response::{IntoResponse, Response};
 use oore_contract::{CreateDeviceRegistrationRequest, DeviceRegistration, DeviceRegistrationState};
 use sqlx::{Row, SqlitePool};
 use tracing::{error, info, warn};
@@ -21,16 +20,14 @@ use crate::AppState;
 use crate::extractors::AuthUser;
 use crate::project_rbac::{ProjectPermission, require_pipeline_project_permission};
 use crate::token::{generate_token, hash_token};
-use crate::util::{api_err, html_escape, map_store_error, now_unix};
-
-use crate::util::ApiResult;
+use crate::util::{
+    ApiResult, api_err, bad_request, conflict, html_escape, map_store_error, not_found, now_unix,
+};
 
 const REGISTRATION_TTL_SECS: i64 = 30 * 60;
 const MAX_DEVICE_NAME: usize = 50;
 /// Profile service callbacks are small signed plists.
 pub const MAX_CALLBACK_BYTES: usize = 64 * 1024;
-
-use map_store_error as store_error;
 
 fn parse_state(value: &str) -> DeviceRegistrationState {
     match value {
@@ -59,17 +56,12 @@ pub async fn create_registration(
 ) -> ApiResult<DeviceRegistration> {
     require_pipeline_project_permission(
         &state.db,
-        &auth.0.user_id,
-        &auth.0.role,
-        &auth.0.auth_source,
+        &auth.0,
         &pipeline_id,
         ProjectPermission::ReadArtifacts,
     )
     .await?;
-    let device_name = req
-        .device_name
-        .map(|name| name.trim().to_string())
-        .filter(|name| !name.is_empty());
+    let device_name = crate::util::trim_opt(req.device_name);
     if device_name
         .as_ref()
         .is_some_and(|name| name.chars().count() > MAX_DEVICE_NAME)
@@ -110,7 +102,7 @@ pub async fn create_registration(
     .bind(expires_at)
     .execute(&state.db)
     .await
-    .map_err(store_error("Failed to start the device registration"))?;
+    .map_err(map_store_error("Failed to start the device registration"))?;
     Ok(Json(DeviceRegistration {
         id,
         pipeline_id,
@@ -140,7 +132,7 @@ pub async fn get_registration(
     .bind(&auth.0.user_id)
     .fetch_optional(&state.db)
     .await
-    .map_err(store_error("Failed to load the device registration"))?
+    .map_err(map_store_error("Failed to load the device registration"))?
     .ok_or_else(|| not_found("not_found", "Device registration not found"))?;
     let expires_at: i64 = row.get("expires_at");
     let mut registration_state = parse_state(&row.get::<String, _>("state"));
@@ -157,10 +149,6 @@ pub async fn get_registration(
         created_at: row.get("created_at"),
         expires_at,
     }))
-}
-
-fn escape_xml(value: &str) -> String {
-    html_escape(value)
 }
 
 /// The Profile Service payload: iOS asks to install it, then posts the
@@ -199,10 +187,10 @@ fn profile_service_plist(registration_id: &str, callback_url: &str, app_name: &s
 </dict>
 </plist>
 "#,
-        callback = escape_xml(callback_url),
-        app = escape_xml(app_name),
+        callback = html_escape(callback_url),
+        app = html_escape(app_name),
         uuid = Uuid::new_v4().to_string().to_uppercase(),
-        id = escape_xml(registration_id),
+        id = html_escape(registration_id),
     )
 }
 
@@ -223,23 +211,7 @@ async fn pending_registration(
 }
 
 fn page(title: &str, detail: &str) -> Response {
-    let body = format!(
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
-         <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
-         <meta name=\"robots\" content=\"noindex\"><title>{title}</title></head>\
-         <body style=\"font-family:-apple-system,BlinkMacSystemFont,sans-serif;margin:0;\
-         padding:48px 24px;text-align:center;color:#1a1a1a\">\
-         <h1 style=\"font-size:22px;margin:0 0 8px\">{title}</h1>\
-         <p style=\"margin:0;color:#555\">{detail}</p></body></html>",
-        title = html_escape(title),
-        detail = html_escape(detail),
-    );
-    let mut response = Html(body).into_response();
-    response.headers_mut().insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("private, no-store"),
-    );
-    response
+    crate::testers::install_page(title, detail, None)
 }
 
 /// `GET /install/register-device/{token}/profile.mobileconfig`
@@ -300,7 +272,15 @@ fn plist_string(plist: &str, key: &str) -> Option<String> {
     if !after[..start - "<string>".len()].trim().is_empty() {
         return None;
     }
-    Some(after[start..start + end].trim().to_string())
+    Some(
+        after[start..start + end]
+            .trim()
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&apos;", "'")
+            .replace("&amp;", "&"),
+    )
 }
 
 fn parse_callback(body: &[u8]) -> Option<DeviceAttributes> {
@@ -339,6 +319,15 @@ async fn finish(pool: &SqlitePool, id: &str, state: &str, udid: Option<&str>, er
     }
 }
 
+/// A 301. `Redirect::permanent` answers 308, which repeats the POST.
+fn moved_to(location: String) -> Response {
+    (
+        StatusCode::MOVED_PERMANENTLY,
+        [(header::LOCATION, location)],
+    )
+        .into_response()
+}
+
 /// `POST /install/register-device/{token}/callback` — iOS posts the device
 /// attributes here. Apple expects a 301 to a page Safari then shows.
 pub async fn callback(
@@ -349,11 +338,11 @@ pub async fn callback(
     let done = format!("/install/register-device/{token}/done");
     let row = match pending_registration(&state.db, &token).await {
         Ok(Some(row)) => row,
-        _ => return Redirect::permanent(&done).into_response(),
+        _ => return moved_to(done),
     };
     let id: String = row.get("id");
     if row.get::<String, _>("state") != "pending" || row.get::<i64, _>("expires_at") <= now_unix() {
-        return Redirect::permanent(&done).into_response();
+        return moved_to(done);
     }
     let Some(device) = parse_callback(&body) else {
         warn!(registration_id = %id, "device registration callback had no UDID");
@@ -365,7 +354,7 @@ pub async fn callback(
             Some("The iPhone did not send its identifier."),
         )
         .await;
-        return Redirect::permanent(&done).into_response();
+        return moved_to(done);
     };
     let pipeline_id: String = row.get("pipeline_id");
     let user_id: String = row.get("user_id");
@@ -413,7 +402,7 @@ pub async fn callback(
             finish(&state.db, &id, "failed", Some(&device.udid), Some(&e.error)).await;
         }
     }
-    Redirect::permanent(&done).into_response()
+    moved_to(done)
 }
 
 /// `GET /install/register-device/{token}/done` — what Safari shows after
@@ -472,6 +461,18 @@ mod tests {
     }
 
     #[test]
+    fn device_names_are_unescaped_once() {
+        assert_eq!(
+            plist_string(
+                "<key>DEVICE_NAME</key><string>Q&amp;A &lt;3 &amp;lt;</string>",
+                "DEVICE_NAME"
+            )
+            .as_deref(),
+            Some("Q&A <3 &lt;")
+        );
+    }
+
+    #[test]
     fn rejects_a_callback_without_a_usable_udid() {
         assert_eq!(parse_callback(b"not a plist"), None);
         assert_eq!(
@@ -480,6 +481,13 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn the_callback_answers_with_the_301_ios_expects() {
+        let response = moved_to("/done".to_string());
+        assert_eq!(response.status(), StatusCode::MOVED_PERMANENTLY);
+        assert_eq!(response.headers()[header::LOCATION], "/done");
     }
 
     #[test]

@@ -72,7 +72,9 @@ pub(crate) struct Expiry {
     /// The app a provisioning profile is for; None for a certificate.
     pub bundle_id: Option<String>,
     pub source: Source,
-    /// False while the pipeline that holds it does not sign with it.
+    /// False while iOS signing is off in the pipeline that holds it. Every
+    /// signing mode hands builds the stored files, also the ones Oore got from
+    /// App Store Connect, and nothing renews those by itself.
     pub in_use: bool,
 }
 
@@ -82,19 +84,6 @@ pub(crate) enum Source {
     Pipeline(String),
     /// A signing identity in the app's library.
     Library(String),
-}
-
-#[derive(Deserialize, Default)]
-struct LibrarySummary {
-    expires_at: Option<i64>,
-    #[serde(default)]
-    profiles: Vec<LibraryProfile>,
-}
-
-#[derive(Deserialize)]
-struct LibraryProfile {
-    bundle_id: String,
-    expires_at: Option<i64>,
 }
 
 /// Every certificate and profile that expires between `from` and `until`,
@@ -109,7 +98,7 @@ pub(crate) async fn expiring(
         "SELECT 'pipeline-certificate:' || pl.id AS key, pl.id AS pipeline_id, pl.name AS holder, \
                 p.id AS project_id, p.name AS project_name, \
                 'Distribution certificate' AS what, NULL AS bundle_id, s.p12_expires_at AS expires_at, \
-                s.enabled = 1 AND s.mode <> 'api' AS in_use \
+                s.enabled = 1 AS in_use \
          FROM pipeline_ios_signing_settings s \
          JOIN pipelines pl ON pl.id = s.pipeline_id JOIN projects p ON p.id = pl.project_id \
          WHERE s.p12_expires_at BETWEEN ?1 AND ?2 AND s.identity_id IS NULL \
@@ -117,7 +106,7 @@ pub(crate) async fn expiring(
          SELECT 'pipeline-profile:' || pp.id, pl.id, pl.name, p.id, p.name, \
                 'Profile for ' || pp.bundle_id, pp.bundle_id, pp.expires_at, \
                 EXISTS (SELECT 1 FROM pipeline_ios_signing_settings s \
-                        WHERE s.pipeline_id = pp.pipeline_id AND s.enabled = 1 AND s.mode <> 'api') \
+                        WHERE s.pipeline_id = pp.pipeline_id AND s.enabled = 1) \
          FROM pipeline_ios_provisioning_profiles pp \
          JOIN pipelines pl ON pl.id = pp.pipeline_id JOIN projects p ON p.id = pl.project_id \
          WHERE pp.expires_at BETWEEN ?1 AND ?2 \
@@ -133,7 +122,7 @@ pub(crate) async fn expiring(
         let pipeline_id: String = row.get("pipeline_id");
         found.push(Expiry {
             key: row.get("key"),
-            path: format!("/projects/{project_id}/pipelines/{pipeline_id}/edit?signing=ios"),
+            path: format!("/apps/{project_id}/pipelines/{pipeline_id}"),
             project_id,
             project_name: row.get("project_name"),
             what: row.get("what"),
@@ -157,8 +146,7 @@ pub(crate) async fn expiring(
         let project_id: String = row.get("project_id");
         let project_name: String = row.get("project_name");
         let holder: String = row.get("name");
-        let summary: LibrarySummary =
-            serde_json::from_str(&row.get::<String, _>("summary")).unwrap_or_default();
+        let summary = crate::signing_identities::parse_summary(&row.get::<String, _>("summary"));
         let dates = summary
             .expires_at
             .map(|at| {
@@ -282,14 +270,14 @@ async fn expiring_for(
 /// The certificate and profiles a pipeline signs its iOS builds with, from
 /// its own signing settings or the library identity it uses, as what each
 /// file is and when it expires, soonest first. None when its iOS signing is
-/// off or left to App Store Connect, so stale uploads are not reported.
+/// off, so files no build uses are not reported.
 pub(crate) async fn pipeline_files(
     pool: &SqlitePool,
     pipeline_id: &str,
 ) -> sqlx::Result<Vec<(String, i64)>> {
     let settings: Option<(Option<String>, Option<i64>)> = sqlx::query_as(
         "SELECT identity_id, p12_expires_at FROM pipeline_ios_signing_settings \
-         WHERE pipeline_id = ?1 AND enabled = 1 AND mode <> 'api'",
+         WHERE pipeline_id = ?1 AND enabled = 1",
     )
     .bind(pipeline_id)
     .fetch_optional(pool)
@@ -305,8 +293,8 @@ pub(crate) async fn pipeline_files(
                     .bind(&identity_id)
                     .fetch_optional(pool)
                     .await?;
-            let summary: LibrarySummary = summary
-                .and_then(|raw| serde_json::from_str(&raw).ok())
+            let summary = summary
+                .map(|raw| crate::signing_identities::parse_summary(&raw))
                 .unwrap_or_default();
             if let Some(at) = summary.expires_at {
                 files.push(("Distribution certificate".to_string(), at));
@@ -339,35 +327,43 @@ pub(crate) async fn pipeline_files(
     Ok(files)
 }
 
-/// Reminders due now: each file whose band has no reminder yet. Records
-/// them as sent, so a reminder is never repeated. A file already in the 7 day
-/// band gets that reminder only, not the 30 day one too.
+/// Reminders due now: each file a build uses whose band may have no reminder
+/// yet, which [`mark_reminded`] settles. A file already in the 7 day band gets
+/// that reminder only, not the 30 day one too.
 pub(crate) async fn due_reminders(
     pool: &SqlitePool,
     now: i64,
 ) -> sqlx::Result<Vec<(Expiry, Band)>> {
-    let mut due = Vec::new();
-    for expiry in expiring(pool, now - EXPIRED_GRACE, now + REMINDER_WINDOW).await? {
-        let Some(band) = Band::of(expiry.expires_at, now) else {
-            continue;
-        };
-        let inserted = sqlx::query(
-            "INSERT OR IGNORE INTO signing_expiry_notices \
-             (credential_key, expires_at, band, project_id, notified_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-        )
-        .bind(&expiry.key)
-        .bind(expiry.expires_at)
-        .bind(band.as_str())
-        .bind(&expiry.project_id)
-        .bind(now)
-        .execute(pool)
-        .await?
-        .rows_affected();
-        if inserted == 1 {
-            due.push((expiry, band));
-        }
-    }
-    Ok(due)
+    let expiring = expiring(pool, now - EXPIRED_GRACE, now + REMINDER_WINDOW).await?;
+    Ok(expiring
+        .into_iter()
+        .filter(|expiry| expiry.in_use)
+        .filter_map(|expiry| Some((Band::of(expiry.expires_at, now)?, expiry)))
+        .map(|(band, expiry)| (expiry, band))
+        .collect())
+}
+
+/// Records a reminder as sent. False when it was before, so that none is
+/// repeated. Queue the reminder in the same transaction.
+pub(crate) async fn mark_reminded(
+    conn: &mut sqlx::SqliteConnection,
+    expiry: &Expiry,
+    band: Band,
+    now: i64,
+) -> sqlx::Result<bool> {
+    let inserted = sqlx::query(
+        "INSERT OR IGNORE INTO signing_expiry_notices \
+         (credential_key, expires_at, band, project_id, notified_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+    )
+    .bind(&expiry.key)
+    .bind(expiry.expires_at)
+    .bind(band.as_str())
+    .bind(&expiry.project_id)
+    .bind(now)
+    .execute(conn)
+    .await?
+    .rows_affected();
+    Ok(inserted == 1)
 }
 
 /// "expires in 6 days", "expires tomorrow", "expired".
@@ -400,6 +396,26 @@ mod tests {
              VALUES ('pl1', 'p1', 'Release', 0, 0)",
         ])
         .await
+    }
+
+    async fn sign_builds(pool: &SqlitePool) {
+        sqlx::query("UPDATE pipeline_ios_signing_settings SET enabled = 1, mode = 'manual'")
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    /// The reminders one scan sends.
+    async fn remind(pool: &SqlitePool, now: i64) -> Vec<(Expiry, Band)> {
+        let due = due_reminders(pool, now).await.unwrap();
+        let mut conn = pool.acquire().await.unwrap();
+        let mut sent = Vec::new();
+        for (expiry, band) in due {
+            if mark_reminded(&mut conn, &expiry, band, now).await.unwrap() {
+                sent.push((expiry, band));
+            }
+        }
+        sent
     }
 
     async fn set_certificate(pool: &SqlitePool, expires_at: i64) {
@@ -478,6 +494,7 @@ mod tests {
         let pool = pool().await;
         let expires = NOW + 20 * DAY;
         set_certificate(&pool, expires).await;
+        sign_builds(&pool).await;
         sqlx::query(
             "INSERT INTO project_signing_identities (id, project_id, name, kind, summary, material_encrypted, created_at, updated_at) \
              VALUES ('i1', 'p1', 'App Store', 'ios_distribution', ?1, 'x', 0, 0)",
@@ -493,7 +510,7 @@ mod tests {
         .await
         .unwrap();
 
-        let due = due_reminders(&pool, NOW).await.unwrap();
+        let due = remind(&pool, NOW).await;
         let found: Vec<(&str, Band)> = due.iter().map(|(e, b)| (e.key.as_str(), *b)).collect();
         assert_eq!(
             found,
@@ -502,18 +519,18 @@ mod tests {
                 ("pipeline-certificate:pl1", Band::Month),
             ]
         );
-        assert_eq!(due[1].0.path, "/projects/p1/pipelines/pl1/edit?signing=ios");
+        assert_eq!(due[1].0.path, "/apps/p1/pipelines/pl1");
         assert_eq!(due[0].0.what, "Profile for com.shop");
 
         // Nothing new an hour later.
-        assert!(due_reminders(&pool, NOW + 3600).await.unwrap().is_empty());
+        assert!(remind(&pool, NOW + 3600).await.is_empty());
 
         // The certificate reaches 7 days, then expires.
         let at_week = expires - 6 * DAY;
-        let due = due_reminders(&pool, at_week).await.unwrap();
+        let due = remind(&pool, at_week).await;
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].1, Band::Week);
-        let due = due_reminders(&pool, expires + 60).await.unwrap();
+        let due = remind(&pool, expires + 60).await;
         assert!(
             due.iter()
                 .any(|(e, b)| e.key == "pipeline-certificate:pl1" && *b == Band::Expired)
@@ -521,15 +538,49 @@ mod tests {
 
         // A new certificate is a new expiry date: reminders start again.
         set_certificate(&pool, NOW + 25 * DAY).await;
-        let due = due_reminders(&pool, NOW).await.unwrap();
+        let due = remind(&pool, NOW).await;
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].1, Band::Month);
+    }
+
+    #[tokio::test]
+    async fn files_no_build_uses_send_nothing() {
+        let pool = pool().await;
+        set_certificate(&pool, NOW + 5 * DAY).await;
+        sqlx::query("UPDATE pipeline_ios_signing_settings SET enabled = 0")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(remind(&pool, NOW).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn files_from_app_store_connect_send_reminders_too() {
+        let pool = pool().await;
+        set_certificate(&pool, NOW + 5 * DAY).await;
+        sqlx::query("UPDATE pipeline_ios_signing_settings SET enabled = 1, mode = 'api'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO pipeline_ios_provisioning_profiles (id, pipeline_id, bundle_id, expires_at, created_at, updated_at) \
+             VALUES ('pp1', 'pl1', 'com.shop', ?1, 0, 0)",
+        )
+        .bind(NOW + 6 * DAY)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let sent = remind(&pool, NOW).await;
+        let keys: Vec<&str> = sent.iter().map(|(expiry, _)| expiry.key.as_str()).collect();
+        assert_eq!(keys, ["pipeline-certificate:pl1", "pipeline-profile:pp1"]);
+        assert_eq!(pipeline_files(&pool, "pl1").await.unwrap().len(), 2);
     }
 
     #[tokio::test]
     async fn long_expired_files_send_nothing() {
         let pool = pool().await;
         set_certificate(&pool, NOW - 30 * DAY).await;
-        assert!(due_reminders(&pool, NOW).await.unwrap().is_empty());
+        sign_builds(&pool).await;
+        assert!(remind(&pool, NOW).await.is_empty());
     }
 }

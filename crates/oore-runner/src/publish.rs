@@ -126,8 +126,7 @@ fn release_notes(
                 let Some(language) = path.file_stem().and_then(|stem| stem.to_str()) else {
                     continue;
                 };
-                let text = fs::read_to_string(&path)
-                    .with_context(|| format!("failed to read {}", path.display()))?;
+                let text = read_workspace_text(workspace, &path)?;
                 if !text.trim().is_empty() {
                     notes.push(LocalizedText {
                         language: language.to_string(),
@@ -144,9 +143,22 @@ fn release_notes(
     }
 }
 
+/// Reads a text file of the repository. A link that leaves `workspace` is
+/// refused: the store text is public, and the file may be the runner's own.
+pub(crate) fn read_workspace_text(workspace: &Path, file: &Path) -> anyhow::Result<String> {
+    let resolved = file
+        .canonicalize()
+        .with_context(|| format!("failed to read {}", file.display()))?;
+    if !resolved.starts_with(workspace.canonicalize()?) {
+        bail!("{} resolves outside the repository", file.display());
+    }
+    fs::read_to_string(&resolved).with_context(|| format!("failed to read {}", file.display()))
+}
+
 /// Reads one listing file, `None` when it is missing or empty; fails when
 /// it is longer than the store takes, so a listing is never cut short.
 pub(crate) fn read_listing_field(
+    workspace: &Path,
     dir: &Path,
     file: &str,
     max_chars: Option<usize>,
@@ -156,8 +168,7 @@ pub(crate) fn read_listing_field(
     if !path.is_file() {
         return Ok(None);
     }
-    let text =
-        fs::read_to_string(&path).with_context(|| format!("failed to read {}", path.display()))?;
+    let text = read_workspace_text(workspace, &path)?;
     let text = text.trim();
     if text.is_empty() {
         return Ok(None);
@@ -197,7 +208,7 @@ pub(crate) fn read_play_listing_dir(
         let Some(language) = path.file_name().and_then(|name| name.to_str()) else {
             continue;
         };
-        let field = |name, max| read_listing_field(&path, name, max, "Google Play");
+        let field = |name, max| read_listing_field(workspace, &path, name, max, "Google Play");
         let listing = Listing {
             language: language.to_string(),
             title: field("title.txt", Some(MAX_TITLE_CHARS))?,
@@ -444,7 +455,7 @@ pub(crate) async fn publish_to_google_play(
         (ReleaseStatus::Draft, _) => format!("[oore-publish] Created a draft release on {track}"),
         (_, Some(fraction)) => format!(
             "[oore-publish] Rolling out to {}% of {track} users",
-            fraction * 100.0
+            oore_contract::pipeline_config::play_rollout_percent(fraction)
         ),
         _ => format!("[oore-publish] Released to 100% of {track} users"),
     });
@@ -787,6 +798,18 @@ mod tests {
         touch(&root, "metadata/en-US/title.txt", &"a".repeat(31));
         assert!(read_play_listing_dir(&root, "metadata").is_err());
         assert!(read_play_listing_dir(&root, "../outside").is_err());
+
+        // A link that leaves the repository is not read either.
+        let outside = workspace("listing-outside").join("secret");
+        fs::write(&outside, "secret").unwrap();
+        let title = root.join("linked/en-US/title.txt");
+        fs::create_dir_all(title.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&outside, &title).unwrap();
+        let error = read_play_listing_dir(&root, "linked").unwrap_err();
+        assert!(
+            error.to_string().contains("outside the repository"),
+            "{error}"
+        );
         fs::remove_dir_all(&root).ok();
     }
 

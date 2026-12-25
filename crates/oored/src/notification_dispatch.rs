@@ -118,7 +118,17 @@ async fn notification_http_client(url: &url::Url) -> anyhow::Result<reqwest::Cli
         .timeout(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none());
 
-    if matches!(url.host(), Some(url::Host::Domain(_))) {
+    let literal: Option<std::net::IpAddr> = match url.host() {
+        Some(url::Host::Ipv4(ip)) => Some(ip.into()),
+        Some(url::Host::Ipv6(ip)) => Some(ip.into()),
+        Some(url::Host::Domain(_)) | None => None,
+    };
+    if let Some(ip) = literal {
+        // This machine is allowed by address as it is by the name localhost.
+        if !ip.is_loopback() && !is_public_notification_ip(ip) {
+            anyhow::bail!("notification destination is outside the allowed network policy");
+        }
+    } else {
         let addresses: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
             .await
             .map_err(|_| anyhow::anyhow!("notification destination resolution failed"))?
@@ -183,6 +193,10 @@ struct Notification {
     /// Slack channel's member mappings.
     #[serde(default)]
     actor_login: Option<String>,
+    /// The email recipients still to reach, after a try that reached only
+    /// some of the channel's. Empty means all of them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    email_recipients: Vec<String>,
     /// Generic JSON payload sent to webhook channels.
     payload: serde_json::Value,
 }
@@ -271,6 +285,7 @@ pub fn start_notification_dispatcher(
                         release_id: None,
                         actor_email: None,
                         actor_login: None,
+                        email_recipients: Vec::new(),
                         payload: runner_notification_payload(&event),
                     };
                     match enqueue(&runner_pool, &notification).await {
@@ -302,14 +317,25 @@ pub fn start_notification_dispatcher(
         }
     });
 
-    // Release event dispatcher
+    // Release event dispatcher. One release's events often come back to back,
+    // and each edits the same Slack message, so they are sent in order.
+    let (release_sends, mut release_queue) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn({
+        let (pool, encryption_key) = (pool.clone(), encryption_key);
+        async move {
+            while let Some(deliveries) = release_queue.recv().await {
+                deliver(pool.clone(), encryption_key.clone(), deliveries).await;
+            }
+        }
+    });
     let mut release_rx = scheduler.subscribe_release_events();
     tokio::spawn(async move {
         loop {
             match release_rx.recv().await {
                 Ok(event) => match dispatch_release_event(&pool, &event).await {
                     Ok(deliveries) => {
-                        tokio::spawn(deliver(pool.clone(), encryption_key.clone(), deliveries));
+                        // The queue ends only with this task.
+                        let _ = release_sends.send(deliveries);
                     }
                     Err(e) => error!(
                         error = %e,
@@ -468,6 +494,7 @@ pub async fn dispatch_approval_requested(
         release_id: None,
         actor_email: None,
         actor_login: None,
+        email_recipients: Vec::new(),
         payload: approval_notification_payload(approval),
     };
     let deliveries = enqueue(pool, &notification).await?;
@@ -602,6 +629,11 @@ pub(crate) async fn notify_signing_expiry(
 ) -> anyhow::Result<Vec<String>> {
     let mut deliveries = Vec::new();
     for (expiry, band) in crate::signing_expiry::due_reminders(pool, now).await? {
+        // Marked and queued together, so a failure in between loses nothing.
+        let mut tx = pool.begin().await?;
+        if !crate::signing_expiry::mark_reminded(&mut tx, &expiry, band, now).await? {
+            continue;
+        }
         let notification = Notification {
             event_type: SIGNING_EXPIRING_EVENT.to_string(),
             category: SIGNING_CATEGORY.to_string(),
@@ -611,9 +643,12 @@ pub(crate) async fn notify_signing_expiry(
             release_id: None,
             actor_email: None,
             actor_login: None,
+            email_recipients: Vec::new(),
             payload: signing_notification_payload(&expiry, band, now),
         };
-        deliveries.extend(enqueue(pool, &notification).await?);
+        let queued = enqueue_on(&mut tx, &notification).await?;
+        tx.commit().await?;
+        deliveries.extend(queued);
     }
     Ok(deliveries)
 }
@@ -720,18 +755,23 @@ fn signing_email_html(payload: &serde_json::Value, link: Option<&str>) -> (Strin
     (subject, html)
 }
 
+/// Finished builds whose result was not notified yet, longest waiting first.
+///
+/// The unary `+` keeps SQLite from using a status index: nearly every build is
+/// terminal, so that would read the whole history on every scan instead of
+/// `idx_builds_notification_due`.
+const DUE_BUILDS_SQL: &str = "SELECT id, status, notified_status, COALESCE(finished_at, updated_at) AS finished_at \
+     FROM builds WHERE notified_status IS NOT status \
+       AND +status IN ('succeeded', 'failed', 'canceled', 'timed_out', 'expired') \
+     ORDER BY updated_at LIMIT ?1";
+
 /// Record notifications for builds that finished since the last scan.
 /// Returns the deliveries to send.
 pub(crate) async fn notify_due_builds(pool: &SqlitePool) -> anyhow::Result<Vec<String>> {
-    let rows = sqlx::query(
-        "SELECT id, status, notified_status, COALESCE(finished_at, updated_at) AS finished_at \
-         FROM builds WHERE notified_status IS NOT status \
-           AND status IN ('succeeded', 'failed', 'canceled', 'timed_out', 'expired') \
-         ORDER BY updated_at LIMIT ?1",
-    )
-    .bind(BUILD_SCAN_BATCH_SIZE)
-    .fetch_all(pool)
-    .await?;
+    let rows = sqlx::query(DUE_BUILDS_SQL)
+        .bind(BUILD_SCAN_BATCH_SIZE)
+        .fetch_all(pool)
+        .await?;
 
     let mut deliveries = Vec::new();
     for row in rows {
@@ -811,6 +851,7 @@ async fn build_notification(
         release_id: None,
         actor_email,
         actor_login,
+        email_recipients: Vec::new(),
         payload: build_notification_payload(&build_row, event),
     }))
 }
@@ -854,6 +895,7 @@ async fn dispatch_release_event(
         release_id: Some(event.release_id.clone()),
         actor_email: event.actor.clone().filter(|actor| actor.contains('@')),
         actor_login: None,
+        email_recipients: Vec::new(),
         payload: release_notification_payload(event, event_type, project_name.as_deref()),
     };
     {
@@ -988,6 +1030,7 @@ async fn attempt_delivery(
         .as_deref()
         .map(serde_json::from_str::<Notification>)
         .transpose();
+    let mut unreached = None;
     let (result, retry) = match (channel, notification) {
         (None, _) => (Err(anyhow::anyhow!("channel was disabled")), false),
         (_, Ok(None)) => (Err(anyhow::anyhow!("notification was not recorded")), false),
@@ -995,7 +1038,7 @@ async fn attempt_delivery(
             Err(anyhow::anyhow!("notification is unreadable: {e}")),
             false,
         ),
-        (Some(channel), Ok(Some(notification))) => {
+        (Some(channel), Ok(Some(mut notification))) => {
             let public_url = load_effective_external_access_network_settings(pool)
                 .await
                 .ok()
@@ -1009,6 +1052,14 @@ async fn attempt_delivery(
                 link.as_deref(),
             )
             .await;
+            if let Err(error) = &result
+                && let Some(failure) = error.downcast_ref::<EmailFailure>()
+            {
+                notification
+                    .email_recipients
+                    .clone_from(&failure.recipients);
+                unreached = Some(serde_json::to_string(&notification)?);
+            }
             (result, attempt < MAX_DELIVERY_ATTEMPTS)
         }
     };
@@ -1033,12 +1084,14 @@ async fn attempt_delivery(
             sqlx::query(
                 "UPDATE notification_deliveries \
                  SET status = CASE WHEN ?1 IS NULL THEN 'failed' ELSE 'pending' END, \
-                     next_attempt_at = ?1, last_error = ?2 \
+                     next_attempt_at = ?1, last_error = ?2, \
+                     notification_json = COALESCE(?4, notification_json) \
                  WHERE id = ?3",
             )
             .bind(next_attempt_at)
             .bind(&error_msg)
             .bind(delivery_id)
+            .bind(unreached)
             .execute(pool)
             .await?;
             warn!(
@@ -1073,6 +1126,7 @@ async fn send(
                 channel_row,
                 encryption_key,
                 &channel_id,
+                &notification.email_recipients,
                 || match notification.category.as_str() {
                     "runner" => runner_email_html(payload),
                     "release" => release_email_html(payload),
@@ -1213,7 +1267,7 @@ fn runner_mattermost_payload(payload: &serde_json::Value) -> serde_json::Value {
 }
 
 fn runner_summary(payload: &serde_json::Value, bold: &str) -> String {
-    let runner_name = payload["runner"]["name"].as_str().unwrap_or("Unknown");
+    let runner_name = slack_escape(payload["runner"]["name"].as_str().unwrap_or("Unknown"));
     let from_status = payload["runner"]["from_status"]
         .as_str()
         .unwrap_or("unknown");
@@ -1883,15 +1937,7 @@ async fn slack_release_thread(
         None => None,
     };
     let ts = match ts {
-        Some(ts) => {
-            slack_api(
-                post.token,
-                "chat.postMessage",
-                &with_channel(thread_reply, serde_json::json!({ "thread_ts": ts })),
-            )
-            .await?;
-            ts
-        }
+        Some(ts) => ts,
         None => {
             let response = slack_api(
                 post.token,
@@ -1899,19 +1945,14 @@ async fn slack_release_thread(
                 &with_channel(message, serde_json::json!({})),
             )
             .await?;
-            let ts = response["ts"]
+            response["ts"]
                 .as_str()
                 .ok_or_else(|| anyhow::anyhow!("Slack returned no message timestamp"))?
-                .to_string();
-            slack_api(
-                post.token,
-                "chat.postMessage",
-                &with_channel(thread_reply, serde_json::json!({ "thread_ts": ts })),
-            )
-            .await?;
-            ts
+                .to_string()
         }
     };
+    // Saved before the reply: when that fails, the retry must find this
+    // message instead of posting another.
     let now = now_unix();
     sqlx::query(
         "INSERT INTO slack_release_messages \
@@ -1927,6 +1968,12 @@ async fn slack_release_thread(
     .bind(&ts)
     .bind(now)
     .execute(pool)
+    .await?;
+    slack_api(
+        post.token,
+        "chat.postMessage",
+        &with_channel(thread_reply, serde_json::json!({ "thread_ts": ts })),
+    )
     .await?;
     Ok(())
 }
@@ -2079,6 +2126,7 @@ async fn dispatch_email<F>(
     channel_row: &sqlx::sqlite::SqliteRow,
     encryption_key: &[u8],
     channel_id: &str,
+    recipients: &[String],
     build_html: F,
 ) -> anyhow::Result<()>
 where
@@ -2099,7 +2147,10 @@ where
         }
     };
 
-    let smtp_config: SmtpConfig = serde_json::from_str(&config_json)?;
+    let mut smtp_config: SmtpConfig = serde_json::from_str(&config_json)?;
+    if !recipients.is_empty() {
+        smtp_config.recipients = recipients.to_vec();
+    }
     let (subject, html_body) = build_html();
     send_email_notification(&smtp_config, &subject, &html_body).await
 }
@@ -2212,44 +2263,93 @@ async fn send_email_notification(
         .parse()
         .map_err(|e| anyhow::anyhow!("invalid from address '{}': {e}", config.from_address))?;
 
-    let creds = Credentials::new(config.username.clone(), config.password.clone());
-
-    let transport = match config.tls_mode {
-        SmtpTlsMode::Tls => AsyncSmtpTransport::<Tokio1Executor>::relay(&config.host)?
-            .port(config.port)
-            .credentials(creds)
-            .build(),
+    let mut builder = match config.tls_mode {
+        SmtpTlsMode::Tls => AsyncSmtpTransport::<Tokio1Executor>::relay(&config.host)?,
         SmtpTlsMode::StartTls => {
             AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&config.host)?
-                .port(config.port)
-                .credentials(creds)
-                .build()
         }
-        SmtpTlsMode::None => AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&config.host)
-            .port(config.port)
-            .credentials(creds)
-            .build(),
-    };
+        SmtpTlsMode::None => AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&config.host),
+    }
+    .port(config.port);
+    // With credentials, sending fails on a server that offers no sign-in.
+    if !config.username.is_empty() {
+        builder = builder.credentials(Credentials::new(
+            config.username.clone(),
+            config.password.clone(),
+        ));
+    }
+    let transport = builder.build();
 
-    for recipient in &config.recipients {
+    let build = |recipient: &str| -> anyhow::Result<Message> {
         let to: Mailbox = recipient
             .parse()
             .map_err(|e| anyhow::anyhow!("invalid recipient '{recipient}': {e}"))?;
 
-        let email = Message::builder()
+        Ok(Message::builder()
             .from(from.clone())
             .to(to)
             .subject(subject)
             .header(ContentType::TEXT_HTML)
-            .body(html_body.to_string())?;
-
-        tokio::time::timeout(Duration::from_secs(30), transport.send(email))
-            .await
-            .map_err(|_| anyhow::anyhow!("SMTP send timed out after 30s"))??;
+            .body(html_body.to_string())?)
+    };
+    let mut recipients = Vec::new();
+    let mut first_error = None;
+    for (index, recipient) in config.recipients.iter().enumerate() {
+        let (error, server_answered) = match build(recipient) {
+            Err(error) => (error, true),
+            Ok(email) => {
+                match tokio::time::timeout(SMTP_SEND_TIMEOUT, transport.send(email)).await {
+                    Ok(Ok(_)) => continue,
+                    // The message already names its cause.
+                    Ok(Err(error)) => (
+                        anyhow::anyhow!("{error}"),
+                        error.is_permanent() || error.is_transient(),
+                    ),
+                    Err(_) => (anyhow::anyhow!("SMTP send timed out"), false),
+                }
+            }
+        };
+        first_error.get_or_insert(error);
+        if !server_answered {
+            // A server that does not answer would hold every further recipient
+            // for the full timeout, past the lease on this delivery.
+            recipients.extend_from_slice(&config.recipients[index..]);
+            break;
+        }
+        recipients.push(recipient.clone());
     }
-
-    Ok(())
+    match first_error {
+        Some(error) => Err(EmailFailure {
+            recipients,
+            message: format!("{error:#}"),
+        }
+        .into()),
+        None => Ok(()),
+    }
 }
+
+const SMTP_SEND_TIMEOUT: Duration = if cfg!(test) {
+    Duration::from_millis(500)
+} else {
+    Duration::from_secs(30)
+};
+
+/// An email that did not reach every recipient.
+#[derive(Debug)]
+struct EmailFailure {
+    /// The ones it did not reach.
+    recipients: Vec<String>,
+    /// The first problem.
+    message: String,
+}
+
+impl std::fmt::Display for EmailFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for EmailFailure {}
 
 /// Send one email with an SMTP configuration; personal email uses this.
 pub(crate) async fn send_email(
@@ -2508,6 +2608,7 @@ mod tests {
             release_id: release_id.map(String::from),
             actor_email: None,
             actor_login: None,
+            email_recipients: Vec::new(),
             payload: serde_json::Value::Null,
         }
     }
@@ -2517,6 +2618,12 @@ mod tests {
             identity: identity.to_string(),
             member_id: member_id.to_string(),
         }
+    }
+
+    #[test]
+    fn a_runner_name_cannot_mention_anyone() {
+        let payload = serde_json::json!({ "runner": { "name": "<!channel>" } });
+        assert!(runner_summary(&payload, "*").contains("*&lt;!channel&gt;*"));
     }
 
     #[test]
@@ -2697,7 +2804,7 @@ mod tests {
                 "holder": "Release",
                 "band": "week",
                 "when": "expires in 6 days",
-                "path": "/projects/p1/pipelines/pl1/edit?signing=ios",
+                "path": "/apps/p1/pipelines/pl1",
             },
         });
         let mut notification = notification(None, None);
@@ -2706,7 +2813,7 @@ mod tests {
         let link = notification_link(Some("https://oore.example.com/"), &notification);
         assert_eq!(
             link.as_deref(),
-            Some("https://oore.example.com/projects/p1/pipelines/pl1/edit?signing=ios")
+            Some("https://oore.example.com/apps/p1/pipelines/pl1")
         );
 
         let slack = slack_message(SIGNING_CATEGORY, &payload, link.as_deref(), None);
@@ -2723,7 +2830,7 @@ mod tests {
             "Shop <iOS>: distribution certificate expires in 6 days (Release)"
         );
         assert!(html.contains("Shop &lt;iOS&gt;"));
-        assert!(html.contains("edit?signing=ios"));
+        assert!(html.contains("/apps/p1/pipelines/pl1"));
 
         let mattermost = signing_mattermost_payload(&payload, link.as_deref());
         assert!(
@@ -3108,6 +3215,135 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
+    /// A mail server that refuses `refused` and returns who got each email.
+    async fn mail_server(refused: &'static str) -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let reached = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = reached.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let log = log.clone();
+                tokio::spawn(async move {
+                    let (read, mut write) = stream.into_split();
+                    let mut lines = tokio::io::BufReader::new(read).lines();
+                    write.write_all(b"220 test\r\n").await.unwrap();
+                    let (mut body, mut to) = (false, String::new());
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let answer = if body {
+                            if line != "." {
+                                continue;
+                            }
+                            body = false;
+                            log.lock().unwrap().push(std::mem::take(&mut to));
+                            "250 ok"
+                        } else if line.starts_with("EHLO") {
+                            "250-test\r\n250 AUTH PLAIN"
+                        } else if line.starts_with("AUTH") {
+                            "235 ok"
+                        } else if line.starts_with("RCPT") && line.contains(refused) {
+                            "550 no such user"
+                        } else if let Some(address) = line.strip_prefix("RCPT TO:") {
+                            to = address.trim_matches(['<', '>']).to_string();
+                            "250 ok"
+                        } else if line == "DATA" {
+                            body = true;
+                            "354 go"
+                        } else {
+                            "250 ok"
+                        };
+                        if write
+                            .write_all(format!("{answer}\r\n").as_bytes())
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (port, reached)
+    }
+
+    #[tokio::test]
+    async fn a_retried_email_goes_only_to_the_recipients_it_missed() {
+        let (port, reached) = mail_server("gone@").await;
+        let key = vec![7u8; 32];
+        let pool = channel_pool(&[("mail", String::new())], &key).await;
+        let config = serde_json::json!({
+            "host": "127.0.0.1", "port": port, "username": "u", "password": "p",
+            "from_address": "ci@acme.test", "tls_mode": "none",
+            "recipients": ["a@acme.test", "gone@acme.test", "b@acme.test"],
+        });
+        sqlx::query(
+            "UPDATE notification_channels SET channel_type = 'email', encrypted_config = ?1",
+        )
+        .bind(crypto::encrypt(&config.to_string(), &key).unwrap())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let ids = enqueue(&pool, &notification(None, None)).await.unwrap();
+        for _ in 0..2 {
+            deliver(pool.clone(), key.clone().into(), ids.clone()).await;
+            sqlx::query("UPDATE notification_deliveries SET next_attempt_at = 0")
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+
+        assert_eq!(*reached.lock().unwrap(), ["a@acme.test", "b@acme.test"]);
+        let left = deliveries(&pool).await;
+        assert_eq!((left[0].2.as_str(), left[0].3), ("pending", 2));
+    }
+
+    #[tokio::test]
+    async fn a_mail_server_that_hangs_is_tried_once() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = connections.clone();
+        tokio::spawn(async move {
+            let mut open = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                open.push(socket);
+            }
+        });
+        let config: SmtpConfig = serde_json::from_value(serde_json::json!({
+            "host": "127.0.0.1", "port": port, "username": "", "password": "",
+            "from_address": "ci@acme.test", "tls_mode": "none",
+            "recipients": ["a@acme.test", "b@acme.test", "c@acme.test"],
+        }))
+        .unwrap();
+        let error = send_email_notification(&config, "Hi", "Hi")
+            .await
+            .unwrap_err();
+        let failure = error.downcast_ref::<EmailFailure>().unwrap();
+        assert_eq!(failure.recipients, config.recipients);
+        assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn an_address_follows_the_same_rule_as_a_name() {
+        let allowed = async |url: &str| {
+            notification_http_client(&url.parse().unwrap())
+                .await
+                .is_ok()
+        };
+        assert!(allowed("http://127.0.0.1:1/hook").await);
+        assert!(allowed("https://1.1.1.1/hook").await);
+        for url in [
+            "http://10.0.0.8/",
+            "http://[fd00::1]/",
+            "http://169.254.1.1/",
+        ] {
+            assert!(!allowed(url).await, "{url}");
+        }
+    }
+
     #[tokio::test]
     async fn a_slow_channel_does_not_hold_up_another() {
         let (release, released) = tokio::sync::watch::channel(false);
@@ -3229,5 +3465,90 @@ mod tests {
                 None
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn the_build_scan_reads_only_builds_that_are_due() {
+        let pool = channel_pool(&[], &[7u8; 32]).await;
+        let plan: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN QUERY PLAN {DUE_BUILDS_SQL}"
+        )))
+        .bind(BUILD_SCAN_BATCH_SIZE)
+        .fetch_all(&pool)
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.get("detail"))
+        .collect();
+        assert_eq!(
+            plan,
+            ["SCAN builds USING INDEX idx_builds_notification_due"],
+            "a sort or another index reads every finished build"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_backlog_of_finished_builds_is_notified_oldest_first_in_batches() {
+        let key = vec![7u8; 32];
+        let pool = channel_pool(&[("hook", "http://127.0.0.1:1/hook".to_string())], &key).await;
+        let statuses = ["succeeded", "failed", "canceled", "timed_out", "expired"];
+        let backlog = BUILD_SCAN_BATCH_SIZE + 5;
+        // Later build numbers waited longer. Every fifth build has no
+        // finished_at and still counts as finished.
+        for number in 1..=backlog {
+            sqlx::query(
+                "INSERT INTO builds (id, project_id, pipeline_id, build_number, status, trigger_type, \
+                     config_snapshot, queued_at, finished_at, created_at, updated_at, notified_status) \
+                 VALUES ('due' || ?1, 'p1', 'pl1', ?1, ?2, 'manual', '{}', 0, ?3, 0, ?4, ?5)",
+            )
+            .bind(number)
+            .bind(statuses[number as usize % statuses.len()])
+            .bind((number % 5 != 0).then_some(1000 - number))
+            .bind(1000 - number)
+            .bind((number % 2 == 0).then_some("running"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        // Older than the whole backlog, but not due: in flight or already told.
+        for (id, number, status, notified) in [
+            ("queued", 901, "queued", None),
+            ("running", 902, "running", Some("queued")),
+            ("told", 903, "failed", Some("failed")),
+        ] {
+            sqlx::query(
+                "INSERT INTO builds (id, project_id, pipeline_id, build_number, status, trigger_type, \
+                     config_snapshot, queued_at, created_at, updated_at, notified_status) \
+                 VALUES (?1, 'p1', 'pl1', ?2, ?3, 'manual', '{}', 0, 0, 1, ?4)",
+            )
+            .bind(id)
+            .bind(number)
+            .bind(status)
+            .bind(notified)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        let mut told = Vec::new();
+        for expected in [BUILD_SCAN_BATCH_SIZE, 5, 0] {
+            let deliveries = notify_due_builds(&pool).await.unwrap();
+            assert_eq!(deliveries.len() as i64, expected);
+            for id in deliveries {
+                let build: String = sqlx::query_scalar(
+                    "SELECT build_id FROM notification_deliveries WHERE id = ?1",
+                )
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                told.push(build);
+            }
+        }
+        let oldest_first: Vec<String> = (1..=backlog)
+            .rev()
+            .map(|number| format!("due{number}"))
+            .collect();
+        assert_eq!(told, oldest_first);
     }
 }

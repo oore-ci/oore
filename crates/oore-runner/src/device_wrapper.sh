@@ -27,6 +27,8 @@ wait_exit() {
 }
 
 cleanup() {
+  [ -n "$sdk_lock_held" ] && rmdir "$sdk_lock_held" 2>/dev/null
+  sdk_lock_held=
   [ -f "$state" ] || return 0
   case "$(state_value platform)" in
     ios)
@@ -164,13 +166,17 @@ android_up() {
     sdk_lock="${TMPDIR:-/tmp}/oore-sdkmanager.lock"
     tries=0
     until mkdir "$sdk_lock" 2>/dev/null; do
+      # A killed build cannot remove its lock; no download takes two hours.
+      [ -n "$(find "$sdk_lock" -maxdepth 0 -mmin +120 2>/dev/null)" ] && rmdir "$sdk_lock" 2>/dev/null
       [ "$tries" -ge 1800 ] && fail "another build has held the sdkmanager lock $sdk_lock for 30 minutes"
       sleep 1
       tries=$((tries + 1))
     done
+    sdk_lock_held=$sdk_lock
     "$sdkmanager" --install "$image" </dev/null
     installed=$?
     rmdir "$sdk_lock"
+    sdk_lock_held=
     [ "$installed" -eq 0 ] || fail "could not install $image; if sdkmanager asked for a license, run sdkmanager --licenses on the runner once"
   fi
   avd="oore_$(printf '%s' "$stem" | tr -c 'A-Za-z0-9_' '_')_$$"

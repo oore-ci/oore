@@ -125,7 +125,11 @@ pub(crate) fn row_to_build(row: &sqlx::sqlite::SqliteRow) -> Build {
 }
 
 fn row_to_redacted_build(row: &sqlx::sqlite::SqliteRow) -> Build {
-    let mut build = row_to_build(row);
+    redact_env_values(row_to_build(row))
+}
+
+/// Hide the environment values set on the pipeline, for API answers.
+fn redact_env_values(mut build: Build) -> Build {
     if let Some(entries) = build
         .config_snapshot
         .pointer_mut("/ui_execution_config/env")
@@ -442,9 +446,7 @@ struct PipelineBuildConfig {
 
 impl PipelineBuildConfig {
     fn from_row(row: &sqlx::sqlite::SqliteRow) -> Self {
-        let execution_config_json: String = row
-            .try_get("execution_config")
-            .unwrap_or_else(|_| "{}".to_string());
+        let execution_config_json: String = row.get("execution_config");
         let concurrency_json: String = row.get("concurrency");
         let (timeout_minutes, approval_policy) = pipeline_gates(row);
         Self {
@@ -459,7 +461,6 @@ impl PipelineBuildConfig {
 }
 
 /// Create a config snapshot capturing pipeline config at build creation time.
-#[allow(clippy::too_many_arguments)]
 fn create_config_snapshot(
     pipeline_config_path: &str,
     ui_execution_config: &PipelineExecutionConfig,
@@ -555,17 +556,12 @@ fn parse_execution_config(raw: &str) -> PipelineExecutionConfig {
 
 /// Timeout and approval policy from a `pipelines` row.
 fn pipeline_gates(row: &sqlx::sqlite::SqliteRow) -> (u32, ApprovalPolicy) {
-    let timeout_minutes = row
-        .try_get::<i64, _>("timeout_minutes")
+    let timeout_minutes = u32::try_from(row.get::<i64, _>("timeout_minutes"))
         .ok()
-        .and_then(|minutes| u32::try_from(minutes).ok())
         .filter(|minutes| *minutes > 0)
         .unwrap_or(DEFAULT_BUILD_TIMEOUT_MINUTES);
-    let approval = row
-        .try_get::<String, _>("approval_policy")
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default();
+    let approval =
+        serde_json::from_str(&row.get::<String, _>("approval_policy")).unwrap_or_default();
     (timeout_minutes, approval)
 }
 
@@ -704,13 +700,14 @@ async fn resolve_repository_clone_url(
     Ok(trim_opt(repo_url))
 }
 
+/// A build as API answers show it, without environment values.
 async fn load_build_row(pool: &sqlx::SqlitePool, build_id: &str) -> Result<Build, ApiFailure> {
     let row = sqlx::query("SELECT * FROM builds WHERE id = ?1")
         .bind(build_id)
         .fetch_one(pool)
         .await
         .map_err(map_store_error("Failed to reload build"))?;
-    Ok(row_to_build(&row))
+    Ok(row_to_redacted_build(&row))
 }
 
 async fn fetch_build_project_id(
@@ -987,8 +984,9 @@ fn build_search_condition(query: &str, bind_values: &mut Vec<String>) -> String 
     format!("({})", clauses.join(" OR "))
 }
 
-/// Trigger kinds `GET /v1/builds?trigger=` accepts. `manual`, `api` and
-/// `schedule` are trigger types; the rest are webhook events.
+/// Trigger kinds `GET /v1/builds?trigger=` accepts. `manual` is a person,
+/// `api` a person's or service account's API token; the rest after `schedule`
+/// are webhook events.
 const TRIGGER_TYPE_FILTERS: &[&str] = &["manual", "api", "schedule"];
 const TRIGGER_EVENT_FILTERS: &[&str] = &["push", "pull_request", "tag_push"];
 
@@ -1156,9 +1154,27 @@ fn build_list_conditions(
             .partition(|value| TRIGGER_TYPE_FILTERS.contains(value));
         let mut clauses = Vec::new();
         if !types.is_empty() {
+            // Builds started with an API token are stored as `manual`, with the
+            // token beside them.
+            let by_token = types.contains(&"api");
+            let by_person = types.contains(&"manual");
+            let mut stored = types.clone();
+            stored.retain(|kind| *kind != "api");
+            if by_token && !by_person {
+                stored.push("manual");
+            }
+            let one_kind = match (by_person, by_token) {
+                (true, false) => {
+                    " AND (builds.trigger_type != 'manual' OR builds.trigger_token_id IS NULL)"
+                }
+                (false, true) => {
+                    " AND (builds.trigger_type != 'manual' OR builds.trigger_token_id IS NOT NULL)"
+                }
+                _ => "",
+            };
             clauses.push(format!(
-                "builds.trigger_type IN ({})",
-                placeholders(&types, &mut bind_values)
+                "(builds.trigger_type IN ({}){one_kind})",
+                placeholders(&stored, &mut bind_values)
             ));
         }
         if !events.is_empty() {
@@ -1567,9 +1583,17 @@ pub async fn create_build(
 
     let requested_branch = trim_opt(req.branch);
     let mut commit_sha = trim_opt(req.commit_sha);
+    if commit_sha.as_deref().is_some_and(|sha| {
+        !matches!(sha.len(), 40 | 64) || !sha.bytes().all(|b| b.is_ascii_hexdigit())
+    }) {
+        return Err(invalid_input("commit_sha must be a full commit hash"));
+    }
     let trigger_ref = trim_opt(req.trigger_ref);
     let changelog = trim_opt(req.changelog);
-    if changelog.as_ref().is_some_and(|value| value.len() > 4_000) {
+    if changelog
+        .as_ref()
+        .is_some_and(|value| value.chars().count() > 4_000)
+    {
         return Err(invalid_input("Changelog must be 4,000 characters or fewer"));
     }
     let rehearsal = req.rehearsal.unwrap_or(false);
@@ -1740,10 +1764,6 @@ pub async fn create_build(
     let mut build = load_build_row(&pool, &build_id).await?;
     build.runner_policy_block_reason =
         runner_policy_block_reason_for_project(&pool, &project_id).await?;
-    if build.trigger_token_id.is_none() {
-        build.trigger_token_id = auth.0.token_id().map(str::to_owned);
-        build.trigger_token_name = auth.0.token_name().map(str::to_owned);
-    }
 
     let details = serde_json::json!({
         "project_id": project_id,
@@ -1866,6 +1886,10 @@ async fn query_build_actors(
     let mut conditions = vec!["builds.trigger_actor IS NOT NULL".to_string()];
     let mut binds = Vec::new();
     push_viewer_scope(viewer, &mut conditions, &mut binds);
+    // An API token limited to chosen apps lists only their people.
+    if let Some(limit) = crate::session::current_project_limit_sql("builds.project_id") {
+        conditions.push(limit);
+    }
     push_eq_filter(
         "builds.project_id",
         trim_opt(params.project_id.clone()).as_deref(),
@@ -2054,9 +2078,11 @@ async fn wait_for_build_change(
             let Some(row) = load().await? else {
                 return Ok(());
             };
-            let status: String = row.get("status");
+            let now_status: String = row.get("status");
             let updated_at: i64 = row.get("updated_at");
-            if is_finished_status(&status) || updated_at > since {
+            // Times are whole seconds, so a second change in one second shows
+            // only in the status.
+            if now_status != status || updated_at > since {
                 return Ok(());
             }
         }
@@ -2218,6 +2244,11 @@ pub async fn cancel_build(
     )
     .await?;
 
+    let from_status: Option<String> = sqlx::query_scalar("SELECT status FROM builds WHERE id = ?1")
+        .bind(&build_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(map_store_error("Failed to fetch build"))?;
     let build = transition_build(
         pool,
         &build_id,
@@ -2229,7 +2260,7 @@ pub async fn cancel_build(
 
     let details = serde_json::json!({
         "canceled_by": auth.0.email,
-        "from_status": build.status,
+        "from_status": from_status,
     })
     .to_string();
     crate::store::audit_event(
@@ -2256,7 +2287,9 @@ pub async fn cancel_build(
 
     info!(build_id = %build_id, canceled_by = %auth.0.email, "build canceled");
 
-    Ok(Json(CancelBuildResponse { build }))
+    Ok(Json(CancelBuildResponse {
+        build: redact_env_values(build),
+    }))
 }
 
 const MAX_APPROVAL_REASON_LENGTH: usize = 1_000;
@@ -2415,7 +2448,7 @@ async fn decide_build_approval(
     let reason = trim_opt(body.and_then(|Json(body)| body.reason));
     if reason
         .as_ref()
-        .is_some_and(|reason| reason.len() > MAX_APPROVAL_REASON_LENGTH)
+        .is_some_and(|reason| reason.chars().count() > MAX_APPROVAL_REASON_LENGTH)
     {
         return Err(invalid_input(&format!(
             "Reason must be {MAX_APPROVAL_REASON_LENGTH} characters or fewer"
@@ -2653,10 +2686,9 @@ pub(crate) async fn queue_rerun(
     let (timeout_minutes, approval_policy) = pipeline_gates(&pipeline_row);
     // `approval_requested_at` outlives the approval state, which is cleared
     // when a pending build ends without a decision.
-    // A store upload retried on its own stays gated whenever its source
-    // was, since that gate may have come from the workflow rather than the
-    // pipeline (a rehearsal's release goes through here). An environment's
-    // approval rule follows the build into its rerun.
+    // The gate may have come from the workflow rather than the pipeline, so
+    // the pipeline's policy alone cannot lift it. An environment's approval
+    // rule follows the build into its rerun.
     let source_gated = source_row
         .get::<Option<i64>, _>("approval_requested_at")
         .is_some();
@@ -2665,7 +2697,7 @@ pub(crate) async fn queue_rerun(
             .get("environment_approval")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false)
-        || (source_gated && (approval_policy.required || retry_steps.is_some()));
+        || source_gated;
     if let Some(snapshot) = config_snapshot.as_object_mut() {
         snapshot.insert(
             "timeout_secs".to_string(),
@@ -2740,10 +2772,6 @@ pub(crate) async fn queue_rerun(
     let mut build = load_build_row(pool, &new_build_id).await?;
     build.runner_policy_block_reason =
         runner_policy_block_reason_for_project(pool, &project_id).await?;
-    if build.trigger_token_id.is_none() {
-        build.trigger_token_id = auth.0.token_id().map(str::to_owned);
-        build.trigger_token_name = auth.0.token_name().map(str::to_owned);
-    }
 
     let base_reason = match &retry_steps {
         Some(steps) => format!(
@@ -3258,9 +3286,9 @@ pub async fn create_scheduled_build(
         &pipeline.config_path,
         Some(&commit_sha),
     )
-    .await
+    .await?
     {
-        Ok(Some(crate::repository_workflows::PipelineFile::Parsed { config, .. })) => Some(config),
+        Some(crate::repository_workflows::PipelineFile::Parsed { config, .. }) => Some(config),
         _ => None,
     };
     let (config_snapshot, approval_required) = snapshot_for_unattended_build(
@@ -4065,6 +4093,20 @@ mod tests {
             assert_eq!(listed(&pool, &by(trigger), None).await, expected);
         }
 
+        // An API token started this one.
+        sqlx::query("UPDATE builds SET trigger_token_id = 't1' WHERE id = 'rerun'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        for (trigger, expected) in [
+            ("api", &["rerun"][..]),
+            ("manual", &["manual"]),
+            ("manual,api", &["manual", "rerun"]),
+            ("api,schedule", &["rerun", "nightly"]),
+        ] {
+            assert_eq!(listed(&pool, &by(trigger), None).await, expected);
+        }
+
         for (id, number, event) in [
             ("gl-push", 8, "Push Hook"),
             ("gl-mr", 9, "Merge Request Hook"),
@@ -4213,6 +4255,26 @@ mod tests {
         );
         assert_eq!(
             query_build_actors(&pool, &all, Some("u2")).await.unwrap(),
+            ["lead@example.com", "octocat", "hubot"]
+        );
+        // A token limited to one app lists only that app's people.
+        let grant = crate::session::TokenGrant {
+            id: "t1".to_string(),
+            name: "one app".to_string(),
+            abilities: Vec::new(),
+            project_ids: vec!["p1".to_string()],
+            approval_abilities: Vec::new(),
+            abilities_chosen: true,
+            mcp_only: false,
+        };
+        assert_eq!(
+            crate::session::scope_request(
+                Some(Arc::new(grant)),
+                Arc::default(),
+                query_build_actors(&pool, &all, None)
+            )
+            .await
+            .unwrap(),
             ["lead@example.com", "octocat", "hubot"]
         );
         let search = ListBuildActorsQuery {

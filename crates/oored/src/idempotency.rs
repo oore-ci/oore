@@ -2,7 +2,6 @@
 //! with the same key and body replays the first answer instead of starting
 //! a second build or rollout step.
 
-use crate::util::{bad_request, conflict, internal_err};
 use std::sync::Arc;
 
 use axum::body::{Body, to_bytes};
@@ -15,7 +14,7 @@ use sqlx::{Row, SqlitePool};
 use tracing::{error, warn};
 
 use crate::AppState;
-use crate::util::{api_err, extract_bearer, now_unix};
+use crate::util::{api_err, bad_request, conflict, extract_bearer, internal_err, now_unix};
 
 pub const IDEMPOTENCY_KEY: HeaderName = HeaderName::from_static("idempotency-key");
 pub const IDEMPOTENT_REPLAYED: HeaderName = HeaderName::from_static("idempotent-replayed");
@@ -94,7 +93,28 @@ pub async fn idempotent(
         }
     }
 
-    let response = next.run(Request::from_parts(parts, Body::from(body))).await;
+    // A caller that disconnects drops this future. The request keeps running
+    // on its own, so its key ends with an answer or is released.
+    let pool = pool.clone();
+    let task_scope = scope.clone();
+    let response = next.run(Request::from_parts(parts, Body::from(body)));
+    let finished = tokio::spawn(crate::session::keep_request_scope({
+        let pool = pool.clone();
+        async move { keep_answer(&pool, &task_scope, response.await).await }
+    }))
+    .await;
+    match finished {
+        Ok(response) => response,
+        Err(e) => {
+            error!(error = %e, "a request with an idempotency key did not finish");
+            release(&pool, &scope).await;
+            internal_err("internal_error", "The request did not finish").into_response()
+        }
+    }
+}
+
+/// Store `response` for its key, or release the key when a retry should run.
+async fn keep_answer(pool: &SqlitePool, scope: &str, response: Response) -> Response {
     let status = response.status();
     // A failure that may pass on a later try is not kept, so the retry runs.
     // A call held for a person's approval did not run. Its retry with the
@@ -103,12 +123,12 @@ pub async fn idempotent(
         || status == StatusCode::TOO_MANY_REQUESTS
         || crate::approval_requests::held_call(status).is_some()
     {
-        release(pool, &scope).await;
+        release(pool, scope).await;
         return response;
     }
     let (mut parts, body) = response.into_parts();
     let Ok(bytes) = to_bytes(body, MAX_BODY_BYTES).await else {
-        release(pool, &scope).await;
+        release(pool, scope).await;
         return internal_err(
             "internal_error",
             "The response was too large to keep for Idempotency-Key",
@@ -127,7 +147,7 @@ pub async fn idempotent(
     .bind(i64::from(status.as_u16()))
     .bind(&content_type)
     .bind(bytes.as_ref())
-    .bind(&scope)
+    .bind(scope)
     .execute(pool)
     .await
     {
@@ -227,6 +247,18 @@ async fn release(pool: &SqlitePool, scope: &str) {
     {
         warn!(error = %e, "failed to release an idempotency key");
     }
+}
+
+/// Releases the keys of requests a daemon that stopped before `started` left
+/// unfinished, so their retries run.
+pub async fn release_interrupted_keys(pool: &SqlitePool, started: i64) -> sqlx::Result<u64> {
+    Ok(
+        sqlx::query("DELETE FROM idempotency_keys WHERE status IS NULL AND created_at < ?1")
+            .bind(started)
+            .execute(pool)
+            .await?
+            .rows_affected(),
+    )
 }
 
 /// Removes keys past their 24 hours. Run from the background tasks.

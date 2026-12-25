@@ -119,30 +119,21 @@ async fn non_owners_cannot_turn_on_mcp() {
         .execute(&daemon.pool)
         .await
         .unwrap();
-    let client = reqwest::Client::new();
-    let url = format!("{}/v1/settings/preferences", daemon.base);
+    let path = "/v1/settings/preferences";
     let body = serde_json::json!({ "key_storage_mode": "file", "mcp_enabled": true });
-    let refused = client
-        .put(&url)
-        .bearer_auth(&daemon.member)
-        .json(&body)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(refused.status(), 403);
-    let error: Value = refused.json().await.unwrap();
+    let (status, error) = daemon
+        .inner
+        .request("PUT", Some(&daemon.member), path, Some(body.clone()))
+        .await;
+    assert_eq!(status, 403);
     assert_eq!(error["code"], "mcp_owner_required");
     assert_eq!(error["retryable"], false);
 
-    let accepted = client
-        .put(&url)
-        .bearer_auth(&daemon.owner)
-        .json(&body)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(accepted.status(), 200);
-    let preferences: Value = accepted.json().await.unwrap();
+    let (status, preferences) = daemon
+        .inner
+        .request("PUT", Some(&daemon.owner), path, Some(body))
+        .await;
+    assert_eq!(status, 200);
     assert_eq!(preferences["preferences"]["mcp_enabled"], true);
 }
 
@@ -527,4 +518,307 @@ async fn refreshing_one_apps_vitals_needs_access_to_it() {
     assert_eq!(answer["refresh"], nothing);
     let (_, read) = get(&daemon, Some(&daemon.member), "/v1/store-vitals").await;
     assert!(read.get("refresh").is_none());
+}
+
+/// A token of the owner's that reaches only app `p1`.
+async fn one_app_token(daemon: &Daemon) -> String {
+    let body = serde_json::json!({
+        "name": "one app", "role": "admin", "project_ids": ["p1"],
+        "abilities": ["read", "build", "manage"],
+    });
+    let (status, created) = daemon
+        .inner
+        .request("POST", Some(&daemon.owner), "/v1/api-tokens", Some(body))
+        .await;
+    assert_eq!(status, 200, "{created}");
+    created["token"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn an_api_token_can_follow_a_build_log() {
+    let daemon = daemon().await;
+    let token = one_app_token(&daemon).await;
+    let follow = |build: &'static str| {
+        reqwest::Client::new()
+            .get(format!("{}/v1/builds/{build}/logs/stream", daemon.base))
+            .bearer_auth(&token)
+            .send()
+    };
+    let stream = follow("b1").await.unwrap();
+    assert_eq!(stream.status(), 200);
+    assert!(stream.text().await.unwrap().contains("FAILURE"));
+
+    sqlx::query("UPDATE builds SET project_id = 'p2', pipeline_id = 'pl2' WHERE id = 'b2'")
+        .execute(&daemon.pool)
+        .await
+        .unwrap();
+    assert!(follow("b2").await.unwrap().status().is_client_error());
+}
+
+#[tokio::test]
+async fn a_retried_request_keeps_the_limits_of_its_token() {
+    let daemon = daemon().await;
+    let token = one_app_token(&daemon).await;
+    sqlx::query("UPDATE builds SET project_id = 'p2', pipeline_id = 'pl2' WHERE id = 'b1'")
+        .execute(&daemon.pool)
+        .await
+        .unwrap();
+    let refused = reqwest::Client::new()
+        .post(format!("{}/v1/builds/b1/rerun", daemon.base))
+        .bearer_auth(&token)
+        .header("idempotency-key", "limits-1")
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        matches!(refused.status().as_u16(), 403 | 404),
+        "{}",
+        refused.status()
+    );
+}
+
+#[tokio::test]
+async fn interrupted_requests_release_their_key_at_the_next_start() {
+    let pool = crate::store::test_db::pool().await;
+    sqlx::query(
+        "INSERT INTO idempotency_keys (scope_hash, body_hash, status, created_at) \
+         VALUES ('interrupted', 'h', NULL, 10), ('answered', 'h', 201, 10), ('new', 'h', NULL, 20)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    crate::idempotency::release_interrupted_keys(&pool, 20)
+        .await
+        .unwrap();
+    let left: Vec<String> =
+        sqlx::query_scalar("SELECT scope_hash FROM idempotency_keys ORDER BY scope_hash")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(left, ["answered", "new"]);
+}
+
+#[tokio::test]
+async fn a_token_limited_to_apps_cannot_create_one() {
+    let daemon = daemon().await;
+    let token = one_app_token(&daemon).await;
+    let body = serde_json::json!({ "name": "New", "repository_id": "r1" });
+    let (status, error) = daemon
+        .inner
+        .request("POST", Some(&token), "/v1/projects", Some(body))
+        .await;
+    assert_eq!(
+        (status, &error["code"]),
+        (403, &"token_limited_to_apps".into())
+    );
+}
+
+#[tokio::test]
+async fn an_admin_added_later_sees_and_reads_open_problems() {
+    let daemon = daemon().await;
+    sqlx::query(
+        "INSERT INTO operator_incidents (id, deduplication_key, status, severity, reason, \
+           resource_kind, resource_id, resource_name, repair_action, repair_url, \
+           audience_resource, audience_action, first_occurrence_at, latest_occurrence_at, \
+           occurrence_count, created_at, updated_at) \
+         VALUES ('i1', 'k', 'open', 'warning', 'expiring', 'source', 's', 'GitLab', 'Replace', \
+           '/', 'integrations', 'write', 0, 0, 1, 0, 0)",
+    )
+    .execute(&daemon.pool)
+    .await
+    .unwrap();
+    let (_, list) = get(&daemon, Some(&daemon.owner), "/v1/operator-incidents").await;
+    assert_eq!(list["incidents"][0]["id"], "i1");
+    assert!(list["incidents"][0]["read_at"].is_null());
+
+    let (status, read) = daemon
+        .inner
+        .request(
+            "POST",
+            Some(&daemon.owner),
+            "/v1/operator-incidents/i1/read",
+            None,
+        )
+        .await;
+    assert_eq!(status, 200, "{read}");
+    let (_, list) = get(&daemon, Some(&daemon.owner), "/v1/operator-incidents").await;
+    assert!(list["incidents"][0]["read_at"].is_i64());
+}
+
+#[tokio::test]
+async fn recent_feedback_is_not_crowded_out_by_apps_someone_cannot_see() {
+    let daemon = daemon().await;
+    sqlx::raw_sql(
+        "INSERT INTO builds (id, project_id, pipeline_id, build_number, status, trigger_type, \
+           queued_at, created_at, updated_at) \
+         VALUES ('other', 'p2', 'pl2', 1, 'succeeded', 'manual', 0, 0, 0); \
+         INSERT INTO build_feedback (id, build_id, author_user_id, author_email, message, created_at) \
+         VALUES ('mine', 'b1', 'dev', 'dev@example.com', 'Crashes', unixepoch() - 60); \
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100) \
+         INSERT INTO build_feedback (id, build_id, author_user_id, author_email, message, created_at) \
+         SELECT 'other-' || i, 'other', 'owner', 'owner@example.com', 'Hidden', unixepoch() FROM n",
+    )
+    .execute(&daemon.pool)
+    .await
+    .unwrap();
+    let (status, recent) = get(&daemon, Some(&daemon.member), "/v1/feedback/recent").await;
+    assert_eq!(status, 200, "{recent}");
+    assert_eq!(recent["feedback"].as_array().unwrap().len(), 1, "{recent}");
+}
+
+#[tokio::test]
+async fn enabling_someone_who_never_signed_in_restores_the_invitation() {
+    let daemon = daemon().await;
+    sqlx::query(
+        "INSERT INTO users (id, email, oidc_subject, role, status, created_at, updated_at) \
+         VALUES ('new', 'new@example.com', 'pending-new', 'developer', 'disabled', 0, 0)",
+    )
+    .execute(&daemon.pool)
+    .await
+    .unwrap();
+    for (user, before) in [("new", "invited"), ("dev", "active")] {
+        sqlx::query("UPDATE users SET status = 'disabled' WHERE id = ?1")
+            .bind(user)
+            .execute(&daemon.pool)
+            .await
+            .unwrap();
+        let (status, enabled) = daemon
+            .inner
+            .request(
+                "POST",
+                Some(&daemon.owner),
+                &format!("/v1/users/{user}/enable"),
+                None,
+            )
+            .await;
+        assert_eq!(status, 200, "{enabled}");
+        assert_eq!(enabled["user"]["status"], before);
+    }
+}
+
+#[tokio::test]
+async fn an_empty_description_or_branch_clears_it() {
+    let daemon = daemon().await;
+    let patch = async |body: Value| {
+        let (status, answer) = daemon
+            .inner
+            .request("PATCH", Some(&daemon.owner), "/v1/projects/p1", Some(body))
+            .await;
+        assert_eq!(status, 200, "{answer}");
+        answer["project"].clone()
+    };
+    let set = patch(serde_json::json!({ "description": "Shop", "default_branch": "dev" })).await;
+    assert_eq!(set["description"], "Shop");
+    let cleared = patch(serde_json::json!({ "description": "", "default_branch": "" })).await;
+    assert!(cleared["description"].is_null() && cleared["default_branch"].is_null());
+}
+
+#[tokio::test]
+async fn a_page_from_another_site_cannot_sign_in_locally() {
+    let daemon = daemon().await;
+    let login = async |origin: Option<String>| {
+        let mut request = reqwest::Client::new()
+            .post(format!("{}/v1/auth/local/login", daemon.base))
+            .json(&serde_json::json!({ "email": "owner@example.com" }));
+        if let Some(origin) = origin {
+            let host = origin.trim_start_matches("http://").to_string();
+            request = request.header("origin", origin).header("host", host);
+        }
+        request.send().await.unwrap().status().as_u16()
+    };
+    assert_eq!(login(None).await, 200);
+    assert_eq!(login(Some(daemon.base.clone())).await, 200);
+    assert_eq!(login(Some("http://evil.example:8787".into())).await, 403);
+}
+
+#[tokio::test]
+async fn a_token_for_one_app_cannot_delete_another_apps_pipeline() {
+    let daemon = daemon().await;
+    let client = reqwest::Client::new();
+    let created: Value = client
+        .post(format!("{}/v1/api-tokens", daemon.base))
+        .bearer_auth(&daemon.owner)
+        .json(&serde_json::json!({
+            "name": "kite", "role": "admin", "abilities": ["read", "build", "manage"], "project_ids": ["p1"],
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let token = created["token"].as_str().expect("a token").to_string();
+    let delete = async |pipeline: &str| {
+        client
+            .delete(format!("{}/v1/pipelines/{pipeline}", daemon.base))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16()
+    };
+    assert_eq!(delete("pl3").await, 404);
+    assert_eq!(delete("missing").await, 404);
+}
+
+#[tokio::test]
+async fn a_rerun_of_a_held_build_is_held_again() {
+    let daemon = daemon().await;
+    for statement in [
+        "INSERT INTO integrations (id, provider, host_url, auth_mode, created_by, created_at, updated_at) \
+         VALUES ('i1', 'github', 'https://github.com', 'github_app', 'owner', 0, 0)",
+        "INSERT INTO integration_installations (id, integration_id, external_id, account_name, created_at, updated_at) \
+         VALUES ('inst1', 'i1', '99', 'acme', 0, 0)",
+        "INSERT INTO integration_repositories (id, installation_id, external_id, full_name, created_at, updated_at) \
+         VALUES ('r1', 'inst1', '7', 'acme/app', 0, 0)",
+        "UPDATE projects SET repository_id = 'r1' WHERE id = 'p1'",
+        // Its workflow asked for approval, and it was canceled while waiting.
+        "UPDATE builds SET config_snapshot = '{\"repository_id\":\"r1\"}', status = 'canceled', \
+           approval_requested_at = 1 WHERE id = 'b1'",
+    ] {
+        sqlx::query(statement).execute(&daemon.pool).await.unwrap();
+    }
+    let client = reqwest::Client::new();
+    let rerun = client
+        .post(format!("{}/v1/builds/b1/rerun", daemon.base))
+        .bearer_auth(&daemon.owner)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rerun.status(), 201);
+    let held: Option<String> =
+        sqlx::query_scalar("SELECT approval_state FROM builds WHERE id NOT IN ('b1', 'b2')")
+            .fetch_one(&daemon.pool)
+            .await
+            .unwrap();
+    assert_eq!(held.as_deref(), Some("pending"));
+}
+
+#[tokio::test]
+async fn a_build_starts_only_from_a_full_commit() {
+    let daemon = daemon().await;
+    for statement in [
+        "INSERT INTO integrations (id, provider, host_url, auth_mode, created_by, created_at, updated_at) \
+         VALUES ('i1', 'github', 'https://github.com', 'github_app', 'owner', 0, 0)",
+        "INSERT INTO integration_installations (id, integration_id, external_id, account_name, created_at, updated_at) \
+         VALUES ('inst1', 'i1', '99', 'acme', 0, 0)",
+        "INSERT INTO integration_repositories (id, installation_id, external_id, full_name, created_at, updated_at) \
+         VALUES ('r1', 'inst1', '7', 'acme/app', 0, 0)",
+        "UPDATE projects SET repository_id = 'r1' WHERE id = 'p1'",
+    ] {
+        sqlx::query(statement).execute(&daemon.pool).await.unwrap();
+    }
+    let client = reqwest::Client::new();
+    for commit in ["main", "--upload-pack=x", "abc1234"] {
+        let started = client
+            .post(format!("{}/v1/projects/p1/builds", daemon.base))
+            .bearer_auth(&daemon.owner)
+            .json(&serde_json::json!({ "pipeline_id": "pl1", "commit_sha": commit }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(started.status(), 400, "{commit}");
+    }
 }

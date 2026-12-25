@@ -30,14 +30,12 @@ const RUNNER_LOST_SECS: i64 = 300;
 /// A claim leaves a build in scheduled only while its transaction runs, so
 /// one older than this was interrupted.
 const SCHEDULED_TIMEOUT_SECS: i64 = 60;
-const SQLITE_BIND_LIMIT_HEADROOM: usize = 900;
 const MONITOR_BATCH_SIZE: i64 = 100;
 const RETENTION_BATCH_SIZE: usize = 100;
 const RETENTION_RUN_BUDGET_SECS: u64 = 30;
 const RETENTION_BACKLOG_RETRY_SECS: i64 = 60;
 const TERMINAL_BUILD_STATUSES: [&str; 4] = ["succeeded", "failed", "canceled", "timed_out"];
 
-/// Which builds a cleanup run may touch.
 /// Whether release `r` keeps its build: still in progress, or the newest
 /// complete release on its store track, which is the version users get.
 pub(crate) const RELEASE_KEEPS_BUILD: &str = "(r.state NOT IN ('complete', 'failed') \
@@ -46,6 +44,7 @@ pub(crate) const RELEASE_KEEPS_BUILD: &str = "(r.state NOT IN ('complete', 'fail
      AND newer.track = r.track AND COALESCE(newer.package_name, '') = COALESCE(r.package_name, '') \
      AND newer.state = 'complete' AND newer.updated_at > r.updated_at)))";
 
+/// Which builds a cleanup run may touch.
 struct Eligible<'a> {
     /// Build statuses that are candidates.
     statuses: Vec<&'a str>,
@@ -111,6 +110,7 @@ struct CleanupArtifact {
 
 #[derive(Default)]
 struct CleanupTotals {
+    any_policy_enabled: bool,
     builds_expired: i64,
     artifacts_deleted: i64,
     bytes_reclaimed: i64,
@@ -135,17 +135,24 @@ pub fn start_background_tasks(
         pool.clone(),
         storage.clone(),
     ));
-    tokio::spawn(idempotency_key_monitor(pool.clone()));
+    tokio::spawn(expired_row_monitor(pool.clone(), now_unix()));
     tokio::spawn(expired_artifact_monitor(pool, storage));
 }
 
-/// Removes `Idempotency-Key` responses past their 24 hours, hourly.
-async fn idempotency_key_monitor(pool: SqlitePool) {
+/// Releases keys the last run left unfinished, then removes `Idempotency-Key`
+/// responses past their 24 hours and ended sign-in sessions, hourly.
+async fn expired_row_monitor(pool: SqlitePool, started: i64) {
+    if let Err(e) = crate::idempotency::release_interrupted_keys(&pool, started).await {
+        warn!(error = %e, "failed to release interrupted idempotency keys");
+    }
     let mut tick = tokio::time::interval(Duration::from_secs(3600));
     loop {
         tick.tick().await;
         if let Err(e) = crate::idempotency::delete_expired_keys(&pool).await {
             warn!(error = %e, "failed to remove expired idempotency keys");
+        }
+        if let Err(e) = crate::session::delete_expired_sessions(&pool).await {
+            warn!(error = %e, "failed to remove expired sessions");
         }
     }
 }
@@ -562,13 +569,8 @@ async fn run_retention_cleanup(
         .await
         .map_err(|e| anyhow::anyhow!("failed to load retention policy: {e}"))?;
 
-    if !policy.enabled {
-        return Ok(policy.cleanup_interval_secs);
-    }
-
     let now = now_unix();
 
-    // Load all project IDs
     let project_rows = sqlx::query("SELECT id FROM projects")
         .fetch_all(pool)
         .await?;
@@ -613,7 +615,8 @@ async fn run_retention_cleanup(
         tokio::task::yield_now().await;
     }
 
-    if totals.builds_expired > 0 || policy.dry_run {
+    // With cleanup off everywhere there is nothing to report.
+    if totals.builds_expired > 0 || (policy.dry_run && totals.any_policy_enabled) {
         let summary = serde_json::json!({
             "builds_expired": totals.builds_expired,
             "artifacts_deleted": totals.artifacts_deleted,
@@ -664,6 +667,7 @@ async fn cleanup_project(
             cleaned: 0,
         });
     }
+    totals.any_policy_enabled = true;
 
     let candidate_ids = collect_retention_candidates(pool, project_id, &policy, now).await?;
     let candidate_count = candidate_ids.len();
@@ -1008,28 +1012,25 @@ async fn load_artifacts_for_builds(
         return Ok(artifacts_by_build);
     }
 
-    let build_ids: Vec<&str> = build_ids.iter().map(String::as_str).collect();
-    for chunk in build_ids.chunks(SQLITE_BIND_LIMIT_HEADROOM) {
-        let mut query = QueryBuilder::<Sqlite>::new(
-            "SELECT build_id, file_path, file_size FROM artifacts WHERE build_id IN (",
-        );
-        let mut separated = query.separated(", ");
-        for build_id in chunk {
-            separated.push_bind(*build_id);
-        }
-        separated.push_unseparated(")");
+    let mut query = QueryBuilder::<Sqlite>::new(
+        "SELECT build_id, file_path, file_size FROM artifacts WHERE build_id IN (",
+    );
+    let mut separated = query.separated(", ");
+    for build_id in build_ids {
+        separated.push_bind(build_id);
+    }
+    separated.push_unseparated(")");
 
-        let rows = query.build().fetch_all(pool).await?;
-        for row in rows {
-            let build_id: String = row.get("build_id");
-            artifacts_by_build
-                .entry(build_id)
-                .or_default()
-                .push(CleanupArtifact {
-                    file_path: row.get("file_path"),
-                    file_size: row.get("file_size"),
-                });
-        }
+    let rows = query.build().fetch_all(pool).await?;
+    for row in rows {
+        let build_id: String = row.get("build_id");
+        artifacts_by_build
+            .entry(build_id)
+            .or_default()
+            .push(CleanupArtifact {
+                file_path: row.get("file_path"),
+                file_size: row.get("file_size"),
+            });
     }
 
     Ok(artifacts_by_build)
@@ -1041,14 +1042,14 @@ async fn load_expired_artifacts(
     pool: &SqlitePool,
     now: i64,
 ) -> Result<Vec<sqlx::sqlite::SqliteRow>, sqlx::Error> {
-    sqlx::query(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT a.id, a.file_path, a.file_size, a.build_id \
-         FROM artifacts a \
-         WHERE a.expires_at IS NOT NULL AND a.expires_at < ?1 \
+         FROM artifacts a JOIN builds b ON b.id = a.build_id \
+         WHERE a.expires_at IS NOT NULL AND a.expires_at < ?1 AND b.kept_at IS NULL \
          AND NOT EXISTS (SELECT 1 FROM releases r WHERE r.build_id = a.build_id \
-             AND r.state NOT IN ('complete', 'failed')) \
-         ORDER BY a.expires_at LIMIT ?2",
-    )
+             AND {RELEASE_KEEPS_BUILD}) \
+         ORDER BY a.expires_at LIMIT ?2"
+    )))
     .bind(now)
     .bind(MONITOR_BATCH_SIZE)
     .fetch_all(pool)
@@ -1086,7 +1087,6 @@ async fn expired_artifact_monitor(pool: SqlitePool, storage: Arc<RwLock<StorageB
             let file_path: String = row.get("file_path");
             let file_size: Option<i64> = row.get("file_size");
 
-            // Delete from storage first
             if let Err(e) = backend.delete_object(&file_path).await {
                 warn!(
                     artifact_id = %artifact_id,
@@ -1260,10 +1260,36 @@ mod tests {
     }
 
     async fn cleanup(pool: &SqlitePool) {
+        cleanup_on(pool, &folder().0).await;
+    }
+
+    async fn cleanup_on(pool: &SqlitePool, storage: &StorageBackend) {
         let mut totals = CleanupTotals::default();
-        cleanup_project(pool, &StorageBackend::Disabled, "p1", NOW, &mut totals)
+        cleanup_project(pool, storage, "p1", NOW, &mut totals)
             .await
             .unwrap();
+    }
+
+    /// Storage in an empty folder; a file already gone counts as deleted.
+    fn folder() -> (StorageBackend, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let client =
+            crate::storage::LocalStorageClient::new(dir.path().to_path_buf(), None).unwrap();
+        (StorageBackend::Local(Arc::new(client)), dir)
+    }
+
+    #[tokio::test]
+    async fn files_keep_their_records_while_storage_is_off() {
+        for target in ["artifacts_only", "full"] {
+            let pool = pool().await;
+            set_policy(&pool, "count", target).await;
+            cleanup_on(&pool, &StorageBackend::Disabled).await;
+            assert_eq!(
+                build_status(&pool, "b1").await.as_deref(),
+                Some("succeeded"),
+                "{target}"
+            );
+        }
     }
 
     async fn count(pool: &SqlitePool, sql: &'static str, id: &str) -> i64 {
@@ -1280,6 +1306,31 @@ mod tests {
             .fetch_optional(pool)
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_dry_run_reports_only_when_cleanup_is_on() {
+        let pool = pool().await;
+        set_policy(&pool, "count", "full").await;
+        let (storage, _dir) = folder();
+        let storage = Arc::new(RwLock::new(storage));
+        for (enabled, reports) in [(0, 0), (1, 1)] {
+            sqlx::query("UPDATE retention_policy SET enabled = ?1, dry_run = 1")
+                .bind(enabled)
+                .execute(&pool)
+                .await
+                .unwrap();
+            run_retention_cleanup(&pool, &storage).await.unwrap();
+            assert_eq!(
+                count(
+                    &pool,
+                    "SELECT COUNT(*) FROM audit_logs WHERE action = ?1",
+                    "retention_cleanup_completed"
+                )
+                .await,
+                reports
+            );
+        }
     }
 
     #[tokio::test]
@@ -1395,19 +1446,53 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn artifact_expiry_skips_builds_with_a_release_in_progress() {
+    async fn artifact_expiry_skips_kept_builds_and_versions_in_a_store() {
         let pool = pool().await;
         add_release(&pool, "b1", "rolling").await;
         add_release(&pool, "b2", "complete").await;
-
-        let expired: Vec<String> = load_expired_artifacts(&pool, NOW)
+        sqlx::query("UPDATE builds SET kept_at = 1 WHERE id = 'b3'")
+            .execute(&pool)
             .await
-            .unwrap()
-            .iter()
-            .map(|row| row.get("build_id"))
-            .collect();
+            .unwrap();
 
-        assert_eq!(expired, ["b2", "b3", "b4"]);
+        let expired = async || -> Vec<String> {
+            load_expired_artifacts(&pool, NOW)
+                .await
+                .unwrap()
+                .iter()
+                .map(|row| row.get("build_id"))
+                .collect()
+        };
+        assert_eq!(expired().await, ["b4"]);
+
+        // Once a newer version is live, the older one expires.
+        supersede_live_release(&pool).await;
+        assert_eq!(expired().await, ["b2", "b4"]);
+    }
+
+    #[tokio::test]
+    async fn an_apps_own_limits_apply_while_the_instance_cleanup_is_off() {
+        let pool = pool().await;
+        set_policy(&pool, "age", "full").await;
+        sqlx::query("UPDATE retention_policy SET enabled = 0, max_age_days = NULL")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let (storage, _dir) = folder();
+        let storage = Arc::new(RwLock::new(storage));
+
+        run_retention_cleanup(&pool, &storage).await.unwrap();
+        assert!(build_status(&pool, "b1").await.is_some());
+
+        sqlx::query(
+            "INSERT INTO project_retention_overrides (project_id, enabled, max_builds_per_project, created_at, updated_at) \
+             VALUES ('p1', 1, 1, 0, 0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        run_retention_cleanup(&pool, &storage).await.unwrap();
+        assert_eq!(build_status(&pool, "b1").await, None);
     }
 
     async fn statuses(pool: &SqlitePool) -> Vec<(String, String, Option<String>)> {

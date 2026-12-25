@@ -1,5 +1,3 @@
-use crate::util::ApiFailure;
-use crate::util::{bad_request, conflict, forbidden, internal_err, not_found};
 use std::sync::Arc;
 
 use axum::Json;
@@ -21,11 +19,21 @@ use crate::extractors::AuthUser;
 use crate::project_rbac::effective_member_role;
 use crate::rbac::check_permission;
 use crate::session::AuthSource;
-use crate::util::{map_store_error, now_unix};
+use crate::util::{
+    ApiFailure, ApiResult, bad_request, conflict, forbidden, internal_err, map_store_error,
+    not_found, now_unix,
+};
 
-use crate::util::ApiResult;
-
-// ── Helpers ──────────────────────────────────────────────────────
+/// Nobody can be made an owner this way.
+fn require_assignable_role(role: &str) -> Result<(), ApiFailure> {
+    if !matches!(role, "admin" | "developer" | "qa_viewer") {
+        return Err(bad_request(
+            "invalid_role",
+            "Role must be admin, developer, or qa_viewer",
+        ));
+    }
+    Ok(())
+}
 
 fn row_to_user(row: &sqlx::sqlite::SqliteRow) -> User {
     User {
@@ -57,8 +65,6 @@ async fn fetch_user_by_id(state: &AppState, user_id: &str) -> Result<User, ApiFa
 
     Ok(row_to_user(&row))
 }
-
-// ── Handlers ─────────────────────────────────────────────────────
 
 /// `GET /v1/users/me` — current user profile.
 pub async fn get_me(
@@ -208,7 +214,7 @@ fn push_user_filters(
     if let Some(search) = search {
         query
             .push(" AND lower(email || ' ' || COALESCE(display_name, '') || ' ' || role || ' ' || status) LIKE ")
-            .push_bind(format!("%{}%", search.to_lowercase()));
+            .push_bind(crate::util::like_contains(&search.to_lowercase())).push(" ESCAPE '\\'");
     }
     if let Some(kind) = kind {
         query.push(" AND kind = ").push_bind(kind.as_str());
@@ -243,12 +249,7 @@ pub async fn create_service_account(
         ));
     }
     let role = req.role.as_str();
-    if !matches!(role, "admin" | "developer" | "qa_viewer") {
-        return Err(bad_request(
-            "invalid_role",
-            "Role must be admin, developer, or qa_viewer",
-        ));
-    }
+    require_assignable_role(role)?;
     if role == "admin" {
         auth.require_owner()?;
     }
@@ -312,23 +313,20 @@ pub async fn invite_user(
 ) -> Result<(StatusCode, Json<InviteUserResponse>), ApiFailure> {
     check_permission(&state.enforcer, &auth.0.role, "users", "invite").await?;
 
-    // Validate email
     if req.email.is_empty() || !req.email.contains('@') || req.email.len() > 256 {
         return Err(bad_request("invalid_email", "Invalid email address"));
     }
 
-    // Validate role — cannot invite as owner
     let role = req.role.as_str();
-    if !matches!(role, "admin" | "developer" | "qa_viewer") {
-        return Err(bad_request(
-            "invalid_role",
-            "Role must be admin, developer, or qa_viewer",
-        ));
+    require_assignable_role(role)?;
+
+    // Only the owner can invite admins, as with promoting a user to admin
+    if role == "admin" {
+        auth.require_owner()?;
     }
 
     let pool = &state.db;
 
-    // Check for duplicate email
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE email = ?1")
         .bind(&req.email)
         .fetch_one(pool)
@@ -404,12 +402,7 @@ pub async fn update_user_role(
     check_permission(&state.enforcer, &auth.0.role, "users", "write").await?;
 
     let role = req.role.as_str();
-    if !matches!(role, "admin" | "developer" | "qa_viewer") {
-        return Err(bad_request(
-            "invalid_role",
-            "Role must be admin, developer, or qa_viewer",
-        ));
-    }
+    require_assignable_role(role)?;
 
     // Only the owner can promote users to admin
     if role == "admin" {
@@ -477,7 +470,6 @@ pub async fn delete_user(
 ) -> ApiResult<OkResponse> {
     check_permission(&state.enforcer, &auth.0.role, "users", "delete").await?;
 
-    // Cannot delete yourself
     if auth.0.user_id == user_id {
         return Err(bad_request(
             "cannot_delete_self",
@@ -571,7 +563,6 @@ pub async fn re_enable_user(
 ) -> ApiResult<ReEnableUserResponse> {
     check_permission(&state.enforcer, &auth.0.role, "users", "enable").await?;
 
-    // Cannot enable yourself
     if auth.0.user_id == user_id {
         return Err(bad_request(
             "cannot_enable_self",
@@ -605,18 +596,23 @@ pub async fn re_enable_user(
         auth.require_owner()?;
     }
 
-    // Target must be disabled
     if current_status != "disabled" {
         return Err(conflict("not_disabled", "User is not currently disabled"));
     }
 
+    // Someone who never signed in goes back to invited, so their first
+    // sign-in links them by email.
     let now = now_unix();
-    sqlx::query("UPDATE users SET status = 'active', updated_at = ?1 WHERE id = ?2")
-        .bind(now)
-        .bind(&user_id)
-        .execute(pool)
-        .await
-        .map_err(map_store_error("Failed to enable user"))?;
+    sqlx::query(
+        "UPDATE users SET updated_at = ?1, \
+         status = CASE WHEN oidc_subject = 'pending-' || id THEN 'invited' ELSE 'active' END \
+         WHERE id = ?2",
+    )
+    .bind(now)
+    .bind(&user_id)
+    .execute(pool)
+    .await
+    .map_err(map_store_error("Failed to enable user"))?;
 
     let details = serde_json::json!({
         "enabled_by": auth.0.email,

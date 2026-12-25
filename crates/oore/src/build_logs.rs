@@ -10,19 +10,24 @@ use oore_ops::{Op as _, Request, ServerEvent};
 use crate::build_commands::{Api, ApiConnectionArgs};
 use crate::cli_contract::{CliError, exit, print_json, print_json_line};
 
+/// How long to wait before opening an ended log stream again.
+const REOPEN_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// Splits a byte stream into server-sent events.
 #[derive(Debug, Default)]
 pub(crate) struct SseParser {
-    buffer: String,
+    // Bytes, because a chunk can end inside a character.
+    buffer: Vec<u8>,
 }
 
 impl SseParser {
     pub(crate) fn push(&mut self, bytes: &[u8]) -> Vec<ServerEvent> {
         self.buffer
-            .push_str(&String::from_utf8_lossy(bytes).replace("\r\n", "\n"));
+            .extend(bytes.iter().filter(|byte| **byte != b'\r'));
         let mut events = Vec::new();
-        while let Some(end) = self.buffer.find("\n\n") {
-            let block: String = self.buffer.drain(..end + 2).collect();
+        while let Some(end) = self.buffer.windows(2).position(|pair| pair == b"\n\n") {
+            let block: Vec<u8> = self.buffer.drain(..end + 2).collect();
+            let block = String::from_utf8_lossy(&block);
             let mut event = ServerEvent {
                 event: "message".to_string(),
                 ..ServerEvent::default()
@@ -71,11 +76,13 @@ pub(crate) struct BuildLogsArgs {
 }
 
 fn print_lines(lines: &[LogLine], json_lines: bool) -> anyhow::Result<()> {
+    use std::io::Write as _;
+    let mut stdout = std::io::stdout();
     for line in lines {
         if json_lines {
             print_json_line(line)?;
         } else {
-            println!("{}", line.text);
+            writeln!(stdout, "{}", line.text)?;
         }
     }
     Ok(())
@@ -98,33 +105,48 @@ pub(crate) async fn handle_build_logs(args: BuildLogsArgs) -> anyhow::Result<()>
     let build_id = args.op.build_id.as_str();
     let mut current = log.step;
     let mut last = log.last_sequence;
-    let mut stream = crate::ops::stream(
-        &api,
-        &Request::get(&["v1", "builds", build_id, "logs", "stream"], "log stream"),
-        last,
-    )
-    .await?;
-    while let Some(event) = stream.next().await? {
-        if event.event == "done" {
-            break;
-        }
-        if event.event != "log" {
-            continue;
-        }
-        let Ok(chunk) = serde_json::from_str::<BuildLogChunk>(&event.data) else {
-            continue;
-        };
-        if last.is_some_and(|last| chunk.sequence <= last) {
-            continue;
-        }
-        last = Some(chunk.sequence);
-        let (lines, _) = follow_filter.apply(log_lines(&[chunk], &mut current));
-        print_lines(&lines, args.json)?;
-    }
-    let detail: BuildDetailResponse = api
-        .get(&format!("/v1/builds/{build_id}"), "build lookup")
+    // The daemon ends a stream every few minutes, and a connection can drop;
+    // go on from the last line until the build itself has finished.
+    let mut cut_after_finish = 0;
+    let build = loop {
+        let mut done = false;
+        let mut stream = crate::ops::stream(
+            &api,
+            &Request::get(&["v1", "builds", build_id, "logs", "stream"], "log stream"),
+            last,
+        )
         .await?;
-    let build = detail.build;
+        while let Ok(Some(event)) = stream.next().await {
+            if event.event == "done" {
+                done = true;
+                break;
+            }
+            if event.event != "log" {
+                continue;
+            }
+            let Ok(chunk) = serde_json::from_str::<BuildLogChunk>(&event.data) else {
+                continue;
+            };
+            if last.is_some_and(|last| chunk.sequence <= last) {
+                continue;
+            }
+            last = Some(chunk.sequence);
+            let (lines, _) = follow_filter.apply(log_lines(&[chunk], &mut current));
+            print_lines(&lines, args.json)?;
+        }
+        let detail: BuildDetailResponse = api
+            .get(&format!("/v1/builds/{build_id}"), "build lookup")
+            .await?;
+        if oore_ops::build::is_finished(&detail.build.status) {
+            if done {
+                break detail.build;
+            }
+            // The last lines may not have arrived, so read on from there.
+            cut_after_finish += 1;
+            anyhow::ensure!(cut_after_finish < 5, "the log stream was cut");
+        }
+        tokio::time::sleep(REOPEN_AFTER).await;
+    };
     if build.status == "succeeded" {
         return Ok(());
     }
@@ -183,15 +205,9 @@ pub(crate) struct BuildExplanation {
     pub(crate) relevant_lines: Vec<String>,
     pub(crate) model: String,
     #[serde(default)]
-    pub(crate) error: Option<ExplanationError>,
+    pub(crate) error: Option<oore_contract::ExplanationError>,
     #[serde(flatten)]
     pub(crate) rest: serde_json::Map<String, serde_json::Value>,
-}
-
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub(crate) struct ExplanationError {
-    pub(crate) code: String,
-    pub(crate) message: String,
 }
 
 /// Model-written text without terminal control characters.
@@ -345,6 +361,18 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn a_character_cut_by_a_chunk_survives() {
+        let mut parser = SseParser::default();
+        let bytes = "data: Fertig für Größe\r\n\r\n".as_bytes();
+        let events: Vec<ServerEvent> = bytes
+            .iter()
+            .flat_map(|byte| parser.push(std::slice::from_ref(byte)))
+            .collect();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].data, "Fertig für Größe");
     }
 
     #[test]

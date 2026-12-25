@@ -36,7 +36,7 @@ use crate::releases::{
 };
 use crate::signing_identities::JobAppStore;
 use crate::store_readiness;
-use crate::util::{ApiFailure, ApiResult, bad_request, map_store_error, not_found, now_unix};
+use crate::util::{ApiResult, bad_request, map_store_error, now_unix};
 
 const STORE: &str = "app_store";
 const MAX_GROUPS: usize = 20;
@@ -64,8 +64,6 @@ const BLOCK_AFTER_FAILING_SECS: i64 = 60 * 60;
 const POLL_REJECTED_SECS: i64 = 15 * 60;
 /// What the first read after the v0.1.51 upgrade writes to the history.
 const REMAP_REASON: &str = "Re-read from App Store Connect after upgrade";
-
-// ── Settings ────────────────────────────────────────────────────
 
 fn is_valid_locale(locale: &str) -> bool {
     !locale.is_empty()
@@ -104,6 +102,9 @@ pub(crate) fn normalize_config(
         }
         if group.chars().count() > MAX_GROUP_NAME_LEN {
             errors.push(format!("TestFlight group '{group}' is too long"));
+        } else if group.eq_ignore_ascii_case("app_store") {
+            // The release track of App Store uploads.
+            errors.push("A TestFlight group cannot be named app_store".to_string());
         } else if !groups.iter().any(|existing| existing == group) {
             groups.push(group.to_string());
         }
@@ -317,7 +318,8 @@ async fn build_response(
     // A workflow can sign with an App Store identity from the app's library
     // even when the pipeline's own iOS signing is ad hoc.
     let app_store_export = signing.as_ref().is_some_and(|row| {
-        IosExportMethod::from_stored(&row.export_method) == IosExportMethod::AppStore
+        row.enabled != 0
+            && IosExportMethod::from_stored(&row.export_method) == IosExportMethod::AppStore
     }) || app_has_app_store_identity(pool, pipeline_id).await?;
     Ok(PipelineAppStorePublishResponse {
         pipeline_id: pipeline_id.to_string(),
@@ -330,30 +332,13 @@ async fn build_response(
     })
 }
 
-async fn ensure_pipeline_exists(pool: &SqlitePool, pipeline_id: &str) -> Result<(), ApiFailure> {
-    let exists = crate::util::pipeline_exists(pool, pipeline_id)
-        .await
-        .map_err(map_store_error("Failed to load App Store publish settings"))?;
-    exists
-        .then_some(())
-        .ok_or_else(|| not_found("not_found", "Pipeline not found"))
-}
-
 pub async fn get_pipeline_app_store_publish(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
     Path(pipeline_id): Path<String>,
 ) -> ApiResult<PipelineAppStorePublishResponse> {
-    require_pipeline_project_permission(
-        &state.db,
-        &auth.0.user_id,
-        &auth.0.role,
-        &auth.0.auth_source,
-        &pipeline_id,
-        ProjectPermission::Read,
-    )
-    .await?;
-    ensure_pipeline_exists(&state.db, &pipeline_id).await?;
+    require_pipeline_project_permission(&state.db, &auth.0, &pipeline_id, ProjectPermission::Read)
+        .await?;
     Ok(Json(
         build_response(&state.db, &pipeline_id)
             .await
@@ -369,14 +354,11 @@ pub async fn update_pipeline_app_store_publish(
 ) -> ApiResult<PipelineAppStorePublishResponse> {
     require_pipeline_project_permission(
         &state.db,
-        &auth.0.user_id,
-        &auth.0.role,
-        &auth.0.auth_source,
+        &auth.0,
         &pipeline_id,
         ProjectPermission::ManagePipelines,
     )
     .await?;
-    ensure_pipeline_exists(&state.db, &pipeline_id).await?;
 
     let config = normalize_config(request)
         .map_err(|errors| bad_request("invalid_publish_config", errors.join("; ")))?;
@@ -437,7 +419,7 @@ pub async fn update_pipeline_app_store_publish(
     .bind(now)
     .execute(&state.db)
     .await
-    .map_err(map_store_error("Failed to load App Store publish settings"))?;
+    .map_err(map_store_error("Failed to save App Store publish settings"))?;
 
     let details = serde_json::json!({
         "pipeline_id": &pipeline_id,
@@ -551,8 +533,6 @@ pub(crate) async fn publishing_enabled(
             signing.is_some_and(|row| row.api_private_key_encrypted.is_some())
         }))
 }
-
-// ── Upload outcome ──────────────────────────────────────────────
 
 /// App identity of the build's IPA, read from the metadata the runner
 /// attached when it signed the archive.
@@ -837,8 +817,6 @@ async fn insert_release_link(
     Ok(())
 }
 
-// ── Release monitor ─────────────────────────────────────────────
-
 /// Where an `app_store` release is in Oore's flow. Stored in
 /// `app_store_release_links.stage`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1046,18 +1024,12 @@ struct LinkRow {
     remapped_at: Option<i64>,
 }
 
-/// Why a distribution stopped before it changed anything in App Store
-/// Connect, so promotion can tell the user.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StepRefusal {
-    TestflightGroupNotFound,
-}
-
 /// What one monitor pass decided for a release.
 #[derive(Debug, Default)]
 struct Step {
     stage: Option<Stage>,
-    refusal: Option<StepRefusal>,
+    /// The TestFlight group was missing, so nothing changed in App Store Connect.
+    group_not_found: bool,
     transition: Option<(ReleaseState, Option<f64>, String)>,
     next_poll_in: i64,
     asc_app_id: Option<String>,
@@ -1163,7 +1135,16 @@ async fn advance(asc: &AppStoreConnect<'_>, link: &LinkRow) -> Result<Step, AscE
                     distribute_testflight(asc, &app_id, &build_id, &beta, &config, step).await
                 }
                 AppStoreDestination::AppStore => {
-                    distribute_app_store(asc, &app_id, &build_id, link, &config, step).await
+                    distribute_app_store(
+                        asc,
+                        &app_id,
+                        &build_id,
+                        &link.version,
+                        link.asc_version_id.clone(),
+                        &config,
+                        step,
+                    )
+                    .await
                 }
             }
         }
@@ -1179,62 +1160,7 @@ async fn advance(asc: &AppStoreConnect<'_>, link: &LinkRow) -> Result<Step, AscE
             }
             Ok(step)
         }
-        Stage::Review => {
-            let version_id = require_asc_id(&link.asc_version_id, "version")?;
-            step.next_poll_in = POLL_REVIEW_SECS;
-            let mut version_state = asc.version_state(&version_id).await?;
-            // Oore submits the version itself: a version still waiting for a
-            // submission means the last one did not go through.
-            if config.submit_for_review
-                && matches!(
-                    version_state.as_str(),
-                    "PREPARE_FOR_SUBMISSION" | "READY_FOR_REVIEW"
-                )
-            {
-                asc.submit_for_review(&app_id, &version_id, config.cancel_previous_submission)
-                    .await?;
-                version_state = asc.version_state(&version_id).await?;
-            }
-            step.store_status = Some(version_state.clone());
-            match review_outcome(&version_state, &link.version) {
-                Some((state, reason)) => {
-                    match state {
-                        ReleaseState::Halted | ReleaseState::Complete => {
-                            step.stage = Some(Stage::Done);
-                        }
-                        ReleaseState::Rejected => step.next_poll_in = POLL_REJECTED_SECS,
-                        _ => {}
-                    }
-                    // A rejected version reused for a newer build supersedes
-                    // this release.
-                    if matches!(state, ReleaseState::Rejected | ReleaseState::Blocked)
-                        && let Some(build_id) = &link.asc_build_id
-                        && asc
-                            .version_build_id(&version_id)
-                            .await?
-                            .is_some_and(|attached| attached != *build_id)
-                    {
-                        step.stage = Some(Stage::Done);
-                        step.transition = Some((
-                            ReleaseState::Complete,
-                            Some(1.0),
-                            format!(
-                                "Superseded: another build is attached to version {} now",
-                                link.version
-                            ),
-                        ));
-                        return Ok(step);
-                    }
-                    let fraction = (state == ReleaseState::Complete).then_some(1.0);
-                    step.transition = Some((state, fraction, reason));
-                }
-                None => {
-                    step.stage = Some(Stage::Live);
-                    step.next_poll_in = 0;
-                }
-            }
-            Ok(step)
-        }
+        Stage::Review => follow_review(asc, &app_id, link, &config, step).await,
         Stage::Live => {
             let version_id = require_asc_id(&link.asc_version_id, "version")?;
             step.next_poll_in = POLL_LIVE_SECS;
@@ -1251,6 +1177,70 @@ async fn advance(asc: &AppStoreConnect<'_>, link: &LinkRow) -> Result<Step, AscE
         }
         Stage::Done => Ok(Step::wait(POLL_LIVE_SECS)),
     }
+}
+
+/// One poll of a version in review.
+async fn follow_review(
+    asc: &impl AscApi,
+    app_id: &str,
+    link: &LinkRow,
+    config: &AppStorePublishConfig,
+    mut step: Step,
+) -> Result<Step, AscError> {
+    let version_id = require_asc_id(&link.asc_version_id, "version")?;
+    step.next_poll_in = POLL_REVIEW_SECS;
+    // The version may have gone to another build, such as the fix for one that
+    // was rejected. This release ends before it submits that build or reports
+    // its review as its own.
+    if let Some(build_id) = &link.asc_build_id
+        && asc
+            .version_build_id(&version_id)
+            .await?
+            .is_some_and(|attached| attached != *build_id)
+    {
+        step.stage = Some(Stage::Done);
+        step.transition = Some((
+            ReleaseState::Complete,
+            Some(1.0),
+            format!(
+                "Superseded: another build is attached to version {} now",
+                link.version
+            ),
+        ));
+        return Ok(step);
+    }
+    let mut version_state = asc.version_state(&version_id).await?;
+    // Oore submits the version itself: a version still waiting for a
+    // submission means the last one did not go through.
+    if config.submit_for_review
+        && matches!(
+            version_state.as_str(),
+            "PREPARE_FOR_SUBMISSION" | "READY_FOR_REVIEW"
+        )
+    {
+        asc.submit_for_review(app_id, &version_id, config.cancel_previous_submission)
+            .await?;
+        version_state = asc.version_state(&version_id).await?;
+    }
+    step.store_status = Some(version_state.clone());
+    match review_outcome(&version_state, &link.version) {
+        Some((state, reason)) => {
+            match state {
+                ReleaseState::Halted | ReleaseState::Complete => {
+                    step.stage = Some(Stage::Done);
+                }
+                ReleaseState::Rejected => step.next_poll_in = POLL_REJECTED_SECS,
+                _ => {}
+            }
+            let fraction = (state == ReleaseState::Complete).then_some(1.0);
+            step.transition = Some((state, fraction, reason));
+        }
+        None => {
+            step.stage = Some(Stage::Live);
+            step.next_poll_in = 0;
+        }
+    }
+    Ok(step)
 }
 
 async fn distribute_testflight(
@@ -1287,7 +1277,7 @@ async fn distribute_testflight(
     }
     if !missing.is_empty() {
         step.stage = Some(Stage::Done);
-        step.refusal = Some(StepRefusal::TestflightGroupNotFound);
+        step.group_not_found = true;
         step.transition = Some((
             ReleaseState::Failed,
             None,
@@ -1333,14 +1323,15 @@ async fn distribute_app_store(
     asc: &impl AscApi,
     app_id: &str,
     build_id: &str,
-    link: &LinkRow,
+    version: &str,
+    version_id: Option<String>,
     config: &AppStorePublishConfig,
     mut step: Step,
 ) -> Result<Step, AscError> {
-    let version_id = match link.asc_version_id.clone() {
+    let version_id = match version_id {
         Some(id) => id,
         None => {
-            let id = asc.find_or_create_version(app_id, &link.version).await?;
+            let id = asc.find_or_create_version(app_id, version).await?;
             step.asc_version_id = Some(id.clone());
             id
         }
@@ -1360,10 +1351,11 @@ async fn distribute_app_store(
     }
     // The listing from the repository; a refused field must not stop the
     // submission, so it becomes a warning like the notes.
+    let mut listing_warning = None;
     for listing in &config.listing {
         if let Err(error) = asc.set_version_listing(&version_id, listing).await {
             warn!(%error, locale = %listing.locale, "failed to set the App Store listing");
-            notes_warning = Some(error.0);
+            listing_warning = Some(error.0);
         }
     }
     if config.phased_release {
@@ -1380,7 +1372,10 @@ async fn distribute_app_store(
         config.earliest_release_date.as_deref(),
     )
     .await?;
-    let suffix = notes_warning.map_or_default(|warning| format!(" (notes not set: {warning})"));
+    let suffix = [("notes", notes_warning), ("store listing", listing_warning)]
+        .into_iter()
+        .filter_map(|(what, warning)| Some(format!(" ({what} not set: {})", warning?)))
+        .collect::<String>();
 
     step.stage = Some(Stage::Review);
     step.next_poll_in = POLL_REVIEW_SECS;
@@ -1391,10 +1386,7 @@ async fn distribute_app_store(
         step.transition = Some((
             ReleaseState::InReview,
             None,
-            format!(
-                "Submitted version {} for App Store review{suffix}",
-                link.version
-            ),
+            format!("Submitted version {} for App Store review{suffix}", version),
         ));
     } else {
         step.store_status = Some("PREPARE_FOR_SUBMISSION".to_string());
@@ -1403,7 +1395,7 @@ async fn distribute_app_store(
             None,
             format!(
                 "Ready to submit: build attached, but nobody has submitted version {} for review yet. Submit it in App Store Connect.{suffix}",
-                link.version
+                version
             ),
         ));
     }
@@ -1479,8 +1471,7 @@ async fn apply_step(deps: ReleaseDeps<'_>, link: &LinkRow, step: Step) -> anyhow
                 .fetch_optional(deps.pool)
                 .await?;
         if let Some(project_id) = project_id {
-            store_readiness::forget_refusals(deps.pool, &project_id, "app_store", &link.bundle_id)
-                .await?;
+            store_readiness::forget_refusals(deps.pool, &project_id, &link.bundle_id).await?;
         }
     }
     if let Some((target, target_fraction, reason)) = transition
@@ -1640,7 +1631,6 @@ async fn try_record_poll_error(
         store_readiness::remember_refusal(
             deps.pool,
             &release.project_id,
-            "app_store",
             &bundle_id,
             message,
             release.console_url.as_deref(),
@@ -1723,13 +1713,15 @@ pub(crate) async fn upload_credentials(
     }
 }
 
+const NO_API_KEY: &str = "pipeline has no App Store Connect API key";
+
 pub(crate) async fn load_credentials(
     state: &AppState,
     pipeline_id: &str,
 ) -> anyhow::Result<AppleApiCredentials> {
     upload_credentials(&state.db, &state.encryption_key, pipeline_id)
         .await?
-        .ok_or_else(|| anyhow::anyhow!("pipeline has no App Store Connect API key"))
+        .ok_or_else(|| anyhow::anyhow!(NO_API_KEY))
 }
 
 async fn due_links(pool: &SqlitePool) -> sqlx::Result<Vec<LinkRow>> {
@@ -1750,6 +1742,13 @@ async fn due_links(pool: &SqlitePool) -> sqlx::Result<Vec<LinkRow>> {
     .await
 }
 
+async fn release_position(pool: &SqlitePool, release_id: &str) -> sqlx::Result<(String, f64)> {
+    sqlx::query_as("SELECT state, rollout_fraction FROM releases WHERE id = ?1")
+        .bind(release_id)
+        .fetch_one(pool)
+        .await
+}
+
 /// One monitor pass over every due `app_store` release.
 pub(crate) async fn poll_releases(state: &AppState, client: &reqwest::Client) {
     let links = match due_links(&state.db).await {
@@ -1761,15 +1760,15 @@ pub(crate) async fn poll_releases(state: &AppState, client: &reqwest::Client) {
     };
     let deps = ReleaseDeps::from(state);
     for link in links {
-        let creds = match load_credentials(state, &link.pipeline_id).await {
+        let creds = upload_credentials(&state.db, &state.encryption_key, &link.pipeline_id)
+            .await
+            // The daemon could not read its own settings; the next pass may.
+            .map_err(|error| AscError::new(error.to_string()))
+            .and_then(|creds| creds.ok_or_else(|| AscError::refused(NO_API_KEY)));
+        let creds = match creds {
             Ok(creds) => creds,
             Err(error) => {
-                record_poll_error(
-                    deps,
-                    &link.release_id,
-                    &AscError::refused(error.to_string()),
-                )
-                .await;
+                record_poll_error(deps, &link.release_id, &error).await;
                 continue;
             }
         };
@@ -1805,6 +1804,17 @@ pub(crate) async fn poll_releases(state: &AppState, client: &reqwest::Client) {
                     current.asc_app_id = asc_ids.0.or(current.asc_app_id);
                     current.asc_build_id = asc_ids.1.or(current.asc_build_id);
                     current.asc_version_id = asc_ids.2.or(current.asc_version_id);
+                    // The step may have moved the release; the next one must
+                    // start from where it is now.
+                    match release_position(&state.db, &current.release_id).await {
+                        Ok(position) => {
+                            (current.release_state, current.rollout_fraction) = position;
+                        }
+                        Err(error) => {
+                            error!(%error, release_id = %current.release_id, "failed to reload an App Store release");
+                            break;
+                        }
+                    }
                 }
                 Err(error) => {
                     warn!(%error, release_id = %current.release_id, "App Store Connect poll failed");
@@ -1836,8 +1846,6 @@ pub fn start_release_monitor(state: Arc<AppState>) {
         }
     });
 }
-
-// ── Release controls ────────────────────────────────────────────
 
 /// Applies release controls to App Store Connect.
 ///
@@ -1989,8 +1997,6 @@ impl AppStoreReleaseClient {
         promote_with(&self.pool, &asc, source, target).await
     }
 }
-
-// ── Promotion ───────────────────────────────────────────────────
 
 /// The release track of App Store versions; any other App Store track names
 /// TestFlight groups.
@@ -2148,7 +2154,8 @@ pub(crate) async fn promotion_version_problem(
 
 /// Refuse to attach a build to a version another build is already attached
 /// to while Oore follows its review or phased release, so one promotion never
-/// replaces another build or submits the wrong one.
+/// replaces another build or submits the wrong one. A rejected or failed build
+/// gives the version up to its fix.
 async fn ensure_version_free(
     pool: &SqlitePool,
     version_id: &str,
@@ -2158,7 +2165,7 @@ async fn ensure_version_free(
         "SELECT l.version, l.build_number FROM app_store_release_links l
          JOIN releases r ON r.id = l.release_id
          WHERE l.asc_version_id = ?1 AND l.stage IN ('review', 'live')
-           AND r.state <> 'failed' AND COALESCE(r.build_id, '') <> ?2
+           AND r.state NOT IN ('failed', 'rejected') AND COALESCE(r.build_id, '') <> ?2
          LIMIT 1",
     )
     .bind(version_id)
@@ -2266,28 +2273,19 @@ pub(crate) async fn promote_with(
         )
         .await?;
         asc_version_id = Some(version_id.clone());
-        let now = now_unix();
-        let new_link = LinkRow {
-            release_id: String::new(),
-            pipeline_id: link.pipeline_id.clone(),
-            bundle_id: link.bundle_id.clone(),
-            version: link.version.clone(),
-            build_number: link.build_number.clone(),
-            config: String::new(),
-            stage: Stage::Distribute.as_str().to_string(),
-            asc_app_id: Some(app_id.clone()),
-            asc_build_id: Some(build_id.clone()),
-            asc_version_id: Some(version_id),
-            created_at: now,
-            release_state: ReleaseState::Processing.as_str().to_string(),
-            rollout_fraction: 0.0,
-            failing_since: None,
-            remapped_at: Some(now),
-        };
         config.destination = AppStoreDestination::AppStore;
         config.submit_for_review = target.submit_for_review;
         config.phased_release = target.phased_release;
-        distribute_app_store(asc, &app_id, &build_id, &new_link, &config, Step::wait(0)).await
+        distribute_app_store(
+            asc,
+            &app_id,
+            &build_id,
+            &link.version,
+            Some(version_id),
+            &config,
+            Step::wait(0),
+        )
+        .await
     } else {
         config.destination = AppStoreDestination::Testflight;
         config.testflight_groups = track_groups(target.track);
@@ -2298,12 +2296,11 @@ pub(crate) async fn promote_with(
     let Some((state, fraction, detail)) = step.transition else {
         anyhow::bail!("App Store Connect distribution returned no outcome");
     };
-    match step.refusal {
-        Some(StepRefusal::TestflightGroupNotFound) => {
-            return Err(refused("testflight_group_not_found", detail));
-        }
-        None if state == ReleaseState::Failed => anyhow::bail!(detail),
-        None => {}
+    if step.group_not_found {
+        return Err(refused("testflight_group_not_found", detail));
+    }
+    if state == ReleaseState::Failed {
+        anyhow::bail!(detail);
     }
     Ok(Promoted {
         start: Some((state, fraction.unwrap_or(0.0))),
@@ -3160,8 +3157,6 @@ mod tests {
         );
     }
 
-    // ── Promotion ───────────────────────────────────────────────
-
     #[derive(Default)]
     struct FakeAsc {
         calls: Mutex<Vec<String>>,
@@ -3169,6 +3164,7 @@ mod tests {
         version: Mutex<Option<AscVersion>>,
         editable: Mutex<Option<AscVersion>>,
         attach_fails: Mutex<bool>,
+        attached: Mutex<Option<String>>,
     }
 
     impl FakeAsc {
@@ -3187,6 +3183,20 @@ mod tests {
     }
 
     impl AscApi for FakeAsc {
+        async fn version_state(&self, version_id: &str) -> AscResult<String> {
+            self.record(format!("get state {version_id}"));
+            Ok(self
+                .version
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|version| version.state.clone())
+                .unwrap_or_default())
+        }
+        async fn version_build_id(&self, version_id: &str) -> AscResult<Option<String>> {
+            self.record(format!("get build of {version_id}"));
+            Ok(self.attached.lock().unwrap().clone())
+        }
         async fn find_app_id(&self, bundle_id: &str) -> AscResult<Option<String>> {
             self.record(format!("get app {bundle_id}"));
             Ok(Some("app1".into()))
@@ -3746,7 +3756,7 @@ mod tests {
             ctx.store.asc.changes()
         );
 
-        sqlx::query("UPDATE releases SET state = 'failed' WHERE id = ?1")
+        sqlx::query("UPDATE releases SET state = 'rejected' WHERE id = ?1")
             .bind(first.release_id.as_deref().unwrap())
             .execute(&ctx.pool)
             .await
@@ -3757,6 +3767,53 @@ mod tests {
             .unwrap();
         assert_eq!(retried.state, PromotionState::Completed);
         assert_eq!(ctx.store.asc.changes()[0], "attach build2 to v1");
+    }
+
+    #[tokio::test]
+    async fn a_rejected_release_ends_once_its_version_has_another_build() {
+        let ctx = MonitorCtx::new().await;
+        let (release, mut link) = ctx.app_store_release(ReleaseState::InReview, 0.0).await;
+        sqlx::query("UPDATE releases SET state = 'rejected' WHERE id = ?1")
+            .bind(&release.id)
+            .execute(&ctx.pool)
+            .await
+            .unwrap();
+        link.stage = "review".into();
+        link.release_state = "rejected".into();
+        link.asc_build_id = Some("build1".into());
+        let config = AppStorePublishConfig {
+            submit_for_review: true,
+            ..Default::default()
+        };
+        let asc = FakeAsc::default();
+        let poll = async |attached: &str, state: &str| {
+            *asc.attached.lock().unwrap() = Some(attached.into());
+            *asc.version.lock().unwrap() = Some(asc_version("v1", "1.2.0", state));
+            follow_review(&asc, "app1", &link, &config, Step::default())
+                .await
+                .unwrap()
+        };
+
+        // Its own build, submitted again in App Store Connect.
+        let step = poll("build1", "WAITING_FOR_REVIEW").await;
+        assert_eq!(step.transition.unwrap().0, ReleaseState::InReview);
+
+        // The fixed build has the version, whatever Apple says about it.
+        for state in ["PREPARE_FOR_SUBMISSION", "READY_FOR_SALE"] {
+            let step = poll("build2", state).await;
+            assert_eq!(step.stage, Some(Stage::Done));
+        }
+        let step = poll("build2", "WAITING_FOR_REVIEW").await;
+        assert!(asc.changes().is_empty(), "{:?}", asc.changes());
+        apply_step(ctx.deps(), &link, step).await.unwrap();
+        assert_eq!(ctx.load(&release.id).await.state, ReleaseState::Complete);
+        let stage: String =
+            sqlx::query_scalar("SELECT stage FROM app_store_release_links WHERE release_id = ?1")
+                .bind(&release.id)
+                .fetch_one(&ctx.pool)
+                .await
+                .unwrap();
+        assert_eq!(stage, "done");
     }
 
     #[tokio::test]

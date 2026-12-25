@@ -2,8 +2,6 @@
 //! users, and promotions for one app or the whole instance, with a reason
 //! everyone sees.
 
-use crate::util::ApiFailure;
-use crate::util::{bad_request, conflict, forbidden, not_found};
 use std::sync::Arc;
 
 use axum::Json;
@@ -17,9 +15,10 @@ use crate::AppState;
 use crate::extractors::AuthUser;
 use crate::project_rbac::{ProjectPermission, require_project_permission};
 use crate::releases::project_role;
-use crate::util::{map_store_error as store_err, now_unix};
-
-use crate::util::ApiResult;
+use crate::util::{
+    ApiFailure, ApiResult, bad_request, conflict, forbidden, map_store_error as store_err,
+    not_found, now_unix,
+};
 
 const MAX_REASON_CHARS: usize = 500;
 
@@ -137,6 +136,7 @@ pub async fn set_release_freeze(
         Some(project_id) => {
             let role = project_role(&state, &auth, project_id).await?;
             require_project_permission(&role, ProjectPermission::ManageReleases)?;
+            crate::project_rbac::require_project_exists(&state.db, project_id).await?;
         }
         None if !is_instance_admin(&auth) => {
             return Err(forbidden(

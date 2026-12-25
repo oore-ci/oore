@@ -48,6 +48,7 @@ mod repository_notes;
 mod tart;
 mod test_reports;
 mod toolchain;
+pub use toolchain::android_sdk_root;
 
 use ios_entitlements::{Entitlements, ProjectSettings};
 
@@ -1473,14 +1474,19 @@ fn parse_flutter_machine_version(stdout: &str) -> Option<String> {
     value.get("frameworkVersion")?.as_str().map(str::to_string)
 }
 
+/// The release a Flutter version names. FVM writes `3.47.7@beta` for a release
+/// from a channel; a channel stays as it is.
+fn flutter_release(requested: &str) -> &str {
+    let release = requested.split('@').next().unwrap_or(requested).trim();
+    release.trim_prefix('v')
+}
+
 /// Host builds cannot switch Flutter, so a pinned version (from `.fvmrc` or
 /// the pipeline) must be the one the host has installed. A channel such as
 /// `stable` is not checked, since a host checkout of a tag reports no
 /// channel. `Ok` and `Err` both carry the line for the build log.
 fn check_host_flutter(requested: &str, found: Result<String, String>) -> Result<String, String> {
-    // FVM writes `3.47.7@beta` for a release from a channel.
-    let pinned = requested.split('@').next().unwrap_or(requested).trim();
-    let pinned = pinned.trim_prefix('v');
+    let pinned = flutter_release(requested);
     let is_version = pinned.starts_with(|c: char| c.is_ascii_digit());
     match (is_version, found) {
         (true, Ok(found)) if found == pinned => Ok(format!(
@@ -1918,7 +1924,7 @@ impl Drop for IosSigningCleanup {
 /// in this runner or another runner process of the account, take turns
 /// through this lock from keychain setup to cleanup.
 struct IosSigningLock {
-    _file: fs::File,
+    file: fs::File,
 }
 
 impl IosSigningLock {
@@ -1935,7 +1941,17 @@ impl IosSigningLock {
             .with_context(|| format!("failed to open iOS signing lock {}", path.display()))?;
         file.lock()
             .with_context(|| format!("failed to lock {}", path.display()))?;
-        Ok(Self { _file: file })
+        Ok(Self { file })
+    }
+}
+
+impl Drop for IosSigningLock {
+    /// Closing the file is not enough: a process that another thread is just
+    /// starting holds a copy of it for a moment, and the lock with it.
+    fn drop(&mut self) {
+        if let Err(error) = self.file.unlock() {
+            eprintln!("Warning: failed to release the iOS signing lock: {error}");
+        }
     }
 }
 
@@ -2282,6 +2298,7 @@ fn write_export_options_plist(
 fn install_ios_signing_bundle(
     signing_workspace: &Path,
     bundle: &RunnerIosSigningBundle,
+    lock: IosSigningLock,
 ) -> anyhow::Result<(IosSigningMaterialization, IosSigningCleanup)> {
     require_ios_signing_user_session()?;
     anyhow::ensure!(
@@ -2356,7 +2373,6 @@ fn install_ios_signing_bundle(
     let keychain_password = random_password_hex();
     let keychain_path = signing_dir.join("oore-ci-build.keychain-db");
     let kc = keychain_path.display().to_string();
-    let lock = IosSigningLock::acquire()?;
     let mut journal = IosCleanupJournal {
         keychain_path: keychain_path.clone(),
         original_default_keychain: None,
@@ -2945,7 +2961,11 @@ fn adapt_ios_command_for_signing(
     if !is_ios_flutter_build_command(command) {
         return Ok(command.to_string());
     }
-    let mut args: Vec<String> = command.split_whitespace().map(str::to_string).collect();
+    let mut args: Vec<String> = command
+        .replace("\\\n", " ")
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
     if args.len() < 3 {
         return Ok(command.to_string());
     }
@@ -3032,14 +3052,16 @@ fn normalize_stage_command_for_execution(
         && let Some(define_file) = dart_define_file
         && is_flutter_build_command(&normalized)
     {
-        normalized = with_dart_define_file(&normalized, define_file);
+        normalized = with_dart_define_file(&normalized, define_file)?;
     }
     let mut ios_applied = false;
     if stage_name == "build"
         && let Some(export_method) = ios_export_method
         && is_ios_flutter_build_command(&normalized)
     {
-        normalized = adapt_ios_command_for_signing(&normalized, export_method)?;
+        normalized = edit_each_command(&normalized, |command| {
+            adapt_ios_command_for_signing(command, export_method)
+        })?;
         ios_applied = true;
     }
     Ok((normalized, ios_applied))
@@ -3068,16 +3090,12 @@ fn validate_ios_cleanup_journal(
         }),
         "iOS cleanup journal contains an invalid provisioning profile path"
     );
-    match &journal.original_default_keychain {
-        Some(default_keychain) => anyhow::ensure!(
-            journal.original_keychains.contains(default_keychain),
-            "iOS cleanup journal has no original default keychain"
-        ),
-        None => anyhow::ensure!(
-            journal.original_keychains.is_empty() && journal.installed_profiles.is_empty(),
-            "iOS cleanup journal mixes legacy global state with headless signing state"
-        ),
-    }
+    // The default keychain need not be in the search list.
+    anyhow::ensure!(
+        journal.original_default_keychain.is_some()
+            || (journal.original_keychains.is_empty() && journal.installed_profiles.is_empty()),
+        "iOS cleanup journal mixes legacy global state with headless signing state"
+    );
     Ok(())
 }
 
@@ -3087,6 +3105,11 @@ fn ensure_legacy_workspace_has_no_residue(path: &Path) -> anyhow::Result<()> {
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
     };
+    // Anyone can create this path in /tmp; only this account's is a leftover.
+    #[cfg(unix)]
+    if std::os::unix::fs::MetadataExt::uid(&metadata) != current_uid()? {
+        return Ok(());
+    }
     anyhow::ensure!(
         metadata.is_dir() && !metadata.file_type().is_symlink(),
         "legacy runner workspace {} is not a trusted directory; remove it before starting the runner",
@@ -3450,9 +3473,10 @@ fn heartbeat_capabilities(
     capabilities
 }
 
-/// The runner's HTTP client. Uploads can take long, so it bounds connecting
-/// and each wait for response bytes rather than whole requests; small JSON
-/// calls add `CONTROL_REQUEST_TIMEOUT`.
+/// The runner's HTTP client. It bounds connecting and each wait for response
+/// bytes; small JSON calls add `CONTROL_REQUEST_TIMEOUT`. The wait for the
+/// first response byte includes sending the body, so files go through
+/// `oore_google_play::upload_client` instead.
 fn runner_http_client() -> anyhow::Result<reqwest::Client> {
     reqwest::Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
@@ -4198,6 +4222,7 @@ impl ResolvedExecutionPlan {
             .or(plan.flutter_version)
             .or(fallback_flutter)
             .unwrap_or_else(|| DEFAULT_FLUTTER_VERSION.to_string());
+        let flutter_version = flutter_release(&flutter_version).to_string();
         Self {
             needs_xcode: needs_xcode(&plan.platforms),
             platforms: plan.platforms,
@@ -4382,8 +4407,7 @@ fn read_fvmrc_version(workspace: &Path) -> anyhow::Result<Option<String>> {
     if !fvmrc_path.exists() {
         return Ok(None);
     }
-    let raw = fs::read_to_string(&fvmrc_path)
-        .map_err(|e| anyhow::anyhow!("failed to read {}: {e}", fvmrc_path.display()))?;
+    let raw = publish::read_workspace_text(workspace, &fvmrc_path)?;
     let trimmed = raw.trim();
     anyhow::ensure!(!trimmed.is_empty(), "{} is empty", fvmrc_path.display());
 
@@ -4789,16 +4813,30 @@ if ! git submodule update --init --recursive; then
 fi
 "#;
     let (preview_prefix, script_prefix, extra_env) = if let Some(sha) = commit_sha {
+        anyhow::ensure!(
+            matches!(sha.len(), 40 | 64) && sha.bytes().all(|byte| byte.is_ascii_hexdigit()),
+            "Build commit is not a full commit SHA (40 or 64 hexadecimal characters) — cannot checkout source"
+        );
+        let sha = sha.to_ascii_lowercase();
         (
             format!("git fetch --depth 1 <repo> {sha} && git checkout FETCH_HEAD"),
-            "set -eu\ngit init\ngit fetch --depth 1 \"$OORE_REPO\" \"$OORE_SHA\"\ngit checkout FETCH_HEAD\n",
+            // FETCH_HEAD, not HEAD: an annotated tag's SHA is not its commit's.
+            r#"set -eu
+git init
+git fetch --depth 1 -- "$OORE_REPO" "$OORE_SHA"
+if [ "$(git rev-parse --verify FETCH_HEAD)" != "$OORE_SHA" ]; then
+  echo "[oore-checkout] the repository returned a different commit than $OORE_SHA" >&2
+  exit 93
+fi
+git checkout FETCH_HEAD
+"#,
             ("OORE_SHA", sha),
         )
     } else if let Some(branch) = branch {
         (
             format!("git clone --depth 1 --branch {branch} <repo> ."),
-            "set -eu\ngit clone --depth 1 --branch \"$OORE_BRANCH\" \"$OORE_REPO\" .\n",
-            ("OORE_BRANCH", branch),
+            "set -eu\ngit clone --depth 1 --branch \"$OORE_BRANCH\" -- \"$OORE_REPO\" .\n",
+            ("OORE_BRANCH", branch.to_string()),
         )
     } else {
         anyhow::bail!("Build has neither commit_sha nor branch — cannot checkout source");
@@ -4808,7 +4846,7 @@ fi
         shell_script: format!("{script_prefix}{SUBMODULE_SCRIPT}"),
         env: vec![
             ("OORE_REPO".to_string(), repo_url.to_string()),
-            (extra_env.0.to_string(), extra_env.1.to_string()),
+            (extra_env.0.to_string(), extra_env.1),
         ],
     })
 }
@@ -5341,10 +5379,24 @@ async fn execute_build_steps(
 
     // A failed lookup here is not fatal: the publish step reloads the plan
     // and reports the error where the user looks for it.
-    let build_play_bundle = rjob
-        .fetch_signed::<RunnerPublishPlan>("publish", "publish settings", false)
-        .await
-        .is_ok_and(|plan| plan.google_play.is_some());
+    let fetch_plan =
+        || rjob.fetch_signed::<RunnerPublishPlan>("publish", "publish settings", false);
+    let mut publish_plan = fetch_plan().await;
+    if publish_plan.is_err() {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        publish_plan = fetch_plan().await;
+    }
+    let build_play_bundle = match publish_plan {
+        Ok(plan) => plan.google_play.is_some(),
+        Err(error) => {
+            rjob.stderr(
+                log_seq,
+                &format!("[oore-publish] Warning: could not read the publish settings, so the default Android build makes no App Bundle for Google Play: {error:#}"),
+            )
+            .await;
+            false
+        }
+    };
     let execution_plan = match resolve_execution_plan(&workspace, snapshot, build_play_bundle)
         .and_then(|plan| {
             require_host_can_build(std::env::consts::OS, &plan.platforms, plan.isolation)?;
@@ -5526,7 +5578,8 @@ async fn execute_build_steps(
     }
 
     // Flutter expects dart-defines to be materialized in a file. When pipeline
-    // env vars are provided, create a temporary .env and pass it to flutter build.
+    // env vars are provided, create a temporary .env and pass it to flutter build,
+    // under another name when the app has a .env of its own.
     // Secret-backed values stay out of the define file so they are never
     // compiled into the app; commands can still pass them explicitly.
     let dart_defines: Vec<&PipelineEnvVar> = execution_plan
@@ -5544,7 +5597,12 @@ async fn execute_build_steps(
             content.push_str(&pair.value);
             content.push('\n');
         }
-        let define_file_path = workspace.join(".env");
+        let define_file = if workspace.join(".env").exists() {
+            ".oore-defines.env"
+        } else {
+            ".env"
+        };
+        let define_file_path = workspace.join(define_file);
         if let Err(e) = write_private_file(&define_file_path, content.as_bytes()) {
             return (
                 steps,
@@ -5554,7 +5612,7 @@ async fn execute_build_steps(
                 )),
             );
         }
-        Some(".env".to_string())
+        Some(define_file.to_string())
     };
 
     let vm = match execution_plan.isolation {
@@ -5996,6 +6054,11 @@ Install the required tooling on the runner, set isolation: vm, or override build
                     Err(error) => {
                         rjob.stderr(log_seq, &format!("[oore-signing] {error:#}"))
                             .await;
+                        rjob.stdout(
+                            log_seq,
+                            &step_end_marker(signing_step_name, "failed", Some(1)),
+                        )
+                        .await;
                         return (steps, Err(error));
                     }
                 }
@@ -6014,8 +6077,19 @@ Install the required tooling on the runner, set isolation: vm, or override build
                         )),
                     );
                 };
+                // Another iOS build on this runner may be signing.
+                let lock = tokio::select! {
+                    lock = tokio::task::spawn_blocking(IosSigningLock::acquire) => {
+                        lock.map_err(anyhow::Error::from).flatten()
+                    }
+                    () = rjob.poll_cancellation(authority.clone()) => Err(authority.terminated()),
+                };
+                let lock = match lock {
+                    Ok(lock) => lock,
+                    Err(error) => return (steps, Err(error)),
+                };
                 let (materialization, mut cleanup) =
-                    match install_ios_signing_bundle(&signing_workspace, bundle) {
+                    match install_ios_signing_bundle(&signing_workspace, bundle, lock) {
                         Ok(prepared) => prepared,
                         Err(error) => return (steps, Err(error)),
                     };
@@ -7543,6 +7617,20 @@ async fn remove_leftover_device(workspace: &Path, step_stem: &str) {
     let _ = tokio::time::timeout(Duration::from_secs(60), command.status()).await;
 }
 
+/// The capture a device step saved. The step controls the workspace, so a
+/// link, or a path that leaves the workspace, is refused: the runner would
+/// upload one of its own files.
+fn device_capture_path(workspace: &Path, file_name: &str) -> Option<PathBuf> {
+    let path = workspace.join(devices::CAPTURES_SUBDIR).join(file_name);
+    if !fs::symlink_metadata(&path).ok()?.is_file() {
+        return None;
+    }
+    let resolved = path.canonicalize().ok()?;
+    resolved
+        .starts_with(workspace.canonicalize().ok()?)
+        .then_some(resolved)
+}
+
 /// Uploads the screenshot a failed device step saved, as a build artifact,
 /// since the build stops before the artifacts step.
 async fn upload_device_capture(
@@ -7552,10 +7640,9 @@ async fn upload_device_capture(
     step_stem: &str,
 ) {
     let file_name = format!("{step_stem}.png");
-    let path = workspace.join(devices::CAPTURES_SUBDIR).join(&file_name);
-    if !path.is_file() {
+    let Some(path) = device_capture_path(workspace, &file_name) else {
         return;
-    }
+    };
     let name = format!("device-failure-{file_name}");
     let line = match upload_artifact_file(
         rjob,
@@ -7587,17 +7674,16 @@ fn copy_declared_test_report(
             "step '{step_name}' declares reports.tests {report}, but the file was not written"
         ));
     }
-    let inside_workspace = matches!(
-        (source.canonicalize(), workspace.canonicalize()),
-        (Ok(s), Ok(w)) if s.starts_with(&w)
-    );
-    if !inside_workspace {
-        return Err(format!(
-            "step '{step_name}' declares reports.tests {report}, which resolves outside the workspace"
-        ));
-    }
+    let resolved = match (source.canonicalize(), workspace.canonicalize()) {
+        (Ok(s), Ok(w)) if s.starts_with(&w) => s,
+        _ => {
+            return Err(format!(
+                "step '{step_name}' declares reports.tests {report}, which resolves outside the workspace"
+            ));
+        }
+    };
     // The collector skips larger reports anyway; do not copy them first.
-    if fs::metadata(&source).map_or(0, |meta| meta.len()) > test_reports::MAX_REPORT_FILE_BYTES {
+    if fs::metadata(&resolved).map_or(0, |meta| meta.len()) > test_reports::MAX_REPORT_FILE_BYTES {
         return Err(format!(
             "step '{step_name}' declares reports.tests {report}, which is larger than {} MiB and is skipped",
             test_reports::MAX_REPORT_FILE_BYTES / (1024 * 1024)
@@ -7607,15 +7693,29 @@ fn copy_declared_test_report(
         .extension()
         .and_then(|ext| ext.to_str())
         .unwrap_or("json");
+    if test_reports::is_linked_dir(reports_dir) {
+        return Err(format!(
+            "could not read reports.tests {report}: the reports directory is a link"
+        ));
+    }
+    let target = reports_dir.join(format!(
+        "{}-declared.{extension}",
+        report_file_stem(step_name)
+    ));
+    // The step may have left a link at the target. Remove it and create a new
+    // file, so the copy never writes through it.
     fs::create_dir_all(reports_dir)
+        .and_then(|_| match fs::remove_file(&target) {
+            Err(error) if error.kind() != ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        })
         .and_then(|_| {
-            fs::copy(
-                &source,
-                reports_dir.join(format!(
-                    "{}-declared.{extension}",
-                    report_file_stem(step_name)
-                )),
-            )
+            let mut from = fs::File::open(&resolved)?;
+            let mut to = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&target)?;
+            std::io::copy(&mut from, &mut to)
         })
         .map(|_| ())
         .map_err(|error| format!("could not read reports.tests {report}: {error}"))
@@ -7632,13 +7732,18 @@ async fn report_step_tests(
     device: Option<String>,
 ) {
     let masker = &log_seq.masker;
-    let Some(mut report) =
+    let (report, unreadable) =
         test_reports::collect_test_reports(reports_dir, workspaces, step_name, |text| {
             masker.mask(text)
-        })
-    else {
-        return;
-    };
+        });
+    for file in unreadable {
+        let line = format!(
+            "[oore-tests] Could not read {file}: it is not a complete JSON or JUnit report under {} MiB",
+            test_reports::MAX_REPORT_FILE_BYTES / (1024 * 1024)
+        );
+        rjob.stderr(log_seq, &line).await;
+    }
+    let Some(mut report) = report else { return };
     report.device = device;
     rjob.stdout(log_seq, &test_reports::summary_line(&report))
         .await;
@@ -8010,11 +8115,110 @@ fn is_flutter_build_command(command: &str) -> bool {
     args.windows(2).any(|window| window == ["flutter", "build"])
 }
 
-fn with_dart_define_file(command: &str, define_file: &str) -> String {
-    if command.contains("--dart-define-from-file=") {
-        return command.to_string();
+/// `command` without the `\` that joins its last line to the next, so that a
+/// flag can follow it.
+fn without_line_continuation(command: &str) -> &str {
+    let mut body = command;
+    while let Some(rest) = body.strip_suffix('\\') {
+        let escaped = rest.len() - rest.trim_end_matches('\\').len();
+        if escaped % 2 == 1 {
+            break;
+        }
+        body = rest.trim_end();
     }
-    format!("{command} --dart-define-from-file={define_file}")
+    body
+}
+
+/// Applies `edit` to each command of a shell text, leaving what joins them
+/// (`&&`, `;`, `|`, line ends, comments) and the blanks around them alone.
+fn edit_each_command(
+    text: &str,
+    mut edit: impl FnMut(&str) -> anyhow::Result<String>,
+) -> anyhow::Result<String> {
+    let mut out = String::with_capacity(text.len());
+    let mut finish = |out: &mut String, command: &str| -> anyhow::Result<()> {
+        let body = without_line_continuation(command.trim());
+        let start = command.len() - command.trim_start().len();
+        out.push_str(&command[..start]);
+        if !body.is_empty() {
+            out.push_str(&edit(body)?);
+            out.push_str(&command[start + body.len()..]);
+        }
+        Ok(())
+    };
+    let mut start = 0;
+    let mut quote = None;
+    let mut comment = false;
+    // What closes each open `$(…)`, `<(…)` and `${…}`. They belong to the
+    // command around them, so nothing splits inside.
+    let mut open = Vec::new();
+    let mut previous = '\n';
+    let mut chars = text.char_indices().peekable();
+    while let Some((index, c)) = chars.next() {
+        let before = std::mem::replace(&mut previous, c);
+        if comment {
+            if c == '\n' {
+                comment = false;
+                out.push_str(&text[start..=index]);
+                start = index + 1;
+            }
+            continue;
+        }
+        if c == '\\' && quote != Some('\'') {
+            chars.next();
+            continue;
+        }
+        if let Some(mark) = quote {
+            if c == mark {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '\'' | '"' | '`' => quote = Some(c),
+            '{' if before == '$' => open.push('}'),
+            '(' if matches!(before, '$' | '<' | '>') || open.last() == Some(&')') => {
+                open.push(')');
+            }
+            _ if open.last() == Some(&c) => {
+                open.pop();
+            }
+            _ if !open.is_empty() => {}
+            '#' if before.is_whitespace() => {
+                finish(&mut out, &text[start..index])?;
+                start = index;
+                comment = true;
+            }
+            // `2>&1` and `&>file` are redirections.
+            '&' if matches!(before, '>' | '<')
+                || chars.peek().is_some_and(|&(_, next)| next == '>') => {}
+            '&' | '|' | ';' | '(' | ')' | '\n' => {
+                finish(&mut out, &text[start..index])?;
+                out.push(c);
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    if comment {
+        out.push_str(&text[start..]);
+    } else {
+        finish(&mut out, &text[start..])?;
+    }
+    Ok(out)
+}
+
+/// Gives every `flutter build` in `command` the pipeline's variables.
+fn with_dart_define_file(command: &str, define_file: &str) -> anyhow::Result<String> {
+    edit_each_command(command, |command| {
+        Ok(
+            if is_flutter_build_command(command) && !command.contains("--dart-define-from-file=") {
+                format!("{command} --dart-define-from-file={define_file}")
+            } else {
+                command.to_string()
+            },
+        )
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -8355,8 +8559,9 @@ impl<'a> RunnerJob<'a> {
             let tx = tx.clone();
             let last_line_ms = last_line_ms.clone();
             readers.push(tokio::spawn(async move {
-                let mut lines = tokio::io::BufReader::new(stream).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
+                let mut lines = tokio::io::BufReader::new(stream).split(b'\n');
+                while let Ok(Some(line)) = lines.next_segment().await {
+                    let line = String::from_utf8_lossy(line.trim_suffix(b"\r")).into_owned();
                     last_line_ms.fetch_max(opened.elapsed().as_millis() as u64, Ordering::Relaxed);
                     if tx.send((line, label)).await.is_err() {
                         break;
@@ -8548,6 +8753,12 @@ fn walk_artifact_candidates(dir: &Path) -> Vec<PathBuf> {
     result
 }
 
+/// Waits between tries at sending one artifact.
+const ARTIFACT_RETRY_DELAYS: [Duration; 3] = [
+    Duration::from_secs(1),
+    Duration::from_secs(10),
+    Duration::from_secs(30),
+];
 const ARTIFACT_UPLOAD_CHUNK_BYTES: usize = 64 * 1024;
 
 async fn compute_file_sha256(path: &std::path::Path) -> anyhow::Result<String> {
@@ -8628,7 +8839,10 @@ async fn scan_and_upload_artifacts(
                 .file_name()
                 .and_then(|name| name.to_str())
                 .unwrap_or("app.app");
-            let package_dir = workspace.join(".oore-artifacts");
+            // A device and a simulator bundle can share a name.
+            let package_dir = workspace
+                .join(".oore-artifacts")
+                .join(artifacts.len().to_string());
             fs::create_dir_all(&package_dir)?;
             let package_path = package_dir.join(format!("{bundle_name}.zip"));
             let status = tokio::process::Command::new("ditto")
@@ -8687,8 +8901,47 @@ async fn scan_and_upload_artifacts(
     Ok(())
 }
 
-/// Reserves, uploads and completes one build artifact.
+/// Whether sending the artifact again may work: the connection broke, or the
+/// server had a problem.
+fn upload_may_work_later(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<reqwest::Error>())
+        .any(|error| match error.status() {
+            Some(status) => !runner_response_is_terminal(status),
+            None => !error.is_builder(),
+        })
+}
+
+/// Sends one build artifact, again after a short network cut. Each try
+/// reserves a new upload, because an upload address works once.
 async fn upload_artifact_file(
+    rjob: RunnerJob<'_>,
+    path: &Path,
+    artifact_type: &str,
+    name: &str,
+    metadata: serde_json::Value,
+) -> anyhow::Result<()> {
+    let mut delays = ARTIFACT_RETRY_DELAYS.iter();
+    loop {
+        let error =
+            match try_upload_artifact(rjob, path, artifact_type, name, metadata.clone()).await {
+                Ok(()) => return Ok(()),
+                Err(error) => error,
+            };
+        let Some(delay) = delays.next().filter(|_| upload_may_work_later(&error)) else {
+            return Err(error);
+        };
+        eprintln!(
+            "  Could not upload {name} ({error:#}); trying again in {}s",
+            delay.as_secs()
+        );
+        tokio::time::sleep(*delay).await;
+    }
+}
+
+/// Reserves, uploads and completes one build artifact.
+async fn try_upload_artifact(
     rjob: RunnerJob<'_>,
     path: &Path,
     artifact_type: &str,
@@ -8709,6 +8962,10 @@ async fn upload_artifact_file(
 
     let resp = reserve_artifact(rjob, name, body).await?;
     let create_resp: oore_contract::CreateArtifactResponse = resp.json().await?;
+    // The build already has a file with this content; there is nothing to send.
+    if create_resp.artifact.state == "available" {
+        return Ok(());
+    }
     let artifact_id = create_resp.artifact.id;
     let upload_url = runner_artifact_upload_url(rjob.daemon_url, &create_resp.upload_url);
 
@@ -8721,15 +8978,20 @@ async fn upload_artifact_file(
         let file = tokio::fs::File::open(path)
             .await
             .with_context(|| format!("failed to open artifact {name}"))?;
-        let response = rjob
-            .client
+        let response = oore_google_play::upload_client()?
             .put(&upload_url)
+            .timeout(oore_google_play::upload_time_limit(
+                file_size.unsigned_abs(),
+            ))
             .header(reqwest::header::CONTENT_LENGTH, file_size.to_string())
             .body(artifact_upload_body(file))
             .send()
-            .await?;
-        if !response.status().is_success() {
-            anyhow::bail!("upload returned HTTP {}", response.status());
+            .await
+            // The address lets anyone upload in the build's name.
+            .map_err(reqwest::Error::without_url)?;
+        if let Err(error) = response.error_for_status_ref() {
+            return Err(anyhow::Error::new(error.without_url())
+                .context(format!("upload returned HTTP {}", response.status())));
         }
         let response = rjob
             .post(&format!("artifacts/{artifact_id}/complete"))
@@ -8738,8 +9000,9 @@ async fn upload_artifact_file(
             })
             .send()
             .await?;
-        if !response.status().is_success() {
-            anyhow::bail!("completion returned HTTP {}", response.status());
+        if let Err(error) = response.error_for_status_ref() {
+            return Err(anyhow::Error::new(error.without_url())
+                .context(format!("completion returned HTTP {}", response.status())));
         }
         let _: CompleteArtifactResponse = response.json().await?;
         Ok::<_, anyhow::Error>(())
@@ -8770,9 +9033,9 @@ async fn reserve_artifact(
             .await
             .with_context(|| format!("failed to reserve artifact {name}"))?;
         let status = resp.status();
-        if status.is_success() {
+        let Err(rejected) = resp.error_for_status_ref() else {
             return Ok(resp);
-        }
+        };
         if !fell_back
             && status == reqwest::StatusCode::BAD_REQUEST
             && body["artifact_type"] == "aab"
@@ -8790,7 +9053,9 @@ async fn reserve_artifact(
                 continue;
             }
         }
-        anyhow::bail!("artifact reservation failed for {name} (HTTP {status})");
+        return Err(anyhow::Error::new(rejected.without_url()).context(format!(
+            "artifact reservation failed for {name} (HTTP {status})"
+        )));
     }
 }
 
@@ -9132,6 +9397,8 @@ mod ios_signing_lock_tests {
         let held = super::IosSigningLock::acquire_at(&path).unwrap();
         let other = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
         std::assert_matches!(other.try_lock(), Err(std::fs::TryLockError::WouldBlock));
+        // A process that is just being started still has a copy of the file.
+        let _copy = held.file.try_clone().unwrap();
         drop(held);
         other.try_lock().unwrap();
     }
@@ -9321,13 +9588,13 @@ mod tests {
     #[test]
     fn declared_test_reports_are_copied_for_collection() {
         let workspace = TempDir::new("oore-declared-report-ws");
-        let reports = TempDir::new("oore-declared-report-out");
+        let reports = workspace.join(super::test_reports::TEST_REPORTS_SUBDIR);
         workspace.write("build/tests.json", "{}");
 
         super::copy_declared_test_report(
             workspace.path(),
             "build/tests.json",
-            reports.path(),
+            &reports,
             "Unit tests",
         )
         .unwrap();
@@ -9336,7 +9603,7 @@ mod tests {
         let error = super::copy_declared_test_report(
             workspace.path(),
             "build/missing.xml",
-            reports.path(),
+            &reports,
             "Unit tests",
         )
         .unwrap_err();
@@ -9348,13 +9615,9 @@ mod tests {
             .unwrap()
             .set_len(super::test_reports::MAX_REPORT_FILE_BYTES + 1)
             .unwrap();
-        let error = super::copy_declared_test_report(
-            workspace.path(),
-            "build/huge.json",
-            reports.path(),
-            "Huge",
-        )
-        .unwrap_err();
+        let error =
+            super::copy_declared_test_report(workspace.path(), "build/huge.json", &reports, "Huge")
+                .unwrap_err();
         assert!(
             error.contains("larger than 64 MiB and is skipped"),
             "{error}"
@@ -9365,6 +9628,171 @@ mod tests {
             super::report_file_stem("Build iOS (pro)"),
             "Build-iOS--pro-"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn declared_test_reports_never_write_through_links() {
+        use std::os::unix::fs::symlink;
+
+        let outside = TempDir::new("oore-declared-report-outside");
+        let victim = outside.write("victim.json", "original");
+        let copy = |workspace: &TempDir| {
+            super::copy_declared_test_report(
+                workspace.path(),
+                "tests.json",
+                &workspace.join(super::test_reports::TEST_REPORTS_SUBDIR),
+                "Unit",
+            )
+        };
+
+        let workspace = TempDir::new("oore-declared-report-link");
+        workspace.write("tests.json", "{}");
+        let target = workspace.join(".oore/test-reports/Unit-declared.json");
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        symlink(&victim, &target).unwrap();
+        let file_link = copy(&workspace);
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "original");
+        file_link.unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "{}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_report_directories_are_refused() {
+        use std::os::unix::fs::symlink;
+
+        for (link, to) in [(".oore/test-reports", "reports"), (".oore", "")] {
+            let outside = TempDir::new("oore-report-dir-outside");
+            let kept = outside.write("reports/kept.json", "original");
+            let workspace = TempDir::new("oore-report-dir-link");
+            workspace.write("tests.json", "{}");
+            let link = workspace.join(link);
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            symlink(outside.join(to), &link).unwrap();
+            let reports = workspace.join(super::test_reports::TEST_REPORTS_SUBDIR);
+            let result =
+                super::copy_declared_test_report(workspace.path(), "tests.json", &reports, "Unit");
+            assert!(result.is_err(), "copied through {}", link.display());
+            super::test_reports::collect_test_reports(
+                &reports,
+                &[workspace.path().to_path_buf()],
+                "Unit",
+                str::to_string,
+            );
+            assert!(kept.exists(), "removed through {}", link.display());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn device_captures_stay_in_the_workspace() {
+        use std::os::unix::fs::symlink;
+
+        let outside = TempDir::new("oore-capture-outside");
+        let secret = outside.write("ui.png", "host file");
+        let workspace = TempDir::new("oore-capture-ws");
+        let captures = workspace.join(super::devices::CAPTURES_SUBDIR);
+        workspace.write(".oore/device-captures/ok.png", "png");
+        assert!(super::device_capture_path(workspace.path(), "ok.png").is_some());
+
+        symlink(&secret, captures.join("ui.png")).unwrap();
+        assert_eq!(
+            super::device_capture_path(workspace.path(), "ui.png"),
+            None,
+            "linked file"
+        );
+        std::fs::remove_dir_all(&captures).unwrap();
+        symlink(outside.path(), &captures).unwrap();
+        assert_eq!(
+            super::device_capture_path(workspace.path(), "ui.png"),
+            None,
+            "linked directory"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fvmrc_links_out_of_the_workspace_are_refused() {
+        let outside = TempDir::new("oore-fvmrc-outside");
+        let secret = outside.write("secret", "host-secret");
+        let workspace = TempDir::new("oore-fvmrc-ws");
+        std::os::unix::fs::symlink(&secret, workspace.join(".fvmrc")).unwrap();
+        let error = super::read_fvmrc_version(workspace.path())
+            .unwrap_err()
+            .to_string();
+        assert!(!error.contains("host-secret"), "{error}");
+    }
+
+    /// Runs the runner's checkout script against a local repository.
+    #[cfg(unix)]
+    fn run_checkout_script(
+        dir: &TempDir,
+        name: &str,
+        sha: &str,
+    ) -> anyhow::Result<std::process::Output> {
+        let checkout = super::build_checkout_invocation(
+            &dir.join("origin").to_string_lossy(),
+            Some(sha),
+            None,
+        )?;
+        let workspace = dir.join(name);
+        std::fs::create_dir_all(&workspace)?;
+        Ok(std::process::Command::new("sh")
+            .args(["-c", &checkout.shell_script])
+            .envs(checkout.env)
+            .current_dir(workspace)
+            .output()?)
+    }
+
+    #[cfg(unix)]
+    fn checkout_origin(dir: &TempDir) -> String {
+        let script = "set -eu; git init -q -b main origin; cd origin; \
+            git config user.name t; git config user.email t@example.com; \
+            git config commit.gpgsign false; git config tag.gpgsign false; \
+            echo a > a; git add a; git commit -qm a; git tag -am v1 v1; git rev-parse HEAD v1";
+        let output = std::process::Command::new("sh")
+            .args(["-c", script])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checkout_commit_is_never_a_git_option() {
+        let dir = TempDir::new("oore-checkout-option");
+        checkout_origin(&dir);
+        let marker = dir.join("marker");
+        let sha = format!(
+            "--upload-pack=touch '{}'; git-upload-pack",
+            marker.display()
+        );
+        let result = run_checkout_script(&dir, "ws", &sha);
+        assert!(!marker.exists(), "the commit value ran a command");
+        assert!(result.is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checkout_takes_only_a_full_commit_sha() {
+        let dir = TempDir::new("oore-checkout-sha");
+        let shas = checkout_origin(&dir);
+        // The commit, and the annotated tag object a tag push reports.
+        for (index, sha) in shas.lines().enumerate() {
+            let output = run_checkout_script(&dir, &format!("ok{index}"), sha).unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert!(dir.join(format!("ok{index}/a")).is_file());
+        }
+        let short = &shas[..12];
+        for sha in ["main", "refs/heads/main", "", short, &format!("{short}\n")] {
+            assert!(
+                run_checkout_script(&dir, "refused", sha).is_err(),
+                "accepted {sha:?}"
+            );
+        }
     }
 
     #[test]
@@ -9516,7 +9944,7 @@ mod tests {
         let workspace = TempDir::new("oore-vm-plan-test");
         workspace.write(
             ".fvmrc",
-            r#"{"flutter": "3.47.7", "flavors": {"prod": "3.44.9"}, "updateVscodeSettings": true}"#,
+            r#"{"flutter": "3.47.7@beta", "flavors": {"prod": "3.44.9"}, "updateVscodeSettings": true}"#,
         );
         workspace.write(
             ".oore.yaml",
@@ -9542,6 +9970,77 @@ mod tests {
         assert_eq!(
             plan_commands(&plan, StepPhase::PreBuild),
             vec!["flutter pub get"]
+        );
+    }
+
+    #[test]
+    fn flags_reach_every_flutter_build_of_a_step() {
+        let run = |command: &str, export| {
+            super::normalize_stage_command_for_execution("build", command, Some("d.env"), export)
+                .unwrap()
+                .0
+        };
+        let define = "--dart-define-from-file=d.env";
+        assert_eq!(
+            run(
+                "flutter build apk && flutter build appbundle > log.txt 2>&1 # both",
+                None
+            ),
+            format!(
+                "flutter build apk {define} && flutter build appbundle > log.txt 2>&1 {define} # both"
+            )
+        );
+        assert_eq!(
+            run("(cd app && flutter build apk)\necho 'done; ok'\n", None),
+            format!("(cd app && flutter build apk {define})\necho 'done; ok'\n")
+        );
+        // A signed iOS build keeps the commands around it.
+        assert_eq!(
+            run(
+                "make icons\nflutter build ios \\\n  --release && ./after.sh --fast",
+                Some(IosExportMethod::AppStore)
+            ),
+            format!(
+                "make icons\nflutter build ipa --release {define} --no-codesign && ./after.sh --fast"
+            )
+        );
+        // Text inside an expansion belongs to the command around it.
+        for args in [
+            "--build-number=$(git rev-list --count HEAD | tail -1)",
+            "--build-number=$((BASE + (2 * 3)))",
+            "--build-name=${V:-a;b} --release",
+            "--build-name=$(echo ${V:-1.2})",
+            "--build-number=`git rev-list HEAD | wc -l`",
+            "--build-number=\"$(date +%s)\"",
+        ] {
+            assert_eq!(
+                run(&format!("flutter build apk {args} && echo done"), None),
+                format!("flutter build apk {args} {define} && echo done")
+            );
+            assert_eq!(
+                run(
+                    &format!("flutter build ipa {args}; echo done"),
+                    Some(IosExportMethod::AppStore)
+                ),
+                format!("flutter build ipa {args} {define} --no-codesign; echo done")
+            );
+        }
+        // The flag goes before a line continuation, not after it.
+        for next in [
+            "&& flutter pub get",
+            "| tee log",
+            "; echo done",
+            "",
+            "\\\n && ls",
+        ] {
+            assert_eq!(
+                run(&format!("flutter build apk --release \\\n  {next}"), None),
+                format!("flutter build apk --release {define} \\\n  {next}")
+            );
+        }
+        assert_eq!(
+            run("flutter build apk --name=a\\\\", None),
+            format!("flutter build apk --name=a\\\\ {define}")
         );
     }
 
@@ -10178,7 +10677,9 @@ mod build_lifecycle_tests {
 
 #[cfg(test)]
 mod artifact_reservation_tests {
-    use super::{RunnerJob, reserve_artifact, test_support};
+    use std::time::Duration;
+
+    use super::{RunnerJob, reserve_artifact, test_support, upload_artifact_file};
 
     async fn mock(responses: &[(u16, &str)]) -> (String, test_support::MockServer) {
         let replies = responses.iter().map(|&(s, b)| (s, b.to_string())).collect();
@@ -10195,6 +10696,102 @@ mod artifact_reservation_tests {
             body,
         )
         .await
+    }
+
+    /// Uploads one file with a client that waits 100 ms for a response, to a
+    /// daemon whose storage answers after 300 ms. Returns the paths called.
+    async fn upload(state: &str) -> Vec<String> {
+        let state = state.to_string();
+        let (url, daemon) = test_support::mock_http(move |_, req| {
+            if req.line.contains("local-upload") {
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            let upload_url = if state == "pending" {
+                "http://x/v1/artifacts/local-upload/t"
+            } else {
+                ""
+            };
+            let artifact = serde_json::json!({
+                "id": "a1", "build_id": "b1", "name": "app.apk", "artifact_type": "apk",
+                "file_path": "", "file_size": 3, "checksum": null, "metadata": {},
+                "created_at": 0, "state": state,
+            });
+            Some((
+                200,
+                serde_json::json!({
+                    "artifact": artifact, "upload_url": upload_url, "status": "available",
+                })
+                .to_string(),
+            ))
+        })
+        .await;
+        let dir = test_support::TempDir::new("oore-upload-test");
+        let file = dir.join("app.apk");
+        std::fs::write(&file, "apk").unwrap();
+        let config = test_support::runner_config(&url);
+        let client = reqwest::Client::builder()
+            .read_timeout(Duration::from_millis(100))
+            .build()
+            .unwrap();
+        upload_artifact_file(
+            RunnerJob::new(&client, &url, &config, "b1", ""),
+            &file,
+            "apk",
+            "app.apk",
+            serde_json::json!({}),
+        )
+        .await
+        .unwrap();
+        daemon.await.into_iter().map(|r| r.line).collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_upload_may_outlast_the_wait_for_other_responses() {
+        assert_eq!(upload("pending").await.len(), 3);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_the_build_already_has_is_not_sent_again() {
+        assert_eq!(upload("available").await.len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_upload_is_sent_again_with_a_new_reservation() {
+        let created = |id: &str| {
+            let artifact = serde_json::json!({
+                "id": id, "build_id": "b1", "name": "app.apk", "artifact_type": "apk",
+                "file_path": "", "file_size": 3, "checksum": null, "metadata": {},
+                "created_at": 0, "state": "pending",
+            });
+            let upload_url = format!("http://x/v1/artifacts/local-upload/{id}");
+            serde_json::json!({
+                "artifact": artifact, "upload_url": upload_url, "status": "available",
+            })
+            .to_string()
+        };
+        let (first, second) = (created("a1"), created("a2"));
+        let (url, server) = mock(&[
+            (200, &first),
+            (502, "{}"),
+            (200, &first),
+            (200, &second),
+            (200, "{}"),
+            (200, &second),
+        ])
+        .await;
+        let dir = test_support::TempDir::new("oore-upload-retry-test");
+        let file = dir.join("app.apk");
+        std::fs::write(&file, "apk").unwrap();
+        let config = test_support::runner_config(&url);
+        let client = reqwest::Client::new();
+        let job = RunnerJob::new(&client, &url, &config, "b1", "");
+        upload_artifact_file(job, &file, "apk", "app.apk", serde_json::json!({}))
+            .await
+            .unwrap();
+        let calls: Vec<String> = server.await.into_iter().map(|r| r.line).collect();
+        assert!(calls[2].contains("a1/abort"), "{calls:?}");
+        assert!(calls[4].contains("local-upload/a2"), "{calls:?}");
+        assert!(calls[5].contains("a2/complete"), "{calls:?}");
     }
 
     const INVALID_TYPE: &str =

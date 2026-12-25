@@ -4,6 +4,7 @@
 //! upload a bundle and its deobfuscation file, set a track release, commit.
 
 use std::path::Path;
+use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
@@ -30,6 +31,30 @@ const DEFAULT_TOKEN_URI: &str = "https://oauth2.googleapis.com/token";
 /// documents as retryable.
 const PLAY_ATTEMPTS: u32 = 3;
 const PLAY_RETRY_DELAY: Duration = Duration::from_secs(1);
+
+/// The slowest upload still given time to finish, in bytes per second.
+const SLOWEST_UPLOAD: u64 = 64 * 1024;
+
+/// The client for sending large files. reqwest's read timeout also runs while
+/// a body is being sent, so this client has none; bound each request with
+/// [`upload_time_limit`] instead.
+pub fn upload_client() -> anyhow::Result<&'static reqwest::Client> {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client);
+    }
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .tcp_keepalive(Duration::from_secs(30))
+        .build()
+        .context("failed to build the upload client")?;
+    Ok(CLIENT.get_or_init(|| client))
+}
+
+/// How long a file of `bytes` may take to send and be answered.
+pub fn upload_time_limit(bytes: u64) -> Duration {
+    Duration::from_secs(120 + bytes / SLOWEST_UPLOAD)
+}
 
 /// Play limits release notes to 500 characters per language.
 pub const MAX_RELEASE_NOTES_CHARS: usize = 500;
@@ -449,10 +474,6 @@ impl<'a> PlayEdits<'a> {
         })
     }
 
-    pub fn edit_id(&self) -> &str {
-        &self.edit_id
-    }
-
     fn api(&self, path: &str) -> String {
         format!(
             "{}/{}/edits/{}{path}",
@@ -477,9 +498,9 @@ impl<'a> PlayEdits<'a> {
         let mut attempt = 1;
         loop {
             let (body, length) = file_body(path).await?;
-            let request = self
-                .http
+            let request = upload_client()?
                 .post(url)
+                .timeout(upload_time_limit(length))
                 .bearer_auth(&self.token)
                 .header("content-type", "application/octet-stream")
                 .header("content-length", length)
@@ -730,14 +751,7 @@ fn latest_crash_rate(response: &serde_json::Value, version_code: i64) -> Option<
         })
         .filter_map(|row| {
             let date: ReportingDate = serde_json::from_value(row["startTime"].clone()).ok()?;
-            let rate = row["metrics"]
-                .as_array()?
-                .iter()
-                .find(|metric| metric["metric"] == "userPerceivedCrashRate")?
-                .pointer("/decimalValue/value")?
-                .as_str()?
-                .parse::<f64>()
-                .ok()?;
+            let rate = metric_value(row, "userPerceivedCrashRate")?;
             Some(((date.year, date.month, date.day), rate))
         })
         .max_by_key(|(date, _)| *date)

@@ -20,8 +20,6 @@
 //! signs that request in as the token with gates off. Extensions never come
 //! from the wire.
 
-use crate::util::ApiFailure;
-use crate::util::{bad_request, conflict, forbidden, internal_err, not_found};
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -44,10 +42,16 @@ use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use crate::AppState;
+use crate::api_tokens::role_level;
 use crate::extractors::AuthUser;
 use crate::project_rbac::{ProjectPermission, resolve_effective_project_role, role_allows};
-use crate::session::{Ability, AuthSource, GateCheck, GatedCall, SessionInfo, current_gate};
-use crate::util::{api_err, map_store_error, now_unix};
+use crate::session::{
+    Ability, Approver, AuthSource, GateCheck, GatedCall, SessionInfo, current_gate,
+};
+use crate::util::{
+    ApiFailure, api_err, bad_request, conflict, forbidden, internal_err, map_store_error,
+    not_found, now_unix,
+};
 
 /// How long a request waits for a person.
 pub const APPROVAL_TTL_SECS: i64 = 24 * 60 * 60;
@@ -59,10 +63,14 @@ const MAX_HELD_BODY_BYTES: usize = 1024 * 1024;
 /// Answers larger than this are kept without their body.
 const MAX_RESULT_BYTES: usize = 2 * 1024 * 1024;
 
-/// Marks a request as an approved call, run as `0`'s token with gates off.
+/// Marks a request as an approved call, run as `session`'s token with gates
+/// off, and with no more rights than `approver` has.
 /// Only this module creates it; `scope_request_auth` honours it.
 #[derive(Clone)]
-pub(crate) struct ApprovedReplay(pub Box<SessionInfo>);
+pub(crate) struct ApprovedReplay {
+    pub session: Box<SessionInfo>,
+    pub approver: Approver,
+}
 
 /// Calls that change something. Only these are held; reads always run.
 pub fn is_mutating(method: &Method) -> bool {
@@ -102,8 +110,6 @@ fn open(sealed: &str, key: &[u8]) -> Option<Vec<u8>> {
         .decode(encoded)
         .ok()
 }
-
-// ── Holding a gated call ────────────────────────────────────────
 
 /// Router layer, inside `scope_request_auth`: keep a call that stopped at
 /// a gated ability and answer 202 with its approval request.
@@ -393,7 +399,7 @@ fn capitalize(value: &str) -> String {
     }
 }
 
-/// Hide values that look secret before a body is shown to anyone.
+/// Hide values that look secret in a stored call or its answer.
 fn redact(value: &mut serde_json::Value) {
     const SECRET_KEYS: &[&str] = &[
         "password",
@@ -414,7 +420,15 @@ fn redact(value: &mut serde_json::Value) {
         serde_json::Value::Object(map) => {
             for (key, item) in map.iter_mut() {
                 let lower = key.to_ascii_lowercase();
-                if SECRET_KEYS.iter().any(|s| lower.contains(s)) && !item.is_null() {
+                // Which secret or token it is, and whether there is one, is
+                // what a person needs to decide.
+                let harmless = item.is_null()
+                    || item.is_boolean()
+                    || lower.ends_with("_id")
+                    || lower.ends_with("_name")
+                    || lower == "content_type"
+                    || (lower == "secret" && item.is_object());
+                if !harmless && SECRET_KEYS.iter().any(|s| lower.contains(s)) {
                     *item = serde_json::Value::String("(hidden)".to_string());
                 } else {
                     redact(item);
@@ -425,8 +439,6 @@ fn redact(value: &mut serde_json::Value) {
         _ => {}
     }
 }
-
-// ── Reading ─────────────────────────────────────────────────────
 
 const SELECT_VIEW: &str = "SELECT a.*, p.name AS project_name, u.email AS requested_by_email, \
      d.email AS decided_by_email, tk.issued_by AS token_issued_by FROM approval_requests a \
@@ -471,28 +483,6 @@ pub async fn expire_due(pool: &SqlitePool) -> sqlx::Result<()> {
     Ok(())
 }
 
-fn parse_status(value: &str) -> ApprovalRequestStatus {
-    match value {
-        "running" => ApprovalRequestStatus::Running,
-        "approved" => ApprovalRequestStatus::Approved,
-        "failed" => ApprovalRequestStatus::Failed,
-        "denied" => ApprovalRequestStatus::Denied,
-        "expired" => ApprovalRequestStatus::Expired,
-        _ => ApprovalRequestStatus::Pending,
-    }
-}
-
-fn status_name(status: ApprovalRequestStatus) -> &'static str {
-    match status {
-        ApprovalRequestStatus::Pending => "pending",
-        ApprovalRequestStatus::Running => "running",
-        ApprovalRequestStatus::Approved => "approved",
-        ApprovalRequestStatus::Failed => "failed",
-        ApprovalRequestStatus::Denied => "denied",
-        ApprovalRequestStatus::Expired => "expired",
-    }
-}
-
 async fn web_url(pool: &SqlitePool, id: &str) -> Option<String> {
     crate::commit_checks::frontend_base_url(pool)
         .await
@@ -504,13 +494,17 @@ async fn web_url(pool: &SqlitePool, id: &str) -> Option<String> {
         })
 }
 
+/// `viewer` is `None` when the view answers the token that asked.
 async fn to_view(
     state: &AppState,
     row: &SqliteRow,
     viewer: Option<&SessionInfo>,
 ) -> ApprovalRequest {
     let id: String = row.get("id");
-    let status = parse_status(&row.get::<String, _>("status"));
+    let status = row
+        .get::<String, _>("status")
+        .parse()
+        .unwrap_or(ApprovalRequestStatus::Pending);
     let ability = row
         .get::<String, _>("ability")
         .parse()
@@ -523,6 +517,9 @@ async fn to_view(
             redact(&mut value);
             value
         });
+    // Only the token that asked sees what its call returned in full.
+    let is_requester =
+        viewer.is_none_or(|viewer| viewer.token_id() == Some(row.get::<&str, _>("token_id")));
     let result = row
         .get::<Option<i64>, _>("result_status")
         .and_then(|status| u16::try_from(status).ok())
@@ -531,7 +528,13 @@ async fn to_view(
             body: row
                 .get::<Option<String>, _>("result_body")
                 .and_then(|sealed| open(&sealed, &state.encryption_key))
-                .and_then(|bytes| serde_json::from_slice(&bytes).ok()),
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                .map(|mut value| {
+                    if !is_requester {
+                        redact(&mut value);
+                    }
+                    value
+                }),
         });
     let can_decide = match viewer {
         Some(viewer) if status == ApprovalRequestStatus::Pending => {
@@ -669,8 +672,7 @@ pub async fn list_approval_requests(
     let status = match params.status.as_deref().map(str::trim) {
         None | Some("") | Some("all") => None,
         Some(value) => {
-            let parsed = parse_status(value);
-            if status_name(parsed) != value {
+            if value.parse::<ApprovalRequestStatus>().is_err() {
                 return Err(bad_request(
                     "invalid_input",
                     "status must be pending, running, approved, failed, denied, expired or all",
@@ -744,8 +746,6 @@ pub async fn get_approval_request(
     let row = visible_row(&state, &auth, &id).await?;
     Ok(Json(to_view(&state, &row, Some(&auth.0)).await))
 }
-
-// ── Deciding ────────────────────────────────────────────────────
 
 fn require_person(auth: &AuthUser) -> Result<(), ApiFailure> {
     if auth.0.auth_source == AuthSource::Session {
@@ -823,15 +823,7 @@ pub async fn approve_approval_request(
             "error": "The token that asked was revoked or expired, so the call did not run",
             "code": "approval_token_invalid",
         });
-        finish(
-            &state,
-            &id,
-            "failed",
-            409,
-            Some("application/json"),
-            body.to_string().as_bytes(),
-        )
-        .await?;
+        finish(&state, &id, "failed", 409, body.to_string().as_bytes()).await?;
         return Err(conflict(
             "approval_token_invalid",
             "The token that asked was revoked or expired, so the call did not run",
@@ -848,20 +840,13 @@ pub async fn approve_approval_request(
         .filter(|(name, _)| *name == header::HOST || name.as_str().starts_with("x-forwarded-"))
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect();
-    let result = replay(&state, &row, session, connect_info, forwarded).await;
-    let (status, content_type, body) = match result {
+    let lacks_role = role_level(&auth.0.role) < role_level(&session.role);
+    let result = replay(&state, &row, session, &auth.0, connect_info, forwarded).await;
+    let (status, body) = match result {
         Ok(answer) => answer,
         Err(message) => {
             let body = serde_json::json!({"error": message, "code": "internal_error"});
-            finish(
-                &state,
-                &id,
-                "failed",
-                500,
-                Some("application/json"),
-                body.to_string().as_bytes(),
-            )
-            .await?;
+            finish(&state, &id, "failed", 500, body.to_string().as_bytes()).await?;
             let row = load_row(pool, &id)
                 .await
                 .map_err(store_error("Failed to load the approval request"))?
@@ -869,15 +854,22 @@ pub async fn approve_approval_request(
             return Ok(Json(to_view(&state, &row, Some(&auth.0)).await));
         }
     };
-    finish(
-        &state,
-        &id,
-        "approved",
-        status,
-        content_type.as_deref(),
-        &body,
-    )
-    .await?;
+    if lacks_role && refused_for_role(status, &body) {
+        // Somebody with the role can still approve it.
+        sqlx::query(
+            "UPDATE approval_requests SET status = 'pending', decided_by = NULL, \
+             decided_at = NULL WHERE id = ?1 AND status = 'running'",
+        )
+        .bind(&id)
+        .execute(pool)
+        .await
+        .map_err(store_error("Failed to keep the request open"))?;
+        return Err(forbidden(
+            "approval_not_allowed",
+            "You cannot do this yourself, so you cannot approve it",
+        ));
+    }
+    finish(&state, &id, "approved", status, &body).await?;
     info!(approval_request_id = %id, status, "approved call ran");
 
     let row = load_row(pool, &id)
@@ -887,14 +879,27 @@ pub async fn approve_approval_request(
     Ok(Json(to_view(&state, &row, Some(&auth.0)).await))
 }
 
-/// Send the stored call through the router as the token, gates off.
+/// Whether an answer says the caller's role is too low, before anything ran.
+fn refused_for_role(status: u16, body: &[u8]) -> bool {
+    status == 403
+        && serde_json::from_slice::<serde_json::Value>(body).is_ok_and(|body| {
+            matches!(
+                body["code"].as_str(),
+                Some("role_escalation" | "insufficient_role")
+            )
+        })
+}
+
+/// Send the stored call through the router as the token, gates off, and
+/// limited to what `person` could do themselves.
 async fn replay(
     state: &AppState,
     row: &SqliteRow,
-    session: SessionInfo,
+    mut session: SessionInfo,
+    person: &SessionInfo,
     connect_info: Option<ConnectInfo<SocketAddr>>,
     forwarded: Vec<(header::HeaderName, HeaderValue)>,
-) -> Result<(u16, Option<String>, Vec<u8>), String> {
+) -> Result<(u16, Vec<u8>), String> {
     let router = state
         .api_router
         .get()
@@ -925,9 +930,18 @@ async fn replay(
     let mut request = builder
         .body(Body::from(body))
         .map_err(|e| format!("The stored call is not a valid request: {e}"))?;
-    request
-        .extensions_mut()
-        .insert(ApprovedReplay(Box::new(session)));
+    let approver = Approver {
+        user_id: person.user_id.clone(),
+        role: person.role.clone(),
+        token_role: session.role.clone(),
+    };
+    if role_level(&person.role) < role_level(&session.role) {
+        session.role.clone_from(&person.role);
+    }
+    request.extensions_mut().insert(ApprovedReplay {
+        session: Box::new(session),
+        approver,
+    });
     if let Some(info) = connect_info {
         request.extensions_mut().insert(info);
     }
@@ -936,12 +950,11 @@ async fn replay(
         Err(never) => match never {},
     };
     let status = response.status().as_u16();
-    let content_type = header_string(response.headers(), header::CONTENT_TYPE.as_str());
     let body = to_bytes(response.into_body(), MAX_RESULT_BYTES)
         .await
         .map(|bytes| bytes.to_vec())
         .unwrap_or_default();
-    Ok((status, content_type, body))
+    Ok((status, body))
 }
 
 async fn finish(
@@ -949,7 +962,6 @@ async fn finish(
     id: &str,
     status: &str,
     result_status: u16,
-    content_type: Option<&str>,
     body: &[u8],
 ) -> Result<(), ApiFailure> {
     let sealed = if body.is_empty() {
@@ -962,12 +974,11 @@ async fn finish(
             .ok()
     };
     sqlx::query(
-        "UPDATE approval_requests SET status = ?1, result_status = ?2, result_content_type = ?3, \
-         result_body = ?4 WHERE id = ?5",
+        "UPDATE approval_requests SET status = ?1, result_status = ?2, \
+         result_body = ?3 WHERE id = ?4",
     )
     .bind(status)
     .bind(i64::from(result_status))
-    .bind(content_type)
     .bind(sealed)
     .bind(id)
     .execute(&state.db)

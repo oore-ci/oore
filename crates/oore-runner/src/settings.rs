@@ -34,7 +34,7 @@ pub const SETTINGS_KEYS: &[(&str, &str)] = &[
     ),
     (
         "OORE_TART_IMAGE_MAX_AGE_DAYS",
-        "Days before the runner rebuilds a VM image",
+        "Days a VM image can go unused before the runner deletes it",
     ),
     (
         "OORE_TART_WARM_IMAGE_MAX_AGE_DAYS",
@@ -95,6 +95,10 @@ pub fn write_setting(runner_config: &Path, key: &str, value: Option<&str>) -> an
     );
     if let Some(value) = value {
         anyhow::ensure!(!value.contains('\n'), "a runner setting is one line");
+        anyhow::ensure!(
+            key != crate::tart::REGISTRY_ENV || crate::tart::is_registry_reference(value),
+            "{key} needs a registry and a path, such as ghcr.io/acme/oore"
+        );
     }
     let mut settings = read_settings(runner_config)?;
     match value {

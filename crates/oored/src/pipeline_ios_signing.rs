@@ -1,11 +1,10 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::Write;
-#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Component, Path as FsPath, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
 use std::sync::{Arc, LazyLock, Mutex as StdMutex, PoisonError};
+use std::time::SystemTime;
 
 use axum::Json;
 use axum::extract::{Path, State};
@@ -20,6 +19,7 @@ use oore_contract::{
     UpdatePipelineIosSigningRequest,
 };
 use rand::RngCore;
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use sqlx::{FromRow, SqlitePool};
 use tracing::{error, info, warn};
@@ -33,8 +33,8 @@ use crate::extractors::AuthUser;
 use crate::project_rbac::{ProjectPermission, require_pipeline_project_permission};
 use crate::runners::{RunnerAuth, require_active_job_signing_grant};
 use crate::util::{
-    ApiFailure, ApiResult, bad_gateway, bad_request, forbidden, internal_err,
-    is_foreign_key_violation, log_internal_err, map_store_error, not_found, now_unix, trim_opt,
+    ApiFailure, ApiResult, bad_gateway, bad_request, internal_err, is_foreign_key_violation,
+    log_internal_err, map_store_error, now_unix, trim_opt,
 };
 
 pub const MAX_IOS_SIGNING_REQUEST_BYTES: usize = 10 * 1024 * 1024;
@@ -93,18 +93,68 @@ struct IosDeviceRow {
 }
 
 #[derive(Debug, Clone)]
-struct ParsedProvisioningProfile {
-    bundle_id: String,
-    profile_uuid: Option<String>,
-    profile_name: Option<String>,
-    team_id: Option<String>,
-    expires_at: Option<i64>,
-    distribution: ProfileDistribution,
+pub(crate) struct ParsedProvisioningProfile {
+    pub bundle_id: String,
+    pub profile_uuid: Option<String>,
+    pub profile_name: Option<String>,
+    pub team_id: Option<String>,
+    pub expires_at: Option<i64>,
+    pub distribution: ProfileDistribution,
+}
+
+/// The parts of a provisioning profile's plist that Oore reads.
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct ProfilePlist {
+    #[serde(rename = "UUID")]
+    uuid: Option<String>,
+    name: Option<String>,
+    #[serde(default)]
+    team_identifier: Vec<String>,
+    expiration_date: Option<plist::Date>,
+    #[serde(default)]
+    entitlements: ProfileEntitlements,
+    provisioned_devices: Option<Vec<String>>,
+    #[serde(default)]
+    provisions_all_devices: bool,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+struct ProfileEntitlements {
+    application_identifier: Option<String>,
+    get_task_allow: bool,
+}
+
+impl ParsedProvisioningProfile {
+    fn from_plist(bytes: &[u8]) -> anyhow::Result<Self> {
+        let profile: ProfilePlist = plist::from_bytes(bytes)
+            .map_err(|e| anyhow::anyhow!("failed to parse provisioning profile plist: {e}"))?;
+        let distribution = ProfileDistribution::from_plist(&profile);
+        let team_id = profile.team_identifier.into_iter().next();
+        let bundle_id = profile
+            .entitlements
+            .application_identifier
+            .and_then(|value| parse_bundle_from_application_identifier(&value, team_id.as_deref()))
+            .ok_or_else(|| {
+                anyhow::anyhow!("failed to derive bundle identifier from provisioning profile")
+            })?;
+        Ok(Self {
+            bundle_id,
+            profile_uuid: profile.uuid,
+            profile_name: profile.name,
+            team_id,
+            expires_at: profile
+                .expiration_date
+                .map(|date| DateTime::<Utc>::from(SystemTime::from(date)).timestamp()),
+            distribution,
+        })
+    }
 }
 
 /// Distribution type read from a provisioning profile's plist.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ProfileDistribution {
+pub(crate) enum ProfileDistribution {
     Development,
     AdHoc,
     AppStore,
@@ -112,30 +162,29 @@ enum ProfileDistribution {
 }
 
 impl ProfileDistribution {
-    fn from_profile_json(json: &serde_json::Value) -> Self {
-        if json
-            .get("ProvisionsAllDevices")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false)
-        {
-            return Self::Enterprise;
-        }
-        if json.get("ProvisionedDevices").is_none() {
-            return Self::AppStore;
-        }
-        let get_task_allow = json
-            .get("Entitlements")
-            .and_then(|e| e.get("get-task-allow"))
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false);
-        if get_task_allow {
+    fn from_plist(plist: &ProfilePlist) -> Self {
+        if plist.provisions_all_devices {
+            Self::Enterprise
+        } else if plist.provisioned_devices.is_none() {
+            Self::AppStore
+        } else if plist.entitlements.get_task_allow {
             Self::Development
         } else {
             Self::AdHoc
         }
     }
 
-    fn label(self) -> &'static str {
+    /// `None` for development and enterprise profiles, which the credential
+    /// library does not sign with.
+    pub fn export_method(self) -> Option<IosExportMethod> {
+        match self {
+            Self::AdHoc => Some(IosExportMethod::AdHoc),
+            Self::AppStore => Some(IosExportMethod::AppStore),
+            Self::Development | Self::Enterprise => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
         match self {
             Self::Development => "development",
             Self::AdHoc => "ad hoc",
@@ -189,10 +238,7 @@ struct SigningScratch {
 impl SigningScratch {
     fn new() -> anyhow::Result<Self> {
         let dir = std::env::temp_dir().join(format!("oore-ios-signing-{}", Uuid::new_v4()));
-        #[cfg(unix)]
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
-        #[cfg(not(unix))]
-        fs::create_dir(&dir)?;
         Ok(Self {
             dir,
             keychain: None,
@@ -352,6 +398,8 @@ fn sanitize_bundle_ids(bundle_ids: &[String]) -> anyhow::Result<Vec<String>> {
 
 fn parse_rfc3339_ts(value: &str) -> Option<i64> {
     DateTime::parse_from_rfc3339(value)
+        // App Store Connect writes "2027-05-01T15:18:38.000+0000".
+        .or_else(|_| DateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S%.f%z"))
         .ok()
         .map(|dt| dt.with_timezone(&Utc).timestamp())
 }
@@ -369,7 +417,7 @@ fn parse_bundle_from_application_identifier(value: &str, team_id: Option<&str>) 
     trimmed.split_once('.').map(|(_, rest)| rest.to_string())
 }
 
-async fn parse_provisioning_profile(
+pub(crate) async fn parse_provisioning_profile(
     profile_bytes: Vec<u8>,
 ) -> anyhow::Result<ParsedProvisioningProfile> {
     tokio::task::spawn_blocking(move || {
@@ -390,95 +438,10 @@ async fn parse_provisioning_profile(
             anyhow::bail!("failed to decode provisioning profile (security cms): {stderr}");
         }
 
-        let mut child = Command::new("plutil")
-            .args(["-convert", "json", "-o", "-", "-"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| anyhow::anyhow!("failed to start plutil: {e}"))?;
-        if let Some(stdin) = child.stdin.as_mut() {
-            stdin
-                .write_all(&cms_output.stdout)
-                .map_err(|e| anyhow::anyhow!("failed to pipe plist into plutil: {e}"))?;
-        }
-        let plutil_output = child
-            .wait_with_output()
-            .map_err(|e| anyhow::anyhow!("failed to wait for plutil: {e}"))?;
-        if !plutil_output.status.success() {
-            let stderr = String::from_utf8_lossy(&plutil_output.stderr);
-            anyhow::bail!("failed to parse provisioning profile plist with plutil: {stderr}");
-        }
-
-        let json: serde_json::Value = serde_json::from_slice(&plutil_output.stdout)
-            .map_err(|e| anyhow::anyhow!("failed to parse provisioning profile JSON: {e}"))?;
-
-        let str_field = |key: &str| json.get(key).and_then(|v| v.as_str()).map(str::to_string);
-        let profile_uuid = str_field("UUID");
-        let profile_name = str_field("Name");
-        let team_id = json
-            .get("TeamIdentifier")
-            .and_then(|v| v.as_array())
-            .and_then(|arr| arr.first())
-            .and_then(|v| v.as_str())
-            .map(str::to_string);
-        let expires_at = json
-            .get("ExpirationDate")
-            .and_then(|v| v.as_str())
-            .and_then(parse_rfc3339_ts);
-        let bundle_id = json
-            .get("Entitlements")
-            .and_then(|v| v.as_object())
-            .and_then(|ent| ent.get("application-identifier"))
-            .and_then(|v| v.as_str())
-            .and_then(|value| parse_bundle_from_application_identifier(value, team_id.as_deref()))
-            .ok_or_else(|| {
-                anyhow::anyhow!("failed to derive bundle identifier from provisioning profile")
-            })?;
-
-        Ok(ParsedProvisioningProfile {
-            bundle_id,
-            profile_uuid,
-            profile_name,
-            team_id,
-            expires_at,
-            distribution: ProfileDistribution::from_profile_json(&json),
-        })
+        ParsedProvisioningProfile::from_plist(&cms_output.stdout)
     })
     .await
     .map_err(|e| anyhow::anyhow!("parse_provisioning_profile task panicked: {e}"))?
-}
-
-/// A provisioning profile read for the project credential library.
-pub(crate) struct InspectedProfile {
-    pub bundle_id: String,
-    pub profile_uuid: Option<String>,
-    pub profile_name: Option<String>,
-    pub team_id: Option<String>,
-    pub expires_at: Option<i64>,
-    /// `None` for development and enterprise profiles, which the library
-    /// does not sign with.
-    pub export_method: Option<IosExportMethod>,
-    pub distribution: &'static str,
-}
-
-pub(crate) async fn inspect_provisioning_profile(
-    profile_bytes: Vec<u8>,
-) -> anyhow::Result<InspectedProfile> {
-    let parsed = parse_provisioning_profile(profile_bytes).await?;
-    Ok(InspectedProfile {
-        export_method: match parsed.distribution {
-            ProfileDistribution::AdHoc => Some(IosExportMethod::AdHoc),
-            ProfileDistribution::AppStore => Some(IosExportMethod::AppStore),
-            ProfileDistribution::Development | ProfileDistribution::Enterprise => None,
-        },
-        distribution: parsed.distribution.label(),
-        bundle_id: parsed.bundle_id,
-        profile_uuid: parsed.profile_uuid,
-        profile_name: parsed.profile_name,
-        team_id: parsed.team_id,
-        expires_at: parsed.expires_at,
-    })
 }
 
 /// The certificate's expiry, checking the password opens it.
@@ -490,10 +453,7 @@ pub(crate) async fn inspect_p12(
 }
 
 fn set_strict_permissions(path: &FsPath) {
-    #[cfg(unix)]
-    {
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
-    }
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
 }
 
 fn random_secret_hex() -> String {
@@ -827,7 +787,6 @@ async fn generate_api_certificate_bundle(
     let key_path = scratch.path("key.pem");
     let csr_path = scratch.path("csr.pem");
 
-    // Phase 1: Generate key + CSR (blocking openssl commands)
     let csr_content = {
         let key_path = key_path.clone();
         let csr_path = csr_path.clone();
@@ -871,9 +830,42 @@ async fn generate_api_certificate_bundle(
         })?
     };
 
-    // Phase 2: Submit CSR to Apple API (async)
     let created_cert =
         apple_api::create_distribution_certificate(client, creds, &csr_content).await?;
+    let certificate_id = created_cert.certificate_id.clone();
+    match bundle_api_certificate(scratch, key_path, created_cert).await {
+        Ok(bundle) => Ok(bundle),
+        Err(failure) => {
+            revoke_unusable_certificate(client, creds, &certificate_id).await;
+            Err(failure)
+        }
+    }
+}
+
+/// The private key of a certificate Oore could not keep is gone, so nobody can
+/// use the certificate. Revoke it rather than leave it on the team's limit.
+async fn revoke_unusable_certificate(
+    client: &reqwest::Client,
+    creds: &AppleApiCredentials,
+    certificate_id: &str,
+) {
+    match apple_api::revoke_certificate(client, creds, certificate_id).await {
+        Ok(()) => warn!(%certificate_id, "revoked an Apple certificate Oore could not keep"),
+        Err((_, Json(failure))) => error!(
+            %certificate_id,
+            error = %failure.error,
+            "could not revoke an Apple certificate Oore could not keep; revoke it in the Apple Developer portal"
+        ),
+    }
+}
+
+/// Export the certificate Apple made with its private key, in a form macOS
+/// keychains import.
+async fn bundle_api_certificate(
+    scratch: Arc<SigningScratch>,
+    key_path: PathBuf,
+    created_cert: apple_api::AppleCertificateRecord,
+) -> Result<GeneratedApiCertificateBundle, ApiFailure> {
     let cert_content = created_cert.certificate_content.as_deref().ok_or_else(|| {
         bad_gateway(
             "apple_api_error",
@@ -888,7 +880,6 @@ async fn generate_api_certificate_bundle(
         )
     })?;
 
-    // Phase 3: Convert cert + export p12 (blocking openssl commands)
     let (mut p12_bytes, mut p12_password) = {
         let scratch = Arc::clone(&scratch);
         tokio::task::spawn_blocking(move || -> anyhow::Result<(Vec<u8>, String)> {
@@ -921,7 +912,6 @@ async fn generate_api_certificate_bundle(
         })?
     };
 
-    // Phase 4: Parse p12 metadata & verify macOS keychain import compatibility
     let mut metadata = parse_p12_metadata(p12_bytes.clone(), p12_password.clone())
         .await
         .map_err(log_internal_err(
@@ -1068,30 +1058,6 @@ fn device_row_to_contract(row: IosDeviceRow) -> RegisteredIosDevice {
     }
 }
 
-fn default_ios_signing_response(pipeline_id: String) -> PipelineIosSigningResponse {
-    PipelineIosSigningResponse {
-        pipeline_id,
-        enabled: false,
-        mode: IosSigningMode::Manual,
-        team_id: None,
-        export_method: IosExportMethod::AdHoc,
-        bundle_ids: Vec::new(),
-        has_p12: false,
-        p12_filename: None,
-        p12_fingerprint: None,
-        p12_expires_at: None,
-        has_p12_password: false,
-        has_api_key: false,
-        api_key_id: None,
-        api_issuer_id: None,
-        shared_api_key: None,
-        provisioning_profiles: Vec::new(),
-        updated_at: None,
-        identity_id: None,
-        identity_name: None,
-    }
-}
-
 async fn build_public_response(
     pool: &SqlitePool,
     pipeline_id: &str,
@@ -1099,7 +1065,10 @@ async fn build_public_response(
     let settings = load_ios_settings(pool, pipeline_id).await?;
     let profiles = load_ios_profiles(pool, pipeline_id).await?;
     let Some(settings) = settings else {
-        return Ok(default_ios_signing_response(pipeline_id.to_string()));
+        return Ok(PipelineIosSigningResponse {
+            pipeline_id: pipeline_id.to_string(),
+            ..Default::default()
+        });
     };
     let shared_api_key = match settings.shared_api_key_id.as_deref() {
         Some(id) => app_store_connect_keys::load_summary(pool, id).await?,
@@ -1557,8 +1526,18 @@ async fn sync_ios_signing_assets(
         && let Some((p12_base64, password)) =
             stored.p12_base64.as_deref().zip(stored.password.as_deref())
     {
-        persist_reexported_ios_certificate(pool, encryption_key, settings, p12_base64, password)
-            .await?;
+        persist_reexported_ios_certificate(
+            pool,
+            encryption_key,
+            settings,
+            p12_base64,
+            password,
+            stored
+                .metadata
+                .as_ref()
+                .and_then(|metadata| metadata.fingerprint.as_deref()),
+        )
+        .await?;
     }
 
     persist_generated_ios_profiles(
@@ -1588,6 +1567,7 @@ async fn persist_reexported_ios_certificate(
     settings: &IosSigningSettingsRow,
     p12_base64: &str,
     password: &str,
+    fingerprint: Option<&str>,
 ) -> Result<(), ApiFailure> {
     let p12_encrypted = encrypt_secret(
         p12_base64,
@@ -1599,9 +1579,6 @@ async fn persist_reexported_ios_certificate(
         encryption_key,
         "Failed to persist iOS certificate material",
     )?;
-    let fingerprint = decode_b64(p12_base64)
-        .ok()
-        .map(|bytes| hex::encode(Sha256::digest(bytes)));
     sqlx::query(
         "UPDATE pipeline_ios_signing_settings
          SET p12_encrypted = ?1, p12_password_encrypted = ?2, p12_fingerprint = ?3, updated_at = ?4
@@ -1663,6 +1640,8 @@ async fn store_api_certificate(
 trait TeamCertificateAuthority {
     async fn list(&self) -> Result<Vec<apple_api::AppleCertificateRecord>, ApiFailure>;
     async fn create(&self) -> Result<GeneratedApiCertificateBundle, ApiFailure>;
+    /// Undo `create` for a certificate that could not be kept.
+    async fn revoke(&self, certificate_id: &str);
 }
 
 struct AppleTeamCertificates<'a> {
@@ -1677,6 +1656,10 @@ impl TeamCertificateAuthority for AppleTeamCertificates<'_> {
 
     async fn create(&self) -> Result<GeneratedApiCertificateBundle, ApiFailure> {
         generate_api_certificate_bundle(self.client, self.creds).await
+    }
+
+    async fn revoke(&self, certificate_id: &str) {
+        revoke_unusable_certificate(self.client, self.creds, certificate_id).await;
     }
 }
 
@@ -1787,6 +1770,7 @@ async fn obtain_team_certificate(
             certificate_id = %certificate.certificate_id,
             "created an Apple distribution certificate but could not store it"
         );
+        authority.revoke(&certificate.certificate_id).await;
         return Err(error);
     }
     warnings.push("Generated a new iOS distribution certificate bundle".to_string());
@@ -1806,12 +1790,7 @@ async fn generate_ios_profiles(
     let mut warnings = Vec::new();
     let certificate_ids = [certificate_id.to_string()];
     for bundle_id in bundle_ids {
-        let bundle_record = bundle_records.get(bundle_id).ok_or_else(|| {
-            bad_request(
-                "invalid_state",
-                format!("Bundle identifier '{bundle_id}' is not available in Apple account"),
-            )
-        })?;
+        let bundle_record = &bundle_records[bundle_id];
         let created = apple_api::create_profile(
             client,
             creds,
@@ -1981,23 +1960,14 @@ async fn require_pipeline_manage(
     pool: &SqlitePool,
     auth: &AuthUser,
     pipeline_id: &str,
-    store_err_msg: &'static str,
 ) -> Result<(), ApiFailure> {
     require_pipeline_project_permission(
         pool,
-        &auth.0.user_id,
-        &auth.0.role,
-        &auth.0.auth_source,
+        &auth.0,
         pipeline_id,
         ProjectPermission::ManagePipelines,
     )
     .await?;
-    if !crate::util::pipeline_exists(pool, pipeline_id)
-        .await
-        .map_err(map_store_error(store_err_msg))?
-    {
-        return Err(not_found("not_found", "Pipeline not found"));
-    }
     Ok(())
 }
 
@@ -2051,13 +2021,7 @@ pub async fn get_pipeline_ios_signing(
     auth: AuthUser,
     Path(pipeline_id): Path<String>,
 ) -> ApiResult<PipelineIosSigningResponse> {
-    require_pipeline_manage(
-        &state.db,
-        &auth,
-        &pipeline_id,
-        "Failed to load iOS signing settings",
-    )
-    .await?;
+    require_pipeline_manage(&state.db, &auth, &pipeline_id).await?;
     build_public_response(&state.db, &pipeline_id)
         .await
         .map_err(map_store_error("Failed to load iOS signing settings"))
@@ -2070,13 +2034,7 @@ pub async fn update_pipeline_ios_signing(
     Path(pipeline_id): Path<String>,
     Json(req): Json<UpdatePipelineIosSigningRequest>,
 ) -> ApiResult<PipelineIosSigningResponse> {
-    require_pipeline_manage(
-        &state.db,
-        &auth,
-        &pipeline_id,
-        "Failed to save iOS signing settings",
-    )
-    .await?;
+    require_pipeline_manage(&state.db, &auth, &pipeline_id).await?;
 
     let saved = save_ios_signing(
         &state.db,
@@ -2640,7 +2598,7 @@ pub async fn list_pipeline_ios_devices(
     auth: AuthUser,
     Path(pipeline_id): Path<String>,
 ) -> ApiResult<ListPipelineIosDevicesResponse> {
-    require_pipeline_manage(&state.db, &auth, &pipeline_id, "Failed to load iOS devices").await?;
+    require_pipeline_manage(&state.db, &auth, &pipeline_id).await?;
     let devices = load_ios_devices(&state.db, &pipeline_id)
         .await
         .map_err(map_store_error("Failed to load iOS devices"))?;
@@ -2673,13 +2631,7 @@ pub async fn register_pipeline_ios_device(
         ));
     }
 
-    require_pipeline_manage(
-        &state.db,
-        &auth,
-        &pipeline_id,
-        "Failed to register iOS device",
-    )
-    .await?;
+    require_pipeline_manage(&state.db, &auth, &pipeline_id).await?;
 
     register_device_for_pipeline(
         &state,
@@ -2841,13 +2793,7 @@ pub async fn sync_pipeline_ios_signing(
     auth: AuthUser,
     Path(pipeline_id): Path<String>,
 ) -> ApiResult<SyncPipelineIosSigningResponse> {
-    require_pipeline_manage(
-        &state.db,
-        &auth,
-        &pipeline_id,
-        "Failed to sync iOS signing settings",
-    )
-    .await?;
+    require_pipeline_manage(&state.db, &auth, &pipeline_id).await?;
     let (settings, creds) = load_pipeline_api_context(
         &state.db,
         &state.encryption_key,
@@ -2897,12 +2843,7 @@ pub async fn get_job_ios_signing(
     runner_auth: RunnerAuth,
     headers: HeaderMap,
 ) -> ApiResult<RunnerIosSigningResponse> {
-    if runner_auth.runner_id != runner_id {
-        return Err(forbidden(
-            "runner_mismatch",
-            "Runner token does not match the requested runner ID",
-        ));
-    }
+    runner_auth.require(&runner_id)?;
 
     let pipeline_id =
         require_active_job_signing_grant(&state.db, &job_id, &runner_id, &headers).await?;
@@ -3162,11 +3103,17 @@ mod tests {
                 .push(apple_api::AppleCertificateRecord {
                     certificate_id: self.certificate.certificate_id.clone(),
                     certificate_content: None,
-                    certificate_type: Some("DISTRIBUTION".to_string()),
                     serial_number: self.certificate.metadata.serial_number.clone(),
                     expiration_date: None,
                 });
             Ok(self.certificate.clone())
+        }
+
+        async fn revoke(&self, certificate_id: &str) {
+            self.issued
+                .lock()
+                .unwrap()
+                .retain(|issued| issued.certificate_id != certificate_id);
         }
     }
 
@@ -3253,6 +3200,46 @@ mod tests {
         assert_eq!(team.created.load(Ordering::SeqCst), 3);
     }
 
+    #[test]
+    fn reads_the_dates_apple_writes() {
+        for date in [
+            "2027-05-01T15:18:38Z",
+            "2027-05-01T15:18:38.000+0000",
+            "2027-05-01T15:18:38.000+00:00",
+        ] {
+            assert_eq!(parse_rfc3339_ts(date), Some(1_809_184_718), "{date}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_certificate_that_cannot_be_stored_is_revoked() {
+        let pool = ios_pool().await;
+        insert_signing(&pool, &KEY, "pl1", Some("team")).await;
+        let team = FakeTeam::new("C0FFEE").await;
+        let settings = settings(&pool, "pl1").await;
+        sqlx::raw_sql(
+            "CREATE TRIGGER refuse BEFORE UPDATE ON pipeline_ios_signing_settings \
+             BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let stored = obtain_team_certificate(
+            &pool,
+            &KEY,
+            &settings,
+            "u1",
+            "shared-issuer",
+            &team,
+            &mut Vec::new(),
+        )
+        .await;
+        assert!(stored.is_err());
+        assert_eq!(team.created.load(Ordering::SeqCst), 1);
+        assert!(team.issued.lock().unwrap().is_empty());
+    }
+
     async fn snapshot(pool: &SqlitePool, pipeline_id: &str) -> String {
         format!(
             "{:?} {:?}",
@@ -3331,35 +3318,91 @@ mod tests {
         assert!(load_ios_profiles(&pool, "pl1").await.unwrap().is_empty());
     }
 
-    #[test]
-    fn profile_distribution_is_read_from_profile_plist() {
-        let app_store = serde_json::json!({ "Entitlements": { "get-task-allow": false } });
-        let ad_hoc = serde_json::json!({
-            "ProvisionedDevices": ["00008110-000A"],
-            "Entitlements": { "get-task-allow": false }
-        });
-        let development = serde_json::json!({
-            "ProvisionedDevices": ["00008110-000A"],
-            "Entitlements": { "get-task-allow": true }
-        });
-        let enterprise = serde_json::json!({ "ProvisionsAllDevices": true });
+    fn profile_plist(extra: &str) -> String {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>AppIDName</key>
+	<string>Kite</string>
+	<key>CreationDate</key>
+	<date>2026-01-02T03:04:05Z</date>
+	<key>TimeToLive</key>
+	<integer>364</integer>
+	<key>DeveloperCertificates</key>
+	<array>
+		<data>
+		MIIC
+		</data>
+	</array>
+	<key>ExpirationDate</key>
+	<date>2027-01-01T00:00:00Z</date>
+	<key>Name</key>
+	<string>Kite Profile</string>
+	<key>TeamIdentifier</key>
+	<array>
+		<string>TEAM123456</string>
+	</array>
+	<key>UUID</key>
+	<string>11111111-2222-3333-4444-555555555555</string>
+	{extra}
+</dict>
+</plist>"#
+        )
+    }
 
+    fn entitlements(get_task_allow: bool) -> String {
+        format!(
+            "<key>Entitlements</key><dict>\
+             <key>application-identifier</key><string>TEAM123456.com.example.kite</string>\
+             <key>keychain-access-groups</key><array><string>TEAM123456.*</string></array>\
+             <key>get-task-allow</key><{get_task_allow}/></dict>"
+        )
+    }
+
+    #[test]
+    fn a_profile_with_dates_and_certificates_is_read() {
+        let plist = profile_plist(&entitlements(false));
+        let profile = ParsedProvisioningProfile::from_plist(plist.as_bytes()).unwrap();
+        assert_eq!(profile.bundle_id, "com.example.kite");
+        assert_eq!(profile.profile_name.as_deref(), Some("Kite Profile"));
         assert_eq!(
-            ProfileDistribution::from_profile_json(&app_store),
-            ProfileDistribution::AppStore
+            profile.profile_uuid.as_deref(),
+            Some("11111111-2222-3333-4444-555555555555")
         );
-        assert_eq!(
-            ProfileDistribution::from_profile_json(&ad_hoc),
-            ProfileDistribution::AdHoc
-        );
-        assert_eq!(
-            ProfileDistribution::from_profile_json(&development),
-            ProfileDistribution::Development
-        );
-        assert_eq!(
-            ProfileDistribution::from_profile_json(&enterprise),
-            ProfileDistribution::Enterprise
-        );
+        assert_eq!(profile.team_id.as_deref(), Some("TEAM123456"));
+        assert_eq!(profile.expires_at, Some(1_798_761_600));
+
+        assert!(ParsedProvisioningProfile::from_plist(profile_plist("").as_bytes()).is_err());
+    }
+
+    #[test]
+    fn profile_distribution_is_read_from_the_plist() {
+        const DEVICES: &str =
+            "<key>ProvisionedDevices</key><array><string>00008110-000A</string></array>";
+        for (extra, expected) in [
+            (entitlements(false), ProfileDistribution::AppStore),
+            (
+                format!("{DEVICES}{}", entitlements(false)),
+                ProfileDistribution::AdHoc,
+            ),
+            (
+                format!("{DEVICES}{}", entitlements(true)),
+                ProfileDistribution::Development,
+            ),
+            (
+                format!(
+                    "<key>ProvisionsAllDevices</key><true/>{}",
+                    entitlements(false)
+                ),
+                ProfileDistribution::Enterprise,
+            ),
+        ] {
+            let plist = profile_plist(&extra);
+            let profile = ParsedProvisioningProfile::from_plist(plist.as_bytes()).unwrap();
+            assert_eq!(profile.distribution, expected);
+        }
     }
 
     #[test]

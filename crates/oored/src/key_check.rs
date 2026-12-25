@@ -201,24 +201,6 @@ fn quote_ident(name: &str) -> String {
 mod tests {
     use super::*;
 
-    async fn pool() -> SqlitePool {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        for statement in [
-            "CREATE TABLE users (id TEXT PRIMARY KEY)",
-            "CREATE TABLE projects (id TEXT PRIMARY KEY)",
-            "CREATE TABLE pipelines (id TEXT PRIMARY KEY)",
-            include_str!("../migrations/042_secrets.sql"),
-            include_str!("../migrations/059_encryption_key_check.sql"),
-        ] {
-            sqlx::raw_sql(statement).execute(&pool).await.unwrap();
-        }
-        pool
-    }
-
     async fn insert_secret(pool: &SqlitePool, key: &[u8]) {
         sqlx::query(
             "INSERT INTO secrets (id, scope, name, value_encrypted, created_at, updated_at)
@@ -240,7 +222,7 @@ mod tests {
 
     #[tokio::test]
     async fn fresh_install_generates_and_records_a_key() {
-        let pool = pool().await;
+        let pool = crate::store::test_db::pool().await;
         let dir = tempfile::tempdir().unwrap();
 
         let (runtime_key, check) = start(&pool, key_path(&dir)).await.unwrap();
@@ -254,7 +236,7 @@ mod tests {
 
     #[tokio::test]
     async fn missing_key_with_encrypted_data_refuses_without_writing_a_key() {
-        let pool = pool().await;
+        let pool = crate::store::test_db::pool().await;
         let dir = tempfile::tempdir().unwrap();
         let (runtime_key, _) = start(&pool, key_path(&dir)).await.unwrap();
         insert_secret(&pool, &runtime_key.key).await;
@@ -270,7 +252,7 @@ mod tests {
 
     #[tokio::test]
     async fn missing_key_on_a_legacy_database_with_ciphertext_refuses() {
-        let pool = pool().await;
+        let pool = crate::store::test_db::pool().await;
         insert_secret(&pool, &[1u8; 32]).await;
         let dir = tempfile::tempdir().unwrap();
 
@@ -280,7 +262,7 @@ mod tests {
 
     #[tokio::test]
     async fn wrong_key_refuses() {
-        let pool = pool().await;
+        let pool = crate::store::test_db::pool().await;
         let dir = tempfile::tempdir().unwrap();
         start(&pool, key_path(&dir)).await.unwrap();
         std::fs::write(key_path(&dir), [9u8; 32]).unwrap();
@@ -292,7 +274,7 @@ mod tests {
 
     #[tokio::test]
     async fn empty_database_has_no_encrypted_data_and_records_a_check() {
-        let pool = pool().await;
+        let pool = crate::store::test_db::pool().await;
         assert!(!database_has_encrypted_data(&pool).await.unwrap());
 
         let key = [1u8; 32];
@@ -310,7 +292,7 @@ mod tests {
 
     #[tokio::test]
     async fn stored_check_rejects_a_different_key() {
-        let pool = pool().await;
+        let pool = crate::store::test_db::pool().await;
         verify_or_record(&pool, &[1u8; 32]).await.unwrap();
 
         let error = verify_or_record(&pool, &[2u8; 32]).await.unwrap_err();
@@ -320,7 +302,7 @@ mod tests {
 
     #[tokio::test]
     async fn legacy_database_is_checked_against_existing_ciphertext() {
-        let pool = pool().await;
+        let pool = crate::store::test_db::pool().await;
         insert_secret(&pool, &[1u8; 32]).await;
         assert!(database_has_encrypted_data(&pool).await.unwrap());
 

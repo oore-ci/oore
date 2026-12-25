@@ -107,16 +107,11 @@ pub(crate) fn android_sdk_roots() -> Vec<PathBuf> {
     if let Some(home) = std::env::var_os("HOME") {
         // Android Studio's default SDK folder on macOS and on Linux.
         let home = PathBuf::from(home);
-        roots.push(home.join(if IS_MACOS {
-            "Library/Android/sdk"
-        } else {
-            "Android/Sdk"
-        }));
-        roots.push(home.join(if IS_MACOS {
-            "Android/Sdk"
-        } else {
-            "Library/Android/sdk"
-        }));
+        let mut folders = ["Library/Android/sdk", "Android/Sdk"];
+        if !IS_MACOS {
+            folders.reverse();
+        }
+        roots.extend(folders.map(|folder| home.join(folder)));
     }
     roots
 }
@@ -145,8 +140,9 @@ pub fn android_sdk_root() -> Option<PathBuf> {
         .find(|path| path.join("platform-tools/adb").is_file())
 }
 
+/// A runtime without the compiler cannot build or sign an Android app.
 fn java_home_has_java(path: &Path) -> bool {
-    path.join("bin/java").is_file()
+    path.join("bin/java").is_file() && path.join("bin/javac").is_file()
 }
 
 /// The JDK Gradle would use: `JAVA_HOME`, Android Studio's, or the system's.

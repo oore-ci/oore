@@ -5,9 +5,6 @@
 //! Messages are encrypted per RFC 8291 (`aes128gcm`) and signed with the
 //! instance's VAPID key (RFC 8292), which is created on first use.
 
-use crate::util::ApiFailure;
-use crate::util::log_internal_err;
-use crate::util::{bad_gateway, bad_request};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -28,9 +25,10 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::crypto;
 use crate::extractors::AuthUser;
-use crate::util::{map_store_error, now_unix};
-
-use crate::util::ApiResult;
+use crate::util::{
+    ApiFailure, ApiResult, bad_gateway, bad_request, log_internal_err,
+    map_store_error as store_error, now_unix,
+};
 
 const RECORD_SIZE: u32 = 4096;
 const PUSH_TTL_SECS: u32 = 24 * 60 * 60;
@@ -49,10 +47,6 @@ pub struct PushMessage {
     /// A path in the web app, such as `/builds/b1`.
     pub url: String,
 }
-
-use map_store_error as store_error;
-
-// ── Keys ────────────────────────────────────────────────────────
 
 struct VapidKey {
     pair: EcdsaKeyPair,
@@ -120,8 +114,6 @@ fn vapid_authorization(key: &VapidKey, audience: &str, now: i64) -> anyhow::Resu
         key.public_b64
     ))
 }
-
-// ── Encryption (RFC 8291) ───────────────────────────────────────
 
 struct Len(usize);
 
@@ -202,14 +194,9 @@ fn encrypt(plaintext: &[u8], p256dh: &str, auth: &str) -> anyhow::Result<Vec<u8>
     encrypt_with(plaintext, &ua_public, &auth_secret, as_private, salt)
 }
 
-// ── Sending ─────────────────────────────────────────────────────
-
 fn audience(endpoint: &str) -> Option<String> {
     let url = url::Url::parse(endpoint).ok()?;
-    Some(format!("{}://{}", url.scheme(), url.host_str()?)).map(|origin| match url.port() {
-        Some(port) => format!("{origin}:{port}"),
-        None => origin,
-    })
+    Some(url.origin().ascii_serialization())
 }
 
 async fn send_to_users(
@@ -217,9 +204,9 @@ async fn send_to_users(
     encryption_key: &[u8],
     user_ids: &[String],
     message: &PushMessage,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<usize> {
     if user_ids.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
     let key = vapid_key(pool, encryption_key).await?;
     let payload = serde_json::to_vec(message)?;
@@ -227,6 +214,7 @@ async fn send_to_users(
         .timeout(Duration::from_secs(15))
         .build()?;
     let now = now_unix();
+    let mut delivered = 0;
     for user_id in user_ids {
         let subscriptions = sqlx::query(
             "SELECT id, endpoint, p256dh, auth FROM web_push_subscriptions WHERE user_id = ?1",
@@ -267,6 +255,7 @@ async fn send_to_users(
                 .await;
             match response {
                 Ok(response) if response.status().is_success() => {
+                    delivered += 1;
                     let _ = sqlx::query(
                         "UPDATE web_push_subscriptions SET last_success_at = ?1 WHERE id = ?2",
                     )
@@ -294,7 +283,7 @@ async fn send_to_users(
             }
         }
     }
-    Ok(())
+    Ok(delivered)
 }
 
 /// Push `message` to every browser these people subscribed, and wait.
@@ -304,9 +293,6 @@ pub async fn push_now(
     user_ids: &[String],
     message: &PushMessage,
 ) {
-    if user_ids.is_empty() {
-        return;
-    }
     if let Err(error) = send_to_users(pool, encryption_key, user_ids, message).await {
         warn!(%error, "failed to send web push notifications");
     }
@@ -320,9 +306,7 @@ pub fn push_to_users(state: &AppState, user_ids: &[String], message: &PushMessag
     let user_ids = user_ids.to_vec();
     let message = message.clone();
     tokio::spawn(async move {
-        if let Err(error) = send_to_users(&pool, &key, &user_ids, &message).await {
-            warn!(%error, "failed to send web push notifications");
-        }
+        push_now(&pool, &key, &user_ids, &message).await;
     });
 }
 
@@ -341,22 +325,27 @@ async fn subscribers_for_project(
     .await
 }
 
+/// Installable builds that succeeded since `?1` and were not announced yet.
+///
+/// A build gets `finished_at` in the same write that makes it succeed, so the
+/// time range alone finds them. The unary `+` keeps SQLite from using a status
+/// index, which would read every succeeded build instead.
+const NEW_BUILDS_SQL: &str = "SELECT b.id, b.project_id, b.build_number, b.version_name, b.branch, p.name AS project_name \
+     FROM builds b JOIN projects p ON p.id = b.project_id \
+     WHERE +b.status = 'succeeded' AND b.tester_pushed_at IS NULL \
+       AND b.finished_at >= ?1 \
+       AND EXISTS (SELECT 1 FROM artifacts a WHERE a.build_id = b.id \
+         AND a.state = 'available' AND a.artifact_type IN ('apk', 'ipa')) \
+     ORDER BY b.finished_at LIMIT 50";
+
 /// Tell subscribed testers about builds that just succeeded with something
 /// to install.
 async fn announce_new_builds(pool: &SqlitePool, encryption_key: &[u8]) -> anyhow::Result<()> {
     let now = now_unix();
-    let rows = sqlx::query(
-        "SELECT b.id, b.project_id, b.build_number, b.version_name, b.branch, p.name AS project_name \
-         FROM builds b JOIN projects p ON p.id = b.project_id \
-         WHERE b.status = 'succeeded' AND b.tester_pushed_at IS NULL \
-           AND COALESCE(b.finished_at, b.updated_at) >= ?1 \
-           AND EXISTS (SELECT 1 FROM artifacts a WHERE a.build_id = b.id \
-             AND a.state = 'available' AND a.artifact_type IN ('apk', 'ipa')) \
-         ORDER BY b.finished_at LIMIT 50",
-    )
-    .bind(now - ANNOUNCE_WINDOW_SECS)
-    .fetch_all(pool)
-    .await?;
+    let rows = sqlx::query(NEW_BUILDS_SQL)
+        .bind(now - ANNOUNCE_WINDOW_SECS)
+        .fetch_all(pool)
+        .await?;
     for row in rows {
         let build_id: String = row.get("id");
         let marked = sqlx::query(
@@ -404,8 +393,6 @@ pub fn start_web_push_notifier(pool: SqlitePool, encryption_key: Vec<u8>) {
         }
     });
 }
-
-// ── Handlers ────────────────────────────────────────────────────
 
 #[derive(Debug, Deserialize)]
 pub struct WebPushConfigQuery {
@@ -504,7 +491,7 @@ pub async fn send_test(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
 ) -> Result<StatusCode, ApiFailure> {
-    send_to_users(
+    let delivered = send_to_users(
         &state.db,
         &state.encryption_key,
         std::slice::from_ref(&auth.0.user_id),
@@ -519,6 +506,12 @@ pub async fn send_test(
         warn!(error = %e, "failed to send a test push");
         bad_gateway("web_push_failed", "The test notification could not be sent")
     })?;
+    if delivered == 0 {
+        return Err(bad_gateway(
+            "web_push_failed",
+            "The test notification reached no browser. Turn notifications on again in this one.",
+        ));
+    }
     Ok(StatusCode::ACCEPTED)
 }
 
@@ -603,5 +596,124 @@ mod tests {
         let header = vapid_authorization(&key, "https://push.example", 0).unwrap();
         assert!(header.starts_with("vapid t="));
         assert!(header.ends_with(&format!("k={}", key.public_b64)));
+    }
+
+    async fn announce_pool() -> SqlitePool {
+        crate::store::test_db::pool_with_sql(&[
+            "INSERT INTO users (id, email, oidc_subject, created_at, updated_at) \
+             VALUES ('u1', 'dev@example.com', 'sub', 0, 0)",
+            "INSERT INTO projects (id, name, created_by, created_at, updated_at) \
+             VALUES ('p1', 'Kite', 'u1', 0, 0)",
+            "INSERT INTO pipelines (id, project_id, name, created_at, updated_at) \
+             VALUES ('pl1', 'p1', 'Android', 0, 0)",
+        ])
+        .await
+    }
+
+    async fn build(pool: &SqlitePool, id: &str, status: &str, finished_at: Option<i64>) {
+        sqlx::query(
+            "INSERT INTO builds (id, project_id, pipeline_id, build_number, status, trigger_type, \
+                 config_snapshot, queued_at, finished_at, created_at, updated_at) \
+             VALUES (?1, 'p1', 'pl1', (SELECT COUNT(*) + 1 FROM builds), ?2, 'manual', '{}', 0, ?3, 0, 0)",
+        )
+        .bind(id)
+        .bind(status)
+        .bind(finished_at)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn artifact(pool: &SqlitePool, build_id: &str, artifact_type: &str, state: &str) {
+        sqlx::query(
+            "INSERT INTO artifacts (id, build_id, name, artifact_type, file_path, created_at, state) \
+             VALUES ('art-' || ?1, ?1, 'app', ?2, 'k', 0, ?3)",
+        )
+        .bind(build_id)
+        .bind(artifact_type)
+        .bind(state)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    /// Runs one scan and returns every build announced so far, by name.
+    async fn announced(pool: &SqlitePool) -> Vec<String> {
+        announce_new_builds(pool, &[7u8; 32]).await.unwrap();
+        sqlx::query_scalar("SELECT id FROM builds WHERE tester_pushed_at IS NOT NULL ORDER BY id")
+            .fetch_all(pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_announcement_scan_reads_only_recently_finished_builds() {
+        let pool = announce_pool().await;
+        let plan: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN QUERY PLAN {NEW_BUILDS_SQL}"
+        )))
+        .bind(0_i64)
+        .fetch_all(&pool)
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.get("detail"))
+        .collect();
+        assert_eq!(
+            plan[0], "SEARCH b USING INDEX idx_builds_finished_at (finished_at>?)",
+            "{plan:#?}"
+        );
+        assert!(
+            !plan.iter().any(|detail| detail.contains("TEMP B-TREE")),
+            "{plan:#?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn only_new_installable_successes_are_announced() {
+        let pool = announce_pool().await;
+        let recent = Some(now_unix() - 60);
+        let old = Some(now_unix() - 2 * ANNOUNCE_WINDOW_SECS);
+        for (id, status, finished_at, artifact_type, state) in [
+            ("apk", "succeeded", recent, "apk", "available"),
+            ("ipa", "succeeded", recent, "ipa", "available"),
+            ("aab", "succeeded", recent, "aab", "available"),
+            ("uploading", "succeeded", recent, "apk", "pending"),
+            ("failed", "failed", recent, "apk", "available"),
+            ("old", "succeeded", old, "apk", "available"),
+        ] {
+            build(&pool, id, status, finished_at).await;
+            artifact(&pool, id, artifact_type, state).await;
+        }
+        assert_eq!(announced(&pool).await, ["apk", "ipa"]);
+
+        // The scan finds a build by finished_at, so succeeding must set it.
+        build(&pool, "running", "running", None).await;
+        artifact(&pool, "running", "apk", "available").await;
+        assert_eq!(announced(&pool).await, ["apk", "ipa"]);
+        crate::builds::transition_build(
+            &pool,
+            "running",
+            oore_contract::BuildStatus::Succeeded,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(announced(&pool).await, ["apk", "ipa", "running"]);
+    }
+
+    #[tokio::test]
+    async fn a_backlog_is_announced_oldest_first_in_batches() {
+        let pool = announce_pool().await;
+        let now = now_unix();
+        for number in 1..=52 {
+            let id = format!("b{number:02}");
+            build(&pool, &id, "succeeded", Some(now - number)).await;
+            artifact(&pool, &id, "apk", "available").await;
+        }
+        let ids = |from: i64| -> Vec<String> { (from..=52).map(|n| format!("b{n:02}")).collect() };
+        assert_eq!(announced(&pool).await, ids(3));
+        assert_eq!(announced(&pool).await, ids(1));
     }
 }

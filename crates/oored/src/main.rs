@@ -11,14 +11,14 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
+use oore_contract::install_root::paths_refer_to_same_file;
 use oored::build_router_with_recovery;
 use oored::crypto;
 use oored::local_recovery::{ManagementSocket, RecoveryCapabilityStore, management_socket_path};
 use oored::observability;
 use oored::store::SetupStore;
+use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
-
-// ── CLI ──────────────────────────────────────────────────────────
 
 #[derive(Debug, Parser)]
 #[command(name = "oored")]
@@ -91,13 +91,10 @@ struct UninstallServiceArgs {
     system: bool,
 }
 
-// ── Server bootstrap ─────────────────────────────────────────────
-
 async fn run_server(args: RunArgs) -> anyhow::Result<()> {
     // Initialise tracing (+ optional OTel layer when OTEL_EXPORTER_OTLP_ENDPOINT is set)
     let otel_provider = observability::init_tracing();
 
-    // Install the Prometheus metrics recorder
     let metrics_handle = observability::init_metrics();
 
     let addr: SocketAddr = args
@@ -105,7 +102,6 @@ async fn run_server(args: RunArgs) -> anyhow::Result<()> {
         .parse()
         .with_context(|| format!("invalid listen address: {}", args.listen))?;
 
-    // Resolve database path and connect store
     let db_path = SetupStore::resolve_path(args.state_file.as_deref())
         .context("failed to resolve database path")?;
     info!(path = %db_path.display(), "using database");
@@ -131,10 +127,7 @@ async fn run_server(args: RunArgs) -> anyhow::Result<()> {
         .context("failed to ensure owner user")?;
 
     // Load the AES-256 encryption key for secrets at rest.
-    // Key storage mode is persisted in instance preferences and applied on restart.
-    let key_storage_mode = oored::instance_settings::load_key_storage_mode(store.pool())
-        .await
-        .context("failed to load key storage mode preference")?;
+    let key_storage_mode = oore_contract::KeyStorageMode::File;
     // A key is generated only when the database holds no ciphertext, and an
     // existing key must decrypt the database's key check value.
     let (runtime_key, key_check) = oored::key_check::load_verified_runtime_key(
@@ -184,9 +177,11 @@ async fn run_server(args: RunArgs) -> anyhow::Result<()> {
         }
     });
 
+    let shutdown = shutdown_signal()?;
     info!(listen = %addr, "starting oored daemon");
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
+    let mut loopback_task = None;
     if let Some(loopback_addr) = loopback_companion_addr(addr) {
         let loopback_listener = tokio::net::TcpListener::bind(loopback_addr)
             .await
@@ -194,29 +189,45 @@ async fn run_server(args: RunArgs) -> anyhow::Result<()> {
                 format!("failed to bind loopback companion address: {loopback_addr}")
             })?;
         let loopback_app = app.clone();
+        let shutdown = shutdown.clone();
 
         info!(listen = %loopback_addr, "also listening on loopback for local runner and CLI access");
-        tokio::spawn(async move {
+        loopback_task = Some(tokio::spawn(async move {
             if let Err(error) = axum::serve(
                 loopback_listener,
                 loopback_app.into_make_service_with_connect_info::<SocketAddr>(),
             )
+            .with_graceful_shutdown(shutdown.cancelled_owned())
             .await
             {
                 error!(%error, "loopback oored listener stopped");
             }
-        });
+        }));
     }
 
     validate_runner_mode(std::env::var("OORED_RUNNER_MODE"))
         .context("failed to initialize embedded runner")?;
     info!("embedded runner disabled; use an external Direct macOS runner");
 
-    let server_result = axum::serve(
+    let server = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .await;
+    .with_graceful_shutdown(shutdown.clone().cancelled_owned());
+    let server_result = tokio::select! {
+        result = async {
+            let result = server.await;
+            shutdown.cancel();
+            if let Some(task) = loopback_task {
+                let _ = task.await;
+            }
+            result
+        } => result,
+        () = async {
+            shutdown.cancelled().await;
+            tokio::time::sleep(SHUTDOWN_GRACE).await;
+        } => Ok(()),
+    };
 
     management_task.abort();
     recovery_capabilities.clear().await;
@@ -226,6 +237,28 @@ async fn run_server(args: RunArgs) -> anyhow::Result<()> {
     server_result.context("oored server failed")?;
 
     Ok(())
+}
+
+/// How long open requests get to finish once the daemon is told to stop. Live
+/// streams never finish by themselves, so an update waits this long for them.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+
+/// Cancelled on SIGTERM or SIGINT.
+fn shutdown_signal() -> anyhow::Result<CancellationToken> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut terminate = signal(SignalKind::terminate()).context("failed to watch for SIGTERM")?;
+    let mut interrupt = signal(SignalKind::interrupt()).context("failed to watch for SIGINT")?;
+    let token = CancellationToken::new();
+    let stop = token.clone();
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = terminate.recv() => {}
+            _ = interrupt.recv() => {}
+        }
+        info!("stopping: open requests get {SHUTDOWN_GRACE:?} to finish");
+        stop.cancel();
+    });
+    Ok(token)
 }
 
 fn loopback_companion_addr(addr: SocketAddr) -> Option<SocketAddr> {
@@ -374,7 +407,6 @@ fn service_environment(overrides: &[String]) -> anyhow::Result<BTreeMap<String, 
         "HOME",
         "SHELL",
         "OORED_RUNNER_MODE",
-        "OORED_EMBEDDED_RUNNER_NAME",
         "OORED_DATA_DIR",
         "OORE_DATA_DIR",
         "OORE_SETUP_STATE_FILE",
@@ -386,7 +418,6 @@ fn service_environment(overrides: &[String]) -> anyhow::Result<BTreeMap<String, 
         "OORE_COOKIE_SECURE",
         "OORE_APP_STORE_CONNECT_API_BASE_URL",
         "OTEL_EXPORTER_OTLP_ENDPOINT",
-        "OTEL_SERVICE_NAME",
         "OTEL_RESOURCE_ATTRIBUTES",
     ] {
         if let Ok(value) = std::env::var(key)
@@ -399,6 +430,13 @@ fn service_environment(overrides: &[String]) -> anyhow::Result<BTreeMap<String, 
     for raw in overrides {
         let (key, value) = parse_env_assignment(raw)?;
         env.insert(key, value);
+    }
+
+    // The service file is not the place for a storage secret.
+    if std::env::var_os("OORE_S3_BUCKET").is_some() && !env.contains_key("OORE_S3_BUCKET") {
+        eprintln!(
+            "Note: the S3 storage variables of this shell were not given to the service. Save them in Settings > Storage, or pass each one with --env."
+        );
     }
 
     Ok(env)
@@ -475,10 +513,6 @@ fn verify_regular_file(path: &Path, expected_uid: u32, expected_mode: u32) -> an
         "plist permissions are not {expected_mode:o}"
     );
     Ok(())
-}
-
-fn write_system_plist(path: &Path, contents: &str, expected_uid: u32) -> anyhow::Result<()> {
-    write_system_plist_with_mode(path, contents, expected_uid, 0o600)
 }
 
 fn write_system_plist_with_mode(
@@ -719,13 +753,6 @@ fn launchd_job_state(service: &str, expected_executable: &Path) -> anyhow::Resul
     Ok(Some(running))
 }
 
-fn paths_refer_to_same_file(left: &Path, right: &Path) -> bool {
-    match (fs::canonicalize(left), fs::canonicalize(right)) {
-        (Ok(left), Ok(right)) => left == right,
-        _ => left == right,
-    }
-}
-
 fn read_service_document(path: &Path) -> anyhow::Result<serde_json::Value> {
     let mut command = Command::new("/usr/bin/plutil");
     command.args(["-convert", "json", "-o", "-"]).arg(path);
@@ -847,10 +874,6 @@ fn start_daemon_service(
         std::thread::sleep(Duration::from_millis(100));
     }
     anyhow::bail!("launchd service {service} did not start")
-}
-
-fn write_service_definition(path: &Path, contents: &str, expected_uid: u32) -> anyhow::Result<()> {
-    write_system_plist(path, contents, expected_uid)
 }
 
 fn remove_service_definition(path: &Path) -> anyhow::Result<()> {
@@ -1027,7 +1050,7 @@ fn install_service(args: InstallServiceArgs) -> anyhow::Result<()> {
             !snapshot.was_loaded,
             "--no-start cannot replace a loaded service; stop it first"
         );
-        if let Err(error) = write_service_definition(&plist_path, &plist, expected_uid) {
+        if let Err(error) = write_system_plist_with_mode(&plist_path, &plist, expected_uid, 0o600) {
             if let Err(rollback_error) = restore_service_snapshot(
                 &snapshot,
                 &plist_path,
@@ -1051,7 +1074,7 @@ fn install_service(args: InstallServiceArgs) -> anyhow::Result<()> {
     }
 
     let activation = (|| -> anyhow::Result<()> {
-        write_service_definition(&plist_path, &plist, expected_uid)?;
+        write_system_plist_with_mode(&plist_path, &plist, expected_uid, 0o600)?;
         if snapshot.was_loaded {
             stop_daemon_service(&service, &bin)?;
         }
@@ -1115,8 +1138,7 @@ fn uninstall_service(args: UninstallServiceArgs) -> anyhow::Result<()> {
     }
     let snapshot = capture_service_snapshot(&plist_path, &service, &bin)?;
     if snapshot.definition.is_none() {
-        println!("Removed launchd service: {}", args.label);
-        println!("Data and logs were left untouched.");
+        println!("No launchd service named {} was found.", args.label);
         return Ok(());
     }
     let domain = if args.system {
@@ -1153,7 +1175,10 @@ fn main() -> anyhow::Result<()> {
     match cli.command {
         Commands::Run(args) => {
             let runtime = tokio::runtime::Runtime::new()?;
-            runtime.block_on(run_server(args))?;
+            let result = runtime.block_on(run_server(args));
+            // Without this, stopping waits for blocking work such as a git clone.
+            runtime.shutdown_background();
+            result?;
         }
         Commands::InstallService(args) => {
             install_service(args)?;

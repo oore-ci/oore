@@ -182,9 +182,7 @@ impl VersionNumbering {
 
 /// The build number from `pubspec.yaml` (`version: 1.4.0+12` gives 12).
 pub fn pubspec_build_number(raw: &str) -> Option<i64> {
-    let value = raw.lines().find_map(|line| line.strip_prefix("version:"))?;
-    let value = value.split(" #").next()?.trim().trim_matches(['"', '\'']);
-    let (_, number) = value.split_once('+')?;
+    let (_, number) = crate::pubspec_version_raw(raw)?.split_once('+')?;
     number
         .trim()
         .parse()
