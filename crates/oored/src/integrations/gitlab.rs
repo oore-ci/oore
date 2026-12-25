@@ -619,7 +619,7 @@ pub(crate) async fn access_token(
     let expires_at: Option<i64> = row.get("expires_at");
     if auth_mode == "oauth_app"
         && expires_at.is_none_or(|expiry| expiry <= now_unix() + 60)
-        && let Err(error) = refresh_oauth_access_token(pool, encryption_key, integration_id).await
+        && let Err(error) = renew_oauth_access_token(pool, encryption_key, integration_id).await
     {
         if refresh_may_work_later(&error) {
             warn!(%error, integration_id, "GitLab OAuth credential not refreshed; will retry");
@@ -659,6 +659,24 @@ pub(crate) async fn access_token(
         "encryption_error",
         "Failed to decrypt source credentials",
     ))
+}
+
+/// Refreshes to the end even if the caller goes away, such as a request whose
+/// browser left: GitLab has then replaced the refresh token, and the new pair
+/// must be stored.
+async fn renew_oauth_access_token(
+    pool: &sqlx::SqlitePool,
+    encryption_key: &[u8],
+    integration_id: &str,
+) -> anyhow::Result<()> {
+    let pool = pool.clone();
+    let encryption_key = Zeroizing::new(encryption_key.to_vec());
+    let integration_id = integration_id.to_string();
+    tokio::spawn(async move {
+        refresh_oauth_access_token(&pool, &encryption_key, &integration_id).await
+    })
+    .await
+    .context("GitLab OAuth refresh stopped")?
 }
 
 async fn refresh_oauth_access_token(
@@ -1737,6 +1755,19 @@ pub async fn rotate_repository_webhook_secret(
     }))
 }
 
+/// A Git request that may take `time_limit` as long as GitLab keeps sending.
+fn git_transfer(
+    method: Method,
+    url: url::Url,
+    time_limit: std::time::Duration,
+) -> Result<reqwest::RequestBuilder, ApiFailure> {
+    let client = super::scm_transfer_client().map_err(log_internal_err(
+        "http_client_error",
+        "Failed to create GitLab client",
+    ))?;
+    Ok(client.request(method, url).timeout(time_limit))
+}
+
 /// Stream Git smart-HTTP through the daemon so runner jobs can clone private
 /// repositories without SCM credentials entering build snapshots or logs.
 pub async fn proxy_git_checkout(
@@ -1763,7 +1794,8 @@ pub async fn proxy_git_checkout(
 
     let pool = &state.db;
     let row = sqlx::query(
-        "SELECT i.id AS integration_id, i.host_url, i.auth_mode, r.full_name \
+        "SELECT i.id AS integration_id, i.host_url, i.auth_mode, r.full_name, \
+                COALESCE(json_extract(b.config_snapshot, '$.timeout_secs'), ?3) AS timeout_secs \
          FROM builds b \
          JOIN integration_repositories r \
            ON r.id = json_extract(b.config_snapshot, '$.repository_id') \
@@ -1776,6 +1808,7 @@ pub async fn proxy_git_checkout(
     )
     .bind(&job_id)
     .bind(&runner_id)
+    .bind(crate::background::DEFAULT_BUILD_TIMEOUT_SECS)
     .fetch_optional(pool)
     .await
     .map_err(map_store_error("Failed to resolve checkout"))?
@@ -1785,6 +1818,9 @@ pub async fn proxy_git_checkout(
     let integration_id: String = row.get("integration_id");
     let auth_mode: String = row.get("auth_mode");
     let full_name: String = row.get("full_name");
+    // A checkout never outlasts its build.
+    let time_limit =
+        std::time::Duration::from_secs(row.get::<i64, _>("timeout_secs").max(1) as u64);
 
     if !git_checkout_request_allowed(
         &method,
@@ -1809,8 +1845,7 @@ pub async fn proxy_git_checkout(
     upstream.set_query(query.as_deref());
 
     let basic = base64::engine::general_purpose::STANDARD.encode(format!("oauth2:{token}"));
-    let mut request = gitlab_http_client()?
-        .request(method, upstream)
+    let mut request = git_transfer(method, upstream, time_limit)?
         .header("Authorization", format!("Basic {basic}"))
         .header("User-Agent", "oore-ci");
     if headers.get("content-type").is_some() {

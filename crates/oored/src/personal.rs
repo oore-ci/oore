@@ -119,16 +119,19 @@ pub async fn decorate_projects(
             .into_iter()
             .collect();
 
+    // `created_at >= 0` always holds and lets SQLite read
+    // `idx_builds_project_page`, one step per app.
     let query = sqlx::query(
-        "SELECT project_id, MAX(created_at) AS last FROM builds \
-         WHERE project_id IN (SELECT value FROM json_each(?1)) GROUP BY project_id",
+        "SELECT p.id, (SELECT MAX(b.created_at) FROM builds b \
+                        WHERE b.project_id = p.id AND b.created_at >= 0) AS last \
+         FROM projects p WHERE p.id IN (SELECT value FROM json_each(?1))",
     )
     .bind(&ids);
-    let last_builds: HashMap<String, i64> = query
+    let last_builds: HashMap<String, Option<i64>> = query
         .fetch_all(pool)
         .await?
         .iter()
-        .map(|row| (row.get("project_id"), row.get("last")))
+        .map(|row| (row.get("id"), row.get("last")))
         .collect();
 
     // Walks each project's build numbers down to the first finished build, so
@@ -187,7 +190,7 @@ pub async fn decorate_projects(
 
     for project in projects.iter_mut() {
         project.is_favorite = favorites.contains(&project.id);
-        project.last_build_at = last_builds.get(&project.id).copied();
+        project.last_build_at = last_builds.get(&project.id).copied().flatten();
         (project.last_build_status, project.last_build_finished_at) =
             last_finished.remove(&project.id).unzip();
         let mut found = platforms.remove(&project.id).unwrap_or_default();

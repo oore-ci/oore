@@ -668,6 +668,64 @@ async fn recent_feedback_is_not_crowded_out_by_apps_someone_cannot_see() {
 }
 
 #[tokio::test]
+async fn recent_feedback_is_newest_first_and_ends_with_the_window() {
+    let daemon = daemon().await;
+    sqlx::raw_sql(
+        "INSERT INTO build_feedback (id, build_id, author_user_id, author_email, message, created_at) \
+         VALUES ('day', 'b2', 'dev', 'dev@example.com', 'm', unixepoch() - 86400), \
+                ('now', 'b1', 'dev', 'dev@example.com', 'm', unixepoch() - 60), \
+                ('old', 'b1', 'dev', 'dev@example.com', 'm', unixepoch() - 9 * 86400), \
+                ('hour', 'b1', 'dev', 'dev@example.com', 'm', unixepoch() - 3600)",
+    )
+    .execute(&daemon.pool)
+    .await
+    .unwrap();
+    for (path, expected) in [
+        ("/v1/feedback/recent", vec!["now", "hour", "day"]),
+        (
+            "/v1/feedback/recent?days=10",
+            vec!["now", "hour", "day", "old"],
+        ),
+    ] {
+        let (status, recent) = get(&daemon, Some(&daemon.owner), path).await;
+        assert_eq!(status, 200, "{recent}");
+        let ids: Vec<&str> = recent["feedback"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["feedback"]["id"].as_str().unwrap_or_default())
+            .collect();
+        assert_eq!(ids, expected, "{recent}");
+    }
+}
+
+#[tokio::test]
+async fn apps_are_listed_by_their_newest_build() {
+    let daemon = daemon().await;
+    sqlx::raw_sql(
+        "INSERT INTO projects (id, name, created_by, created_at, updated_at) \
+         VALUES ('p3', 'New', 'owner', 20, 20); \
+         INSERT INTO builds (id, project_id, pipeline_id, build_number, status, trigger_type, \
+           queued_at, created_at, updated_at) \
+         VALUES ('c1', 'p2', 'pl2', 1, 'succeeded', 'manual', 0, 50, 0), \
+                ('c2', 'p2', 'pl3', 2, 'succeeded', 'manual', 0, 40, 0)",
+    )
+    .execute(&daemon.pool)
+    .await
+    .unwrap();
+    let (status, list) = get(&daemon, Some(&daemon.owner), "/v1/projects?sort=activity").await;
+    assert_eq!(status, 200, "{list}");
+    let apps: Vec<(&str, Option<i64>)> = list["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|app| (app["id"].as_str().unwrap(), app["last_build_at"].as_i64()))
+        .collect();
+    // An app without builds counts from when it was added.
+    assert_eq!(apps, [("p2", Some(50)), ("p3", None), ("p1", Some(0))]);
+}
+
+#[tokio::test]
 async fn enabling_someone_who_never_signed_in_restores_the_invitation() {
     let daemon = daemon().await;
     sqlx::query(
