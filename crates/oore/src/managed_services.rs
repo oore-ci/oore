@@ -26,6 +26,15 @@ const HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const UPDATE_REQUEST_FILE: &str = "run/runtime-update-queue/request.json";
 const RECOVERY_SUDOERS: &str = "/etc/sudoers.d/oore-update-recovery";
 
+/// Without `ProcessType`, launchd limits the CPU and disk speed of a job and
+/// of every process it starts, so a build runs slower from the runner service
+/// than from Terminal. All services that stay running get it, so that a build
+/// cannot starve a daemon that is still limited. The updater runs no builds,
+/// and earlier releases refuse one-click updates when its keys change.
+pub(crate) const PROCESS_TYPE_ENTRY: &str =
+    "    <key>ProcessType</key>\n    <string>Interactive</string>\n";
+const PLIST_END: &str = "</dict>\n</plist>\n";
+
 #[derive(Debug)]
 struct ServiceOwner {
     uid: u32,
@@ -880,6 +889,11 @@ fn render_launch_daemon(definition: &ServiceDefinition) -> String {
         "true"
     };
     let keep_alive = run_at_load;
+    let process_type = if definition.service == InstallService::Updater {
+        ""
+    } else {
+        PROCESS_TYPE_ENTRY
+    };
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -914,7 +928,7 @@ fn render_launch_daemon(definition: &ServiceDefinition) -> String {
     <string>{}</string>
     <key>StandardErrorPath</key>
     <string>{}</string>
-</dict>
+{process_type}</dict>
 </plist>
 "#,
         definition.service.label(),
@@ -925,6 +939,55 @@ fn render_launch_daemon(definition: &ServiceDefinition) -> String {
         xml_escape(&definition.log_path.display().to_string()),
         xml_escape(&definition.log_path.display().to_string()),
     )
+}
+
+/// `None` when the definition already sets a process type or does not end the
+/// way Oore writes it.
+fn with_process_type(contents: &str) -> Option<String> {
+    if contents.contains("<key>ProcessType</key>") {
+        return None;
+    }
+    let body = contents.strip_suffix(PLIST_END)?;
+    Some(format!("{body}{PROCESS_TYPE_ENTRY}{PLIST_END}"))
+}
+
+/// Adds the process type to the definitions an earlier release wrote. It
+/// restarts nothing: launchd reads a definition when it loads the job. The
+/// daemon comes first, so a failure never leaves only the runner unlimited.
+/// A definition that is not exactly Oore's is left for `oore setup`.
+pub(crate) fn lift_launchd_limits(root: &Path) -> anyhow::Result<()> {
+    require_macos()?;
+    let root = validate_install_root(root)?;
+    // A rollback puts back this release, so it must be the one that knows the key.
+    if !paths_refer_to_same_file(&std::env::current_exe()?, &root.join("bin/oore")) {
+        return Ok(());
+    }
+    for service in [
+        InstallService::Daemon,
+        InstallService::Web,
+        InstallService::Runner,
+    ] {
+        if sys_util::symlink_metadata_opt(&service.definition())?.is_none()
+            || validate_owned_definition(&root, service).is_err()
+        {
+            continue;
+        }
+        let contents = String::from_utf8(read_system_definition_bytes(&service.definition())?)
+            .context("service definition is not UTF-8")?;
+        if let Some(updated) = with_process_type(&contents) {
+            publish_definition(service, updated.as_bytes())?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether launchd still runs the job with the limits its definition no longer
+/// asks for.
+pub(crate) fn needs_reload_to_lift_limits(definition: &str, launchctl_print: &str) -> bool {
+    definition.contains(PROCESS_TYPE_ENTRY)
+        && launchctl_print
+            .lines()
+            .any(|line| line.trim().starts_with("spawn type = daemon"))
 }
 
 struct LegacyPlistPolicy<'a> {
@@ -1477,7 +1540,19 @@ fn validate_owned_document(
             "StandardErrorPath",
         ],
     };
-    validate_dictionary_keys(document, keys, keys, "service definition")?;
+    // Definitions written by earlier releases have no ProcessType.
+    let allowed = if service == InstallService::Updater {
+        keys.to_vec()
+    } else {
+        [keys, &["ProcessType"]].concat()
+    };
+    validate_dictionary_keys(document, keys, &allowed, "service definition")?;
+    anyhow::ensure!(
+        document
+            .get("ProcessType")
+            .is_none_or(|value| value.as_str() == Some("Interactive")),
+        "service definition has an unexpected process type"
+    );
     anyhow::ensure!(
         document.get("Label").and_then(Value::as_str) == Some(service.label()),
         "service definition has an unexpected label"
@@ -2864,5 +2939,197 @@ mod tests {
         assert!(plist.contains("<string>build.oore.oore-updater</string>"));
         assert!(plist.contains("<key>RunAtLoad</key>\n    <false/>"));
         assert!(plist.contains("<key>KeepAlive</key>\n    <false/>"));
+    }
+
+    /// Reads the plists Oore renders, which hold one element on each line.
+    fn plist_document(contents: &str) -> Value {
+        fn read<'a>(lines: &mut impl Iterator<Item = &'a str>, line: &str) -> Value {
+            let text = |tag: &str| {
+                line.strip_prefix(&format!("<{tag}>"))
+                    .and_then(|rest| rest.strip_suffix(&format!("</{tag}>")))
+            };
+            match line {
+                "<true/>" => true.into(),
+                "<false/>" => false.into(),
+                "<array>" => {
+                    let mut values = Vec::new();
+                    while let Some(line) = lines.next().filter(|line| *line != "</array>") {
+                        values.push(read(lines, line));
+                    }
+                    values.into()
+                }
+                "<dict>" => {
+                    let mut values = serde_json::Map::new();
+                    while let Some(line) = lines.next().filter(|line| *line != "</dict>") {
+                        let key = line
+                            .strip_prefix("<key>")
+                            .and_then(|rest| rest.strip_suffix("</key>"))
+                            .expect("a key");
+                        let line = lines.next().expect("a value");
+                        values.insert(key.to_string(), read(lines, line));
+                    }
+                    values.into()
+                }
+                _ => match text("integer") {
+                    Some(number) => number.parse::<u64>().expect("a number").into(),
+                    None => text("string").expect("a string").into(),
+                },
+            }
+        }
+        let mut lines = contents.lines().map(str::trim).skip(3);
+        let line = lines.next().expect("a dictionary");
+        read(&mut lines, line)
+    }
+
+    struct ManagedPlists {
+        _directory: tempfile::TempDir,
+        root: PathBuf,
+        owner: ServiceOwner,
+        rendered: Vec<(InstallService, String)>,
+    }
+
+    /// The exact bytes this release writes for every service.
+    fn managed_plists() -> ManagedPlists {
+        let directory = tempfile::tempdir().expect("install root");
+        let root = fs::canonicalize(directory.path()).expect("install root");
+        let owner = || ServiceOwner {
+            uid: crate::current_effective_uid(),
+            name: "appbuilder".to_string(),
+            home: root.clone(),
+        };
+        let config = root.join("managed-runner.json");
+        crate::write_private_contents(&config, b"{}").expect("runner config");
+        let arguments = |service, tail: &[&str]| {
+            std::iter::once(expected_executable(&root, service).display().to_string())
+                .chain(tail.iter().map(|argument| argument.to_string()))
+                .collect::<Vec<_>>()
+        };
+        let web_dist = root.join("web-dist").display().to_string();
+        let definition = |service, arguments| {
+            render_launch_daemon(&ServiceDefinition {
+                service,
+                root: root.clone(),
+                owner: owner(),
+                arguments,
+                log_path: service_log_path(&root, service),
+                state_parent: None,
+            })
+        };
+        let rendered = vec![
+            (
+                InstallService::Daemon,
+                definition(
+                    InstallService::Daemon,
+                    arguments(
+                        InstallService::Daemon,
+                        &[
+                            "run",
+                            "--listen",
+                            "127.0.0.1:8787",
+                            "--state-file",
+                            "/data/oore.db",
+                        ],
+                    ),
+                ),
+            ),
+            (
+                InstallService::Web,
+                definition(
+                    InstallService::Web,
+                    arguments(
+                        InstallService::Web,
+                        &[
+                            "serve",
+                            "--listen",
+                            "127.0.0.1:4173",
+                            "--backend-url",
+                            "http://127.0.0.1:8787",
+                            "--dist-dir",
+                            &web_dist,
+                        ],
+                    ),
+                ),
+            ),
+            (
+                InstallService::Runner,
+                crate::render_runner_launch_daemon(
+                    &root.join("bin/oore"),
+                    &config,
+                    &root.join("run").join(oore_runner::RUNNER_SERVICE_ACK_FILE),
+                    &root,
+                    &root,
+                    &service_log_path(&root, InstallService::Runner),
+                    SERVICE_PATH,
+                    "appbuilder",
+                    &owner().uid.to_string(),
+                ),
+            ),
+            (
+                InstallService::Updater,
+                render_launch_daemon(&update_supervisor_definition(root.clone(), owner())),
+            ),
+        ];
+        ManagedPlists {
+            owner: owner(),
+            _directory: directory,
+            root,
+            rendered,
+        }
+    }
+
+    #[test]
+    fn services_run_without_launchd_limits_and_earlier_definitions_stay_owned() {
+        let plists = managed_plists();
+        let owned = |service, contents: &str| {
+            validate_owned_document(
+                &plists.root,
+                service,
+                &plists.owner,
+                &plist_document(contents),
+            )
+        };
+        for (service, current) in &plists.rendered {
+            owned(*service, current).expect("the rendered definition is owned");
+            if *service == InstallService::Updater {
+                assert!(!current.contains("ProcessType"));
+                let changed = with_process_type(current).expect("Oore's own layout");
+                assert!(owned(*service, &changed).is_err());
+                continue;
+            }
+
+            // What every release before this one wrote.
+            let earlier = current.replace(PROCESS_TYPE_ENTRY, "");
+            assert_ne!(&earlier, current);
+            owned(*service, &earlier).expect("an earlier definition is still owned");
+            assert_eq!(with_process_type(&earlier).as_ref(), Some(current));
+            assert_eq!(with_process_type(current), None);
+
+            for value in ["Background", "Standard", "Adaptive", "interactive", ""] {
+                let foreign = current.replace("Interactive", value);
+                assert!(owned(*service, &foreign).is_err(), "{value}");
+                assert_eq!(with_process_type(&foreign), None);
+            }
+            let wrong_type = current.replace("<string>Interactive</string>", "<true/>");
+            assert!(owned(*service, &wrong_type).is_err());
+            let unknown = current.replace("<key>ProcessType</key>", "<key>LowPriorityIO</key>");
+            assert!(owned(*service, &unknown).is_err());
+        }
+    }
+
+    #[test]
+    fn process_type_is_not_added_to_an_unknown_layout() {
+        assert_eq!(with_process_type(""), None);
+        assert_eq!(with_process_type("<plist><dict/></plist>\n"), None);
+        assert_eq!(with_process_type("</dict>\n</plist>\ntrailing"), None);
+    }
+
+    #[test]
+    fn only_a_limited_job_with_a_lifted_definition_is_reloaded() {
+        let limited = "system/build.oore.oore-runner = {\n\tspawn type = daemon (3)\n}";
+        let lifted = "system/build.oore.oore-runner = {\n\tspawn type = interactive (4)\n}";
+        assert!(needs_reload_to_lift_limits(PROCESS_TYPE_ENTRY, limited));
+        assert!(!needs_reload_to_lift_limits(PROCESS_TYPE_ENTRY, lifted));
+        assert!(!needs_reload_to_lift_limits(PROCESS_TYPE_ENTRY, ""));
+        assert!(!needs_reload_to_lift_limits("", limited));
     }
 }

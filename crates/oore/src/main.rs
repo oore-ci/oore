@@ -7649,7 +7649,7 @@ fn render_runner_launch_daemon(
     <string>{}</string>
     <key>StandardErrorPath</key>
     <string>{}</string>
-</dict>
+{}</dict>
 </plist>
 "#,
         sys_util::xml_escape(&home.display().to_string()),
@@ -7659,6 +7659,7 @@ fn render_runner_launch_daemon(
         sys_util::xml_escape(&working_dir.display().to_string()),
         sys_util::xml_escape(&log_path.display().to_string()),
         sys_util::xml_escape(&log_path.display().to_string()),
+        managed_services::PROCESS_TYPE_ENTRY,
     )
 }
 
@@ -7962,6 +7963,36 @@ fn ensure_system_runner_service_active(
         "managed runner did not become active after launchd started it",
         || launchd_service_output(service),
     )
+}
+
+/// Unloads the runner so that launchd reads its new definition. The caller has
+/// drained all builds and holds the claim barrier. Returns false when the job
+/// needs no reload or could not be stopped, and then it keeps its old limits.
+fn reload_limited_runner(plist: &Path, service: &str) -> bool {
+    let needed = fs::read_to_string(plist).is_ok_and(|definition| {
+        launchd_service_output(service).is_ok_and(|output| {
+            output.status.success()
+                && managed_services::needs_reload_to_lift_limits(
+                    &definition,
+                    &String::from_utf8_lossy(&output.stdout),
+                )
+        })
+    });
+    if !needed {
+        return false;
+    }
+    match bootout_and_wait_launchd_service(
+        RUNNER_SERVICE_LABEL,
+        true,
+        service,
+        " to lift its speed limits",
+    ) {
+        Ok(()) => true,
+        Err(error) => {
+            eprintln!("Warning: the runner keeps its launchd speed limits: {error:#}");
+            false
+        }
+    }
 }
 
 fn restore_legacy_runner_service(plist: &Path, domain: &str, service: &str) -> anyhow::Result<()> {
@@ -9415,11 +9446,13 @@ impl UpdateServiceControl for LiveUpdateServiceControl<'_> {
     ) -> anyhow::Result<()> {
         let (plist, system) = managed_service_plist(label)?;
         if system {
-            ensure_system_runner_service_active(
-                &plist,
-                &format!("system/{RUNNER_SERVICE_LABEL}"),
-                previous_pid,
-            )?;
+            let service = format!("system/{RUNNER_SERVICE_LABEL}");
+            if activation == ReleaseActivation::Installed && reload_limited_runner(&plist, &service)
+            {
+                start_system_runner_service(&plist, &service, false)?;
+            } else {
+                ensure_system_runner_service_active(&plist, &service, previous_pid)?;
+            }
         } else {
             let config = runner_config_from_program_arguments(&plist_program_arguments(&plist)?)
                 .context("legacy runner service does not specify --config")?
@@ -10992,6 +11025,11 @@ async fn handle_update(args: UpdateArgs) -> anyhow::Result<()> {
     // From here until the update finishes or rolls back, an interrupted
     // process would leave services stopped or files half replaced.
     let interrupt_shield = InterruptShield::engage()?;
+    // All work is drained and the services restart below, which is when launchd
+    // reads the new definitions. The update does not depend on it.
+    if let Err(error) = managed_services::lift_launchd_limits(&install_root) {
+        eprintln!("Warning: could not lift the launchd speed limits: {error:#}");
+    }
     if daemon_service_is_installed {
         barrier.begin_planned_daemon_outage().await?;
         if let Err(error) = stop_launchd_service(DAEMON_SERVICE_LABEL) {
