@@ -107,6 +107,8 @@ const CLAIM_INTERVAL: Duration = Duration::from_secs(5);
 /// Longest time between two passes over the caches while the runner is idle, so
 /// source that is too old goes even if nothing builds.
 const CACHE_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+/// How long builds that follow each other may put off the pass over the caches.
+const CACHE_MAINTENANCE_MAX_DELAY: Duration = Duration::from_secs(30 * 60);
 /// Wait before the next claim once claims keep failing.
 const CLAIM_RETRY_DELAY: Duration = Duration::from_secs(15);
 /// Claims made without a wait once a proxy turned out to cut the ones that
@@ -3520,14 +3522,11 @@ pub async fn run_runner_forever(
         }
     });
 
-    if let Some(caches) = &caches {
-        run_cache_maintenance(caches.clone(), cache_report.clone()).await;
-    }
-
     let mut builds = tokio::task::JoinSet::new();
     let mut active_build_ids: Vec<String> = Vec::new();
-    // Eviction waits until no build uses the caches.
-    let mut caches_need_maintenance = false;
+    // Eviction waits until no build uses the caches or is about to.
+    let mut caches_need_maintenance = true;
+    let mut queue_empty = false;
     let mut caches_maintained_at = tokio::time::Instant::now();
     // At most one claim is open. It is never dropped early, or a build
     // assigned at that moment would wait for the next claim to free it.
@@ -3555,9 +3554,13 @@ pub async fn run_runner_forever(
                     continue;
                 }
                 if let Some(caches) = &caches {
-                    if std::mem::take(&mut caches_need_maintenance)
-                        || caches_maintained_at.elapsed() >= CACHE_MAINTENANCE_INTERVAL
-                    {
+                    if cache_maintenance_due(
+                        caches_need_maintenance,
+                        queue_empty,
+                        metrics::disk_is_low(caches.root()),
+                        caches_maintained_at.elapsed(),
+                    ) {
+                        caches_need_maintenance = false;
                         caches_maintained_at = tokio::time::Instant::now();
                         run_cache_maintenance(caches.clone(), cache_report.clone()).await;
                     }
@@ -3613,6 +3616,7 @@ pub async fn run_runner_forever(
                 }
             } => {
                 open_claim = None;
+                queue_empty = !matches!(claimed, Ok(Some(_)));
                 let failed = claimed.is_err();
                 if claim_hold.finished(failed) {
                     eprintln!(
@@ -3738,6 +3742,19 @@ async fn record_cache_use(
     if let Err(error) = record.await {
         eprintln!("Warning: dependency cache bookkeeping stopped: {error}");
     }
+}
+
+/// Whether to pass over the caches before the next claim. The pass reads every
+/// cached file, so after a build the runner first asks whether another one waits.
+/// It does not put the pass off while the disk is nearly full.
+fn cache_maintenance_due(
+    needed: bool,
+    queue_empty: bool,
+    disk_low: bool,
+    since_last: Duration,
+) -> bool {
+    needed && (queue_empty || disk_low || since_last >= CACHE_MAINTENANCE_MAX_DELAY)
+        || since_last >= CACHE_MAINTENANCE_INTERVAL
 }
 
 /// Measures the caches and evicts above the cap. It runs only while no build
@@ -3932,7 +3949,7 @@ async fn execute_claimed_job(
     let mut cache_observation = None;
     let mut file_size_budgets = None;
     let mut log_seq = BuildLogCursor::default();
-    let (steps, result) = execute_build(
+    let (steps, result, build_output) = execute_build(
         job,
         rjob,
         caches,
@@ -3997,11 +4014,109 @@ async fn execute_claimed_job(
             );
         }
     }
+    // Before the build gives up its slot, so the next one has the disk space.
+    let _ = tokio::task::spawn_blocking(move || drop(build_output)).await;
     reported
 }
 
+/// Folders the build tools fill. They hold most of a workspace's files.
+const BUILD_OUTPUT_DIRS: [&str; 6] = [
+    ".dart_tool",
+    ".gradle",
+    "build",
+    "DerivedData",
+    "node_modules",
+    "Pods",
+];
+const BUILD_OUTPUT_SCAN_DEPTH: usize = 5;
+
+/// Whether a file in a build output folder may hold a key or an environment
+/// file, going by its name.
+fn may_hold_secret(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    let (stem, extension) = name.rsplit_once('.').unwrap_or((&name, ""));
+    matches!(
+        extension,
+        "env"
+            | "jks"
+            | "key"
+            | "keychain-db"
+            | "keystore"
+            | "mobileprovision"
+            | "p12"
+            | "p8"
+            | "pem"
+            | "properties"
+            | "provisionprofile"
+    ) || name.contains(".env")
+        || [
+            "signing",
+            "credential",
+            "secret",
+            "service-account",
+            "service_account",
+            "serviceaccount",
+        ]
+        .iter()
+        .any(|word| stem.contains(word))
+}
+
+fn remove_possible_secrets(dir: &Path) -> std::io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            remove_possible_secrets(&entry.path())?;
+        } else if may_hold_secret(&entry.file_name().to_string_lossy()) {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+/// Deletes a build's workspace when dropped.
 struct WorkspaceCleanup {
     path: PathBuf,
+}
+
+impl WorkspaceCleanup {
+    /// Deletes the workspace now, except for the build output, which the
+    /// returned value deletes: that takes seconds, and the build's result need
+    /// not wait for it. Files in the output that may hold a secret go now too.
+    /// The output waits in a workspace of its own, so the runner deletes it at
+    /// the next start if it stops before.
+    fn delete_all_but_output(self, runner_id: &str) -> Option<WorkspaceCleanup> {
+        if self.path.join(IOS_CLEANUP_JOURNAL).exists() {
+            return None;
+        }
+        let output = WorkspaceCleanup {
+            path: create_private_workspace_in(self.path.parent()?, runner_id).ok()?,
+        };
+        try_mark_no_spotlight_index(&output.path);
+        let mut moved = 0;
+        let mut pending = vec![(self.path.clone(), 0)];
+        while let Some((dir, depth)) = pending.pop() {
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                if !entry.file_type().is_ok_and(|file_type| file_type.is_dir()) {
+                    continue;
+                }
+                let name = entry.file_name();
+                if BUILD_OUTPUT_DIRS.iter().any(|output| name == *output) {
+                    // What cannot be moved is deleted with the workspace.
+                    if fs::rename(entry.path(), output.path.join(moved.to_string())).is_ok() {
+                        moved += 1;
+                    }
+                } else if depth < BUILD_OUTPUT_SCAN_DEPTH {
+                    pending.push((entry.path(), depth + 1));
+                }
+            }
+        }
+        drop(self);
+        // When in doubt, all of it goes now.
+        remove_possible_secrets(&output.path).ok().map(|()| output)
+    }
 }
 
 impl Drop for WorkspaceCleanup {
@@ -4782,8 +4897,13 @@ async fn execute_build(
     log_seq: &mut BuildLogCursor,
     cache_observation: &mut Option<CacheObservation>,
     file_size_budgets: &mut Option<Vec<TargetSizeBudget>>,
-) -> (Vec<StepResult>, anyhow::Result<()>) {
+) -> (
+    Vec<StepResult>,
+    anyhow::Result<()>,
+    Option<WorkspaceCleanup>,
+) {
     let mut build_vm = None;
+    let mut cleanup = None;
     let (steps, result) = execute_build_steps(
         job,
         rjob,
@@ -4791,9 +4911,12 @@ async fn execute_build(
         cache_observation,
         log_seq,
         &mut build_vm,
+        &mut cleanup,
         file_size_budgets,
     )
     .await;
+    let build_output =
+        cleanup.and_then(|cleanup| cleanup.delete_all_but_output(&rjob.config.runner_id));
     // A build that ended before its last step still has its VM. A canceled
     // or timed-out build may have stopped tools mid-write, so its caches are
     // not saved.
@@ -4812,7 +4935,7 @@ async fn execute_build(
             anyhow::anyhow!(log_seq.masker.mask(&format!("{error:#}")))
         }
     });
-    (steps, result)
+    (steps, result, build_output)
 }
 
 /// Where a reused artifact goes in the workspace: where a build leaves it, so
@@ -5178,6 +5301,7 @@ async fn run_checkout(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_build_steps(
     job: &ClaimedJob,
     rjob: RunnerJob<'_>,
@@ -5185,6 +5309,7 @@ async fn execute_build_steps(
     cache_observation: &mut Option<CacheObservation>,
     log_seq: &mut BuildLogCursor,
     build_vm: &mut Option<BuildVm>,
+    cleanup: &mut Option<WorkspaceCleanup>,
     file_size_budgets: &mut Option<Vec<TargetSizeBudget>>,
 ) -> (Vec<StepResult>, anyhow::Result<()>) {
     // Pin signer executables before any repository-controlled checkout or build stage runs.
@@ -5202,9 +5327,9 @@ async fn execute_build_steps(
         Err(error) => return (vec![], Err(error.into())),
     };
     try_mark_no_spotlight_index(&workspace);
-    let _cleanup = WorkspaceCleanup {
+    *cleanup = Some(WorkspaceCleanup {
         path: workspace.clone(),
-    };
+    });
     let signing_workspace =
         match create_private_workspace_in(&runner_workspace_root, &rjob.config.runner_id) {
             Ok(workspace) => workspace,
@@ -6886,10 +7011,11 @@ struct WarmImage {
     created: i64,
 }
 
-/// With `keep_warm`, keeps the VM as its project's warm image. Otherwise, or
-/// when it cannot be kept, saves the VM's caches back to the host unless
-/// `save_caches` is false and deletes the VM. Only then frees its slot. Every
-/// step is bounded.
+/// Saves the VM's caches back to the host unless `save_caches` is false. A VM
+/// from a warm image has none to save: one from the plain image does, and the
+/// next build that starts from the plain image gets them. Then keeps the VM as
+/// its project's warm image with `keep_warm`, or deletes it if it cannot be
+/// kept. Only then frees its slot. Every step is bounded.
 async fn shutdown_build_vm(
     build_vm: BuildVm,
     save_caches: bool,
@@ -6902,6 +7028,16 @@ async fn shutdown_build_vm(
         warm,
         _slot: slot,
     } = build_vm;
+    if save_caches && vm.has_cache_saves() {
+        rjob.stdout(
+            log_seq,
+            &format!("Saving caches from VM {} to this runner", vm.name()),
+        )
+        .await;
+        for line in vm.save_caches().await {
+            rjob.stdout(log_seq, &line).await;
+        }
+    }
     if keep_warm && let Some(warm) = warm {
         let started = Instant::now();
         let ready = match vm.prepare_for_reuse().await {
@@ -6946,16 +7082,6 @@ async fn shutdown_build_vm(
                 )
                 .await;
             }
-        }
-    }
-    if save_caches && vm.has_cache_saves() {
-        rjob.stdout(
-            log_seq,
-            &format!("Saving caches from VM {} to this runner", vm.name()),
-        )
-        .await;
-        for line in vm.save_caches().await {
-            rjob.stdout(log_seq, &line).await;
         }
     }
     let name = vm.name().to_string();
@@ -10769,6 +10895,125 @@ mod artifact_reservation_tests {
         let (url, server) = mock(&[(400, body), (201, "{}")]).await;
         assert!(reserve(&url, "aab").await.is_err());
         assert_eq!(server.await.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod workspace_cleanup_tests {
+    use super::test_support::TempDir;
+    use super::*;
+
+    fn write(path: &Path, name: &str) {
+        let path = path.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, name).unwrap();
+    }
+
+    fn files(dir: &Path) -> Vec<String> {
+        let mut names = Vec::new();
+        for entry in fs::read_dir(dir).unwrap().flatten() {
+            if entry.file_type().unwrap().is_dir() {
+                names.extend(files(&entry.path()));
+            } else {
+                names.push(entry.file_name().into_string().unwrap());
+            }
+        }
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn only_build_output_without_secrets_outlives_the_build() {
+        let root = TempDir::new("oore-workspace-output");
+        let elsewhere = TempDir::new("oore-workspace-elsewhere");
+        write(elsewhere.path(), "kept.key");
+        let workspace = create_project_workspace_in(root.path(), "r1", "p1").unwrap();
+        for name in [
+            ".env",
+            "android/key.properties",
+            "lib/main.dart",
+            "build/app/a.class",
+            "build/app/assets/.env",
+            "build/app/assets/.env.production",
+            "build/app/intermediates/signing_config_data/signing-config-data.json",
+            "ios/Pods/Pod.h",
+            "ios/Pods/dist.p12",
+            "apps/two/node_modules/x/index.js",
+            "apps/two/node_modules/x/upload.JKS",
+        ] {
+            write(&workspace, name);
+        }
+        // A link is deleted, never followed.
+        std::os::unix::fs::symlink(elsewhere.path(), workspace.join("android/build")).unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), workspace.join("build/link")).unwrap();
+
+        let cleanup = WorkspaceCleanup {
+            path: workspace.clone(),
+        };
+        let output = cleanup.delete_all_but_output("r1").unwrap();
+        assert_eq!(
+            files(&output.path),
+            [
+                SPOTLIGHT_NO_INDEX_SENTINEL,
+                "Pod.h",
+                "a.class",
+                "index.js",
+                "link"
+            ]
+        );
+        // The next build of the project gets the same, empty path.
+        let next = create_project_workspace_in(root.path(), "r1", "p1").unwrap();
+        assert_eq!(next, workspace);
+        assert!(files(&next).is_empty());
+
+        // A runner that stopped here deletes the output at its next start.
+        reconcile_stale_workspaces_with(root.path(), |_, _| Ok(())).unwrap();
+        assert!(!output.path.exists());
+        drop(output);
+        assert_eq!(files(elsewhere.path()), ["kept.key"]);
+    }
+
+    #[test]
+    fn dropping_the_output_deletes_it() {
+        let root = TempDir::new("oore-workspace-drop");
+        let path = create_project_workspace_in(root.path(), "r1", "p1").unwrap();
+        write(&path, "build/a.class");
+        let output = WorkspaceCleanup { path }.delete_all_but_output("r1");
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+        drop(output);
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_workspace_with_a_signing_journal_stays_whole() {
+        let root = TempDir::new("oore-workspace-journal");
+        let path = create_project_workspace_in(root.path(), "r1", "p1").unwrap();
+        write(&path, IOS_CLEANUP_JOURNAL);
+        write(&path, "build/a.class");
+        let cleanup = WorkspaceCleanup { path: path.clone() };
+        assert!(cleanup.delete_all_but_output("r1").is_none());
+        assert_eq!(files(&path).len(), 2);
+    }
+
+    #[test]
+    fn the_caches_are_measured_once_no_build_waits() {
+        let soon = Duration::from_secs(60);
+        for (needed, queue_empty, disk_low, since_last, due) in [
+            (true, false, false, soon, false),
+            (true, true, false, soon, true),
+            (true, false, true, soon, true),
+            (false, false, true, soon, false),
+            // Builds that follow each other cannot put it off for good.
+            (true, false, false, CACHE_MAINTENANCE_MAX_DELAY, true),
+            (false, true, false, CACHE_MAINTENANCE_MAX_DELAY, false),
+            (false, false, false, CACHE_MAINTENANCE_INTERVAL, true),
+        ] {
+            assert_eq!(
+                cache_maintenance_due(needed, queue_empty, disk_low, since_last),
+                due,
+                "{needed} {queue_empty} {disk_low} {since_last:?}"
+            );
+        }
     }
 }
 
