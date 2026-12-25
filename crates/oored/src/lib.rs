@@ -1726,13 +1726,18 @@ pub async fn build_router_with_recovery(
             sched.clone(),
             shared_state.storage.clone(),
         );
+        build_history::start_warming(shared_state.clone());
         events::start_change_watcher(pool.clone(), sched.clone(), shared_state.events.clone());
         commit_checks::start_commit_check_reporter(
             pool.clone(),
             shared_state.encryption_key.to_vec(),
         );
         personal::start_personal_mailer(pool.clone(), shared_state.encryption_key.to_vec());
-        web_push::start_web_push_notifier(pool.clone(), shared_state.encryption_key.to_vec());
+        web_push::start_web_push_notifier(
+            pool.clone(),
+            &sched,
+            shared_state.encryption_key.to_vec(),
+        );
         notification_dispatch::start_notification_dispatcher(
             pool,
             sched,

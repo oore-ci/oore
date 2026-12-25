@@ -5,8 +5,8 @@ use std::{env, fs};
 use anyhow::Context;
 use oore_contract::storage::{load_setup_state, save_setup_state};
 use oore_contract::{SetupState, SetupStateFile};
-use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+use sqlx::{Connection, SqlitePool};
 use uuid::Uuid;
 
 use crate::util::{now_unix, resolve_oored_data_dir};
@@ -18,6 +18,32 @@ pub(crate) static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migratio
 pub struct SetupStore {
     pool: SqlitePool,
     path: PathBuf,
+}
+
+/// Migration 91 commits by itself, before sqlx records it. A daemon stopped in
+/// between would run it again on every start and fail, so record it here.
+/// Migration 68 does the same, but can run twice.
+async fn record_interrupted_migration(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    let done: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('app_store_release_links') \
+                        WHERE name = 'notified_error') \
+            AND EXISTS (SELECT 1 FROM pragma_table_info('_sqlx_migrations'))",
+    )
+    .fetch_one(pool)
+    .await?;
+    if let Some(migration) = MIGRATOR.iter().find(|m| done && m.version == 91) {
+        sqlx::query(
+            "INSERT OR IGNORE INTO _sqlx_migrations \
+             (version, description, success, checksum, execution_time) \
+             VALUES (?1, ?2, TRUE, ?3, -1)",
+        )
+        .bind(migration.version)
+        .bind(&*migration.description)
+        .bind(&*migration.checksum)
+        .execute(pool)
+        .await?;
+    }
+    Ok(())
 }
 
 impl SetupStore {
@@ -62,10 +88,24 @@ impl SetupStore {
 
         let pool = SqlitePoolOptions::new()
             .max_connections(5)
+            // SQLite ends a transaction itself on an error such as a full disk.
+            // sqlx then fails to roll it back and counts it as open, so the
+            // connection's next failed transaction would keep the write lock
+            // until a restart. Such a connection is closed instead.
+            .after_release(|conn, _| {
+                Box::pin(async move {
+                    // Lets a rollback that is still on its way finish.
+                    conn.ping().await?;
+                    Ok(!conn.is_in_transaction())
+                })
+            })
             .connect_with(options)
             .await
             .with_context(|| format!("failed to connect to SQLite database: {}", path.display()))?;
 
+        record_interrupted_migration(&pool)
+            .await
+            .context("failed to check for an interrupted database migration")?;
         MIGRATOR
             .run(&pool)
             .await
@@ -288,6 +328,42 @@ pub async fn audit_event(
 }
 
 #[cfg(test)]
+mod connection_tests {
+    use super::test_db::TestDaemon;
+
+    #[tokio::test]
+    async fn a_transaction_sqlite_ended_does_not_block_later_writes() {
+        let daemon = TestDaemon::start(&["CREATE TABLE notes (id INTEGER PRIMARY KEY)"]).await;
+        // More than the pool has connections, so each is used again.
+        for id in 0..12 {
+            // What SQLite does by itself when the disk is full.
+            let mut ended = daemon.pool.begin().await.unwrap();
+            sqlx::raw_sql("ROLLBACK")
+                .execute(&mut *ended)
+                .await
+                .unwrap();
+            drop(ended);
+            // Another change that fails.
+            let mut failed = daemon.pool.begin().await.unwrap();
+            sqlx::query("INSERT INTO notes VALUES (?1)")
+                .bind(id)
+                .execute(&mut *failed)
+                .await
+                .unwrap();
+        }
+        sqlx::query("INSERT INTO notes VALUES (100)")
+            .execute(&daemon.pool)
+            .await
+            .unwrap();
+        let kept: Vec<i64> = sqlx::query_scalar("SELECT id FROM notes")
+            .fetch_all(&daemon.pool)
+            .await
+            .unwrap();
+        assert_eq!(kept, [100]);
+    }
+}
+
+#[cfg(test)]
 pub(crate) mod test_db {
     use sqlx::SqlitePool;
     use sqlx::sqlite::{SqliteOwnedBuf, SqlitePoolOptions};
@@ -458,6 +534,66 @@ pub(crate) mod test_db {
 
         pub(crate) async fn get(&self, token: &str, path: &str) -> (u16, serde_json::Value) {
             self.request("GET", Some(token), path, None).await
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sqlx::Row;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn starts_after_a_stop_between_a_migration_and_its_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data/oore.db");
+        let store = SetupStore::connect(path.clone()).await.unwrap();
+        // As it was then: 91 is in, and nothing says so.
+        let recorded = "SELECT version, success, checksum FROM _sqlx_migrations ORDER BY version";
+        let before: Vec<(i64, bool, Vec<u8>)> = sqlx::query_as(recorded)
+            .fetch_all(store.pool())
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM _sqlx_migrations WHERE version = 91")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        store.pool().close().await;
+
+        let store = SetupStore::connect(path).await.unwrap();
+
+        let after: Vec<(i64, bool, Vec<u8>)> = sqlx::query_as(recorded)
+            .fetch_all(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(after, before);
+        store.pool().close().await;
+    }
+
+    /// Deleting an app deletes its builds and their files one by one. A row
+    /// that points at them without an index is a full read for each.
+    #[tokio::test]
+    async fn deleting_builds_and_artifacts_reads_no_whole_table() {
+        let pool = test_db::pool().await;
+        let references: Vec<(String, String)> = sqlx::query_as(
+            "SELECT m.name, f.\"from\" FROM sqlite_schema m, pragma_foreign_key_list(m.name) f \
+             WHERE m.type = 'table' AND (f.\"table\" IN ('builds', 'artifacts') \
+                OR f.\"from\" = 'promoted_from_release_id')",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert!(references.len() > 15, "{references:?}");
+        for (table, column) in references {
+            let plan: String = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "EXPLAIN QUERY PLAN SELECT 1 FROM {table} WHERE {column} = ?1"
+            )))
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+            .get("detail");
+            assert!(plan.starts_with("SEARCH"), "{table}.{column}: {plan}");
         }
     }
 }
