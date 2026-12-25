@@ -3068,17 +3068,17 @@ export function applyTrustedProxyHeaders(request, headers, config) {
     headers.delete(header)
   }
 
-  if (!trustedProxySecret) return
+  // The proof vouches for every header sent with it.
+  if (
+    !trustedProxySecret ||
+    !upstreamSecret ||
+    !timingSafeStringEqual(inboundUpstreamSecret, upstreamSecret)
+  ) {
+    return
+  }
 
   headers.set(BACKEND_TRUSTED_PROXY_SECRET_HEADER, trustedProxySecret)
-
-  if (
-    upstreamSecret &&
-    inboundIdentity &&
-    timingSafeStringEqual(inboundUpstreamSecret, upstreamSecret)
-  ) {
-    headers.set(identityHeader, inboundIdentity)
-  }
+  if (inboundIdentity) headers.set(identityHeader, inboundIdentity)
 }
 
 async function proxyRequest(request, backendUrl, url, config, peerAddress) {

@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { gunzipSync } from 'node:zlib'
 import { test } from 'bun:test'
 import {
+  applyTrustedProxyHeaders,
   clearWebUpdateStatusCache,
   evaluateSystemdWebUnit,
   getWebUpdateStatus,
@@ -135,6 +136,43 @@ test('a failed frontend update keeps its reason across a restart', () => {
     restoreWebUpdateState(parseSavedWebUpdateState([]), '0.1.46').phase,
     'idle',
   )
+})
+
+test('the backend proof is added only for a verified upstream proxy', () => {
+  const config = {
+    trustedProxySecret: 'backend-proof',
+    trustedProxyUserEmailHeader: 'x-oore-user-email',
+    upstreamTrustedProxySecret: 'edge-proof',
+    upstreamTrustedProxySecretHeader: 'x-oore-web-trusted-proxy-secret',
+  }
+  const forwarded = (sent, used = config) => {
+    const request = new Request('http://127.0.0.1:4173/v1/auth', {
+      headers: sent,
+    })
+    const headers = new Headers(request.headers)
+    applyTrustedProxyHeaders(request, headers, used)
+    return Object.fromEntries(headers)
+  }
+  // The daemon can read its identity from a header oore-web does not list.
+  const unlisted = { 'x-company-email': 'owner@example.com' }
+  const wrong = { 'x-oore-web-trusted-proxy-secret': 'wrong' }
+  const right = { 'x-oore-web-trusted-proxy-secret': 'edge-proof' }
+  const proof = { 'x-oore-trusted-proxy-secret': 'backend-proof' }
+
+  assert.deepEqual(forwarded(unlisted), unlisted)
+  assert.deepEqual(forwarded({ ...unlisted, ...wrong, ...proof }), unlisted)
+  assert.deepEqual(
+    forwarded(unlisted, { ...config, upstreamTrustedProxySecret: '' }),
+    unlisted,
+  )
+
+  const identity = { 'x-oore-user-email': 'owner@example.com' }
+  assert.deepEqual(forwarded({ ...identity, ...right }), {
+    ...identity,
+    ...proof,
+  })
+  // The daemon can then say that the identity is what is missing.
+  assert.deepEqual(forwarded(right), proof)
 })
 
 test('the owner check explains identity headers stripped behind a trusted proxy', () => {
