@@ -1128,7 +1128,7 @@ async fn set_kept(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1157,7 +1157,7 @@ mod tests {
 
     /// The daemon with one ad hoc IPA (`ipa`), one App Store IPA
     /// (`store-ipa`) and one APK (`apk`), reached over HTTPS from outside.
-    async fn daemon_with_files() -> (String, SqlitePool, tempfile::TempDir) {
+    pub(crate) async fn daemon_with_files() -> (String, SqlitePool, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let store = crate::store::SetupStore::connect(dir.path().join("data/oore.db"))
             .await
