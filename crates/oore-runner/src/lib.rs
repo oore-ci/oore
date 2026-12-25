@@ -40,6 +40,7 @@ mod analyzer;
 mod app_store_preflight;
 mod app_store_upload;
 mod caches;
+mod checkout_cache;
 mod devices;
 mod ios_entitlements;
 mod log_upload;
@@ -4800,7 +4801,10 @@ fn is_transient_authority_status(status: reqwest::StatusCode) -> bool {
 #[derive(Debug, Clone)]
 struct CheckoutInvocation {
     preview_command: String,
-    shell_script: String,
+    /// Downloads the source into an empty workspace.
+    fetch_script: &'static str,
+    /// Everything after the download: the working tree and submodules.
+    finish_script: String,
     env: Vec<(String, String)>,
 }
 
@@ -4822,7 +4826,7 @@ if ! git submodule update --init --recursive; then
   exit 92
 fi
 "#;
-    let (preview_prefix, script_prefix, extra_env) = if let Some(sha) = commit_sha {
+    let (preview_prefix, fetch_script, checkout_script, extra_env) = if let Some(sha) = commit_sha {
         anyhow::ensure!(
             matches!(sha.len(), 40 | 64) && sha.bytes().all(|byte| byte.is_ascii_hexdigit()),
             "Build commit is not a full commit SHA (40 or 64 hexadecimal characters) — cannot checkout source"
@@ -4830,11 +4834,10 @@ fi
         let sha = sha.to_ascii_lowercase();
         (
             format!("git fetch --depth 1 <repo> {sha} && git checkout FETCH_HEAD"),
-            // FETCH_HEAD, not HEAD: an annotated tag's SHA is not its commit's.
-            r#"set -eu
-git init
-git fetch --depth 1 -- "$OORE_REPO" "$OORE_SHA"
-if [ "$(git rev-parse --verify FETCH_HEAD)" != "$OORE_SHA" ]; then
+            "git init\ngit fetch --depth 1 -- \"$OORE_REPO\" \"$OORE_SHA\"\n",
+            // Also after a fetch through the source cache. FETCH_HEAD, not
+            // HEAD: an annotated tag's SHA is not its commit's.
+            r#"if [ "$(git rev-parse --verify FETCH_HEAD)" != "$OORE_SHA" ]; then
   echo "[oore-checkout] the repository returned a different commit than $OORE_SHA" >&2
   exit 93
 fi
@@ -4845,7 +4848,8 @@ git checkout FETCH_HEAD
     } else if let Some(branch) = branch {
         (
             format!("git clone --depth 1 --branch {branch} <repo> ."),
-            "set -eu\ngit clone --depth 1 --branch \"$OORE_BRANCH\" -- \"$OORE_REPO\" .\n",
+            "git clone --depth 1 --branch \"$OORE_BRANCH\" -- \"$OORE_REPO\" .\n",
+            "",
             ("OORE_BRANCH", branch.to_string()),
         )
     } else {
@@ -4853,7 +4857,8 @@ git checkout FETCH_HEAD
     };
     Ok(CheckoutInvocation {
         preview_command: format!("{preview_prefix} && {SUBMODULE_PREVIEW}"),
-        shell_script: format!("{script_prefix}{SUBMODULE_SCRIPT}"),
+        fetch_script,
+        finish_script: format!("{checkout_script}{SUBMODULE_SCRIPT}"),
         env: vec![
             ("OORE_REPO".to_string(), repo_url.to_string()),
             (extra_env.0.to_string(), extra_env.1),
@@ -5076,7 +5081,7 @@ async fn execute_step_retry(
                 play.release_notes == oore_contract::GooglePlayReleaseNotesSource::RepoFiles
             }));
     if needs_source {
-        run_checkout(job, rjob, log_seq, workspace, authority, steps).await?;
+        run_checkout(job, rjob, None, log_seq, workspace, authority, steps).await?;
     }
     let file_publish = if publish_from_file {
         resolve_execution_plan(workspace, &job.config_snapshot, false)
@@ -5201,10 +5206,12 @@ async fn spawn_step_command(
     Ok(cmd.spawn()?)
 }
 
-/// Clones the build's commit into `workspace` as the `checkout` step.
+/// Clones the build's commit into `workspace` as the `checkout` step. With
+/// `caches`, only what changed since this project's last builds is downloaded.
 async fn run_checkout(
     job: &ClaimedJob,
     rjob: RunnerJob<'_>,
+    caches: Option<&RunnerCaches>,
     log_seq: &mut BuildLogCursor,
     workspace: &Path,
     authority: &Arc<BuildAuthorityState>,
@@ -5246,8 +5253,29 @@ async fn run_checkout(
     rjob.stdout(log_seq, &format!("$ {}", checkout.preview_command))
         .await;
 
-    let child = spawn_step_command(None, &checkout.shell_script, workspace, &checkout.env).await?;
-    let clone_status = rjob.run_streamed(child, log_seq, authority).await;
+    // Keyed by the repository's own address: a proxied one differs per build.
+    let source_dir = job
+        .commit_sha
+        .as_deref()
+        .filter(|sha| checkout_cache::can_cache(repo_url, sha))
+        .and_then(|_| caches?.source_dir(&job.project_id, repo_url).ok());
+    let cached = match source_dir {
+        Some(dir) => {
+            checkout_cache::fetch(rjob, log_seq, &dir, workspace, &checkout.env, authority).await
+        }
+        None => checkout_cache::Fetch::NotUsed,
+    };
+    let clone_status = if let checkout_cache::Fetch::Terminated = cached {
+        None
+    } else {
+        let fetch_script = match cached {
+            checkout_cache::Fetch::Fetched => "",
+            _ => checkout.fetch_script,
+        };
+        let script = format!("set -eu\n{fetch_script}{}", checkout.finish_script);
+        let child = spawn_step_command(None, &script, workspace, &checkout.env).await?;
+        rjob.run_streamed(child, log_seq, authority).await
+    };
 
     let finished = now_unix();
     match clone_status {
@@ -5375,7 +5403,11 @@ async fn execute_build_steps(
     };
     log_seq.masker = SecretMasker::new(secrets.values().map(String::as_str));
 
-    if let Err(error) = run_checkout(job, rjob, log_seq, &workspace, &authority, &mut steps).await {
+    if let Err(error) = run_checkout(
+        job, rjob, caches, log_seq, &workspace, &authority, &mut steps,
+    )
+    .await
+    {
         return (steps, Err(error));
     }
 
@@ -9680,7 +9712,13 @@ mod tests {
         let workspace = dir.join(name);
         std::fs::create_dir_all(&workspace)?;
         Ok(std::process::Command::new("sh")
-            .args(["-c", &checkout.shell_script])
+            .args([
+                "-c",
+                &format!(
+                    "set -eu\n{}{}",
+                    checkout.fetch_script, checkout.finish_script
+                ),
+            ])
             .envs(checkout.env)
             .current_dir(workspace)
             .output()?)
