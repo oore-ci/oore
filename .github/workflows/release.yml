@@ -299,19 +299,13 @@ jobs:
             bash trusted/tools/deploy-pages-with-retry.sh deploy-site-dist
           fi
 
+  # Our Mac runners share one machine, so two jobs would only compete for its
+  # cores and build every macro twice. One Cargo run builds both targets.
   rust:
-    name: Build Rust (${{ matrix.arch }})
+    name: Build Rust (macOS)
     needs: source
     runs-on: ${{ vars.RUNNER_MACOS || 'oore-mac' }}
     timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: arm64
-            target: aarch64-apple-darwin
-          - arch: x86_64
-            target: x86_64-apple-darwin
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -326,7 +320,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: ${{ steps.rust-toolchain.outputs.channel }}
-          targets: ${{ matrix.target }}
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
 
       # See the acceptance job: never on self-hosted runners.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -335,19 +329,47 @@ jobs:
           cache-bin: false
           cache-on-failure: true
           cache-workspace-crates: true
-          key: ${{ matrix.target }}
+          key: darwin
+
+      # Alpha and beta builds start from what this runner's last release
+      # compiled, so Cargo builds only what changed. Cargo tells that from file
+      # times, which differ between checkouts: a directory shared by two runners
+      # could ship an old binary. Stable always builds from nothing.
+      - name: Start from this runner's last release build
+        if: runner.environment == 'self-hosted' && contains(inputs.tag, '-')
+        run: |
+          set -euo pipefail
+          target_dir="$HOME/.cache/oore-ci/release-target/$RUNNER_NAME"
+          mkdir -p "$target_dir"
+          # Start over when old builds have piled up.
+          if (( $(du -sk "$target_dir" | cut -f1) > 10 * 1024 * 1024 )); then
+            rm -rf "$target_dir"
+            mkdir -p "$target_dir"
+          fi
+          echo "CARGO_TARGET_DIR=$target_dir" >> "$GITHUB_ENV"
 
       - name: Build Rust
         run: |
-          cargo build --release -p oored -p oore --target "${{ matrix.target }}" --locked
-          mkdir -p dist/rust
-          cp "target/${{ matrix.target }}/release/oored" dist/rust/oored
-          cp "target/${{ matrix.target }}/release/oore" dist/rust/oore
+          set -euo pipefail
+          cargo build --release -p oored -p oore --locked \
+            --target aarch64-apple-darwin --target x86_64-apple-darwin
+          for pair in arm64:aarch64-apple-darwin x86_64:x86_64-apple-darwin; do
+            arch="${pair%%:*}"
+            built="${CARGO_TARGET_DIR:-target}/${pair#*:}/release"
+            mkdir -p "dist/rust/$arch"
+            cp "$built/oored" "$built/oore" "dist/rust/$arch/"
+          done
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: rust-${{ matrix.arch }}-${{ needs.source.outputs.commit }}
-          path: dist/rust
+          name: rust-arm64-${{ needs.source.outputs.commit }}
+          path: dist/rust/arm64
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rust-x86_64-${{ needs.source.outputs.commit }}
+          path: dist/rust/x86_64
           if-no-files-found: error
 
   # Linux gets the CLI only (the cli-only profile), linked statically against
@@ -404,10 +426,12 @@ jobs:
       - name: Build Linux CLI
         run: |
           set -euo pipefail
+          # One run builds both: each build has long stretches on one core.
+          cargo zigbuild --release -p oore --locked \
+            --target aarch64-unknown-linux-musl --target x86_64-unknown-linux-musl
           for pair in arm64:aarch64-unknown-linux-musl x86_64:x86_64-unknown-linux-musl; do
             arch="${pair%%:*}"
             target="${pair#*:}"
-            cargo zigbuild --release -p oore --target "$target" --locked
             binary="target/$target/release/oore"
             file "$binary"
             file "$binary" | grep -Eq 'static(ally|-pie) linked' || {
@@ -432,46 +456,23 @@ jobs:
           path: dist/rust-linux/x86_64
           if-no-files-found: error
 
-  release:
-    name: Build release assets
-    needs: [source, acceptance, rust, rust-linux, web, docs]
+  # Compiling and signing the macOS launchers needs a Mac. Packaging does not.
+  web-launchers:
+    name: Build web launchers
+    needs: [source, web]
     env:
       WEB_DIST: ${{ needs.web.outputs.dist }}
     runs-on: ${{ vars.RUNNER_MACOS || 'oore-mac' }}
-    timeout-minutes: 45
-    permissions:
-      actions: read
-      contents: read
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
           ref: ${{ needs.source.outputs.commit }}
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: 1.4.4
-
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: rust-arm64-${{ needs.source.outputs.commit }}
-          path: dist/rust/arm64
-
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: rust-x86_64-${{ needs.source.outputs.commit }}
-          path: dist/rust/x86_64
-
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: rust-linux-arm64-${{ needs.source.outputs.commit }}
-          path: dist/rust/linux-arm64
-
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: rust-linux-x86_64-${{ needs.source.outputs.commit }}
-          path: dist/rust/linux-x86_64
 
       - name: Install dependencies
         run: bun install --frozen-lockfile
@@ -493,6 +494,88 @@ jobs:
             *) echo "Unsupported release runner architecture: $(uname -m)" >&2; exit 1 ;;
           esac
           bash tools/validate-standalone-web.sh "$launcher"
+
+      # Check the installed layout without the build-time dist override.
+      - name: Check the installed layout
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/installed-layout"
+          rm -rf "$root"
+          mkdir -p "$root/bin"
+          install -m 0755 "dist/oore-web-$(uname -m)" "$root/bin/oore-web"
+          cp -R "$WEB_DIST" "$root/web-dist"
+          env -u OORE_WEB_DIST_DIR "$root/bin/oore-web" validate-config \
+            --listen 127.0.0.1:4173 --backend-url http://127.0.0.1:8787
+          rm -rf "$root"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: web-launchers-${{ needs.source.outputs.commit }}
+          path: dist/oore-web-*
+          if-no-files-found: error
+
+  release:
+    name: Build release assets
+    needs: [source, acceptance, rust, rust-linux, web-launchers, web, docs]
+    env:
+      WEB_DIST: ${{ needs.web.outputs.dist }}
+    # This job only moves and compresses files: 60 MB in, 380 MB out. Our own
+    # machines download from GitHub's artifact storage at about 2 MB/s, and a
+    # GitHub-hosted machine sits next to it. It holds no secret.
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          ref: ${{ needs.source.outputs.commit }}
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rust-arm64-${{ needs.source.outputs.commit }}
+          path: dist/rust/arm64
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rust-x86_64-${{ needs.source.outputs.commit }}
+          path: dist/rust/x86_64
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rust-linux-arm64-${{ needs.source.outputs.commit }}
+          path: dist/rust/linux-arm64
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rust-linux-x86_64-${{ needs.source.outputs.commit }}
+          path: dist/rust/linux-x86_64
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: web-launchers-${{ needs.source.outputs.commit }}
+          path: dist
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-web-dist-${{ needs.source.outputs.commit }}
+          path: ${{ env.WEB_DIST }}
+
+      # A tag cut before this job moved to Linux has a packaging script that
+      # only runs on macOS.
+      - name: Check out the trusted packaging script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.workflow_sha }}
+          sparse-checkout: tools/package-release-assets.sh
+          sparse-checkout-cone-mode: false
+          path: trusted
+
+      - name: Use the trusted packaging script
+        run: cp trusted/tools/package-release-assets.sh tools/package-release-assets.sh
 
       - name: Package release tarballs
         run: |
@@ -524,11 +607,9 @@ jobs:
             [[ -x "dist/stage-$arch/bin/oore" && -x "dist/stage-$arch/bin/oored" && -x "dist/stage-$arch/bin/oore-web" ]]
           done
 
-          # Check the installed layout without the build-time dist override.
-          for root in "dist/stage-$(uname -m)" "dist/stage-web-darwin-$(uname -m)"; do
-            env -u OORE_WEB_DIST_DIR "$root/bin/oore-web" validate-config \
-              --listen 127.0.0.1:4173 --backend-url http://127.0.0.1:8787
-          done
+          # The Mac checked its own launchers; this machine can run one more.
+          env -u OORE_WEB_DIST_DIR dist/stage-web-linux-x86_64/bin/oore-web validate-config \
+            --listen 127.0.0.1:4173 --backend-url http://127.0.0.1:8787
 
           make package-release-assets \
             RELEASE_TAG="$tag" \
@@ -656,7 +737,8 @@ jobs:
   publish-release:
     name: Publish GitHub Release
     needs: [source, sign-release-assets]
-    runs-on: ${{ vars.RUNNER_LINUX || 'oore-linux' }}
+    # Next to the artifact storage, see the release job.
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     environment: release-publication
     permissions:
