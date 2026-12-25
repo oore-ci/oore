@@ -7695,44 +7695,20 @@ fn system_runner_plist() -> PathBuf {
 }
 
 fn write_system_runner_plist(contents: &str) -> anyhow::Result<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
-
     let target = system_runner_plist();
     let staged = PathBuf::from("/Library/LaunchDaemons").join(format!(
         ".{RUNNER_SERVICE_LABEL}.{}.tmp",
         uuid::Uuid::new_v4()
     ));
 
-    let result = (|| -> anyhow::Result<()> {
-        let mut source = tempfile::NamedTempFile::new()
-            .context("failed to stage the runner service definition")?;
-        source
-            .as_file()
-            .set_permissions(fs::Permissions::from_mode(0o600))?;
-        source.write_all(contents.as_bytes())?;
-        source.as_file_mut().sync_all()?;
-        sys_util::sudo_install_file(
-            source.path(),
-            &staged,
-            "0644",
-            "staging the system runner plist",
-        )?;
-        sys_util::sudo_checked(
-            "/usr/bin/plutil",
-            &[OsStr::new("-lint"), staged.as_os_str()],
-            "validating the system runner plist",
-        )?;
-        sys_util::sudo_checked(
-            "/bin/mv",
-            &[OsStr::new("-f"), staged.as_os_str(), target.as_os_str()],
-            "installing the system runner plist",
-        )
-    })();
-
-    if result.is_err() {
-        let _ = sys_util::sudo_output("/bin/rm", &[OsStr::new("-f"), staged.as_os_str()]);
-    }
-    result?;
+    sys_util::publish_root_file(
+        contents.as_bytes(),
+        &staged,
+        &target,
+        "0644",
+        &["/usr/bin/plutil", "-lint"],
+        "the system runner plist",
+    )?;
     Ok(target)
 }
 
