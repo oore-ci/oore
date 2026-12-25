@@ -493,6 +493,8 @@ pub(crate) mod test_db {
 
 #[cfg(test)]
 mod tests {
+    use sqlx::Row;
+
     use super::*;
 
     #[tokio::test]
@@ -520,5 +522,31 @@ mod tests {
             .unwrap();
         assert_eq!(after, before);
         store.pool().close().await;
+    }
+
+    /// Deleting an app deletes its builds and their files one by one. A row
+    /// that points at them without an index is a full read for each.
+    #[tokio::test]
+    async fn deleting_builds_and_artifacts_reads_no_whole_table() {
+        let pool = test_db::pool().await;
+        let references: Vec<(String, String)> = sqlx::query_as(
+            "SELECT m.name, f.\"from\" FROM sqlite_schema m, pragma_foreign_key_list(m.name) f \
+             WHERE m.type = 'table' AND (f.\"table\" IN ('builds', 'artifacts') \
+                OR f.\"from\" = 'promoted_from_release_id')",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert!(references.len() > 15, "{references:?}");
+        for (table, column) in references {
+            let plan: String = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "EXPLAIN QUERY PLAN SELECT 1 FROM {table} WHERE {column} = ?1"
+            )))
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+            .get("detail");
+            assert!(plan.starts_with("SEARCH"), "{table}.{column}: {plan}");
+        }
     }
 }
