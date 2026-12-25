@@ -288,3 +288,17 @@ fn a_backup_succeeds_after_one_that_was_stopped_midway() {
     assert!(std::path::Path::new(&output).is_file());
     assert!(!std::path::Path::new(&path(".b.tar.gz.tmp")).exists());
 }
+
+#[test]
+fn a_rejected_login_token_exits_4() {
+    let (url, _request) = one_shot_server(
+        "401 Unauthorized",
+        r#"{"error":"Session is invalid","code":"unauthorized"}"#,
+    );
+    let output = oore(
+        &["login", "--token", "bad", "--daemon-url", &url, "--json"],
+        &[],
+    );
+    assert_eq!(output.status.code(), Some(4), "{output:?}");
+    assert_eq!(stderr_json(&output)["code"], "unauthorized");
+}

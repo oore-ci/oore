@@ -16,7 +16,7 @@ pub use files::{GetInstallLinks, ListArtifacts};
 pub use list::ListBuilds;
 pub use log::ReadBuildLog;
 pub use show::ShowBuild;
-pub use start::{CancelBuild, RerunBuild, RetryStep, RunBuild};
+pub use start::{CancelBuild, RerunBuild, RetryStep, RunBuild, platform};
 pub use wait::{WaitForBuild, Waited};
 
 /// Whether the build has ended, however it did.

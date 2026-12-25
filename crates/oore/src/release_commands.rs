@@ -64,10 +64,6 @@ pub(crate) struct WriteArgs {
     #[arg(long, short = 'y', default_value = "false")]
     yes: bool,
 
-    /// Why, recorded with the freeze.
-    #[arg(long)]
-    reason: Option<String>,
-
     /// When the token must ask a person first, wait for their answer
     /// instead of exiting 2.
     #[arg(long, default_value = "false")]
@@ -113,6 +109,10 @@ struct FreezeSetArgs {
     /// Freeze only this app.
     #[arg(long, value_name = "PROJECT_ID")]
     project: Option<String>,
+
+    /// Why, recorded with the freeze.
+    #[arg(long)]
+    reason: Option<String>,
 
     #[command(flatten)]
     write: WriteArgs,
@@ -218,7 +218,6 @@ async fn list_freezes(args: FreezeListArgs) -> anyhow::Result<()> {
 
 async fn set_freeze(args: FreezeSetArgs) -> anyhow::Result<()> {
     let reason = args
-        .write
         .reason
         .as_deref()
         .map(str::trim)

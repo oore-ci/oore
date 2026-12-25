@@ -12,9 +12,7 @@ use sqlx::{Row, SqlitePool};
 use crate::AppState;
 use crate::extractors::AuthUser;
 use crate::logs::require_build_log_read;
-use crate::util::map_store_error;
-
-use crate::util::ApiResult;
+use crate::util::{ApiResult, map_store_error};
 
 /// Log rows read from the end of a build; the failure is near the end.
 const MAX_LOG_ROWS: i64 = 20_000;
@@ -170,14 +168,6 @@ const PATTERNS: &[Pattern] = &[
     },
 ];
 
-fn trimmed(line: &str) -> String {
-    let line = line.trim();
-    if line.chars().count() <= MAX_LINE_CHARS {
-        return line.to_string();
-    }
-    line.chars().take(MAX_LINE_CHARS).collect::<String>() + "…"
-}
-
 fn hint(
     step: Option<&str>,
     line: &str,
@@ -188,7 +178,7 @@ fn hint(
 ) -> BuildFailureHint {
     BuildFailureHint {
         step: step.map(str::to_string),
-        line: trimmed(line),
+        line: crate::util::shortened(line.trim(), MAX_LINE_CHARS),
         sequence,
         category: category.to_string(),
         cause: cause.to_string(),
@@ -236,16 +226,11 @@ pub(crate) fn find_hint<'a>(
             if lower.is_empty() {
                 continue;
             }
+            let found =
+                |category, cause, fix| Some(hint(step, line, sequence, category, cause, fix));
             // Gradle often names only the task here and the cause further down.
             if std::mem::take(&mut gradle_wrong_next) && gradle.is_none() {
-                gradle = Some(hint(
-                    step,
-                    line,
-                    sequence,
-                    "gradle",
-                    "A Gradle task failed.",
-                    None,
-                ));
+                gradle = found("gradle", "A Gradle task failed.", None);
             }
             if lower == "* what went wrong:" {
                 gradle_wrong_next = true;
@@ -253,23 +238,9 @@ pub(crate) fn find_hint<'a>(
             }
             if known.is_none() {
                 if let Some(pattern) = PATTERNS.iter().find(|p| lower.contains(p.needle)) {
-                    known = Some(hint(
-                        step,
-                        line,
-                        sequence,
-                        pattern.category,
-                        pattern.cause,
-                        pattern.fix,
-                    ));
+                    known = found(pattern.category, pattern.cause, pattern.fix);
                 } else if is_dart_error(&lower) {
-                    known = Some(hint(
-                        step,
-                        line,
-                        sequence,
-                        "dart",
-                        "Dart code failed to compile.",
-                        None,
-                    ));
+                    known = found("dart", "Dart code failed to compile.", None);
                 }
             }
             if generic.is_none()
@@ -277,14 +248,7 @@ pub(crate) fn find_hint<'a>(
                     || lower.contains(" error:")
                     || lower.starts_with("failure:"))
             {
-                generic = Some(hint(
-                    step,
-                    line,
-                    sequence,
-                    "other",
-                    "The step stopped at this error.",
-                    None,
-                ));
+                generic = found("other", "The step stopped at this error.", None);
             }
         }
     }

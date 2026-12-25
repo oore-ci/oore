@@ -8,8 +8,6 @@
 //! scheduler's broadcast events trigger an immediate scan so terminal states
 //! arrive without waiting for the next tick.
 
-use crate::util::ApiFailure;
-use crate::util::unauthorized;
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -38,7 +36,7 @@ use crate::project_rbac::{
 use crate::scheduler::Scheduler;
 use crate::session::SessionInfo;
 use crate::token::hash_token;
-use crate::util::now_unix;
+use crate::util::{ApiFailure, now_unix, unauthorized};
 
 /// How often the watcher scans for changes while clients are connected.
 const WATCH_INTERVAL: Duration = Duration::from_millis(500);
@@ -210,18 +208,21 @@ impl EventHub {
 
     /// Admit a stream for `user_id`, counted against `limit_key` (see
     /// `SessionInfo::limit_key`) and the person's total.
-    fn acquire(&self, user_id: &str, limit_key: &str) -> Option<StreamAdmission> {
+    fn acquire(&self, user_id: &str, limit_key: &str) -> Result<StreamAdmission, StreamLimit> {
         let mut active = lock(&self.active);
-        if active.total >= MAX_STREAMS_GLOBAL
-            || active.by_key.get(limit_key).copied().unwrap_or(0) >= MAX_STREAMS_PER_USER
-            || active.by_user.get(user_id).copied().unwrap_or(0) >= MAX_STREAMS_PER_PERSON
-        {
-            return None;
+        if active.total >= MAX_STREAMS_GLOBAL {
+            return Err(StreamLimit::Instance);
+        }
+        if active.by_user.get(user_id).copied().unwrap_or(0) >= MAX_STREAMS_PER_PERSON {
+            return Err(StreamLimit::Person);
+        }
+        if active.by_key.get(limit_key).copied().unwrap_or(0) >= MAX_STREAMS_PER_USER {
+            return Err(StreamLimit::Key);
         }
         active.total += 1;
         *active.by_user.entry(user_id.to_string()).or_default() += 1;
         *active.by_key.entry(limit_key.to_string()).or_default() += 1;
-        Some(StreamAdmission {
+        Ok(StreamAdmission {
             active: self.active.clone(),
             user_id: user_id.to_string(),
             limit_key: limit_key.to_string(),
@@ -239,6 +240,17 @@ fn lock(active: &Mutex<ActiveStreams>) -> MutexGuard<'_, ActiveStreams> {
     active
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The limit that kept a stream out.
+#[derive(Debug, PartialEq, Eq)]
+enum StreamLimit {
+    /// [`MAX_STREAMS_GLOBAL`]
+    Instance,
+    /// [`MAX_STREAMS_PER_PERSON`]
+    Person,
+    /// [`MAX_STREAMS_PER_USER`], for one sign-in or API token
+    Key,
 }
 
 struct StreamAdmission {
@@ -265,8 +277,6 @@ impl Drop for StreamAdmission {
         }
     }
 }
-
-// ── Change watcher ──────────────────────────────────────────────
 
 /// Start the background task that turns database changes into live events.
 pub fn start_change_watcher(pool: SqlitePool, scheduler: Arc<Scheduler>, hub: Arc<EventHub>) {
@@ -307,9 +317,6 @@ pub fn start_change_watcher(pool: SqlitePool, scheduler: Arc<Scheduler>, hub: Ar
             match result {
                 Ok(events) => {
                     for event in events {
-                        if matches!(event, LiveEvent::Resync(_)) {
-                            cursor = None;
-                        }
                         hub.publish(event);
                     }
                 }
@@ -364,6 +371,9 @@ impl RecentRows {
 }
 
 struct ChangeCursor {
+    /// Events of a pass that has not finished. A pass that fails halfway
+    /// leaves them for the next one.
+    pending: Vec<LiveEvent>,
     builds: RecentRows,
     releases: RecentRows,
     runners: HashMap<String, (String, String)>,
@@ -374,6 +384,7 @@ impl ChangeCursor {
     async fn baseline(pool: &SqlitePool) -> Result<Self, sqlx::Error> {
         let now = now_unix();
         let mut cursor = Self {
+            pending: Vec::new(),
             builds: RecentRows::starting_at(now),
             releases: RecentRows::starting_at(now),
             runners: load_runners(pool).await?,
@@ -385,16 +396,21 @@ impl ChangeCursor {
     }
 
     async fn scan(&mut self, pool: &SqlitePool) -> Result<Vec<LiveEvent>, sqlx::Error> {
-        let mut events = Vec::new();
         let (builds, builds_overflowed) = self.scan_builds(pool).await?;
+        self.pending
+            .extend(builds.into_iter().map(LiveEvent::Build));
         let (releases, releases_overflowed) = self.scan_releases(pool).await?;
+        self.pending
+            .extend(releases.into_iter().map(LiveEvent::Release));
         if builds_overflowed || releases_overflowed {
+            // Start over before clients hear about it, so a change after
+            // their reload is not taken for one they already saw.
+            *self = Self::baseline(pool).await?;
             return Ok(vec![LiveEvent::Resync("burst")]);
         }
-        events.extend(builds.into_iter().map(LiveEvent::Build));
-        events.extend(releases.into_iter().map(LiveEvent::Release));
-        events.extend(self.scan_runners(pool).await?);
-        Ok(events)
+        let runners = self.scan_runners(pool).await?;
+        self.pending.extend(runners);
+        Ok(std::mem::take(&mut self.pending))
     }
 
     async fn scan_builds(
@@ -507,8 +523,6 @@ async fn load_runners(pool: &SqlitePool) -> Result<HashMap<String, (String, Stri
         .collect())
 }
 
-// ── Handler ─────────────────────────────────────────────────────
-
 #[derive(Debug, Deserialize)]
 pub struct EventStreamQuery {
     pub project_id: Option<String>,
@@ -540,20 +554,29 @@ pub async fn stream_events(
         .await?;
     }
 
-    let Some(admission) = state.events.acquire(&session.user_id, &session.limit_key()) else {
-        return Ok(crate::util::limit_reached_response(
-            "stream_limit",
-            if session.token.is_some() {
-                format!(
+    let admission = match state.events.acquire(&session.user_id, &session.limit_key()) {
+        Ok(admission) => admission,
+        Err(limit) => {
+            let message = match limit {
+                StreamLimit::Instance => format!(
+                    "This instance already has {MAX_STREAMS_GLOBAL} live event streams open. Try again when one closes."
+                ),
+                StreamLimit::Person => format!(
+                    "You already have {MAX_STREAMS_PER_PERSON} live event streams open across your browsers and API tokens. Close one first."
+                ),
+                StreamLimit::Key if session.token.is_some() => format!(
                     "This API token already has {MAX_STREAMS_PER_USER} live event streams open. Close one, or use another token for another agent."
-                )
-            } else {
-                format!(
+                ),
+                StreamLimit::Key => format!(
                     "You already have {MAX_STREAMS_PER_USER} live event streams open. Close a browser tab, or use an API token for agents."
-                )
-            },
-            5,
-        ));
+                ),
+            };
+            return Ok(crate::util::limit_reached_response(
+                "stream_limit",
+                message,
+                5,
+            ));
+        }
     };
     let runners_visible = can_read_runners(&state, &session).await;
     let authorization = StreamAuthorization {
@@ -675,12 +698,7 @@ impl ProjectAccess {
                 .await
             }
             LiveEvent::Runner(event) => runners_visible.then(|| json_event("runner", event)),
-            LiveEvent::Resync(reason) => Some(json_event(
-                "resync",
-                &EventStreamResync {
-                    reason: reason.to_string(),
-                },
-            )),
+            LiveEvent::Resync(reason) => Some(resync_event(reason)),
         }
     }
 
@@ -702,15 +720,15 @@ impl ProjectAccess {
                     project_id,
                     "project access check failed; asking client to resync"
                 );
-                Some(json_event(
-                    "resync",
-                    &EventStreamResync {
-                        reason: "access_check_failed".to_string(),
-                    },
-                ))
+                Some(resync_event("access_check_failed"))
             }
         }
     }
+}
+
+fn resync_event(reason: &str) -> Event {
+    let reason = reason.to_string();
+    json_event("resync", &EventStreamResync { reason })
 }
 
 fn json_event(name: &str, data: &impl serde::Serialize) -> Event {
@@ -958,6 +976,52 @@ mod tests {
         }
     }
 
+    async fn insert_builds(pool: &SqlitePool, from: i64, count: i64) {
+        sqlx::query(
+            "WITH RECURSIVE n(i) AS (SELECT ?1 UNION ALL SELECT i + 1 FROM n WHERE i + 1 < ?1 + ?2) \
+             INSERT INTO builds (id, project_id, pipeline_id, build_number, status, trigger_type, queued_at, created_at, updated_at) \
+             SELECT 'b' || i, 'p1', 'pl1', i, 'queued', 'manual', ?3, ?3, ?3 FROM n",
+        )
+        .bind(from)
+        .bind(count)
+        .bind(now_unix())
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_pass_that_fails_halfway_reports_its_changes_later() {
+        let pool = pool().await;
+        let mut cursor = ChangeCursor::baseline(&pool).await.unwrap();
+        insert_builds(&pool, 1, 1).await;
+        sqlx::query("ALTER TABLE releases RENAME TO gone")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(cursor.scan(&pool).await.is_err());
+        sqlx::query("ALTER TABLE gone RENAME TO releases")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let events = cursor.scan(&pool).await.unwrap();
+        assert!(matches!(&events[..], [LiveEvent::Build(event)] if event.build_id == "b1"));
+        assert!(cursor.scan(&pool).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_change_after_a_burst_is_not_taken_for_seen() {
+        let pool = pool().await;
+        let mut cursor = ChangeCursor::baseline(&pool).await.unwrap();
+        insert_builds(&pool, 1, WATCH_BATCH_LIMIT).await;
+        let events = cursor.scan(&pool).await.unwrap();
+        assert!(matches!(events[..], [LiveEvent::Resync("burst")]));
+
+        // The next pass must not hide a change made after clients reloaded.
+        insert_builds(&pool, WATCH_BATCH_LIMIT + 1, 1).await;
+        assert!(!cursor.scan(&pool).await.unwrap().is_empty());
+    }
+
     #[tokio::test]
     async fn failed_access_check_asks_for_resync_and_is_not_cached() {
         let pool = pool().await;
@@ -994,11 +1058,11 @@ mod tests {
         let held: Vec<_> = (0..MAX_STREAMS_PER_USER)
             .map(|_| hub.acquire("u", "u").expect("admitted"))
             .collect();
-        assert!(hub.acquire("u", "u").is_none());
+        assert_eq!(hub.acquire("u", "u").err(), Some(StreamLimit::Key));
         // Another token of the same person has its own allowance.
-        assert!(hub.acquire("u", "token:t1").is_some());
-        assert!(hub.acquire("v", "v").is_some());
+        assert!(hub.acquire("u", "token:t1").is_ok());
+        assert!(hub.acquire("v", "v").is_ok());
         drop(held);
-        assert!(hub.acquire("u", "u").is_some());
+        assert!(hub.acquire("u", "u").is_ok());
     }
 }

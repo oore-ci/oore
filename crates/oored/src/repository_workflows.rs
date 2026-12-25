@@ -522,8 +522,9 @@ async fn list_github_config_paths(
     encryption_key: &[u8],
     source: &ProjectSource,
     reference: &str,
-) -> Result<Vec<String>, ApiFailure> {
+) -> Result<(Vec<String>, bool), ApiFailure> {
     let tree_response = github_get(pool, encryption_key, source, ".oore", reference, false).await?;
+    let mut skipped_directories = false;
     let directory_paths = if tree_response.status() == StatusCode::NOT_FOUND {
         Vec::new()
     } else if tree_response.status().is_success() {
@@ -551,6 +552,7 @@ async fn list_github_config_paths(
             .map(|entry| entry.name.as_str())
             .collect::<Vec<_>>();
         directories.sort();
+        skipped_directories = directories.len() > MAX_CONFIG_SUBDIRECTORIES;
         for directory in directories.into_iter().take(MAX_CONFIG_SUBDIRECTORIES) {
             let path = format!(".oore/{directory}");
             let Ok(response) =
@@ -579,7 +581,7 @@ async fn list_github_config_paths(
 
     let mut paths = github_root_config_paths(pool, encryption_key, source, reference).await;
     paths.extend(directory_paths);
-    Ok(paths)
+    Ok((paths, skipped_directories))
 }
 
 #[derive(Deserialize)]
@@ -607,7 +609,7 @@ impl GithubTree {
     }
 
     /// The same files, in the same order, as [`list_github_config_paths`].
-    fn config_paths(&self) -> Vec<String> {
+    fn config_paths(&self) -> (Vec<String>, bool) {
         const SYMLINK_MODE: &str = "120000";
         let mut directories = self
             .tree
@@ -617,6 +619,7 @@ impl GithubTree {
             .filter(|directory| !directory.contains('/'))
             .collect::<Vec<_>>();
         directories.sort();
+        let skipped_directories = directories.len() > MAX_CONFIG_SUBDIRECTORIES;
         directories.truncate(MAX_CONFIG_SUBDIRECTORIES);
         let files = || {
             self.tree
@@ -633,7 +636,7 @@ impl GithubTree {
                         .is_none_or(|(directory, _)| directories.contains(&directory))
                 }),
         ));
-        paths
+        (paths, skipped_directories)
     }
 }
 
@@ -713,7 +716,7 @@ async fn discover_github(
     explicit_path: Option<&str>,
     tree: Option<&GithubTree>,
 ) -> Result<(Vec<RepositoryWorkflowPreview>, bool), ApiFailure> {
-    let listed = match tree {
+    let (listed, skipped_directories) = match tree {
         Some(tree) => tree.config_paths(),
         None => list_github_config_paths(pool, encryption_key, source, reference).await?,
     };
@@ -730,7 +733,10 @@ async fn discover_github(
         .buffered(MAX_PARALLEL_READS)
         .try_collect::<Vec<_>>()
         .await?;
-    Ok((workflows.into_iter().flatten().collect(), truncated))
+    Ok((
+        workflows.into_iter().flatten().collect(),
+        truncated || skipped_directories,
+    ))
 }
 
 fn read_limited_stdout(
@@ -749,11 +755,13 @@ fn read_limited_stdout(
         .take((max_bytes + 1) as u64)
         .read_to_end(&mut output)?;
     let status = child.wait()?;
-    if !status.success() {
-        return Ok(None);
-    }
+    // Checked first: git is killed for writing more than was read, so its
+    // status would say the file is missing.
     if output.len() > max_bytes {
         return Err(std::io::Error::other("git output exceeded discovery limit"));
+    }
+    if !status.success() {
+        return Ok(None);
     }
     Ok(Some(output))
 }
@@ -909,9 +917,10 @@ pub(crate) async fn load_project_source(
     let repository_external_id: String = row.get("repository_external_id");
     let project_default: Option<String> = row.get("project_default_branch");
     let repository_default: Option<String> = row.get("repository_default_branch");
+    let set = |branch: &String| !branch.trim().is_empty();
     let default_reference = project_default
-        .or(repository_default)
-        .filter(|value| !value.trim().is_empty());
+        .filter(set)
+        .or(repository_default.filter(set));
     Ok(ProjectSource {
         repository_id: row.get("repository_id"),
         provider,
@@ -1467,7 +1476,25 @@ const PLATFORM_MARKERS: [(BuildPlatform, &[&str]); 3] = [
     ),
 ];
 
-/// Whether `path` exists at `reference`. A file too large to read exists.
+/// Whether a read failed on a file that is there: too large, or not text.
+fn file_is_unreadable((status, error): &ApiFailure) -> bool {
+    *status == StatusCode::PAYLOAD_TOO_LARGE
+        || matches!(
+            error.code.as_str(),
+            "source_response_too_large" | "invalid_workflow_encoding"
+        )
+}
+
+/// Whether `path` exists at `reference`, also when it cannot be read as text.
+/// Detection goes on without a pubspec it cannot read.
+fn unreadable_is_absent(error: ApiFailure) -> Result<Option<String>, ApiFailure> {
+    if file_is_unreadable(&error) {
+        Ok(None)
+    } else {
+        Err(error)
+    }
+}
+
 async fn repository_file_exists(
     pool: &sqlx::SqlitePool,
     encryption_key: &[u8],
@@ -1477,7 +1504,7 @@ async fn repository_file_exists(
 ) -> Result<bool, ApiFailure> {
     match read_repository_file(pool, encryption_key, source, path, reference).await {
         Ok(found) => Ok(found.is_some()),
-        Err((StatusCode::PAYLOAD_TOO_LARGE, _)) => Ok(true),
+        Err(error) if file_is_unreadable(&error) => Ok(true),
         Err(error) => Err(error),
     }
 }
@@ -1509,10 +1536,7 @@ async fn find_app(
 ) -> Result<FoundApp, ApiFailure> {
     let pubspec = read_repository_file(pool, key, source, "pubspec.yaml", reference)
         .await
-        .or_else(|(status, error)| match status {
-            StatusCode::PAYLOAD_TOO_LARGE => Ok(None),
-            _ => Err((status, error)),
-        })?;
+        .or_else(unreadable_is_absent)?;
     let mut platforms = Vec::new();
     for (platform, markers) in PLATFORM_MARKERS {
         for marker in markers {
@@ -1545,7 +1569,9 @@ async fn detect_github_app(
         .collect();
     let pubspec = async {
         if tree.has_file("pubspec.yaml") {
-            read_repository_file(pool, key, source, "pubspec.yaml", reference).await
+            read_repository_file(pool, key, source, "pubspec.yaml", reference)
+                .await
+                .or_else(unreadable_is_absent)
         } else {
             Ok(None)
         }
@@ -1596,7 +1622,10 @@ pub async fn detect_project_app(
         .as_deref()
         .map(read_pubspec)
         .unwrap_or((None, false));
-    let (workflows, _) = workflows.unwrap_or_default();
+    let (workflows, _) = workflows.unwrap_or_else(|(status, error)| {
+        tracing::warn!(%project_id, %status, error = %error.error, "app detection could not read the config files");
+        Default::default()
+    });
     let config_files = workflows
         .into_iter()
         .filter(|workflow| workflow.valid)
@@ -1614,7 +1643,25 @@ pub async fn detect_project_app(
 
 #[cfg(test)]
 mod file_tests {
-    use super::{git_tree_files, github_picture_url};
+    use std::process::Command;
+
+    use super::{git_tree_files, github_picture_url, read_limited_stdout};
+
+    #[test]
+    fn output_over_the_limit_is_an_error_and_not_a_missing_file() {
+        let shell = |script: &str| {
+            let mut command = Command::new("sh");
+            command.args(["-c", script]);
+            command
+        };
+        // Killed for writing on after the reader stopped.
+        assert!(read_limited_stdout(shell("yes"), 10).is_err());
+        assert_eq!(read_limited_stdout(shell("exit 1"), 10).unwrap(), None);
+        assert_eq!(
+            read_limited_stdout(shell("printf ok"), 10).unwrap(),
+            Some(b"ok".to_vec())
+        );
+    }
 
     #[test]
     fn a_git_tree_lists_files_and_not_submodules() {

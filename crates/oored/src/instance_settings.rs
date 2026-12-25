@@ -61,15 +61,6 @@ fn warpgate_ticket_from_env() -> anyhow::Result<Option<String>> {
 }
 
 #[derive(Debug, Clone)]
-pub struct EffectiveExternalAccessNetworkSettings {
-    pub public_url: Option<String>,
-    pub artifact_delivery_url: Option<String>,
-    pub allowed_origins: Vec<String>,
-    pub source: ExternalAccessNetworkSource,
-    pub updated_at: Option<i64>,
-}
-
-#[derive(Debug, Clone)]
 pub struct EffectiveTrustedProxySettings {
     pub user_email_header: String,
     pub setup_owner_email: Option<String>,
@@ -174,6 +165,19 @@ pub(crate) fn normalize_header_name(raw: &str) -> Option<String> {
         .map(|header| header.as_str().to_string())
 }
 
+/// The email header someone asked for, or the default when they left it empty.
+pub(crate) fn requested_email_header(raw: Option<&str>) -> Result<String, ApiFailure> {
+    match raw.map(str::trim) {
+        None | Some("") => Ok(DEFAULT_TRUSTED_PROXY_EMAIL_HEADER.to_string()),
+        Some(name) => normalize_header_name(name).ok_or_else(|| {
+            bad_request(
+                "invalid_input",
+                format!("user_email_header '{name}' is not a valid HTTP header name"),
+            )
+        }),
+    }
+}
+
 pub(crate) fn normalize_email_value(raw: &str) -> Option<String> {
     let trimmed = raw.trim().to_lowercase();
     (!trimmed.is_empty() && trimmed.len() <= 256 && trimmed.contains('@')).then_some(trimmed)
@@ -208,7 +212,7 @@ pub(crate) fn normalize_requested_trusted_proxy_cidrs(
 
 pub async fn load_effective_external_access_network_settings(
     pool: &sqlx::SqlitePool,
-) -> anyhow::Result<EffectiveExternalAccessNetworkSettings> {
+) -> anyhow::Result<ExternalAccessNetworkSettings> {
     let env_public_url = env_trimmed("OORE_PUBLIC_URL");
     let env_artifact_delivery_url = env_trimmed("OORE_ARTIFACT_DELIVERY_URL");
     let row = sqlx::query(
@@ -227,7 +231,7 @@ pub async fn load_effective_external_access_network_settings(
             .ok()
             .map_or_default(|value| parse_db_allowed_origins(&value));
 
-        return Ok(EffectiveExternalAccessNetworkSettings {
+        return Ok(ExternalAccessNetworkSettings {
             public_url,
             artifact_delivery_url,
             allowed_origins: with_local_defaults(allowed_origins),
@@ -249,7 +253,7 @@ pub async fn load_effective_external_access_network_settings(
         ),
     };
 
-    Ok(EffectiveExternalAccessNetworkSettings {
+    Ok(ExternalAccessNetworkSettings {
         public_url: env_public_url,
         artifact_delivery_url: env_artifact_delivery_url,
         allowed_origins,
@@ -341,28 +345,10 @@ pub fn validate_external_access_public_url(raw: &str) -> Result<url::Url, &'stat
     Ok(parsed)
 }
 
-async fn runtime_network_settings(state: &Arc<AppState>) -> EffectiveExternalAccessNetworkSettings {
-    EffectiveExternalAccessNetworkSettings {
-        public_url: state.public_url.read().await.clone(),
-        artifact_delivery_url: None,
-        allowed_origins: state.allowed_origins.read().await.clone(),
-        source: ExternalAccessNetworkSource::Database,
-        updated_at: None,
-    }
-}
-
 fn network_settings_response(
-    settings: EffectiveExternalAccessNetworkSettings,
+    settings: ExternalAccessNetworkSettings,
 ) -> ExternalAccessNetworkSettingsResponse {
-    ExternalAccessNetworkSettingsResponse {
-        settings: ExternalAccessNetworkSettings {
-            public_url: settings.public_url,
-            artifact_delivery_url: settings.artifact_delivery_url,
-            allowed_origins: settings.allowed_origins,
-            source: settings.source,
-            updated_at: settings.updated_at,
-        },
-    }
+    ExternalAccessNetworkSettingsResponse { settings }
 }
 
 fn normalize_requested_allowed_origins(values: Vec<String>) -> Result<Vec<String>, ApiFailure> {
@@ -413,12 +399,6 @@ pub async fn load_runtime_mode(pool: &sqlx::SqlitePool) -> anyhow::Result<Runtim
 
 pub async fn load_remote_auth_mode(pool: &sqlx::SqlitePool) -> anyhow::Result<RemoteAuthMode> {
     Ok(load_stored_preferences(pool).await?.remote_auth_mode)
-}
-
-pub async fn load_direct_macos_runner_paused(pool: &sqlx::SqlitePool) -> anyhow::Result<bool> {
-    Ok(load_stored_preferences(pool)
-        .await?
-        .direct_macos_runner_paused)
 }
 
 /// Whether an owner turned on the MCP server at `/mcp`. Off when unset.
@@ -599,14 +579,9 @@ async fn evaluate_external_access_preflight(
     state: &Arc<AppState>,
     remote_auth_mode_override: Option<RemoteAuthMode>,
 ) -> Result<ExternalAccessPreflightResponse, ApiFailure> {
-    let setup_state = {
-        let store = state.store.lock().await;
-        store
-            .load()
-            .await
-            .map_err(map_store_error("Failed to load setup state"))?
-            .setup_state
-    };
+    let setup_state = crate::load_setup_state(&*state.store.lock().await)
+        .await?
+        .setup_state;
     let remote_auth_mode = match remote_auth_mode_override {
         Some(mode) => mode,
         None => load_remote_auth_mode(&state.db)
@@ -650,9 +625,7 @@ async fn evaluate_external_access_preflight(
             let proxy_settings = load_effective_trusted_proxy_settings(&state.db)
                 .await
                 .map_err(map_store_error("Failed to load trusted proxy settings"))?;
-            let configured = proxy_settings.configured
-                && proxy_settings.has_shared_secret
-                && normalize_header_name(&proxy_settings.user_email_header).is_some();
+            let configured = proxy_settings.has_shared_secret;
             checks.push(build_external_access_check(
                 "trusted_proxy_configured",
                 "Trusted proxy settings are configured",
@@ -667,9 +640,10 @@ async fn evaluate_external_access_preflight(
         }
     }
 
-    let network_settings = runtime_network_settings(state).await;
+    let public_url = state.public_url.read().await.clone();
+    let allowed_origins = state.allowed_origins.read().await.clone();
     let mut parsed_public_url: Option<url::Url> = None;
-    let (url_ok, url_msg, url_code) = match network_settings.public_url.as_deref() {
+    let (url_ok, url_msg, url_code) = match public_url.as_deref() {
         None => (
             false,
             "Set External Access public URL to a non-loopback HTTPS URL before enabling External Access.",
@@ -708,7 +682,7 @@ async fn evaluate_external_access_preflight(
     let (origin_ok, origin_msg, origin_code) = match parsed_public_url.as_ref() {
         Some(public_url) => {
             let origin = public_url.origin().ascii_serialization();
-            if network_settings.allowed_origins.contains(&origin) {
+            if allowed_origins.contains(&origin) {
                 (
                     true,
                     "Public origin is present in allowed CORS origins.".to_string(),
@@ -743,8 +717,7 @@ async fn evaluate_external_access_preflight(
                     "{}/auth/callback",
                     public_url.origin().ascii_serialization()
                 );
-                match crate::validate_redirect_uri(&redirect_uri, &network_settings.allowed_origins)
-                {
+                match crate::validate_redirect_uri(&redirect_uri, &allowed_origins) {
                     Ok(()) => (
                         true,
                         "Redirect URI policy is consistent with current origin rules.".to_string(),
@@ -1102,11 +1075,7 @@ pub async fn update_external_access_trusted_proxy_settings(
     .await
     .map_err(map_store_error("Failed to load existing trusted proxy settings"))?;
 
-    let user_email_header = req
-        .user_email_header
-        .as_deref()
-        .and_then(normalize_header_name)
-        .unwrap_or_else(|| DEFAULT_TRUSTED_PROXY_EMAIL_HEADER.to_string());
+    let user_email_header = requested_email_header(req.user_email_header.as_deref())?;
     let trusted_proxy_cidrs = normalize_requested_trusted_proxy_cidrs(req.trusted_proxy_cidrs)?;
     let trusted_proxy_cidrs_json = serde_json::to_string(&trusted_proxy_cidrs)
         .map_err(map_store_error("Failed to persist trusted proxy CIDRs"))?;
@@ -1295,15 +1264,13 @@ pub async fn update_external_access_network_settings(
     )
     .await;
 
-    Ok(Json(network_settings_response(
-        EffectiveExternalAccessNetworkSettings {
-            public_url,
-            artifact_delivery_url,
-            allowed_origins,
-            source: ExternalAccessNetworkSource::Database,
-            updated_at: Some(now),
-        },
-    )))
+    // Read back, since an empty delivery URL falls back to the environment's.
+    let saved = load_effective_external_access_network_settings(&state.db)
+        .await
+        .map_err(map_store_error(
+            "Failed to load External Access network settings",
+        ))?;
+    Ok(Json(network_settings_response(saved)))
 }
 
 pub async fn get_external_access_preflight(
@@ -1331,13 +1298,7 @@ pub async fn get_external_access_oidc(
     auth: AuthUser,
 ) -> ApiResult<GetExternalAccessOidcResponse> {
     check_permission(&state.enforcer, &auth.0.role, "instance_settings", "read").await?;
-    let sf = {
-        let store = state.store.lock().await;
-        store
-            .load()
-            .await
-            .map_err(map_store_error("Failed to load setup state"))?
-    };
+    let sf = crate::load_setup_state(&*state.store.lock().await).await?;
     if sf.setup_state != SetupState::Ready {
         return Err(conflict(
             "invalid_state",
@@ -1600,6 +1561,11 @@ pub async fn update_instance_preferences(
     // updating unrelated preferences must not rewrite it through a global path.
     let active_source = crypto::KeySource::LegacyFile;
 
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(map_store_error("Failed to update instance preferences"))?;
     let persistence_result = sqlx::query(
         "INSERT INTO instance_preferences (id, key_storage_mode, runtime_mode, remote_auth_mode, direct_macos_runner_paused, updated_by, created_at, updated_at)
          VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?6)
@@ -1626,7 +1592,7 @@ pub async fn update_instance_preferences(
     .bind(existing.runtime_mode.to_string())
     .bind(existing.remote_auth_mode.to_string())
     .bind(existing.direct_macos_runner_paused)
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await
     .map_err(map_store_error("Failed to update instance preferences"))?;
     if persistence_result.rows_affected() != 1 {
@@ -1635,6 +1601,20 @@ pub async fn update_instance_preferences(
             "Instance preferences changed while you were saving. Review the current settings and try again.",
         ));
     }
+    // With the new mode or not at all, so no old sign-in outlives the change.
+    let revoked_sessions = if auth_policy_changed {
+        crate::session::revoke_all_sessions(&mut *tx)
+            .await
+            .map_err(log_internal_err(
+                "session_error",
+                "Failed to revoke sessions after auth policy change",
+            ))?
+    } else {
+        0
+    };
+    tx.commit()
+        .await
+        .map_err(map_store_error("Failed to update instance preferences"))?;
 
     if let Some(enabled) = req.mcp_enabled.filter(|_| mcp_enabled_changed) {
         sqlx::query("UPDATE instance_preferences SET mcp_enabled = ?1 WHERE id = 1")
@@ -1656,12 +1636,11 @@ pub async fn update_instance_preferences(
         .await;
     }
 
-    let mut persisted = load_stored_preferences(&state.db)
+    let persisted = load_stored_preferences(&state.db)
         .await
         .map_err(map_store_error(
             "Failed to load updated instance preferences",
         ))?;
-    persisted.updated_at = Some(now);
 
     let mut details_value = serde_json::json!({
         "key_storage_mode": KeyStorageMode::File.to_string(),
@@ -1699,16 +1678,6 @@ pub async fn update_instance_preferences(
 
     if auth_policy_changed {
         state.recovery_capabilities.clear().await;
-        let revoked_sessions =
-            state
-                .sessions
-                .revoke_all_sessions()
-                .await
-                .map_err(log_internal_err(
-                    "session_error",
-                    "Failed to revoke sessions after auth policy change",
-                ))?;
-
         let change_details = serde_json::json!({
             "from_mode": existing.runtime_mode.to_string(),
             "to_mode": runtime_mode.to_string(),
@@ -1770,4 +1739,27 @@ pub async fn update_instance_preferences(
     }
 
     Ok(Json(preferences_response(persisted)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_bad_email_header_is_refused_not_replaced() {
+        assert_eq!(
+            requested_email_header(Some(" X-User-Email ")).unwrap(),
+            "x-user-email"
+        );
+        for empty in [None, Some(" ")] {
+            assert_eq!(
+                requested_email_header(empty).unwrap(),
+                DEFAULT_TRUSTED_PROXY_EMAIL_HEADER
+            );
+        }
+        assert_eq!(
+            requested_email_header(Some("X User Email")).unwrap_err().0,
+            StatusCode::BAD_REQUEST
+        );
+    }
 }

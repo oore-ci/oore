@@ -5,23 +5,13 @@
 //! Run with `UPDATE_GOLDEN=1` to rewrite the expected files after an intended
 //! change, then review the diff: for v1 files any change is a regression.
 
-use std::path::{Path, PathBuf};
-
 use oore_contract::{PlanRequest, parse_repository_config};
 
-fn fixtures() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pipeline")
-}
+use super::golden::{check_golden, fixture_dir, fixtures};
 
 #[test]
 fn fixture_files_plan_to_their_golden_plans() {
-    let update = std::env::var_os("UPDATE_GOLDEN").is_some();
-    let mut yaml_files: Vec<PathBuf> = std::fs::read_dir(fixtures())
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "yaml"))
-        .collect();
-    yaml_files.sort();
+    let yaml_files = fixtures("pipeline", "yaml");
     assert!(yaml_files.len() >= 4, "fixtures are missing");
 
     let mut checked = 0;
@@ -42,17 +32,11 @@ fn fixture_files_plan_to_their_golden_plans() {
                 })
                 .unwrap_or_else(|error| panic!("{stem} {workflow:?}: {error}"));
             let actual = serde_json::to_string_pretty(&plan).unwrap() + "\n";
-            let golden = fixtures().join(match &workflow {
+            let golden = fixture_dir("pipeline").join(match &workflow {
                 Some(workflow) => format!("{stem}.{workflow}.plan.json"),
                 None => format!("{stem}.plan.json"),
             });
-            if update {
-                std::fs::write(&golden, &actual).unwrap();
-            } else {
-                let expected = std::fs::read_to_string(&golden)
-                    .unwrap_or_else(|_| panic!("{} is missing", golden.display()));
-                assert_eq!(actual, expected, "{} changed", golden.display());
-            }
+            check_golden(&golden, &actual);
             checked += 1;
         }
     }

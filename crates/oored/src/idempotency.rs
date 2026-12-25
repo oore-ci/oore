@@ -2,7 +2,6 @@
 //! with the same key and body replays the first answer instead of starting
 //! a second build or rollout step.
 
-use crate::util::{bad_request, conflict, internal_err};
 use std::sync::Arc;
 
 use axum::body::{Body, to_bytes};
@@ -15,7 +14,7 @@ use sqlx::{Row, SqlitePool};
 use tracing::{error, warn};
 
 use crate::AppState;
-use crate::util::{api_err, extract_bearer, now_unix};
+use crate::util::{api_err, bad_request, conflict, extract_bearer, internal_err, now_unix};
 
 pub const IDEMPOTENCY_KEY: HeaderName = HeaderName::from_static("idempotency-key");
 pub const IDEMPOTENT_REPLAYED: HeaderName = HeaderName::from_static("idempotent-replayed");

@@ -509,6 +509,7 @@ impl RunnerCaches {
         total += xcode_bytes;
 
         let mut evicted = 0u64;
+        let mut evicted_kinds = std::collections::HashSet::new();
         if total > self.max_bytes {
             let target = self.max_bytes / 100 * EVICTION_TARGET_PERCENT;
             units.sort_by_key(|(_, unit)| unit.last_used);
@@ -524,6 +525,7 @@ impl RunnerCaches {
                 if remove_path(&unit.path).is_ok() {
                     total = total.saturating_sub(unit.bytes);
                     evicted += unit.bytes;
+                    evicted_kinds.insert(spec.name);
                     if let Some(kind) = kinds.iter_mut().find(|kind| kind.name == spec.name) {
                         kind.bytes = kind.bytes.saturating_sub(unit.bytes);
                     }
@@ -541,6 +543,10 @@ impl RunnerCaches {
             kinds,
         };
         state.stats = Some(stats.clone());
+        // A trimmed cache no longer holds everything its lockfiles need.
+        state
+            .keys
+            .retain(|kind, _| !evicted_kinds.contains(kind.as_str()));
         if let Err(error) = self.save_state(&state) {
             eprintln!("Warning: could not save runner cache state: {error:#}");
         }

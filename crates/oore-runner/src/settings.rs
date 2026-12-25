@@ -95,6 +95,10 @@ pub fn write_setting(runner_config: &Path, key: &str, value: Option<&str>) -> an
     );
     if let Some(value) = value {
         anyhow::ensure!(!value.contains('\n'), "a runner setting is one line");
+        anyhow::ensure!(
+            key != crate::tart::REGISTRY_ENV || crate::tart::is_registry_reference(value),
+            "{key} needs a registry and a path, such as ghcr.io/acme/oore"
+        );
     }
     let mut settings = read_settings(runner_config)?;
     match value {
