@@ -161,12 +161,24 @@ pub struct GatedCall {
     pub check: GateCheck,
 }
 
+/// The person behind an approved replay. The call acts as its token, but
+/// every permission check must also hold for them.
+#[derive(Debug, Clone)]
+pub struct Approver {
+    pub user_id: String,
+    pub role: String,
+    /// The token's own role, before it was lowered to the approver's.
+    pub token_role: String,
+}
+
 /// Per-request state for approval gates.
 #[derive(Debug, Default)]
 pub struct RequestGate {
     /// Whether gated abilities stop the request: a mutating request signed
     /// in with a token that has gates, and not an approved replay.
     enforce: bool,
+    /// Who approved this call, when it is an approved replay.
+    approver: Option<Approver>,
     gated: std::sync::Mutex<Option<GatedCall>>,
     last_project: std::sync::Mutex<Option<String>>,
 }
@@ -177,6 +189,18 @@ impl RequestGate {
             enforce,
             ..Self::default()
         }
+    }
+
+    /// The gate of an approved replay: open, but bound to who approved it.
+    pub fn approved_by(approver: Approver) -> Self {
+        Self {
+            approver: Some(approver),
+            ..Self::default()
+        }
+    }
+
+    pub fn approver(&self) -> Option<&Approver> {
+        self.approver.as_ref()
     }
 
     pub fn enforced(&self) -> bool {

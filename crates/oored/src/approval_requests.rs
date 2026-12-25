@@ -44,9 +44,12 @@ use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use crate::AppState;
+use crate::api_tokens::role_level;
 use crate::extractors::AuthUser;
 use crate::project_rbac::{ProjectPermission, resolve_effective_project_role, role_allows};
-use crate::session::{Ability, AuthSource, GateCheck, GatedCall, SessionInfo, current_gate};
+use crate::session::{
+    Ability, Approver, AuthSource, GateCheck, GatedCall, SessionInfo, current_gate,
+};
 use crate::util::{api_err, map_store_error, now_unix};
 
 /// How long a request waits for a person.
@@ -59,10 +62,14 @@ const MAX_HELD_BODY_BYTES: usize = 1024 * 1024;
 /// Answers larger than this are kept without their body.
 const MAX_RESULT_BYTES: usize = 2 * 1024 * 1024;
 
-/// Marks a request as an approved call, run as `0`'s token with gates off.
+/// Marks a request as an approved call, run as `session`'s token with gates
+/// off, and with no more rights than `approver` has.
 /// Only this module creates it; `scope_request_auth` honours it.
 #[derive(Clone)]
-pub(crate) struct ApprovedReplay(pub Box<SessionInfo>);
+pub(crate) struct ApprovedReplay {
+    pub session: Box<SessionInfo>,
+    pub approver: Approver,
+}
 
 /// Calls that change something. Only these are held; reads always run.
 pub fn is_mutating(method: &Method) -> bool {
@@ -393,7 +400,7 @@ fn capitalize(value: &str) -> String {
     }
 }
 
-/// Hide values that look secret before a body is shown to anyone.
+/// Hide values that look secret in a stored call or its answer.
 fn redact(value: &mut serde_json::Value) {
     const SECRET_KEYS: &[&str] = &[
         "password",
@@ -504,6 +511,7 @@ async fn web_url(pool: &SqlitePool, id: &str) -> Option<String> {
         })
 }
 
+/// `viewer` is `None` when the view answers the token that asked.
 async fn to_view(
     state: &AppState,
     row: &SqliteRow,
@@ -523,6 +531,9 @@ async fn to_view(
             redact(&mut value);
             value
         });
+    // Only the token that asked sees what its call returned in full.
+    let is_requester =
+        viewer.is_none_or(|viewer| viewer.token_id() == Some(row.get::<&str, _>("token_id")));
     let result = row
         .get::<Option<i64>, _>("result_status")
         .and_then(|status| u16::try_from(status).ok())
@@ -531,7 +542,13 @@ async fn to_view(
             body: row
                 .get::<Option<String>, _>("result_body")
                 .and_then(|sealed| open(&sealed, &state.encryption_key))
-                .and_then(|bytes| serde_json::from_slice(&bytes).ok()),
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                .map(|mut value| {
+                    if !is_requester {
+                        redact(&mut value);
+                    }
+                    value
+                }),
         });
     let can_decide = match viewer {
         Some(viewer) if status == ApprovalRequestStatus::Pending => {
@@ -848,7 +865,7 @@ pub async fn approve_approval_request(
         .filter(|(name, _)| *name == header::HOST || name.as_str().starts_with("x-forwarded-"))
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect();
-    let result = replay(&state, &row, session, connect_info, forwarded).await;
+    let result = replay(&state, &row, session, &auth.0, connect_info, forwarded).await;
     let (status, content_type, body) = match result {
         Ok(answer) => answer,
         Err(message) => {
@@ -887,11 +904,13 @@ pub async fn approve_approval_request(
     Ok(Json(to_view(&state, &row, Some(&auth.0)).await))
 }
 
-/// Send the stored call through the router as the token, gates off.
+/// Send the stored call through the router as the token, gates off, and
+/// limited to what `person` could do themselves.
 async fn replay(
     state: &AppState,
     row: &SqliteRow,
-    session: SessionInfo,
+    mut session: SessionInfo,
+    person: &SessionInfo,
     connect_info: Option<ConnectInfo<SocketAddr>>,
     forwarded: Vec<(header::HeaderName, HeaderValue)>,
 ) -> Result<(u16, Option<String>, Vec<u8>), String> {
@@ -925,9 +944,18 @@ async fn replay(
     let mut request = builder
         .body(Body::from(body))
         .map_err(|e| format!("The stored call is not a valid request: {e}"))?;
-    request
-        .extensions_mut()
-        .insert(ApprovedReplay(Box::new(session)));
+    let approver = Approver {
+        user_id: person.user_id.clone(),
+        role: person.role.clone(),
+        token_role: session.role.clone(),
+    };
+    if role_level(&person.role) < role_level(&session.role) {
+        session.role.clone_from(&person.role);
+    }
+    request.extensions_mut().insert(ApprovedReplay {
+        session: Box::new(session),
+        approver,
+    });
     if let Some(info) = connect_info {
         request.extensions_mut().insert(info);
     }

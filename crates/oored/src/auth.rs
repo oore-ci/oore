@@ -702,6 +702,51 @@ pub async fn oidc_start(
     }
 }
 
+/// Give the account with this verified email its provider `subject`: an
+/// invited person, or an active one who has only signed in on this machine
+/// or through the trusted proxy so far. Someone already linked to another
+/// provider identity is never matched. Returns the id, email and role.
+async fn link_person_by_email(
+    pool: &sqlx::SqlitePool,
+    email: &str,
+    subject: &str,
+    picture_url: Option<&str>,
+) -> Result<Option<(String, String, String)>, ApiFailure> {
+    let row = sqlx::query(
+        "SELECT id, email, role, status FROM users \
+         WHERE lower(email) = lower(?1) AND kind = 'person' \
+           AND (status = 'invited' OR (status = 'active' AND oidc_subject IN (?2, ?3)))",
+    )
+    .bind(email)
+    .bind(local_subject_for_email(email))
+    .bind(trusted_proxy_subject_for_email(email))
+    .fetch_optional(pool)
+    .await
+    .map_err(map_store_error("Failed to look up user"))?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let user_id: String = row.get("id");
+    sqlx::query(
+        "UPDATE users SET oidc_subject = ?1, status = 'active', \
+           avatar_url = COALESCE(?2, avatar_url), updated_at = ?3 WHERE id = ?4",
+    )
+    .bind(subject)
+    .bind(picture_url)
+    .bind(now_unix())
+    .bind(&user_id)
+    .execute(pool)
+    .await
+    .map_err(map_store_error("Failed to activate user"))?;
+    let action = if row.get::<String, _>("status") == "invited" {
+        "user_activated"
+    } else {
+        "user_identity_linked"
+    };
+    crate::store::audit_event(pool, Some(&user_id), action, "user", Some(&user_id), None).await;
+    Ok(Some((user_id, row.get("email"), row.get("role"))))
+}
+
 /// `POST /v1/auth/oidc/callback`
 ///
 /// Handles the OIDC callback from the identity provider. Exchanges the
@@ -763,7 +808,7 @@ pub async fn oidc_callback(
     .await
     .map_err(map_store_error("Failed to look up user"))?;
 
-    // If not found by subject, check for invited user by email and activate
+    // Not signed in with this provider before: match the verified email.
     let (user_id, user_email, user_role, user_avatar_url) = if let Some(row) = user_row {
         let uid: String = row.get("id");
         let uemail: String = row.get("email");
@@ -789,43 +834,16 @@ pub async fn oidc_callback(
         }
         require_verified_invitation_email(email_verified)?;
 
-        // Check for invited user by email
-        let invited = sqlx::query(
-            "SELECT id, email, role FROM users WHERE lower(email) = lower(?1) AND status = 'invited' AND kind = 'person'",
-        )
-        .bind(&email)
-        .fetch_optional(pool)
-        .await
-        .map_err(map_store_error("Failed to look up user"))?;
-
-        if let Some(inv_row) = invited {
-            let uid: String = inv_row.get("id");
-            let uemail: String = inv_row.get("email");
-            let urole: String = inv_row.get("role");
-            // Activate the invited user and set their oidc_subject + avatar_url
-            let now = now_unix();
-            sqlx::query(
-                "UPDATE users SET oidc_subject = ?1, status = 'active', avatar_url = ?2, updated_at = ?3 WHERE id = ?4",
-            )
-            .bind(&subject)
-            .bind(&picture_url)
-            .bind(now)
-            .bind(&uid)
-            .execute(pool)
-            .await
-            .map_err(map_store_error("Failed to activate user"))?;
-
-            let _ =
-                write_audit_log(pool, Some(&uid), "user_activated", "user", Some(&uid), None).await;
-
-            (uid, uemail, urole, picture_url)
-        } else {
-            // No matching user — reject login
-            warn!(email = %email, subject = %subject, "OIDC login rejected: no matching user");
-            return Err(forbidden(
-                "user_not_found",
-                "No user account exists for this identity. Contact an administrator.",
-            ));
+        match link_person_by_email(pool, &email, &subject, picture_url.as_deref()).await? {
+            Some((uid, uemail, urole)) => (uid, uemail, urole, picture_url),
+            None => {
+                // No matching user — reject login
+                warn!(email = %email, subject = %subject, "OIDC login rejected: no matching user");
+                return Err(forbidden(
+                    "user_not_found",
+                    "No user account exists for this identity. Contact an administrator.",
+                ));
+            }
         }
     };
     let (session_token, session_info) = issue_session(&state.sessions, &user_id).await?;
@@ -1305,4 +1323,50 @@ pub async fn trusted_proxy_login(
             avatar_url,
         },
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_verified_email_links_local_and_invited_accounts_only() {
+        let pool = crate::store::test_db::pool().await;
+        sqlx::query(
+            "INSERT INTO users (id, email, oidc_subject, role, status, created_at, updated_at) \
+             VALUES ('own', 'Owner@example.com', 'local::owner@example.com', 'owner', 'active', 0, 0), \
+                    ('inv', 'new@example.com', 'invited:1', 'developer', 'invited', 0, 0), \
+                    ('oth', 'other@example.com', 'provider-9', 'admin', 'active', 0, 0), \
+                    ('off', 'off@example.com', 'local::off@example.com', 'admin', 'disabled', 0, 0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let link = async |email: &str, subject: &str| {
+            link_person_by_email(&pool, email, subject, None)
+                .await
+                .unwrap()
+                .map(|(id, ..)| id)
+        };
+
+        // The owner set up in Local Only signs in with the provider.
+        assert_eq!(
+            link("owner@example.com", "sub-1").await.as_deref(),
+            Some("own")
+        );
+        let subject: String = sqlx::query_scalar("SELECT oidc_subject FROM users WHERE id = 'own'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(subject, "sub-1");
+        // Once linked, another identity with that email does not take it over.
+        assert_eq!(link("owner@example.com", "sub-2").await, None);
+
+        assert_eq!(
+            link("new@example.com", "sub-3").await.as_deref(),
+            Some("inv")
+        );
+        assert_eq!(link("other@example.com", "sub-4").await, None);
+        assert_eq!(link("off@example.com", "sub-5").await, None);
+    }
 }
