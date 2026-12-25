@@ -10,7 +10,11 @@
 use std::path::Path;
 
 use anyhow::{Context, bail};
-use sqlx::{Row, SqlitePool};
+use oore_contract::crypto::key_check_matches;
+use oore_contract::storage::{
+    database_holds_ciphertext, encrypted_columns, load_key_check, quote_ident,
+};
+use sqlx::SqlitePool;
 use tracing::info;
 
 use crate::crypto;
@@ -53,26 +57,7 @@ pub async fn load_verified_runtime_key(
 
 /// Whether the database holds the check value or any ciphertext.
 pub async fn database_has_encrypted_data(pool: &SqlitePool) -> anyhow::Result<bool> {
-    if load_check_ciphertext(pool).await?.is_some() {
-        return Ok(true);
-    }
-    for (table, column) in encrypted_columns(pool).await? {
-        let sql = format!(
-            "SELECT EXISTS (SELECT 1 FROM {} WHERE {} IS NOT NULL AND {} != '')",
-            quote_ident(&table),
-            quote_ident(&column),
-            quote_ident(&column),
-        );
-        let exists: bool = // Identifiers come from sqlite_master and are quoted.
-        sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
-            .fetch_one(pool)
-            .await
-            .with_context(|| format!("failed to inspect {table}.{column}"))?;
-        if exists {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    Ok(load_key_check(pool).await?.is_some() || database_holds_ciphertext(pool).await?)
 }
 
 /// Check `key` against the stored check value, writing one when absent.
@@ -80,8 +65,8 @@ pub async fn database_has_encrypted_data(pool: &SqlitePool) -> anyhow::Result<bo
 /// For a database that predates the check value, the key must decrypt at
 /// least one existing ciphertext before the check value is written.
 pub async fn verify_or_record(pool: &SqlitePool, key: &[u8]) -> anyhow::Result<KeyCheck> {
-    if let Some(check) = load_check_ciphertext(pool).await? {
-        if check_value_matches(&check, key) {
+    if let Some(check) = load_key_check(pool).await? {
+        if key_check_matches(&check, key) {
             return Ok(KeyCheck::Verified);
         }
         bail!(
@@ -119,10 +104,10 @@ pub async fn verify_or_record(pool: &SqlitePool, key: &[u8]) -> anyhow::Result<K
 
     // Another process may have recorded a check value first. Trust only what
     // is stored.
-    let stored = load_check_ciphertext(pool)
+    let stored = load_key_check(pool)
         .await?
         .context("encryption key check value was not recorded")?;
-    if !check_value_matches(&stored, key) {
+    if !key_check_matches(&stored, key) {
         bail!("another process recorded a key check value for a different key");
     }
     info!("recorded encryption key check value");
@@ -132,40 +117,10 @@ pub async fn verify_or_record(pool: &SqlitePool, key: &[u8]) -> anyhow::Result<K
 /// Whether `key` decrypts the stored check value. A database without one
 /// counts as a match, since startup records it before serving.
 pub async fn key_matches_database(pool: &SqlitePool, key: &[u8]) -> anyhow::Result<bool> {
-    Ok(match load_check_ciphertext(pool).await? {
-        Some(check) => check_value_matches(&check, key),
+    Ok(match load_key_check(pool).await? {
+        Some(check) => key_check_matches(&check, key),
         None => true,
     })
-}
-
-fn check_value_matches(ciphertext: &str, key: &[u8]) -> bool {
-    crypto::decrypt(ciphertext, key).is_ok_and(|plaintext| plaintext == KEY_CHECK_PLAINTEXT)
-}
-
-async fn load_check_ciphertext(pool: &SqlitePool) -> anyhow::Result<Option<String>> {
-    sqlx::query_scalar("SELECT check_ciphertext FROM encryption_key_check WHERE id = 1")
-        .fetch_optional(pool)
-        .await
-        .context("failed to load the encryption key check value")
-}
-
-/// Every `(table, column)` whose column name marks it as holding ciphertext.
-async fn encrypted_columns(pool: &SqlitePool) -> anyhow::Result<Vec<(String, String)>> {
-    let rows = sqlx::query(
-        "SELECT m.name AS table_name, c.name AS column_name
-         FROM sqlite_master m, pragma_table_info(m.name) c
-         WHERE m.type = 'table'
-           AND m.name NOT LIKE 'sqlite_%'
-           AND m.name NOT LIKE '_sqlx_%'
-           AND c.name LIKE '%encrypted%'
-         ORDER BY m.name, c.cid",
-    )
-    .fetch_all(pool)
-    .await
-    .context("failed to list encrypted columns")?;
-    rows.iter()
-        .map(|row| Ok((row.try_get("table_name")?, row.try_get("column_name")?)))
-        .collect()
 }
 
 async fn sample_ciphertexts(pool: &SqlitePool) -> anyhow::Result<Vec<String>> {
@@ -187,10 +142,6 @@ async fn sample_ciphertexts(pool: &SqlitePool) -> anyhow::Result<Vec<String>> {
         samples.extend(values);
     }
     Ok(samples)
-}
-
-fn quote_ident(name: &str) -> String {
-    format!("\"{}\"", name.replace('"', "\"\""))
 }
 
 #[cfg(test)]
@@ -304,7 +255,7 @@ mod tests {
         assert!(database_has_encrypted_data(&pool).await.unwrap());
 
         assert!(verify_or_record(&pool, &[2u8; 32]).await.is_err());
-        assert!(load_check_ciphertext(&pool).await.unwrap().is_none());
+        assert!(load_key_check(&pool).await.unwrap().is_none());
 
         assert_eq!(
             verify_or_record(&pool, &[1u8; 32]).await.unwrap(),
