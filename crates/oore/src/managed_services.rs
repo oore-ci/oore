@@ -4,7 +4,7 @@ use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
@@ -13,9 +13,13 @@ use url::Url;
 
 use crate::install_manifest::InstallService;
 use crate::paths_refer_to_same_file;
-use crate::sys_util::{self, plist_arguments, xml_escape};
+use crate::sys_util::{
+    self, COMMAND_TIMEOUT, command_detail, command_output_timeout, ensure_command_success,
+    is_loopback_host, option_value, plist_arguments, sudo_checked, sudo_output,
+    url_from_socket_address, wait_until, xml_escape,
+};
 
-const COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
+const LAUNCHD_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(30);
 const HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const SERVICE_PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
@@ -188,7 +192,7 @@ fn install_recovery_sudoers(user: &str) -> anyhow::Result<()> {
         uuid::Uuid::new_v4().simple()
     ));
     let publish = (|| -> anyhow::Result<()> {
-        privileged_checked(
+        sudo_checked(
             "/usr/bin/install",
             &[
                 OsStr::new("-o"),
@@ -202,19 +206,19 @@ fn install_recovery_sudoers(user: &str) -> anyhow::Result<()> {
             ],
             "staging the sudoers rule",
         )?;
-        privileged_checked(
+        sudo_checked(
             "/usr/sbin/visudo",
             &[OsStr::new("-c"), OsStr::new("-f"), stage.as_os_str()],
             "validating the sudoers rule",
         )?;
-        privileged_checked(
+        sudo_checked(
             "/bin/mv",
             &[OsStr::new("-f"), stage.as_os_str(), target.as_os_str()],
             "publishing the sudoers rule",
         )
     })();
     if publish.is_err() {
-        let _ = privileged_output("/bin/rm", &[OsStr::new("-f"), stage.as_os_str()]);
+        let _ = sudo_output("/bin/rm", &[OsStr::new("-f"), stage.as_os_str()]);
     }
     publish
 }
@@ -223,7 +227,7 @@ fn remove_recovery_sudoers() -> anyhow::Result<()> {
     if fs::symlink_metadata(RECOVERY_SUDOERS).is_err() {
         return Ok(());
     }
-    privileged_checked(
+    sudo_checked(
         "/bin/rm",
         &[OsStr::new("-f"), OsStr::new(RECOVERY_SUDOERS)],
         "removing the sudoers rule",
@@ -490,7 +494,7 @@ fn restore_legacy_web_snapshot(
     restore_user_definition(legacy)?;
     if legacy.was_loaded {
         start_user_service(legacy.owner_uid, service, &legacy.path)?;
-        wait_for_user_service_running(legacy.owner_uid, service)?;
+        wait_for_service_running(&format!("gui/{}", legacy.owner_uid), service)?;
     }
     Ok(())
 }
@@ -1004,7 +1008,7 @@ fn restore_snapshot(service: InstallService, snapshot: &ServiceSnapshot) -> anyh
             // It only runs while an update is queued.
             load_system_definition(service.label(), &service.definition())
         } else {
-            start_service(service).and_then(|()| wait_for_service_running(service))
+            start_service(service).and_then(|()| wait_for_service_running("system", service))
         }
     {
         failures.push(format!("failed to restart the previous service: {error:#}"));
@@ -1013,7 +1017,7 @@ fn restore_snapshot(service: InstallService, snapshot: &ServiceSnapshot) -> anyh
         && let Some(legacy) = &snapshot.legacy_web
         && legacy.was_loaded
         && let Err(error) = start_user_service(legacy.owner_uid, service, &legacy.path)
-            .and_then(|()| wait_for_user_service_running(legacy.owner_uid, service))
+            .and_then(|()| wait_for_service_running(&format!("gui/{}", legacy.owner_uid), service))
     {
         failures.push(format!(
             "failed to restart the legacy web service: {error:#}"
@@ -1987,7 +1991,7 @@ async fn verify_web_endpoint(
     let arguments = plist_arguments(document, "service definition")?;
     let listen =
         option_value(&arguments, "--listen").context("web service has no listen address")?;
-    let base = local_service_url(listen)?;
+    let base = Url::parse(&url_from_socket_address(parse_listen_address(listen)?))?;
     let health = get_json(client, base.join("__oore_web_healthz")?).await?;
     anyhow::ensure!(
         health.get("ok").and_then(Value::as_bool) == Some(true),
@@ -2042,13 +2046,6 @@ fn verify_runner_endpoint(root: &Path, document: &Value, pid: Option<u32>) -> an
         Duration::from_secs(oore_runner::RUNNER_SERVICE_ACK_MAX_AGE_SECS),
     )
     .map(|_| ())
-}
-
-fn option_value<'a>(arguments: &'a [String], option: &str) -> Option<&'a str> {
-    arguments
-        .windows(2)
-        .find(|pair| pair[0] == option)
-        .map(|pair| pair[1].as_str())
 }
 
 async fn get_json(client: &reqwest::Client, url: Url) -> anyhow::Result<Value> {
@@ -2112,7 +2109,7 @@ fn publish_system_definition(
         uuid::Uuid::new_v4()
     ));
     let publish = (|| -> anyhow::Result<()> {
-        privileged_checked(
+        sudo_checked(
             "/usr/bin/install",
             &[
                 OsStr::new("-o"),
@@ -2126,12 +2123,12 @@ fn publish_system_definition(
             ],
             "staging the launchd service definition",
         )?;
-        privileged_checked(
+        sudo_checked(
             "/usr/bin/plutil",
             &[OsStr::new("-lint"), protected_stage.as_os_str()],
             "validating the launchd service definition",
         )?;
-        privileged_checked(
+        sudo_checked(
             "/bin/mv",
             &[
                 OsStr::new("-f"),
@@ -2142,7 +2139,7 @@ fn publish_system_definition(
         )
     })();
     if publish.is_err() {
-        let _ = privileged_output("/bin/rm", &[OsStr::new("-f"), protected_stage.as_os_str()]);
+        let _ = sudo_output("/bin/rm", &[OsStr::new("-f"), protected_stage.as_os_str()]);
     }
     publish?;
     let metadata = fs::symlink_metadata(target)
@@ -2165,7 +2162,7 @@ fn read_system_definition_bytes(path: &Path) -> anyhow::Result<Vec<u8>> {
     match fs::read(path) {
         Ok(contents) => Ok(contents),
         Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-            let output = privileged_output("/bin/cat", &[path.as_os_str()])?;
+            let output = sudo_output("/bin/cat", &[path.as_os_str()])?;
             ensure_command_success(&output, "reading the protected service definition")?;
             Ok(output.stdout)
         }
@@ -2179,7 +2176,7 @@ fn remove_definition(service: InstallService) -> anyhow::Result<()> {
 }
 
 fn remove_system_definition(target: &Path) -> anyhow::Result<()> {
-    privileged_checked(
+    sudo_checked(
         "/bin/rm",
         &[OsStr::new("-f"), target.as_os_str()],
         "removing the launchd service definition",
@@ -2189,7 +2186,7 @@ fn remove_system_definition(target: &Path) -> anyhow::Result<()> {
 fn start_service(service: InstallService) -> anyhow::Result<()> {
     let target = service.definition();
     load_system_definition(service.label(), &target)?;
-    privileged_checked(
+    sudo_checked(
         "/bin/launchctl",
         &[
             OsStr::new("kickstart"),
@@ -2201,7 +2198,7 @@ fn start_service(service: InstallService) -> anyhow::Result<()> {
 }
 
 fn load_system_definition(label: &str, target: &Path) -> anyhow::Result<()> {
-    let first = privileged_output(
+    let first = sudo_output(
         "/bin/launchctl",
         &[
             OsStr::new("bootstrap"),
@@ -2211,7 +2208,7 @@ fn load_system_definition(label: &str, target: &Path) -> anyhow::Result<()> {
     )?;
     if !first.status.success() {
         std::thread::sleep(Duration::from_millis(250));
-        privileged_checked(
+        sudo_checked(
             "/bin/launchctl",
             &[
                 OsStr::new("bootstrap"),
@@ -2249,40 +2246,35 @@ fn stop_system_job(label: &str) -> anyhow::Result<()> {
         return Ok(());
     }
     let name = format!("system/{label}");
-    let output = privileged_output(
+    let output = sudo_output(
         "/bin/launchctl",
         &[OsStr::new("bootout"), OsStr::new(&name)],
     )?;
-    let deadline = Instant::now() + COMMAND_TIMEOUT;
-    while Instant::now() < deadline {
-        if matches!(
+    if wait_until(COMMAND_TIMEOUT, LAUNCHD_POLL_INTERVAL, || {
+        Ok(matches!(
             launchd_job_state_for_label("system", label)?,
             LaunchdJobState::Absent
-        ) {
-            return Ok(());
-        }
-        std::thread::sleep(Duration::from_millis(100));
+        ))
+    })? {
+        return Ok(());
     }
     let detail = command_detail(&output);
     anyhow::bail!("failed to stop {name}: {detail}")
 }
 
-fn wait_for_service_running(service: InstallService) -> anyhow::Result<()> {
-    let deadline = Instant::now() + COMMAND_TIMEOUT;
-    while Instant::now() < deadline {
-        if matches!(
-            launchd_job_state(service)?,
+fn wait_for_service_running(domain: &str, service: InstallService) -> anyhow::Result<()> {
+    let running = wait_until(COMMAND_TIMEOUT, LAUNCHD_POLL_INTERVAL, || {
+        Ok(matches!(
+            launchd_job_state_for_label(domain, service.label())?,
             LaunchdJobState::Loaded {
                 running: true,
                 pid: Some(_),
                 ..
             }
-        ) {
-            return Ok(());
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    anyhow::bail!("{} did not resume after rollback", service.label())
+        ))
+    })?;
+    anyhow::ensure!(running, "{} did not resume after rollback", service.label());
+    Ok(())
 }
 
 fn remove_legacy_web_definition(snapshot: &LegacyWebSnapshot) -> anyhow::Result<()> {
@@ -2343,7 +2335,11 @@ fn restore_user_definition(snapshot: &LegacyWebSnapshot) -> anyhow::Result<()> {
         file.sync_all()?;
         let mut lint = Command::new("/usr/bin/plutil");
         lint.args(["-lint"]).arg(&stage);
-        let output = command_output(lint, "validating the restored legacy web definition")?;
+        let output = command_output_timeout(
+            lint,
+            "validating the restored legacy web definition",
+            COMMAND_TIMEOUT,
+        )?;
         ensure_command_success(&output, "validating the restored legacy web definition")?;
         fs::rename(&stage, &snapshot.path).with_context(|| {
             format!(
@@ -2378,17 +2374,26 @@ fn start_user_service(uid: u32, service: InstallService, plist: &Path) -> anyhow
     let domain = format!("gui/{uid}");
     let mut bootstrap = Command::new("/bin/launchctl");
     bootstrap.arg("bootstrap").arg(&domain).arg(plist);
-    let first = command_output(bootstrap, "restoring the legacy user service")?;
+    let first = command_output_timeout(
+        bootstrap,
+        "restoring the legacy user service",
+        COMMAND_TIMEOUT,
+    )?;
     if !first.status.success() {
         let mut load = Command::new("/bin/launchctl");
         load.args(["load", "-w"]).arg(plist);
-        let output = command_output(load, "restoring the legacy user service")?;
+        let output =
+            command_output_timeout(load, "restoring the legacy user service", COMMAND_TIMEOUT)?;
         ensure_command_success(&output, "restoring the legacy user service")?;
     }
     let name = format!("{domain}/{}", service.label());
     let mut kickstart = Command::new("/bin/launchctl");
     kickstart.args(["kickstart", "-k", &name]);
-    let output = command_output(kickstart, "restarting the legacy user service")?;
+    let output = command_output_timeout(
+        kickstart,
+        "restarting the legacy user service",
+        COMMAND_TIMEOUT,
+    )?;
     ensure_command_success(&output, "restarting the legacy user service")
 }
 
@@ -2402,36 +2407,17 @@ fn stop_user_service(uid: u32, service: InstallService) -> anyhow::Result<()> {
     let name = format!("gui/{uid}/{}", service.label());
     let mut bootout = Command::new("/bin/launchctl");
     bootout.args(["bootout", &name]);
-    let output = command_output(bootout, "stopping the legacy user service")?;
-    let deadline = Instant::now() + COMMAND_TIMEOUT;
-    while Instant::now() < deadline {
-        if matches!(
+    let output =
+        command_output_timeout(bootout, "stopping the legacy user service", COMMAND_TIMEOUT)?;
+    if wait_until(COMMAND_TIMEOUT, LAUNCHD_POLL_INTERVAL, || {
+        Ok(matches!(
             user_launchd_job_state(uid, service)?,
             LaunchdJobState::Absent
-        ) {
-            return Ok(());
-        }
-        std::thread::sleep(Duration::from_millis(100));
+        ))
+    })? {
+        return Ok(());
     }
     anyhow::bail!("failed to stop {name}: {}", command_detail(&output))
-}
-
-fn wait_for_user_service_running(uid: u32, service: InstallService) -> anyhow::Result<()> {
-    let deadline = Instant::now() + COMMAND_TIMEOUT;
-    while Instant::now() < deadline {
-        if matches!(
-            user_launchd_job_state(uid, service)?,
-            LaunchdJobState::Loaded {
-                running: true,
-                pid: Some(_),
-                ..
-            }
-        ) {
-            return Ok(());
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    anyhow::bail!("{} did not resume after rollback", service.label())
 }
 
 fn launchd_job_state(service: InstallService) -> anyhow::Result<LaunchdJobState> {
@@ -2446,7 +2432,8 @@ fn launchd_job_state_for_label(domain: &str, label: &str) -> anyhow::Result<Laun
     let name = format!("{domain}/{label}");
     let mut command = Command::new("/bin/launchctl");
     command.args(["print", &name]);
-    let output = command_output(command, "inspecting the launchd service")?;
+    let output =
+        command_output_timeout(command, "inspecting the launchd service", COMMAND_TIMEOUT)?;
     if !output.status.success() {
         let detail = command_detail(&output).to_ascii_lowercase();
         if detail.contains("could not find service")
@@ -2485,11 +2472,15 @@ fn launchd_job_state_for_label(domain: &str, label: &str) -> anyhow::Result<Laun
 fn read_plist_document(path: &Path) -> anyhow::Result<Value> {
     let mut command = Command::new("/usr/bin/plutil");
     command.args(["-convert", "json", "-o", "-"]).arg(path);
-    let direct = command_output(command, "reading the launchd service definition")?;
+    let direct = command_output_timeout(
+        command,
+        "reading the launchd service definition",
+        COMMAND_TIMEOUT,
+    )?;
     let output = if direct.status.success() || fs::File::open(path).is_ok() {
         direct
     } else {
-        privileged_output(
+        sudo_output(
             "/usr/bin/plutil",
             &[
                 OsStr::new("-convert"),
@@ -2505,72 +2496,12 @@ fn read_plist_document(path: &Path) -> anyhow::Result<Value> {
 }
 
 fn require_privileged_access() -> anyhow::Result<()> {
-    let output = privileged_output("/usr/bin/true", &[])?;
+    let output = sudo_output("/usr/bin/true", &[])?;
     anyhow::ensure!(
         output.status.success(),
         "administrator access is not active; run `sudo -v` in this terminal, then retry"
     );
     Ok(())
-}
-
-fn privileged_checked(tool: &str, args: &[&OsStr], action: &str) -> anyhow::Result<()> {
-    let output = privileged_output(tool, args)?;
-    ensure_command_success(&output, action)
-}
-
-fn privileged_output(tool: &str, args: &[&OsStr]) -> anyhow::Result<Output> {
-    let mut command = Command::new("/usr/bin/sudo");
-    command.arg("-n").arg(tool).args(args);
-    command_output(command, &format!("running privileged {tool}"))
-}
-
-fn command_output(mut command: Command, action: &str) -> anyhow::Result<Output> {
-    command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = command
-        .spawn()
-        .with_context(|| format!("failed while {action}"))?;
-    let deadline = Instant::now() + COMMAND_TIMEOUT;
-    loop {
-        if child
-            .try_wait()
-            .with_context(|| format!("failed while {action}"))?
-            .is_some()
-        {
-            return child
-                .wait_with_output()
-                .with_context(|| format!("failed while {action}"));
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            anyhow::bail!("timed out while {action}");
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-}
-
-fn ensure_command_success(output: &Output, action: &str) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        output.status.success(),
-        "{action} failed: {}",
-        command_detail(output)
-    );
-    Ok(())
-}
-
-fn command_detail(output: &Output) -> String {
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let detail = if stderr.trim().is_empty() {
-        stdout.trim()
-    } else {
-        stderr.trim()
-    };
-    if detail.is_empty() {
-        format!("exit status {}", output.status)
-    } else {
-        detail.to_string()
-    }
 }
 
 fn validate_install_root(root: &Path) -> anyhow::Result<PathBuf> {
@@ -2602,7 +2533,7 @@ fn service_owner(root: &Path) -> anyhow::Result<ServiceOwner> {
     let uid = fs::symlink_metadata(root)?.uid();
     let mut command = Command::new("/usr/bin/id");
     command.args(["-nu", &uid.to_string()]);
-    let output = command_output(command, "resolving the service account")?;
+    let output = command_output_timeout(command, "resolving the service account", COMMAND_TIMEOUT)?;
     ensure_command_success(&output, "resolving the service account")?;
     let name = String::from_utf8(output.stdout)
         .context("service account name was not valid UTF-8")?
@@ -2971,7 +2902,7 @@ fn service_log_path(root: &Path, service: InstallService) -> PathBuf {
 fn verify_daemon_candidate(executable: &Path) -> anyhow::Result<()> {
     let mut command = Command::new(executable);
     command.arg("package-version");
-    let output = command_output(command, "checking the installed daemon")?;
+    let output = command_output_timeout(command, "checking the installed daemon", COMMAND_TIMEOUT)?;
     ensure_command_success(&output, "checking the installed daemon")?;
     anyhow::ensure!(
         String::from_utf8_lossy(&output.stdout).trim() == env!("CARGO_PKG_VERSION"),
@@ -2994,7 +2925,11 @@ fn verify_web_candidate(
         .env("OORE_INSTALL_ROOT", root)
         .arg("validate-config")
         .args(&arguments[2..]);
-    let output = command_output(command, "validating the web service configuration")?;
+    let output = command_output_timeout(
+        command,
+        "validating the web service configuration",
+        COMMAND_TIMEOUT,
+    )?;
     ensure_command_success(&output, "validating the web service configuration")
 }
 
@@ -3002,20 +2937,6 @@ fn parse_listen_address(listen: &str) -> anyhow::Result<SocketAddr> {
     listen
         .parse::<SocketAddr>()
         .with_context(|| format!("invalid service listen address: {listen}"))
-}
-
-fn local_service_url(listen: &str) -> anyhow::Result<Url> {
-    let address = parse_listen_address(listen)?;
-    let health_ip = match address.ip() {
-        IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
-        IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
-        ip => ip,
-    };
-    Url::parse(&format!(
-        "http://{}/",
-        SocketAddr::new(health_ip, address.port())
-    ))
-    .context("failed to build local service health URL")
 }
 
 pub(super) fn local_daemon_service_url(listen: &str) -> anyhow::Result<Url> {
@@ -3069,14 +2990,6 @@ fn validate_web_transport(
         "non-loopback HTTP backend requires protected backend transport"
     );
     Ok(())
-}
-
-fn is_loopback_host(host: &str) -> bool {
-    host.eq_ignore_ascii_case("localhost")
-        || host
-            .trim_matches(['[', ']'])
-            .parse::<IpAddr>()
-            .is_ok_and(|address| address.is_loopback())
 }
 
 fn require_macos() -> anyhow::Result<()> {

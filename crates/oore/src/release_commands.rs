@@ -16,6 +16,7 @@ use crate::admin_api::{
     self, api_url, call, confirm, decode, format_time, get, print_json, with_forbidden_hint,
 };
 use crate::build_commands::{Api, ApiConnectionArgs};
+use crate::cli_contract::CliError;
 use crate::ops::{self, ActArgs, OpArgs};
 
 pub(crate) const OPERATE_HINT: &str = "This needs the release_operate ability (pause and halt). Ask an admin for a token that has it.";
@@ -222,7 +223,7 @@ async fn set_freeze(args: FreezeSetArgs) -> anyhow::Result<()> {
         .as_deref()
         .map(str::trim)
         .filter(|reason| !reason.is_empty())
-        .ok_or_else(|| admin_api::UsageError("--reason is required to set a freeze".into()))?;
+        .ok_or_else(|| CliError::usage("--reason is required to set a freeze"))?;
     let mut body = json!({ "reason": reason });
     if let Some(project) = &args.project {
         body["project_id"] = json!(project.trim());

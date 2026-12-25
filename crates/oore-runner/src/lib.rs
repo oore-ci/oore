@@ -1040,6 +1040,11 @@ fn resolve_android_signing_java(home: &Path) -> Option<ResolvedAndroidJava> {
     Some(ResolvedAndroidJava { home, jarsigner })
 }
 
+/// The JDK the runner signs Android builds with, for `oore doctor`.
+pub fn android_signing_java_home() -> Option<PathBuf> {
+    find_android_signing_java().map(|java| java.home)
+}
+
 fn find_android_signing_java() -> Option<ResolvedAndroidJava> {
     if let Some(path) = std::env::var_os("JAVA_HOME").map(PathBuf::from)
         && let Some(java) = resolve_android_signing_java(&path)

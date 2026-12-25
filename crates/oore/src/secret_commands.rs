@@ -9,9 +9,10 @@ use oore_contract::ListSecretsResponse;
 use serde_json::json;
 
 use crate::admin_api::{
-    self, ApiFailure, SecretSource, api_url, call, confirm, decode, format_time, get, print_json,
+    self, SecretSource, api_url, call, confirm, decode, format_time, get, print_json,
 };
 use crate::build_commands::{Api, ApiConnectionArgs};
+use crate::cli_contract::CliError;
 
 #[derive(Debug, Args)]
 pub(crate) struct SecretArgs {
@@ -183,8 +184,8 @@ async fn set(args: SecretSetArgs) -> anyhow::Result<()> {
         Ok(saved) => (saved, "Created"),
         Err(error)
             if error
-                .downcast_ref::<ApiFailure>()
-                .is_some_and(|failure| failure.status == 409) =>
+                .downcast_ref::<CliError>()
+                .is_some_and(|failure| failure.status == Some(409)) =>
         {
             let rotated = call(
                 &api,
