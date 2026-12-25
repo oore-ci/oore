@@ -803,14 +803,7 @@ async fn acquire_barrier(pool: &SqlitePool) -> anyhow::Result<OperatorResponse> 
     .execute(&mut *transaction)
     .await?;
 
-    let build_events_exist: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master \
-         WHERE type = 'table' AND name = 'build_events')",
-    )
-    .fetch_one(&mut *transaction)
-    .await?;
-    if build_events_exist {
-        sqlx::query(
+    sqlx::query(
             "INSERT INTO build_events \
              (id, build_id, from_status, to_status, actor, reason, created_at) \
              SELECT lower(hex(randomblob(16))), id, 'scheduled', 'queued', 'system', \
@@ -820,7 +813,6 @@ async fn acquire_barrier(pool: &SqlitePool) -> anyhow::Result<OperatorResponse> 
         .bind(now)
         .execute(&mut *transaction)
         .await?;
-    }
     sqlx::query(
         "UPDATE builds SET status = 'queued', updated_at = ?1 \
          WHERE status = 'scheduled' AND runner_id IS NULL",

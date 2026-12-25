@@ -110,17 +110,6 @@ impl_string_enum!(SetupState, err = "setup state", {
     Ready => "ready",
 });
 
-impl SetupState {
-    pub fn next(self) -> Option<SetupState> {
-        match self {
-            Self::BootstrapPending => Some(Self::IdpConfigured),
-            Self::IdpConfigured => Some(Self::OwnerCreated),
-            Self::OwnerCreated => Some(Self::Ready),
-            _ => None,
-        }
-    }
-}
-
 // ── Instance meta (agents and tools) ────────────────────────────
 
 /// How people sign in to this instance.
@@ -582,30 +571,19 @@ impl ApiError {
         self.fields = Some(Box::new(fields));
         self
     }
-
-    pub fn with_details(mut self, details: impl Into<String>) -> Self {
-        self.details = Some(details.into());
-        self
-    }
 }
 
 // ── State file model (shared between CLI and daemon) ────────────
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Clone)]
 pub struct SetupStateFile {
     pub schema_version: u32,
     pub instance_id: String,
     pub setup_state: SetupState,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub bootstrap_token: Option<BootstrapTokenRecord>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub setup_session: Option<SetupSessionRecord>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub oidc_config: Option<OidcConfigRecord>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub oidc_secret: Option<OidcSecretRecord>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub owner: Option<OwnerRecord>,
     pub created_at: i64,
     pub updated_at: i64,
@@ -615,24 +593,20 @@ impl SetupStateFile {
     pub const CURRENT_SCHEMA_VERSION: u32 = 1;
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Clone)]
 pub struct BootstrapTokenRecord {
     pub hash: String,
     pub expires_at: i64,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub consumed_at: Option<i64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Clone)]
 pub struct SetupSessionRecord {
     pub hash: String,
     pub expires_at: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Clone)]
 pub struct OidcConfigRecord {
     pub issuer_url: String,
     pub client_id: String,
@@ -644,18 +618,15 @@ pub struct OidcConfigRecord {
     pub configured_at: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Clone)]
 pub struct OidcSecretRecord {
     pub encrypted_client_secret: String,
     pub stored_at: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[derive(Debug, Clone)]
 pub struct OwnerRecord {
     pub email: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub oidc_subject: Option<String>,
     pub created_at: i64,
 }
@@ -866,13 +837,6 @@ pub enum UserRole {
     QaViewer,
 }
 
-impl_string_enum!(UserRole, err = "user role", {
-    Owner => "owner",
-    Admin => "admin",
-    Developer => "developer",
-    QaViewer => "qa_viewer",
-});
-
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(rename_all = "snake_case")]
@@ -881,12 +845,6 @@ pub enum UserStatus {
     Disabled,
     Invited,
 }
-
-impl_string_enum!(UserStatus, display, {
-    Active => "active",
-    Disabled => "disabled",
-    Invited => "invited",
-});
 
 /// Whether an account is a person or a service account. Service accounts
 /// cannot sign in; they own API tokens for CI jobs and agents.
@@ -1061,12 +1019,6 @@ pub enum IntegrationStatus {
     Inactive,
     Error,
 }
-
-impl_string_enum!(IntegrationStatus, err = "integration status", {
-    Active => "active",
-    Inactive => "inactive",
-    Error => "error",
-});
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
@@ -1449,13 +1401,6 @@ pub enum TriggerType {
     Webhook,
     Schedule,
 }
-
-impl_string_enum!(TriggerType, err = "trigger type", {
-    Manual => "manual",
-    Api => "api",
-    Webhook => "webhook",
-    Schedule => "schedule",
-});
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
@@ -6611,14 +6556,6 @@ impl_redacted_debug!(IosApiCredentialInput { key_id, issuer_id, redacted private
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
-pub struct IosBundleProfileMappingInput {
-    pub bundle_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub profile_filename: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct UpdatePipelineIosSigningRequest {
     #[serde(default)]
     pub enabled: bool,
@@ -7108,15 +7045,6 @@ impl_string_enum!(AppStoreDestination, as_str, {
     Testflight => "testflight",
     AppStore => "app_store",
 });
-
-impl AppStoreDestination {
-    pub fn from_stored(raw: &str) -> Self {
-        match raw {
-            "app_store" => Self::AppStore,
-            _ => Self::Testflight,
-        }
-    }
-}
 
 /// Release notes for one App Store Connect locale, such as `en-US`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

@@ -12,11 +12,11 @@ use oore_contract::{RuntimeUpdatePhase, RuntimeUpdateStatus};
 
 use crate::install_lock::InstallLock;
 use crate::install_manifest::{InstallComponent, InstallManifest, InstallProfile, InstallService};
-use crate::install_path_exists as path_exists;
 use crate::managed_services::{
     legacy_v0141_service_is_owned, legacy_v0141_updater_is_owned, remove_legacy_v0141_updater,
     remove_service, service_is_owned,
 };
+use crate::sys_util::path_exists;
 
 const PATH_BLOCK_START: &str = "# >>> oore PATH >>>";
 const PATH_BLOCK_END: &str = "# <<< oore PATH <<<";
@@ -206,7 +206,7 @@ pub(crate) fn handle(args: UninstallArgs, terminal: Terminal) -> anyhow::Result<
                         legacy.updater,
                     )
                 } else {
-                    let bootstrap = preflight_bootstrap_only(&install_root)?;
+                    let bootstrap = preflight_bootstrap_files(&install_root)?;
                     (
                         InstallationKind::BootstrapOnly,
                         Vec::new(),
@@ -797,7 +797,6 @@ fn preflight_component_targets(
     let mut targets = Vec::new();
     for relative in paths {
         let relative = PathBuf::from(relative);
-        validate_relative_path(&relative)?;
         validate_existing_ancestors(root, &relative)?;
         let path = root.join(&relative);
         let metadata = match fs::symlink_metadata(&path) {
@@ -828,7 +827,6 @@ fn preflight_component_targets(
     }
     if runner {
         let relative = PathBuf::from("run/runner-service-ack.json");
-        validate_relative_path(&relative)?;
         validate_existing_ancestors(root, &relative)?;
         let path = root.join(&relative);
         match fs::symlink_metadata(&path) {
@@ -853,10 +851,6 @@ fn preflight_component_targets(
         }
     }
     Ok(targets)
-}
-
-fn preflight_bootstrap_only(root: &Path) -> anyhow::Result<BootstrapInstall> {
-    preflight_bootstrap_files(root)
 }
 
 fn preflight_bootstrap_files(root: &Path) -> anyhow::Result<BootstrapInstall> {
@@ -1259,7 +1253,6 @@ fn verify_legacy_web_payload(root: &Path, compare_control_plane: bool) -> anyhow
 }
 
 fn preflight_owned_target(root: &Path, relative: &Path) -> anyhow::Result<OwnedTarget> {
-    validate_relative_path(relative)?;
     validate_existing_ancestors(root, relative)?;
     let path = root.join(relative);
     let metadata = match fs::symlink_metadata(&path) {
@@ -1884,18 +1877,6 @@ fn revalidate_target(root: &Path, target: &OwnedTarget) -> anyhow::Result<bool> 
         validate_owned_regular_metadata(&path, &metadata, "installed component")?;
     }
     Ok(true)
-}
-
-fn validate_relative_path(path: &Path) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        !path.is_empty()
-            && path
-                .components()
-                .all(|component| matches!(component, Component::Normal(_))),
-        "invalid installed component path {}",
-        path.display()
-    );
-    Ok(())
 }
 
 fn validate_existing_ancestors(root: &Path, relative: &Path) -> anyhow::Result<()> {

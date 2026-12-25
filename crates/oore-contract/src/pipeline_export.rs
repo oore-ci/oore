@@ -72,17 +72,6 @@ struct Target {
 /// Export form settings. Errors say why the settings cannot become a file.
 pub fn export_form_settings(settings: FormSettings<'_>) -> Result<FormExport, String> {
     let config = settings.execution;
-    if config.platforms.is_empty() {
-        return Err("choose at least one platform to export".to_string());
-    }
-    for (index, platform) in config.platforms.iter().enumerate() {
-        if config.platforms[..index].contains(platform) {
-            return Err(format!(
-                "platforms lists {} more than once",
-                platform_key(platform)
-            ));
-        }
-    }
 
     let mut warnings = Vec::new();
     let mut notes = Vec::new();

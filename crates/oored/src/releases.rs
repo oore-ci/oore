@@ -170,31 +170,6 @@ impl std::fmt::Display for PromotionRefused {
 
 impl std::error::Error for PromotionRefused {}
 
-/// Records changes without calling a store. Used until a store client is configured.
-pub struct NoopReleaseStoreClient;
-
-impl ReleaseStoreClient for NoopReleaseStoreClient {
-    fn apply<'a>(&'a self, _: &'a Release, _: StoreChange) -> BoxFuture<'a, anyhow::Result<()>> {
-        Box::pin(async { Ok(()) })
-    }
-
-    fn act<'a>(&'a self, _: &'a Release, _: StoreAction) -> BoxFuture<'a, anyhow::Result<()>> {
-        Box::pin(async { Ok(()) })
-    }
-
-    fn crash_rate<'a>(&'a self, _: &'a Release) -> BoxFuture<'a, anyhow::Result<Option<f64>>> {
-        Box::pin(async { Ok(None) })
-    }
-
-    fn promote<'a>(
-        &'a self,
-        _: &'a Release,
-        _: PromotionTarget<'a>,
-    ) -> BoxFuture<'a, anyhow::Result<Promoted>> {
-        Box::pin(async { Ok(Promoted::default()) })
-    }
-}
-
 /// What release operations need from the daemon.
 #[derive(Clone, Copy)]
 pub struct ReleaseDeps<'a> {
@@ -621,8 +596,8 @@ pub(crate) fn row_to_release(row: &SqliteRow) -> Result<Release, ReleaseError> {
     let origin: ReleaseOrigin = row.get::<String, _>("origin").parse().map_err(parse_err)?;
     let track: String = row.get("track");
     let package_name: Option<String> = row.get("package_name");
-    let asc_app_id: Option<String> = row.opt("asc_app_id");
-    let beta_usage: Option<String> = row.opt("beta_usage_json");
+    let asc_app_id: Option<String> = row.get("asc_app_id");
+    let beta_usage: Option<String> = row.get("beta_usage_json");
     let mut release = Release {
         id: row.get("id"),
         project_id: row.get("project_id"),
@@ -658,12 +633,11 @@ pub(crate) fn row_to_release(row: &SqliteRow) -> Result<Release, ReleaseError> {
         environment_id: row.get("environment_id"),
         environment_name: row.get("environment_name"),
         promoted_from_release_id: row.get("promoted_from_release_id"),
-        // Only queries that join the App Store link select these.
-        store_error: row.opt("store_error"),
-        store_error_since: row.opt("store_error_since"),
-        store_status: row.opt("store_status"),
-        state_reason: row.opt("state_reason"),
-        typical_review_seconds: row.opt("typical_review_seconds"),
+        store_error: row.get("store_error"),
+        store_error_since: row.get("store_error_since"),
+        store_status: row.get("store_status"),
+        state_reason: row.get("state_reason"),
+        typical_review_seconds: row.get("typical_review_seconds"),
         testflight_usage: beta_usage.and_then(|raw| serde_json::from_str(&raw).ok()),
         auto_rollout: row.flag("auto_rollout"),
         created_at: row.get("created_at"),
@@ -1947,7 +1921,6 @@ pub async fn release_action(
                 },
                 ReleaseAction::Halt => ReleaseChange::new(ReleaseState::Halted, "release_halted"),
                 ReleaseAction::Complete => ReleaseChange {
-                    to_fraction: Some(1.0),
                     expect: seen,
                     ..ReleaseChange::new(ReleaseState::Complete, "release_completed")
                 },
@@ -1970,7 +1943,6 @@ pub async fn release_action(
                     deps,
                     &release_id,
                     ReleaseChange {
-                        to_fraction: Some(1.0),
                         expect: Some((release.state, release.rollout_fraction)),
                         from_store: true,
                         ..ReleaseChange::new(

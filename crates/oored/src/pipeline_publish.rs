@@ -696,13 +696,12 @@ pub async fn get_job_publish_plan(
         .await;
     }
 
-    let (project_id, snapshot): (Option<String>, Option<String>) =
+    let (project_id, snapshot): (String, Option<String>) =
         sqlx::query_as("SELECT project_id, config_snapshot FROM builds WHERE id = ?1")
             .bind(&job_id)
-            .fetch_optional(&state.db)
+            .fetch_one(&state.db)
             .await
-            .map_err(|e| store_error("Failed to load publish settings", e))?
-            .unwrap_or_default();
+            .map_err(|e| store_error("Failed to load publish settings", e))?;
     let rehearsal = snapshot
         .and_then(|snapshot| serde_json::from_str::<serde_json::Value>(&snapshot).ok())
         .is_some_and(|snapshot| crate::builds::snapshot_rehearsal(&snapshot));
@@ -722,13 +721,10 @@ pub async fn get_job_publish_plan(
             }),
         }));
     }
-    let frozen = match project_id {
-        Some(project_id) => crate::release_freezes::active_freeze(&state.db, &project_id)
-            .await
-            .map_err(|e| store_error("Failed to load release freezes", e))?
-            .map(|freeze| freeze.reason),
-        None => None,
-    };
+    let frozen = crate::release_freezes::active_freeze(&state.db, &project_id)
+        .await
+        .map_err(|e| store_error("Failed to load release freezes", e))?
+        .map(|freeze| freeze.reason);
     let held = disabled || frozen.is_some();
     Ok(Json(RunnerPublishPlan {
         changelog,

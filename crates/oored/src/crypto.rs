@@ -103,15 +103,6 @@ pub fn load_or_generate_key(path: &Path, allow_generate: bool) -> anyhow::Result
 }
 
 fn write_key_file(path: &Path, key: &[u8]) -> anyhow::Result<()> {
-    if key.len() != KEY_LEN {
-        bail!(
-            "encryption key at {} has invalid length: expected {} bytes, got {}",
-            path.display(),
-            KEY_LEN,
-            key.len()
-        );
-    }
-
     // Ensure parent directory exists
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)

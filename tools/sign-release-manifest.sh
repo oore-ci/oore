@@ -24,12 +24,10 @@ signer_identity='release@oore.build'
 temporary="$(mktemp -d "${TMPDIR:-/tmp}/oore-release-sign.XXXXXX")"
 trap 'rm -rf "$temporary"' EXIT
 
-for command_name in ssh-keygen awk chmod rm mktemp; do
-  command -v "$command_name" >/dev/null 2>&1 || {
-    echo "$command_name is required to sign an Oore release manifest." >&2
-    exit 1
-  }
-done
+command -v ssh-keygen >/dev/null 2>&1 || {
+  echo "ssh-keygen is required to sign an Oore release manifest." >&2
+  exit 1
+}
 
 [[ -f "$private_key" && ! -L "$private_key" ]] || {
   echo "The release signing key must be a regular file." >&2

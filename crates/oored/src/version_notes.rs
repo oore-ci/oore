@@ -171,11 +171,7 @@ async fn upsert(
         .map(|source| format!("'{}'", source_str(*source)))
         .collect::<Vec<_>>()
         .join(", ");
-    let condition = if replaceable.is_empty() {
-        "0".to_string()
-    } else {
-        format!("version_release_notes.source IN ({replaceable})")
-    };
+    let condition = format!("version_release_notes.source IN ({replaceable})");
     let locales = serde_json::to_string(notes.locales).unwrap_or_else(|_| "[]".into());
     // `condition` is built from the fixed source names above, never input.
     let result = sqlx::query(sqlx::AssertSqlSafe(format!(

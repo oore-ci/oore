@@ -170,14 +170,8 @@ pub(super) async fn handle(args: SetupArgs, terminal: Terminal) -> anyhow::Resul
         manifest == initial_manifest,
         "the installation changed while the setup plan was reviewed; run `oore setup` again"
     );
-    options.apply_manifest_defaults(&manifest);
-    validate_profile_interface(manifest.profile, options.interface)?;
-    validate_access_interface(options.access, options.interface)?;
-    options.validate(manifest.profile)?;
-    prepare_profile_backend(manifest.profile, &mut options, terminal)?;
     preflight_profile_backend(manifest.profile, &options).await?;
     authorize_service_changes(manifest.profile, terminal).await?;
-    options.validate(manifest.profile)?;
     revalidate_local_access(manifest.profile, &options).await?;
     publish_configuring(&mut manifest, &manifest_path, &options)?;
 
@@ -202,16 +196,11 @@ pub(super) async fn handle(args: SetupArgs, terminal: Terminal) -> anyhow::Resul
         terminal.outro("Setup is paused. Run `oore setup` to continue.")?;
         return Ok(());
     };
-    manifest.lifecycle.backend_url = Some(backend_url);
+    manifest.lifecycle.backend_url = Some(backend_url.clone());
     manifest.write_atomic(&manifest_path)?;
 
     verify_profile_services(&install_root, manifest.profile).await?;
-    let backend_url = manifest
-        .lifecycle
-        .backend_url
-        .as_deref()
-        .context("setup verification did not produce a control-plane URL")?;
-    super::save_cli_daemon_url(backend_url)?;
+    super::save_cli_daemon_url(&backend_url)?;
     manifest.mark_ready()?;
     manifest.write_atomic(&manifest_path)?;
     print_ready(&manifest, &manifest_path, options.json, terminal).await
@@ -304,7 +293,6 @@ impl JourneyOptions {
             json: args.json,
         };
         options.apply_manifest_defaults(manifest);
-        options.validate(manifest.profile)?;
         Ok(options)
     }
 
@@ -618,11 +606,6 @@ async fn setup_control_plane(
     terminal: Terminal,
 ) -> anyhow::Result<Option<String>> {
     let daemon_url = ensure_daemon(install_root, options, terminal).await?;
-    if options.interface == SetupInterface::Browser {
-        anyhow::bail!(
-            "browser setup needs the Complete profile's local web service; rerun with `--interface terminal`"
-        );
-    }
     if !complete_access_in_terminal(
         install_root,
         InstallProfile::ControlPlane,
@@ -649,7 +632,6 @@ async fn setup_runner(
         .backend_url
         .clone()
         .context("runner setup is missing its control-plane URL")?;
-    require_ready_backend(&backend_url).await?;
 
     let needs_registration = match existing.as_ref() {
         Some(config) if same_http_endpoint(&config.daemon_url, &backend_url)? => {
@@ -789,14 +771,8 @@ async fn setup_web_node_inner(
     backend_url: &str,
     backend_status: &SetupStatus,
 ) -> anyhow::Result<()> {
-    let pairing_state = preflight_private_pair(
-        install_root,
-        WEB_PROOF_FILE,
-        WEB_IDENTITY_HEADER_FILE,
-        backend_url,
-    )?;
-    let uses_trusted_proxy = backend_status.runtime_mode == RuntimeMode::Remote
-        && backend_status.remote_auth_mode == RemoteAuthMode::TrustedProxy;
+    let pairing_state = preflight_private_pair(install_root, backend_url)?;
+    let uses_trusted_proxy = backend_status.remote_auth_mode == RemoteAuthMode::TrustedProxy;
     let pairing_code = if uses_trusted_proxy && pairing_state != WebPairingState::Bound {
         Some(
             required_secret(
@@ -989,12 +965,7 @@ async fn configure_complete_web_credentials(
     terminal: Terminal,
 ) -> anyhow::Result<bool> {
     let status = verify_daemon_instance(daemon_url).await?;
-    let pairing_state = preflight_private_pair(
-        install_root,
-        WEB_PROOF_FILE,
-        WEB_IDENTITY_HEADER_FILE,
-        daemon_url,
-    )?;
+    let pairing_state = preflight_private_pair(install_root, daemon_url)?;
     if status.runtime_mode != RuntimeMode::Remote
         || status.remote_auth_mode != RemoteAuthMode::TrustedProxy
     {
@@ -1553,10 +1524,7 @@ fn publish_configuring(
             }
         }
         InstallProfile::Runner | InstallProfile::WebNode | InstallProfile::CliOnly => {
-            manifest.lifecycle.backend_url = options
-                .backend_url
-                .clone()
-                .or_else(|| options.daemon_url.clone());
+            manifest.lifecycle.backend_url = options.backend_url.clone();
             if manifest.profile == InstallProfile::WebNode {
                 manifest.lifecycle.web_listen = Some(options.web_listen.clone());
                 manifest.lifecycle.browser_transport_protected =
@@ -1961,13 +1929,12 @@ fn read_existing_private_value(path: &Path) -> anyhow::Result<Option<Vec<u8>>> {
 
 fn preflight_private_pair(
     install_root: &Path,
-    first_name: &str,
-    second_name: &str,
     backend_url: &str,
 ) -> anyhow::Result<WebPairingState> {
     let secrets = prepare_secrets_directory(install_root)?;
-    let first_exists = read_existing_private_value(&secrets.join(first_name))?.is_some();
-    let second_exists = read_existing_private_value(&secrets.join(second_name))?.is_some();
+    let first_exists = read_existing_private_value(&secrets.join(WEB_PROOF_FILE))?.is_some();
+    let second_exists =
+        read_existing_private_value(&secrets.join(WEB_IDENTITY_HEADER_FILE))?.is_some();
     let binding = read_existing_private_value(&secrets.join(WEB_BACKEND_URL_FILE))?;
     anyhow::ensure!(
         first_exists == second_exists,

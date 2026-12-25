@@ -44,11 +44,6 @@ async fn client_server(mut doc: Value) -> String {
 }
 
 async fn enable(pool: &SqlitePool, on: bool) {
-    let _ = sqlx::query(
-        "ALTER TABLE instance_preferences ADD COLUMN mcp_enabled INTEGER NOT NULL DEFAULT 0",
-    )
-    .execute(pool)
-    .await;
     sqlx::query(
         "INSERT INTO instance_preferences (id, created_at, updated_at, mcp_enabled) VALUES (1, 0, 0, ?1) \
          ON CONFLICT(id) DO UPDATE SET mcp_enabled = ?1",

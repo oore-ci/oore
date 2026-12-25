@@ -70,7 +70,6 @@ pub(crate) fn classify_refusal(message: &str) -> (&'static str, &'static str) {
 pub(crate) async fn remember_refusal(
     pool: &SqlitePool,
     project_id: &str,
-    store: &str,
     app_identifier: &str,
     message: &str,
     console_url: Option<&str>,
@@ -81,14 +80,13 @@ pub(crate) async fn remember_refusal(
     sqlx::query(
         "INSERT INTO store_readiness_memory
             (project_id, store, app_identifier, code, title, detail, console_url, recorded_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         VALUES (?1, 'app_store', ?2, ?3, ?4, ?5, ?6, ?7)
          ON CONFLICT (project_id, store, app_identifier, code) DO UPDATE SET
             title = excluded.title, detail = excluded.detail,
             console_url = COALESCE(excluded.console_url, store_readiness_memory.console_url),
             recorded_at = excluded.recorded_at",
     )
     .bind(project_id)
-    .bind(store)
     .bind(app_identifier)
     .bind(code)
     .bind(title)
@@ -104,15 +102,13 @@ pub(crate) async fn remember_refusal(
 pub(crate) async fn forget_refusals(
     pool: &SqlitePool,
     project_id: &str,
-    store: &str,
     app_identifier: &str,
 ) -> sqlx::Result<()> {
     sqlx::query(
         "DELETE FROM store_readiness_memory
-         WHERE project_id = ?1 AND store = ?2 AND app_identifier = ?3",
+         WHERE project_id = ?1 AND store = 'app_store' AND app_identifier = ?2",
     )
     .bind(project_id)
-    .bind(store)
     .bind(app_identifier)
     .execute(pool)
     .await?;
@@ -151,7 +147,6 @@ pub(crate) async fn resolve_preflight(
 
 #[derive(sqlx::FromRow)]
 struct MemoryRow {
-    store: String,
     code: String,
     title: String,
     detail: Option<String>,
@@ -160,7 +155,7 @@ struct MemoryRow {
 
 async fn remembered(pool: &SqlitePool, pipeline_id: &str) -> sqlx::Result<Vec<StoreReadinessItem>> {
     let rows: Vec<MemoryRow> = sqlx::query_as(
-        "SELECT m.store, m.code, m.title, m.detail, m.console_url
+        "SELECT m.code, m.title, m.detail, m.console_url
          FROM store_readiness_memory m
          JOIN pipelines p ON p.project_id = m.project_id
          WHERE p.id = ?1
@@ -177,11 +172,7 @@ async fn remembered(pool: &SqlitePool, pipeline_id: &str) -> sqlx::Result<Vec<St
     Ok(rows
         .into_iter()
         .map(|row| StoreReadinessItem {
-            store: if row.store == "app_store" {
-                ReleaseStore::AppStore
-            } else {
-                ReleaseStore::GooglePlay
-            },
+            store: ReleaseStore::AppStore,
             code: row.code,
             level: ReadinessLevel::Block,
             title: row.title,
@@ -389,11 +380,7 @@ pub(crate) async fn promotion_readiness_items(
     version: &str,
     submit_for_review: bool,
 ) -> sqlx::Result<Vec<StoreReadinessItem>> {
-    let mut items: Vec<StoreReadinessItem> = remembered(&state.db, pipeline_id)
-        .await?
-        .into_iter()
-        .filter(|item| item.store == ReleaseStore::AppStore)
-        .collect();
+    let mut items = remembered(&state.db, pipeline_id).await?;
     let cancel_previous_submission = app_store_publish::load_config(&state.db, pipeline_id)
         .await
         .ok()

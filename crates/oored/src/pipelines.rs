@@ -595,28 +595,17 @@ fn row_to_pipeline(row: &sqlx::sqlite::SqliteRow) -> Pipeline {
     let concurrency_str: String = row.get("concurrency");
     let concurrency: ConcurrencyPolicy = serde_json::from_str(&concurrency_str).unwrap_or_default();
 
-    let execution_config_str: String = row
-        .try_get("execution_config")
-        .unwrap_or_else(|_| "{}".to_string());
+    let execution_config_str: String = row.get("execution_config");
     let execution_config: PipelineExecutionConfig =
         serde_json::from_str(&execution_config_str).unwrap_or_default();
 
     let enabled_int: i32 = row.get("enabled");
-    let timeout_minutes = row
-        .try_get::<i64, _>("timeout_minutes")
-        .ok()
-        .and_then(|minutes| u32::try_from(minutes).ok())
+    let timeout_minutes = u32::try_from(row.get::<i64, _>("timeout_minutes"))
         .unwrap_or(DEFAULT_BUILD_TIMEOUT_MINUTES);
-    let approval: ApprovalPolicy = row
-        .try_get::<String, _>("approval_policy")
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default();
-    let size_budget: SizeBudget = row
-        .try_get::<String, _>("size_budget")
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default();
+    let approval: ApprovalPolicy =
+        serde_json::from_str(&row.get::<String, _>("approval_policy")).unwrap_or_default();
+    let size_budget: SizeBudget =
+        serde_json::from_str(&row.get::<String, _>("size_budget")).unwrap_or_default();
 
     Pipeline {
         id: row.get("id"),

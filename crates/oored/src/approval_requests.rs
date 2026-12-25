@@ -840,15 +840,7 @@ pub async fn approve_approval_request(
             "error": "The token that asked was revoked or expired, so the call did not run",
             "code": "approval_token_invalid",
         });
-        finish(
-            &state,
-            &id,
-            "failed",
-            409,
-            Some("application/json"),
-            body.to_string().as_bytes(),
-        )
-        .await?;
+        finish(&state, &id, "failed", 409, body.to_string().as_bytes()).await?;
         return Err(conflict(
             "approval_token_invalid",
             "The token that asked was revoked or expired, so the call did not run",
@@ -866,19 +858,11 @@ pub async fn approve_approval_request(
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect();
     let result = replay(&state, &row, session, &auth.0, connect_info, forwarded).await;
-    let (status, content_type, body) = match result {
+    let (status, body) = match result {
         Ok(answer) => answer,
         Err(message) => {
             let body = serde_json::json!({"error": message, "code": "internal_error"});
-            finish(
-                &state,
-                &id,
-                "failed",
-                500,
-                Some("application/json"),
-                body.to_string().as_bytes(),
-            )
-            .await?;
+            finish(&state, &id, "failed", 500, body.to_string().as_bytes()).await?;
             let row = load_row(pool, &id)
                 .await
                 .map_err(store_error("Failed to load the approval request"))?
@@ -886,15 +870,7 @@ pub async fn approve_approval_request(
             return Ok(Json(to_view(&state, &row, Some(&auth.0)).await));
         }
     };
-    finish(
-        &state,
-        &id,
-        "approved",
-        status,
-        content_type.as_deref(),
-        &body,
-    )
-    .await?;
+    finish(&state, &id, "approved", status, &body).await?;
     info!(approval_request_id = %id, status, "approved call ran");
 
     let row = load_row(pool, &id)
@@ -913,7 +889,7 @@ async fn replay(
     person: &SessionInfo,
     connect_info: Option<ConnectInfo<SocketAddr>>,
     forwarded: Vec<(header::HeaderName, HeaderValue)>,
-) -> Result<(u16, Option<String>, Vec<u8>), String> {
+) -> Result<(u16, Vec<u8>), String> {
     let router = state
         .api_router
         .get()
@@ -964,12 +940,11 @@ async fn replay(
         Err(never) => match never {},
     };
     let status = response.status().as_u16();
-    let content_type = header_string(response.headers(), header::CONTENT_TYPE.as_str());
     let body = to_bytes(response.into_body(), MAX_RESULT_BYTES)
         .await
         .map(|bytes| bytes.to_vec())
         .unwrap_or_default();
-    Ok((status, content_type, body))
+    Ok((status, body))
 }
 
 async fn finish(
@@ -977,7 +952,6 @@ async fn finish(
     id: &str,
     status: &str,
     result_status: u16,
-    content_type: Option<&str>,
     body: &[u8],
 ) -> Result<(), ApiFailure> {
     let sealed = if body.is_empty() {
@@ -990,12 +964,11 @@ async fn finish(
             .ok()
     };
     sqlx::query(
-        "UPDATE approval_requests SET status = ?1, result_status = ?2, result_content_type = ?3, \
-         result_body = ?4 WHERE id = ?5",
+        "UPDATE approval_requests SET status = ?1, result_status = ?2, \
+         result_body = ?3 WHERE id = ?4",
     )
     .bind(status)
     .bind(i64::from(result_status))
-    .bind(content_type)
     .bind(sealed)
     .bind(id)
     .execute(&state.db)

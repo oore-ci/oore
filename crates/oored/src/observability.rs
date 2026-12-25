@@ -110,13 +110,9 @@ pub fn shutdown_tracing(provider: Option<opentelemetry_sdk::trace::SdkTracerProv
 /// Install the `metrics` recorder backed by Prometheus and return the
 /// handle used to render the text exposition format.
 pub fn init_metrics() -> PrometheusHandle {
-    metrics_builder()
+    PrometheusBuilder::new()
         .install_recorder()
         .expect("failed to install Prometheus metrics recorder")
-}
-
-pub(crate) fn metrics_builder() -> PrometheusBuilder {
-    PrometheusBuilder::new()
 }
 
 /// Axum handler for `GET /metrics`.

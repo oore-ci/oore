@@ -522,11 +522,7 @@ pub async fn start_update(
         Err(error) => Some(error.to_string()),
     };
     if let Some(failure) = failure {
-        let diagnostic = if failure.is_empty() {
-            "Could not queue the backend update".to_string()
-        } else {
-            failure.chars().take(2_000).collect()
-        };
+        let diagnostic: String = failure.chars().take(2_000).collect();
         let mut status = state.runtime_update.write().await;
         status.phase = RuntimeUpdatePhase::Failed;
         status.error = Some(diagnostic.clone());

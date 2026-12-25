@@ -58,9 +58,7 @@ pub const DEFAULT_ABILITIES: [Ability; 2] = [Ability::Read, Ability::Build];
 /// What a new token is limited to, beyond its role.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TokenLimits {
-    /// `None` stores no list, so the role implies the abilities, as for
-    /// tokens made before abilities existed.
-    pub abilities: Option<Vec<Ability>>,
+    pub abilities: Vec<Ability>,
     /// Empty means every app the creator reaches.
     pub project_ids: Vec<String>,
     /// Abilities whose calls wait for a person to approve them.
@@ -98,10 +96,7 @@ where
     let hashed = hash_token(&token);
     let prefix = api_token_display_prefix(&token);
     let now = now_unix();
-    let abilities = limits
-        .abilities
-        .as_ref()
-        .map(|abilities| encode_list(abilities.iter().map(|a| a.as_str())));
+    let abilities = encode_list(limits.abilities.iter().map(|a| a.as_str()));
     let project_ids = (!limits.project_ids.is_empty())
         .then(|| encode_list(limits.project_ids.iter().map(String::as_str)));
     let approval_abilities = (!limits.approval_abilities.is_empty())
@@ -165,14 +160,6 @@ pub(crate) fn decode_approval_abilities(raw: Option<&str>, held: &[Ability]) -> 
 /// Abilities a token holds: the stored list, or what its role implies.
 pub(crate) fn token_abilities(stored: Option<&str>, role: &str) -> Vec<Ability> {
     decode_abilities(stored).unwrap_or_else(|| Ability::implied_by_role(role))
-}
-
-pub async fn validate_api_token(
-    pool: &SqlitePool,
-    token: &str,
-) -> Result<Option<SessionInfo>, sqlx::Error> {
-    let hashed = hash_token(token);
-    validate_api_token_hash(pool, &hashed).await
 }
 
 pub(crate) async fn validate_api_token_hash(
@@ -503,10 +490,7 @@ pub async fn create_api_token_handler(
     {
         error!(error = %e, "failed to record who made a service account token");
     }
-    let abilities = limits
-        .abilities
-        .clone()
-        .unwrap_or_else(|| Ability::implied_by_role(&req.role));
+    let abilities = limits.abilities;
 
     // Audit log
     let mut details = format!(
@@ -581,7 +565,7 @@ pub(crate) async fn resolve_token_limits(
 ) -> Result<TokenLimits, (StatusCode, Json<oore_contract::ApiError>)> {
     let caller = creator.token.as_deref();
 
-    let mut abilities: Option<Vec<Ability>> = match abilities {
+    let abilities: Vec<Ability> = match abilities {
         Some(list) => {
             if list.is_empty() {
                 return Err(bad_request(
@@ -594,20 +578,18 @@ pub(crate) async fn resolve_token_limits(
             list.push(Ability::Read);
             list.sort();
             list.dedup();
-            Some(list)
+            list
         }
         // New tokens default to reading and building. Anything more must be
         // chosen.
-        None => Some(
-            DEFAULT_ABILITIES
-                .iter()
-                .copied()
-                .filter(|a| caller.is_none_or(|grant| grant.has_ability(*a)))
-                .collect(),
-        ),
+        None => DEFAULT_ABILITIES
+            .iter()
+            .copied()
+            .filter(|a| caller.is_none_or(|grant| grant.has_ability(*a)))
+            .collect(),
     };
-    if let (Some(list), Some(grant)) = (abilities.as_mut(), caller)
-        && let Some(extra) = list.iter().find(|a| !grant.has_ability(**a))
+    if let Some(grant) = caller
+        && let Some(extra) = abilities.iter().find(|a| !grant.has_ability(**a))
     {
         return Err(forbidden(
             "ability_escalation",
@@ -668,7 +650,6 @@ pub(crate) async fn resolve_token_limits(
 
     // "Ask a person first": only abilities the token holds, never `read`.
     // A token made by a gated token keeps the caller's gates.
-    let held = abilities.clone().unwrap_or_default();
     let mut gates: Vec<Ability> = approval_abilities.unwrap_or_default().to_vec();
     if let Some(bad) = gates.iter().find(|a| !GATEABLE_ABILITIES.contains(a)) {
         return Err(bad_request(
@@ -679,7 +660,7 @@ pub(crate) async fn resolve_token_limits(
             ),
         ));
     }
-    if let Some(missing) = gates.iter().find(|a| !held.contains(a)) {
+    if let Some(missing) = gates.iter().find(|a| !abilities.contains(a)) {
         return Err(bad_request(
             "invalid_approval_abilities",
             format!(
@@ -694,7 +675,7 @@ pub(crate) async fn resolve_token_limits(
                 .approval_abilities
                 .iter()
                 .copied()
-                .filter(|a| held.contains(a)),
+                .filter(|a| abilities.contains(a)),
         );
     }
     gates.sort();
@@ -754,7 +735,7 @@ pub(crate) async fn validate_delegated_token_grant(
     }
     let limits =
         resolve_token_limits(pool, creator, abilities, project_ids, approval_abilities).await?;
-    let abilities = limits.abilities.clone().unwrap_or_default();
+    let abilities = limits.abilities.clone();
     let expires_at = expires_at.unwrap_or(now + crate::token::DEFAULT_API_TOKEN_TTL_SECS);
     if expires_at <= now || expires_at > now + MAX_DELEGATED_TOKEN_TTL_SECS {
         return Err(bad_request(
@@ -1139,10 +1120,11 @@ mod tests {
                     abilities_chosen: true,
                     mcp_only: false,
                 };
-                let allowed = crate::session::scope_request_grant(Some(Arc::new(grant)), async {
-                    check_project_permission(&EffectiveProjectRole::InstanceAdmin, permission)
-                })
-                .await;
+                let allowed =
+                    crate::session::scope_request(Some(Arc::new(grant)), Arc::default(), async {
+                        check_project_permission(&EffectiveProjectRole::InstanceAdmin, permission)
+                    })
+                    .await;
                 assert_eq!(allowed, held == needed, "{permission:?} with {held:?}");
             }
             // Outside a token, the role alone decides.

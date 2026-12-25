@@ -247,18 +247,6 @@ pub fn trusted_proxy_subject_for_email(email: &str) -> String {
     format!("trusted-proxy::{}", email.trim().to_lowercase())
 }
 
-/// Returns whether a pipeline row with `pipeline_id` exists.
-pub async fn pipeline_exists(
-    pool: &sqlx::SqlitePool,
-    pipeline_id: &str,
-) -> Result<bool, sqlx::Error> {
-    let exists: Option<String> = sqlx::query_scalar("SELECT id FROM pipelines WHERE id = ?1")
-        .bind(pipeline_id)
-        .fetch_optional(pool)
-        .await?;
-    Ok(exists.is_some())
-}
-
 /// Whether a write failed on a UNIQUE constraint, as when a concurrent request
 /// inserted the same name between a check and the insert.
 pub fn is_unique_violation(error: &sqlx::Error) -> bool {

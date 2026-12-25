@@ -532,7 +532,7 @@ fn kickstart_daemon() -> anyhow::Result<()> {
         command
     };
     command.args(["kickstart", "-k", DAEMON_SERVICE]);
-    let status = crate::run_command_with_timeout(
+    let status = crate::sys_util::command_status_timeout(
         &mut command,
         "launchd kickstart",
         Duration::from_secs(15),

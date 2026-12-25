@@ -174,7 +174,6 @@ pub struct ManagementSocket {
     pool: SqlitePool,
     capabilities: RecoveryCapabilityStore,
     expected_uid: u32,
-    expected_gid: u32,
 }
 
 impl ManagementSocket {
@@ -185,23 +184,11 @@ impl ManagementSocket {
     ) -> anyhow::Result<Self> {
         // SAFETY: geteuid has no preconditions and does not dereference memory.
         let expected_uid = unsafe { libc::geteuid() };
-        // SAFETY: getegid has no preconditions and does not dereference memory.
-        let expected_gid = unsafe { libc::getegid() };
-        Self::bind_for_identity(path, pool, capabilities, expected_uid, expected_gid).await
-    }
-
-    async fn bind_for_identity(
-        path: PathBuf,
-        pool: SqlitePool,
-        capabilities: RecoveryCapabilityStore,
-        expected_uid: u32,
-        expected_gid: u32,
-    ) -> anyhow::Result<Self> {
         let parent = path
             .parent()
             .context("management socket path has no parent directory")?;
-        prepare_private_directory_for_identity(parent, expected_uid, expected_gid)?;
-        remove_owned_stale_socket(&path, expected_uid, expected_gid).await?;
+        prepare_private_directory_for_identity(parent, expected_uid)?;
+        remove_owned_stale_socket(&path, expected_uid).await?;
 
         let listener = UnixListener::bind(&path)
             .with_context(|| format!("failed to bind management socket {}", path.display()))?;
@@ -211,7 +198,7 @@ impl ManagementSocket {
                 path.display()
             )
         })?;
-        validate_socket(&path, expected_uid, expected_gid)?;
+        validate_socket(&path, expected_uid)?;
 
         Ok(Self {
             listener,
@@ -219,7 +206,6 @@ impl ManagementSocket {
             pool,
             capabilities,
             expected_uid,
-            expected_gid,
         })
     }
 
@@ -231,17 +217,15 @@ impl ManagementSocket {
         let pool = self.pool.clone();
         let capabilities = self.capabilities.clone();
         let expected_uid = self.expected_uid;
-        let expected_gid = self.expected_gid;
         accept_connections(
             || self.listener.accept(),
-            || validate_socket(&self.path, expected_uid, expected_gid),
+            || validate_socket(&self.path, expected_uid),
             |stream| {
                 let pool = pool.clone();
                 let capabilities = capabilities.clone();
                 tokio::spawn(async move {
                     if let Err(error) =
-                        handle_connection(stream, pool, capabilities, expected_uid, expected_gid)
-                            .await
+                        handle_connection(stream, pool, capabilities, expected_uid).await
                     {
                         warn!(%error, "local recovery management request failed");
                     }
@@ -298,17 +282,13 @@ where
 
 impl Drop for ManagementSocket {
     fn drop(&mut self) {
-        if validate_socket(&self.path, self.expected_uid, self.expected_gid).is_ok() {
+        if validate_socket(&self.path, self.expected_uid).is_ok() {
             let _ = fs::remove_file(&self.path);
         }
     }
 }
 
-fn prepare_private_directory_for_identity(
-    path: &Path,
-    expected_uid: u32,
-    _expected_gid: u32,
-) -> anyhow::Result<()> {
+fn prepare_private_directory_for_identity(path: &Path, expected_uid: u32) -> anyhow::Result<()> {
     match fs::symlink_metadata(path) {
         Ok(_) => {}
         Err(error) if error.kind() == ErrorKind::NotFound => {
@@ -343,13 +323,9 @@ fn prepare_private_directory_for_identity(
     Ok(())
 }
 
-async fn remove_owned_stale_socket(
-    path: &Path,
-    expected_uid: u32,
-    expected_gid: u32,
-) -> anyhow::Result<()> {
+async fn remove_owned_stale_socket(path: &Path, expected_uid: u32) -> anyhow::Result<()> {
     match fs::symlink_metadata(path) {
-        Ok(_) => validate_socket(path, expected_uid, expected_gid)?,
+        Ok(_) => validate_socket(path, expected_uid)?,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
         Err(error) => {
             return Err(error)
@@ -382,7 +358,7 @@ async fn remove_owned_stale_socket(
         .with_context(|| format!("failed to remove stale socket {}", path.display()))
 }
 
-fn validate_socket(path: &Path, expected_uid: u32, _expected_gid: u32) -> anyhow::Result<()> {
+fn validate_socket(path: &Path, expected_uid: u32) -> anyhow::Result<()> {
     let metadata = fs::symlink_metadata(path)
         .with_context(|| format!("failed to inspect management socket {}", path.display()))?;
     if metadata.file_type().is_symlink()
@@ -404,12 +380,11 @@ async fn handle_connection(
     pool: SqlitePool,
     capabilities: RecoveryCapabilityStore,
     expected_uid: u32,
-    expected_gid: u32,
 ) -> anyhow::Result<()> {
     let peer = stream
         .peer_cred()
         .context("failed to inspect management socket peer")?;
-    if !peer_is_authorized(peer.uid(), peer.gid(), expected_uid, expected_gid) {
+    if peer.uid() != expected_uid {
         let mut encoded = serde_json::to_vec(&OperatorResponse::Error {
             code: "peer_not_authorized".to_string(),
             message: "Management socket peer is not authorized".to_string(),
@@ -492,15 +467,6 @@ async fn handle_connection(
         .await
         .context("failed to write management response")?;
     Ok(())
-}
-
-fn peer_is_authorized(
-    peer_uid: u32,
-    _peer_gid: u32,
-    expected_uid: u32,
-    _expected_gid: u32,
-) -> bool {
-    peer_uid == expected_uid
 }
 
 async fn mint_capability(

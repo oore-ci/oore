@@ -2,7 +2,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::{env, fs};
 
-use anyhow::{Context, bail};
+use anyhow::Context;
 use oore_contract::{
     BootstrapTokenRecord, OidcConfigRecord, OidcSecretRecord, OwnerRecord, SetupSessionRecord,
     SetupState, SetupStateFile,
@@ -84,15 +84,10 @@ impl SetupStore {
 
     /// Resolve the database path from (in priority order):
     /// 1. Explicit `override_path` argument
-    /// 2. `OORE_SETUP_STATE_FILE` env var
     /// 3. Default: `<data_root>/oore.db` where data root is:
     ///    `OORED_DATA_DIR` -> `OORE_DATA_DIR` -> `dirs::data_dir()/oore`
     pub fn resolve_path(override_path: Option<&str>) -> anyhow::Result<PathBuf> {
         if let Some(p) = override_path {
-            return Ok(PathBuf::from(p));
-        }
-
-        if let Ok(p) = env::var("OORE_SETUP_STATE_FILE") {
             return Ok(PathBuf::from(p));
         }
 
@@ -292,15 +287,6 @@ impl SetupStore {
         };
 
         self.save(&state).await?;
-
-        // Verify the round-trip so we fail loudly on serialization bugs.
-        let loaded = self
-            .load()
-            .await
-            .context("failed to reload newly created state")?;
-        if loaded.instance_id != state.instance_id {
-            bail!("state round-trip verification failed");
-        }
 
         Ok(state)
     }
@@ -582,7 +568,7 @@ pub(crate) mod test_db {
     /// Starts a live test router backed by `store` on an ephemeral loopback port
     /// and returns its base URL (`http://127.0.0.1:<port>`).
     pub(crate) async fn spawn_router(store: super::SetupStore, key: Vec<u8>) -> String {
-        let metrics = crate::observability::metrics_builder()
+        let metrics = metrics_exporter_prometheus::PrometheusBuilder::new()
             .build_recorder()
             .handle();
         let router = crate::build_router(store, key, metrics).await.unwrap();

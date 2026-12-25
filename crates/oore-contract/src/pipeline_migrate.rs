@@ -432,11 +432,7 @@ pub(crate) fn step_name(run: &str) -> String {
     if name.len() < collapsed.len() || run.lines().nth(1).is_some() {
         name.push_str("...");
     }
-    if name.is_empty() {
-        "Step".to_string()
-    } else {
-        name
-    }
+    name
 }
 
 pub(crate) fn unique_name(names: &mut HashSet<String>, base: &str) -> String {
@@ -568,7 +564,6 @@ fn is_literal_safe(value: &str) -> bool {
         && value.trim() == value
         && !value.contains(|c: char| c.is_control() && c != '\n' && c != '\t')
         && !value.lines().any(|line| line.trim_end() != line)
-        && !value.starts_with([' ', '\t'])
 }
 
 /// A plain scalar that is also safe inside `[...]`.

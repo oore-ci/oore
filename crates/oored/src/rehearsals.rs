@@ -6,8 +6,7 @@
 //! and reports per store. Oore adds what it reads from the store itself
 //! (store readiness) and keeps the result on the build.
 
-use crate::util::ApiFailure;
-use crate::util::{conflict, forbidden, internal_err, not_found};
+use crate::util::{conflict, forbidden, map_store_error, not_found};
 use std::sync::Arc;
 
 use axum::Json;
@@ -18,7 +17,7 @@ use oore_contract::{
     RunnerRehearsalReport, RunnerRehearsalReportResponse, StoreReadinessItem,
 };
 use sqlx::{Row, SqlitePool};
-use tracing::{error, info};
+use tracing::info;
 
 use crate::AppState;
 use crate::extractors::AuthUser;
@@ -31,11 +30,6 @@ use crate::util::ApiResult;
 const MAX_CHECKS: usize = 50;
 const MAX_TITLE_CHARS: usize = 200;
 const MAX_DETAIL_CHARS: usize = 4_000;
-
-fn store_failure(error: sqlx::Error) -> ApiFailure {
-    error!(%error, "rehearsal store error");
-    internal_err("store_error", "Failed to record the rehearsal")
-}
 
 fn store_name(store: ReleaseStore) -> &'static str {
     match store {
@@ -269,7 +263,7 @@ pub async fn report_job_rehearsal(
             .bind(&job_id)
             .fetch_optional(&state.db)
             .await
-            .map_err(store_failure)?;
+            .map_err(map_store_error("Failed to access the rehearsal"))?;
     let is_rehearsal = snapshot
         .and_then(|snapshot| serde_json::from_str::<serde_json::Value>(&snapshot).ok())
         .is_some_and(|snapshot| crate::builds::snapshot_rehearsal(&snapshot));
@@ -285,17 +279,17 @@ pub async fn report_job_rehearsal(
     };
     let mut readiness = crate::store_readiness::pipeline_readiness_items(&state, &pipeline_id)
         .await
-        .map_err(store_failure)?;
+        .map_err(map_store_error("Failed to access the rehearsal"))?;
     if store == ReleaseStore::AppStore {
         let files = crate::signing_expiry::pipeline_files(&state.db, &pipeline_id)
             .await
-            .map_err(store_failure)?;
+            .map_err(map_store_error("Failed to access the rehearsal"))?;
         readiness.extend(signing_items(&files, now_unix()));
     }
     let checks = merge_checks(store, report.checks, readiness);
     save_checks(&state.db, &job_id, store, &checks)
         .await
-        .map_err(store_failure)?;
+        .map_err(map_store_error("Failed to access the rehearsal"))?;
     info!(
         build_id = %job_id,
         store = store_name(store),
@@ -315,7 +309,7 @@ pub async fn get_build_rehearsal(
         .bind(&build_id)
         .fetch_optional(&state.db)
         .await
-        .map_err(store_failure)?
+        .map_err(map_store_error("Failed to access the rehearsal"))?
         .ok_or_else(|| not_found("not_found", "Build not found"))?;
     crate::project_rbac::require_project_access(
         &state.db,
@@ -326,7 +320,7 @@ pub async fn get_build_rehearsal(
     .await?;
     let (checks, stores) = load_checks(&state.db, &build_id)
         .await
-        .map_err(store_failure)?;
+        .map_err(map_store_error("Failed to access the rehearsal"))?;
     Ok(Json(BuildRehearsalResponse {
         build_id,
         checks,

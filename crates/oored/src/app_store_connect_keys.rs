@@ -195,25 +195,6 @@ fn parse_private_key(base64_payload: &str) -> Result<String, ApiFailure> {
     Ok(pem)
 }
 
-async fn ensure_name_free(
-    pool: &SqlitePool,
-    name: &str,
-    except_id: Option<&str>,
-) -> Result<(), ApiFailure> {
-    let taken: Option<String> = sqlx::query_scalar(
-        "SELECT id FROM app_store_connect_keys WHERE name = ?1 AND id IS NOT ?2",
-    )
-    .bind(name)
-    .bind(except_id)
-    .fetch_optional(pool)
-    .await
-    .map_err(|e| store_error("Failed to check the key name", e))?;
-    if taken.is_some() {
-        return Err(name_taken(name));
-    }
-    Ok(())
-}
-
 async fn audit(pool: &SqlitePool, auth: &AuthUser, action: &str, id: &str, name: &str) {
     let details = serde_json::json!({ "name": name, "actor": &auth.0.email }).to_string();
     crate::store::audit_event(
@@ -254,7 +235,6 @@ pub async fn create_app_store_connect_key(
     let key_id = normalize_identifier(&req.key_id, "Key ID")?;
     let issuer_id = normalize_identifier(&req.issuer_id, "Issuer ID")?;
     let pem = parse_private_key(&req.private_key_base64)?;
-    ensure_name_free(&state.db, &name, None).await?;
 
     let encrypted = crypto::encrypt_api(
         &pem,
@@ -339,9 +319,6 @@ pub async fn update_app_store_connect_key(
         .transpose()?;
     if key_id != existing.key_id && pem.is_none() {
         return Err(invalid("Upload the .p8 file for the new Key ID"));
-    }
-    if name != existing.name {
-        ensure_name_free(&state.db, &name, Some(&id)).await?;
     }
     let encrypted = pem
         .map(|pem| crypto::encrypt(&pem, &state.encryption_key))

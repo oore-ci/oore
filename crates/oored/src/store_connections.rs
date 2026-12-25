@@ -105,10 +105,6 @@ pub(crate) async fn pipeline_google_play_connection(
 
 use crate::util::store_error;
 
-fn invalid(code: &'static str, message: impl Into<String>) -> ApiFailure {
-    bad_request(code, message)
-}
-
 pub(crate) async fn require_project(
     state: &AppState,
     auth: &AuthUser,
@@ -433,7 +429,7 @@ pub async fn update_project_google_play_connection(
     .await?;
     let secret = request.service_account_secret.trim();
     if let Err(error) = oore_contract::validate_secret_name(secret) {
-        return Err(invalid(
+        return Err(bad_request(
             "invalid_secret_name",
             format!("service_account_secret {error}"),
         ));
@@ -443,7 +439,7 @@ pub async fn update_project_google_play_connection(
         .as_deref()
         .is_some_and(|package| !valid_package(package))
     {
-        return Err(invalid(
+        return Err(bad_request(
             "invalid_package_name",
             "package_name must be an Android application id such as com.example.app",
         ));
@@ -542,7 +538,7 @@ pub async fn test_project_google_play_connection(
     .await?;
     let secret = request.service_account_secret.trim();
     if let Err(error) = oore_contract::validate_secret_name(secret) {
-        return Err(invalid(
+        return Err(bad_request(
             "invalid_secret_name",
             format!("service_account_secret {error}"),
         ));
@@ -625,7 +621,7 @@ async fn require_key(state: &AppState, key_id: &str) -> Result<(), ApiFailure> {
     if exists {
         Ok(())
     } else {
-        Err(invalid(
+        Err(bad_request(
             "invalid_api_key",
             "The selected App Store Connect key no longer exists",
         ))
@@ -637,7 +633,7 @@ fn normalize_app_store_request(
 ) -> Result<(String, Option<String>), ApiFailure> {
     let key_id = request.app_store_connect_key_id.trim().to_string();
     if key_id.is_empty() {
-        return Err(invalid(
+        return Err(bad_request(
             "invalid_api_key",
             "app_store_connect_key_id is required",
         ));
@@ -647,7 +643,7 @@ fn normalize_app_store_request(
         .as_deref()
         .is_some_and(|bundle| !valid_bundle_id(bundle))
     {
-        return Err(invalid(
+        return Err(bad_request(
             "invalid_bundle_id",
             "bundle_id must be a bundle ID such as com.example.app",
         ));
@@ -749,7 +745,7 @@ pub async fn test_project_app_store_connection(
             .await
             .map_err(|e| store_error("Failed to load the App Store Connect key", e))?
             .ok_or_else(|| {
-                invalid(
+                bad_request(
                     "invalid_api_key",
                     "The selected App Store Connect key no longer exists",
                 )

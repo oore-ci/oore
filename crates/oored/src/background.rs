@@ -30,7 +30,6 @@ const RUNNER_LOST_SECS: i64 = 300;
 /// A claim leaves a build in scheduled only while its transaction runs, so
 /// one older than this was interrupted.
 const SCHEDULED_TIMEOUT_SECS: i64 = 60;
-const SQLITE_BIND_LIMIT_HEADROOM: usize = 900;
 const MONITOR_BATCH_SIZE: i64 = 100;
 const RETENTION_BATCH_SIZE: usize = 100;
 const RETENTION_RUN_BUDGET_SECS: u64 = 30;
@@ -1011,28 +1010,25 @@ async fn load_artifacts_for_builds(
         return Ok(artifacts_by_build);
     }
 
-    let build_ids: Vec<&str> = build_ids.iter().map(String::as_str).collect();
-    for chunk in build_ids.chunks(SQLITE_BIND_LIMIT_HEADROOM) {
-        let mut query = QueryBuilder::<Sqlite>::new(
-            "SELECT build_id, file_path, file_size FROM artifacts WHERE build_id IN (",
-        );
-        let mut separated = query.separated(", ");
-        for build_id in chunk {
-            separated.push_bind(*build_id);
-        }
-        separated.push_unseparated(")");
+    let mut query = QueryBuilder::<Sqlite>::new(
+        "SELECT build_id, file_path, file_size FROM artifacts WHERE build_id IN (",
+    );
+    let mut separated = query.separated(", ");
+    for build_id in build_ids {
+        separated.push_bind(build_id);
+    }
+    separated.push_unseparated(")");
 
-        let rows = query.build().fetch_all(pool).await?;
-        for row in rows {
-            let build_id: String = row.get("build_id");
-            artifacts_by_build
-                .entry(build_id)
-                .or_default()
-                .push(CleanupArtifact {
-                    file_path: row.get("file_path"),
-                    file_size: row.get("file_size"),
-                });
-        }
+    let rows = query.build().fetch_all(pool).await?;
+    for row in rows {
+        let build_id: String = row.get("build_id");
+        artifacts_by_build
+            .entry(build_id)
+            .or_default()
+            .push(CleanupArtifact {
+                file_path: row.get("file_path"),
+                file_size: row.get("file_size"),
+            });
     }
 
     Ok(artifacts_by_build)

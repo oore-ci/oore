@@ -287,10 +287,6 @@ fn add_request(args: &SigningAddArgs) -> anyhow::Result<Value> {
         .p12
         .as_ref()
         .context("pass --keystore for Android, or --p12 and --profile for iOS")?;
-    anyhow::ensure!(
-        !args.profiles.is_empty(),
-        "--p12 needs at least one --profile"
-    );
     let (p12_filename, p12_base64) = file_input(p12)?;
     let profiles = args
         .profiles
