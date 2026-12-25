@@ -16,16 +16,18 @@ const REOPEN_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
 /// Splits a byte stream into server-sent events.
 #[derive(Debug, Default)]
 pub(crate) struct SseParser {
-    buffer: String,
+    // Bytes, because a chunk can end inside a character.
+    buffer: Vec<u8>,
 }
 
 impl SseParser {
     pub(crate) fn push(&mut self, bytes: &[u8]) -> Vec<ServerEvent> {
         self.buffer
-            .push_str(&String::from_utf8_lossy(bytes).replace("\r\n", "\n"));
+            .extend(bytes.iter().filter(|byte| **byte != b'\r'));
         let mut events = Vec::new();
-        while let Some(end) = self.buffer.find("\n\n") {
-            let block: String = self.buffer.drain(..end + 2).collect();
+        while let Some(end) = self.buffer.windows(2).position(|pair| pair == b"\n\n") {
+            let block: Vec<u8> = self.buffer.drain(..end + 2).collect();
+            let block = String::from_utf8_lossy(&block);
             let mut event = ServerEvent {
                 event: "message".to_string(),
                 ..ServerEvent::default()
@@ -74,11 +76,13 @@ pub(crate) struct BuildLogsArgs {
 }
 
 fn print_lines(lines: &[LogLine], json_lines: bool) -> anyhow::Result<()> {
+    use std::io::Write as _;
+    let mut stdout = std::io::stdout();
     for line in lines {
         if json_lines {
             print_json_line(line)?;
         } else {
-            println!("{}", line.text);
+            writeln!(stdout, "{}", line.text)?;
         }
     }
     Ok(())
@@ -355,6 +359,18 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn a_character_cut_by_a_chunk_survives() {
+        let mut parser = SseParser::default();
+        let bytes = "data: Fertig für Größe\r\n\r\n".as_bytes();
+        let events: Vec<ServerEvent> = bytes
+            .iter()
+            .flat_map(|byte| parser.push(std::slice::from_ref(byte)))
+            .collect();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].data, "Fertig für Größe");
     }
 
     #[test]

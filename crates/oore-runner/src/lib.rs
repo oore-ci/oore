@@ -48,6 +48,7 @@ mod repository_notes;
 mod tart;
 mod test_reports;
 mod toolchain;
+pub use toolchain::android_sdk_root;
 
 use ios_entitlements::{Entitlements, ProjectSettings};
 
@@ -8680,7 +8681,7 @@ fn walk_artifact_candidates(dir: &Path) -> Vec<PathBuf> {
 
 /// Waits between tries at sending one artifact.
 const ARTIFACT_RETRY_DELAYS: [Duration; 3] = [
-    Duration::from_secs(2),
+    Duration::from_secs(1),
     Duration::from_secs(10),
     Duration::from_secs(30),
 ];
@@ -10477,6 +10478,45 @@ mod artifact_reservation_tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_file_the_build_already_has_is_not_sent_again() {
         assert_eq!(upload("available").await.len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_upload_is_sent_again_with_a_new_reservation() {
+        let created = |id: &str| {
+            let artifact = serde_json::json!({
+                "id": id, "build_id": "b1", "name": "app.apk", "artifact_type": "apk",
+                "file_path": "", "file_size": 3, "checksum": null, "metadata": {},
+                "created_at": 0, "state": "pending",
+            });
+            let upload_url = format!("http://x/v1/artifacts/local-upload/{id}");
+            serde_json::json!({
+                "artifact": artifact, "upload_url": upload_url, "status": "available",
+            })
+            .to_string()
+        };
+        let (first, second) = (created("a1"), created("a2"));
+        let (url, server) = mock(&[
+            (200, &first),
+            (502, "{}"),
+            (200, &first),
+            (200, &second),
+            (200, "{}"),
+            (200, &second),
+        ])
+        .await;
+        let dir = test_support::TempDir::new("oore-upload-retry-test");
+        let file = dir.join("app.apk");
+        std::fs::write(&file, "apk").unwrap();
+        let config = test_support::runner_config(&url);
+        let client = reqwest::Client::new();
+        let job = RunnerJob::new(&client, &url, &config, "b1", "");
+        upload_artifact_file(job, &file, "apk", "app.apk", serde_json::json!({}))
+            .await
+            .unwrap();
+        let calls: Vec<String> = server.await.into_iter().map(|r| r.line).collect();
+        assert!(calls[2].contains("a1/abort"), "{calls:?}");
+        assert!(calls[4].contains("local-upload/a2"), "{calls:?}");
+        assert!(calls[5].contains("a2/complete"), "{calls:?}");
     }
 
     const INVALID_TYPE: &str =

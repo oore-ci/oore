@@ -108,6 +108,8 @@ struct StatusSummary {
     active_builds: Option<i64>,
     recent_builds: Option<Vec<oore_contract::Build>>,
     runners: Option<Vec<oore_contract::Runner>>,
+    runners_total: Option<i64>,
+    runners_online: Option<i64>,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -517,7 +519,7 @@ fn validate_install_profile_transition(
         let live_components = live_legacy_component_labels(install_root)?;
         anyhow::ensure!(
             live_components.is_empty(),
-            "a pre-manifest Oore installation still has live {} components or services. v0.1.42 cannot replace them safely. Run the verified v0.1.42 bootstrap and accept `oore uninstall --legacy-v0-1-41` when offered. This preserves Oore data. Then rerun the bootstrap and install the same role",
+            "a pre-manifest Oore installation still has live {} components or services. This release cannot replace them safely. Run the verified v0.1.42 bootstrap and accept `oore uninstall --legacy-v0-1-41` when offered. This preserves Oore data. Then rerun the bootstrap and install the same role",
             live_components.join(", ")
         );
 
@@ -568,7 +570,8 @@ fn release_boundary_error(
     detail: &str,
 ) -> anyhow::Error {
     anyhow::anyhow!(
-        "{detail}.\nv0.1.42 cannot replace live profile components across releases.\nRun `oore uninstall` without `--purge`. This preserves Oore data.\nThen rerun the CLI bootstrap and run `oore install --profile {}`.",
+        "{detail}.\nv{} cannot replace live profile components across releases.\nRun `oore uninstall` without `--purge`. This preserves Oore data.\nThen rerun the CLI bootstrap and run `oore install --profile {}`.",
+        env!("CARGO_PKG_VERSION"),
         installed_profile_name(manifest.profile)
     )
 }
@@ -2134,14 +2137,14 @@ async fn load_or_generate_encryption_key_at(
     let mut key = vec![0u8; 32];
     rng.fill(&mut key)
         .map_err(|_| anyhow::anyhow!("failed to generate encryption key"))?;
-    fs::write(path, &key)
-        .with_context(|| format!("failed to write encryption key: {}", path.display()))?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("failed to set permissions on {}", path.display()))?;
-    }
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options
+        .open(path)
+        .and_then(|mut file| std::io::Write::write_all(&mut file, &key))
+        .with_context(|| format!("failed to write encryption key: {}", path.display()))?;
     Ok(key)
 }
 
@@ -3272,6 +3275,12 @@ fn ssh_loopback_tunnel_command(port: u16) -> anyhow::Result<String> {
     ))
 }
 
+fn escape_html(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
 fn oidc_callback_response(title: &str, body_html: &str) -> String {
     format!(
         "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n\
@@ -3284,20 +3293,36 @@ fn oidc_callback_response(title: &str, body_html: &str) -> String {
 
 /// Accept a single HTTP request on the listener, extract OIDC callback params.
 /// Returns `(code, state)` on success.
-async fn wait_for_oidc_callback(listener: TcpListener) -> anyhow::Result<(String, String)> {
-    let (mut stream, _addr) = listener
-        .accept()
-        .await
-        .context("failed to accept OIDC callback connection")?;
+///
+/// Anything on this machine can open the port, so a request without the
+/// `expected_state` of this sign-in is answered and ignored.
+async fn wait_for_oidc_callback(
+    listener: TcpListener,
+    expected_state: Option<&str>,
+) -> anyhow::Result<(String, String)> {
+    loop {
+        let (mut stream, _addr) = listener
+            .accept()
+            .await
+            .context("failed to accept OIDC callback connection")?;
+        let mut buf = vec![0u8; 4096];
+        // Browsers open connections they may never use.
+        let read = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf)).await;
+        let Ok(Ok(n)) = read else { continue };
+        let request = String::from_utf8_lossy(&buf[..n]);
+        let params = oidc_callback_params(&request);
+        if expected_state.is_some() && params.get("state").map(String::as_str) != expected_state {
+            let page = "HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n";
+            stream.write_all(page.as_bytes()).await.ok();
+            stream.shutdown().await.ok();
+            continue;
+        }
+        return finish_oidc_callback(stream, &params).await;
+    }
+}
 
-    let mut buf = vec![0u8; 4096];
-    let n = stream
-        .read(&mut buf)
-        .await
-        .context("failed to read OIDC callback request")?;
-    let request = String::from_utf8_lossy(&buf[..n]);
-
-    // Parse the GET request line: "GET /path?query HTTP/1.1"
+/// The query of a request such as `GET /path?code=…&state=… HTTP/1.1`.
+fn oidc_callback_params(request: &str) -> HashMap<String, String> {
     let path = request
         .lines()
         .next()
@@ -3305,17 +3330,24 @@ async fn wait_for_oidc_callback(listener: TcpListener) -> anyhow::Result<(String
         .split_whitespace()
         .nth(1)
         .unwrap_or("/");
-    let parsed = url::Url::parse(&format!("http://localhost{path}"))
-        .context("failed to parse callback URL")?;
-    let params: HashMap<String, String> = parsed.query_pairs().into_owned().collect();
+    url::Url::parse(&format!("http://localhost{path}"))
+        .map_or_default(|url| url.query_pairs().into_owned().collect())
+}
 
+async fn finish_oidc_callback(
+    mut stream: tokio::net::TcpStream,
+    params: &HashMap<String, String>,
+) -> anyhow::Result<(String, String)> {
     if let Some(error) = params.get("error") {
         let desc = params
             .get("error_description")
             .map_or_default(|d| format!(": {d}"));
         let page = oidc_callback_response(
             "Authentication failed",
-            &format!("<p>{error}{desc}</p><p>You can close this tab.</p>"),
+            &format!(
+                "<p>{}</p><p>You can close this tab.</p>",
+                escape_html(&format!("{error}{desc}"))
+            ),
         );
         stream.write_all(page.as_bytes()).await.ok();
         stream.shutdown().await.ok();
@@ -3352,25 +3384,21 @@ enum OidcSettingsAction {
 /// Try to parse a daemon error response body into an ApiError.
 /// Falls back to the raw body text if parsing fails.
 async fn extract_error_message(resp: reqwest::Response) -> String {
-    let status = resp.status();
-    match resp.text().await {
-        Ok(body) => {
-            if let Ok(api_err) = serde_json::from_str::<ApiError>(&body) {
-                let mut msg = format!("{} [{}]", api_err.error, api_err.code);
-                if let Some(details) = api_err.details.as_deref().map(str::trim)
-                    && !details.is_empty()
-                {
-                    msg = format!("{msg}: {details}");
-                }
-                msg
-            } else if body.is_empty() {
-                format!("HTTP {status}")
-            } else {
-                body
-            }
-        }
-        Err(_) => format!("HTTP {status}"),
+    let status = format!("HTTP {}", resp.status());
+    error_message(&status, &resp.text().await.unwrap_or_default())
+}
+
+fn error_message(status: &str, body: &str) -> String {
+    let Ok(api_err) = serde_json::from_str::<ApiError>(body) else {
+        return if body.is_empty() { status } else { body }.to_string();
+    };
+    let mut msg = format!("{} [{}]", api_err.error, api_err.code);
+    if let Some(details) = api_err.details.as_deref().map(str::trim)
+        && !details.is_empty()
+    {
+        msg = format!("{msg}: {details}");
     }
+    msg
 }
 
 async fn send_daemon_json<T: serde::de::DeserializeOwned>(
@@ -3399,12 +3427,13 @@ async fn read_daemon_json<T: serde::de::DeserializeOwned>(
             .with_context(|| format!("failed to parse {parse_ctx}"));
     }
 
-    let status = response.status();
-    let msg = extract_error_message(response).await;
-    anyhow::bail!(
-        "{fail_prefix} at {daemon_url} (HTTP {}): {msg}",
-        status.as_u16()
-    )
+    let status = response.status().as_u16();
+    let body = response.text().await.unwrap_or_default();
+    // The exit code says whether the daemon refused the token.
+    let mut error = cli_contract::CliError::from_api(status, fail_prefix, &body);
+    let msg = error_message(&format!("HTTP {status}"), &body);
+    error.message = format!("{fail_prefix} at {daemon_url} (HTTP {status}): {msg}");
+    Err(error.into())
 }
 
 async fn fetch_setup_status(
@@ -3470,6 +3499,7 @@ async fn fetch_runner_list(
 ) -> anyhow::Result<Option<ListRunnersResponse>> {
     let response = client
         .get(endpoint_url(daemon_url, "/v1/runners"))
+        .query(&[("limit", "100")])
         .bearer_auth(token)
         .send()
         .await
@@ -4008,6 +4038,13 @@ async fn handle_setup_oidc_interactive(
                     )?;
                 }
 
+                let expected_state = url::Url::parse(&start_body.authorization_url)
+                    .ok()
+                    .and_then(|url| {
+                        url.query_pairs()
+                            .find(|(name, _)| name == "state")
+                            .map(|(_, state)| state.into_owned())
+                    });
                 let (code, callback_state) = sys_util::run_operation_async(
                     &terminal,
                     "Waiting for identity provider sign-in",
@@ -4016,7 +4053,7 @@ async fn handle_setup_oidc_interactive(
                     async {
                         tokio::time::timeout(
                             Duration::from_secs(10 * 60),
-                            wait_for_oidc_callback(listener),
+                            wait_for_oidc_callback(listener, expected_state.as_deref()),
                         )
                         .await
                         .context("identity verification timed out after 10 minutes")?
@@ -4154,10 +4191,11 @@ async fn handle_login(args: LoginArgs, quiet: bool) -> anyhow::Result<()> {
     if let Some(token) = args.token.as_deref() {
         let profile = fetch_user_profile(&client, &daemon_url, token)
             .await
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "{e}\nToken was rejected. Re-authenticate in web UI or run `oore login` without --token in local mode."
-                )
+            .map_err(|error| match error.downcast::<cli_contract::CliError>() {
+                Ok(rejected) => anyhow::Error::new(rejected.with_hint(
+                    "Sign in through the web app, or run `oore login` without --token.",
+                )),
+                Err(error) => error,
             })?;
         let config_path = save_cli_session(&daemon_url, token)?;
         if args.json {
@@ -4345,6 +4383,8 @@ async fn handle_status(args: StatusArgs) -> anyhow::Result<()> {
         active_builds: None,
         recent_builds: None,
         runners: None,
+        runners_total: None,
+        runners_online: None,
     };
 
     if let Some(token) = resolve_session_token(args.token.as_deref(), &daemon_url)?.as_deref() {
@@ -4360,7 +4400,11 @@ async fn handle_status(args: StatusArgs) -> anyhow::Result<()> {
                 summary.queue_depth = Some(queued.total);
                 summary.active_builds = Some(queued.total + running.total);
                 summary.recent_builds = Some(recent.builds);
-                summary.runners = runners.map(|list| list.runners);
+                if let Some(list) = runners {
+                    summary.runners_total = Some(list.total);
+                    summary.runners_online = Some(list.online_total);
+                    summary.runners = Some(list.runners);
+                }
             }
             Err(err) if args.token.is_some() => return Err(err),
             Err(err) => eprintln!("Warning: stored token is invalid or expired ({err})"),
@@ -4408,15 +4452,8 @@ async fn handle_status(args: StatusArgs) -> anyhow::Result<()> {
         if let Some(active_builds) = summary.active_builds {
             println!("Active builds: {active_builds}");
         }
-        if let Some(runners) = &summary.runners {
-            let online = runners
-                .iter()
-                .filter(|r| r.status == "online" || r.status == "busy")
-                .count();
-            println!(
-                "Runners:       {} total ({online} online/busy)",
-                runners.len()
-            );
+        if let (Some(total), Some(online)) = (summary.runners_total, summary.runners_online) {
+            println!("Runners:       {total} total ({online} online/busy)");
         }
         if let Some(recent) = &summary.recent_builds {
             if recent.is_empty() {
@@ -4433,26 +4470,9 @@ async fn handle_status(args: StatusArgs) -> anyhow::Result<()> {
         }
     } else {
         println!("\nCLI session:   not signed in");
-        if !setup_in_progress && summary.setup_status.runtime_mode == RuntimeMode::Local {
+        if !setup_in_progress {
             println!(
                 "Tip: run `oore login` for queue, build, and runner details in this terminal."
-            );
-        } else if !setup_in_progress {
-            match summary.setup_status.remote_auth_mode {
-                RemoteAuthMode::Oidc if summary.web_url.is_some() => {
-                    println!("Tip: sign in through the Web UI shown above.");
-                }
-                RemoteAuthMode::Oidc => {
-                    println!("Tip: sign in through a connected Web node or hosted UI.");
-                }
-                RemoteAuthMode::TrustedProxy => {
-                    println!(
-                        "Tip: sign in through the HTTPS address managed by your trusted access proxy."
-                    );
-                }
-            }
-            println!(
-                "Interactive CLI sign-in is not available for Remote access in this release. `oore login --token` can import an existing session token."
             );
         }
     }
@@ -4628,9 +4648,11 @@ async fn handle_runner_register(args: RunnerRegisterArgs, quiet: bool) -> anyhow
 }
 
 async fn handle_runner_register_with_lifecycle_lock(
-    args: RunnerRegisterArgs,
+    mut args: RunnerRegisterArgs,
     quiet: bool,
 ) -> anyhow::Result<()> {
+    args.daemon_url
+        .truncate(args.daemon_url.trim_end_matches('/').len());
     oore_runner::require_safe_daemon_url(&args.daemon_url)?;
     let name = args.name.unwrap_or_else(oore_runner::get_hostname);
     let config_path = runner_config_path(None)?;
@@ -4660,11 +4682,9 @@ async fn handle_runner_register_with_lifecycle_lock(
         .await?;
 
     if !resp.status().is_success() {
-        let err: ApiError = resp
-            .json()
-            .await
-            .context("failed to parse error response")?;
-        anyhow::bail!("Registration failed: {} - {}", err.code, err.error);
+        let status = resp.status().as_u16();
+        let msg = extract_error_message(resp).await;
+        anyhow::bail!("Registration failed (HTTP {status}): {msg}");
     }
 
     let result: RegisterRunnerResponse = resp.json().await?;
@@ -4780,6 +4800,12 @@ fn handle_runner_config(args: RunnerConfigArgs) -> anyhow::Result<()> {
     match args.command {
         RunnerConfigCommand::Show => {
             let settings = read_settings(&config_path)?;
+            if args.json {
+                return cli_contract::print_json(&serde_json::json!({
+                    "file": settings_path(&config_path),
+                    "settings": settings,
+                }));
+            }
             println!("Settings file: {}", settings_path(&config_path).display());
             for (key, about) in SETTINGS_KEYS {
                 let value = settings
@@ -5630,19 +5656,6 @@ fn add_managed_runner_service_check(checks: &mut Vec<DoctorCheckResult>) {
     ));
 }
 
-fn android_sdk_root() -> Option<PathBuf> {
-    let roots = ["ANDROID_HOME", "ANDROID_SDK_ROOT"]
-        .into_iter()
-        .filter_map(|key| std::env::var_os(key).map(PathBuf::from));
-    #[cfg(target_os = "macos")]
-    let roots = roots.chain(
-        std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Library/Android/sdk")),
-    );
-    roots
-        .into_iter()
-        .find(|path| path.join("platform-tools/adb").is_file())
-}
-
 fn valid_android_signing_java_home(path: &Path) -> bool {
     path.join("bin/java").is_file() && path.join("bin/jarsigner").is_file()
 }
@@ -5702,7 +5715,7 @@ fn add_android_checks(checks: &mut Vec<DoctorCheckResult>) {
             Some("install Android Studio or a supported JDK and set JAVA_HOME"),
         ),
     });
-    checks.push(match android_sdk_root() {
+    checks.push(match oore_runner::android_sdk_root() {
         Some(sdk_root) => doctor_check(
             "android_sdk",
             "ok",
@@ -5830,7 +5843,11 @@ fn run_doctor_checks(args: DoctorArgs) -> anyhow::Result<()> {
             "git",
             "missing",
             None,
-            Some("install the Xcode Command Line Tools"),
+            Some(if cfg!(target_os = "macos") {
+                "install the Xcode Command Line Tools"
+            } else {
+                "install Git with the system package manager, such as: sudo apt-get install git"
+            }),
         ),
     });
     for (name, fallback) in [
@@ -9398,11 +9415,7 @@ async fn handle_runner_install_service_inner(
         }
         .await
         {
-            barrier
-                .release()
-                .await
-                .context("runner drain failed and releasing the claim barrier also failed")?;
-            return Err(error);
+            return Err(release_barrier_on_err(&barrier, error).await);
         }
         Some(barrier)
     } else {
@@ -9428,13 +9441,18 @@ async fn handle_runner_install_service_inner(
         {
             Ok(config) => config,
             Err(error) => {
-                rollback_runner_configuration(
+                let rollback = rollback_runner_configuration(
                     &requested_config,
                     previous_config.as_ref(),
                     enrollment,
                 )
-                .await?;
-                return Err(error);
+                .await;
+                return Err(match rollback {
+                    Ok(()) => error,
+                    Err(rollback_error) => error.context(format!(
+                        "restoring the previous runner configuration also failed: {rollback_error:#}"
+                    )),
+                });
             }
         };
         let rendered = render_runner_launch_daemon(
@@ -9451,13 +9469,18 @@ async fn handle_runner_install_service_inner(
         let plist = match write_system_runner_plist(&rendered) {
             Ok(plist) => plist,
             Err(error) => {
-                rollback_runner_configuration(
+                let rollback = rollback_runner_configuration(
                     &requested_config,
                     previous_config.as_ref(),
                     enrollment,
                 )
-                .await?;
-                return Err(error);
+                .await;
+                return Err(match rollback {
+                    Ok(()) => error,
+                    Err(rollback_error) => error.context(format!(
+                        "restoring the previous runner configuration also failed: {rollback_error:#}"
+                    )),
+                });
             }
         };
 
@@ -9515,7 +9538,7 @@ async fn handle_runner_install_service_inner(
             .await;
             if let Err(rollback_error) = rollback {
                 anyhow::bail!(
-                    "{error}; restoring the previous runner service also failed: {rollback_error}"
+                    "{error:#}; restoring the previous runner service also failed: {rollback_error:#}"
                 );
             }
             return Err(error);
@@ -11867,7 +11890,17 @@ async fn release_barrier_on_err(
     match barrier.release().await {
         Ok(()) => error,
         Err(release_error) => error.context(format!(
-            "releasing the maintenance barrier also failed: {release_error}"
+            "releasing the maintenance barrier also failed: {release_error:#}"
+        )),
+    }
+}
+
+/// `error`, with what went wrong while putting the backend back.
+fn with_recovery(error: anyhow::Error, recovery: anyhow::Result<()>) -> anyhow::Error {
+    match recovery {
+        Ok(()) => error,
+        Err(recovery_error) => error.context(format!(
+            "putting the backend back also failed: {recovery_error:#}"
         )),
     }
 }
@@ -11993,8 +12026,7 @@ async fn run_deferred_update(args: &UpdateArgs, status_path: &Path) -> anyhow::R
 
     let barrier = acquire_runner_claim_barrier(&daemon_url, Some(db_str)).await?;
     if let Err(error) = barrier.wait_for_all_work().await {
-        barrier.release().await?;
-        return Err(error);
+        return Err(release_barrier_on_err(&barrier, error).await);
     }
     update_supervisor::write_status(
         status_path,
@@ -12009,29 +12041,39 @@ async fn run_deferred_update(args: &UpdateArgs, status_path: &Path) -> anyhow::R
     ) {
         Ok(held) => held,
         Err(error) => {
-            restart_launchd_service(DAEMON_SERVICE_LABEL)?;
+            let recovery = async {
+                // Without the restart rule sudo refuses, so only restart a
+                // backend that did stop.
+                if !check_daemon_running(&client, &daemon_url).await {
+                    restart_launchd_service(DAEMON_SERVICE_LABEL)?;
+                }
+                recover_daemon_and_release_barrier(
+                    &client,
+                    &daemon_ready_url,
+                    &restored_package_version,
+                    &barrier,
+                )
+                .await
+            }
+            .await;
+            return Err(with_recovery(error, recovery));
+        }
+    };
+
+    let backup_path = pre_update_backup_path(&install_root, &current);
+    if let Err(error) = create_bounded_update_backup(&database, &key, &backup_path).await {
+        let recovery = async {
+            held.restore()?;
             recover_daemon_and_release_barrier(
                 &client,
                 &daemon_ready_url,
                 &restored_package_version,
                 &barrier,
             )
-            .await?;
-            return Err(error);
+            .await
         }
-    };
-
-    let backup_path = pre_update_backup_path(&install_root, &current);
-    if let Err(error) = create_bounded_update_backup(&database, &key, &backup_path).await {
-        held.restore()?;
-        recover_daemon_and_release_barrier(
-            &client,
-            &daemon_ready_url,
-            &restored_package_version,
-            &barrier,
-        )
-        .await?;
-        return Err(error);
+        .await;
+        return Err(with_recovery(error, recovery));
     }
     held.release_to_transaction();
 
@@ -12401,7 +12443,7 @@ async fn handle_update(args: UpdateArgs) -> anyhow::Result<()> {
         && managed_runner_service_requires_repair(&runner_plist)?;
     if runner_service_requires_repair && !args.ensure_managed_runner {
         anyhow::bail!(
-            "this runner service needs a one-time repair; rerun the verified installer for the installed channel before using ordinary updates"
+            "this runner service needs a one-time repair; run `oore setup` from Terminal before using ordinary updates"
         );
     }
     let (web_plist, web_is_system) = managed_service_plist(WEB_SERVICE_LABEL)?;
@@ -12608,8 +12650,7 @@ async fn handle_update(args: UpdateArgs) -> anyhow::Result<()> {
     }
     .await
     {
-        barrier.release().await?;
-        return Err(error);
+        return Err(release_barrier_on_err(&barrier, error).await);
     }
 
     // From here until the update finishes or rolls back, an interrupted
@@ -12629,17 +12670,15 @@ async fn handle_update(args: UpdateArgs) -> anyhow::Result<()> {
                 .await
             }
             .await;
-            return match recovery {
-                Ok(()) => Err(error),
-                Err(recovery_error) => Err(error.context(format!(
-                    "stopping oored failed and restoring its runner claim barrier also failed: {recovery_error}"
-                ))),
-            };
+            return Err(with_recovery(error, recovery));
         }
     }
     let backup_path = pre_update_backup_path(&install_root, &current);
     if let Err(error) = create_bounded_update_backup(&database, &key, &backup_path).await {
-        if daemon_service_is_installed {
+        if !daemon_service_is_installed {
+            return Err(release_barrier_on_err(&barrier, error).await);
+        }
+        let recovery = async {
             restart_launchd_service(DAEMON_SERVICE_LABEL)?;
             recover_daemon_and_release_barrier(
                 &client,
@@ -12647,11 +12686,10 @@ async fn handle_update(args: UpdateArgs) -> anyhow::Result<()> {
                 &restored_package_version,
                 &barrier,
             )
-            .await?;
-        } else {
-            barrier.release().await?;
+            .await
         }
-        return Err(error);
+        .await;
+        return Err(with_recovery(error, recovery));
     }
     println!("Created pre-update backup: {}", backup_path.display());
     let rollback_state = UpdateRollbackState {
@@ -12977,7 +13015,12 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 })
             }
             RunnerSubcommand::Config(args) => {
-                prose_command(args.json, "runner config", || handle_runner_config(args))
+                let prints_json = matches!(args.command, RunnerConfigCommand::Show);
+                if prints_json {
+                    handle_runner_config(args)
+                } else {
+                    prose_command(args.json, "runner config", || handle_runner_config(args))
+                }
             }
             RunnerSubcommand::List(args) => admin_api::run(tester_commands::list_runners(args)),
         },
@@ -13990,5 +14033,28 @@ mod tests {
         assert!(fixture.install(&mut control).await.is_err());
         assert!(control.calls.is_empty());
         assert_eq!(fixture.read("VERSION").as_deref(), Some("0.1.48"));
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_answer_needs_the_state_of_this_sign_in() {
+        async fn ask(address: std::net::SocketAddr, query: &str) -> String {
+            let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+            let request = format!("GET /callback?{query} HTTP/1.1\r\n\r\n");
+            stream.write_all(request.as_bytes()).await.unwrap();
+            let mut answer = String::new();
+            stream.read_to_string(&mut answer).await.unwrap();
+            answer
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let wait = tokio::spawn(async move { wait_for_oidc_callback(listener, Some("s1")).await });
+        assert!(
+            ask(address, "error=%3Cb%3E")
+                .await
+                .starts_with("HTTP/1.1 404")
+        );
+        let failed = ask(address, "error=%3Cb%3E&state=s1").await;
+        assert!(failed.contains("<p>&lt;b&gt;</p>"), "{failed}");
+        assert!(wait.await.unwrap().is_err());
     }
 }

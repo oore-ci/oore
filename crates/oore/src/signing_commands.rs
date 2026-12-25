@@ -204,7 +204,8 @@ impl PipedPasswords {
 }
 
 /// A password from its variable, a prompt, or the next line of standard
-/// input; `fallback` when standard input has no such line.
+/// input; `fallback` when the answer is empty or standard input has no such
+/// line.
 fn password(
     env: &str,
     prompt: &str,
@@ -217,6 +218,17 @@ fn password(
         return Ok(value);
     }
     if std::io::stdin().is_terminal() {
+        if let Some(fallback) = fallback {
+            let terminal = oore_cli_ui::Terminal::new(oore_cli_ui::ColorMode::Auto);
+            let prompt = format!("{prompt} (leave empty if it is the same)");
+            return match terminal.password(&prompt, true)? {
+                oore_cli_ui::PromptResult::Submitted(value) if value.is_empty() => {
+                    Ok(fallback.to_string())
+                }
+                oore_cli_ui::PromptResult::Submitted(value) => Ok(value),
+                oore_cli_ui::PromptResult::Cancelled => anyhow::bail!("cancelled"),
+            };
+        }
         return admin_api::read_secret(admin_api::SecretSource::Stdin, prompt);
     }
     match (piped.next()?, fallback) {

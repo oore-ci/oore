@@ -426,7 +426,6 @@ pub(crate) fn remove_service(root: &Path, service: InstallService) -> anyhow::Re
     }
     if service == InstallService::Updater {
         require_privileged_access()?;
-        remove_recovery_sudoers()?;
     }
     let snapshot = capture_snapshot(&root, service)?;
     if snapshot.definition.is_some() {
@@ -457,6 +456,10 @@ pub(crate) fn remove_service(root: &Path, service: InstallService) -> anyhow::Re
                 "failed to remove {}",
                 legacy.path.display()
             );
+        }
+        // Last, so a failed removal puts back a service that can still restart.
+        if service == InstallService::Updater {
+            remove_recovery_sudoers()?;
         }
         Ok(())
     })();
@@ -1010,7 +1013,12 @@ fn restore_snapshot(service: InstallService, snapshot: &ServiceSnapshot) -> anyh
     }
     if failures.is_empty()
         && snapshot.was_loaded
-        && let Err(error) = start_service(service).and_then(|()| wait_for_service_running(service))
+        && let Err(error) = if service == InstallService::Updater {
+            // It only runs while an update is queued.
+            load_system_definition(service.label(), &service.definition())
+        } else {
+            start_service(service).and_then(|()| wait_for_service_running(service))
+        }
     {
         failures.push(format!("failed to restart the previous service: {error:#}"));
     }
@@ -2281,7 +2289,10 @@ fn load_system_definition(label: &str, target: &Path) -> anyhow::Result<()> {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    anyhow::bail!("{label} did not reload after rollback")
+    anyhow::bail!(
+        "launchd did not list {label} within {} seconds of loading it",
+        COMMAND_TIMEOUT.as_secs()
+    )
 }
 
 fn stop_service(service: InstallService) -> anyhow::Result<()> {

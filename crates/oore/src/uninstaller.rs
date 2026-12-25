@@ -904,7 +904,8 @@ fn preflight_bootstrap_files(root: &Path) -> anyhow::Result<BootstrapInstall> {
                 .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
         "bootstrap SHA-256 must contain 64 lowercase hexadecimal characters"
     );
-    if path_exists(&root.join("BOOTSTRAP_MANIFEST_SHA256"))? {
+    let has_manifest_sha256 = path_exists(&root.join("BOOTSTRAP_MANIFEST_SHA256"))?;
+    if has_manifest_sha256 {
         let manifest_sha256 = read_bootstrap_metadata(root, "BOOTSTRAP_MANIFEST_SHA256")?;
         anyhow::ensure!(
             manifest_sha256.len() == 64
@@ -946,6 +947,7 @@ fn preflight_bootstrap_files(root: &Path) -> anyhow::Result<BootstrapInstall> {
     for relative in required
         .into_iter()
         .chain((!shell_path_files.is_empty()).then_some("SHELL_PATH_FILE"))
+        .chain(has_manifest_sha256.then_some("BOOTSTRAP_MANIFEST_SHA256"))
     {
         let relative = PathBuf::from(relative);
         validate_existing_ancestors(root, &relative)?;

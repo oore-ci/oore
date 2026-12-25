@@ -151,6 +151,42 @@ pub(crate) async fn get(api: &Api, url: url::Url, what: &str) -> anyhow::Result<
     call(api, reqwest::Method::GET, url, None, what).await
 }
 
+/// Reads every page of a list endpoint into the first page's answer.
+pub(crate) async fn get_all(
+    api: &Api,
+    url: url::Url,
+    list: &str,
+    what: &str,
+) -> anyhow::Result<Value> {
+    let mut all: Option<Value> = None;
+    let mut read = 0;
+    loop {
+        let mut page_url = url.clone();
+        page_url
+            .query_pairs_mut()
+            .append_pair("limit", "100")
+            .append_pair("offset", &read.to_string());
+        let page = get(api, page_url, what).await?;
+        let items = page[list].as_array().cloned().unwrap_or_default();
+        let total = page["total"].as_u64().unwrap_or(0);
+        read += items.len();
+        let done = items.is_empty() || read as u64 >= total;
+        let merged = match all.take() {
+            None => page,
+            Some(mut merged) => {
+                if let Some(rows) = merged[list].as_array_mut() {
+                    rows.extend(items);
+                }
+                merged
+            }
+        };
+        if done {
+            return Ok(merged);
+        }
+        all = Some(merged);
+    }
+}
+
 /// Decodes a response for the human output, keeping `--json` output as the
 /// daemon sent it.
 pub(crate) fn decode<T: serde::de::DeserializeOwned>(

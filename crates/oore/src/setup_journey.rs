@@ -2238,25 +2238,26 @@ fn setup_browser_url(web_listen: &str, bootstrap_token: &str) -> anyhow::Result<
     Ok(url)
 }
 
+/// Forwards the same port to where the service listens. An IPv6 address
+/// prints in brackets.
+fn tunnel_forward(address: SocketAddr) -> String {
+    format!("-L {}:{address}", address.port())
+}
+
 fn ssh_tunnel_command(web_listen: &str, daemon_listen: &str) -> anyhow::Result<String> {
     let (target, server_port) = super::ssh_session_target()?;
-    let web_port = parse_listen(web_listen, "web listen address")?.port();
-    let daemon_port = parse_listen(daemon_listen, "daemon listen address")?.port();
+    let web = tunnel_forward(parse_listen(web_listen, "web listen address")?);
+    let daemon = tunnel_forward(parse_listen(daemon_listen, "daemon listen address")?);
     Ok(format!(
-        "ssh -o ExitOnForwardFailure=yes -p {server_port} -L {web_port}:127.0.0.1:{web_port} -L {daemon_port}:127.0.0.1:{daemon_port} {target}"
+        "ssh -o ExitOnForwardFailure=yes -p {server_port} {web} {daemon} {target}"
     ))
 }
 
 fn ssh_web_tunnel_command(web_listen: &str) -> anyhow::Result<String> {
     let (target, server_port) = super::ssh_session_target()?;
-    let web_address = parse_listen(web_listen, "web listen address")?;
-    let destination = match web_address.ip() {
-        IpAddr::V4(ip) => ip.to_string(),
-        IpAddr::V6(ip) => format!("[{ip}]"),
-    };
-    let web_port = web_address.port();
+    let web = tunnel_forward(parse_listen(web_listen, "web listen address")?);
     Ok(format!(
-        "ssh -o ExitOnForwardFailure=yes -p {server_port} -L {web_port}:{destination}:{web_port} {target}"
+        "ssh -o ExitOnForwardFailure=yes -p {server_port} {web} {target}"
     ))
 }
 

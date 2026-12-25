@@ -137,7 +137,12 @@ pub(crate) fn launchd_pid(service: &str) -> anyhow::Result<Option<u32>> {
 fn stop_pid(pid: u32) -> anyhow::Result<()> {
     // SAFETY: `kill` receives a scalar PID and the valid SIGTERM constant.
     let result = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
-    anyhow::ensure!(result == 0, "failed to stop daemon process {pid}");
+    let error = std::io::Error::last_os_error();
+    // A process that is already gone is stopped.
+    anyhow::ensure!(
+        result == 0 || error.raw_os_error() == Some(libc::ESRCH),
+        "failed to stop daemon process {pid}: {error}"
+    );
     wait_for_process_exit(pid, Duration::from_secs(30))
 }
 

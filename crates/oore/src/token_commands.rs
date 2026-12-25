@@ -6,7 +6,7 @@ use clap::{Args, Subcommand, ValueEnum};
 use oore_contract::{CreateApiTokenResponse, ListApiTokensResponse};
 use serde_json::{Value, json};
 
-use crate::admin_api::{self, api_url, call, confirm, decode, format_time, get, print_json};
+use crate::admin_api::{self, api_url, call, confirm, decode, format_time, get_all, print_json};
 use crate::build_commands::{Api, ApiConnectionArgs};
 
 /// How long a token lives when `--expires` is not given.
@@ -277,17 +277,8 @@ async fn create(args: TokenCreateArgs) -> anyhow::Result<()> {
 /// The ID of the service account named `wanted` (or with that ID).
 async fn resolve_service_account(api: &Api, wanted: &str) -> anyhow::Result<String> {
     let mut url = api_url(api, &["users"])?;
-    url.query_pairs_mut()
-        .append_pair("kind", "service")
-        .append_pair("limit", "100");
-    let listed = call(
-        api,
-        reqwest::Method::GET,
-        url,
-        None,
-        "service account lookup",
-    )
-    .await?;
+    url.query_pairs_mut().append_pair("kind", "service");
+    let listed = get_all(api, url, "users", "service account lookup").await?;
     let accounts = listed["users"].as_array().cloned().unwrap_or_default();
     pick_service_account(&accounts, wanted).ok_or_else(|| {
         admin_api::UsageError(format!(
@@ -314,7 +305,6 @@ fn pick_service_account(accounts: &[Value], wanted: &str) -> Option<String> {
 async fn list(args: TokenListArgs) -> anyhow::Result<()> {
     let api = Api::connect(&args.connection)?;
     let mut url = api_url(&api, &["api-tokens"])?;
-    url.query_pairs_mut().append_pair("limit", "200");
     if let Some(search) = args
         .search
         .as_deref()
@@ -323,7 +313,7 @@ async fn list(args: TokenListArgs) -> anyhow::Result<()> {
     {
         url.query_pairs_mut().append_pair("q", search);
     }
-    let response = get(&api, url, "token list").await?;
+    let response = get_all(&api, url, "tokens", "token list").await?;
     if args.json {
         return print_json(&response);
     }
