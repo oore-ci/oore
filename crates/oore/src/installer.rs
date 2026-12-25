@@ -119,7 +119,7 @@ pub(crate) async fn prepare(
     let repository = bootstrap.repository;
     let arch = release_arch()?;
     if staged_archive.is_some() {
-        require_unsigned_staged_archive_acceptance(&version)?;
+        require_unsigned_acceptance("--staged-archive", &version)?;
     }
     let manifest_sha256 = read_bootstrap_manifest_sha256(install_root)?;
 
@@ -186,7 +186,9 @@ fn read_bootstrap_manifest_sha256(install_root: &Path) -> anyhow::Result<String>
     Ok(sha256)
 }
 
-fn require_unsigned_staged_archive_acceptance(version: &str) -> anyhow::Result<()> {
+/// Allows an unsigned local release only for a -dev build that the developer
+/// opted into twice, and never in GitHub Actions.
+pub(crate) fn require_unsigned_acceptance(flag: &str, version: &str) -> anyhow::Result<()> {
     let accepted = version.ends_with("-dev")
         && std::env::var("OORE_ALLOW_UNSIGNED_LOCAL_RELEASE").as_deref() == Ok("true")
         && std::env::var("OORE_ALLOW_DEV_RELEASE_TAG_FOR_LOCAL_ACCEPTANCE").as_deref()
@@ -194,7 +196,7 @@ fn require_unsigned_staged_archive_acceptance(version: &str) -> anyhow::Result<(
         && std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true");
     anyhow::ensure!(
         accepted,
-        "--staged-archive is an unsigned local acceptance path; it requires a -dev bootstrap, OORE_ALLOW_UNSIGNED_LOCAL_RELEASE=true, and OORE_ALLOW_DEV_RELEASE_TAG_FOR_LOCAL_ACCEPTANCE=true, and it is disabled in GitHub Actions"
+        "{flag} is an unsigned local acceptance path; it requires a -dev release, OORE_ALLOW_UNSIGNED_LOCAL_RELEASE=true, and OORE_ALLOW_DEV_RELEASE_TAG_FOR_LOCAL_ACCEPTANCE=true, and it is disabled in GitHub Actions"
     );
     Ok(())
 }
