@@ -8,9 +8,6 @@
 //! source build's App Bundle or IPA, stores them again as the retry's own
 //! artifacts, and runs only the retried uploads.
 
-use crate::util::ApiFailure;
-use crate::util::ApiResult;
-use crate::util::{bad_request, conflict, forbidden, not_found};
 use std::sync::Arc;
 
 use axum::Json;
@@ -29,7 +26,9 @@ use crate::AppState;
 use crate::extractors::AuthUser;
 use crate::project_rbac::ProjectPermission;
 use crate::runners::{RunnerAuth, require_active_job_signing_grant};
-use crate::util::{api_err, now_unix};
+use crate::util::{
+    ApiFailure, ApiResult, api_err, bad_request, conflict, not_found, now_unix, store_error,
+};
 
 /// The rehearsal check that must have passed before a rehearsal's stored
 /// bundle or IPA can be released to that store.
@@ -49,8 +48,6 @@ const ARTIFACTS_STEP: &str = "artifacts";
 const MAPPING_FILE_NAME: &str = "mapping.txt";
 /// Long enough to download a large IPA on a slow link.
 const RETRY_DOWNLOAD_URL_TTL_SECS: u64 = 60 * 60;
-
-use crate::util::store_error;
 
 /// The steps a retry build runs, kept in its config snapshot.
 pub(crate) fn retry_steps_from_snapshot(snapshot: &Value) -> Option<Vec<String>> {
@@ -144,13 +141,6 @@ fn pick_bundle(artifacts: &[StoredArtifact]) -> Option<&StoredArtifact> {
     }
 }
 
-fn is_terminal(status: &str) -> bool {
-    matches!(
-        status,
-        "succeeded" | "failed" | "canceled" | "timed_out" | "expired"
-    )
-}
-
 /// The terminal statuses as an SQL list.
 const TERMINAL_STATUSES_SQL: &str = "('succeeded', 'failed', 'canceled', 'timed_out', 'expired')";
 
@@ -218,7 +208,7 @@ async fn steps_taken_by_retries(
     let mut taken = Vec::new();
     for row in rows {
         let status: String = row.get("status");
-        if !is_terminal(&status) {
+        if !crate::util::is_terminal_build_status(&status) {
             let snapshot: Value =
                 serde_json::from_str(&row.get::<String, _>("config_snapshot")).unwrap_or_default();
             taken.extend(retry_steps_from_snapshot(&snapshot).unwrap_or_default());
@@ -248,7 +238,7 @@ pub(crate) async fn retryable_steps(
     pool: &SqlitePool,
     build: &Build,
 ) -> anyhow::Result<Vec<String>> {
-    if !is_terminal(&build.status) {
+    if !crate::util::is_terminal_build_status(&build.status) {
         return Ok(Vec::new());
     }
     let results = build.step_results.as_deref().unwrap_or_default();
@@ -349,7 +339,7 @@ pub async fn retry_build_step(
     )
     .await?;
 
-    if !is_terminal(&build.status) {
+    if !crate::util::is_terminal_build_status(&build.status) {
         return Err(conflict(
             "build_not_terminal",
             "Cannot retry a step of a build that is still in progress",
@@ -408,12 +398,7 @@ pub async fn get_job_retry_artifacts(
     runner_auth: RunnerAuth,
     headers: HeaderMap,
 ) -> ApiResult<RunnerRetryArtifactsResponse> {
-    if runner_auth.runner_id != runner_id {
-        return Err(forbidden(
-            "runner_mismatch",
-            "Runner token does not match the requested runner ID",
-        ));
-    }
+    runner_auth.require(&runner_id)?;
     require_active_job_signing_grant(&state.db, &job_id, &runner_id, &headers).await?;
 
     let row = sqlx::query("SELECT config_snapshot, source_build_id FROM builds WHERE id = ?1")

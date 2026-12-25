@@ -7,7 +7,6 @@
 //! the latest result so Home never waits on a store. Only the monitor reads
 //! stores; a manual refresh marks rows due and wakes it.
 
-use crate::util::{ApiFailure, internal_err};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
@@ -28,13 +27,9 @@ use tokio::sync::{Notify, broadcast};
 use tracing::{error, warn};
 
 use crate::AppState;
-use crate::app_store_connect::AppStoreConnect;
+use crate::app_store_connect::{AppStoreConnect, AscApi};
 use crate::extractors::AuthUser;
-use crate::pipeline_publish::load_google_play;
-use crate::secrets::resolve_secret_value;
-use crate::util::{map_store_error, now_unix};
-
-use crate::util::ApiResult;
+use crate::util::{ApiFailure, ApiResult, internal_err, map_store_error, now_unix};
 
 const MONITOR_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const REFRESH_AFTER_SECS: i64 = 6 * 60 * 60;
@@ -280,11 +275,7 @@ async fn load_vitals(state: &AppState, auth: &AuthUser) -> Result<StoreVitalsRes
         .into_iter()
         .filter(|row| auth.0.allows_project(&row.project_id))
         .filter_map(|row| {
-            let store = match row.store.as_str() {
-                "google_play" => ReleaseStore::GooglePlay,
-                "app_store" => ReleaseStore::AppStore,
-                _ => return None,
-            };
+            let store = row.store.parse::<ReleaseStore>().ok()?;
             let mut versions = None;
             let vitals = row
                 .vitals_json
@@ -581,23 +572,13 @@ async fn read_play(
     http: &reqwest::Client,
     row: &DueRow,
 ) -> anyhow::Result<StoreRead> {
-    let (config, _) = load_google_play(&state.db, &row.pipeline_id)
-        .await?
-        .context("the releasing pipeline has no Google Play settings")?;
-    let service_account = resolve_secret_value(
+    let (service_account, _) = crate::release_store::play_service_account(
         &state.db,
         &state.encryption_key,
         &row.project_id,
-        Some(&row.pipeline_id),
-        &config.service_account_secret,
+        &row.pipeline_id,
     )
-    .await?
-    .with_context(|| {
-        format!(
-            "the service account secret {} is not set",
-            config.service_account_secret
-        )
-    })?;
+    .await?;
     let token = oore_google_play::access_token_with_scope(
         http,
         &service_account,

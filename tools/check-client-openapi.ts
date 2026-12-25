@@ -1,4 +1,3 @@
-import { existsSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import path from 'node:path'
 
@@ -14,22 +13,6 @@ export function specOperations(spec: OpenApiDocument) {
       HTTP_METHODS.filter((method) => method in operations).map(
         (method) => `${method.toUpperCase()} ${route}`,
       ),
-    ),
-  )
-}
-
-// Clients published before the spec shipped in the package only expose their
-// generated SDK, where each operation is `client).<method>({ ... url: '<route>'`
-// (or `client).sse.<method>(` for event streams).
-export function sdkOperations(sdk: string) {
-  const pattern = new RegExp(
-    String.raw`\)\.(?:sse\.)?(${HTTP_METHODS.join('|')})\(\{[^;]*?\burl: '([^']+)'`,
-    'g',
-  )
-  return new Set(
-    Array.from(
-      sdk.matchAll(pattern),
-      ([, method, route]) => `${method!.toUpperCase()} ${route}`,
     ),
   )
 }
@@ -63,31 +46,16 @@ async function main() {
   }
 
   const bundledSpec = path.join(clientDir, 'openapi/openapi.json')
-  if (existsSync(bundledSpec)) {
-    const clientSpec = JSON.parse(await readFile(bundledSpec, 'utf8'))
-    if (Bun.deepEquals(clientSpec, spec, true)) {
-      console.log(`@oore/client ${version} matches ${specPath}.`)
-      return
-    }
-    const { missing, extra } = compareOperations(
-      specOperations(spec),
-      specOperations(clientSpec),
-    )
-    fail(version, specPath, missing, extra)
+  const clientSpec = JSON.parse(await readFile(bundledSpec, 'utf8'))
+  if (Bun.deepEquals(clientSpec, spec, true)) {
+    console.log(`@oore/client ${version} matches ${specPath}.`)
+    return
   }
-
-  const sdk = await readFile(
-    path.join(clientDir, 'dist/generated/sdk.gen.js'),
-    'utf8',
-  )
   const { missing, extra } = compareOperations(
     specOperations(spec),
-    sdkOperations(sdk),
+    specOperations(clientSpec),
   )
-  if (missing.length || extra.length) fail(version, specPath, missing, extra)
-  console.log(
-    `@oore/client ${version} has every operation in ${specPath}. It does not bundle its spec, so schema changes are not compared.`,
-  )
+  fail(version, specPath, missing, extra)
 }
 
 function fail(

@@ -13,6 +13,7 @@ openapi = ["dep:utoipa"]
 schema = ["dep:schemars"]
 
 [dependencies]
+chrono.workspace = true
 hex.workspace = true
 schemars = { workspace = true, optional = true }
 serde.workspace = true

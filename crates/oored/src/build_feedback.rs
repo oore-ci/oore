@@ -4,10 +4,6 @@
 //! note lands on the build's timeline and goes to the project's notification
 //! channels as a `qa_feedback` event.
 
-use crate::util::ApiFailure;
-use crate::util::ApiResult;
-use crate::util::log_internal_err;
-use crate::util::{bad_request, conflict, internal_err, not_found};
 use std::sync::Arc;
 
 use axum::Json;
@@ -30,7 +26,10 @@ use crate::extractors::AuthUser;
 use crate::project_rbac::{
     ProjectPermission, require_project_permission, resolve_effective_project_role,
 };
-use crate::util::{api_err, now_unix};
+use crate::util::{
+    ApiFailure, ApiResult, api_err, bad_request, conflict, internal_err, log_internal_err,
+    not_found, now_unix, store_error,
+};
 
 /// Request body limit for the create route: a base64 screenshot plus text.
 pub const MAX_FEEDBACK_REQUEST_BYTES: usize =
@@ -38,8 +37,6 @@ pub const MAX_FEEDBACK_REQUEST_BYTES: usize =
 /// Notes one person may send in `RATE_WINDOW_SECS`, across all builds.
 const RATE_LIMIT: i64 = 10;
 const RATE_WINDOW_SECS: i64 = 10 * 60;
-
-use crate::util::store_error;
 
 fn invalid(message: impl Into<String>) -> ApiFailure {
     bad_request("invalid_input", message)
@@ -126,12 +123,7 @@ async fn authorize_build(
     build_id: &str,
     permission: ProjectPermission,
 ) -> Result<String, ApiFailure> {
-    let project_id: String = sqlx::query_scalar("SELECT project_id FROM builds WHERE id = ?1")
-        .bind(build_id)
-        .fetch_optional(pool)
-        .await
-        .map_err(|e| store_error("Failed to fetch build", e))?
-        .ok_or_else(|| not_found("not_found", "Build not found"))?;
+    let project_id = crate::logs::load_build_project_id(pool, build_id).await?;
     let effective = resolve_effective_project_role(
         pool,
         &auth.0.user_id,
@@ -140,13 +132,7 @@ async fn authorize_build(
         &auth.0.auth_source,
     )
     .await?;
-    require_project_permission(&effective, permission).map_err(|(status, body)| {
-        if status == StatusCode::NOT_FOUND {
-            not_found("not_found", "Build not found")
-        } else {
-            (status, body)
-        }
-    })?;
+    require_project_permission(&effective, permission).map_err(crate::project_rbac::hide_build)?;
     Ok(project_id)
 }
 

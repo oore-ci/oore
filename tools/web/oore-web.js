@@ -2509,7 +2509,20 @@ function detectSystemdWebService(pid) {
   )
 }
 
-function detectLaunchdWebService() {
+function launchdJobPid() {
+  for (const domain of ['system', `gui/${process.getuid()}`]) {
+    const result = spawnSync(
+      '/bin/launchctl',
+      ['print', `${domain}/${WEB_LAUNCHD_LABEL}`],
+      { encoding: 'utf8', timeout: 5000 },
+    )
+    const pid = /^\s*pid = (\d+)$/m.exec(result.stdout ?? '')?.[1]
+    if (pid) return Number(pid)
+  }
+  return null
+}
+
+function detectLaunchdWebService(pid) {
   // The installer writes a LaunchDaemon; older installs used a LaunchAgent.
   // Both set KeepAlive, so exiting after an update restarts the launcher.
   const definitions = [
@@ -2523,6 +2536,14 @@ function detectLaunchdWebService() {
   ]
   const definition = definitions.find(fileExists)
   if (definition) {
+    const jobPid = pid === null ? null : launchdJobPid()
+    if (jobPid !== null && jobPid !== pid) {
+      return {
+        managed: false,
+        service: null,
+        reason: `This oore-web was not started by launchd. The managed one is process ${jobPid}.`,
+      }
+    }
     return {
       managed: true,
       service: `launchd job ${WEB_LAUNCHD_LABEL}`,
@@ -2540,7 +2561,7 @@ function detectLaunchdWebService() {
 // `pid` is set when the caller is the serving process that will exit after
 // an update; `oore-web update` from a shell only needs the unit to exist.
 export function detectManagedWebService({ pid = null } = {}) {
-  if (process.platform === 'darwin') return detectLaunchdWebService()
+  if (process.platform === 'darwin') return detectLaunchdWebService(pid)
   if (process.platform === 'linux') return detectSystemdWebService(pid)
   return {
     managed: false,
@@ -2844,7 +2865,10 @@ export async function getWebUpdateStatus(updateState, searchParams, deps = {}) {
   const fetchHistory = deps.fetchHistory ?? fetchChannelHistory
   const now = deps.now ?? (() => Date.now())
   const metadata = readInstalledMetadata()
-  const current = parseVersion(searchParams.get('current') || metadata.version)
+  const current = parseVersion(
+    searchParams.get('current') ||
+      (metadata.version === 'unknown' ? '0.0.0' : metadata.version),
+  )
   const channel = parseChannel(
     searchParams.get('channel') ||
       metadata.channel ||

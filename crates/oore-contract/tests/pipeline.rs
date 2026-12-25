@@ -5,6 +5,7 @@
 //! launching four separate test executables on every `cargo test` run.
 
 mod pipeline {
+    mod golden;
     mod import;
     mod migrate;
     mod plans;

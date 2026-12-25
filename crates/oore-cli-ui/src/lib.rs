@@ -193,6 +193,17 @@ impl Terminal {
         }
     }
 
+    fn prompt<T>(self, ask: impl FnOnce() -> io::Result<T>) -> io::Result<PromptResult<T>> {
+        if !self.interactive {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        match ask() {
+            Ok(value) => Ok(PromptResult::Submitted(value)),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(PromptResult::Cancelled),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Prompts for one value.
     ///
     /// # Errors
@@ -208,20 +219,14 @@ impl Terminal {
     where
         T: Clone + Eq,
     {
-        if !self.interactive {
-            return Err(io::ErrorKind::NotConnected.into());
-        }
+        self.prompt(|| {
+            let mut selection = cliclack::select(prompt).initial_value(initial_value);
+            for choice in choices {
+                selection = selection.item(choice.value, choice.label, choice.hint);
+            }
 
-        let mut selection = cliclack::select(prompt).initial_value(initial_value);
-        for choice in choices {
-            selection = selection.item(choice.value, choice.label, choice.hint);
-        }
-
-        match selection.interact() {
-            Ok(value) => Ok(PromptResult::Submitted(value)),
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(PromptResult::Cancelled),
-            Err(error) => Err(error),
-        }
+            selection.interact()
+        })
     }
 
     /// Prompts for one text value.
@@ -236,19 +241,13 @@ impl Terminal {
         default: Option<&str>,
         required: bool,
     ) -> io::Result<PromptResult<String>> {
-        if !self.interactive {
-            return Err(io::ErrorKind::NotConnected.into());
-        }
-
-        let mut input = cliclack::input(prompt).required(required);
-        if let Some(default) = default {
-            input = input.default_input(default);
-        }
-        match input.interact() {
-            Ok(value) => Ok(PromptResult::Submitted(value)),
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(PromptResult::Cancelled),
-            Err(error) => Err(error),
-        }
+        self.prompt(|| {
+            let mut input = cliclack::input(prompt).required(required);
+            if let Some(default) = default {
+                input = input.default_input(default);
+            }
+            input.interact()
+        })
     }
 
     /// Prompts for one masked value.
@@ -262,19 +261,13 @@ impl Terminal {
         prompt: impl Display,
         allow_empty: bool,
     ) -> io::Result<PromptResult<String>> {
-        if !self.interactive {
-            return Err(io::ErrorKind::NotConnected.into());
-        }
-
-        let mut password = cliclack::password(prompt);
-        if allow_empty {
-            password = password.allow_empty();
-        }
-        match password.interact() {
-            Ok(value) => Ok(PromptResult::Submitted(value)),
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(PromptResult::Cancelled),
-            Err(error) => Err(error),
-        }
+        self.prompt(|| {
+            let mut password = cliclack::password(prompt);
+            if allow_empty {
+                password = password.allow_empty();
+            }
+            password.interact()
+        })
     }
 
     /// Prompts for confirmation.
@@ -288,18 +281,11 @@ impl Terminal {
         prompt: impl Display,
         initial_value: bool,
     ) -> io::Result<PromptResult<bool>> {
-        if !self.interactive {
-            return Err(io::ErrorKind::NotConnected.into());
-        }
-
-        match cliclack::confirm(prompt)
-            .initial_value(initial_value)
-            .interact()
-        {
-            Ok(value) => Ok(PromptResult::Submitted(value)),
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(PromptResult::Cancelled),
-            Err(error) => Err(error),
-        }
+        self.prompt(|| {
+            cliclack::confirm(prompt)
+                .initial_value(initial_value)
+                .interact()
+        })
     }
 }
 

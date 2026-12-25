@@ -5,8 +5,6 @@
 //! like any local repository. The first build then shows a green build and
 //! an install page in minutes.
 
-use crate::util::ApiFailure;
-use crate::util::{conflict, forbidden, internal_err};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,7 +17,9 @@ use tracing::warn;
 
 use crate::AppState;
 use crate::extractors::AuthUser;
-use crate::util::{map_store_error, resolve_oored_data_dir};
+use crate::util::{
+    ApiFailure, conflict, forbidden, internal_err, map_store_error, resolve_oored_data_dir,
+};
 
 /// `flutter create` without `pub get` takes seconds; a first run of a new
 /// Flutter install can take longer while it sets itself up.

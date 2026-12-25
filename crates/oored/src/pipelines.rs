@@ -1,6 +1,3 @@
-use crate::util::ApiFailure;
-use crate::util::SqliteRowExt;
-use crate::util::{bad_request, conflict, not_found};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -37,12 +34,12 @@ use crate::project_rbac::{
     resolve_effective_project_role,
 };
 use crate::rbac::check_permission;
-use crate::util::{map_store_error, now_unix};
+use crate::util::{
+    ApiFailure, ApiResult, SqliteRowExt, bad_request, conflict, map_store_error, not_found,
+    now_unix,
+};
 
-use crate::util::ApiResult;
 const REDACTED_ENV_VALUE: &str = "[REDACTED]";
-
-// ── Validation helpers ──────────────────────────────────────────
 
 const VALID_EVENTS: &[&str] = &["push", "pull_request", "tag_push"];
 const MAX_STAGE_COMMANDS: usize = 128;
@@ -60,6 +57,13 @@ const MAX_TRIGGER_PATTERN_LENGTH: usize = 512;
 enum ProjectTriggerMode {
     Full,
     ManualOnly,
+}
+
+fn refuse_errors(code: &str, errors: &[String]) -> Result<(), ApiFailure> {
+    if errors.is_empty() {
+        return Ok(());
+    }
+    Err(bad_request(code, errors.join("; ")))
 }
 
 fn validate_stage_commands(stage: &str, commands: &[String], errors: &mut Vec<String>) {
@@ -123,14 +127,6 @@ fn validate_platform_command_override(
     }
 }
 
-fn platform_label(platform: &BuildPlatform) -> &'static str {
-    match platform {
-        BuildPlatform::Android => "android",
-        BuildPlatform::Ios => "ios",
-        BuildPlatform::Macos => "macos",
-    }
-}
-
 fn validate_execution_config(cfg: &PipelineExecutionConfig) -> Vec<String> {
     let mut errors = Vec::new();
 
@@ -140,7 +136,7 @@ fn validate_execution_config(cfg: &PipelineExecutionConfig) -> Vec<String> {
 
     let mut seen = HashSet::new();
     for platform in &cfg.platforms {
-        let label = platform_label(platform);
+        let label = platform.as_str();
         if !seen.insert(label) {
             errors.push(format!(
                 "execution_config.platforms contains duplicate entry '{label}'"
@@ -399,8 +395,6 @@ fn validate_concurrency(cp: &ConcurrencyPolicy) -> Vec<String> {
     errors
 }
 
-// ── Workflow selection ──────────────────────────────────────────
-
 pub(crate) fn normalize_workflow_name(name: &str) -> Result<String, ApiFailure> {
     let name = name.trim();
     if !is_valid_workflow_name(name) {
@@ -585,8 +579,6 @@ pub(crate) async fn insert_pipeline_for_file(
     Ok(pipeline_id)
 }
 
-// ── Row conversion ──────────────────────────────────────────────
-
 fn row_to_pipeline(row: &sqlx::sqlite::SqliteRow) -> Pipeline {
     let trigger_config_str: String = row.get("trigger_config");
     let trigger_config: TriggerConfig =
@@ -595,28 +587,17 @@ fn row_to_pipeline(row: &sqlx::sqlite::SqliteRow) -> Pipeline {
     let concurrency_str: String = row.get("concurrency");
     let concurrency: ConcurrencyPolicy = serde_json::from_str(&concurrency_str).unwrap_or_default();
 
-    let execution_config_str: String = row
-        .try_get("execution_config")
-        .unwrap_or_else(|_| "{}".to_string());
+    let execution_config_str: String = row.get("execution_config");
     let execution_config: PipelineExecutionConfig =
         serde_json::from_str(&execution_config_str).unwrap_or_default();
 
     let enabled_int: i32 = row.get("enabled");
-    let timeout_minutes = row
-        .try_get::<i64, _>("timeout_minutes")
-        .ok()
-        .and_then(|minutes| u32::try_from(minutes).ok())
+    let timeout_minutes = u32::try_from(row.get::<i64, _>("timeout_minutes"))
         .unwrap_or(DEFAULT_BUILD_TIMEOUT_MINUTES);
-    let approval: ApprovalPolicy = row
-        .try_get::<String, _>("approval_policy")
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default();
-    let size_budget: SizeBudget = row
-        .try_get::<String, _>("size_budget")
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default();
+    let approval: ApprovalPolicy =
+        serde_json::from_str(&row.get::<String, _>("approval_policy")).unwrap_or_default();
+    let size_budget: SizeBudget =
+        serde_json::from_str(&row.get::<String, _>("size_budget")).unwrap_or_default();
 
     Pipeline {
         id: row.get("id"),
@@ -647,8 +628,6 @@ fn shape_pipeline_response(mut pipeline: Pipeline, can_manage: bool) -> Pipeline
     pipeline
 }
 
-// ── Query parameters ────────────────────────────────────────────
-
 #[derive(Debug, Deserialize)]
 pub struct ListPipelinesQuery {
     pub limit: Option<i64>,
@@ -672,21 +651,10 @@ fn pipeline_order_clause(
             ));
         }
     };
-    let direction = match direction.unwrap_or("desc") {
-        "asc" => "ASC",
-        "desc" => "DESC",
-        _ => {
-            return Err(bad_request(
-                "invalid_input",
-                "direction must be asc or desc",
-            ));
-        }
-    };
+    let direction = crate::util::sort_direction(direction)?;
 
     Ok(format!("{column} {direction}, p.id {direction}"))
 }
-
-// ── Handlers ────────────────────────────────────────────────────
 
 /// `POST /v1/projects/{project_id}/pipelines` — create a pipeline.
 pub async fn create_pipeline(
@@ -713,40 +681,22 @@ pub async fn create_pipeline(
         ));
     }
 
-    // Validate project exists
-    let project_exists: bool =
-        sqlx::query_scalar("SELECT COUNT(*) > 0 FROM projects WHERE id = ?1")
-            .bind(&project_id)
-            .fetch_one(&pool)
-            .await
-            .unwrap_or(false);
+    crate::project_rbac::require_project_exists(&pool, &project_id).await?;
 
-    if !project_exists {
-        return Err(not_found("not_found", "Project not found"));
-    }
-
-    // Validate trigger_config if provided
     let trigger_config = req.trigger_config.unwrap_or_default();
-    let tc_errors = validate_trigger_config(&trigger_config);
-    if !tc_errors.is_empty() {
-        return Err(bad_request("invalid_trigger_config", tc_errors.join("; ")));
-    }
+    refuse_errors(
+        "invalid_trigger_config",
+        &validate_trigger_config(&trigger_config),
+    )?;
     if project_trigger_mode(&pool, &project_id).await? == ProjectTriggerMode::ManualOnly {
-        let local_tc_errors = validate_manual_only_trigger_config(&trigger_config);
-        if !local_tc_errors.is_empty() {
-            return Err(bad_request(
-                "invalid_trigger_config",
-                local_tc_errors.join("; "),
-            ));
-        }
+        refuse_errors(
+            "invalid_trigger_config",
+            &validate_manual_only_trigger_config(&trigger_config),
+        )?;
     }
 
-    // Validate concurrency if provided
     let concurrency = req.concurrency.unwrap_or_default();
-    let cp_errors = validate_concurrency(&concurrency);
-    if !cp_errors.is_empty() {
-        return Err(bad_request("invalid_concurrency", cp_errors.join("; ")));
-    }
+    refuse_errors("invalid_concurrency", &validate_concurrency(&concurrency))?;
 
     // `config_path_explicit` is deprecated and ignored: the path is the file.
     let config_path = req
@@ -754,22 +704,13 @@ pub async fn create_pipeline(
         .unwrap_or_else(|| ".oore.yaml".to_string())
         .trim()
         .to_string();
-    let config_path_errors = validate_config_path(&config_path);
-    if !config_path_errors.is_empty() {
-        return Err(bad_request(
-            "invalid_config_path",
-            config_path_errors.join("; "),
-        ));
-    }
+    refuse_errors("invalid_config_path", &validate_config_path(&config_path))?;
 
     let mut execution_config = req.execution_config.unwrap_or_default();
-    let exec_errors = validate_execution_config(&execution_config);
-    if !exec_errors.is_empty() {
-        return Err(bad_request(
-            "invalid_execution_config",
-            exec_errors.join("; "),
-        ));
-    }
+    refuse_errors(
+        "invalid_execution_config",
+        &validate_execution_config(&execution_config),
+    )?;
     execution_config.runs_on =
         normalize_runner_labels(&execution_config.runs_on).expect("runs_on validated above");
 
@@ -782,9 +723,7 @@ pub async fn create_pipeline(
         size_budget.validate(),
     ]
     .concat();
-    if !gate_errors.is_empty() {
-        return Err(bad_request("invalid_input", gate_errors.join("; ")));
-    }
+    refuse_errors("invalid_input", &gate_errors)?;
 
     let workflow = match req.workflow.as_deref() {
         Some(name) => {
@@ -890,20 +829,9 @@ pub async fn list_pipelines(
     .await?;
     let can_manage = check_project_permission(&effective, ProjectPermission::ManagePipelines);
 
-    // Validate project exists
-    let project_exists: bool =
-        sqlx::query_scalar("SELECT COUNT(*) > 0 FROM projects WHERE id = ?1")
-            .bind(&project_id)
-            .fetch_one(pool)
-            .await
-            .unwrap_or(false);
+    crate::project_rbac::require_project_exists(pool, &project_id).await?;
 
-    if !project_exists {
-        return Err(not_found("not_found", "Project not found"));
-    }
-
-    let limit = params.limit.unwrap_or(50).min(200);
-    let offset = params.offset.unwrap_or(0);
+    let (limit, offset) = pipeline_page(params.limit, params.offset)?;
     let order_by = pipeline_order_clause(params.sort.as_deref(), params.direction.as_deref())?;
 
     let (total, rows) = if let Some(search) = params
@@ -912,17 +840,17 @@ pub async fn list_pipelines(
         .map(str::trim)
         .filter(|search| !search.is_empty())
     {
-        let pattern = format!("%{search}%");
+        let pattern = crate::util::like_contains(search);
         let total: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM pipelines WHERE project_id = ?1 AND name LIKE ?2",
+            "SELECT COUNT(*) FROM pipelines WHERE project_id = ?1 AND name LIKE ?2 ESCAPE '\\'",
         )
         .bind(&project_id)
         .bind(&pattern)
         .fetch_one(pool)
         .await
-        .unwrap_or(0);
+        .map_err(map_store_error("Failed to list pipelines"))?;
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT p.* FROM pipelines p WHERE p.project_id = ?1 AND p.name LIKE ?2 \
+            "SELECT p.* FROM pipelines p WHERE p.project_id = ?1 AND p.name LIKE ?2 ESCAPE '\\' \
              ORDER BY {order_by} LIMIT ?3 OFFSET ?4"
         )))
         .bind(&project_id)
@@ -938,7 +866,7 @@ pub async fn list_pipelines(
             .bind(&project_id)
             .fetch_one(pool)
             .await
-            .unwrap_or(0);
+            .map_err(map_store_error("Failed to list pipelines"))?;
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT p.* FROM pipelines p WHERE p.project_id = ?1 \
              ORDER BY {order_by} LIMIT ?2 OFFSET ?3"
@@ -972,6 +900,22 @@ pub struct ListAllPipelinesQuery {
     pub offset: Option<i64>,
 }
 
+/// The limit and offset of a pipeline list.
+fn pipeline_page(limit: Option<i64>, offset: Option<i64>) -> Result<(i64, i64), ApiFailure> {
+    let limit = limit.unwrap_or(50);
+    if limit <= 0 {
+        return Err(bad_request(
+            "invalid_input",
+            "limit must be greater than zero",
+        ));
+    }
+    let offset = offset.unwrap_or(0);
+    if offset < 0 {
+        return Err(bad_request("invalid_input", "offset must not be negative"));
+    }
+    Ok((limit.min(200), offset))
+}
+
 /// `GET /v1/pipelines` — pipelines of every app the caller can read, by
 /// app name then pipeline name.
 pub async fn list_all_pipelines(
@@ -980,18 +924,8 @@ pub async fn list_all_pipelines(
     Query(params): Query<ListAllPipelinesQuery>,
 ) -> ApiResult<ListAllPipelinesResponse> {
     let pool = &state.db;
-    let limit = params.limit.unwrap_or(50);
-    if limit <= 0 {
-        return Err(bad_request(
-            "invalid_input",
-            "limit must be greater than zero",
-        ));
-    }
-    let limit = limit.min(200) as usize;
-    let offset = params.offset.unwrap_or(0);
-    if offset < 0 {
-        return Err(bad_request("invalid_input", "offset must not be negative"));
-    }
+    let (limit, offset) = pipeline_page(params.limit, params.offset)?;
+    let limit = limit as usize;
 
     let mut conditions: Vec<String> = Vec::new();
     let mut binds: Vec<String> = Vec::new();
@@ -1036,12 +970,7 @@ pub async fn list_all_pipelines(
                 "search must be at most 200 characters",
             ));
         }
-        let escaped = search
-            .to_lowercase()
-            .replace('\\', "\\\\")
-            .replace('%', "\\%")
-            .replace('_', "\\_");
-        binds.push(format!("%{escaped}%"));
+        binds.push(crate::util::like_contains(&search.to_lowercase()));
         conditions.push(format!("lower(p.name) LIKE ?{} ESCAPE '\\'", binds.len()));
     }
     let where_clause = if conditions.is_empty() {
@@ -1154,7 +1083,7 @@ pub async fn get_pipeline(
         .bind(&pipeline_id)
         .fetch_one(pool)
         .await
-        .unwrap_or(0);
+        .map_err(map_store_error("Failed to count the builds"))?;
 
     Ok(Json(PipelineDetailResponse {
         pipeline,
@@ -1292,9 +1221,7 @@ pub async fn update_pipeline(
     let pool = &state.db;
     require_pipeline_project_permission(
         pool,
-        &auth.0.user_id,
-        &auth.0.role,
-        &auth.0.auth_source,
+        &auth.0,
         &pipeline_id,
         ProjectPermission::ManagePipelines,
     )
@@ -1342,68 +1269,54 @@ pub async fn update_pipeline(
         pipeline.config_path = config_path.trim().to_string();
     }
 
-    let path_errors = validate_config_path(&pipeline.config_path);
-    if !path_errors.is_empty() {
-        return Err(bad_request("invalid_config_path", path_errors.join("; ")));
-    }
+    refuse_errors(
+        "invalid_config_path",
+        &validate_config_path(&pipeline.config_path),
+    )?;
 
     if let Some(trigger_config) = req.trigger_config {
-        let errors = validate_trigger_config(&trigger_config);
-        if !errors.is_empty() {
-            return Err(bad_request("invalid_trigger_config", errors.join("; ")));
-        }
+        refuse_errors(
+            "invalid_trigger_config",
+            &validate_trigger_config(&trigger_config),
+        )?;
         if trigger_mode == ProjectTriggerMode::ManualOnly {
-            let local_tc_errors = validate_manual_only_trigger_config(&trigger_config);
-            if !local_tc_errors.is_empty() {
-                return Err(bad_request(
-                    "invalid_trigger_config",
-                    local_tc_errors.join("; "),
-                ));
-            }
+            refuse_errors(
+                "invalid_trigger_config",
+                &validate_manual_only_trigger_config(&trigger_config),
+            )?;
         }
         pipeline.trigger_config = trigger_config;
     }
 
     if let Some(concurrency) = req.concurrency {
-        let errors = validate_concurrency(&concurrency);
-        if !errors.is_empty() {
-            return Err(bad_request("invalid_concurrency", errors.join("; ")));
-        }
+        refuse_errors("invalid_concurrency", &validate_concurrency(&concurrency))?;
         pipeline.concurrency = concurrency;
     }
 
     if let Some(mut execution_config) = req.execution_config {
-        let errors = validate_execution_config(&execution_config);
-        if !errors.is_empty() {
-            return Err(bad_request("invalid_execution_config", errors.join("; ")));
-        }
+        refuse_errors(
+            "invalid_execution_config",
+            &validate_execution_config(&execution_config),
+        )?;
         execution_config.runs_on =
             normalize_runner_labels(&execution_config.runs_on).expect("runs_on validated above");
         pipeline.execution_config = execution_config;
     }
 
     if let Some(timeout_minutes) = req.timeout_minutes {
-        let errors = validate_timeout_minutes(timeout_minutes);
-        if !errors.is_empty() {
-            return Err(bad_request("invalid_input", errors.join("; ")));
-        }
+        refuse_errors("invalid_input", &validate_timeout_minutes(timeout_minutes))?;
         pipeline.timeout_minutes = timeout_minutes;
     }
 
     if let Some(approval) = req.approval
         && approval != pipeline.approval
     {
-        let errors = validate_approval_policy(&approval);
-        if !errors.is_empty() {
-            return Err(bad_request("invalid_input", errors.join("; ")));
-        }
+        refuse_errors("invalid_input", &validate_approval_policy(&approval))?;
         // Developers manage pipelines, but only maintainers decide who must
         // approve their builds.
         require_pipeline_project_permission(
             pool,
-            &auth.0.user_id,
-            &auth.0.role,
-            &auth.0.auth_source,
+            &auth.0,
             &pipeline_id,
             ProjectPermission::ApproveBuild,
         )
@@ -1560,18 +1473,16 @@ async fn delete_pipeline_rows(
         .await
         .map_err(map_store_error("Failed to delete pipeline"))?;
 
-    // Verify pipeline exists
     let exists: bool = sqlx::query_scalar("SELECT COUNT(*) > 0 FROM pipelines WHERE id = ?1")
         .bind(pipeline_id)
         .fetch_one(&mut *tx)
         .await
-        .unwrap_or(false);
+        .map_err(map_store_error("Failed to delete pipeline"))?;
 
     if !exists {
         return Err(not_found("not_found", "Pipeline not found"));
     }
 
-    // Check for non-terminal builds
     let active_builds: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM builds WHERE pipeline_id = ?1 \
          AND status NOT IN ('succeeded', 'failed', 'canceled', 'timed_out', 'expired')",
@@ -1579,7 +1490,7 @@ async fn delete_pipeline_rows(
     .bind(pipeline_id)
     .fetch_one(&mut *tx)
     .await
-    .unwrap_or(0);
+    .map_err(map_store_error("Failed to delete pipeline"))?;
 
     if active_builds > 0 {
         return Err(conflict(
@@ -1663,10 +1574,7 @@ fn updated_size_budget(
     let Some(requested) = requested else {
         return Ok(current);
     };
-    let errors = requested.validate();
-    if !errors.is_empty() {
-        return Err(bad_request("invalid_input", errors.join("; ")));
-    }
+    refuse_errors("invalid_input", &requested.validate())?;
     Ok(requested)
 }
 
