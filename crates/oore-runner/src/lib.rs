@@ -101,6 +101,13 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const READ_TIMEOUT: Duration = Duration::from_secs(120);
 /// Whole-request bound for the small JSON calls to the backend.
 const CONTROL_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Time from one empty claim to the next. The backend may hold a claim open
+/// this long until a build is ready; one that answers at once, such as an
+/// older backend, is asked again only when it has passed. Proxies cut idle
+/// requests after 10 seconds or more, so keep it below that.
+const CLAIM_INTERVAL: Duration = Duration::from_secs(5);
+/// Wait before the next claim once claims keep failing.
+const CLAIM_RETRY_DELAY: Duration = Duration::from_secs(15);
 /// How long the runner keeps trying to deliver a build's final status.
 const FINAL_REPORT_WINDOW: Duration = Duration::from_secs(600);
 /// How much of `FINAL_REPORT_WINDOW` the build's last log lines may take. The
@@ -3751,7 +3758,50 @@ pub async fn run_runner_forever(
     let mut active_build_ids: Vec<String> = Vec::new();
     // Eviction waits until no build uses the caches.
     let mut caches_need_maintenance = false;
+    // At most one claim is open. It is never dropped early, or a build
+    // assigned at that moment would wait for the next claim to free it.
+    let mut open_claim = None;
+    let mut last_claim_failed = false;
+    let mut next_claim_at = tokio::time::Instant::now();
     loop {
+        if open_claim.is_none() && tokio::time::Instant::now() >= next_claim_at {
+            // Crash recovery, eviction, purges, VM sweeps and updates touch
+            // state that running builds use, so they wait until every slot is
+            // free.
+            if builds.is_empty() {
+                if runner_should_retire(&mut release_watch) {
+                    println!(
+                        "A committed runner update is ready; no build is active, exiting for a clean restart"
+                    );
+                    return Ok(());
+                }
+                if let Err(error) = reconcile_stale_runner_mutations() {
+                    eprintln!(
+                        "Refusing to claim work until stale runner state is cleaned: {error:#}"
+                    );
+                    next_claim_at = tokio::time::Instant::now() + CLAIM_RETRY_DELAY;
+                    continue;
+                }
+                if let Some(caches) = &caches {
+                    if std::mem::take(&mut caches_need_maintenance) {
+                        run_cache_maintenance(caches.clone(), cache_report.clone()).await;
+                    }
+                    purge_caches_if_requested(caches, &cache_report).await;
+                }
+                if let Some(upkeep) = vm_upkeep.as_mut() {
+                    upkeep.run(&config.runner_id, &cache_report).await;
+                }
+            }
+            next_claim_at = tokio::time::Instant::now() + CLAIM_INTERVAL;
+            if builds.len() < build_slots.load(Ordering::Relaxed).max(1) as usize {
+                let active = active_build_ids.clone();
+                let (client, daemon_url, config) = (&client, &daemon_url, &config);
+                open_claim = Some(Box::pin(async move {
+                    claim_job(client, daemon_url, config, &active).await
+                }));
+            }
+        }
+
         tokio::select! {
             fatal = fatal_rx.recv() => {
                 match fatal {
@@ -3778,57 +3828,43 @@ pub async fn run_runner_forever(
                     Err(error) if terminal_runner_error(&error) => return Err(error),
                     Err(error) => eprintln!("Error during build {}: {error:#}", finished.build_id),
                 }
+                next_claim_at = tokio::time::Instant::now();
             }
-            _ = tokio::time::sleep(Duration::from_secs(5)) => {}
-        }
-
-        // Crash recovery, eviction, purges, VM sweeps and updates touch state
-        // that running builds use, so they wait until every slot is free.
-        if builds.is_empty() {
-            if runner_should_retire(&mut release_watch) {
-                println!(
-                    "A committed runner update is ready; no build is active, exiting for a clean restart"
-                );
-                return Ok(());
-            }
-            if let Err(error) = reconcile_stale_runner_mutations() {
-                eprintln!("Refusing to claim work until stale runner state is cleaned: {error:#}");
-                tokio::time::sleep(Duration::from_secs(10)).await;
-                continue;
-            }
-            if let Some(caches) = &caches {
-                if std::mem::take(&mut caches_need_maintenance) {
-                    run_cache_maintenance(caches.clone(), cache_report.clone()).await;
+            claimed = async {
+                match open_claim.as_mut() {
+                    Some(claim) => claim.await,
+                    None => std::future::pending().await,
                 }
-                purge_caches_if_requested(caches, &cache_report).await;
-            }
-            if let Some(upkeep) = vm_upkeep.as_mut() {
-                upkeep.run(&config.runner_id, &cache_report).await;
-            }
-        }
-
-        while builds.len() < build_slots.load(Ordering::Relaxed).max(1) as usize {
-            match claim_job(&client, &daemon_url, &config, &active_build_ids).await {
-                Ok(Some(job)) => {
-                    active_build_ids.push(job.build_id.clone());
-                    builds.spawn(run_claimed_job(
-                        job,
-                        client.clone(),
-                        daemon_url.clone(),
-                        config.clone(),
-                        caches.clone(),
-                    ));
-                }
-                Ok(None) => break,
-                Err(error) if terminal_runner_error(&error) => return Err(error),
-                Err(error) => {
-                    eprintln!("Error during claim: {error:#}");
-                    if builds.is_empty() {
-                        tokio::time::sleep(Duration::from_secs(10)).await;
+            } => {
+                open_claim = None;
+                let failed = claimed.is_err();
+                match claimed {
+                    Ok(Some(job)) => {
+                        active_build_ids.push(job.build_id.clone());
+                        builds.spawn(run_claimed_job(
+                            job,
+                            client.clone(),
+                            daemon_url.clone(),
+                            config.clone(),
+                            caches.clone(),
+                        ));
+                        // Fill the other slots.
+                        next_claim_at = tokio::time::Instant::now();
                     }
-                    break;
+                    Ok(None) => {}
+                    Err(error) if terminal_runner_error(&error) => return Err(error),
+                    Err(error) => {
+                        eprintln!("Error during claim: {error:#}");
+                        // A backend restart cuts the open claim, so the first
+                        // failure keeps the normal pace.
+                        if last_claim_failed && builds.is_empty() {
+                            next_claim_at = tokio::time::Instant::now() + CLAIM_RETRY_DELAY;
+                        }
+                    }
                 }
+                last_claim_failed = failed;
             }
+            _ = tokio::time::sleep_until(next_claim_at), if open_claim.is_none() => {}
         }
     }
 }
@@ -3978,8 +4014,9 @@ struct FinishedBuild {
     result: anyhow::Result<()>,
 }
 
-/// Claims the next build. `active_build_ids` are the builds the other slots
-/// are still running, which the backend must not release.
+/// Claims the next build, letting the backend wait up to `CLAIM_INTERVAL` for
+/// one. `active_build_ids` are the builds the other slots are still running,
+/// which the backend must not release.
 async fn claim_job(
     client: &reqwest::Client,
     daemon_url: &str,
@@ -3996,6 +4033,7 @@ async fn claim_job(
             protocol_version: RUNNER_PROTOCOL_VERSION,
             active_build_ids: active_build_ids.to_vec(),
         })
+        .header("prefer", format!("wait={}", CLAIM_INTERVAL.as_secs()))
         .timeout(CONTROL_REQUEST_TIMEOUT)
         .send()
         .await?;
@@ -10808,6 +10846,65 @@ mod artifact_reservation_tests {
         let (url, server) = mock(&[(400, body), (201, "{}")]).await;
         assert!(reserve(&url, "aab").await.is_err());
         assert_eq!(server.await.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod claim_tests {
+    use super::test_support::{claimed_job, mock_http_replies, runner_config};
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn a_claim_asks_the_backend_to_wait_for_a_build() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let backend = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = String::new();
+            while !request.ends_with('}') {
+                let mut buf = [0u8; 1024];
+                let read = socket.read(&mut buf).await.unwrap();
+                assert_ne!(read, 0, "request ended early: {request}");
+                request.push_str(std::str::from_utf8(&buf[..read]).unwrap());
+            }
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 12\r\n\r\n{\"job\":null}")
+                .await
+                .unwrap();
+            request
+        });
+        let client = runner_http_client().unwrap();
+        let job = claim_job(&client, &url, &runner_config(&url), &[]).await;
+        assert!(job.unwrap().is_none());
+        let request = backend.await.unwrap();
+        assert!(request.contains("\r\nprefer: wait=5\r\n"), "{request}");
+        // The body is the one older backends know.
+        let body = request.split("\r\n\r\n").nth(1).unwrap();
+        assert_eq!(
+            body,
+            format!("{{\"protocol_version\":{RUNNER_PROTOCOL_VERSION}}}")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_claim_returns_the_build_or_the_refusal() {
+        let job = claimed_job("b1", serde_json::json!({}), None);
+        let (url, server) = mock_http_replies(vec![
+            (200, serde_json::json!({ "job": job }).to_string()),
+            (502, "{}".to_string()),
+            (401, "{}".to_string()),
+        ])
+        .await;
+        let client = runner_http_client().unwrap();
+        let config = runner_config(&url);
+        let claimed = claim_job(&client, &url, &config, &[]).await.unwrap();
+        assert_eq!(claimed.unwrap().build_id, "b1");
+        let cut = claim_job(&client, &url, &config, &[]).await.unwrap_err();
+        assert!(!terminal_runner_error(&cut));
+        let refused = claim_job(&client, &url, &config, &[]).await.unwrap_err();
+        assert!(terminal_runner_error(&refused));
+        assert_eq!(server.await.len(), 3);
     }
 }
 
