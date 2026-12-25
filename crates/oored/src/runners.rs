@@ -735,6 +735,7 @@ const NEXT_ELIGIBLE_BUILD_SQL: &str = concat!(
            AND incident.resource_id = inst.integration_id \
            AND incident.reason IN ('expired', 'rejected', 'refresh_failed') \
        ) \
+       AND b.id NOT IN (SELECT value FROM json_each(?2)) \
      ORDER BY b.queued_at ASC, b.id ASC LIMIT 1",
 );
 
@@ -745,13 +746,17 @@ const NEXT_ELIGIBLE_BUILD_SQL: &str = concat!(
 /// work that needs labels this runner lacks, and work from a pipeline already
 /// at its `max_concurrent` limit, from starving later eligible builds. A
 /// pipeline with no limit runs as many builds as the runners have slots. A
-/// runner already running `max_concurrent_builds` builds gets none.
+/// runner already running `max_concurrent_builds` builds gets none. Nor does it
+/// get a build in `active`: one it holds went back to the queue while it could
+/// not reach the backend, and it would run that build twice.
 async fn next_eligible_build(
     pool: &sqlx::SqlitePool,
     runner_id: &str,
+    active: &[String],
 ) -> sqlx::Result<Option<sqlx::sqlite::SqliteRow>> {
     sqlx::query(NEXT_ELIGIBLE_BUILD_SQL)
         .bind(runner_id)
+        .bind(serde_json::json!(active).to_string())
         .fetch_optional(pool)
         .await
 }
@@ -832,6 +837,11 @@ pub(crate) async fn release_runner_builds_except(
 /// Longest an empty claim is held open. Keep it well under proxy timeouts.
 const MAX_CLAIM_HOLD: Duration = Duration::from_secs(10);
 
+/// How long the runner of a held claim has to say that the build started, which
+/// it does as soon as it has the answer. One that lost power or network while
+/// it waited cannot be told apart until then.
+const CLAIM_CONFIRM_WINDOW: Duration = Duration::from_secs(15);
+
 /// Wakes held claims to look at the queue again.
 static CLAIM_WAKE: Notify = Notify::const_new();
 /// Runners look for a build one at a time, so a build that wakes all of them
@@ -900,15 +910,24 @@ pub async fn claim_job(
     fail_credential_blocked_builds(pool).await?;
 
     // The wait holds no database connection and no turn.
-    let deadline = Instant::now() + claim_hold(&headers);
+    let hold = claim_hold(&headers);
+    let deadline = Instant::now() + hold;
     loop {
         // Listen before looking, so a build queued in between still wakes it.
         let mut wake = pin!(CLAIM_WAKE.notified());
         wake.as_mut().enable();
         let job = {
             let _turn = CLAIM_TURN.lock().await;
-            claim_next_build(pool, &runner_id).await?
+            claim_next_build(pool, &runner_id, &req.active_build_ids).await?
         };
+        if let Some(job) = job.as_ref().filter(|_| !hold.is_zero()) {
+            let (pool, build_id) = (pool.clone(), job.build_id.clone());
+            let signing_token_hash = hash_token(&job.signing_token);
+            tokio::spawn(async move {
+                tokio::time::sleep(CLAIM_CONFIRM_WINDOW).await;
+                requeue_unconfirmed_claim(&pool, &build_id, &signing_token_hash).await;
+            });
+        }
         if job.is_some()
             || Instant::now() >= deadline
             || tokio::time::timeout_at(deadline, wake).await.is_err()
@@ -918,12 +937,46 @@ pub async fn claim_job(
     }
 }
 
+/// Puts a build back in the queue if the runner that claimed it with this
+/// signing grant has not said that it started.
+async fn requeue_unconfirmed_claim(
+    pool: &sqlx::SqlitePool,
+    build_id: &str,
+    signing_token_hash: &str,
+) {
+    let claimed = sqlx::query(
+        "SELECT runner_id, signing_token_hash FROM builds \
+         WHERE id = ?1 AND status = 'assigned' AND signing_token_hash = ?2",
+    )
+    .bind(build_id)
+    .bind(signing_token_hash)
+    .fetch_optional(pool)
+    .await;
+    // The lease monitor requeues it later if this fails.
+    let Ok(Some(row)) = claimed else { return };
+    let requeued = transition_build_with_results(
+        pool,
+        build_id,
+        Some(&BuildClaim::from_row(&row)),
+        BuildStatus::Queued,
+        Some("system"),
+        Some("the runner did not confirm the build"),
+        None,
+    )
+    .await;
+    match requeued {
+        Ok(_) => info!(build_id, "requeued a build its runner did not confirm"),
+        Err(e) => warn!(build_id, error = ?e, "could not requeue an unconfirmed build"),
+    }
+}
+
 /// Assigns the oldest build the runner may take, if there is one.
 async fn claim_next_build(
     pool: &sqlx::SqlitePool,
     runner_id: &str,
+    active: &[String],
 ) -> Result<Option<ClaimedJob>, ApiFailure> {
-    let Some(build_row) = next_eligible_build(pool, runner_id)
+    let Some(build_row) = next_eligible_build(pool, runner_id, active)
         .await
         .map_err(map_store_error("Failed to query builds"))?
     else {
@@ -1726,7 +1779,7 @@ mod tests {
     }
 
     async fn next_build_id(pool: &sqlx::SqlitePool, runner_id: &str) -> Option<String> {
-        next_eligible_build(pool, runner_id)
+        next_eligible_build(pool, runner_id, &[])
             .await
             .unwrap()
             .map(|row| row.get("id"))

@@ -432,7 +432,7 @@ pub async fn list_projects(
         projects_query
             .push("EXISTS (SELECT 1 FROM user_favorite_projects f WHERE f.project_id = p.id AND f.user_id = ")
             .push_bind(auth.0.user_id.clone())
-            .push(") DESC, COALESCE((SELECT MAX(b.created_at) FROM builds b WHERE b.project_id = p.id), p.created_at) DESC, p.id DESC");
+            .push(") DESC, COALESCE((SELECT MAX(b.created_at) FROM builds b WHERE b.project_id = p.id AND b.created_at >= 0), p.created_at) DESC, p.id DESC");
     } else {
         projects_query.push(order_by);
     }

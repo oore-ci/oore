@@ -63,3 +63,4 @@ security-framework.workspace = true
 
 [dev-dependencies]
 sqlx = { workspace = true, features = ["sqlite-deserialize"] }
+tokio = { workspace = true, features = ["test-util"] }

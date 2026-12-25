@@ -2,6 +2,7 @@
 //! build during an outage, and disconnecting.
 
 use std::sync::atomic::{AtomicU16, Ordering};
+use std::time::Duration;
 
 use axum::extract::Request;
 use axum::http::HeaderMap;
@@ -17,6 +18,8 @@ const KEY: [u8; 32] = [7; 32];
 struct GitLab {
     token_status: AtomicU16,
     file_status: AtomicU16,
+    /// Gets a permit when a token is asked for.
+    token_asked: tokio::sync::Notify,
 }
 
 /// A source `src` on a loopback GitLab, whose OAuth token has expired, with
@@ -25,6 +28,7 @@ async fn source() -> (SqlitePool, Arc<GitLab>) {
     let gitlab = Arc::new(GitLab {
         token_status: AtomicU16::new(200),
         file_status: AtomicU16::new(404),
+        token_asked: tokio::sync::Notify::new(),
     });
     let answers = gitlab.clone();
     let app = axum::Router::new().fallback(move |request: Request| {
@@ -32,6 +36,7 @@ async fn source() -> (SqlitePool, Arc<GitLab>) {
         async move {
             let path = request.uri().path().to_string();
             if path == "/oauth/token" {
+                answers.token_asked.notify_one();
                 let status = answers.token_status.load(Ordering::SeqCst);
                 let body = serde_json::json!({
                     "access_token": "fresh", "refresh_token": "next", "expires_in": 7200,
@@ -131,6 +136,19 @@ async fn an_outage_keeps_the_source_on_and_a_refusal_turns_it_off() {
     let (code, _) = access_token(&pool, &KEY, "src").await.unwrap_err();
     assert_eq!(code, StatusCode::CONFLICT);
     assert_eq!(status(&pool).await, "error");
+}
+
+#[tokio::test]
+async fn a_renewal_is_stored_even_if_the_reader_leaves() {
+    let (pool, gitlab) = source().await;
+    tokio::select! {
+        biased;
+        () = gitlab.token_asked.notified() => {}
+        _ = access_token(&pool, &KEY, "src") => panic!("GitLab was not asked"),
+    }
+    // The next reader waits for that renewal instead of using the old token again.
+    gitlab.token_status.store(400, Ordering::SeqCst);
+    assert_eq!(access_token(&pool, &KEY, "src").await.unwrap(), "fresh");
 }
 
 #[tokio::test]
@@ -285,4 +303,74 @@ async fn a_source_with_two_saved_accounts_reconnects() {
         result.unwrap();
         assert_eq!(saved, accounts(&both));
     }
+}
+
+type Pieces = tokio::sync::mpsc::UnboundedSender<Result<&'static str, std::io::Error>>;
+
+/// Starts a loopback server that answers with the pieces the sender gives it.
+async fn piece_server() -> (url::Url, Pieces) {
+    let (sender, pieces) = tokio::sync::mpsc::unbounded_channel();
+    let body = Arc::new(std::sync::Mutex::new(Some(Body::from_stream(
+        tokio_stream::wrappers::UnboundedReceiverStream::new(pieces),
+    ))));
+    let app = axum::Router::new()
+        .fallback(move || async move { body.lock().unwrap().take().unwrap().into_response() });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (url.parse().unwrap(), sender)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_git_transfer_lasts_while_gitlab_keeps_sending() {
+    // The clock moves only where the test says so: a blocking task keeps it
+    // from jumping ahead while an answer is on its way.
+    let (_clock, held) = std::sync::mpsc::channel::<()>();
+    tokio::task::spawn_blocking(move || held.recv());
+
+    // Reads one piece that GitLab sends after so many seconds.
+    async fn piece(
+        response: &mut reqwest::Response,
+        sender: &Pieces,
+        seconds: u64,
+    ) -> reqwest::Result<Option<axum::body::Bytes>> {
+        let send = async {
+            tokio::time::advance(Duration::from_secs(seconds)).await;
+            // The client may have given up.
+            let _ = sender.send(Ok("pack"));
+        };
+        tokio::join!(response.chunk(), send).0
+    }
+    let transfer = async |limit| {
+        let (url, sender) = piece_server().await;
+        sender.send(Ok("pack")).unwrap();
+        let request = git_transfer(Method::POST, url, Duration::from_secs(limit)).unwrap();
+        let mut response = request.send().await.unwrap();
+        assert_eq!(response.chunk().await.unwrap().unwrap(), "pack");
+        (response, sender)
+    };
+
+    // An hour, in which every pause is longer than an API call may take.
+    let (mut response, sender) = transfer(3700).await;
+    for _ in 0..60 {
+        let read = piece(&mut response, &sender, 60).await.unwrap();
+        assert_eq!(read.unwrap(), "pack");
+    }
+    // Then the time limit of the build.
+    let error = piece(&mut response, &sender, 110).await.unwrap_err();
+    assert!(error.is_timeout(), "{error:?}");
+
+    // Stuck.
+    let (mut response, sender) = transfer(3700).await;
+    let error = piece(&mut response, &sender, 121).await.unwrap_err();
+    assert!(error.is_timeout(), "{error:?}");
+
+    // API calls keep their short limit.
+    let (url, sender) = piece_server().await;
+    sender.send(Ok("json")).unwrap();
+    let request = gitlab_http_client().unwrap().get(url);
+    let mut response = request.send().await.unwrap();
+    response.chunk().await.unwrap();
+    let error = piece(&mut response, &sender, 16).await.unwrap_err();
+    assert!(error.is_timeout(), "{error:?}");
 }

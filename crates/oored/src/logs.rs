@@ -576,7 +576,10 @@ async fn store_log_chunks(
         );
         qb.push_values(batch, |mut b, chunk| {
             let content = crate::util::truncate_bytes(&chunk.content, MAX_LINE_BYTES);
-            b.push_bind(Uuid::new_v4().to_string())
+            // Time-ordered, so the lines of a batch share a few pages of the id
+            // index instead of touching a random page each. Order by
+            // `sequence`, never by id: older rows have random ids.
+            b.push_bind(Uuid::now_v7().to_string())
                 .push_bind(build_id)
                 .push_bind(chunk.sequence)
                 .push_bind(content)
@@ -1114,5 +1117,99 @@ mod tests {
         let rows = stored(&pool).await;
         assert_eq!(rows.len() as i64, MAX_LOG_LINES_PER_BUILD);
         assert!(rows.iter().all(|(_, content)| content.starts_with("line ")));
+    }
+
+    async fn ids(pool: &sqlx::SqlitePool) -> Vec<String> {
+        sqlx::query_scalar("SELECT id FROM build_logs WHERE build_id = 'b1' ORDER BY sequence")
+            .fetch_all(pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn new_lines_get_ids_in_the_order_they_are_stored() {
+        let pool = pool().await;
+        for start in [0, 250, 251] {
+            store_log_chunks(&pool, "b1", &lines(start..start + 250), 0)
+                .await
+                .unwrap();
+        }
+
+        let ids = ids(&pool).await;
+        assert_eq!(ids.len(), 501);
+        assert!(ids.iter().all(|id| id.len() == 36));
+        assert!(ids.is_sorted_by(|a, b| a < b));
+    }
+
+    /// Rows from before the update have random ids, and a clock that was once
+    /// ahead leaves ids above the new ones. Neither may decide which lines are
+    /// read, trimmed or refused.
+    #[tokio::test]
+    async fn stored_ids_never_decide_the_order_of_lines() {
+        let old = 6_000;
+        let total = MAX_LOG_LINES_PER_BUILD + 500;
+        let future = |sequence: i64| format!("7fffffff-ffff-7000-8000-{:012x}", old - sequence);
+        let random = |_| Uuid::new_v4().to_string();
+        let lowest = |sequence: i64| format!("00000000-0000-4000-8000-{:012x}", old - sequence);
+        let kinds: [&dyn Fn(i64) -> String; 3] = [&random, &future, &lowest];
+        for old_id in kinds {
+            let pool = pool().await;
+            let mut tx = pool.begin().await.unwrap();
+            for sequence in 0..old {
+                sqlx::query(
+                    "INSERT INTO build_logs (id, build_id, sequence, content, stream, created_at) \
+                     VALUES (?1, 'b1', ?2, ?3, 'stdout', 0)",
+                )
+                .bind(old_id(sequence))
+                .bind(sequence)
+                .bind(format!("line {sequence}"))
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            }
+            tx.commit().await.unwrap();
+            let before = ids(&pool).await;
+
+            // A request the runner repeats: half of it was stored before.
+            let appended = store_log_chunks(&pool, "b1", &lines(old - 50..old + 50), 0)
+                .await
+                .unwrap();
+            assert_eq!(appended, 50);
+            assert_eq!(ids(&pool).await[..old as usize], before);
+
+            let mut next = old + 50;
+            while next < total {
+                let end = (next + 500).min(total);
+                store_log_chunks(&pool, "b1", &lines(next..end), 0)
+                    .await
+                    .unwrap();
+                next = end;
+            }
+
+            let omitted = 501;
+            let mut expected: Vec<i64> = (0..=LOG_HEAD_LINES).collect();
+            expected.extend(LOG_HEAD_LINES + omitted..total);
+            let rows = stored(&pool).await;
+            assert_eq!(rows.iter().map(|row| row.0).collect::<Vec<_>>(), expected);
+            let marker = &rows[LOG_HEAD_LINES as usize].1;
+            assert!(marker.starts_with("[oore] 501 log lines omitted."));
+
+            // Search, step and tail read all rows; a live stream reads pages.
+            let all = load_step_log_rows(&pool, "b1").await.unwrap();
+            assert_eq!(
+                all.iter().map(|row| row.sequence).collect::<Vec<_>>(),
+                expected
+            );
+            let mut streamed: Vec<i64> = Vec::new();
+            loop {
+                let after = streamed.last().copied().unwrap_or(-1);
+                let page = load_pending_log_page(&pool, "b1", after).await.unwrap();
+                if page.is_empty() {
+                    break;
+                }
+                streamed.extend(page.iter().map(|chunk| chunk.sequence));
+            }
+            assert_eq!(streamed, expected);
+        }
     }
 }
