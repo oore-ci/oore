@@ -2275,30 +2275,43 @@ async fn send_email_notification(
     }
     let transport = builder.build();
 
-    let send = async |recipient: &str| -> anyhow::Result<()> {
+    let build = |recipient: &str| -> anyhow::Result<Message> {
         let to: Mailbox = recipient
             .parse()
             .map_err(|e| anyhow::anyhow!("invalid recipient '{recipient}': {e}"))?;
 
-        let email = Message::builder()
+        Ok(Message::builder()
             .from(from.clone())
             .to(to)
             .subject(subject)
             .header(ContentType::TEXT_HTML)
-            .body(html_body.to_string())?;
-
-        tokio::time::timeout(Duration::from_secs(30), transport.send(email))
-            .await
-            .map_err(|_| anyhow::anyhow!("SMTP send timed out after 30s"))??;
-        Ok(())
+            .body(html_body.to_string())?)
     };
     let mut recipients = Vec::new();
     let mut first_error = None;
-    for recipient in &config.recipients {
-        if let Err(error) = send(recipient).await {
-            recipients.push(recipient.clone());
-            first_error.get_or_insert(error);
+    for (index, recipient) in config.recipients.iter().enumerate() {
+        let (error, server_answered) = match build(recipient) {
+            Err(error) => (error, true),
+            Ok(email) => {
+                match tokio::time::timeout(SMTP_SEND_TIMEOUT, transport.send(email)).await {
+                    Ok(Ok(_)) => continue,
+                    // The message already names its cause.
+                    Ok(Err(error)) => (
+                        anyhow::anyhow!("{error}"),
+                        error.is_permanent() || error.is_transient(),
+                    ),
+                    Err(_) => (anyhow::anyhow!("SMTP send timed out"), false),
+                }
+            }
+        };
+        first_error.get_or_insert(error);
+        if !server_answered {
+            // A server that does not answer would hold every further recipient
+            // for the full timeout, past the lease on this delivery.
+            recipients.extend_from_slice(&config.recipients[index..]);
+            break;
         }
+        recipients.push(recipient.clone());
     }
     match first_error {
         Some(error) => Err(EmailFailure {
@@ -2309,6 +2322,12 @@ async fn send_email_notification(
         None => Ok(()),
     }
 }
+
+const SMTP_SEND_TIMEOUT: Duration = if cfg!(test) {
+    Duration::from_millis(500)
+} else {
+    Duration::from_secs(30)
+};
 
 /// An email that did not reach every recipient.
 #[derive(Debug)]
@@ -3273,6 +3292,33 @@ mod tests {
         assert_eq!(*reached.lock().unwrap(), ["a@acme.test", "b@acme.test"]);
         let left = deliveries(&pool).await;
         assert_eq!((left[0].2.as_str(), left[0].3), ("pending", 2));
+    }
+
+    #[tokio::test]
+    async fn a_mail_server_that_hangs_is_tried_once() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = connections.clone();
+        tokio::spawn(async move {
+            let mut open = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                open.push(socket);
+            }
+        });
+        let config: SmtpConfig = serde_json::from_value(serde_json::json!({
+            "host": "127.0.0.1", "port": port, "username": "", "password": "",
+            "from_address": "ci@acme.test", "tls_mode": "none",
+            "recipients": ["a@acme.test", "b@acme.test", "c@acme.test"],
+        }))
+        .unwrap();
+        let error = send_email_notification(&config, "Hi", "Hi")
+            .await
+            .unwrap_err();
+        let failure = error.downcast_ref::<EmailFailure>().unwrap();
+        assert_eq!(failure.recipients, config.recipients);
+        assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

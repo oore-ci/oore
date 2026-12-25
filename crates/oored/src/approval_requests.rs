@@ -420,7 +420,15 @@ fn redact(value: &mut serde_json::Value) {
         serde_json::Value::Object(map) => {
             for (key, item) in map.iter_mut() {
                 let lower = key.to_ascii_lowercase();
-                if SECRET_KEYS.iter().any(|s| lower.contains(s)) && !item.is_null() {
+                // Which secret or token it is, and whether there is one, is
+                // what a person needs to decide.
+                let harmless = item.is_null()
+                    || item.is_boolean()
+                    || lower.ends_with("_id")
+                    || lower.ends_with("_name")
+                    || lower == "content_type"
+                    || (lower == "secret" && item.is_object());
+                if !harmless && SECRET_KEYS.iter().any(|s| lower.contains(s)) {
                     *item = serde_json::Value::String("(hidden)".to_string());
                 } else {
                     redact(item);
@@ -832,6 +840,7 @@ pub async fn approve_approval_request(
         .filter(|(name, _)| *name == header::HOST || name.as_str().starts_with("x-forwarded-"))
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect();
+    let lacks_role = role_level(&auth.0.role) < role_level(&session.role);
     let result = replay(&state, &row, session, &auth.0, connect_info, forwarded).await;
     let (status, body) = match result {
         Ok(answer) => answer,
@@ -845,6 +854,21 @@ pub async fn approve_approval_request(
             return Ok(Json(to_view(&state, &row, Some(&auth.0)).await));
         }
     };
+    if lacks_role && refused_for_role(status, &body) {
+        // Somebody with the role can still approve it.
+        sqlx::query(
+            "UPDATE approval_requests SET status = 'pending', decided_by = NULL, \
+             decided_at = NULL WHERE id = ?1 AND status = 'running'",
+        )
+        .bind(&id)
+        .execute(pool)
+        .await
+        .map_err(store_error("Failed to keep the request open"))?;
+        return Err(forbidden(
+            "approval_not_allowed",
+            "You cannot do this yourself, so you cannot approve it",
+        ));
+    }
     finish(&state, &id, "approved", status, &body).await?;
     info!(approval_request_id = %id, status, "approved call ran");
 
@@ -853,6 +877,17 @@ pub async fn approve_approval_request(
         .map_err(store_error("Failed to load the approval request"))?
         .ok_or_else(not_pending)?;
     Ok(Json(to_view(&state, &row, Some(&auth.0)).await))
+}
+
+/// Whether an answer says the caller's role is too low, before anything ran.
+fn refused_for_role(status: u16, body: &[u8]) -> bool {
+    status == 403
+        && serde_json::from_slice::<serde_json::Value>(body).is_ok_and(|body| {
+            matches!(
+                body["code"].as_str(),
+                Some("role_escalation" | "insufficient_role")
+            )
+        })
 }
 
 /// Send the stored call through the router as the token, gates off, and
