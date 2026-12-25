@@ -10,12 +10,10 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::Json;
-use axum::extract::{Path, State};
 use oore_contract::{
-    AppStoreDestination, AppStorePublishConfig, AppStoreReleaseNote, IosExportMethod,
-    PipelineAppStorePublishResponse, Release, ReleasePolicy, ReleaseState, ReleaseStore,
-    RunnerAppStorePublishPlan, RunnerAppStoreUploadCredentials, RunnerPublishResult,
+    AppStoreDestination, AppStorePublishConfig, AppStoreReleaseNote, IosExportMethod, Release,
+    ReleasePolicy, ReleaseState, ReleaseStore, RunnerAppStorePublishPlan,
+    RunnerAppStoreUploadCredentials, RunnerPublishResult,
 };
 use serde_json::Value;
 use sqlx::{FromRow, SqlitePool};
@@ -28,16 +26,14 @@ use crate::app_store_connect::{
 };
 use crate::apple_api::AppleApiCredentials;
 use crate::crypto;
-use crate::extractors::AuthUser;
 use crate::phased_release;
-use crate::project_rbac::{ProjectPermission, require_pipeline_project_permission};
 use crate::releases::{
     self, BoxFuture, NewRelease, Promoted, PromotionRefused, PromotionTarget, ReleaseActor,
     ReleaseChange, ReleaseDeps, ReleaseError, ReleaseStoreClient, StoreChange, StoreSubmission,
 };
 use crate::signing_identities::JobAppStore;
 use crate::store_readiness;
-use crate::util::{ApiResult, bad_request, map_store_error, now_unix};
+use crate::util::now_unix;
 
 const STORE: &str = "app_store";
 const MAX_GROUPS: usize = 20;
@@ -283,19 +279,6 @@ async fn load_signing_key_row_as(
     .await
 }
 
-/// Whether the pipeline's app holds an iOS identity with App Store profiles.
-async fn app_has_app_store_identity(pool: &SqlitePool, pipeline_id: &str) -> sqlx::Result<bool> {
-    sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM project_signing_identities i \
-         JOIN pipelines p ON p.project_id = i.project_id \
-         WHERE p.id = ?1 AND i.kind = 'ios_distribution' \
-           AND json_extract(i.summary, '$.export_method') = 'app_store')",
-    )
-    .bind(pipeline_id)
-    .fetch_one(pool)
-    .await
-}
-
 fn decrypt_credentials(
     row: &SigningKeyRow,
     encryption_key: &[u8],
@@ -312,148 +295,6 @@ fn decrypt_credentials(
         issuer_id,
         private_key_pem: crypto::decrypt(encrypted, encryption_key)?,
     }))
-}
-
-async fn build_response(
-    pool: &SqlitePool,
-    pipeline_id: &str,
-) -> sqlx::Result<PipelineAppStorePublishResponse> {
-    let stored = load_config(pool, pipeline_id).await?;
-    let signing = load_signing_key_row(pool, pipeline_id).await?;
-    let (config, updated_at) = match stored {
-        Some((config, updated_at)) => (config, Some(updated_at)),
-        None => (AppStorePublishConfig::default(), None),
-    };
-    // A workflow can sign with an App Store identity from the app's library
-    // even when the pipeline's own iOS signing is ad hoc.
-    let app_store_export = signing.as_ref().is_some_and(|row| {
-        row.enabled != 0
-            && IosExportMethod::from_stored(&row.export_method) == IosExportMethod::AppStore
-    }) || app_has_app_store_identity(pool, pipeline_id).await?;
-    Ok(PipelineAppStorePublishResponse {
-        pipeline_id: pipeline_id.to_string(),
-        config,
-        has_api_key: signing
-            .as_ref()
-            .is_some_and(|row| row.api_private_key_encrypted.is_some()),
-        app_store_export,
-        updated_at,
-    })
-}
-
-pub async fn get_pipeline_app_store_publish(
-    State(state): State<Arc<AppState>>,
-    auth: AuthUser,
-    Path(pipeline_id): Path<String>,
-) -> ApiResult<PipelineAppStorePublishResponse> {
-    require_pipeline_project_permission(&state.db, &auth.0, &pipeline_id, ProjectPermission::Read)
-        .await?;
-    Ok(Json(
-        build_response(&state.db, &pipeline_id)
-            .await
-            .map_err(map_store_error("Failed to load App Store publish settings"))?,
-    ))
-}
-
-pub async fn update_pipeline_app_store_publish(
-    State(state): State<Arc<AppState>>,
-    auth: AuthUser,
-    Path(pipeline_id): Path<String>,
-    Json(request): Json<AppStorePublishConfig>,
-) -> ApiResult<PipelineAppStorePublishResponse> {
-    require_pipeline_project_permission(
-        &state.db,
-        &auth.0,
-        &pipeline_id,
-        ProjectPermission::ManagePipelines,
-    )
-    .await?;
-
-    let config = normalize_config(request)
-        .map_err(|errors| bad_request("invalid_publish_config", errors.join("; ")))?;
-    if config.enabled {
-        let signing = load_signing_key_row_as(
-            &state.db,
-            &pipeline_id,
-            Some(config.upload_with_signing_key),
-        )
-        .await
-        .map_err(map_store_error("Failed to load App Store publish settings"))?;
-        let pipeline_exports = signing.as_ref().is_some_and(|row| {
-            row.enabled != 0
-                && IosExportMethod::from_stored(&row.export_method) == IosExportMethod::AppStore
-        });
-        // Workflows can sign with an App Store identity from the app's
-        // signing library while the pipeline's own iOS signing stays ad hoc.
-        if !pipeline_exports
-            && !app_has_app_store_identity(&state.db, &pipeline_id)
-                .await
-                .map_err(map_store_error("Failed to load App Store publish settings"))?
-        {
-            return Err(bad_request(
-                "invalid_publish_config",
-                "Sign iOS builds with App Store profiles before publishing to App Store Connect: set the pipeline's iOS export method to App Store, or add an App Store identity to the app's signing library for a workflow to use",
-            ));
-        }
-        if signing
-            .as_ref()
-            .is_none_or(|row| row.api_private_key_encrypted.is_none())
-        {
-            return Err(bad_request(
-                "invalid_publish_config",
-                "Connect App Store Connect in the app's Stores, or add an API key in iOS signing, before publishing",
-            ));
-        }
-    }
-
-    let now = now_unix();
-    let config_json = serde_json::to_string(&config)
-        .map_err(map_store_error("Failed to save App Store publish settings"))?;
-    sqlx::query(
-        "INSERT INTO pipeline_publish_targets (
-            id, pipeline_id, store, enabled, config, created_by, updated_by, created_at, updated_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?7)
-         ON CONFLICT(pipeline_id, store) DO UPDATE SET
-            enabled = excluded.enabled,
-            config = excluded.config,
-            updated_by = excluded.updated_by,
-            updated_at = excluded.updated_at",
-    )
-    .bind(uuid::Uuid::new_v4().to_string())
-    .bind(&pipeline_id)
-    .bind(STORE)
-    .bind(i64::from(config.enabled))
-    .bind(&config_json)
-    .bind(&auth.0.user_id)
-    .bind(now)
-    .execute(&state.db)
-    .await
-    .map_err(map_store_error("Failed to save App Store publish settings"))?;
-
-    let details = serde_json::json!({
-        "pipeline_id": &pipeline_id,
-        "enabled": config.enabled,
-        "destination": config.destination.as_str(),
-        "testflight_groups": &config.testflight_groups,
-        "submit_for_review": config.submit_for_review,
-        "phased_release": config.phased_release,
-    })
-    .to_string();
-    crate::store::audit_event(
-        &state.db,
-        Some(&auth.0.user_id),
-        "pipeline_app_store_publish_updated",
-        "pipeline",
-        Some(&pipeline_id),
-        Some(&details),
-    )
-    .await;
-
-    Ok(Json(
-        build_response(&state.db, &pipeline_id)
-            .await
-            .map_err(map_store_error("Failed to load App Store publish settings"))?,
-    ))
 }
 
 /// The App Store settings a build uploads with, or `None` when it should not
