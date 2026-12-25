@@ -104,6 +104,9 @@ const CONTROL_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// older backend, is asked again only when it has passed. Proxies cut idle
 /// requests after 10 seconds or more, so keep it below that.
 const CLAIM_INTERVAL: Duration = Duration::from_secs(5);
+/// Longest time between two passes over the caches while the runner is idle, so
+/// source that is too old goes even if nothing builds.
+const CACHE_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 /// Wait before the next claim once claims keep failing.
 const CLAIM_RETRY_DELAY: Duration = Duration::from_secs(15);
 /// Claims made without a wait once a proxy turned out to cut the ones that
@@ -3525,6 +3528,7 @@ pub async fn run_runner_forever(
     let mut active_build_ids: Vec<String> = Vec::new();
     // Eviction waits until no build uses the caches.
     let mut caches_need_maintenance = false;
+    let mut caches_maintained_at = tokio::time::Instant::now();
     // At most one claim is open. It is never dropped early, or a build
     // assigned at that moment would wait for the next claim to free it.
     let mut open_claim = None;
@@ -3551,7 +3555,10 @@ pub async fn run_runner_forever(
                     continue;
                 }
                 if let Some(caches) = &caches {
-                    if std::mem::take(&mut caches_need_maintenance) {
+                    if std::mem::take(&mut caches_need_maintenance)
+                        || caches_maintained_at.elapsed() >= CACHE_MAINTENANCE_INTERVAL
+                    {
+                        caches_maintained_at = tokio::time::Instant::now();
                         run_cache_maintenance(caches.clone(), cache_report.clone()).await;
                     }
                     purge_caches_if_requested(caches, &cache_report).await;
@@ -5110,7 +5117,7 @@ async fn run_checkout(
         .commit_sha
         .as_deref()
         .filter(|sha| checkout_cache::can_cache(repo_url, sha))
-        .and_then(|_| caches?.source_dir(&job.project_id, repo_url).ok());
+        .and_then(|_| caches?.source_dir(&job.project_id, repo_url));
     let cached = match source_dir {
         Some(dir) => {
             checkout_cache::fetch(rjob, log_seq, &dir, workspace, &checkout.env, authority).await
