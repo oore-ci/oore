@@ -7709,84 +7709,6 @@
         ]
       }
     },
-    "/v1/pipelines/{pipeline_id}/publish/google-play/test-credentials": {
-      "post": {
-        "tags": [
-          "Pipeline Publishing"
-        ],
-        "summary": "Test Google Play credentials",
-        "description": "Requires the manage pipelines project permission. Exchanges the named\nservice account key for a token, then opens and discards a Play edit\nfor the app, so nothing changes in Play Console. A rejected key or\nmissing Play Console access is reported with `ok: false`.",
-        "operationId": "test_pipeline_google_play_credentials",
-        "parameters": [
-          {
-            "name": "pipeline_id",
-            "in": "path",
-            "description": "Pipeline ID",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/GooglePlayCredentialsTestRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "Check result",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/GooglePlayCredentialsTestResponse"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "Invalid request",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiError"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "Permission denied",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiError"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "Pipeline not found",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "bearer_auth": []
-          }
-        ]
-      }
-    },
     "/v1/pipelines/{pipeline_id}/publish/readiness": {
       "get": {
         "tags": [
@@ -11950,7 +11872,7 @@
           "App Stores"
         ],
         "summary": "Test a Google Play connection",
-        "description": "Checks the named service account key against Google Play, as the pipeline check does, without saving the settings. Requires the manage pipelines project permission.",
+        "description": "Checks the named service account key against Google Play without saving the settings. Requires the manage pipelines project permission.",
         "operationId": "test_project_google_play_connection",
         "parameters": [
           {
@@ -25497,26 +25419,6 @@
           }
         }
       },
-      "GooglePlayCredentialsTestRequest": {
-        "type": "object",
-        "description": "Which service account key to check against Google Play. The values come\nfrom the form, so a key can be checked before the settings are saved.",
-        "required": [
-          "service_account_secret"
-        ],
-        "properties": {
-          "package_name": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "The app to open. When omitted, the saved expected package is used,\nthen the package of the pipeline's latest Google Play release."
-          },
-          "service_account_secret": {
-            "type": "string",
-            "description": "Name of the secret holding the service account JSON key."
-          }
-        }
-      },
       "GooglePlayCredentialsTestResponse": {
         "type": "object",
         "description": "Outcome of a Google Play credentials check. A failed check is a normal\nanswer, with Google's reason in `message`, not an HTTP error.",
@@ -28132,7 +28034,7 @@
               },
               {
                 "$ref": "#/components/schemas/GooglePlayCredentialsTestResponse",
-                "description": "The latest credentials check, while the key it checked is still the\none its secret name resolves to."
+                "description": "The latest credentials check stored for this pipeline, while the key it\nchecked is still the one its secret name resolves to. New checks are\nstored on the app's Google Play connection."
               }
             ]
           },

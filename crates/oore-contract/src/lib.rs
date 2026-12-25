@@ -5819,23 +5819,11 @@ pub struct PipelineGooglePlayPublishResponse {
     pub service_account_secret_present: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<i64>,
-    /// The latest credentials check, while the key it checked is still the
-    /// one its secret name resolves to.
+    /// The latest credentials check stored for this pipeline, while the key it
+    /// checked is still the one its secret name resolves to. New checks are
+    /// stored on the app's Google Play connection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_credentials_check: Option<GooglePlayCredentialsTestResponse>,
-}
-
-/// Which service account key to check against Google Play. The values come
-/// from the form, so a key can be checked before the settings are saved.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "openapi", derive(ToSchema))]
-pub struct GooglePlayCredentialsTestRequest {
-    /// Name of the secret holding the service account JSON key.
-    pub service_account_secret: String,
-    /// The app to open. When omitted, the saved expected package is used,
-    /// then the package of the pipeline's latest Google Play release.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub package_name: Option<String>,
 }
 
 /// Outcome of a Google Play credentials check. A failed check is a normal

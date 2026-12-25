@@ -921,10 +921,6 @@ define_api! {
                 params = [pipeline_id],
                 body = GooglePlayPublishConfig,
                 res = [(200, PipelineGooglePlayPublishResponse, "Saved settings"), err(400, "Invalid settings"), e403, e404_pipeline];
-            post test_pipeline_google_play_credentials "/v1/pipelines/{pipeline_id}/publish/google-play/test-credentials" => "Test Google Play credentials" | "Requires the manage pipelines project permission. Exchanges the named\nservice account key for a token, then opens and discards a Play edit\nfor the app, so nothing changes in Play Console. A rejected key or\nmissing Play Console access is reported with `ok: false`.",
-                params = [pipeline_id],
-                body = GooglePlayCredentialsTestRequest,
-                res = [(200, GooglePlayCredentialsTestResponse, "Check result"), e400_req, e403, e404_pipeline];
             get get_job_publish_plan "/v1/runners/{runner_id}/jobs/{job_id}/publish" => "Get job publish plan" | "Returns enabled store publish settings and the build changelog to the\nassigned runner while the job is active.",
                 params = [runner_id, job_id, signing_token],
                 res = [(200, RunnerPublishPlan, "Publish plan"), runner_auth, e409_job];
@@ -952,7 +948,7 @@ define_api! {
             delete delete_project_google_play_connection "/v1/projects/{project_id}/stores/google-play" => "Disconnect Google Play" | "Refused while a pipeline of the app uploads to Google Play with the app's connection. Requires the manage pipelines project permission.",
                 params = [app_id],
                 res = [(200, ProjectStoresResponse, "Store connections"), e403, e404_app, err(409, "Pipelines upload with this connection")];
-            post test_project_google_play_connection "/v1/projects/{project_id}/stores/google-play/test" => "Test a Google Play connection" | "Checks the named service account key against Google Play, as the pipeline check does, without saving the settings. Requires the manage pipelines project permission.",
+            post test_project_google_play_connection "/v1/projects/{project_id}/stores/google-play/test" => "Test a Google Play connection" | "Checks the named service account key against Google Play without saving the settings. Requires the manage pipelines project permission.",
                 params = [app_id],
                 body = UpdateProjectGooglePlayConnectionRequest,
                 res = [(200, GooglePlayCredentialsTestResponse, "Check result"), e400_req, e403, e404_app];
