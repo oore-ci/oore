@@ -9031,7 +9031,7 @@
           "Environments"
         ],
         "summary": "Create environment",
-        "description": "Adds an environment at the end of the promotion path. Requires the project maintainer role. A release recorded on the environment's store and track belongs to it.",
+        "description": "Adds an environment at the end of the promotion path. Requires the project maintainer role, and the right to change notification channels to set `notification_channel_id`. A release recorded on the environment's store and track belongs to it.",
         "operationId": "create_project_environment",
         "parameters": [
           {
@@ -9194,7 +9194,7 @@
           "Environments"
         ],
         "summary": "Update environment",
-        "description": "Changes the name, track, approval rule, rollout policy or position. Requires the project maintainer role.",
+        "description": "Changes the name, track, approval rule, rollout policy, notification channel or position. Requires the project maintainer role, and the right to change notification channels to set `notification_channel_id`.",
         "operationId": "update_project_environment",
         "parameters": [
           {
@@ -24180,6 +24180,13 @@
           "name": {
             "type": "string"
           },
+          "notification_channel_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Send this environment's release and promotion events to this channel\ninstead of every matching one. It must be for every app or for this\none, and its event filter still applies: events it leaves out go to\nthe other matching channels. Choosing one takes the right to change\nnotification channels."
+          },
           "rollout_policy": {
             "oneOf": [
               {
@@ -24888,6 +24895,27 @@
               "type": "string"
             },
             "description": "User ids of project members who are developers or maintainers. At\nmost 20."
+          }
+        }
+      },
+      "EnvironmentNotificationChannel": {
+        "type": "object",
+        "description": "The notification channel an environment names.",
+        "required": [
+          "id",
+          "name",
+          "enabled"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "description": "While a channel is off, the environment's events go to the other\nmatching channels."
+          },
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
           }
         }
       },
@@ -29316,6 +29344,17 @@
           },
           "name": {
             "type": "string"
+          },
+          "notification_channel": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/EnvironmentNotificationChannel",
+                "description": "The channel that gets this environment's release and promotion\nevents. Only shown to people who may see notification channels."
+              }
+            ]
           },
           "position": {
             "type": "integer",
@@ -34908,6 +34947,13 @@
               "string",
               "null"
             ]
+          },
+          "notification_channel_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Replaces the notification channel; an empty string removes it. Leave\nout (or send null) to keep it. Changing it takes the right to change\nnotification channels."
           },
           "position": {
             "type": [
