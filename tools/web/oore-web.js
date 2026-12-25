@@ -3031,7 +3031,7 @@ function headersToStripForTrustedProxy(config) {
   return cachedStripHeaders
 }
 
-function applyTrustedProxyHeaders(request, headers, config) {
+export function applyTrustedProxyHeaders(request, headers, config) {
   const trustedProxySecret = config.trustedProxySecret.trim()
   const upstreamSecret = config.upstreamTrustedProxySecret.trim()
   const identityHeader = config.trustedProxyUserEmailHeader
