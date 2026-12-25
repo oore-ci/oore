@@ -2921,7 +2921,7 @@ mod ref_plan_tests {
             assert!(notice.contains(reference), "{notice}");
         }
 
-        assert_eq!(get("u1", "?ref=..%2Fmain").await.0, 400);
+        assert_eq!(get("u1", "?ref=--all").await.0, 400);
         let (status, _) = get("out", "").await;
         assert!(matches!(status, 403 | 404), "{status}");
     }
