@@ -1196,20 +1196,30 @@ async fn report_build(
     match ctx.provider.as_str() {
         "github" => {
             let client = scm_http_client().map_err(|e| anyhow::anyhow!(e))?;
-            let token = github::load_installation_access_token(
-                client,
+            let (integration, installation) = (&ctx.integration_id, &ctx.installation_external_id);
+            let (ctx, reports, artifacts) = (&ctx, &reports, &artifacts);
+            github::with_installation_token(
                 pool,
                 encryption_key,
-                &ctx.integration_id,
-                &ctx.installation_external_id,
+                integration,
+                installation,
+                |token| async move {
+                    report_github(pool, client, github_api_base_url, &token, ctx, reports).await
+                },
             )
-            .await
-            .map_err(|(_, axum::Json(e))| anyhow::anyhow!(e.error))?;
-            report_github(pool, client, github_api_base_url, &token, &ctx, &reports).await?;
+            .await?;
             if ctx.status.is_terminal()
-                && let Err(error) =
-                    report_pr_comment(pool, client, github_api_base_url, &token, &ctx, &artifacts)
-                        .await
+                && let Err(error) = github::with_installation_token(
+                    pool,
+                    encryption_key,
+                    integration,
+                    installation,
+                    |token| async move {
+                        report_pr_comment(pool, client, github_api_base_url, &token, ctx, artifacts)
+                            .await
+                    },
+                )
+                .await
             {
                 // A missing permission must not fail the checks, which did post.
                 warn!(%error, build_id = %ctx.build_id, "failed to update the pull request comment");

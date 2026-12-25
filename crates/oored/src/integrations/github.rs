@@ -1,5 +1,7 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
+use std::time::Instant;
 
 use axum::Json;
 use axum::extract::{Query, State};
@@ -875,24 +877,104 @@ fn generate_github_jwt(app_id: &str, private_key_pem: &str) -> Result<String, Ap
     ))
 }
 
-async fn installation_access_token(
+/// GitHub's API address. Tests point it at their own server.
+pub(crate) fn api_base_url() -> Cow<'static, str> {
+    #[cfg(test)]
+    if let Some(base) = tests::API_BASE_URL.with_borrow(Clone::clone) {
+        return base.into();
+    }
+    GITHUB_API_BASE_URL.into()
+}
+
+/// GitHub's tokens live one hour. One with less than this left is replaced,
+/// so that a slow run of calls does not outlive its token.
+const TOKEN_REFRESH_MARGIN_SECS: i64 = 10 * 60;
+
+/// The body tokens are requested with. Empty asks for every repository and
+/// permission of the installation. It is part of the cache key, so a narrower
+/// token would never be mixed up with these.
+const WHOLE_INSTALLATION: &str = "";
+
+/// Integration, installation, and what the token was requested for.
+type TokenKey = (String, String, &'static str);
+
+/// The last answer to a token request, for the credential it was made with.
+struct TokenSlot {
+    credential: String,
+    answer: Result<MintedToken, (Instant, ApiFailure)>,
+}
+
+#[derive(Clone)]
+struct MintedToken {
+    secret: String,
+    expires_at: i64,
+}
+
+type TokenSlots = HashMap<TokenKey, Arc<tokio::sync::Mutex<Option<TokenSlot>>>>;
+
+/// Installation tokens, in memory only. They stay inside the daemon: runners
+/// check out with their own credentials and never get one.
+static INSTALLATION_TOKENS: LazyLock<Mutex<TokenSlots>> = LazyLock::new(Default::default);
+
+fn token_slot(
+    integration_id: &str,
+    installation_id: &str,
+) -> Arc<tokio::sync::Mutex<Option<TokenSlot>>> {
+    INSTALLATION_TOKENS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .entry((
+            integration_id.to_string(),
+            installation_id.to_string(),
+            WHOLE_INSTALLATION,
+        ))
+        .or_default()
+        .clone()
+}
+
+/// Drops an integration's tokens, because it is gone or what its installations
+/// may do has changed.
+pub(crate) fn forget_installation_tokens(integration_id: &str) {
+    INSTALLATION_TOKENS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .retain(|(integration, ..), _| integration != integration_id);
+}
+
+/// Drops `secret`, unless a newer token already took its place.
+async fn forget_token(integration_id: &str, installation_id: &str, secret: &str) {
+    let slot = token_slot(integration_id, installation_id);
+    let mut slot = slot.lock().await;
+    if let Some(TokenSlot {
+        answer: Ok(token), ..
+    }) = &*slot
+        && token.secret == secret
+    {
+        *slot = None;
+    }
+}
+
+async fn mint_installation_token(
     client: &reqwest::Client,
     app_id: &str,
     private_key: &str,
     installation_id: &str,
-) -> Result<String, ApiFailure> {
+) -> Result<MintedToken, ApiFailure> {
     #[derive(Deserialize)]
     struct TokenResponse {
         token: String,
+        expires_at: Option<String>,
     }
 
     let jwt = generate_github_jwt(app_id, private_key)?;
     let response = github_request(
         client.post(format!(
-            "{GITHUB_API_BASE_URL}/app/installations/{installation_id}/access_tokens"
+            "{}/app/installations/{installation_id}/access_tokens",
+            api_base_url()
         )),
         Some(&format!("Bearer {jwt}")),
     )
+    .body(WHOLE_INSTALLATION)
     .send()
     .await
     .map_err(log_bad_gateway(
@@ -906,23 +988,35 @@ async fn installation_access_token(
         ));
     }
 
-    response
+    let response = response
         .json::<TokenResponse>()
         .await
-        .map(|response| response.token)
         .map_err(log_bad_gateway(
             "github_parse_error",
             "Failed to parse GitHub response",
-        ))
+        ))?;
+    Ok(MintedToken {
+        secret: response.token,
+        // Without a readable expiry the token serves this call only.
+        expires_at: response
+            .expires_at
+            .and_then(|at| chrono::DateTime::parse_from_rfc3339(&at).ok())
+            .map_or(0, |at| at.timestamp()),
+    })
 }
 
-pub(crate) async fn load_installation_access_token(
+/// A token for the installation, and whether it was made for an earlier call.
+///
+/// Callers that arrive while one is being made wait for it, and share its
+/// failure rather than asking GitHub again one after the other.
+async fn installation_token(
     client: &reqwest::Client,
     pool: &sqlx::SqlitePool,
     encryption_key: &[u8],
     integration_id: &str,
     installation_id: &str,
-) -> Result<String, ApiFailure> {
+) -> Result<(String, bool), ApiFailure> {
+    let asked_at = Instant::now();
     let row = sqlx::query(
         "SELECT i.app_id, c.encrypted_value FROM integrations i \
          JOIN integration_credentials c ON c.integration_id = i.id \
@@ -938,45 +1032,160 @@ pub(crate) async fn load_installation_access_token(
             "GitHub credentials are missing; reconnect the source",
         )
     })?;
-    let app_id: Option<String> = row.get("app_id");
+    let app_id = row.get::<Option<String>, _>("app_id").ok_or_else(|| {
+        conflict(
+            "missing_credentials",
+            "GitHub App ID is missing; reconnect the source",
+        )
+    })?;
     let encrypted_key: String = row.get("encrypted_value");
+    // Every stored key is encrypted with its own nonce, so a new key, even
+    // the same one saved again, never matches an old token.
+    let credential = format!("{app_id}:{encrypted_key}");
+
+    let slot = token_slot(integration_id, installation_id);
+    let mut slot = slot.lock().await;
+    if let Some(last) = slot.as_ref().filter(|last| last.credential == credential) {
+        match &last.answer {
+            Ok(token) if token.expires_at - now_unix() > TOKEN_REFRESH_MARGIN_SECS => {
+                return Ok((token.secret.clone(), true));
+            }
+            Err((failed_at, failure)) if *failed_at >= asked_at => return Err(failure.clone()),
+            _ => {}
+        }
+    }
+
     let private_key = crypto::decrypt(&encrypted_key, encryption_key).map_err(log_internal_err(
         "encryption_error",
         "Failed to decrypt source credentials",
     ))?;
-    installation_access_token(
-        client,
-        app_id.as_deref().ok_or_else(|| {
-            conflict(
-                "missing_credentials",
-                "GitHub App ID is missing; reconnect the source",
-            )
-        })?,
-        &private_key,
-        installation_id,
-    )
-    .await
+    let minted = mint_installation_token(client, &app_id, &private_key, installation_id).await;
+    *slot = Some(TokenSlot {
+        credential,
+        answer: minted.clone().map_err(|failure| (Instant::now(), failure)),
+    });
+    minted.map(|token| (token.secret, false))
 }
 
-async fn installation_client_and_token(
+/// Whether GitHub turned the token itself down: it is no longer valid (401),
+/// or lacks a permission (403) that the app may have been granted since. A
+/// rate limit is also a 403, and asking again would only make it worse.
+async fn turned_token_down(response: reqwest::Response) -> (reqwest::Response, bool) {
+    if response.status() == StatusCode::UNAUTHORIZED {
+        return (response, true);
+    }
+    let headers = response.headers();
+    if response.status() != StatusCode::FORBIDDEN
+        || headers.contains_key("retry-after")
+        || headers
+            .get("x-ratelimit-remaining")
+            .is_some_and(|left| left == "0")
+    {
+        return (response, false);
+    }
+    let body = response.text().await;
+    let turned_down = body
+        .as_ref()
+        .is_ok_and(|body| !body.to_ascii_lowercase().contains("rate limit"));
+    let mut response = axum::http::Response::new(body.unwrap_or_default());
+    *response.status_mut() = StatusCode::FORBIDDEN;
+    (response.into(), turned_down)
+}
+
+/// Sends the request that `build` makes from a client and a token. When GitHub
+/// turns down a token made for an earlier call, sends it once more with a new
+/// one. The outer error is about getting a token, the inner about the request.
+pub(crate) async fn send_as_installation(
     pool: &sqlx::SqlitePool,
     encryption_key: &[u8],
     integration_id: &str,
     installation_id: &str,
-) -> Result<(&'static reqwest::Client, String), ApiFailure> {
+    build: impl Fn(&reqwest::Client, &str) -> reqwest::RequestBuilder,
+) -> Result<reqwest::Result<reqwest::Response>, ApiFailure> {
     let client = super::scm_http_client().map_err(log_internal_err(
         "http_client_error",
         "Failed to create GitHub client",
     ))?;
-    let token = load_installation_access_token(
-        client,
-        pool,
-        encryption_key,
-        integration_id,
-        installation_id,
-    )
-    .await?;
-    Ok((client, token))
+    let mut retried = false;
+    loop {
+        let (token, reused) = installation_token(
+            client,
+            pool,
+            encryption_key,
+            integration_id,
+            installation_id,
+        )
+        .await?;
+        let response = match build(client, &token).send().await {
+            Ok(response) => response,
+            Err(error) => return Ok(Err(error)),
+        };
+        let (response, turned_down) = turned_token_down(response).await;
+        if turned_down {
+            forget_token(integration_id, installation_id, &token).await;
+            if reused && !retried {
+                retried = true;
+                continue;
+            }
+        }
+        return Ok(Ok(response));
+    }
+}
+
+/// The error of a call whose token GitHub turned down.
+#[derive(Debug)]
+struct TokenTurnedDown(anyhow::Error);
+
+impl std::fmt::Display for TokenTurnedDown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for TokenTurnedDown {}
+
+fn refused_call(error: anyhow::Error, turned_down: bool) -> anyhow::Error {
+    if turned_down {
+        TokenTurnedDown(error).into()
+    } else {
+        error
+    }
+}
+
+/// [`send_as_installation`] for `work` that makes several calls. It must be
+/// safe to run twice.
+pub(crate) async fn with_installation_token<T, F>(
+    pool: &sqlx::SqlitePool,
+    encryption_key: &[u8],
+    integration_id: &str,
+    installation_id: &str,
+    work: impl Fn(String) -> F,
+) -> anyhow::Result<T>
+where
+    F: Future<Output = anyhow::Result<T>>,
+{
+    let client = super::scm_http_client().map_err(|error| anyhow::anyhow!(error))?;
+    let mut retried = false;
+    loop {
+        let (token, reused) = installation_token(
+            client,
+            pool,
+            encryption_key,
+            integration_id,
+            installation_id,
+        )
+        .await
+        .map_err(|(_, Json(error))| anyhow::anyhow!(error.error))?;
+        let error = match work(token.clone()).await {
+            Ok(done) => return Ok(done),
+            Err(error) => error.downcast::<TokenTurnedDown>()?,
+        };
+        forget_token(integration_id, installation_id, &token).await;
+        if !reused || retried {
+            return Err(error.0);
+        }
+        retried = true;
+    }
 }
 
 pub(crate) async fn resolve_branch_commit(
@@ -997,18 +1206,19 @@ pub(crate) async fn resolve_branch_commit(
         message: String,
     }
 
-    let (client, token) =
-        installation_client_and_token(pool, encryption_key, integration_id, installation_id)
-            .await?;
-    let response = github_request(
-        client.get(format!(
-            "{GITHUB_API_BASE_URL}/repos/{full_name}/commits/{}",
-            urlencoding::encode(branch)
-        )),
-        Some(&format!("Bearer {token}")),
+    let url = format!(
+        "{}/repos/{full_name}/commits/{}",
+        api_base_url(),
+        urlencoding::encode(branch)
+    );
+    let response = send_as_installation(
+        pool,
+        encryption_key,
+        integration_id,
+        installation_id,
+        |client, token| github_request(client.get(&url), Some(&format!("Bearer {token}"))),
     )
-    .send()
-    .await
+    .await?
     .map_err(log_bad_gateway(
         "github_api_error",
         "Failed to resolve the GitHub branch",
@@ -1072,22 +1282,26 @@ pub(crate) async fn changed_files(
     }
     const GITHUB_COMPARE_FILE_LIMIT: usize = 300;
 
-    let (client, token) =
-        installation_client_and_token(pool, encryption_key, integration_id, installation_id)
-            .await
-            .map_err(|(_, body)| anyhow::anyhow!(body.0.error))?;
-    let response = github_request(
-        client
-            .get(format!(
-                "{GITHUB_API_BASE_URL}/repos/{full_name}/compare/{}...{}",
-                urlencoding::encode(base),
-                urlencoding::encode(head)
-            ))
-            .query(&[("per_page", "1")]),
-        Some(&format!("Bearer {token}")),
+    let url = format!(
+        "{}/repos/{full_name}/compare/{}...{}",
+        api_base_url(),
+        urlencoding::encode(base),
+        urlencoding::encode(head)
+    );
+    let response = send_as_installation(
+        pool,
+        encryption_key,
+        integration_id,
+        installation_id,
+        |client, token| {
+            github_request(
+                client.get(&url).query(&[("per_page", "1")]),
+                Some(&format!("Bearer {token}")),
+            )
+        },
     )
-    .send()
-    .await?
+    .await
+    .map_err(|(_, body)| anyhow::anyhow!(body.0.error))??
     .error_for_status()?
     .json::<CompareResponse>()
     .await?;
@@ -1131,19 +1345,20 @@ pub(crate) async fn compare_commits(
         name: String,
     }
 
-    let (client, token) =
-        installation_client_and_token(pool, encryption_key, integration_id, installation_id)
-            .await?;
-    let response = github_request(
-        client.get(format!(
-            "{GITHUB_API_BASE_URL}/repos/{full_name}/compare/{}...{}",
-            urlencoding::encode(base),
-            urlencoding::encode(head)
-        )),
-        Some(&format!("Bearer {token}")),
+    let url = format!(
+        "{}/repos/{full_name}/compare/{}...{}",
+        api_base_url(),
+        urlencoding::encode(base),
+        urlencoding::encode(head)
+    );
+    let response = send_as_installation(
+        pool,
+        encryption_key,
+        integration_id,
+        installation_id,
+        |client, token| github_request(client.get(&url), Some(&format!("Bearer {token}"))),
     )
-    .send()
-    .await
+    .await?
     .map_err(log_bad_gateway(
         "github_api_error",
         "Failed to compare repository revisions",
@@ -1213,14 +1428,16 @@ async fn upsert_github_resource(
         if response.status().is_success() {
             return Ok(response.json::<IdResponse>().await?.id.to_string());
         }
+        let (response, turned_down) = turned_token_down(response).await;
         let retryable = response.status() == reqwest::StatusCode::NOT_FOUND
             || (retry_on_unprocessable
                 && response.status() == reqwest::StatusCode::UNPROCESSABLE_ENTITY);
         if !retryable {
-            anyhow::bail!(
+            let error = anyhow::anyhow!(
                 "GitHub returned {} updating a {resource_noun}",
                 response.status()
             );
+            return Err(refused_call(error, turned_down));
         }
         if retry_on_unprocessable {
             warn!(
@@ -1231,14 +1448,17 @@ async fn upsert_github_resource(
     }
 
     let response = send(client.post(post_url), post_body).await?;
+    let (response, turned_down) = turned_token_down(response).await;
     if response.status() == reqwest::StatusCode::FORBIDDEN {
-        return Err(crate::commit_checks::Refused(refused_msg).into());
+        let error = crate::commit_checks::Refused(refused_msg).into();
+        return Err(refused_call(error, turned_down));
     }
     if !response.status().is_success() {
-        anyhow::bail!(
+        let error = anyhow::anyhow!(
             "GitHub returned {} creating a {resource_noun}",
             response.status()
         );
+        return Err(refused_call(error, turned_down));
     }
     Ok(response.json::<IdResponse>().await?.id.to_string())
 }
@@ -1467,7 +1687,9 @@ pub(crate) async fn perform_sync(
         .map_err(|(_, e)| format!("JWT generation failed: {}", e.0.error))?;
     let client =
         super::scm_http_client().map_err(|e| format!("failed to build HTTP client: {e}"))?;
-    let gh_installations = list_github_installations(client, &jwt, GITHUB_API_BASE_URL).await?;
+    // A sync follows a change to the app's installations or permissions.
+    forget_installation_tokens(integration_id);
+    let gh_installations = list_github_installations(client, &jwt, &api_base_url()).await?;
 
     let now = now_unix();
     let mut installations = Vec::with_capacity(gh_installations.len());
@@ -1514,19 +1736,24 @@ pub(crate) async fn perform_sync(
             continue;
         }
 
-        let token =
-            installation_access_token(client, &app_id, &private_key, &gh_inst.id.to_string())
-                .await
-                .map_err(|(_, error)| {
-                    format!(
-                        "Failed to sync repositories for installation {}: {}",
-                        gh_inst.id, error.error
-                    )
-                })?;
+        let (token, _) = installation_token(
+            client,
+            pool,
+            encryption_key,
+            integration_id,
+            &gh_inst.id.to_string(),
+        )
+        .await
+        .map_err(|(_, error)| {
+            format!(
+                "Failed to sync repositories for installation {}: {}",
+                gh_inst.id, error.error
+            )
+        })?;
         sync_installation_repos_with_token(
             client,
             pool,
-            GITHUB_API_BASE_URL,
+            &api_base_url(),
             &token,
             gh_inst.id,
             &actual_id,
@@ -1684,3 +1911,335 @@ async fn sync_installation_repos_with_token(
 use super::{
     error_page, favicon_data_uri, html_escape, require_remote_mode, validate_redirect_origin,
 };
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::cell::RefCell;
+    use std::sync::atomic::{AtomicI64, AtomicU16, AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use super::*;
+
+    thread_local! {
+        /// Set by a test; its runtime runs on the test's own thread.
+        pub(crate) static API_BASE_URL: RefCell<Option<String>> = const { RefCell::new(None) };
+    }
+
+    const KEY: [u8; 32] = [7; 32];
+    /// Made for these tests; no GitHub App has it.
+    const TEST_APP_KEY: &str = "-----BEGIN RSA PRIVATE KEY-----
+MIIEpAIBAAKCAQEApfnw+HrSueFSv6t8qSQWj/lk4V+trvDLEHYW020MWIy5Cpa2
+Z3Q8m+e7gUGDGAAhqUSldmnJVLNA6h+Q1YjwbEHD20nIrOKFLfLAgXSb6PKBztC/
+agOW/MbX/td9ww/wBeArFXNePyjVt4DZWiVsPrtzCa0EYiVN3qzgbCYwqfC8VS4+
+yG8zhO/HT2sA6gscN7HKRtCUoM/KEjVBFjA+x1Q05J9PDYKq3CKuOLGR94KMDE3A
+SWrbC2uLwSb1/uQNkRDfl+JCNGuZ+QfsJFSGudRj1/YFh9188gi8wW6M80QIaqxH
+jr/XNverRfaQOIQYOgP016+ZcwYsFfmwwnKncQIDAQABAoIBAAmxX4buiuwYQkaR
+EFSP/kTsZrcZgqFsf+3KeUnINm52nv9raGQ0fK4KkFloYIYGl/CnlbwlFs3JMoZm
+goUd6RO0mxugb8VwH+2PhC0ebyGuOLHbYGcjpe34+zgJEKSgHSXSshSftxM1yMld
+j0cjviV2hmDVx4nalA7n7KrhAUcjTWZR/oGU7e/JaaIfdXUPjKqJFg+dRLH8egAR
+U3Kj5ZFEEYljg9OhxH7mixnAjyhVz7LNRgz670weTdFnviUnBWtZSCsn8bGZpF61
++ock/97ahfbrsJkHqjbXwxdx+5VG19iXTkmzN7IhA7wD8yoi0ZPzePvh6GBWgMhc
+gXgISbMCgYEA6NK+skNnCtNNsuhigK92Ppljhk4RlN20+gSAcdmvue4c7EPpHlfU
+L0n+neCZM81qkmPYmK/RnRikKoGCStMDvKxklHL0iZmRzpCXw3tmH1HvF0c3k67x
+tphaHDN1OPEHohxD4Oix+1aapXSQS0tF/M37E1SUN1fRbA0Yt5XURbsCgYEAtn+s
+dkEZII8pmZLphQ6Me5vLPuo3UPy0Kt72mXKGPni4mQ5/fQMjXFmH8ou99G9kPsdy
+2173NSRxaAzsvmAOxzhNiEVC5/w8tCQMd26ksUX1CxRIMUCc83/GwFbXCGh3MwH3
+AeG0UrMbOIsx7JNR1NgMbikJSvXDexbK0WuW/sMCgYAi7br+M256CUlW1dYxSCGN
+MqXjuEKa+sfz2kkKy4W5dyePqoCGtNZ4Ybl5JgDV7LNYUvJjtbzUvKWkWtmZMB8X
+ZyWPv88/9XISc07RXOntOPWNoHmOBmjs495g7LdhW4exolvsmfxZoJyCxgH/ycMu
+MhjAxaeWxe39L9nNcQTvkQKBgQCPrumLmSk9Vzm7bc1pMtEsKLbWa/TtUGhRMIYa
+ve4vlUBRUPbS5/uZI+xC6/68Sk80ljc5vAUJ1A1tjG+AW4SHGS8B0PYiS5dHhPJD
+vdrwr1GETY2hKWvo0nsax8Q5HHZstGlTE+6zBcyysfS2fC57UzZGLQzh9ajYalN4
+miqhnQKBgQDE0wx66l/mKsL2Z8VvBuqZvxUQMCshLXTlkOvsYt0yWFU5ZDtutjId
+Gw9LqWibsY27dF2TtDPN7io7xwQcIeWpWRkOQ3mqFYo4cLSX+iSUC3xOrartT/nF
+Ca9NLm1llkTwYvKN5lGqSCKyAqDEZ029jVqLK/OKhcKFlj0f3lhSEg==
+-----END RSA PRIVATE KEY-----";
+
+    /// Status and body for a path (with its query) and a token.
+    type Answer = fn(&str, &str) -> (u16, String);
+
+    /// A GitHub that hands out `t1`, `t2` and so on, and answers other calls
+    /// with `answer`.
+    pub(crate) struct FakeGitHub {
+        pub(crate) minted: AtomicUsize,
+        mint_status: AtomicU16,
+        token_lifetime_secs: AtomicI64,
+        calls: Mutex<Vec<String>>,
+        answer: Answer,
+    }
+
+    impl FakeGitHub {
+        pub(crate) async fn start(answer: Answer) -> Arc<Self> {
+            let github = Arc::new(Self {
+                minted: AtomicUsize::new(0),
+                mint_status: AtomicU16::new(201),
+                token_lifetime_secs: AtomicI64::new(3600),
+                calls: Mutex::default(),
+                answer,
+            });
+            let app = axum::Router::new()
+                .fallback(Self::handle)
+                .with_state(github.clone());
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            API_BASE_URL.set(Some(base));
+            github
+        }
+
+        async fn handle(
+            State(github): State<Arc<Self>>,
+            headers: HeaderMap,
+            uri: axum::http::Uri,
+        ) -> Response {
+            let path = uri.path_and_query().unwrap().as_str();
+            let (status, body) = if path.ends_with("/access_tokens") {
+                // Long enough for callers to pile up behind this request.
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                let minted = github.minted.fetch_add(1, Ordering::SeqCst) + 1;
+                let lifetime = github.token_lifetime_secs.load(Ordering::SeqCst);
+                let expires_at = chrono::DateTime::from_timestamp(now_unix() + lifetime, 0);
+                (
+                    github.mint_status.load(Ordering::SeqCst),
+                    serde_json::json!({
+                        "token": format!("t{minted}"),
+                        "expires_at": expires_at.unwrap().to_rfc3339(),
+                    })
+                    .to_string(),
+                )
+            } else {
+                github.calls.lock().unwrap().push(path.to_string());
+                let token = headers["authorization"].to_str().unwrap();
+                (github.answer)(path, token.rsplit(' ').next().unwrap())
+            };
+            (StatusCode::from_u16(status).unwrap(), body).into_response()
+        }
+
+        pub(crate) fn minted(&self) -> usize {
+            self.minted.load(Ordering::SeqCst)
+        }
+
+        /// Paths called since the last time, without token requests.
+        pub(crate) fn take_calls(&self) -> Vec<String> {
+            std::mem::take(&mut self.calls.lock().unwrap())
+        }
+    }
+
+    /// A database with one GitHub App integration, whose id is returned. Ids
+    /// are unique because the token cache is shared by all tests.
+    pub(crate) async fn github_pool() -> (sqlx::SqlitePool, String) {
+        let pool = crate::store::test_db::pool().await;
+        let id = Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO users (id, email, oidc_subject, created_at, updated_at) \
+             VALUES ('u1', 'dev@example.com', 'sub', 0, 0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO integrations (id, provider, host_url, auth_mode, app_id, created_by, created_at, updated_at) \
+             VALUES (?1, 'github', 'https://github.com', 'github_app', '1', 'u1', 0, 0)",
+        )
+        .bind(&id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO integration_credentials (id, integration_id, credential_type, encrypted_value, created_at, updated_at) \
+             VALUES ('c1', ?1, 'app_private_key', ?2, 0, 0)",
+        )
+        .bind(&id)
+        .bind(crypto::encrypt(TEST_APP_KEY, &KEY).unwrap())
+        .execute(&pool)
+        .await
+        .unwrap();
+        (pool, id)
+    }
+
+    async fn token(
+        pool: &sqlx::SqlitePool,
+        integration: &str,
+        installation: &str,
+    ) -> Result<String, String> {
+        let client = crate::integrations::scm_http_client().unwrap();
+        installation_token(client, pool, &KEY, integration, installation)
+            .await
+            .map(|(token, _)| token)
+            .map_err(|(_, body)| body.0.error)
+    }
+
+    async fn head(pool: &sqlx::SqlitePool, integration: &str) -> Result<String, String> {
+        resolve_branch_commit(pool, &KEY, integration, "9", "acme/app", "main")
+            .await
+            .map(|head| head.sha)
+            .map_err(|(_, body)| body.0.error)
+    }
+
+    const COMMIT: &str = r#"{"sha":"abc"}"#;
+
+    #[tokio::test]
+    async fn a_token_is_shared_within_its_installation_only() {
+        let github = FakeGitHub::start(|_, _| (200, COMMIT.into())).await;
+        let (pool, id) = github_pool().await;
+        let same = tokio::join!(
+            token(&pool, &id, "9"),
+            token(&pool, &id, "9"),
+            token(&pool, &id, "9"),
+        );
+        assert_eq!(same, (Ok("t1".into()), Ok("t1".into()), Ok("t1".into())));
+        assert_eq!(token(&pool, &id, "10").await.unwrap(), "t2");
+        assert_eq!(token(&pool, &id, "9").await.unwrap(), "t1");
+        assert_eq!(github.minted(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_token_about_to_expire_is_replaced() {
+        let github = FakeGitHub::start(|_, _| (200, COMMIT.into())).await;
+        let (pool, id) = github_pool().await;
+        github
+            .token_lifetime_secs
+            .store(TOKEN_REFRESH_MARGIN_SECS, Ordering::SeqCst);
+        assert_eq!(token(&pool, &id, "9").await.unwrap(), "t1");
+        assert_eq!(token(&pool, &id, "9").await.unwrap(), "t2");
+    }
+
+    #[tokio::test]
+    async fn waiting_callers_share_a_failed_token_request_and_later_ones_try_again() {
+        let github = FakeGitHub::start(|_, _| (200, COMMIT.into())).await;
+        let (pool, id) = github_pool().await;
+        github.mint_status.store(500, Ordering::SeqCst);
+        let (a, b, c) = tokio::join!(
+            token(&pool, &id, "9"),
+            token(&pool, &id, "9"),
+            token(&pool, &id, "9"),
+        );
+        for failed in [a, b, c] {
+            assert!(failed.unwrap_err().contains("500"));
+        }
+        assert_eq!(github.minted(), 1);
+        github.mint_status.store(201, Ordering::SeqCst);
+        assert_eq!(token(&pool, &id, "9").await.unwrap(), "t2");
+    }
+
+    #[tokio::test]
+    async fn a_new_key_a_sync_and_a_disconnect_end_a_token() {
+        let github = FakeGitHub::start(|_, _| (200, "[]".into())).await;
+        let (pool, id) = github_pool().await;
+        assert_eq!(token(&pool, &id, "9").await.unwrap(), "t1");
+
+        sqlx::query("UPDATE integration_credentials SET encrypted_value = ?1")
+            .bind(crypto::encrypt(TEST_APP_KEY, &KEY).unwrap())
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(token(&pool, &id, "9").await.unwrap(), "t2");
+
+        perform_sync(&pool, &KEY, &id).await.unwrap();
+        assert_eq!(token(&pool, &id, "9").await.unwrap(), "t3");
+
+        crate::integrations::delete_integration_records(&pool, &id)
+            .await
+            .unwrap();
+        let gone = token(&pool, &id, "9").await.unwrap_err();
+        assert!(gone.contains("reconnect the source"), "{gone}");
+        assert_eq!(github.minted(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_token_github_turns_down_is_replaced_once() {
+        let github = FakeGitHub::start(|_, token| match token {
+            "t1" | "t3" => (200, COMMIT.into()),
+            _ => (401, String::new()),
+        })
+        .await;
+        let (pool, id) = github_pool().await;
+        assert_eq!(head(&pool, &id).await.unwrap(), "abc");
+        // Not made for an earlier call: the answer stands, the token goes.
+        let slot = token_slot(&id, "9");
+        slot.lock().await.take();
+        assert!(head(&pool, &id).await.unwrap_err().contains("401"));
+        assert_eq!(github.minted(), 2);
+        assert_eq!(head(&pool, &id).await.unwrap(), "abc");
+        assert_eq!(github.minted(), 3);
+
+        // Now a token from an earlier call: replaced, and the call sent again.
+        if let Some(TokenSlot {
+            answer: Ok(token), ..
+        }) = &mut *token_slot(&id, "9").lock().await
+        {
+            token.secret = "revoked".into();
+        }
+        github.take_calls();
+        assert!(head(&pool, &id).await.unwrap_err().contains("401"));
+        assert_eq!((github.take_calls().len(), github.minted()), (2, 4));
+    }
+
+    #[tokio::test]
+    async fn a_missing_permission_is_tried_with_a_new_token_and_a_rate_limit_is_not() {
+        let github = FakeGitHub::start(|path, token| match (path, token) {
+            ("/limited", _) => (
+                403,
+                r#"{"message":"You have exceeded a secondary rate limit"}"#.into(),
+            ),
+            (_, "t1") => (
+                403,
+                r#"{"message":"Resource not accessible by integration"}"#.into(),
+            ),
+            _ => (200, COMMIT.into()),
+        })
+        .await;
+        let (pool, id) = github_pool().await;
+        let call = async |path: &str| {
+            let url = format!("{}{path}", api_base_url());
+            send_as_installation(&pool, &KEY, &id, "9", |client, token| {
+                client
+                    .get(&url)
+                    .header("Authorization", format!("Bearer {token}"))
+            })
+            .await
+            .unwrap()
+            .unwrap()
+            .status()
+            .as_u16()
+        };
+        token(&pool, &id, "9").await.unwrap();
+        assert_eq!(call("/limited").await, 403);
+        assert_eq!((github.take_calls().len(), github.minted()), (1, 1));
+        assert_eq!(call("/other").await, 200);
+        assert_eq!((github.take_calls().len(), github.minted()), (2, 2));
+    }
+
+    #[tokio::test]
+    async fn a_check_refused_for_an_old_token_is_posted_with_a_new_one() {
+        let github = FakeGitHub::start(|_, token| match token {
+            "t2" => (201, r#"{"id":5}"#.into()),
+            _ => (403, "{}".into()),
+        })
+        .await;
+        let (pool, id) = github_pool().await;
+        let post = async || {
+            let base = api_base_url();
+            let base = &base;
+            with_installation_token(&pool, &KEY, &id, "9", |token| async move {
+                let client = crate::integrations::scm_http_client().unwrap();
+                let run = serde_json::json!({});
+                upsert_check_run(client, base, &token, "acme/app", None, &run).await
+            })
+            .await
+        };
+        token(&pool, &id, "9").await.unwrap();
+        assert_eq!(post().await.unwrap(), "5");
+        assert_eq!((github.take_calls().len(), github.minted()), (2, 2));
+
+        // Refused with a token just made: refused for good, as before.
+        forget_installation_tokens(&id);
+        let error = post().await.unwrap_err();
+        assert!(
+            error
+                .downcast_ref::<crate::commit_checks::Refused>()
+                .is_some()
+        );
+        assert_eq!((github.take_calls().len(), github.minted()), (1, 3));
+    }
+}
