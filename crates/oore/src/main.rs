@@ -1178,10 +1178,6 @@ struct UpdateArgs {
     #[arg(long, hide = true, value_name = "DIRECTORY", conflicts_with = "check")]
     staged_release: Option<PathBuf>,
 
-    /// Migrate a legacy embedded runner into the managed local runner service.
-    #[arg(long, hide = true, requires = "staged_release")]
-    ensure_managed_runner: bool,
-
     /// Print the result as JSON on stdout; progress goes to stderr.
     #[arg(long)]
     json: bool,
@@ -8423,14 +8419,8 @@ async fn rollback_runner_service_install(
 }
 
 async fn handle_runner_install_service(args: RunnerServiceArgs, quiet: bool) -> anyhow::Result<()> {
-    handle_runner_install_service_inner(
-        args,
-        false,
-        None,
-        ManagedRunnerCredentialAction::Reuse,
-        quiet,
-    )
-    .await
+    handle_runner_install_service_inner(args, false, ManagedRunnerCredentialAction::Reuse, quiet)
+        .await
 }
 
 fn refuse_profile_runner_service_command(install_root: &Path, command: &str) -> anyhow::Result<()> {
@@ -8530,7 +8520,6 @@ async fn handle_runner_rotate_token() -> anyhow::Result<()> {
             name: Some(current.name.clone()),
         },
         false,
-        None,
         ManagedRunnerCredentialAction::Rotate {
             expected_runner_id: current.runner_id.clone(),
         },
@@ -8546,7 +8535,6 @@ async fn handle_runner_rotate_token() -> anyhow::Result<()> {
 async fn handle_runner_install_service_inner(
     args: RunnerServiceArgs,
     transition_barrier_held: bool,
-    update_ack: Option<(&Path, &str, &str)>,
     credential_action: ManagedRunnerCredentialAction,
     quiet: bool,
 ) -> anyhow::Result<()> {
@@ -8802,16 +8790,6 @@ async fn handle_runner_install_service_inner(
             }
             if let Some(existing_config) = existing_managed_config.as_deref() {
                 remove_migrated_managed_runner_config(existing_config, &requested_config)?;
-            }
-            if let Some((_database, installed_version, restored_version)) = update_ack {
-                let ack = prepare_runner_update_ack(
-                    &runner.daemon_url,
-                    args.state_file.as_deref(),
-                    installed_version,
-                    restored_version,
-                )
-                .await?;
-                ack.wait_for(ReleaseActivation::Installed).await?;
             }
             Ok(())
         }
@@ -9588,12 +9566,6 @@ struct UpdateServicePlan {
     runner_service: Option<&'static str>,
     runner_previous_pid: Option<u32>,
     runner_ack: Option<RunnerUpdateAck>,
-    runner_installed_version: String,
-    runner_restored_version: String,
-    install_managed_runner: bool,
-    managed_runner_service_existed: bool,
-    managed_runner_config_existed: bool,
-    managed_runner_database: Option<PathBuf>,
     web_is_managed: bool,
     web_ready_url: Option<String>,
 }
@@ -9620,303 +9592,6 @@ impl Drop for ManagedDaemonStoppedIntentGuard {
             let _ = stop_launchd_service(DAEMON_SERVICE_LABEL);
         }
     }
-}
-
-struct ManagedDaemonServiceMigration {
-    source_plist: PathBuf,
-    source_was_system: bool,
-    source_was_loaded: bool,
-    source_service: String,
-    transformed_plist: PathBuf,
-    source_snapshot: PathBuf,
-    target_plist: PathBuf,
-}
-
-impl ManagedDaemonServiceMigration {
-    fn apply(&self) -> anyhow::Result<()> {
-        sys_util::sudo_install_file(
-            &self.transformed_plist,
-            &self.target_plist,
-            "0600",
-            "installing the migrated oored service",
-        )?;
-        if !self.source_was_system && self.source_was_loaded {
-            let status = std::process::Command::new("/bin/launchctl")
-                .args(["bootout", &self.source_service])
-                .status()
-                .context("failed to stop the legacy oored login service")?;
-            anyhow::ensure!(
-                status.success(),
-                "failed to stop the legacy oored login service"
-            );
-        }
-        Ok(())
-    }
-
-    fn rollback(&self) -> anyhow::Result<()> {
-        stop_system_launchd_service(&format!("system/{DAEMON_SERVICE_LABEL}"))?;
-        if self.source_was_system {
-            sys_util::sudo_install_file(
-                &self.source_snapshot,
-                &self.target_plist,
-                "0600",
-                "restoring the previous oored service",
-            )?;
-        } else {
-            sys_util::sudo_rm_f(
-                &self.target_plist,
-                "removing the migrated oored system service",
-            )?;
-            if let Some(parent) = self.source_plist.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::copy(&self.source_snapshot, &self.source_plist).with_context(|| {
-                format!(
-                    "failed to restore legacy oored service {}",
-                    self.source_plist.display()
-                )
-            })?;
-        }
-        Ok(())
-    }
-
-    fn commit(&self) -> anyhow::Result<()> {
-        if !self.source_was_system && self.source_plist.is_file() {
-            fs::rename(&self.source_plist, &self.source_snapshot).with_context(|| {
-                format!(
-                    "failed to retire legacy oored service {}",
-                    self.source_plist.display()
-                )
-            })?;
-        }
-        Ok(())
-    }
-}
-
-struct ManagedRunnerServiceSnapshot {
-    system_plist: PathBuf,
-    system_contents: Option<Vec<u8>>,
-    system_was_loaded: bool,
-    legacy_plist: PathBuf,
-    legacy_contents: Option<Vec<u8>>,
-    legacy_domain: String,
-    legacy_service: String,
-    legacy_was_loaded: bool,
-    configs: Vec<(PathBuf, Option<Vec<u8>>)>,
-}
-
-fn restore_optional_file(
-    path: &Path,
-    contents: Option<&[u8]>,
-    private: bool,
-) -> anyhow::Result<()> {
-    match contents {
-        Some(contents) => {
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::write(path, contents)?;
-            if private {
-                set_private_permissions(path)?;
-            }
-        }
-        None if path.is_file() => fs::remove_file(path)?,
-        None => {}
-    }
-    Ok(())
-}
-
-impl ManagedRunnerServiceSnapshot {
-    fn capture() -> anyhow::Result<Self> {
-        let system_plist = system_runner_plist();
-        let legacy_plist = launch_agent_plist(RUNNER_SERVICE_LABEL)?;
-        let (legacy_service, legacy_domain) = launchd_service_target(RUNNER_SERVICE_LABEL, false);
-        let system_service = format!("system/{RUNNER_SERVICE_LABEL}");
-        let mut config_paths: Vec<PathBuf> = Vec::new();
-        let mut push_unique = |path: PathBuf| {
-            if !config_paths
-                .iter()
-                .any(|existing| paths_refer_to_same_file(existing, &path))
-            {
-                config_paths.push(path);
-            }
-        };
-        for plist in [&system_plist, &legacy_plist] {
-            if plist.is_file()
-                && let Some(path) =
-                    runner_config_from_program_arguments(&plist_program_arguments(plist)?)
-            {
-                push_unique(path);
-            }
-        }
-        push_unique(managed_local_runner_config_path()?);
-        let configs = config_paths
-            .into_iter()
-            .map(|path| {
-                let contents = match fs::read(&path) {
-                    Ok(contents) => Some(contents),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                    Err(error) => return Err(error.into()),
-                };
-                Ok((path, contents))
-            })
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        Ok(Self {
-            system_contents: system_plist
-                .is_file()
-                .then(|| read_service_plist_bytes(&system_plist, true))
-                .transpose()?,
-            system_was_loaded: system_launchd_service_loaded(&system_service)?,
-            legacy_contents: legacy_plist
-                .is_file()
-                .then(|| fs::read(&legacy_plist))
-                .transpose()?,
-            legacy_was_loaded: user_launchd_service_loaded(&legacy_service),
-            system_plist,
-            legacy_plist,
-            legacy_domain,
-            legacy_service,
-            configs,
-        })
-    }
-
-    fn stop_and_restore_files(&self) -> anyhow::Result<()> {
-        let active_acknowledgement = self
-            .system_plist
-            .is_file()
-            .then(|| managed_runner_service_spec(&self.system_plist))
-            .transpose()?
-            .flatten()
-            .map(|spec| spec.acknowledgement);
-        stop_system_launchd_service(&format!("system/{RUNNER_SERVICE_LABEL}"))?;
-        if let Some(path) = &active_acknowledgement {
-            sys_util::remove_file_if_present(path, "runner service acknowledgement")?;
-        }
-        stop_user_launchd_service(&self.legacy_service)?;
-        match self.system_contents.as_deref() {
-            Some(contents) => {
-                let temporary = tempfile::NamedTempFile::new()
-                    .context("failed to stage the previous runner service")?;
-                fs::write(temporary.path(), contents)?;
-                sys_util::sudo_install_file(
-                    temporary.path(),
-                    &self.system_plist,
-                    "0644",
-                    "restoring the previous runner service",
-                )?;
-            }
-            None => sys_util::sudo_rm_f(&self.system_plist, "removing the new runner service")?,
-        }
-        restore_optional_file(&self.legacy_plist, self.legacy_contents.as_deref(), false)?;
-        for (path, contents) in &self.configs {
-            restore_optional_file(path, contents.as_deref(), true)?;
-        }
-        Ok(())
-    }
-
-    fn start(&self) -> anyhow::Result<()> {
-        if self.system_was_loaded {
-            start_system_runner_service(
-                &self.system_plist,
-                &format!("system/{RUNNER_SERVICE_LABEL}"),
-                false,
-            )?;
-        }
-        if self.legacy_was_loaded {
-            restore_legacy_runner_service(
-                &self.legacy_plist,
-                &self.legacy_domain,
-                &self.legacy_service,
-            )?;
-        }
-        Ok(())
-    }
-}
-
-fn read_service_plist_bytes(path: &Path, system: bool) -> anyhow::Result<Vec<u8>> {
-    if !system {
-        return fs::read(path)
-            .with_context(|| format!("failed to preserve service plist {}", path.display()));
-    }
-    let output = sys_util::sudo_output("/bin/cat", &[path.as_os_str()])?;
-    anyhow::ensure!(
-        output.status.success(),
-        "failed to preserve protected service plist {}",
-        path.display()
-    );
-    Ok(output.stdout)
-}
-
-fn prepare_managed_daemon_service_migration(
-    install_root: &Path,
-    source_plist: &Path,
-    source_was_system: bool,
-    source_was_loaded: bool,
-    document: &serde_json::Value,
-    transaction_dir: &Path,
-) -> anyhow::Result<ManagedDaemonServiceMigration> {
-    let mut transformed = document.clone();
-    let object = transformed
-        .as_object_mut()
-        .context("managed daemon plist must contain a dictionary")?;
-    let executable = object
-        .get_mut("ProgramArguments")
-        .and_then(serde_json::Value::as_array_mut)
-        .context("managed daemon plist has no ProgramArguments")?
-        .first_mut()
-        .context("managed daemon plist has no executable argument")?;
-    *executable = serde_json::Value::String(
-        fs::canonicalize(install_root.join("bin/oored"))?
-            .display()
-            .to_string(),
-    );
-    if let Some(environment) = object
-        .get_mut("EnvironmentVariables")
-        .and_then(serde_json::Value::as_object_mut)
-    {
-        environment.remove("OORED_RUNNER_MODE");
-    }
-    object.insert(
-        "UserName".to_string(),
-        serde_json::Value::String(current_user_name()?),
-    );
-
-    let source_snapshot = transaction_dir.join("oored-service.previous.plist");
-    write_private_contents(
-        &source_snapshot,
-        &read_service_plist_bytes(source_plist, source_was_system)?,
-    )?;
-
-    let transformed_plist = transaction_dir.join("oored-service.next.plist");
-    let mut encoded = serde_json::to_vec_pretty(&transformed)?;
-    encoded.push(b'\n');
-    write_private_contents(&transformed_plist, &encoded)?;
-    let status = std::process::Command::new("/usr/bin/plutil")
-        .args(["-convert", "xml1"])
-        .arg(&transformed_plist)
-        .status()
-        .context("failed to encode the migrated oored service plist")?;
-    anyhow::ensure!(
-        status.success(),
-        "failed to encode the migrated oored service plist"
-    );
-    set_private_permissions(&transformed_plist)?;
-
-    let source_service = if source_was_system {
-        format!("system/{DAEMON_SERVICE_LABEL}")
-    } else {
-        format!("gui/{}/{DAEMON_SERVICE_LABEL}", current_effective_uid())
-    };
-    Ok(ManagedDaemonServiceMigration {
-        source_plist: source_plist.to_path_buf(),
-        source_was_system,
-        source_was_loaded,
-        source_service,
-        transformed_plist,
-        source_snapshot,
-        target_plist: PathBuf::from("/Library/LaunchDaemons")
-            .join(format!("{DAEMON_SERVICE_LABEL}.plist")),
-    })
 }
 
 struct RunnerUpdateAck {
@@ -10026,19 +9701,6 @@ trait UpdateServiceControl {
 
     fn stop_managed_service(&mut self, label: &str) -> anyhow::Result<()>;
 
-    async fn install_managed_runner(
-        &mut self,
-        _database: &Path,
-        _installed_version: &str,
-        _restored_version: &str,
-    ) -> anyhow::Result<()> {
-        anyhow::bail!("managed runner installation is unavailable")
-    }
-
-    fn remove_managed_runner(&mut self, _remove_config: bool) -> anyhow::Result<()> {
-        Ok(())
-    }
-
     async fn wait_for_endpoint(&mut self, url: &str, name: &str) -> anyhow::Result<()>;
 
     async fn wait_for_daemon_release(
@@ -10095,7 +9757,6 @@ impl UpdateServiceControl for LiveUpdateServiceControl<'_> {
                     name: None,
                 },
                 true,
-                None,
                 ManagedRunnerCredentialAction::Reuse,
                 true,
             )
@@ -10110,40 +9771,6 @@ impl UpdateServiceControl for LiveUpdateServiceControl<'_> {
 
     fn stop_managed_service(&mut self, label: &str) -> anyhow::Result<()> {
         stop_launchd_service(label)
-    }
-
-    async fn install_managed_runner(
-        &mut self,
-        database: &Path,
-        installed_version: &str,
-        restored_version: &str,
-    ) -> anyhow::Result<()> {
-        handle_runner_install_service_inner(
-            RunnerServiceArgs {
-                json: false,
-                config: None,
-                managed_local: true,
-                daemon_url: Some(self.daemon_url.to_string()),
-                state_file: Some(database.display().to_string()),
-                name: None,
-            },
-            true,
-            Some((database, installed_version, restored_version)),
-            ManagedRunnerCredentialAction::Reuse,
-            true,
-        )
-        .await
-    }
-
-    fn remove_managed_runner(&mut self, remove_config: bool) -> anyhow::Result<()> {
-        handle_runner_uninstall_service()?;
-        if remove_config {
-            sys_util::remove_file_if_present(
-                &managed_local_runner_config_path()?,
-                "new runner config",
-            )?;
-        }
-        Ok(())
     }
 
     async fn wait_for_endpoint(&mut self, url: &str, name: &str) -> anyhow::Result<()> {
@@ -10321,21 +9948,6 @@ impl UpdateServicePlan {
         control: &mut C,
         activation: ReleaseActivation,
     ) -> anyhow::Result<()> {
-        if self.install_managed_runner && activation == ReleaseActivation::Installed {
-            println!("Migrating the runner to its boot-time service...");
-            let database = self
-                .managed_runner_database
-                .as_deref()
-                .context("managed runner migration is missing the database path")?;
-            control
-                .install_managed_runner(
-                    database,
-                    &self.runner_installed_version,
-                    &self.runner_restored_version,
-                )
-                .await?;
-            return Ok(());
-        }
         if let Some(label) = self.runner_service {
             let previous_pid = (activation == ReleaseActivation::Installed)
                 .then_some(self.runner_previous_pid)
@@ -10343,16 +9955,6 @@ impl UpdateServicePlan {
             control
                 .activate_runner_service(label, previous_pid, self.runner_ack.as_ref(), activation)
                 .await?;
-        }
-        Ok(())
-    }
-
-    fn remove_new_managed_runner<C: UpdateServiceControl>(
-        &self,
-        control: &mut C,
-    ) -> anyhow::Result<()> {
-        if self.install_managed_runner && !self.managed_runner_service_existed {
-            control.remove_managed_runner(!self.managed_runner_config_existed)?;
         }
         Ok(())
     }
@@ -10400,8 +10002,6 @@ async fn install_release_with_rollback<C: UpdateServiceControl>(
     previous_release: &Path,
     channel: ReleaseChannel,
     repo: &str,
-    daemon_migration: Option<&ManagedDaemonServiceMigration>,
-    runner_migration: Option<&ManagedRunnerServiceSnapshot>,
     claim_barrier: Option<&RunnerClaimBarrier>,
     services: &UpdateServicePlan,
     rollback_state: Option<&UpdateRollbackState>,
@@ -10426,9 +10026,6 @@ async fn install_release_with_rollback<C: UpdateServiceControl>(
         if let Some(profile) = services.profile_update.as_ref() {
             publish_profile_update(install_root, profile)?;
         }
-        if let Some(migration) = daemon_migration {
-            migration.apply()?;
-        }
         if let Some(transaction) = transaction.as_deref_mut() {
             transaction.record(update_transaction::UpdatePhase::Installed)?;
         }
@@ -10444,9 +10041,6 @@ async fn install_release_with_rollback<C: UpdateServiceControl>(
         services
             .activate_runner(control, ReleaseActivation::Installed)
             .await?;
-        if let Some(migration) = daemon_migration {
-            migration.commit()?;
-        }
         Ok(())
     }
     .await;
@@ -10454,11 +10048,6 @@ async fn install_release_with_rollback<C: UpdateServiceControl>(
         eprintln!("Update failed: {error:#}");
         eprintln!("Restoring the previous release...");
         let rollback: anyhow::Result<()> = async {
-            if let Some(snapshot) = runner_migration {
-                snapshot.stop_and_restore_files()?;
-            } else {
-                services.remove_new_managed_runner(control)?;
-            }
             if services.daemon_is_managed || services.daemon_should_be_running {
                 if let Some(barrier) = claim_barrier {
                     barrier.begin_planned_daemon_outage().await?;
@@ -10481,9 +10070,6 @@ async fn install_release_with_rollback<C: UpdateServiceControl>(
             {
                 transaction.record_rollback(None)?;
             }
-            if let Some(migration) = daemon_migration {
-                migration.rollback()?;
-            }
             restore_release_snapshot(install_root, previous_release)?;
             publish_runner_release_marker(install_root)?;
             services
@@ -10494,16 +10080,9 @@ async fn install_release_with_rollback<C: UpdateServiceControl>(
             {
                 barrier.end_planned_daemon_outage().await?;
             }
-            if let Some(snapshot) = runner_migration {
-                snapshot.start()?;
-                if let Some(ack) = services.runner_ack.as_ref() {
-                    ack.wait_for(ReleaseActivation::Restored).await?;
-                }
-            } else {
-                services
-                    .activate_runner(control, ReleaseActivation::Restored)
-                    .await?;
-            }
+            services
+                .activate_runner(control, ReleaseActivation::Restored)
+                .await?;
             Ok(())
         }
         .await;
@@ -11252,12 +10831,6 @@ async fn run_deferred_update(
         runner_service: managed_runner_service,
         runner_previous_pid,
         runner_ack,
-        runner_installed_version: prepared.version.to_string(),
-        runner_restored_version: current.to_string(),
-        install_managed_runner: false,
-        managed_runner_service_existed: managed_runner_service.is_some(),
-        managed_runner_config_existed: managed_runner_service.is_some(),
-        managed_runner_database: None,
         web_is_managed: false,
         web_ready_url: None,
     };
@@ -11273,8 +10846,6 @@ async fn run_deferred_update(
         &previous_release,
         channel,
         &repo,
-        None,
-        None,
         Some(&barrier),
         &services,
         Some(&rollback),
@@ -11571,7 +11142,7 @@ async fn handle_update(args: UpdateArgs) -> anyhow::Result<()> {
     let runner_service_requires_repair = runner_plist.is_file()
         && runner_is_system
         && managed_runner_service_requires_repair(&runner_plist)?;
-    if runner_service_requires_repair && !args.ensure_managed_runner {
+    if runner_service_requires_repair {
         anyhow::bail!(
             "this runner service needs a one-time repair; run `oore setup` from Terminal before using ordinary updates"
         );
@@ -11597,7 +11168,6 @@ async fn handle_update(args: UpdateArgs) -> anyhow::Result<()> {
     let sudo_keepalive = if (daemon_service_is_installed && daemon_service_is_system)
         || (runner_plist.is_file() && runner_is_system)
         || (web_is_managed && web_is_system)
-        || args.ensure_managed_runner
     {
         Some(authorize_system_service_restart()?)
     } else {
@@ -11619,7 +11189,6 @@ async fn handle_update(args: UpdateArgs) -> anyhow::Result<()> {
         &current.to_string(),
         &latest.to_string(),
         recovery_services,
-        args.ensure_managed_runner,
     )?;
     let staged_release = transaction.path().join("release");
     copy_dir_recursive(
@@ -11673,40 +11242,11 @@ async fn handle_update(args: UpdateArgs) -> anyhow::Result<()> {
         .and_then(|environment| environment.get("OORED_RUNNER_MODE"))
         .and_then(serde_json::Value::as_str)
         .is_some_and(|mode| matches!(mode, "embedded" | "hybrid"));
-    let daemon_migration_required =
-        daemon_service_is_installed && (!daemon_service_is_system || legacy_runner_mode);
-    if daemon_migration_required && !args.ensure_managed_runner {
+    if daemon_service_is_installed && (!daemon_service_is_system || legacy_runner_mode) {
         anyhow::bail!(
-            "this legacy managed backend needs the transactional service migration; rerun the verified installer to upgrade it safely"
+            "this legacy managed backend cannot be updated in place; rerun the CLI bootstrap to replace it and keep its data, as described in https://docs.oore.build/operate/maintain/upgrade#upgrade-from-v0141"
         );
     }
-    let daemon_migration = daemon_migration_required
-        .then(|| {
-            prepare_managed_daemon_service_migration(
-                &install_root,
-                &daemon_service_plist,
-                daemon_service_is_system,
-                daemon_was_loaded,
-                daemon_document
-                    .as_ref()
-                    .context("managed daemon migration is missing its plist")?,
-                transaction.path(),
-            )
-        })
-        .transpose()?;
-
-    let install_managed_runner = args.ensure_managed_runner;
-    let managed_runner_service_existed = managed_runner_service.is_some();
-    let runner_migration = install_managed_runner
-        .then(ManagedRunnerServiceSnapshot::capture)
-        .transpose()?;
-    let runner_update_service = (!install_managed_runner)
-        .then_some(managed_runner_service)
-        .flatten();
-    if args.ensure_managed_runner && !daemon_service_is_installed {
-        anyhow::bail!("--ensure-managed-runner requires an existing managed backend service");
-    }
-    let managed_runner_config_existed = managed_local_runner_config_path()?.is_file();
 
     let daemon_ready_url = endpoint_url(&daemon_url, "/readyz");
     let mut stopped_intent_guard = ManagedDaemonStoppedIntentGuard {
@@ -11741,7 +11281,7 @@ async fn handle_update(args: UpdateArgs) -> anyhow::Result<()> {
             ))
         })
         .transpose()?;
-    let runner_previous_pid = runner_update_service
+    let runner_previous_pid = managed_runner_service
         .map(|_| managed_runner_process_pid())
         .transpose()?
         .flatten();
@@ -11831,15 +11371,9 @@ async fn handle_update(args: UpdateArgs) -> anyhow::Result<()> {
             .clone()
             .context("verified update daemon version was not prepared")?,
         restored_version: restored_package_version,
-        runner_service: runner_update_service,
+        runner_service: managed_runner_service,
         runner_previous_pid,
         runner_ack,
-        runner_installed_version: prepared.version.to_string(),
-        runner_restored_version: current.to_string(),
-        install_managed_runner,
-        managed_runner_service_existed,
-        managed_runner_config_existed,
-        managed_runner_database: install_managed_runner.then_some(database),
         web_is_managed,
         web_ready_url,
     };
@@ -11853,8 +11387,6 @@ async fn handle_update(args: UpdateArgs) -> anyhow::Result<()> {
         &previous_release,
         channel,
         &repo,
-        daemon_migration.as_ref(),
-        runner_migration.as_ref(),
         Some(&barrier),
         &services,
         Some(&rollback_state),
@@ -12992,12 +12524,6 @@ mod tests {
                 runner_service: Some(RUNNER_SERVICE_LABEL),
                 runner_previous_pid: None,
                 runner_ack: None,
-                runner_installed_version: "0.1.49".to_string(),
-                runner_restored_version: "0.1.48".to_string(),
-                install_managed_runner: false,
-                managed_runner_service_existed: false,
-                managed_runner_config_existed: false,
-                managed_runner_database: None,
                 web_is_managed: true,
                 web_ready_url: Some("http://127.0.0.1:3000/".to_string()),
             }
@@ -13010,8 +12536,6 @@ mod tests {
                 &self.previous_release,
                 ReleaseChannel::Beta,
                 "oore-ci/oore.build",
-                None,
-                None,
                 None,
                 &Self::services(),
                 None,

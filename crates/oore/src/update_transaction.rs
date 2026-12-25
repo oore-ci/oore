@@ -56,8 +56,7 @@ struct UpdateJournal {
     services: Vec<String>,
     /// The pre-update backup a rollback restores once the daemon is stopped.
     database: Option<DatabaseRestore>,
-    /// Whether the update also migrated service definitions, which recovery
-    /// cannot redo or undo by itself.
+    /// Always false. Earlier releases refuse a record without this field.
     service_migration: bool,
 }
 
@@ -76,7 +75,6 @@ impl UpdateTransaction {
         from_version: &str,
         to_version: &str,
         services: Vec<String>,
-        service_migration: bool,
     ) -> anyhow::Result<Self> {
         let dir = tempfile::Builder::new()
             .prefix(TRANSACTION_PREFIX)
@@ -93,7 +91,7 @@ impl UpdateTransaction {
                 to_version: to_version.to_string(),
                 services,
                 database: None,
-                service_migration,
+                service_migration: false,
             },
             finished: false,
         };
@@ -273,14 +271,10 @@ fn apply_recovery(
             }
             crate::restore_release_snapshot(install_root, &previous)?;
             crate::publish_runner_release_marker(install_root)?;
-            let mut outcome = format!(
+            format!(
                 "Restored {} after the update to {} was interrupted.",
                 journal.from_version, journal.to_version
-            );
-            if journal.service_migration {
-                outcome.push_str(" That update was also migrating service definitions; rerun the verified installer for your channel to finish the migration.");
-            }
-            outcome
+            )
         }
     };
     for label in &journal.services {
@@ -430,8 +424,7 @@ mod tests {
     /// Starts a transaction like `oore update` does, with a snapshot of the
     /// installed release, then installs the new files.
     fn interrupted_update(root: &Path, phase: UpdatePhase) -> PathBuf {
-        let mut transaction =
-            UpdateTransaction::begin(root, "1.0.0", "1.1.0", Vec::new(), false).unwrap();
+        let mut transaction = UpdateTransaction::begin(root, "1.0.0", "1.1.0", Vec::new()).unwrap();
         crate::copy_release_snapshot(root, &transaction.path().join("previous")).unwrap();
         if phase != UpdatePhase::Staged {
             fs::write(root.join("VERSION"), "1.1.0").unwrap();
@@ -505,20 +498,20 @@ mod tests {
     fn a_settled_or_untouched_transaction_cleans_up_and_an_unfinished_one_stays() {
         let root = install_root();
         let untouched =
-            UpdateTransaction::begin(root.path(), "1.0.0", "1.1.0", Vec::new(), false).unwrap();
+            UpdateTransaction::begin(root.path(), "1.0.0", "1.1.0", Vec::new()).unwrap();
         let untouched_dir = untouched.path().to_path_buf();
         drop(untouched);
         assert!(!untouched_dir.exists());
 
         let mut unfinished =
-            UpdateTransaction::begin(root.path(), "1.0.0", "1.1.0", Vec::new(), false).unwrap();
+            UpdateTransaction::begin(root.path(), "1.0.0", "1.1.0", Vec::new()).unwrap();
         unfinished.record(UpdatePhase::RollingBack).unwrap();
         let unfinished_dir = unfinished.path().to_path_buf();
         drop(unfinished);
         assert!(unfinished_dir.join(JOURNAL_FILE).is_file());
 
         let mut finished =
-            UpdateTransaction::begin(root.path(), "1.0.0", "1.1.0", Vec::new(), false).unwrap();
+            UpdateTransaction::begin(root.path(), "1.0.0", "1.1.0", Vec::new()).unwrap();
         finished.record(UpdatePhase::Installed).unwrap();
         finished.finish();
         let finished_dir = finished.path().to_path_buf();
