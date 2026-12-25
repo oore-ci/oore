@@ -15,7 +15,7 @@ pub mod store_version;
 
 use anyhow::Context;
 use base64::Engine as _;
-use caches::{CacheObservation, CacheStats, RunnerCaches};
+use caches::{CacheObservation, CacheScope, CacheStats, RunnerCaches};
 use oore_contract::{
     AndroidSigningBuildType, BuildIsolation, BuildPlatform, BuildStatus, ClaimJobRequest,
     ClaimJobResponse, ClaimedJob, CompleteArtifactRequest, CompleteArtifactResponse,
@@ -5454,14 +5454,6 @@ async fn execute_build_steps(
         return (steps, Err(error));
     }
 
-    if let Some(caches) = caches {
-        let observation = caches.observe(&workspace);
-        for line in &observation.lines {
-            rjob.stdout(log_seq, line).await;
-        }
-        *cache_observation = Some(observation);
-    }
-
     // A failed lookup here is not fatal: the publish step reloads the plan
     // and reports the error where the user looks for it.
     let fetch_plan =
@@ -5628,8 +5620,19 @@ async fn execute_build_steps(
         ("BUILD_NUMBER".to_string(), job.build_number.to_string()),
         ("OORE_VERSION_CODE".to_string(), version_code.to_string()),
     ];
-    // Before pipeline env, so a pipeline can still point a tool elsewhere.
     if let Some(caches) = caches {
+        let observation = caches.observe(
+            match execution_plan.isolation {
+                BuildIsolation::Host => CacheScope::HOST,
+                BuildIsolation::Vm => CacheScope::vm(&job.project_id),
+            },
+            &workspace,
+        );
+        for line in &observation.lines {
+            rjob.stdout(log_seq, line).await;
+        }
+        *cache_observation = Some(observation);
+        // Before pipeline env, so a pipeline can still point a tool elsewhere.
         step_env.extend(caches.step_env());
     }
     println!(
@@ -5742,21 +5745,12 @@ async fn execute_build_steps(
             .await;
             let shares = caches.map_or_default(|caches| {
                 caches
-                    .mounts()
+                    .mounts(&CacheScope::vm(&job.project_id))
                     .into_iter()
                     .map(|mount| tart::HostShare {
                         name: mount.name,
                         env: mount.env,
-                        // Every VM build runs from the same guest path, so
-                        // Xcode names DerivedData the same for every
-                        // project; keep one saved copy per project.
-                        host_dir: if mount.name == "derived-data" {
-                            mount.host_dir.join(hex::encode(
-                                &Sha256::digest(job.project_id.as_bytes())[..16],
-                            ))
-                        } else {
-                            mount.host_dir
-                        },
+                        host_dir: mount.host_dir,
                     })
                     .collect::<Vec<_>>()
             });
