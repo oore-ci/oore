@@ -12,8 +12,10 @@ use serde::{Deserialize, Serialize};
 
 mod aab;
 pub mod crashlytics;
+mod pace;
 
 pub use aab::{AabManifest, read_aab_manifest};
+pub use pace::Pace;
 
 const API_BASE: &str = "https://androidpublisher.googleapis.com/androidpublisher/v3/applications";
 const UPLOAD_BASE: &str =
@@ -901,14 +903,17 @@ async fn latest_daily_date(
 }
 
 /// App-wide user-perceived crash rate (`crashRateMetricSet`) or ANR rate
-/// (`anrRateMetricSet`) for the last 57 days with data, oldest first.
+/// (`anrRateMetricSet`) for the last 57 days with data, oldest first. Takes
+/// a turn of `pace` for each call, as the other vitals reads do.
 pub async fn app_vitals_rate(
     http: &reqwest::Client,
+    pace: &Pace,
     reporting_token: &str,
     package_name: &str,
     kind: PlayVitalsKind,
 ) -> anyhow::Result<Vec<PlayVitalsDay>> {
     let (metric_set, daily, _, rolling) = kind.metrics();
+    pace.turn().await;
     let Some(end) = latest_daily_date(
         http,
         reporting_token,
@@ -922,6 +927,7 @@ pub async fn app_vitals_rate(
     };
     // The end of a timeline is exclusive.
     let start = end.days_before(VITALS_LOOKBACK_DAYS)?;
+    pace.turn().await;
     let response: serde_json::Value = play_json(
         http.post(format!(
             "{REPORTING_BASE}/{package_name}/{metric_set}:query"
@@ -946,6 +952,7 @@ pub async fn app_vitals_rate(
 /// [`app_vitals_rate`]).
 pub async fn version_vitals_rates(
     http: &reqwest::Client,
+    pace: &Pace,
     reporting_token: &str,
     package_name: &str,
     kind: PlayVitalsKind,
@@ -959,6 +966,7 @@ pub async fn version_vitals_rates(
         month: date.month(),
         day: date.day(),
     };
+    pace.turn().await;
     let response: serde_json::Value = play_json(
         http.post(format!(
             "{REPORTING_BASE}/{package_name}/{metric_set}:query"
@@ -1076,6 +1084,7 @@ fn parse_version_rates(response: &serde_json::Value, weekly: &str) -> Vec<PlayVe
 /// most people.
 pub async fn top_error_issues(
     http: &reqwest::Client,
+    pace: &Pace,
     reporting_token: &str,
     package_name: &str,
     limit: u32,
@@ -1107,6 +1116,7 @@ pub async fn top_error_issues(
             query.push((format!("interval.{name}.{field}"), value));
         }
     }
+    pace.turn().await;
     let response: serde_json::Value = play_json(
         http.get(format!(
             "{REPORTING_BASE}/{package_name}/errorIssues:search"
