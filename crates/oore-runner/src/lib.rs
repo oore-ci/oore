@@ -104,8 +104,14 @@ const CONTROL_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// older backend, is asked again only when it has passed. Proxies cut idle
 /// requests after 10 seconds or more, so keep it below that.
 const CLAIM_INTERVAL: Duration = Duration::from_secs(5);
+/// Longest time between two passes over the caches while the runner is idle, so
+/// source that is too old goes even if nothing builds.
+const CACHE_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 /// Wait before the next claim once claims keep failing.
 const CLAIM_RETRY_DELAY: Duration = Duration::from_secs(15);
+/// Claims made without a wait once a proxy turned out to cut the ones that
+/// wait: about ten minutes, then the runner tries again.
+const UNHELD_CLAIMS: u32 = 120;
 /// How long the runner keeps trying to deliver a build's final status.
 const FINAL_REPORT_WINDOW: Duration = Duration::from_secs(600);
 /// How much of `FINAL_REPORT_WINDOW` the build's last log lines may take. The
@@ -3522,9 +3528,11 @@ pub async fn run_runner_forever(
     let mut active_build_ids: Vec<String> = Vec::new();
     // Eviction waits until no build uses the caches.
     let mut caches_need_maintenance = false;
+    let mut caches_maintained_at = tokio::time::Instant::now();
     // At most one claim is open. It is never dropped early, or a build
     // assigned at that moment would wait for the next claim to free it.
     let mut open_claim = None;
+    let mut claim_hold = ClaimHold::default();
     let mut last_claim_failed = false;
     let mut next_claim_at = tokio::time::Instant::now();
     loop {
@@ -3547,7 +3555,10 @@ pub async fn run_runner_forever(
                     continue;
                 }
                 if let Some(caches) = &caches {
-                    if std::mem::take(&mut caches_need_maintenance) {
+                    if std::mem::take(&mut caches_need_maintenance)
+                        || caches_maintained_at.elapsed() >= CACHE_MAINTENANCE_INTERVAL
+                    {
+                        caches_maintained_at = tokio::time::Instant::now();
                         run_cache_maintenance(caches.clone(), cache_report.clone()).await;
                     }
                     purge_caches_if_requested(caches, &cache_report).await;
@@ -3560,8 +3571,9 @@ pub async fn run_runner_forever(
             if builds.len() < build_slots.load(Ordering::Relaxed).max(1) as usize {
                 let active = active_build_ids.clone();
                 let (client, daemon_url, config) = (&client, &daemon_url, &config);
+                let hold = claim_hold.next();
                 open_claim = Some(Box::pin(async move {
-                    claim_job(client, daemon_url, config, &active).await
+                    claim_job(client, daemon_url, config, &active, hold).await
                 }));
             }
         }
@@ -3602,6 +3614,12 @@ pub async fn run_runner_forever(
             } => {
                 open_claim = None;
                 let failed = claimed.is_err();
+                if claim_hold.finished(failed) {
+                    eprintln!(
+                        "Something between the runner and the backend cuts requests that wait, so the runner asks for builds every {} seconds instead",
+                        CLAIM_INTERVAL.as_secs()
+                    );
+                }
                 match claimed {
                     Ok(Some(job)) => {
                         active_build_ids.push(job.build_id.clone());
@@ -3778,16 +3796,56 @@ struct FinishedBuild {
     result: anyhow::Result<()>,
 }
 
-/// Claims the next build, letting the backend wait up to `CLAIM_INTERVAL` for
-/// one. `active_build_ids` are the builds the other slots are still running,
+/// Whether the next claim lets the backend wait for a build. A proxy with a
+/// short timeout cuts such claims. A backend restart cuts one as well, so the
+/// runner claims once without the wait and then tries again: only waits that
+/// fail twice in a row while plain claims work are given up.
+#[derive(Debug, Default)]
+struct ClaimHold {
+    held: bool,
+    cut: u32,
+    unheld_left: u32,
+}
+
+impl ClaimHold {
+    fn next(&mut self) -> Duration {
+        self.held = self.unheld_left == 0;
+        if self.held {
+            return CLAIM_INTERVAL;
+        }
+        self.unheld_left -= 1;
+        Duration::ZERO
+    }
+
+    /// Notes the outcome of the claim. True when waiting was just given up.
+    fn finished(&mut self, failed: bool) -> bool {
+        match (self.held, failed) {
+            (true, true) => {
+                self.cut += 1;
+                self.unheld_left = if self.cut > 1 { UNHELD_CLAIMS } else { 1 };
+                self.cut == 2
+            }
+            (false, false) => false,
+            // Waiting works, or it is not what makes claims fail.
+            _ => {
+                *self = Self::default();
+                false
+            }
+        }
+    }
+}
+
+/// Claims the next build, letting the backend wait up to `hold` for one.
+/// `active_build_ids` are the builds the other slots are still running,
 /// which the backend must not release.
 async fn claim_job(
     client: &reqwest::Client,
     daemon_url: &str,
     config: &RunnerConfig,
     active_build_ids: &[String],
+    hold: Duration,
 ) -> anyhow::Result<Option<ClaimedJob>> {
-    let resp = client
+    let mut request = client
         .post(format!(
             "{}/v1/runners/{}/claim",
             daemon_url, config.runner_id
@@ -3797,10 +3855,11 @@ async fn claim_job(
             protocol_version: RUNNER_PROTOCOL_VERSION,
             active_build_ids: active_build_ids.to_vec(),
         })
-        .header("prefer", format!("wait={}", CLAIM_INTERVAL.as_secs()))
-        .timeout(CONTROL_REQUEST_TIMEOUT)
-        .send()
-        .await?;
+        .timeout(CONTROL_REQUEST_TIMEOUT);
+    if !hold.is_zero() {
+        request = request.header("prefer", format!("wait={}", hold.as_secs()));
+    }
+    let resp = request.send().await?;
 
     if !resp.status().is_success() {
         let status = resp.status();
@@ -3866,6 +3925,7 @@ async fn execute_claimed_job(
             size_budgets: None,
         },
         RetryPolicy::within(RUNNING_REPORT_WINDOW),
+        None,
     )
     .await?;
 
@@ -3920,10 +3980,8 @@ async fn execute_claimed_job(
     };
     let reported = match &final_report {
         Some(report) => {
-            let finished = Instant::now();
-            log_seq.upload.finish(rjob, FINAL_LOG_WINDOW).await;
-            let window = FINAL_REPORT_WINDOW.saturating_sub(finished.elapsed());
-            rjob.report_status_with_retry(report, RetryPolicy::within(window))
+            let policy = RetryPolicy::within(FINAL_REPORT_WINDOW);
+            rjob.report_status_with_retry(report, policy, Some(&log_seq.upload))
                 .await
         }
         None => Ok(()),
@@ -4592,6 +4650,17 @@ fn authority_loss(status: reqwest::StatusCode) -> anyhow::Error {
     BuildTerminated { status }.into()
 }
 
+/// Whether the daemon answered with an error of its own. A proxy answers in its
+/// place, and not in JSON, while the daemon is away.
+fn is_daemon_error(response: &reqwest::Response) -> bool {
+    response.status() == reqwest::StatusCode::INTERNAL_SERVER_ERROR
+        || response.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE
+            && response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .is_some_and(|value| value.as_bytes().starts_with(b"application/json"))
+}
+
 fn is_transient_authority_status(status: reqwest::StatusCode) -> bool {
     status.is_server_error()
         || matches!(
@@ -5059,7 +5128,7 @@ async fn run_checkout(
         .commit_sha
         .as_deref()
         .filter(|sha| checkout_cache::can_cache(repo_url, sha))
-        .and_then(|_| caches?.source_dir(&job.project_id, repo_url).ok());
+        .and_then(|_| caches?.source_dir(&job.project_id, repo_url));
     let cached = match source_dir {
         Some(dir) => {
             checkout_cache::fetch(rjob, log_seq, &dir, workspace, &checkout.env, authority).await
@@ -5214,12 +5283,8 @@ async fn execute_build_steps(
 
     // A failed lookup here is not fatal: the publish step reloads the plan
     // and reports the error where the user looks for it.
-    let fetch_plan = || rjob.fetch_signed::<RunnerPublishPlan>("publish", "publish settings");
-    let mut publish_plan = fetch_plan().await;
-    if publish_plan.is_err() {
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        publish_plan = fetch_plan().await;
-    }
+    let publish_plan: anyhow::Result<RunnerPublishPlan> =
+        rjob.fetch_signed("publish", "publish settings").await;
     let build_play_bundle = match publish_plan {
         Ok(plan) => plan.google_play.is_some(),
         Err(error) => {
@@ -8130,12 +8195,43 @@ impl<'a> RunnerJob<'a> {
             .header("x-oore-signing-token", self.signing_token)
     }
 
+    /// Asks again while the backend is away, for as long as a step may go on
+    /// without it. An error it reports itself is seldom worth a wait, so it gets
+    /// a few seconds.
+    async fn get_signed_with_retry(self, suffix: &str) -> reqwest::Result<reqwest::Response> {
+        let started = Instant::now();
+        let mut delay = Duration::from_secs(1);
+        loop {
+            let answer = self
+                .get_signed(suffix)
+                .timeout(CONTROL_REQUEST_TIMEOUT)
+                .send()
+                .await;
+            let window = match &answer {
+                Ok(response) if !is_transient_authority_status(response.status()) => return answer,
+                // An error of the daemon itself, not of a proxy whose daemon is away.
+                Ok(response) if is_daemon_error(response) => Duration::from_secs(3),
+                _ => CONTROLLER_GRACE,
+            };
+            if started.elapsed() + delay > window {
+                return answer;
+            }
+            eprintln!(
+                "Could not load {suffix} for build {}; retrying in {}s",
+                self.build_id,
+                delay.as_secs()
+            );
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(Duration::from_secs(10));
+        }
+    }
+
     async fn fetch_signed<T: serde::de::DeserializeOwned>(
         self,
         suffix: &str,
         label: &str,
     ) -> anyhow::Result<T> {
-        let resp = self.get_signed(suffix).send().await?;
+        let resp = self.get_signed_with_retry(suffix).await?;
         let status = resp.status();
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
@@ -8303,17 +8399,33 @@ impl<'a> RunnerJob<'a> {
 
     /// Sends a status report until the backend takes it, the backend refuses
     /// it, or `policy.window` runs out. A lost final report would leave the build
-    /// running until it timed out.
+    /// running until it timed out. The lines of `log` go before a final status:
+    /// a backend that takes neither, for example because its disk is full, gets
+    /// both once it recovers.
     async fn report_status_with_retry(
         self,
         report: &StatusReport<'_>,
         policy: RetryPolicy,
+        log: Option<&log_upload::LogUpload>,
     ) -> anyhow::Result<()> {
         let started = Instant::now();
         let mut delay = policy.first_delay;
         loop {
+            if let Some(log) = log {
+                let window = FINAL_LOG_WINDOW.saturating_sub(started.elapsed());
+                log.finish(self, window).await;
+            }
+            let unsent = log.map_or_default(|log| log.unsent());
             let error = match self.report_status(report).await {
-                Ok(()) => return Ok(()),
+                Ok(()) => {
+                    if unsent > 0 {
+                        eprintln!(
+                            "Gave up sending the last {unsent} log lines of build {}",
+                            self.build_id
+                        );
+                    }
+                    return Ok(());
+                }
                 Err(error) if error.downcast_ref::<StatusReportRejected>().is_some() => {
                     return Err(error);
                 }
@@ -10269,10 +10381,81 @@ mod build_lifecycle_tests {
         let config = test_config(&url);
         let client = runner_http_client().unwrap();
         RunnerJob::new(&client, &url, &config, "b1", "")
-            .report_status_with_retry(&succeeded(), quick_retries())
+            .report_status_with_retry(&succeeded(), quick_retries(), None)
             .await
             .unwrap();
         assert_eq!(server.await.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn signed_settings_are_asked_for_again_while_the_backend_is_away() {
+        #[derive(serde::Deserialize)]
+        struct Settings {
+            status: String,
+        }
+        // 0 closes the connection without an answer.
+        let (url, server) = backend(&[0, 200, 403, 200]).await;
+        let config = test_config(&url);
+        let client = runner_http_client().unwrap();
+        let rjob = RunnerJob::new(&client, &url, &config, "b1", "");
+        let settings: Settings = rjob
+            .fetch_signed("publish", "publish settings")
+            .await
+            .unwrap();
+        assert_eq!(settings.status, "running");
+        // A refusal stands.
+        let refused = rjob.fetch_signed::<Settings>("publish", "publish settings");
+        assert!(refused.await.is_err());
+        assert_eq!(server.await.len(), 3);
+    }
+
+    /// The requests of a build that ends with a line to deliver, to a backend
+    /// that fails the first `logs` uploads and the first `statuses` reports:
+    /// `L` for lines, `S` for the status, lower case if refused.
+    async fn end_of_build(logs: usize, statuses: usize) -> String {
+        let answers = Arc::new(std::sync::Mutex::new(String::new()));
+        let seen = answers.clone();
+        let (url, server) = test_support::mock_http(move |_, request| {
+            let mut seen = seen.lock().unwrap();
+            let mut answer = |refused: char, taken: char, failures: usize| {
+                let fails = seen.matches(refused).count() < failures;
+                seen.push(if fails { refused } else { taken });
+                Some((if fails { 500 } else { 200 }, "{}".to_string()))
+            };
+            if request.line.contains("/logs") {
+                answer('l', 'L', logs)
+            } else if request.line.contains("/status") {
+                answer('s', 'S', statuses)
+            } else {
+                Some((200, "{}".to_string()))
+            }
+        })
+        .await;
+        let config = test_config(&url);
+        let client = runner_http_client().unwrap();
+        let rjob = RunnerJob::new(&client, &url, &config, "b1", "");
+        let mut upload = log_upload::LogUpload::default();
+        upload.writer(rjob).push_now("last".to_string(), "stdout");
+        rjob.report_status_with_retry(&succeeded(), quick_retries(), Some(&upload))
+            .await
+            .unwrap();
+        drop(upload);
+        server.await;
+        let answers = answers.lock().unwrap();
+        answers.split_inclusive('S').next().unwrap().to_string()
+    }
+
+    #[tokio::test]
+    async fn the_last_lines_are_given_up_only_if_the_backend_takes_the_status() {
+        // A few failures cost no line.
+        assert_eq!(end_of_build(3, 0).await, "lllLS");
+        // Lines it can never store do not keep the result back.
+        let never = end_of_build(usize::MAX, 0).await;
+        assert!(never.starts_with("lllll"), "{never}");
+        // A backend that can store nothing gets the lines first once it can.
+        let both = end_of_build(6, 1).await;
+        assert!(both.contains('s'), "{both}");
+        assert!(both.ends_with("LS"), "{both}");
     }
 
     #[tokio::test]
@@ -10281,7 +10464,7 @@ mod build_lifecycle_tests {
         let config = test_config(&url);
         let client = runner_http_client().unwrap();
         let error = RunnerJob::new(&client, &url, &config, "b1", "")
-            .report_status_with_retry(&succeeded(), quick_retries())
+            .report_status_with_retry(&succeeded(), quick_retries(), None)
             .await
             .unwrap_err();
         assert!(error.downcast_ref::<StatusReportRejected>().is_some());
@@ -10615,7 +10798,7 @@ mod claim_tests {
             request
         });
         let client = runner_http_client().unwrap();
-        let job = claim_job(&client, &url, &runner_config(&url), &[]).await;
+        let job = claim_job(&client, &url, &runner_config(&url), &[], CLAIM_INTERVAL).await;
         assert!(job.unwrap().is_none());
         let request = backend.await.unwrap();
         assert!(request.contains("\r\nprefer: wait=5\r\n"), "{request}");
@@ -10638,13 +10821,41 @@ mod claim_tests {
         .await;
         let client = runner_http_client().unwrap();
         let config = runner_config(&url);
-        let claimed = claim_job(&client, &url, &config, &[]).await.unwrap();
+        let claim = async || claim_job(&client, &url, &config, &[], Duration::ZERO).await;
+        let claimed = claim().await.unwrap();
         assert_eq!(claimed.unwrap().build_id, "b1");
-        let cut = claim_job(&client, &url, &config, &[]).await.unwrap_err();
+        let cut = claim().await.unwrap_err();
         assert!(!terminal_runner_error(&cut));
-        let refused = claim_job(&client, &url, &config, &[]).await.unwrap_err();
+        let refused = claim().await.unwrap_err();
         assert!(terminal_runner_error(&refused));
         assert_eq!(server.await.len(), 3);
+    }
+
+    /// Makes claims, of which the ones that wait fail if `held` and the others
+    /// if `plain`. Returns a `w` for each that waited and a `-` for the rest.
+    fn claims(hold: &mut ClaimHold, count: u32, held: bool, plain: bool) -> String {
+        (0..count)
+            .map(|_| {
+                let waits = !hold.next().is_zero();
+                hold.finished(if waits { held } else { plain });
+                if waits { 'w' } else { '-' }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn claims_stop_waiting_only_when_waiting_is_what_fails() {
+        // A restart cuts one, and later ones wait again.
+        let mut hold = ClaimHold::default();
+        assert_eq!(claims(&mut hold, 1, true, true), "w");
+        assert_eq!(claims(&mut hold, 4, false, false), "-www");
+        // While the backend is away, no kind of claim works.
+        assert_eq!(claims(&mut hold, 6, true, true), "w-w-w-");
+        assert_eq!(claims(&mut hold, 2, false, false), "ww");
+        // A proxy cuts the ones that wait: two attempts, then ten minutes.
+        assert_eq!(claims(&mut hold, 5, true, false), "w-w--");
+        let left = claims(&mut hold, 2 * UNHELD_CLAIMS, true, false);
+        assert_eq!(left.matches('w').count(), 2);
     }
 }
 

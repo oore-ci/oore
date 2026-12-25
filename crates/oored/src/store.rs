@@ -5,8 +5,8 @@ use std::{env, fs};
 use anyhow::Context;
 use oore_contract::storage::{load_setup_state, save_setup_state};
 use oore_contract::{SetupState, SetupStateFile};
-use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+use sqlx::{Connection, SqlitePool};
 use uuid::Uuid;
 
 use crate::util::{now_unix, resolve_oored_data_dir};
@@ -62,6 +62,17 @@ impl SetupStore {
 
         let pool = SqlitePoolOptions::new()
             .max_connections(5)
+            // SQLite ends a transaction itself on an error such as a full disk.
+            // sqlx then fails to roll it back and counts it as open, so the
+            // connection's next failed transaction would keep the write lock
+            // until a restart. Such a connection is closed instead.
+            .after_release(|conn, _| {
+                Box::pin(async move {
+                    // Lets a rollback that is still on its way finish.
+                    conn.ping().await?;
+                    Ok(!conn.is_in_transaction())
+                })
+            })
             .connect_with(options)
             .await
             .with_context(|| format!("failed to connect to SQLite database: {}", path.display()))?;
@@ -284,6 +295,42 @@ pub async fn audit_event(
         write_audit_log(pool, actor_id, action, resource_type, resource_id, details).await
     {
         tracing::warn!(error = %e, action, resource_type, "failed to write audit log");
+    }
+}
+
+#[cfg(test)]
+mod connection_tests {
+    use super::test_db::TestDaemon;
+
+    #[tokio::test]
+    async fn a_transaction_sqlite_ended_does_not_block_later_writes() {
+        let daemon = TestDaemon::start(&["CREATE TABLE notes (id INTEGER PRIMARY KEY)"]).await;
+        // More than the pool has connections, so each is used again.
+        for id in 0..12 {
+            // What SQLite does by itself when the disk is full.
+            let mut ended = daemon.pool.begin().await.unwrap();
+            sqlx::raw_sql("ROLLBACK")
+                .execute(&mut *ended)
+                .await
+                .unwrap();
+            drop(ended);
+            // Another change that fails.
+            let mut failed = daemon.pool.begin().await.unwrap();
+            sqlx::query("INSERT INTO notes VALUES (?1)")
+                .bind(id)
+                .execute(&mut *failed)
+                .await
+                .unwrap();
+        }
+        sqlx::query("INSERT INTO notes VALUES (100)")
+            .execute(&daemon.pool)
+            .await
+            .unwrap();
+        let kept: Vec<i64> = sqlx::query_scalar("SELECT id FROM notes")
+            .fetch_all(&daemon.pool)
+            .await
+            .unwrap();
+        assert_eq!(kept, [100]);
     }
 }
 
