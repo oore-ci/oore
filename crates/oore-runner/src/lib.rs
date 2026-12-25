@@ -3450,9 +3450,10 @@ fn heartbeat_capabilities(
     capabilities
 }
 
-/// The runner's HTTP client. Uploads can take long, so it bounds connecting
-/// and each wait for response bytes rather than whole requests; small JSON
-/// calls add `CONTROL_REQUEST_TIMEOUT`.
+/// The runner's HTTP client. It bounds connecting and each wait for response
+/// bytes; small JSON calls add `CONTROL_REQUEST_TIMEOUT`. The wait for the
+/// first response byte includes sending the body, so files go through
+/// `oore_google_play::upload_client` instead.
 fn runner_http_client() -> anyhow::Result<reqwest::Client> {
     reqwest::Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
@@ -5526,7 +5527,8 @@ async fn execute_build_steps(
     }
 
     // Flutter expects dart-defines to be materialized in a file. When pipeline
-    // env vars are provided, create a temporary .env and pass it to flutter build.
+    // env vars are provided, create a temporary .env and pass it to flutter build,
+    // under another name when the app has a .env of its own.
     // Secret-backed values stay out of the define file so they are never
     // compiled into the app; commands can still pass them explicitly.
     let dart_defines: Vec<&PipelineEnvVar> = execution_plan
@@ -5544,7 +5546,12 @@ async fn execute_build_steps(
             content.push_str(&pair.value);
             content.push('\n');
         }
-        let define_file_path = workspace.join(".env");
+        let define_file = if workspace.join(".env").exists() {
+            ".oore-defines.env"
+        } else {
+            ".env"
+        };
+        let define_file_path = workspace.join(define_file);
         if let Err(e) = write_private_file(&define_file_path, content.as_bytes()) {
             return (
                 steps,
@@ -5554,7 +5561,7 @@ async fn execute_build_steps(
                 )),
             );
         }
-        Some(".env".to_string())
+        Some(define_file.to_string())
     };
 
     let vm = match execution_plan.isolation {
@@ -8709,6 +8716,10 @@ async fn upload_artifact_file(
 
     let resp = reserve_artifact(rjob, name, body).await?;
     let create_resp: oore_contract::CreateArtifactResponse = resp.json().await?;
+    // The build already has a file with this content; there is nothing to send.
+    if create_resp.artifact.state == "available" {
+        return Ok(());
+    }
     let artifact_id = create_resp.artifact.id;
     let upload_url = runner_artifact_upload_url(rjob.daemon_url, &create_resp.upload_url);
 
@@ -8721,9 +8732,11 @@ async fn upload_artifact_file(
         let file = tokio::fs::File::open(path)
             .await
             .with_context(|| format!("failed to open artifact {name}"))?;
-        let response = rjob
-            .client
+        let response = oore_google_play::upload_client()?
             .put(&upload_url)
+            .timeout(oore_google_play::upload_time_limit(
+                file_size.unsigned_abs(),
+            ))
             .header(reqwest::header::CONTENT_LENGTH, file_size.to_string())
             .body(artifact_upload_body(file))
             .send()
@@ -10178,7 +10191,7 @@ mod build_lifecycle_tests {
 
 #[cfg(test)]
 mod artifact_reservation_tests {
-    use super::{RunnerJob, reserve_artifact, test_support};
+    use super::{RunnerJob, reserve_artifact, test_support, upload_artifact_file};
 
     async fn mock(responses: &[(u16, &str)]) -> (String, test_support::MockServer) {
         let replies = responses.iter().map(|&(s, b)| (s, b.to_string())).collect();
@@ -10195,6 +10208,63 @@ mod artifact_reservation_tests {
             body,
         )
         .await
+    }
+
+    /// Uploads one file with a client that waits 100 ms for a response, to a
+    /// daemon whose storage answers after 300 ms. Returns the paths called.
+    async fn upload(state: &str) -> Vec<String> {
+        let state = state.to_string();
+        let (url, daemon) = test_support::mock_http(Duration::from_millis(500), move |_, req| {
+            if req.line.contains("local-upload") {
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            let upload_url = if state == "pending" {
+                "http://x/v1/artifacts/local-upload/t"
+            } else {
+                ""
+            };
+            let artifact = serde_json::json!({
+                "id": "a1", "build_id": "b1", "name": "app.apk", "artifact_type": "apk",
+                "file_path": "", "file_size": 3, "checksum": null, "metadata": {},
+                "created_at": 0, "state": state,
+            });
+            Some((
+                200,
+                serde_json::json!({
+                    "artifact": artifact, "upload_url": upload_url, "status": "available",
+                })
+                .to_string(),
+            ))
+        })
+        .await;
+        let dir = test_support::TempDir::new("oore-upload-test");
+        let file = dir.join("app.apk");
+        std::fs::write(&file, "apk").unwrap();
+        let config = test_support::runner_config(&url);
+        let client = reqwest::Client::builder()
+            .read_timeout(Duration::from_millis(100))
+            .build()
+            .unwrap();
+        upload_artifact_file(
+            RunnerJob::new(&client, &url, &config, "b1", ""),
+            &file,
+            "apk",
+            "app.apk",
+            serde_json::json!({}),
+        )
+        .await
+        .unwrap();
+        daemon.await.unwrap().into_iter().map(|r| r.line).collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_upload_may_outlast_the_wait_for_other_responses() {
+        assert_eq!(upload("pending").await.len(), 3);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_the_build_already_has_is_not_sent_again() {
+        assert_eq!(upload("available").await.len(), 1);
     }
 
     const INVALID_TYPE: &str =

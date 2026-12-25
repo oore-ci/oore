@@ -3258,9 +3258,9 @@ pub async fn create_scheduled_build(
         &pipeline.config_path,
         Some(&commit_sha),
     )
-    .await
+    .await?
     {
-        Ok(Some(crate::repository_workflows::PipelineFile::Parsed { config, .. })) => Some(config),
+        Some(crate::repository_workflows::PipelineFile::Parsed { config, .. }) => Some(config),
         _ => None,
     };
     let (config_snapshot, approval_required) = snapshot_for_unattended_build(

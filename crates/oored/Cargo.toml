@@ -22,6 +22,7 @@ oore-contract = { path = "../oore-contract" }
 oore-ops = { path = "../oore-ops" }
 oore-google-play = { path = "../oore-google-play" }
 openidconnect.workspace = true
+plist.workspace = true
 rand.workspace = true
 reqwest.workspace = true
 url.workspace = true

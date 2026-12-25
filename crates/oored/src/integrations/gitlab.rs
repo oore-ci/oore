@@ -529,13 +529,21 @@ async fn post_oauth_token(
         .form(form)
         .header("User-Agent", "oore-ci")
         .send()
-        .await?;
-    anyhow::ensure!(
-        response.status().is_success(),
-        "GitLab returned {}",
-        response.status()
-    );
+        .await?
+        .error_for_status()?;
     Ok(response.json().await?)
+}
+
+/// Whether a token refresh failed without GitLab refusing it: GitLab was
+/// unreachable or busy, or our database was. The saved token may still work.
+fn refresh_may_work_later(error: &anyhow::Error) -> bool {
+    if let Some(error) = error.downcast_ref::<reqwest::Error>() {
+        return !matches!(
+            error.status(),
+            Some(reqwest::StatusCode::BAD_REQUEST | reqwest::StatusCode::UNAUTHORIZED)
+        );
+    }
+    error.downcast_ref::<sqlx::Error>().is_some()
 }
 
 pub(crate) fn start_credential_health_monitor(state: Arc<AppState>) {
@@ -601,7 +609,7 @@ async fn check_credentials_once(state: &AppState) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn access_token(
+pub(crate) async fn access_token(
     pool: &sqlx::SqlitePool,
     encryption_key: &[u8],
     integration_id: &str,
@@ -623,6 +631,13 @@ async fn access_token(
         && expires_at.is_none_or(|expiry| expiry <= now_unix() + 60)
         && let Err(error) = refresh_oauth_access_token(pool, encryption_key, integration_id).await
     {
+        if refresh_may_work_later(&error) {
+            warn!(%error, integration_id, "GitLab OAuth credential not refreshed; will retry");
+            return Err(bad_gateway(
+                "source_api_error",
+                "GitLab could not renew its authorization right now. Try again soon.",
+            ));
+        }
         error!(%error, integration_id, "failed to refresh GitLab OAuth credential");
         if let Err(record_error) =
             record_credential_health(pool, integration_id, "oauth_app", "refresh_failed").await
@@ -2522,3 +2537,6 @@ async fn exchange_gitlab_code(
     info!(integration_id = %integration_id, username = %username, "GitLab OAuth token exchange completed");
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

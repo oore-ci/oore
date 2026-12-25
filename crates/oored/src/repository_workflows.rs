@@ -20,7 +20,6 @@ use sqlx::Row;
 
 use crate::AppState;
 use crate::app_icon::RepositoryFile;
-use crate::crypto;
 use crate::extractors::AuthUser;
 use crate::project_rbac::ProjectPermission;
 use crate::util::{api_err, map_store_error};
@@ -283,35 +282,6 @@ async fn gitlab_request(
     ))
 }
 
-async fn gitlab_token(
-    pool: &sqlx::SqlitePool,
-    encryption_key: &[u8],
-    source: &ProjectSource,
-) -> Result<String, ApiFailure> {
-    let encrypted_token: Option<String> = sqlx::query_scalar(
-        "SELECT encrypted_value FROM integration_credentials \
-         WHERE integration_id = ?1 AND credential_type = 'access_token'",
-    )
-    .bind(&source.integration_id)
-    .fetch_optional(pool)
-    .await
-    .map_err(map_store_error("Failed to load source credentials"))?;
-    let token = crypto::decrypt(
-        encrypted_token.as_deref().ok_or_else(|| {
-            conflict(
-                "missing_credentials",
-                "GitLab credentials are missing; reconnect the source",
-            )
-        })?,
-        encryption_key,
-    )
-    .map_err(log_internal_err(
-        "encryption_error",
-        "Failed to decrypt source credentials",
-    ))?;
-    Ok(token)
-}
-
 /// Root `.oore.*.yaml` files. Listing the root is best effort: a repository
 /// whose root is too large to list still discovers the usual paths.
 async fn gitlab_root_config_paths(
@@ -365,7 +335,9 @@ async fn discover_gitlab(
     reference: &str,
     explicit_path: Option<&str>,
 ) -> Result<(Vec<RepositoryWorkflowPreview>, bool), ApiFailure> {
-    let token = gitlab_token(pool, encryption_key, source).await?;
+    let token =
+        crate::integrations::gitlab::access_token(pool, encryption_key, &source.integration_id)
+            .await?;
     let client = source_client()?;
     let mut tree_url = gitlab_api_url(
         &source.host_url,
@@ -923,7 +895,12 @@ pub(crate) async fn read_repository_bytes(
             response_bytes(response, max_bytes).await?
         }
         ScmProvider::Gitlab => {
-            let token = gitlab_token(pool, encryption_key, source).await?;
+            let token = crate::integrations::gitlab::access_token(
+                pool,
+                encryption_key,
+                &source.integration_id,
+            )
+            .await?;
             let mut url = gitlab_api_url(
                 &source.host_url,
                 &[
@@ -1038,7 +1015,12 @@ pub(crate) async fn list_repository_files(
                 .collect())
         }
         ScmProvider::Gitlab => {
-            let token = gitlab_token(pool, encryption_key, source).await?;
+            let token = crate::integrations::gitlab::access_token(
+                pool,
+                encryption_key,
+                &source.integration_id,
+            )
+            .await?;
             let mut files = Vec::new();
             for folder in ["ios", "android", "macos", ""] {
                 gitlab_folder_files(source, &token, sha, folder, &mut files).await?;

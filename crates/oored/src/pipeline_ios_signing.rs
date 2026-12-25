@@ -1,11 +1,11 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::Write;
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Component, Path as FsPath, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
 use std::sync::{Arc, LazyLock, Mutex as StdMutex, PoisonError};
+use std::time::SystemTime;
 
 use axum::Json;
 use axum::extract::{Path, State};
@@ -20,6 +20,7 @@ use oore_contract::{
     UpdatePipelineIosSigningRequest,
 };
 use rand::RngCore;
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use sqlx::{FromRow, SqlitePool};
 use tracing::{error, info, warn};
@@ -102,6 +103,56 @@ struct ParsedProvisioningProfile {
     distribution: ProfileDistribution,
 }
 
+/// The parts of a provisioning profile's plist that Oore reads.
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct ProfilePlist {
+    #[serde(rename = "UUID")]
+    uuid: Option<String>,
+    name: Option<String>,
+    #[serde(default)]
+    team_identifier: Vec<String>,
+    expiration_date: Option<plist::Date>,
+    #[serde(default)]
+    entitlements: ProfileEntitlements,
+    provisioned_devices: Option<Vec<String>>,
+    #[serde(default)]
+    provisions_all_devices: bool,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+struct ProfileEntitlements {
+    application_identifier: Option<String>,
+    get_task_allow: bool,
+}
+
+impl ParsedProvisioningProfile {
+    fn from_plist(bytes: &[u8]) -> anyhow::Result<Self> {
+        let profile: ProfilePlist = plist::from_bytes(bytes)
+            .map_err(|e| anyhow::anyhow!("failed to parse provisioning profile plist: {e}"))?;
+        let distribution = ProfileDistribution::from_plist(&profile);
+        let team_id = profile.team_identifier.into_iter().next();
+        let bundle_id = profile
+            .entitlements
+            .application_identifier
+            .and_then(|value| parse_bundle_from_application_identifier(&value, team_id.as_deref()))
+            .ok_or_else(|| {
+                anyhow::anyhow!("failed to derive bundle identifier from provisioning profile")
+            })?;
+        Ok(Self {
+            bundle_id,
+            profile_uuid: profile.uuid,
+            profile_name: profile.name,
+            team_id,
+            expires_at: profile
+                .expiration_date
+                .map(|date| DateTime::<Utc>::from(SystemTime::from(date)).timestamp()),
+            distribution,
+        })
+    }
+}
+
 /// Distribution type read from a provisioning profile's plist.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProfileDistribution {
@@ -112,23 +163,12 @@ enum ProfileDistribution {
 }
 
 impl ProfileDistribution {
-    fn from_profile_json(json: &serde_json::Value) -> Self {
-        if json
-            .get("ProvisionsAllDevices")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false)
-        {
-            return Self::Enterprise;
-        }
-        if json.get("ProvisionedDevices").is_none() {
-            return Self::AppStore;
-        }
-        let get_task_allow = json
-            .get("Entitlements")
-            .and_then(|e| e.get("get-task-allow"))
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false);
-        if get_task_allow {
+    fn from_plist(plist: &ProfilePlist) -> Self {
+        if plist.provisions_all_devices {
+            Self::Enterprise
+        } else if plist.provisioned_devices.is_none() {
+            Self::AppStore
+        } else if plist.entitlements.get_task_allow {
             Self::Development
         } else {
             Self::AdHoc
@@ -390,60 +430,7 @@ async fn parse_provisioning_profile(
             anyhow::bail!("failed to decode provisioning profile (security cms): {stderr}");
         }
 
-        let mut child = Command::new("plutil")
-            .args(["-convert", "json", "-o", "-", "-"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| anyhow::anyhow!("failed to start plutil: {e}"))?;
-        if let Some(stdin) = child.stdin.as_mut() {
-            stdin
-                .write_all(&cms_output.stdout)
-                .map_err(|e| anyhow::anyhow!("failed to pipe plist into plutil: {e}"))?;
-        }
-        let plutil_output = child
-            .wait_with_output()
-            .map_err(|e| anyhow::anyhow!("failed to wait for plutil: {e}"))?;
-        if !plutil_output.status.success() {
-            let stderr = String::from_utf8_lossy(&plutil_output.stderr);
-            anyhow::bail!("failed to parse provisioning profile plist with plutil: {stderr}");
-        }
-
-        let json: serde_json::Value = serde_json::from_slice(&plutil_output.stdout)
-            .map_err(|e| anyhow::anyhow!("failed to parse provisioning profile JSON: {e}"))?;
-
-        let str_field = |key: &str| json.get(key).and_then(|v| v.as_str()).map(str::to_string);
-        let profile_uuid = str_field("UUID");
-        let profile_name = str_field("Name");
-        let team_id = json
-            .get("TeamIdentifier")
-            .and_then(|v| v.as_array())
-            .and_then(|arr| arr.first())
-            .and_then(|v| v.as_str())
-            .map(str::to_string);
-        let expires_at = json
-            .get("ExpirationDate")
-            .and_then(|v| v.as_str())
-            .and_then(parse_rfc3339_ts);
-        let bundle_id = json
-            .get("Entitlements")
-            .and_then(|v| v.as_object())
-            .and_then(|ent| ent.get("application-identifier"))
-            .and_then(|v| v.as_str())
-            .and_then(|value| parse_bundle_from_application_identifier(value, team_id.as_deref()))
-            .ok_or_else(|| {
-                anyhow::anyhow!("failed to derive bundle identifier from provisioning profile")
-            })?;
-
-        Ok(ParsedProvisioningProfile {
-            bundle_id,
-            profile_uuid,
-            profile_name,
-            team_id,
-            expires_at,
-            distribution: ProfileDistribution::from_profile_json(&json),
-        })
+        ParsedProvisioningProfile::from_plist(&cms_output.stdout)
     })
     .await
     .map_err(|e| anyhow::anyhow!("parse_provisioning_profile task panicked: {e}"))?
@@ -3331,35 +3318,91 @@ mod tests {
         assert!(load_ios_profiles(&pool, "pl1").await.unwrap().is_empty());
     }
 
-    #[test]
-    fn profile_distribution_is_read_from_profile_plist() {
-        let app_store = serde_json::json!({ "Entitlements": { "get-task-allow": false } });
-        let ad_hoc = serde_json::json!({
-            "ProvisionedDevices": ["00008110-000A"],
-            "Entitlements": { "get-task-allow": false }
-        });
-        let development = serde_json::json!({
-            "ProvisionedDevices": ["00008110-000A"],
-            "Entitlements": { "get-task-allow": true }
-        });
-        let enterprise = serde_json::json!({ "ProvisionsAllDevices": true });
+    fn profile_plist(extra: &str) -> String {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>AppIDName</key>
+	<string>Kite</string>
+	<key>CreationDate</key>
+	<date>2026-01-02T03:04:05Z</date>
+	<key>TimeToLive</key>
+	<integer>364</integer>
+	<key>DeveloperCertificates</key>
+	<array>
+		<data>
+		MIIC
+		</data>
+	</array>
+	<key>ExpirationDate</key>
+	<date>2027-01-01T00:00:00Z</date>
+	<key>Name</key>
+	<string>Kite Profile</string>
+	<key>TeamIdentifier</key>
+	<array>
+		<string>TEAM123456</string>
+	</array>
+	<key>UUID</key>
+	<string>11111111-2222-3333-4444-555555555555</string>
+	{extra}
+</dict>
+</plist>"#
+        )
+    }
 
+    fn entitlements(get_task_allow: bool) -> String {
+        format!(
+            "<key>Entitlements</key><dict>\
+             <key>application-identifier</key><string>TEAM123456.com.example.kite</string>\
+             <key>keychain-access-groups</key><array><string>TEAM123456.*</string></array>\
+             <key>get-task-allow</key><{get_task_allow}/></dict>"
+        )
+    }
+
+    #[test]
+    fn a_profile_with_dates_and_certificates_is_read() {
+        let plist = profile_plist(&entitlements(false));
+        let profile = ParsedProvisioningProfile::from_plist(plist.as_bytes()).unwrap();
+        assert_eq!(profile.bundle_id, "com.example.kite");
+        assert_eq!(profile.profile_name.as_deref(), Some("Kite Profile"));
         assert_eq!(
-            ProfileDistribution::from_profile_json(&app_store),
-            ProfileDistribution::AppStore
+            profile.profile_uuid.as_deref(),
+            Some("11111111-2222-3333-4444-555555555555")
         );
-        assert_eq!(
-            ProfileDistribution::from_profile_json(&ad_hoc),
-            ProfileDistribution::AdHoc
-        );
-        assert_eq!(
-            ProfileDistribution::from_profile_json(&development),
-            ProfileDistribution::Development
-        );
-        assert_eq!(
-            ProfileDistribution::from_profile_json(&enterprise),
-            ProfileDistribution::Enterprise
-        );
+        assert_eq!(profile.team_id.as_deref(), Some("TEAM123456"));
+        assert_eq!(profile.expires_at, Some(1_798_761_600));
+
+        assert!(ParsedProvisioningProfile::from_plist(profile_plist("").as_bytes()).is_err());
+    }
+
+    #[test]
+    fn profile_distribution_is_read_from_the_plist() {
+        const DEVICES: &str =
+            "<key>ProvisionedDevices</key><array><string>00008110-000A</string></array>";
+        for (extra, expected) in [
+            (entitlements(false), ProfileDistribution::AppStore),
+            (
+                format!("{DEVICES}{}", entitlements(false)),
+                ProfileDistribution::AdHoc,
+            ),
+            (
+                format!("{DEVICES}{}", entitlements(true)),
+                ProfileDistribution::Development,
+            ),
+            (
+                format!(
+                    "<key>ProvisionsAllDevices</key><true/>{}",
+                    entitlements(false)
+                ),
+                ProfileDistribution::Enterprise,
+            ),
+        ] {
+            let plist = profile_plist(&extra);
+            let profile = ParsedProvisioningProfile::from_plist(plist.as_bytes()).unwrap();
+            assert_eq!(profile.distribution, expected);
+        }
     }
 
     #[test]

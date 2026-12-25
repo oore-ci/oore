@@ -606,6 +606,14 @@ pub(crate) async fn delete_integration_records(
     .bind(id)
     .execute(&mut *tx)
     .await?;
+    // Its webhooks go with it; the builds they started stay.
+    sqlx::query(
+        "UPDATE builds SET webhook_id = NULL WHERE webhook_id IN \
+           (SELECT id FROM integration_webhooks WHERE integration_id = ?1)",
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
     let deleted = sqlx::query("DELETE FROM integrations WHERE id = ?1")
         .bind(id)
         .execute(&mut *tx)
