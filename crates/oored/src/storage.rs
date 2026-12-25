@@ -1,8 +1,11 @@
 use std::collections::{BTreeMap, HashMap};
+use std::io::SeekFrom;
+use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, UNIX_EPOCH};
 
 use anyhow::Context;
 use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region};
@@ -10,9 +13,10 @@ use aws_sdk_s3::presigning::PresigningConfig;
 use axum::body::{Body, Bytes};
 use oore_contract::{ArtifactStorageProvider, ArtifactStorageSettings, ArtifactStorageSource};
 use sqlx::Row;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{Mutex, Semaphore};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_stream::StreamExt;
+use tokio_stream::wrappers::ReceiverStream;
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
@@ -217,7 +221,13 @@ struct LocalTokenEntry {
 }
 
 const MAX_LOCAL_TOKENS: usize = 4096;
-const MAX_CONCURRENT_LOCAL_DOWNLOADS: usize = 16;
+const MIN_CONCURRENT_LOCAL_DOWNLOADS: u64 = 16;
+/// Below the 256 requests that oore-web passes on at once, so that pages still
+/// load through it while every slot is taken.
+const MAX_CONCURRENT_LOCAL_DOWNLOADS: u64 = 192;
+/// A download that took nothing for this long gives its slot to a waiting one.
+const LOCAL_DOWNLOAD_STALL: Duration = Duration::from_secs(120);
+const LOCAL_DOWNLOAD_STALL_RECHECK: Duration = Duration::from_secs(5);
 const LOCAL_DOWNLOAD_CHUNK_BYTES: usize = 64 * 1024;
 
 struct LocalTokenStore {
@@ -281,12 +291,94 @@ impl LocalTokenStore {
     }
 }
 
+/// Allow enough open files for the downloads below and return the limit.
+/// launchd starts a service with only 256.
+fn raise_open_file_limit() -> u64 {
+    const WANTED: libc::rlim_t = 4096;
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` is a valid rlimit for the call to fill in.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) } != 0 {
+        return 0;
+    }
+    if limit.rlim_cur < WANTED.min(limit.rlim_max) {
+        let raised = libc::rlimit {
+            rlim_cur: WANTED.min(limit.rlim_max),
+            ..limit
+        };
+        // SAFETY: `raised` is a valid rlimit, and the call only reads it.
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const raised) } == 0 {
+            limit = raised;
+        }
+    }
+    limit.rlim_cur
+}
+
+/// A download holds a file and a connection. Keep the rest for everything else.
+fn download_slots_for(open_files: u64) -> usize {
+    (open_files.saturating_sub(128) / 2).clamp(
+        MIN_CONCURRENT_LOCAL_DOWNLOADS,
+        MAX_CONCURRENT_LOCAL_DOWNLOADS,
+    ) as usize
+}
+
+/// Limits how many downloads run at once.
+struct DownloadSlots {
+    free: Arc<Semaphore>,
+    waiting: AtomicUsize,
+}
+
+impl DownloadSlots {
+    fn new(count: usize) -> Self {
+        Self {
+            free: Arc::new(Semaphore::new(count)),
+            waiting: AtomicUsize::new(0),
+        }
+    }
+
+    async fn acquire(&self) -> anyhow::Result<OwnedSemaphorePermit> {
+        if let Ok(slot) = self.free.clone().try_acquire_owned() {
+            return Ok(slot);
+        }
+        // Also counts down when the client leaves and this future is dropped.
+        struct Waiting<'a>(&'a AtomicUsize);
+        impl Drop for Waiting<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+        self.waiting.fetch_add(1, Ordering::Relaxed);
+        let _waiting = Waiting(&self.waiting);
+        self.free
+            .clone()
+            .acquire_owned()
+            .await
+            .context("local artifact download limiter closed")
+    }
+
+    /// Wait until the client took the previous chunk. `None` when it left, or
+    /// when it stalled and another download needs the slot. A paused download
+    /// is left alone as long as there are slots.
+    async fn room<'a, T>(&self, sender: &'a mpsc::Sender<T>) -> Option<mpsc::Permit<'a, T>> {
+        let mut patience = LOCAL_DOWNLOAD_STALL;
+        loop {
+            match tokio::time::timeout(patience, sender.reserve()).await {
+                Ok(room) => return room.ok(),
+                Err(_) if self.waiting.load(Ordering::Relaxed) > 0 => return None,
+                Err(_) => patience = LOCAL_DOWNLOAD_STALL_RECHECK,
+            }
+        }
+    }
+}
+
 pub struct LocalStorageClient {
     base_dir: PathBuf,
     public_base_url: String,
     upload_tokens: Mutex<LocalTokenStore>,
     download_tokens: Mutex<LocalTokenStore>,
-    download_slots: Arc<Semaphore>,
+    download_slots: Arc<DownloadSlots>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -320,7 +412,9 @@ impl LocalStorageClient {
             public_base_url,
             upload_tokens: Mutex::new(LocalTokenStore::new(MAX_LOCAL_TOKENS)),
             download_tokens: Mutex::new(LocalTokenStore::new(MAX_LOCAL_TOKENS)),
-            download_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_LOCAL_DOWNLOADS)),
+            download_slots: Arc::new(DownloadSlots::new(download_slots_for(
+                raise_open_file_limit(),
+            ))),
         })
     }
 
@@ -509,12 +603,7 @@ impl LocalStorageClient {
         };
 
         let path = self.full_path_for_key(&entry.key)?;
-        let permit = self
-            .download_slots
-            .clone()
-            .acquire_owned()
-            .await
-            .context("local artifact download limiter closed")?;
+        let slot = self.download_slots.acquire().await?;
         let file = match tokio::fs::File::open(&path).await {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -523,24 +612,16 @@ impl LocalStorageClient {
             }
         };
 
-        let bytes = Body::from_stream(async_stream::stream! {
-            let _permit = permit;
-            let mut file = file;
-            loop {
-                let mut chunk = vec![0_u8; LOCAL_DOWNLOAD_CHUNK_BYTES];
-                match file.read(&mut chunk).await {
-                    Ok(0) => break,
-                    Ok(read) => {
-                        chunk.truncate(read);
-                        yield Ok::<Bytes, std::io::Error>(Bytes::from(chunk));
-                    }
-                    Err(error) => {
-                        yield Err(error);
-                        break;
-                    }
-                }
-            }
-        });
+        let metadata = file
+            .metadata()
+            .await
+            .with_context(|| format!("failed to stat {}", path.display()))?;
+        let modified = metadata
+            .modified()?
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let size = metadata.len();
 
         let file_name = Path::new(&entry.key)
             .file_name()
@@ -548,7 +629,17 @@ impl LocalStorageClient {
             .unwrap_or("artifact.bin")
             .to_string();
 
-        Ok(Some(LocalDownloadPayload { bytes, file_name }))
+        Ok(Some(LocalDownloadPayload {
+            etag: format!(
+                "\"{}\"",
+                hash_token(&format!("{}\n{size}\n{modified}", entry.key))
+            ),
+            size,
+            file_name,
+            file,
+            slot,
+            slots: Arc::clone(&self.download_slots),
+        }))
     }
 
     /// Write a small object atomically.
@@ -603,8 +694,54 @@ impl LocalStorageClient {
 }
 
 pub struct LocalDownloadPayload {
-    pub bytes: Body,
     pub file_name: String,
+    pub size: u64,
+    /// Names these exact bytes: another file, size or change time differs.
+    pub etag: String,
+    file: tokio::fs::File,
+    slot: OwnedSemaphorePermit,
+    slots: Arc<DownloadSlots>,
+}
+
+impl LocalDownloadPayload {
+    /// Stream the bytes in `range`, which must lie inside the file. The body is
+    /// shorter when the file shrinks or the client stalls, so the answer needs
+    /// a `Content-Length` for the client to notice.
+    pub async fn into_body(self, range: Range<u64>) -> std::io::Result<Body> {
+        let Self {
+            mut file,
+            slot,
+            slots,
+            ..
+        } = self;
+        if range.start > 0 {
+            file.seek(SeekFrom::Start(range.start)).await?;
+        }
+        let (sender, chunks) = mpsc::channel::<std::io::Result<Bytes>>(1);
+        tokio::spawn(async move {
+            let _slot = slot;
+            let mut left = range.end - range.start;
+            while left > 0 {
+                let Some(room) = slots.room(&sender).await else {
+                    return;
+                };
+                let mut chunk = vec![0_u8; left.min(LOCAL_DOWNLOAD_CHUNK_BYTES as u64) as usize];
+                match file.read(&mut chunk).await {
+                    Ok(0) => return,
+                    Ok(read) => {
+                        chunk.truncate(read);
+                        left -= read as u64;
+                        room.send(Ok(Bytes::from(chunk)));
+                    }
+                    Err(error) => {
+                        room.send(Err(error));
+                        return;
+                    }
+                }
+            }
+        });
+        Ok(Body::from_stream(ReceiverStream::new(chunks)))
+    }
 }
 
 #[tokio::test]
@@ -622,7 +759,7 @@ async fn local_download_links_preserve_origin_and_token_checks() {
         let token = link.rsplit('/').next().unwrap();
         let payload = client.handle_download(token).await.unwrap().unwrap();
         assert_eq!(
-            axum::body::to_bytes(payload.bytes, 100)
+            axum::body::to_bytes(payload.into_body(0..11).await.unwrap(), 100)
                 .await
                 .unwrap()
                 .as_ref(),
@@ -649,6 +786,57 @@ async fn local_download_links_preserve_origin_and_token_checks() {
     );
     assert!(client.handle_download("invalid").await.unwrap().is_none());
     std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn download_slots_leave_open_files_for_the_rest() {
+    for (open_files, slots) in [(0, 16), (256, 64), (512, 192), (4096, 192), (u64::MAX, 192)] {
+        assert_eq!(download_slots_for(open_files), slots, "{open_files}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stalled_download_ends_only_when_another_one_waits() {
+    let slots = Arc::new(DownloadSlots::new(1));
+    let held = slots.acquire().await.unwrap();
+    let (sender, mut chunks) = mpsc::channel(1);
+    sender.send(1).await.unwrap();
+
+    // Paused for a day with a free slot for everyone else: it goes on.
+    let paused = tokio::time::timeout(Duration::from_secs(86_400), slots.room(&sender)).await;
+    assert!(paused.is_err());
+    assert_eq!(chunks.recv().await, Some(1));
+    slots.room(&sender).await.unwrap().send(2);
+
+    let next = tokio::spawn({
+        let slots = Arc::clone(&slots);
+        async move { slots.acquire().await.unwrap() }
+    });
+    tokio::task::yield_now().await;
+    assert_eq!(slots.waiting.load(Ordering::Relaxed), 1);
+    // A slow client that still takes something keeps its slot.
+    let slow = async {
+        tokio::time::sleep(Duration::from_secs(100)).await;
+        chunks.recv().await
+    };
+    let (room, taken) = tokio::join!(slots.room(&sender), slow);
+    room.unwrap().send(3);
+    assert_eq!(taken, Some(2));
+    assert!(slots.room(&sender).await.is_none());
+    drop(held);
+    let _slot = next.await.unwrap();
+    assert_eq!(slots.waiting.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn a_client_that_leaves_the_queue_no_longer_waits() {
+    let slots = DownloadSlots::new(1);
+    let _held = slots.acquire().await.unwrap();
+    let mut waiting = Box::pin(slots.acquire());
+    assert!(futures_util::poll!(&mut waiting).is_pending());
+    assert_eq!(slots.waiting.load(Ordering::Relaxed), 1);
+    drop(waiting);
+    assert_eq!(slots.waiting.load(Ordering::Relaxed), 0);
 }
 
 #[derive(Clone)]
