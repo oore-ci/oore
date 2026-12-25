@@ -859,7 +859,7 @@ jobs:
   release-index:
     name: Build release index
     needs: [source, publish-release]
-    runs-on: ${{ vars.RUNNER_MACOS || 'oore-mac' }}
+    runs-on: ${{ vars.RUNNER_LINUX || 'oore-linux' }}
     timeout-minutes: 15
     permissions:
       actions: read
@@ -944,7 +944,8 @@ jobs:
 
   deploy-installer:
     name: Deploy signed installer
-    needs: [source, sign-release-index, website]
+    # Runs while the index is built and signed. The index job waits for it.
+    needs: [source, publish-release, website]
     runs-on: ${{ vars.RUNNER_MACOS || 'oore-mac' }}
     timeout-minutes: 20
     permissions:
