@@ -8,16 +8,23 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use oore_contract::BuildStatus;
 use sqlx::sqlite::SqliteRow;
 use sqlx::{Row, SqlitePool};
 use tokio::sync::Mutex;
 use tokio_stream::StreamExt;
+use tracing::warn;
+
+use crate::AppState;
+use crate::util::now_unix;
 
 const DAY: i64 = 86_400;
 /// Two windows of 90 days, and a day for the caller's UTC offset.
 const KEEP_SECONDS: i64 = 181 * DAY;
+/// How often the copy catches up when nobody asks for it.
+const WARM_INTERVAL: Duration = Duration::from_secs(60);
 
 const COLUMNS: &str = "SELECT id, project_id, pipeline_id, build_number, \
      COALESCE(expired_from, status) AS outcome, \
@@ -154,6 +161,20 @@ impl BuildHistory {
         let kept = load(pool, from).await?;
         Ok(slot.insert(kept).history.clone())
     }
+}
+
+/// Reads the history when the daemon starts and keeps up with it, so nobody
+/// waits for all of it to be read: not the first to ask, nor the first after a
+/// cleanup changed more builds than the list holds.
+pub(crate) fn start_warming(state: Arc<AppState>) {
+    tokio::spawn(async move {
+        loop {
+            if let Err(error) = state.build_history.read(&state.db, now_unix()).await {
+                warn!(%error, "failed to read build history");
+            }
+            tokio::time::sleep(WARM_INTERVAL).await;
+        }
+    });
 }
 
 /// Applies the changes since the last read. False when the list no longer
