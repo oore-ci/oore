@@ -70,7 +70,7 @@ validate_stage_tree() {
       exit 1
     fi
     if [[ -f "$path" ]]; then
-      links="$(stat -f '%l' "$path")"
+      links="$(stat -c '%h' "$path" 2>/dev/null || stat -f '%l' "$path")"
       [[ "$links" -eq 1 ]] || {
         echo "Release stage contains a hard-linked file: $path" >&2
         exit 1
@@ -154,10 +154,18 @@ done
 
 mkdir -p "$output_dir"
 assets=()
+packers=()
 for entry in "${bundles[@]}"; do
   IFS='|' read -r _ asset stage <<< "$entry"
-  COPYFILE_DISABLE=1 tar --no-xattrs -C "$stage" -czf "$output_dir/$asset" .
+  COPYFILE_DISABLE=1 tar --format=ustar --no-xattrs -C "$stage" -czf "$output_dir/$asset" . &
+  packers+=("$!")
   assets+=("$asset")
+done
+for packer in "${packers[@]}"; do
+  wait "$packer" || {
+    echo "A release tarball could not be written." >&2
+    exit 1
+  }
 done
 
 checksums="oore_${version}_checksums.txt"
