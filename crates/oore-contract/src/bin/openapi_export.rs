@@ -279,7 +279,7 @@ macro_rules! scoped_secret_ops {
             tag = "Secrets", method = delete, name = $delete_fn, path = concat!($base, "/{name}"),
             summary = [$delete_summary], desc = [],
             clauses = [
-                params = [$(p($parent_param, $parent_desc),)? p("name", "Secret name"), q("force", Option<bool>, "Delete even when Google Play or Firebase uses the secret")],
+                params = [$(p($parent_param, $parent_desc),)? p("name", "Secret name")],
                 res = [(200, OkResponse, "Secret deleted"), e403, err(404, "Secret not found"), err(409, "Google Play or Firebase uses the secret as its service account")],
             ]
         );
@@ -823,12 +823,12 @@ define_api! {
                 params = [project_id],
                 body = CreateSigningIdentityRequest,
                 res = [(201, SigningIdentityResponse, "Identity added"), err(400, "Invalid material"), err(409, "Name taken")];
-            patch update_signing_identity "/v1/projects/{project_id}/signing-identities/{identity_id}" => "Rename a signing identity or replace its material",
+            patch update_signing_identity "/v1/projects/{project_id}/signing-identities/{identity_id}" => "Rename a signing identity or change its material" | "What the request leaves out stays as it is, so one profile or a password can be replaced alone.",
                 params = [project_id, p("identity_id", "Identity ID")],
                 body = UpdateSigningIdentityRequest,
                 res = [(200, SigningIdentityResponse, "Identity saved"), e404];
-            delete delete_signing_identity "/v1/projects/{project_id}/signing-identities/{identity_id}" => "Delete a signing identity" | "Refused while a pipeline or its workflow settings pick it, unless `force` is set. Then signing is turned off in those pipelines.",
-                params = [project_id, p("identity_id", "Identity ID"), q("force", Option<bool>, "Delete it even when pipelines sign with it")],
+            delete delete_signing_identity "/v1/projects/{project_id}/signing-identities/{identity_id}" => "Delete a signing identity" | "Refused while a pipeline signs with it. Remove it from them first with `POST /v1/credentials/{id}/detach`.",
+                params = [project_id, p("identity_id", "Identity ID")],
                 res = [(200, OkResponse, "Deleted"), err(409, "In use")];
         }
         tag "Project Members" {
@@ -976,16 +976,28 @@ define_api! {
                 params = [p("id", "Key ID")],
                 body = UpdateAppStoreConnectKeyRequest,
                 res = [(200, AppStoreConnectKeyResponse, "Key updated"), err(400, "Invalid name, ID or private key"), e403, err(404, "Key not found"), err(409, "A key with this name already exists")];
-            delete delete_app_store_connect_key "/v1/app-store-connect-keys/{id}" => "Delete App Store Connect key" | "Refused while an app or a pipeline uses the key, unless `force` is set. Then those apps are disconnected from App Store Connect, and pipelines that sign with the key stop signing. Requires instance settings write access, or for an app's own key the manage pipelines project permission.",
-                params = [p("id", "Key ID"), q("force", Option<bool>, "Delete it even when apps or pipelines use it")],
+            delete delete_app_store_connect_key "/v1/app-store-connect-keys/{id}" => "Delete App Store Connect key" | "Refused while an app or a pipeline uses the key. Remove it from them first with `POST /v1/credentials/{id}/detach`. Requires instance settings write access, or for an app's own key the manage pipelines project permission.",
+                params = [p("id", "Key ID")],
                 res = [(200, OkResponse, "Key deleted"), e403, err(404, "Key not found"), err(409, "Apps or pipelines still use this key")];
         }
         tag "Secrets" {
-            get list_instance_credentials "/v1/credentials" => "List the organization's credentials" | "Returns the secrets and App Store Connect keys that every app can use, with the apps and pipelines that use each. Values are never returned. Requires instance settings read access.",
+            get list_instance_credentials "/v1/credentials" => "List the organization's credentials" | "Returns the secrets and App Store Connect keys that every app can use, with the apps and pipelines that use each. With `apps`, also what each app and its pipelines keep. Values are never returned. Requires instance settings read access.",
+                params = [q("apps", Option<bool>, "Also list what each app keeps for itself")],
                 res = [(200, ListCredentialsResponse, "Credentials"), e403];
             get list_project_credentials "/v1/projects/{project_id}/credentials" => "List an app's credentials" | "Returns the secrets, App Store Connect keys and signing identities of the app and its pipelines, and the organization's credentials the app can use, with what uses each in this app. Values are never returned. Requires the manage pipelines project permission.",
                 params = [app_id],
                 res = [(200, ListCredentialsResponse, "Credentials"), e403, e404_app];
+            patch update_credential "/v1/credentials/{id}" => "Rename a credential or change who can use it" | "Works on secrets, App Store Connect keys and signing identities. Connections and pipeline settings follow the new name; pipeline files that name it do not, and `named_in` lists those. `shared` gives it to every app and `project_id` to one app, which is refused while another app uses it. Signing files stay with their app. Requires the manage pipelines project permission, or instance settings write access when it is or becomes shared.",
+                params = [p("id", "Credential ID")],
+                body = UpdateCredentialRequest,
+                res = [(200, OkResponse, "Saved"), err(400, "Invalid name or owner"), e403, err(404, "Credential not found"), err(409, "The name is taken, or another app uses it")];
+            post detach_credential "/v1/credentials/{id}/detach" => "Remove a credential from apps" | "Takes it away from one app, or from every app, and keeps it stored. The apps are disconnected from the store or service it opened, and pipelines that signed or uploaded with it stop doing so until they are given another. Requires the manage pipelines project permission on the app, or instance settings write access to remove a shared one everywhere.",
+                params = [p("id", "Credential ID")],
+                body = DetachCredentialRequest,
+                res = [(200, DetachCredentialResponse, "Removed"), e403, err(404, "Credential not found")];
+            delete delete_credential "/v1/credentials/{id}" => "Delete a credential" | "Refused while an app or a pipeline uses it: remove it from them first. Cannot be undone. Requires the manage pipelines project permission, or instance settings write access for a shared one.",
+                params = [p("id", "Credential ID")],
+                res = [(200, OkResponse, "Deleted"), e403, err(404, "Credential not found"), err(409, "Apps or pipelines still use it")];
             get get_job_secrets "/v1/runners/{runner_id}/jobs/{job_id}/secrets" => "Get job-scoped secrets" | "Returns resolved instance, project and pipeline secrets (narrowest scope\nwins) only to the assigned runner while the job is active. Both the runner\nbearer token and job-scoped signing grant are required.",
                 params = [runner_id, job_id, signing_token],
                 res = [(200, RunnerJobSecretsResponse, "Resolved secrets"), runner_auth, e404_build, e409_job, err(500, "Secrets could not be loaded")];

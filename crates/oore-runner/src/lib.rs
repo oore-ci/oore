@@ -4765,6 +4765,17 @@ fn authority_loss(status: reqwest::StatusCode) -> anyhow::Error {
     BuildTerminated { status }.into()
 }
 
+/// Whether the daemon answered with an error of its own. A proxy answers in its
+/// place, and not in JSON, while the daemon is away.
+fn is_daemon_error(response: &reqwest::Response) -> bool {
+    response.status() == reqwest::StatusCode::INTERNAL_SERVER_ERROR
+        || response.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE
+            && response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .is_some_and(|value| value.as_bytes().starts_with(b"application/json"))
+}
+
 fn is_transient_authority_status(status: reqwest::StatusCode) -> bool {
     status.is_server_error()
         || matches!(
@@ -8324,9 +8335,8 @@ impl<'a> RunnerJob<'a> {
                 .await;
             let window = match &answer {
                 Ok(response) if !is_transient_authority_status(response.status()) => return answer,
-                Ok(response) if response.status() == reqwest::StatusCode::INTERNAL_SERVER_ERROR => {
-                    Duration::from_secs(3)
-                }
+                // An error of the daemon itself, not of a proxy whose daemon is away.
+                Ok(response) if is_daemon_error(response) => Duration::from_secs(3),
                 _ => CONTROLLER_GRACE,
             };
             if started.elapsed() + delay > window {

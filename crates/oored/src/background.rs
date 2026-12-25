@@ -19,7 +19,8 @@ use crate::util::now_unix;
 const LEASE_TIMEOUT_SECS: i64 = 300;
 
 /// Build timeout for builds whose snapshot predates per-pipeline timeouts.
-const DEFAULT_BUILD_TIMEOUT_SECS: i64 = oore_contract::DEFAULT_BUILD_TIMEOUT_MINUTES as i64 * 60;
+pub(crate) const DEFAULT_BUILD_TIMEOUT_SECS: i64 =
+    oore_contract::DEFAULT_BUILD_TIMEOUT_MINUTES as i64 * 60;
 /// How often running builds are checked against their timeout.
 const BUILD_TIMEOUT_CHECK_INTERVAL: Duration = Duration::from_secs(15);
 
