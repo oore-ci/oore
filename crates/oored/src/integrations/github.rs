@@ -18,6 +18,7 @@ use uuid::Uuid;
 
 use super::{error_page, render_redirect_page, require_remote_mode, validate_redirect_origin};
 use crate::AppState;
+use crate::commit_checks::failed_report;
 use crate::crypto;
 use crate::extractors::AuthUser;
 use crate::rbac::check_permission;
@@ -1447,9 +1448,10 @@ async fn upsert_github_resource(
             || (retry_on_unprocessable
                 && response.status() == reqwest::StatusCode::UNPROCESSABLE_ENTITY);
         if !retryable {
-            let error = anyhow::anyhow!(
-                "GitHub returned {} updating a {resource_noun}",
-                response.status()
+            let status = response.status();
+            let error = failed_report(
+                status,
+                format!("GitHub returned {status} updating a {resource_noun}"),
             );
             return Err(refused_call(error, turned_down));
         }
@@ -1468,9 +1470,10 @@ async fn upsert_github_resource(
         return Err(refused_call(error, turned_down));
     }
     if !response.status().is_success() {
-        let error = anyhow::anyhow!(
-            "GitHub returned {} creating a {resource_noun}",
-            response.status()
+        let status = response.status();
+        let error = failed_report(
+            status,
+            format!("GitHub returned {status} creating a {resource_noun}"),
         );
         return Err(refused_call(error, turned_down));
     }
