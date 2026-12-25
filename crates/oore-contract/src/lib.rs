@@ -6970,7 +6970,7 @@ pub struct AppStoreListing {
 /// publish target. Uploads use the app's App Store Connect connection (or,
 /// without one or with `upload_with_signing_key`, the API key from the
 /// pipeline's iOS signing settings) and require the `app_store` export method.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct AppStorePublishConfig {
     pub enabled: bool,
@@ -6993,6 +6993,10 @@ pub struct AppStorePublishConfig {
     /// Release the approved version with Apple's seven-day phased release.
     #[serde(default)]
     pub phased_release: bool,
+    /// With `phased_release`: release to everyone early when the version is
+    /// healthy. Omitted means never. An environment's rollout policy replaces it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phased_release_policy: Option<PhasedReleasePolicy>,
     /// When Apple releases an approved version. App Store destination only.
     #[serde(default)]
     pub release_type: AppStoreReleaseType,
@@ -8110,6 +8114,51 @@ pub struct ReleasePolicy {
     pub crash_rate_threshold: Option<f64>,
     #[serde(default)]
     pub approval: ReleaseApprovalGate,
+    /// App Store only: release to everyone before Apple's seven days are over
+    /// when the version is healthy. Omitted means never.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phased_release_policy: Option<PhasedReleasePolicy>,
+}
+
+/// When Oore completes an App Store phased release early: from `min_day` on,
+/// once Apple's figures for the version being rolled out are within both
+/// limits. Missing figures, or figures of another version, never count as
+/// healthy. Apple reports no crash rate, so none is checked.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct PhasedReleasePolicy {
+    /// First day of Apple's phased release, 2 to 6, on which Oore may complete it.
+    #[serde(default = "default_phased_min_day")]
+    pub min_day: i64,
+    /// Highest healthy hang rate, in seconds of hang per hour of use, for the
+    /// typical iPhone user.
+    pub max_hang_rate: f64,
+    /// Highest healthy time to first frame at launch, in milliseconds, for
+    /// the typical iPhone user.
+    pub max_launch_time_ms: f64,
+}
+
+fn default_phased_min_day() -> i64 {
+    3
+}
+
+impl PhasedReleasePolicy {
+    pub fn validate(&self) -> Result<(), String> {
+        if !(2..=6).contains(&self.min_day) {
+            return Err("phased_release_policy.min_day must be from 2 to 6".into());
+        }
+        for (name, limit) in [
+            ("max_hang_rate", self.max_hang_rate),
+            ("max_launch_time_ms", self.max_launch_time_ms),
+        ] {
+            if !limit.is_finite() || limit <= 0.0 {
+                return Err(format!(
+                    "phased_release_policy.{name} must be greater than zero"
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 fn default_release_steps() -> Vec<f64> {
@@ -8127,6 +8176,7 @@ impl Default for ReleasePolicy {
             interval_hours: default_release_interval_hours(),
             crash_rate_threshold: None,
             approval: ReleaseApprovalGate::None,
+            phased_release_policy: None,
         }
     }
 }
@@ -8157,6 +8207,11 @@ impl ReleasePolicy {
             .is_some_and(|limit| !limit.is_finite() || limit <= 0.0 || limit > 1.0)
         {
             return Err("policy.crash_rate_threshold must be a fraction in (0, 1]".into());
+        }
+        if let Some(phased) = &self.phased_release_policy {
+            phased
+                .validate()
+                .map_err(|message| format!("policy.{message}"))?;
         }
         Ok(())
     }
@@ -8260,6 +8315,10 @@ pub struct Release {
     /// until the app has finished two reviews.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub typical_review_seconds: Option<i64>,
+    /// Where Apple's seven-day phased release stands. Only on App Store
+    /// releases that are rolling out or paused in one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phased_release: Option<PhasedReleaseStatus>,
     /// What testers did with the build, on TestFlight releases Oore
     /// uploaded. Absent until Apple has numbers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -8278,6 +8337,36 @@ pub struct Release {
     pub auto_rollout: bool,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+/// Apple's phased release of one App Store version, as Oore last read it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct PhasedReleaseStatus {
+    pub state: PhasedReleaseState,
+    /// Day of the phased release, 1 to 7. Absent before it starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub day: Option<i64>,
+    /// Share of users with automatic updates Apple offers the version to on
+    /// that day: 1, 2, 5, 10, 20, 50 or 100.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub percent: Option<i64>,
+    /// When Oore read it.
+    pub read_at: i64,
+    /// Why `policy.phased_release_policy` has not completed it early. Absent
+    /// without a policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_note: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum PhasedReleaseState {
+    /// The version is live and the phased release has not started.
+    Waiting,
+    Active,
+    Paused,
 }
 
 /// TestFlight's counts for one build, over all the tester groups that have it.
@@ -9780,6 +9869,7 @@ pub(crate) mod publish_test_helpers {
             uses_non_exempt_encryption: false,
             submit_for_review: false,
             phased_release: false,
+            phased_release_policy: None,
             release_type: AppStoreReleaseType::default(),
             earliest_release_date: None,
             release_notes_dir: None,

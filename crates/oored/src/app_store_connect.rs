@@ -274,7 +274,7 @@ fn words_of(key: &str) -> String {
     words
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AscPhasedRelease {
     pub id: String,
     pub state: String,
@@ -400,34 +400,6 @@ impl<'a> AppStoreConnect<'a> {
     ) -> AscResult<()> {
         let body = json!({ "data": { "type": kind, "id": id, "attributes": attributes } });
         self.patch(scope, &format!("/v1/{kind}/{id}"), body).await
-    }
-
-    /// Hang and launch metrics for the app's recent versions, in Apple's
-    /// Xcode metrics format.
-    pub async fn perf_power_metrics(&self, app_id: &str) -> AscResult<Value> {
-        let body = self
-            .send(
-                "Power and performance metrics",
-                self.client
-                    .get(apple_api::endpoint(&format!(
-                        "/v1/apps/{app_id}/perfPowerMetrics"
-                    )))
-                    .query(&[
-                        ("filter[metricType]", "HANG,LAUNCH"),
-                        ("filter[platform]", "IOS"),
-                    ])
-                    .header(
-                        reqwest::header::ACCEPT,
-                        "application/vnd.apple.xcode-metrics+json",
-                    ),
-            )
-            .await?
-            .unwrap_or_default();
-        serde_json::from_str(if body.is_empty() { "{}" } else { &body }).map_err(|error| {
-            AscError::new(format!(
-                "Power and performance metrics returned an invalid response: {error}"
-            ))
-        })
     }
 
     /// What TestFlight counts for a build, or `None` while it has nothing.
@@ -570,35 +542,6 @@ impl<'a> AppStoreConnect<'a> {
         )
         .await
         .map(|_| ())
-    }
-
-    pub async fn phased_release(&self, version_id: &str) -> AscResult<Option<AscPhasedRelease>> {
-        let phased: OptionalEnvelope = self
-            .get(
-                "Phased release lookup",
-                &format!("/v1/appStoreVersions/{version_id}/appStoreVersionPhasedRelease"),
-                &[],
-            )
-            .await?;
-        Ok(phased.data.map(|phased| AscPhasedRelease {
-            state: attr_str(&phased, "phasedReleaseState").unwrap_or_default(),
-            current_day_number: phased
-                .attributes
-                .get("currentDayNumber")
-                .and_then(Value::as_i64),
-            id: phased.id,
-        }))
-    }
-
-    /// Sets the phased release to `ACTIVE`, `PAUSED` or `COMPLETE`.
-    pub async fn set_phased_release_state(&self, phased_id: &str, state: &str) -> AscResult<()> {
-        self.patch_attributes(
-            "Phased release update",
-            "appStoreVersionPhasedReleases",
-            phased_id,
-            json!({ "phasedReleaseState": state }),
-        )
-        .await
     }
 
     /// The id of the build attached to the version, if any.
@@ -870,9 +813,85 @@ pub(crate) trait AscApi {
         release_type: &str,
         earliest_release_date: Option<&str>,
     ) -> AscResult<()>;
+    async fn phased_release(&self, version_id: &str) -> AscResult<Option<AscPhasedRelease>>;
+    /// Sets the phased release to `ACTIVE`, `PAUSED` or `COMPLETE`.
+    async fn set_phased_release_state(&self, phased_id: &str, state: &str) -> AscResult<()>;
+    /// The version's string and state.
+    async fn version_by_id(&self, version_id: &str) -> AscResult<AscVersion>;
+    /// Hang and launch metrics for the app's recent versions, in Apple's
+    /// Xcode metrics format.
+    async fn perf_power_metrics(&self, app_id: &str) -> AscResult<Value>;
 }
 
 impl AscApi for AppStoreConnect<'_> {
+    async fn perf_power_metrics(&self, app_id: &str) -> AscResult<Value> {
+        let body = self
+            .send(
+                "Power and performance metrics",
+                self.client
+                    .get(apple_api::endpoint(&format!(
+                        "/v1/apps/{app_id}/perfPowerMetrics"
+                    )))
+                    .query(&[
+                        ("filter[metricType]", "HANG,LAUNCH"),
+                        ("filter[platform]", "IOS"),
+                    ])
+                    .header(
+                        reqwest::header::ACCEPT,
+                        "application/vnd.apple.xcode-metrics+json",
+                    ),
+            )
+            .await?
+            .unwrap_or_default();
+        serde_json::from_str(if body.is_empty() { "{}" } else { &body }).map_err(|error| {
+            AscError::new(format!(
+                "Power and performance metrics returned an invalid response: {error}"
+            ))
+        })
+    }
+
+    async fn phased_release(&self, version_id: &str) -> AscResult<Option<AscPhasedRelease>> {
+        let phased: OptionalEnvelope = self
+            .get(
+                "Phased release lookup",
+                &format!("/v1/appStoreVersions/{version_id}/appStoreVersionPhasedRelease"),
+                &[],
+            )
+            .await?;
+        Ok(phased.data.map(|phased| AscPhasedRelease {
+            state: attr_str(&phased, "phasedReleaseState").unwrap_or_default(),
+            current_day_number: phased
+                .attributes
+                .get("currentDayNumber")
+                .and_then(Value::as_i64),
+            id: phased.id,
+        }))
+    }
+
+    async fn set_phased_release_state(&self, phased_id: &str, state: &str) -> AscResult<()> {
+        self.patch_attributes(
+            "Phased release update",
+            "appStoreVersionPhasedReleases",
+            phased_id,
+            json!({ "phasedReleaseState": state }),
+        )
+        .await
+    }
+
+    async fn version_by_id(&self, version_id: &str) -> AscResult<AscVersion> {
+        let version: OneEnvelope = self
+            .get(
+                "App Store version lookup",
+                &format!("/v1/appStoreVersions/{version_id}"),
+                &[(
+                    "fields[appStoreVersions]",
+                    "versionString,appStoreState,appVersionState",
+                )],
+            )
+            .await?;
+        Ok(AscVersion::from_resource(version.data))
+    }
+
     async fn find_app_id(&self, bundle_id: &str) -> AscResult<Option<String>> {
         let apps: ListEnvelope = self
             .get(
