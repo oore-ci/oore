@@ -421,9 +421,9 @@ async fn discover_gitlab(
 }
 
 async fn github_get(
-    client: &reqwest::Client,
+    pool: &sqlx::SqlitePool,
+    encryption_key: &[u8],
     source: &ProjectSource,
-    token: &str,
     path: &str,
     reference: &str,
     raw: bool,
@@ -434,31 +434,43 @@ async fn github_get(
     } else {
         "application/vnd.github+json"
     };
-    github_request(client, token, url, accept).await
+    github_request(pool, encryption_key, source, url, accept).await
 }
 
 async fn github_request(
-    client: &reqwest::Client,
-    token: &str,
+    pool: &sqlx::SqlitePool,
+    encryption_key: &[u8],
+    source: &ProjectSource,
     url: url::Url,
     accept: &str,
 ) -> Result<reqwest::Response, ApiFailure> {
-    client
-        .get(url)
-        .header("Authorization", format!("Bearer {token}"))
-        .header("Accept", accept)
-        .header("X-GitHub-Api-Version", "2022-11-28")
-        .header("User-Agent", "oore-ci")
-        .send()
-        .await
-        .map_err(log_bad_gateway(
-            "source_api_error",
-            "Failed to communicate with GitHub",
-        ))
+    crate::integrations::github::send_as_installation(
+        pool,
+        encryption_key,
+        &source.integration_id,
+        &source.installation_external_id,
+        |client, token| {
+            client
+                .get(url.clone())
+                .header("Authorization", format!("Bearer {token}"))
+                .header("Accept", accept)
+                .header("X-GitHub-Api-Version", "2022-11-28")
+                .header("User-Agent", "oore-ci")
+        },
+    )
+    .await?
+    .map_err(log_bad_gateway(
+        "source_api_error",
+        "Failed to communicate with GitHub",
+    ))
+}
+
+fn github_api_url() -> url::Url {
+    url::Url::parse(&crate::integrations::github::api_base_url()).expect("static GitHub API URL")
 }
 
 fn github_contents_url(full_name: &str, path: &str, reference: &str) -> url::Url {
-    let mut url = url::Url::parse("https://api.github.com").expect("static GitHub API URL");
+    let mut url = github_api_url();
     url.path_segments_mut()
         .expect("GitHub API URL supports path segments")
         .extend(["repos"])
@@ -471,9 +483,9 @@ fn github_contents_url(full_name: &str, path: &str, reference: &str) -> url::Url
 
 /// Root `.oore.*.yaml` files, best effort like [`gitlab_root_config_paths`].
 async fn github_root_config_paths(
-    client: &reqwest::Client,
+    pool: &sqlx::SqlitePool,
+    encryption_key: &[u8],
     source: &ProjectSource,
-    token: &str,
     reference: &str,
 ) -> Vec<String> {
     #[derive(Deserialize)]
@@ -482,7 +494,7 @@ async fn github_root_config_paths(
         #[serde(rename = "type")]
         kind: String,
     }
-    let Ok(response) = github_get(client, source, token, "", reference, false).await else {
+    let Ok(response) = github_get(pool, encryption_key, source, "", reference, false).await else {
         return Vec::new();
     };
     if !response.status().is_success() {
@@ -507,16 +519,7 @@ async fn discover_github(
     reference: &str,
     explicit_path: Option<&str>,
 ) -> Result<(Vec<RepositoryWorkflowPreview>, bool), ApiFailure> {
-    let client = source_client()?;
-    let token = crate::integrations::github::load_installation_access_token(
-        client,
-        pool,
-        encryption_key,
-        &source.integration_id,
-        &source.installation_external_id,
-    )
-    .await?;
-    let tree_response = github_get(client, source, &token, ".oore", reference, false).await?;
+    let tree_response = github_get(pool, encryption_key, source, ".oore", reference, false).await?;
     let directory_paths = if tree_response.status() == StatusCode::NOT_FOUND {
         Vec::new()
     } else if tree_response.status().is_success() {
@@ -546,7 +549,8 @@ async fn discover_github(
         directories.sort();
         for directory in directories.into_iter().take(MAX_CONFIG_SUBDIRECTORIES) {
             let path = format!(".oore/{directory}");
-            let Ok(response) = github_get(client, source, &token, &path, reference, false).await
+            let Ok(response) =
+                github_get(pool, encryption_key, source, &path, reference, false).await
             else {
                 continue;
             };
@@ -569,12 +573,12 @@ async fn discover_github(
         return Err(provider_error("GitHub", tree_response.status()));
     };
 
-    let root_paths = github_root_config_paths(client, source, &token, reference).await;
+    let root_paths = github_root_config_paths(pool, encryption_key, source, reference).await;
     let (paths, truncated) =
         workflow_candidates(explicit_path, root_paths.into_iter().chain(directory_paths))?;
     let mut workflows = Vec::new();
     for path in paths {
-        let response = github_get(client, source, &token, &path, reference, true).await?;
+        let response = github_get(pool, encryption_key, source, &path, reference, true).await?;
         if response.status() == StatusCode::NOT_FOUND {
             continue;
         }
@@ -876,16 +880,7 @@ pub(crate) async fn read_repository_bytes(
 ) -> Result<Option<Vec<u8>>, ApiFailure> {
     let body = match source.provider {
         ScmProvider::Github => {
-            let client = source_client()?;
-            let token = crate::integrations::github::load_installation_access_token(
-                client,
-                pool,
-                encryption_key,
-                &source.integration_id,
-                &source.installation_external_id,
-            )
-            .await?;
-            let response = github_get(client, source, &token, path, reference, true).await?;
+            let response = github_get(pool, encryption_key, source, path, reference, true).await?;
             if response.status() == StatusCode::NOT_FOUND {
                 return Ok(None);
             }
@@ -978,24 +973,21 @@ pub(crate) async fn list_repository_files(
                 #[serde(rename = "type")]
                 kind: String,
             }
-            let client = source_client()?;
-            let token = crate::integrations::github::load_installation_access_token(
-                client,
-                pool,
-                encryption_key,
-                &source.integration_id,
-                &source.installation_external_id,
-            )
-            .await?;
-            let mut url = url::Url::parse("https://api.github.com").expect("static GitHub API URL");
+            let mut url = github_api_url();
             url.path_segments_mut()
                 .expect("GitHub API URL supports path segments")
                 .extend(["repos"])
                 .extend(source.full_name.split('/'))
                 .extend(["git", "trees", sha]);
             url.query_pairs_mut().append_pair("recursive", "1");
-            let response =
-                github_request(client, &token, url, "application/vnd.github+json").await?;
+            let response = github_request(
+                pool,
+                encryption_key,
+                source,
+                url,
+                "application/vnd.github+json",
+            )
+            .await?;
             if !response.status().is_success() {
                 return Err(provider_error("GitHub", response.status()));
             }

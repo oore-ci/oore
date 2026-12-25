@@ -411,6 +411,10 @@ pub async fn github_webhook(
             warn!("GitHub webhook signature verification failed for all integrations");
             unauthorized("invalid_signature", "Webhook signature verification failed")
         })?;
+    // Its permissions, repositories or suspension changed.
+    if event_type.starts_with("installation") {
+        super::github::forget_installation_tokens(&integration_id);
+    }
 
     if !delivery_id.is_empty() && is_duplicate_delivery(&pool, &integration_id, delivery_id).await?
     {
