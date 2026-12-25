@@ -7965,34 +7965,18 @@ fn ensure_system_runner_service_active(
     )
 }
 
-/// Unloads the runner so that launchd reads its new definition. The caller has
-/// drained all builds and holds the claim barrier. Returns false when the job
-/// needs no reload or could not be stopped, and then it keeps its old limits.
-fn reload_limited_runner(plist: &Path, service: &str) -> bool {
-    let needed = fs::read_to_string(plist).is_ok_and(|definition| {
+/// launchd reads a definition when it loads the job, and an update restarts the
+/// runner without loading it again.
+fn runner_keeps_launchd_limits(plist: &Path, service: &str) -> bool {
+    fs::read_to_string(plist).is_ok_and(|definition| {
         launchd_service_output(service).is_ok_and(|output| {
             output.status.success()
-                && managed_services::needs_reload_to_lift_limits(
+                && managed_services::keeps_launchd_limits(
                     &definition,
                     &String::from_utf8_lossy(&output.stdout),
                 )
         })
-    });
-    if !needed {
-        return false;
-    }
-    match bootout_and_wait_launchd_service(
-        RUNNER_SERVICE_LABEL,
-        true,
-        service,
-        " to lift its speed limits",
-    ) {
-        Ok(()) => true,
-        Err(error) => {
-            eprintln!("Warning: the runner keeps its launchd speed limits: {error:#}");
-            false
-        }
-    }
+    })
 }
 
 fn restore_legacy_runner_service(plist: &Path, domain: &str, service: &str) -> anyhow::Result<()> {
@@ -9447,11 +9431,13 @@ impl UpdateServiceControl for LiveUpdateServiceControl<'_> {
         let (plist, system) = managed_service_plist(label)?;
         if system {
             let service = format!("system/{RUNNER_SERVICE_LABEL}");
-            if activation == ReleaseActivation::Installed && reload_limited_runner(&plist, &service)
+            ensure_system_runner_service_active(&plist, &service, previous_pid)?;
+            if activation == ReleaseActivation::Installed
+                && runner_keeps_launchd_limits(&plist, &service)
             {
-                start_system_runner_service(&plist, &service, false)?;
-            } else {
-                ensure_system_runner_service_active(&plist, &service, previous_pid)?;
+                println!(
+                    "Note: builds keep the macOS limits for background services until this Mac restarts. After that they run at full speed."
+                );
             }
         } else {
             let config = runner_config_from_program_arguments(&plist_program_arguments(&plist)?)

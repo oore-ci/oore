@@ -983,7 +983,7 @@ pub(crate) fn lift_launchd_limits(root: &Path) -> anyhow::Result<()> {
 
 /// Whether launchd still runs the job with the limits its definition no longer
 /// asks for.
-pub(crate) fn needs_reload_to_lift_limits(definition: &str, launchctl_print: &str) -> bool {
+pub(crate) fn keeps_launchd_limits(definition: &str, launchctl_print: &str) -> bool {
     definition.contains(PROCESS_TYPE_ENTRY)
         && launchctl_print
             .lines()
@@ -3124,12 +3124,12 @@ mod tests {
     }
 
     #[test]
-    fn only_a_limited_job_with_a_lifted_definition_is_reloaded() {
+    fn only_a_limited_job_with_a_lifted_definition_is_reported() {
         let limited = "system/build.oore.oore-runner = {\n\tspawn type = daemon (3)\n}";
         let lifted = "system/build.oore.oore-runner = {\n\tspawn type = interactive (4)\n}";
-        assert!(needs_reload_to_lift_limits(PROCESS_TYPE_ENTRY, limited));
-        assert!(!needs_reload_to_lift_limits(PROCESS_TYPE_ENTRY, lifted));
-        assert!(!needs_reload_to_lift_limits(PROCESS_TYPE_ENTRY, ""));
-        assert!(!needs_reload_to_lift_limits("", limited));
+        assert!(keeps_launchd_limits(PROCESS_TYPE_ENTRY, limited));
+        assert!(!keeps_launchd_limits(PROCESS_TYPE_ENTRY, lifted));
+        assert!(!keeps_launchd_limits(PROCESS_TYPE_ENTRY, ""));
+        assert!(!keeps_launchd_limits("", limited));
     }
 }
