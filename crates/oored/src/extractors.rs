@@ -115,15 +115,17 @@ pub async fn scope_request_auth(
     next: Next,
 ) -> Response {
     let mut grant = None;
-    let mut replay = false;
+    let mut approver = None;
     // An approved call replayed by `approval_requests`, acting as its token.
     // Extensions never come from the wire, so only the daemon can set this.
-    if let Some(crate::approval_requests::ApprovedReplay(session)) =
-        request
-            .extensions_mut()
-            .remove::<crate::approval_requests::ApprovedReplay>()
+    if let Some(crate::approval_requests::ApprovedReplay {
+        session,
+        approver: approved_by,
+    }) = request
+        .extensions_mut()
+        .remove::<crate::approval_requests::ApprovedReplay>()
     {
-        replay = true;
+        approver = Some(approved_by);
         grant = session.token.clone();
         request.extensions_mut().insert(ResolvedAuth(*session));
     } else if let Some(token) = extract_bearer(request.headers()).map(str::to_owned)
@@ -145,13 +147,17 @@ pub async fn scope_request_auth(
         grant = session.token.clone();
         request.extensions_mut().insert(ResolvedAuth(session));
     }
-    // Gates hold calls that change something; reads always run.
-    let enforce = !replay
-        && crate::approval_requests::is_mutating(request.method())
-        && grant
-            .as_ref()
-            .is_some_and(|grant| !grant.approval_abilities.is_empty());
-    let gate = Arc::new(crate::session::RequestGate::new(enforce));
+    let gate = match approver {
+        Some(approver) => crate::session::RequestGate::approved_by(approver),
+        // Gates hold calls that change something; reads always run.
+        None => crate::session::RequestGate::new(
+            crate::approval_requests::is_mutating(request.method())
+                && grant
+                    .as_ref()
+                    .is_some_and(|grant| !grant.approval_abilities.is_empty()),
+        ),
+    };
+    let gate = Arc::new(gate);
     crate::session::scope_request(grant, gate, next.run(request)).await
 }
 

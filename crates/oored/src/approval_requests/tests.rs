@@ -386,6 +386,168 @@ async fn gates_are_checked_when_made_and_inherited() {
     assert_eq!(child["approval_abilities"], json!(["build"]));
 }
 
+/// Ask for `path` with an ask-first token of the owner, and return the
+/// request's id with the token that asked.
+async fn owner_asks(d: &Daemon, path: &str, body: Value) -> (String, String) {
+    sqlx::query(
+        "INSERT INTO users (id, email, oidc_subject, role, created_at, updated_at) \
+         VALUES ('own', 'owner@example.com', 'own', 'owner', 0, 0)",
+    )
+    .execute(&d.pool)
+    .await
+    .unwrap();
+    let owner = d.session("own").await;
+    let agent = d
+        .post(
+            &owner,
+            "/v1/api-tokens",
+            json!({"name": "agent", "role": "owner", "abilities": ["build", "manage"], "approval_abilities": ["build", "manage"]}),
+        )
+        .await;
+    let agent = agent.body["token"].as_str().unwrap().to_string();
+    let held = d.post(&agent, path, body).await;
+    assert_eq!(held.status, 202, "{}", held.body);
+    (held.body["id"].as_str().unwrap().to_string(), agent)
+}
+
+#[tokio::test]
+async fn an_approved_call_does_no_more_than_the_approver_could() {
+    let child = json!({"name": "child", "role": "owner", "abilities": ["manage"]});
+    // Both may make tokens, but not one above their own role.
+    for approver in ["adm", "dev"] {
+        let d = daemon().await;
+        let (id, _) = owner_asks(&d, "/v1/api-tokens", child.clone()).await;
+        sqlx::query("UPDATE project_members SET role = 'maintainer' WHERE id = 'm1'")
+            .execute(&d.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE approval_requests SET project_id = 'p1' WHERE id = ?1")
+            .bind(&id)
+            .execute(&d.pool)
+            .await
+            .unwrap();
+        let person = d.session(approver).await;
+        let approved = d
+            .post(
+                &person,
+                &format!("/v1/approval-requests/{id}/approve"),
+                json!({}),
+            )
+            .await;
+        assert_eq!(approved.body["result"]["status"], json!(403), "{approver}");
+        assert_eq!(
+            approved.body["result"]["body"]["code"],
+            json!("role_escalation")
+        );
+    }
+
+    // The owner's own yes still makes it.
+    let d = daemon().await;
+    let (id, _) = owner_asks(&d, "/v1/api-tokens", child).await;
+    let owner = d.session("own").await;
+    let approved = d
+        .post(
+            &owner,
+            &format!("/v1/approval-requests/{id}/approve"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(approved.body["result"]["status"], json!(200));
+
+    // An admin may still approve what admins can do.
+    let d = daemon().await;
+    let (id, _) = owner_asks(&d, "/v1/builds/b1/cancel", json!({})).await;
+    let approved = d
+        .post(
+            &d.admin,
+            &format!("/v1/approval-requests/{id}/approve"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(approved.body["result"]["status"], json!(200));
+    assert_eq!(d.build_status("b1").await, "canceled");
+}
+
+#[tokio::test]
+async fn only_the_token_that_asked_reads_a_secret_answer() {
+    let d = daemon().await;
+    let (id, agent) = owner_asks(
+        &d,
+        "/v1/api-tokens",
+        json!({"name": "child", "role": "admin", "abilities": ["build"]}),
+    )
+    .await;
+    let path = format!("/v1/approval-requests/{id}");
+    let approved = d
+        .post(&d.admin, &format!("{path}/approve"), json!({}))
+        .await;
+    assert_eq!(approved.body["result"]["status"], json!(200));
+    let (_, read) = d.get(&d.admin, &path).await;
+    let (_, list) = d.get(&d.admin, "/v1/approval-requests").await;
+    for view in [&approved.body, &read, &list["approval_requests"][0]] {
+        assert_eq!(view["result"]["body"]["token"], json!("(hidden)"));
+        assert_eq!(view["result"]["body"]["name"], json!("child"));
+    }
+
+    let (_, own) = d.get(&agent, &path).await;
+    let secret = own["result"]["body"]["token"].as_str().unwrap();
+    assert_eq!(d.get(secret, "/v1/builds/b1").await.0, 200);
+}
+
+#[tokio::test]
+async fn a_token_made_by_a_token_never_outlives_it() {
+    let d = daemon().await;
+    let expires_at = crate::util::now_unix() + 3600;
+    let parent = d
+        .post(
+            &d.admin,
+            "/v1/api-tokens",
+            json!({"name": "short", "role": "admin", "abilities": ["manage"], "expires_at": expires_at}),
+        )
+        .await;
+    let parent = parent.body["token"].as_str().unwrap();
+    for (asked, given) in [
+        (Value::Null, expires_at),
+        (json!(expires_at + 1), expires_at),
+        (json!(expires_at - 60), expires_at - 60),
+    ] {
+        let child = d
+            .post(
+                parent,
+                "/v1/api-tokens",
+                json!({"name": "child", "role": "admin", "expires_at": asked}),
+            )
+            .await;
+        assert_eq!(child.body["expires_at"], json!(given), "{}", child.body);
+    }
+}
+
+#[tokio::test]
+async fn the_release_list_follows_the_tokens_app_list() {
+    let d = daemon().await;
+    for sql in [
+        "INSERT INTO projects (id, name, created_by, created_at, updated_at) \
+         VALUES ('p2', 'Other', 'adm', 0, 0)",
+        "INSERT INTO releases (id, project_id, build_id, store, track, state, created_at, updated_at) \
+         VALUES ('r1', 'p1', 'b1', 'google_play', 'production', 'rolling', 0, 0)",
+    ] {
+        sqlx::query(sql).execute(&d.pool).await.unwrap();
+    }
+    let token = d
+        .post(
+            &d.admin,
+            "/v1/api-tokens",
+            json!({"name": "one app", "role": "admin", "abilities": ["read"], "project_ids": ["p2"]}),
+        )
+        .await;
+    let token = token.body["token"].as_str().unwrap();
+    assert_eq!(d.get(&d.admin, "/v1/releases").await.1["total"], json!(1));
+    let (status, list) = d.get(token, "/v1/releases").await;
+    assert_eq!(status, 200);
+    assert_eq!(list["total"], json!(0));
+    assert_eq!(list["releases"], json!([]));
+}
+
 #[tokio::test]
 async fn a_retry_with_the_same_key_finds_the_same_request() {
     let d = daemon().await;

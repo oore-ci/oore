@@ -5,7 +5,7 @@ use sqlx::Row;
 
 use crate::session::{
     Ability, AbilityCheck, AuthSource, GateCheck, current_ability_check, current_allows_project,
-    last_project, note_project, record_gated,
+    current_gate, last_project, note_project, record_gated,
 };
 use crate::util::map_store_error;
 
@@ -20,6 +20,18 @@ pub enum EffectiveProjectRole {
     Member(ProjectRole),
     /// No access.
     None,
+}
+
+impl EffectiveProjectRole {
+    fn level(&self) -> u8 {
+        match self {
+            Self::None => 0,
+            Self::Member(ProjectRole::Viewer) => 1,
+            Self::Member(ProjectRole::Developer) => 2,
+            Self::Member(ProjectRole::Maintainer) => 3,
+            Self::InstanceAdmin => 4,
+        }
+    }
 }
 
 // ── Project permissions ─────────────────────────────────────────
@@ -131,6 +143,39 @@ pub async fn resolve_effective_project_role(
         return Ok(EffectiveProjectRole::None);
     }
     note_project(project_id);
+    // An approved call may do only what both its token and the person who
+    // approved it could do on this app.
+    let gate = current_gate();
+    if *auth_source == AuthSource::ApiToken
+        && let Some(approver) = gate.as_ref().and_then(|gate| gate.approver())
+    {
+        let token =
+            stored_project_role(pool, user_id, &approver.token_role, project_id, auth_source)
+                .await?;
+        let person = stored_project_role(
+            pool,
+            &approver.user_id,
+            &approver.role,
+            project_id,
+            &AuthSource::Session,
+        )
+        .await?;
+        return Ok(if person.level() < token.level() {
+            person
+        } else {
+            token
+        });
+    }
+    stored_project_role(pool, user_id, instance_role, project_id, auth_source).await
+}
+
+async fn stored_project_role(
+    pool: &sqlx::SqlitePool,
+    user_id: &str,
+    instance_role: &str,
+    project_id: &str,
+    auth_source: &AuthSource,
+) -> Result<EffectiveProjectRole, ApiFailure> {
     if instance_role == "owner" || instance_role == "admin" {
         return Ok(EffectiveProjectRole::InstanceAdmin);
     }

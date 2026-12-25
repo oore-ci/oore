@@ -1572,6 +1572,9 @@ pub async fn list_releases(
     if auth.0.role != "owner" && auth.0.role != "admin" {
         conditions.push("pm.user_id IS NOT NULL".to_string());
     }
+    if let Some(limit) = crate::session::current_project_limit_sql("r.project_id") {
+        conditions.push(limit);
+    }
     let mut push_eq = |col: &str, val: String| {
         binds.push(val);
         conditions.push(format!("{col} = ?{}", binds.len()));

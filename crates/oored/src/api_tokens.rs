@@ -23,7 +23,7 @@ use crate::util::now_unix;
 
 // ── Role hierarchy ───────────────────────────────────────────────
 
-fn role_level(role: &str) -> u8 {
+pub(crate) fn role_level(role: &str) -> u8 {
     match role {
         "owner" => 4,
         "admin" => 3,
@@ -429,6 +429,16 @@ pub async fn create_api_token_handler(
         ));
     }
 
+    // A token made with another token never outlives it.
+    let expires_at = if auth.0.token.is_some() && auth.0.expires_at < i64::MAX {
+        Some(
+            req.expires_at
+                .map_or(auth.0.expires_at, |at| at.min(auth.0.expires_at)),
+        )
+    } else {
+        req.expires_at
+    };
+
     let pool = state.db.clone();
 
     // A token for a service account acts as that account. Only owners and
@@ -479,7 +489,7 @@ pub async fn create_api_token_handler(
         service_account.as_deref().unwrap_or(&auth.0.user_id),
         name,
         &req.role,
-        req.expires_at,
+        expires_at,
         &limits,
     )
     .await
@@ -550,7 +560,7 @@ pub async fn create_api_token_handler(
         prefix: created.prefix,
         role: req.role,
         created_at: created.created_at,
-        expires_at: req.expires_at,
+        expires_at,
         abilities,
         project_ids: limits.project_ids,
         approval_abilities: limits.approval_abilities,
