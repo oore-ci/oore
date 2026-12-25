@@ -48,11 +48,10 @@ fn device_name() -> String {
     let ok = unsafe { libc::gethostname(buffer.as_mut_ptr().cast(), buffer.len()) } == 0;
     let host = ok
         .then(|| {
-            let end = buffer
-                .iter()
-                .position(|byte| *byte == 0)
-                .unwrap_or(buffer.len());
-            String::from_utf8_lossy(&buffer[..end]).trim().to_string()
+            let name = buffer
+                .split_once(|byte| *byte == 0)
+                .map_or(&buffer[..], |(name, _)| name);
+            String::from_utf8_lossy(name).trim().to_string()
         })
         .filter(|host| !host.is_empty())
         .unwrap_or_else(|| "this device".to_string());
