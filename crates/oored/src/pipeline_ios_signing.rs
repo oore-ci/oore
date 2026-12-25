@@ -3226,6 +3226,11 @@ mod tests {
             );
             let p12 = crypto::decrypt(stored.p12_encrypted.as_deref().unwrap(), &KEY).unwrap();
             assert_eq!(p12, team.certificate.p12_base64);
+            assert!(stored.p12_password_encrypted.is_some());
+            assert_eq!(
+                stored.p12_fingerprint,
+                team.certificate.metadata.fingerprint
+            );
         }
     }
 
@@ -3246,23 +3251,6 @@ mod tests {
         team.issued.lock().unwrap().clear();
         obtain(&pool, "pl3", "shared-issuer", &team).await;
         assert_eq!(team.created.load(Ordering::SeqCst), 3);
-    }
-
-    #[tokio::test]
-    async fn a_new_certificate_is_stored_before_profiles_are_generated() {
-        let pool = ios_pool().await;
-        insert_signing(&pool, &KEY, "pl1", Some("team")).await;
-        let team = FakeTeam::new("0A0B0C").await;
-
-        // Profile generation runs after this returns, so whatever it does the
-        // certificate's private key is already on the pipeline.
-        obtain(&pool, "pl1", "shared-issuer", &team).await;
-        let stored = settings(&pool, "pl1").await;
-        assert!(stored.p12_encrypted.is_some() && stored.p12_password_encrypted.is_some());
-        assert_eq!(
-            stored.p12_fingerprint,
-            team.certificate.metadata.fingerprint
-        );
     }
 
     async fn snapshot(pool: &SqlitePool, pipeline_id: &str) -> String {

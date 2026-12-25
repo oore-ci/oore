@@ -59,4 +59,5 @@ metrics-exporter-prometheus.workspace = true
 security-framework.workspace = true
 
 [dev-dependencies]
+sqlx = { workspace = true, features = ["sqlite-deserialize"] }
 tempfile.workspace = true

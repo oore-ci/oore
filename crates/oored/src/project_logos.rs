@@ -704,7 +704,7 @@ mod tests {
         assert!(due(&pool, now_unix()).await.unwrap().is_empty());
         assert_eq!(due(&pool, now_unix() + WEEK + 60).await.unwrap(), ["p1"]);
 
-        commit(dir.path(), ICON, &picture(1024, 1024, [200, 30, 30, 255]));
+        commit(dir.path(), ICON, &picture(256, 256, [200, 30, 30, 255]));
         refresh(&pool, &[0; 32], "p1", None).await;
         let first = stored(&pool, "p1").await;
         assert_eq!(first.len(), 1);
@@ -715,7 +715,7 @@ mod tests {
         refresh(&pool, &[0; 32], "p1", None).await;
         assert_eq!(stored(&pool, "p1").await, first);
 
-        commit(dir.path(), ICON, &picture(1024, 1024, [30, 30, 200, 255]));
+        commit(dir.path(), ICON, &picture(256, 256, [30, 30, 200, 255]));
         refresh(&pool, &[0; 32], "p1", Some(("other", "abc"))).await;
         assert_eq!(stored(&pool, "p1").await, first);
         refresh(&pool, &[0; 32], "p1", None).await;
@@ -838,7 +838,7 @@ mod tests {
     async fn gitlab_gives_the_icon_or_else_its_picture() {
         let host = gitlab(vec![
             ("README.md", b"hello".to_vec()),
-            (ICON, picture(1024, 1024, [200, 30, 30, 255])),
+            (ICON, picture(256, 256, [200, 30, 30, 255])),
         ])
         .await;
         let pool = gitlab_pool(&host).await;

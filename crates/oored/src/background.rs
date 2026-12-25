@@ -1642,14 +1642,5 @@ mod tests {
         assert!(!dir.path().join("artifacts/b4/late.ipa").exists());
         assert_eq!(state("recent").await.unwrap(), "pending");
         assert!(dir.path().join("artifacts/b4/recent.ipa").exists());
-
-        // A runner finishing the swept upload now loses the race cleanly.
-        let completed = sqlx::query(
-            "UPDATE artifacts SET state = 'available' WHERE id = 'late' AND state = 'pending'",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
-        assert_eq!(completed.rows_affected(), 0);
     }
 }

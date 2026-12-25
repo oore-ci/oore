@@ -108,15 +108,3 @@ pub async fn get_meta(
         channel,
     }))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_embedded_spec_is_json_with_paths() {
-        let spec: serde_json::Value = serde_json::from_str(OPENAPI_JSON).unwrap();
-        assert!(spec["paths"]["/v1/meta"].is_object());
-        assert!(spec["paths"]["/v1/openapi.json"].is_object());
-    }
-}

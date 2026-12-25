@@ -1140,9 +1140,8 @@ mod tests {
         assert!(html.contains("about 9 min"));
     }
 
-    async fn seeded() -> SqlitePool {
+    async fn seeded(now: i64) -> SqlitePool {
         let pool = crate::store::test_db::pool().await;
-        let now = now_unix();
         for statement in [
             "INSERT INTO users (id, email, oidc_subject, role, created_at, updated_at) \
              VALUES ('u1', 'lead@example.com', 'sub', 'owner', 0, 0)".to_string(),
@@ -1187,8 +1186,8 @@ mod tests {
 
     #[tokio::test]
     async fn the_inbox_digest_and_list_fields_come_from_the_database() {
-        let pool = seeded().await;
         let now = now_unix();
+        let pool = seeded(now).await;
 
         // The developer sees their failure but cannot approve.
         let inbox = inbox_for(&pool, "u2", "dev@example.com", "developer", now)

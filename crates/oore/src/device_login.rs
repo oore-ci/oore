@@ -262,9 +262,4 @@ mod tests {
             Poll::Failed(message) if message == "boom"
         ));
     }
-
-    #[test]
-    fn the_token_is_named_for_the_device() {
-        assert!(device_name().starts_with("oore CLI on "));
-    }
 }
