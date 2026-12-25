@@ -705,3 +705,20 @@ async fn enabling_someone_who_never_signed_in_restores_the_invitation() {
         assert_eq!(enabled["user"]["status"], before);
     }
 }
+
+#[tokio::test]
+async fn an_empty_description_or_branch_clears_it() {
+    let daemon = daemon().await;
+    let patch = async |body: Value| {
+        let (status, answer) = daemon
+            .inner
+            .request("PATCH", Some(&daemon.owner), "/v1/projects/p1", Some(body))
+            .await;
+        assert_eq!(status, 200, "{answer}");
+        answer["project"].clone()
+    };
+    let set = patch(serde_json::json!({ "description": "Shop", "default_branch": "dev" })).await;
+    assert_eq!(set["description"], "Shop");
+    let cleared = patch(serde_json::json!({ "description": "", "default_branch": "" })).await;
+    assert!(cleared["description"].is_null() && cleared["default_branch"].is_null());
+}

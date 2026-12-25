@@ -761,7 +761,8 @@ pub async fn update_project(
     for (col, val) in updates {
         if let Some(val) = val {
             bind_values.push(val);
-            set_parts.push(format!("{col} = ?{}", bind_values.len()));
+            // An empty description or branch means none.
+            set_parts.push(format!("{col} = NULLIF(?{}, '')", bind_values.len()));
         }
     }
 

@@ -2776,7 +2776,7 @@ mod tests {
                 "holder": "Release",
                 "band": "week",
                 "when": "expires in 6 days",
-                "path": "/projects/p1/pipelines/pl1/edit?signing=ios",
+                "path": "/apps/p1/pipelines/pl1",
             },
         });
         let mut notification = notification(None, None);
@@ -2785,7 +2785,7 @@ mod tests {
         let link = notification_link(Some("https://oore.example.com/"), &notification);
         assert_eq!(
             link.as_deref(),
-            Some("https://oore.example.com/projects/p1/pipelines/pl1/edit?signing=ios")
+            Some("https://oore.example.com/apps/p1/pipelines/pl1")
         );
 
         let slack = slack_message(SIGNING_CATEGORY, &payload, link.as_deref(), None);
@@ -2802,7 +2802,7 @@ mod tests {
             "Shop <iOS>: distribution certificate expires in 6 days (Release)"
         );
         assert!(html.contains("Shop &lt;iOS&gt;"));
-        assert!(html.contains("edit?signing=ios"));
+        assert!(html.contains("/apps/p1/pipelines/pl1"));
 
         let mattermost = signing_mattermost_payload(&payload, link.as_deref());
         assert!(

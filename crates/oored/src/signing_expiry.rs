@@ -133,7 +133,7 @@ pub(crate) async fn expiring(
         let pipeline_id: String = row.get("pipeline_id");
         found.push(Expiry {
             key: row.get("key"),
-            path: format!("/projects/{project_id}/pipelines/{pipeline_id}/edit?signing=ios"),
+            path: format!("/apps/{project_id}/pipelines/{pipeline_id}"),
             project_id,
             project_name: row.get("project_name"),
             what: row.get("what"),
@@ -502,7 +502,7 @@ mod tests {
                 ("pipeline-certificate:pl1", Band::Month),
             ]
         );
-        assert_eq!(due[1].0.path, "/projects/p1/pipelines/pl1/edit?signing=ios");
+        assert_eq!(due[1].0.path, "/apps/p1/pipelines/pl1");
         assert_eq!(due[0].0.what, "Profile for com.shop");
 
         // Nothing new an hour later.
