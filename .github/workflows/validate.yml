@@ -31,6 +31,7 @@ jobs:
       installer_macos: ${{ steps.filter.outputs.installer_macos }}
       tooling: ${{ steps.filter.outputs.tooling }}
       website: ${{ steps.filter.outputs.website }}
+      linux_cli: ${{ steps.filter.outputs.linux_cli }}
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -128,6 +129,10 @@ jobs:
               - 'scripts/uninstall.sh'
               - '.github/workflows/website.yml'
               - '.github/workflows/release.yml'
+            linux_cli:
+              - 'rust-toolchain.toml'
+              - '.github/workflows/release.yml'
+              - 'tools/check-linux-cli-link.sh'
             tooling:
               - 'scripts/**'
               - 'tools/**'
@@ -229,6 +234,27 @@ jobs:
             make smoke-install
           fi
 
+  linux_cli:
+    name: Linux CLI toolchain
+    needs: changes
+    if: needs.changes.result == 'success' && needs.changes.outputs.linux_cli == 'true'
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-latest' || vars.RUNNER_LINUX || 'oore-linux' }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Read pinned Rust toolchain
+        id: rust-toolchain
+        run: echo "channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
+          targets: x86_64-unknown-linux-musl, aarch64-unknown-linux-musl
+
+      - name: Link both Linux targets with the release's tools
+        run: bash tools/check-linux-cli-link.sh
+
   tooling:
     name: Scripts and workflows
     needs: changes
@@ -282,7 +308,7 @@ jobs:
   required:
     name: Required validation
     if: ${{ always() && !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
-    needs: [changes, frontend, docs, rust, installer, installer_macos, tooling, website, extracted_web]
+    needs: [changes, frontend, docs, rust, installer, installer_macos, linux_cli, tooling, website, extracted_web]
     runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-latest' || vars.RUNNER_LINUX || 'oore-linux' }}
     timeout-minutes: 5
     env:
@@ -295,10 +321,11 @@ jobs:
       EXTRACTED_WEB_RESULT: ${{ needs.extracted_web.result }}
       WEBSITE_RESULT: ${{ needs.website.result }}
       TOOLING_RESULT: ${{ needs.tooling.result }}
+      LINUX_CLI_RESULT: ${{ needs.linux_cli.result }}
     steps:
       - name: Evaluate path-aware validation
         run: |
           test "$CHANGES_RESULT" = success
-          for result in "$FRONTEND_RESULT" "$DOCS_RESULT" "$RUST_RESULT" "$INSTALLER_RESULT" "$INSTALLER_MACOS_RESULT" "$TOOLING_RESULT" "$WEBSITE_RESULT" "$EXTRACTED_WEB_RESULT"; do
+          for result in "$FRONTEND_RESULT" "$DOCS_RESULT" "$RUST_RESULT" "$INSTALLER_RESULT" "$INSTALLER_MACOS_RESULT" "$TOOLING_RESULT" "$LINUX_CLI_RESULT" "$WEBSITE_RESULT" "$EXTRACTED_WEB_RESULT"; do
             case "$result" in success|skipped) ;; *) exit 1 ;; esac
           done
