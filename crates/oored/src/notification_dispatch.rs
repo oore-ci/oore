@@ -755,18 +755,23 @@ fn signing_email_html(payload: &serde_json::Value, link: Option<&str>) -> (Strin
     (subject, html)
 }
 
+/// Finished builds whose result was not notified yet, longest waiting first.
+///
+/// The unary `+` keeps SQLite from using a status index: nearly every build is
+/// terminal, so that would read the whole history on every scan instead of
+/// `idx_builds_notification_due`.
+const DUE_BUILDS_SQL: &str = "SELECT id, status, notified_status, COALESCE(finished_at, updated_at) AS finished_at \
+     FROM builds WHERE notified_status IS NOT status \
+       AND +status IN ('succeeded', 'failed', 'canceled', 'timed_out', 'expired') \
+     ORDER BY updated_at LIMIT ?1";
+
 /// Record notifications for builds that finished since the last scan.
 /// Returns the deliveries to send.
 pub(crate) async fn notify_due_builds(pool: &SqlitePool) -> anyhow::Result<Vec<String>> {
-    let rows = sqlx::query(
-        "SELECT id, status, notified_status, COALESCE(finished_at, updated_at) AS finished_at \
-         FROM builds WHERE notified_status IS NOT status \
-           AND status IN ('succeeded', 'failed', 'canceled', 'timed_out', 'expired') \
-         ORDER BY updated_at LIMIT ?1",
-    )
-    .bind(BUILD_SCAN_BATCH_SIZE)
-    .fetch_all(pool)
-    .await?;
+    let rows = sqlx::query(DUE_BUILDS_SQL)
+        .bind(BUILD_SCAN_BATCH_SIZE)
+        .fetch_all(pool)
+        .await?;
 
     let mut deliveries = Vec::new();
     for row in rows {
@@ -3460,5 +3465,90 @@ mod tests {
                 None
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn the_build_scan_reads_only_builds_that_are_due() {
+        let pool = channel_pool(&[], &[7u8; 32]).await;
+        let plan: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN QUERY PLAN {DUE_BUILDS_SQL}"
+        )))
+        .bind(BUILD_SCAN_BATCH_SIZE)
+        .fetch_all(&pool)
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.get("detail"))
+        .collect();
+        assert_eq!(
+            plan,
+            ["SCAN builds USING INDEX idx_builds_notification_due"],
+            "a sort or another index reads every finished build"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_backlog_of_finished_builds_is_notified_oldest_first_in_batches() {
+        let key = vec![7u8; 32];
+        let pool = channel_pool(&[("hook", "http://127.0.0.1:1/hook".to_string())], &key).await;
+        let statuses = ["succeeded", "failed", "canceled", "timed_out", "expired"];
+        let backlog = BUILD_SCAN_BATCH_SIZE + 5;
+        // Later build numbers waited longer. Every fifth build has no
+        // finished_at and still counts as finished.
+        for number in 1..=backlog {
+            sqlx::query(
+                "INSERT INTO builds (id, project_id, pipeline_id, build_number, status, trigger_type, \
+                     config_snapshot, queued_at, finished_at, created_at, updated_at, notified_status) \
+                 VALUES ('due' || ?1, 'p1', 'pl1', ?1, ?2, 'manual', '{}', 0, ?3, 0, ?4, ?5)",
+            )
+            .bind(number)
+            .bind(statuses[number as usize % statuses.len()])
+            .bind((number % 5 != 0).then_some(1000 - number))
+            .bind(1000 - number)
+            .bind((number % 2 == 0).then_some("running"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        // Older than the whole backlog, but not due: in flight or already told.
+        for (id, number, status, notified) in [
+            ("queued", 901, "queued", None),
+            ("running", 902, "running", Some("queued")),
+            ("told", 903, "failed", Some("failed")),
+        ] {
+            sqlx::query(
+                "INSERT INTO builds (id, project_id, pipeline_id, build_number, status, trigger_type, \
+                     config_snapshot, queued_at, created_at, updated_at, notified_status) \
+                 VALUES (?1, 'p1', 'pl1', ?2, ?3, 'manual', '{}', 0, 0, 1, ?4)",
+            )
+            .bind(id)
+            .bind(number)
+            .bind(status)
+            .bind(notified)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        let mut told = Vec::new();
+        for expected in [BUILD_SCAN_BATCH_SIZE, 5, 0] {
+            let deliveries = notify_due_builds(&pool).await.unwrap();
+            assert_eq!(deliveries.len() as i64, expected);
+            for id in deliveries {
+                let build: String = sqlx::query_scalar(
+                    "SELECT build_id FROM notification_deliveries WHERE id = ?1",
+                )
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                told.push(build);
+            }
+        }
+        let oldest_first: Vec<String> = (1..=backlog)
+            .rev()
+            .map(|number| format!("due{number}"))
+            .collect();
+        assert_eq!(told, oldest_first);
     }
 }
