@@ -1732,7 +1732,11 @@ pub async fn build_router_with_recovery(
             shared_state.encryption_key.to_vec(),
         );
         personal::start_personal_mailer(pool.clone(), shared_state.encryption_key.to_vec());
-        web_push::start_web_push_notifier(pool.clone(), shared_state.encryption_key.to_vec());
+        web_push::start_web_push_notifier(
+            pool.clone(),
+            &sched,
+            shared_state.encryption_key.to_vec(),
+        );
         notification_dispatch::start_notification_dispatcher(
             pool,
             sched,
