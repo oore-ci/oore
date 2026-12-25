@@ -814,6 +814,9 @@ struct GitHubInstallation {
     id: i64,
     account: GitHubOwner,
     target_type: Option<String>,
+    /// Set while the account keeps the app but blocks its access.
+    #[serde(default)]
+    suspended_at: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1486,6 +1489,17 @@ pub(crate) async fn perform_sync(
             account_type: gh_inst.target_type.clone(),
             created_at: now,
         });
+
+        // GitHub refuses a suspended installation; its repositories stay as
+        // they were, and the others still sync.
+        if gh_inst.suspended_at.is_some() {
+            warn!(
+                integration_id = %integration_id,
+                installation_id = gh_inst.id,
+                "skipping a suspended GitHub installation"
+            );
+            continue;
+        }
 
         let token =
             installation_access_token(client, &app_id, &private_key, &gh_inst.id.to_string())

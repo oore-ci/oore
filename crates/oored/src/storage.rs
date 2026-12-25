@@ -792,9 +792,11 @@ impl StorageBackend {
         }
     }
 
+    /// Delete an object. Fails while storage is off, so callers keep the record
+    /// of a file that still exists.
     pub async fn delete_object(&self, key: &str) -> Result<(), anyhow::Error> {
         match self {
-            Self::Disabled => Ok(()),
+            Self::Disabled => anyhow::bail!("artifact storage is not configured"),
             Self::S3(client) => client.delete_object(key).await,
             Self::Local(client) => client.delete_file(key).await,
         }

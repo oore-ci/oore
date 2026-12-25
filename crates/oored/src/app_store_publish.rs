@@ -1750,6 +1750,13 @@ async fn due_links(pool: &SqlitePool) -> sqlx::Result<Vec<LinkRow>> {
     .await
 }
 
+async fn release_position(pool: &SqlitePool, release_id: &str) -> sqlx::Result<(String, f64)> {
+    sqlx::query_as("SELECT state, rollout_fraction FROM releases WHERE id = ?1")
+        .bind(release_id)
+        .fetch_one(pool)
+        .await
+}
+
 /// One monitor pass over every due `app_store` release.
 pub(crate) async fn poll_releases(state: &AppState, client: &reqwest::Client) {
     let links = match due_links(&state.db).await {
@@ -1805,6 +1812,17 @@ pub(crate) async fn poll_releases(state: &AppState, client: &reqwest::Client) {
                     current.asc_app_id = asc_ids.0.or(current.asc_app_id);
                     current.asc_build_id = asc_ids.1.or(current.asc_build_id);
                     current.asc_version_id = asc_ids.2.or(current.asc_version_id);
+                    // The step may have moved the release; the next one must
+                    // start from where it is now.
+                    match release_position(&state.db, &current.release_id).await {
+                        Ok(position) => {
+                            (current.release_state, current.rollout_fraction) = position;
+                        }
+                        Err(error) => {
+                            error!(%error, release_id = %current.release_id, "failed to reload an App Store release");
+                            break;
+                        }
+                    }
                 }
                 Err(error) => {
                     warn!(%error, release_id = %current.release_id, "App Store Connect poll failed");
@@ -2148,7 +2166,8 @@ pub(crate) async fn promotion_version_problem(
 
 /// Refuse to attach a build to a version another build is already attached
 /// to while Oore follows its review or phased release, so one promotion never
-/// replaces another build or submits the wrong one.
+/// replaces another build or submits the wrong one. A rejected or failed build
+/// gives the version up to its fix.
 async fn ensure_version_free(
     pool: &SqlitePool,
     version_id: &str,
@@ -2158,7 +2177,7 @@ async fn ensure_version_free(
         "SELECT l.version, l.build_number FROM app_store_release_links l
          JOIN releases r ON r.id = l.release_id
          WHERE l.asc_version_id = ?1 AND l.stage IN ('review', 'live')
-           AND r.state <> 'failed' AND COALESCE(r.build_id, '') <> ?2
+           AND r.state NOT IN ('failed', 'rejected') AND COALESCE(r.build_id, '') <> ?2
          LIMIT 1",
     )
     .bind(version_id)
@@ -3746,7 +3765,7 @@ mod tests {
             ctx.store.asc.changes()
         );
 
-        sqlx::query("UPDATE releases SET state = 'failed' WHERE id = ?1")
+        sqlx::query("UPDATE releases SET state = 'rejected' WHERE id = ?1")
             .bind(first.release_id.as_deref().unwrap())
             .execute(&ctx.pool)
             .await

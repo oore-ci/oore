@@ -27,6 +27,7 @@ undocumented_unsafe_blocks = "deny"
 unused_dependencies = "warn"
 
 [workspace.dependencies]
+plist = { version = "1.11", default-features = false, features = ["serde"] }
 anyhow = "1.0"
 async-stream = "0.3"
 axum = "0.8"

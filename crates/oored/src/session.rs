@@ -245,6 +245,19 @@ pub async fn scope_request<F: Future>(
     REQUEST_GRANT.scope(RequestGrant { grant, gate }, fut).await
 }
 
+/// `fut` with the current request's grant and gate, for a part of the request
+/// that runs in a task of its own. Task-locals do not follow `tokio::spawn`,
+/// and without them a token would lose its limits.
+pub fn keep_request_scope<F: Future>(fut: F) -> impl Future<Output = F::Output> {
+    let scope = REQUEST_GRANT.try_with(Clone::clone).ok();
+    async move {
+        match scope {
+            Some(scope) => REQUEST_GRANT.scope(scope, fut).await,
+            None => fut.await,
+        }
+    }
+}
+
 /// Whether the caller runs inside a request scope set by the auth layer.
 pub fn in_request_scope() -> bool {
     REQUEST_GRANT.try_with(|_| ()).is_ok()

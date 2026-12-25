@@ -1,5 +1,4 @@
 use crate::util::ApiFailure;
-use crate::util::log_internal_err;
 use crate::util::{bad_request, forbidden, internal_err, not_found, unauthorized};
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -23,7 +22,7 @@ use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::extractors::AuthUser;
+use crate::extractors::{AuthUser, authenticate_bearer};
 use crate::project_rbac::{
     ProjectPermission, require_project_permission, resolve_effective_project_role,
 };
@@ -872,7 +871,7 @@ pub async fn stream_build_logs(
     headers: axum::http::HeaderMap,
 ) -> Result<axum::response::Response, ApiFailure> {
     // Authenticate: ?token= accepts ONLY short-lived stream tokens (never session tokens).
-    // Authorization header accepts full session tokens for non-browser clients (curl, etc.).
+    // Authorization header accepts sessions and API tokens for non-browser clients (curl, etc.).
     // This prevents long-lived session tokens from appearing in URL query strings.
     let query_token = sse_query.token.as_deref();
     let header_token = crate::util::extract_bearer(&headers);
@@ -892,20 +891,14 @@ pub async fn stream_build_logs(
         }
         entry.authorization
     } else if let Some(ht) = header_token {
-        // Authorization header: accept full session token (non-browser clients)
-        let session = state
-            .sessions
-            .validate_session(ht)
-            .await
-            .map_err(log_internal_err(
-                "session_error",
-                "Session validation failed",
-            ))?
+        // Authorization header: a session or an API token (non-browser clients)
+        let session = authenticate_bearer(&state, ht)
+            .await?
             .ok_or_else(|| unauthorized("invalid_session", "Invalid or expired session token"))?;
         StreamAuthorization {
             user_id: session.user_id,
             credential_hash: hash_token(ht),
-            auth_source: AuthSource::Session,
+            auth_source: session.auth_source,
             expires_at: (now_unix() + STREAM_TOKEN_TTL_SECS).min(session.expires_at),
         }
     } else {

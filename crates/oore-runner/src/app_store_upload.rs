@@ -709,9 +709,17 @@ fn find_app_icon_sets(dir: &Path, depth: usize, found: &mut Vec<PathBuf>) {
         }
         let name = entry.file_name();
         let name = name.to_string_lossy();
+        // `macos` holds a Flutter app's Mac icon, which may be transparent.
         if matches!(
             name.as_ref(),
-            "Pods" | "build" | "DerivedData" | ".git" | ".dart_tool" | "node_modules" | ".symlinks"
+            "Pods"
+                | "build"
+                | "DerivedData"
+                | ".git"
+                | ".dart_tool"
+                | "node_modules"
+                | ".symlinks"
+                | "macos"
         ) {
             continue;
         }
@@ -785,6 +793,22 @@ mod tests {
             private_key_pem: "-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----\n"
                 .to_string(),
         }
+    }
+
+    #[test]
+    fn only_the_ios_icon_is_checked_for_transparency() {
+        let workspace = crate::test_support::TempDir::new("oore-icon-preflight-test");
+        let mut rgba = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        rgba.extend([0, 0, 0, 1, 0, 0, 0, 1, 8, 6]);
+        let icon = |platform: &str| {
+            let set = workspace.join(platform).join("AppIcon.appiconset");
+            fs::create_dir_all(&set).unwrap();
+            fs::write(set.join("icon.png"), &rgba).unwrap();
+        };
+        icon("macos/Runner/Assets.xcassets");
+        assert_eq!(preflight_findings(workspace.path()), Vec::<String>::new());
+        icon("ios/Runner/Assets.xcassets");
+        assert_eq!(preflight_findings(workspace.path()).len(), 1);
     }
 
     #[test]

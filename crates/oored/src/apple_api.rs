@@ -579,6 +579,37 @@ pub async fn create_distribution_certificate(
         .unwrap_or_else(|| bad_gateway("apple_api_error", "Apple certificate creation failed")))
 }
 
+/// Revoke a certificate, which frees its place in the team's limit.
+pub async fn revoke_certificate(
+    client: &reqwest::Client,
+    creds: &AppleApiCredentials,
+    certificate_id: &str,
+) -> Result<(), ApiFailure> {
+    let jwt = generate_app_store_connect_jwt(creds)?;
+    let resp = client
+        .delete(endpoint(&format!(
+            "/v1/certificates/{}",
+            urlencoding::encode(certificate_id)
+        )))
+        .bearer_auth(jwt)
+        .send()
+        .await
+        .map_err(log_bad_gateway(
+            "apple_api_error",
+            "Failed to revoke a certificate at Apple",
+        ))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(map_upstream_error(
+            "Apple certificate revocation",
+            status,
+            &body,
+        ));
+    }
+    Ok(())
+}
+
 /// App Store Connect `profileType` for the profiles a pipeline exports with.
 pub fn profile_type_for_export(export_method: IosExportMethod) -> &'static str {
     match export_method {

@@ -125,7 +125,11 @@ pub(crate) fn row_to_build(row: &sqlx::sqlite::SqliteRow) -> Build {
 }
 
 fn row_to_redacted_build(row: &sqlx::sqlite::SqliteRow) -> Build {
-    let mut build = row_to_build(row);
+    redact_env_values(row_to_build(row))
+}
+
+/// Hide the environment values set on the pipeline, for API answers.
+fn redact_env_values(mut build: Build) -> Build {
     if let Some(entries) = build
         .config_snapshot
         .pointer_mut("/ui_execution_config/env")
@@ -704,13 +708,14 @@ async fn resolve_repository_clone_url(
     Ok(trim_opt(repo_url))
 }
 
+/// A build as API answers show it, without environment values.
 async fn load_build_row(pool: &sqlx::SqlitePool, build_id: &str) -> Result<Build, ApiFailure> {
     let row = sqlx::query("SELECT * FROM builds WHERE id = ?1")
         .bind(build_id)
         .fetch_one(pool)
         .await
         .map_err(map_store_error("Failed to reload build"))?;
-    Ok(row_to_build(&row))
+    Ok(row_to_redacted_build(&row))
 }
 
 async fn fetch_build_project_id(
@@ -1866,6 +1871,10 @@ async fn query_build_actors(
     let mut conditions = vec!["builds.trigger_actor IS NOT NULL".to_string()];
     let mut binds = Vec::new();
     push_viewer_scope(viewer, &mut conditions, &mut binds);
+    // An API token limited to chosen apps lists only their people.
+    if let Some(limit) = crate::session::current_project_limit_sql("builds.project_id") {
+        conditions.push(limit);
+    }
     push_eq_filter(
         "builds.project_id",
         trim_opt(params.project_id.clone()).as_deref(),
@@ -2256,7 +2265,9 @@ pub async fn cancel_build(
 
     info!(build_id = %build_id, canceled_by = %auth.0.email, "build canceled");
 
-    Ok(Json(CancelBuildResponse { build }))
+    Ok(Json(CancelBuildResponse {
+        build: redact_env_values(build),
+    }))
 }
 
 const MAX_APPROVAL_REASON_LENGTH: usize = 1_000;
@@ -3258,9 +3269,9 @@ pub async fn create_scheduled_build(
         &pipeline.config_path,
         Some(&commit_sha),
     )
-    .await
+    .await?
     {
-        Ok(Some(crate::repository_workflows::PipelineFile::Parsed { config, .. })) => Some(config),
+        Some(crate::repository_workflows::PipelineFile::Parsed { config, .. }) => Some(config),
         _ => None,
     };
     let (config_snapshot, approval_required) = snapshot_for_unattended_build(
@@ -4213,6 +4224,25 @@ mod tests {
         );
         assert_eq!(
             query_build_actors(&pool, &all, Some("u2")).await.unwrap(),
+            ["lead@example.com", "octocat", "hubot"]
+        );
+        // A token limited to one app lists only that app's people.
+        let grant = crate::session::TokenGrant {
+            id: "t1".to_string(),
+            name: "one app".to_string(),
+            abilities: Vec::new(),
+            project_ids: vec!["p1".to_string()],
+            approval_abilities: Vec::new(),
+            abilities_chosen: true,
+            mcp_only: false,
+        };
+        assert_eq!(
+            crate::session::scope_request_grant(
+                Some(Arc::new(grant)),
+                query_build_actors(&pool, &all, None)
+            )
+            .await
+            .unwrap(),
             ["lead@example.com", "octocat", "hubot"]
         );
         let search = ListBuildActorsQuery {

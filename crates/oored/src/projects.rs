@@ -12,7 +12,7 @@ use oore_contract::{
 };
 use serde::Deserialize;
 use sqlx::{QueryBuilder, Row, Sqlite};
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::AppState;
@@ -314,6 +314,18 @@ fn project_order_clause(sort: Option<&str>, direction: Option<&str>) -> Result<S
 
 // ── Handlers ────────────────────────────────────────────────────
 
+/// A new project is on no token's app list, so a token with a list could not
+/// open what it creates.
+fn require_token_for_all_projects() -> Result<(), ApiFailure> {
+    if crate::session::current_project_limit().is_some() {
+        return Err(forbidden(
+            "token_limited_to_apps",
+            "This token is limited to chosen apps, so it cannot create one",
+        ));
+    }
+    Ok(())
+}
+
 /// `POST /v1/projects` — create a new project.
 pub async fn create_project(
     State(state): State<Arc<AppState>>,
@@ -324,6 +336,7 @@ pub async fn create_project(
     // the Direct runner account. Keep that trust decision with instance admins.
     auth.require_admin_or_above()?;
     check_permission(&state.enforcer, &auth.0.role, "projects", "write").await?;
+    require_token_for_all_projects()?;
 
     let name = req.name.trim();
     if name.is_empty() {
@@ -946,8 +959,10 @@ pub async fn delete_project(
 
     // Use a transaction so the active-build check, terminal-build cleanup,
     // and project delete are atomic (prevents race with concurrent build creation).
+    // IMMEDIATE takes the write lock up front, so a concurrent write cannot
+    // make the later upgrade fail with SQLITE_BUSY.
     let mut tx = pool
-        .begin()
+        .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(map_store_error("Failed to delete project"))?;
 
@@ -979,7 +994,7 @@ pub async fn delete_project(
         ));
     }
 
-    let artifact_rows = sqlx::query(
+    let artifact_paths: Vec<String> = sqlx::query_scalar(
         "SELECT DISTINCT a.file_path FROM artifacts a \
          JOIN builds b ON b.id = a.build_id WHERE b.project_id = ?1",
     )
@@ -988,26 +1003,14 @@ pub async fn delete_project(
     .await
     .map_err(map_store_error("Failed to delete project"))?;
 
-    {
-        let storage = state.storage.read().await.clone();
-        if !artifact_rows.is_empty() && matches!(&storage, crate::storage::StorageBackend::Disabled)
-        {
-            return Err(internal_err(
-                "storage_error",
-                "Artifact storage must be available to delete this project",
-            ));
-        }
-        for artifact in artifact_rows {
-            let file_path: String = artifact.get("file_path");
-            storage.delete_object(&file_path).await.map_err(|e| {
-                error!(error = %e, file_path = %file_path, "failed to delete project artifact");
-                internal_err("storage_error", "Failed to delete project artifacts")
-            })?;
-        }
+    let storage = state.storage.read().await.clone();
+    if !artifact_paths.is_empty() && matches!(&storage, crate::storage::StorageBackend::Disabled) {
+        return Err(internal_err(
+            "storage_error",
+            "Artifact storage must be available to delete this project",
+        ));
     }
 
-    // Feedback rows go with their builds; their screenshots are removed after
-    // the commit, best effort, since a stray screenshot is harmless.
     let screenshot_keys = crate::build_feedback::screenshot_keys_for_project(&mut *tx, &project_id)
         .await
         .map_err(map_store_error("Failed to delete project"))?;
@@ -1032,13 +1035,21 @@ pub async fn delete_project(
         .await
         .map_err(map_store_error("Failed to delete project"))?;
 
-    if !screenshot_keys.is_empty() {
-        let storage = state.storage.read().await.clone();
-        crate::build_feedback::delete_screenshots(&storage, &screenshot_keys).await;
+    // Files go after the commit, so a failed delete never leaves an app that
+    // lost its files.
+    crate::build_feedback::delete_screenshots(&storage, &screenshot_keys).await;
+    let mut artifacts_left = 0;
+    for file_path in &artifact_paths {
+        if let Err(error) = storage.delete_object(file_path).await {
+            warn!(%project_id, %file_path, %error, "failed to delete a deleted project's artifact");
+            artifacts_left += 1;
+        }
     }
 
     let details = serde_json::json!({
         "deleted_by": auth.0.email,
+        "artifacts_deleted": artifact_paths.len() - artifacts_left,
+        "artifacts_left": artifacts_left,
     })
     .to_string();
     crate::store::audit_event(
