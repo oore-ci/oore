@@ -3557,6 +3557,7 @@ pub async fn run_runner_forever(
                     if cache_maintenance_due(
                         caches_need_maintenance,
                         queue_empty,
+                        metrics::disk_is_low(caches.root()),
                         caches_maintained_at.elapsed(),
                     ) {
                         caches_need_maintenance = false;
@@ -3745,8 +3746,14 @@ async fn record_cache_use(
 
 /// Whether to pass over the caches before the next claim. The pass reads every
 /// cached file, so after a build the runner first asks whether another one waits.
-fn cache_maintenance_due(needed: bool, queue_empty: bool, since_last: Duration) -> bool {
-    needed && (queue_empty || since_last >= CACHE_MAINTENANCE_MAX_DELAY)
+/// It does not put the pass off while the disk is nearly full.
+fn cache_maintenance_due(
+    needed: bool,
+    queue_empty: bool,
+    disk_low: bool,
+    since_last: Duration,
+) -> bool {
+    needed && (queue_empty || disk_low || since_last >= CACHE_MAINTENANCE_MAX_DELAY)
         || since_last >= CACHE_MAINTENANCE_INTERVAL
 }
 
@@ -4048,6 +4055,7 @@ fn may_hold_secret(name: &str) -> bool {
             "secret",
             "service-account",
             "service_account",
+            "serviceaccount",
         ]
         .iter()
         .any(|word| stem.contains(word))
@@ -10980,18 +10988,20 @@ mod workspace_cleanup_tests {
     #[test]
     fn the_caches_are_measured_once_no_build_waits() {
         let soon = Duration::from_secs(60);
-        for (needed, queue_empty, since_last, due) in [
-            (true, false, soon, false),
-            (true, true, soon, true),
+        for (needed, queue_empty, disk_low, since_last, due) in [
+            (true, false, false, soon, false),
+            (true, true, false, soon, true),
+            (true, false, true, soon, true),
+            (false, false, true, soon, false),
             // Builds that follow each other cannot put it off for good.
-            (true, false, CACHE_MAINTENANCE_MAX_DELAY, true),
-            (false, true, CACHE_MAINTENANCE_MAX_DELAY, false),
-            (false, false, CACHE_MAINTENANCE_INTERVAL, true),
+            (true, false, false, CACHE_MAINTENANCE_MAX_DELAY, true),
+            (false, true, false, CACHE_MAINTENANCE_MAX_DELAY, false),
+            (false, false, false, CACHE_MAINTENANCE_INTERVAL, true),
         ] {
             assert_eq!(
-                cache_maintenance_due(needed, queue_empty, since_last),
+                cache_maintenance_due(needed, queue_empty, disk_low, since_last),
                 due,
-                "{needed} {queue_empty} {since_last:?}"
+                "{needed} {queue_empty} {disk_low} {since_last:?}"
             );
         }
     }
