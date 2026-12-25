@@ -160,7 +160,9 @@ jobs:
   rust:
     name: Rust
     needs: changes
-    if: needs.changes.result == 'success' && needs.changes.outputs.rust == 'true'
+    # A push to alpha is the merge of a pull request that ran this on the same
+    # tree, and the release that it starts needs both Macs at this moment.
+    if: needs.changes.result == 'success' && needs.changes.outputs.rust == 'true' && !(github.event_name == 'push' && github.ref == 'refs/heads/alpha')
     runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'macos-latest' || vars.RUNNER_MACOS || 'oore-mac' }}
     timeout-minutes: 60
     steps:
