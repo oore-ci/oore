@@ -89,6 +89,8 @@ pub const EXPOSURE: &[(&str, Exposure)] = &[
     ("list_pipeline_secrets", AdminRead),
     ("list_project_secrets", AdminRead),
     ("list_instance_secrets", AdminRead),
+    ("list_instance_credentials", AdminRead),
+    ("list_project_credentials", AdminRead),
     ("get_ai_settings", AdminRead),
     ("get_artifact_storage_settings", AdminRead),
     ("get_external_access_network_settings", AdminRead),

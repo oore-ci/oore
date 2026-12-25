@@ -494,7 +494,7 @@ impl PlanPublish {
                             ..GooglePlayPublishConfig::from_file_defaults()
                         })),
                         None => Err(format!(
-                            "{} names no Google Play service account. Add `service_account` with the name of the secret that holds the key, such as PLAY_SERVICE_ACCOUNT",
+                            "{} names no Google Play service account and the app has none connected. Connect Google Play on the app's Stores tab, or add `service_account` with the name of the secret that holds the key",
                             play.source
                         )),
                     },
@@ -1241,8 +1241,8 @@ pub struct PlayPublishSpec {
     /// Left out, the pipeline's Google Play settings decide.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft: Option<bool>,
-    /// Name of the secret holding the service account JSON key. Set, the
-    /// upload needs no pipeline Google Play settings.
+    /// Name of the secret holding the service account JSON key. Left out, the
+    /// app's Google Play connection decides.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_account: Option<String>,
     /// What a failed pre-flight check does: auto, block, warn or off.
@@ -4957,7 +4957,10 @@ mod tests {
             play.starts_with("targets.android.publish.play names no Google Play service account"),
             "{play}"
         );
-        assert!(play.contains("such as PLAY_SERVICE_ACCOUNT"), "{play}");
+        assert!(
+            play.contains("Connect Google Play on the app's Stores tab"),
+            "{play}"
+        );
         let app_store = effective.app_store.unwrap_err();
         assert!(
             app_store.contains("Connect App Store Connect in the app's Stores")

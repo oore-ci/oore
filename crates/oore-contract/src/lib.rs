@@ -5464,6 +5464,88 @@ pub struct ListSecretsResponse {
     pub secrets: Vec<SecretSummary>,
 }
 
+/// What a stored credential is.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum CredentialKind {
+    /// A secret that pipeline files and commands read by name.
+    Secret,
+    /// A secret whose value is a Google service account JSON key.
+    GoogleServiceAccount,
+    AppStoreConnectKey,
+    AndroidKeystore,
+    IosDistribution,
+}
+
+/// What a stored credential is used for.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum CredentialPurpose {
+    GooglePlay,
+    Firebase,
+    AppStore,
+    Signing,
+}
+
+/// One use of a stored credential: an app's connection, or a pipeline.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct CredentialUse {
+    pub purpose: CredentialPurpose,
+    pub project_id: String,
+    pub project_name: String,
+    /// The pipeline, when its own settings pick the credential.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pipeline_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pipeline_name: Option<String>,
+}
+
+/// A stored credential. Its value is never returned.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct Credential {
+    pub id: String,
+    pub kind: CredentialKind,
+    /// `instance` belongs to the organization and every app can use it.
+    pub scope: SecretScope,
+    /// Unique among the secrets, keys or signing identities of its scope.
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pipeline_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pipeline_name: Option<String>,
+    /// What tells it apart: the service account's email, the App Store
+    /// Connect key ID, the key alias or the Apple team.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// The issuer ID of an App Store Connect key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer_id: Option<String>,
+    /// When the certificate or the first of its profiles expires.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+    /// The app has a secret of the same name, which wins over this one.
+    #[serde(default)]
+    pub overridden: bool,
+    /// Connections and pipeline settings that use it. Pipeline files and
+    /// commands that name it are not listed.
+    #[serde(default)]
+    pub used_by: Vec<CredentialUse>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct ListCredentialsResponse {
+    pub credentials: Vec<Credential>,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(deny_unknown_fields)]
@@ -6382,6 +6464,9 @@ pub struct AppStoreConnectKeySummary {
     pub name: String,
     pub key_id: String,
     pub issuer_id: String,
+    /// The app the key belongs to. Absent for a key every app can use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
     /// Pipelines whose iOS signing uses this key.
     pub pipeline_count: i64,
     pub created_at: i64,
@@ -6409,9 +6494,12 @@ pub struct CreateAppStoreConnectKeyRequest {
     pub issuer_id: String,
     /// Base64 of the `.p8` file downloaded from App Store Connect.
     pub private_key_base64: String,
+    /// The app that owns the key. Without it, every app can use the key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
 }
 
-impl_redacted_debug!(CreateAppStoreConnectKeyRequest { name, key_id, issuer_id, redacted private_key_base64 });
+impl_redacted_debug!(CreateAppStoreConnectKeyRequest { name, key_id, issuer_id, project_id, redacted private_key_base64 });
 
 /// Rename a shared key or replace it. Omitted fields keep their stored value;
 /// a new `key_id` requires a new private key.
