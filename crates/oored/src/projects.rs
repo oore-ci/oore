@@ -969,21 +969,10 @@ pub async fn delete_project(
         .await
         .map_err(map_store_error("Failed to delete project"))?;
 
-    // Files go after the commit, so a failed delete never leaves an app that
-    // lost its files.
-    crate::build_feedback::delete_screenshots(&storage, &screenshot_keys).await;
-    let mut artifacts_left = 0;
-    for file_path in &artifact_paths {
-        if let Err(error) = storage.delete_object(file_path).await {
-            warn!(%project_id, %file_path, %error, "failed to delete a deleted project's artifact");
-            artifacts_left += 1;
-        }
-    }
-
+    // Before the files, which can take long enough for the daemon to stop.
     let details = serde_json::json!({
         "deleted_by": auth.0.email,
-        "artifacts_deleted": artifact_paths.len() - artifacts_left,
-        "artifacts_left": artifacts_left,
+        "artifacts": artifact_paths.len(),
     })
     .to_string();
     crate::store::audit_event(
@@ -996,7 +985,70 @@ pub async fn delete_project(
     )
     .await;
 
-    info!(project_id = %project_id, "project deleted");
+    // Files go after the commit, so a failed delete never leaves an app that
+    // lost its files.
+    let _ = delete_project_files(storage, project_id, artifact_paths, screenshot_keys).await;
 
     Ok(Json(OkResponse { ok: true }))
+}
+
+/// Deletes a deleted project's files in a task of its own: nothing points at
+/// them any more, so a client that disconnects must not stop it halfway.
+fn delete_project_files(
+    storage: crate::storage::StorageBackend,
+    project_id: String,
+    artifact_paths: Vec<String>,
+    screenshot_keys: Vec<String>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        crate::build_feedback::delete_screenshots(&storage, &screenshot_keys).await;
+        let mut artifacts_left = 0;
+        for file_path in &artifact_paths {
+            if let Err(error) = storage.delete_object(file_path).await {
+                warn!(%project_id, %file_path, %error, "failed to delete a deleted project's artifact");
+                artifacts_left += 1;
+            }
+        }
+        info!(
+            %project_id,
+            artifacts_deleted = artifact_paths.len() - artifacts_left,
+            artifacts_left,
+            "project deleted"
+        );
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::{LocalStorageClient, StorageBackend};
+
+    #[tokio::test]
+    async fn a_deleted_projects_files_go_even_if_nobody_waits() {
+        let directory = tempfile::tempdir().unwrap();
+        let client = LocalStorageClient::new(directory.path().to_path_buf(), None).unwrap();
+        let keys: Vec<String> = (0..20)
+            .map(|index| format!("artifacts/b1/{index}.apk"))
+            .collect();
+        for key in &keys {
+            client.put_file(key, b"x").await.unwrap();
+        }
+        let file = |key: &String| directory.path().join(key);
+        assert!(keys.iter().all(|key| file(key).exists()));
+
+        // The request that would wait for it is gone.
+        drop(delete_project_files(
+            StorageBackend::Local(Arc::new(client)),
+            "p1".to_string(),
+            keys.clone(),
+            Vec::new(),
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while keys.iter().any(|key| file(key).exists()) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("every file is deleted");
+    }
 }

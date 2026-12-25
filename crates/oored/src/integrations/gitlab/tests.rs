@@ -41,6 +41,19 @@ async fn source() -> (SqlitePool, Arc<GitLab>) {
             if !signed_in(request.headers()) {
                 return StatusCode::UNAUTHORIZED.into_response();
             }
+            if path == "/api/v4/user" {
+                let user = serde_json::json!({ "id": 7, "username": "new-name" });
+                return Json(user).into_response();
+            }
+            if path == "/api/v4/users" {
+                let users = match request.uri().query() {
+                    Some("username=someone-else") => {
+                        serde_json::json!([{ "id": 9, "username": "someone-else" }])
+                    }
+                    _ => serde_json::json!([]),
+                };
+                return Json(users).into_response();
+            }
             if path.contains("/repository/files/") {
                 let status = answers.file_status.load(Ordering::SeqCst);
                 return StatusCode::from_u16(status).unwrap().into_response();
@@ -209,4 +222,67 @@ async fn an_expiry_warning_stays_until_the_token_is_checked_again() {
         .await
         .unwrap();
     assert_eq!(open().await, 0);
+}
+
+/// Reconnects `src` as GitLab user `new-name` with these accounts saved,
+/// oldest first; returns the outcome and the accounts saved after it.
+async fn reconnect(saved: &[(&str, &str)]) -> (Result<(), String>, Vec<(String, String)>) {
+    let (pool, _gitlab) = source().await;
+    for (at, (id, name)) in saved.iter().enumerate() {
+        // `ins` holds the linked repository, so it is always the first.
+        sqlx::query(
+            "INSERT INTO integration_installations (id, integration_id, external_id, account_name, \
+               created_at, updated_at) VALUES (?1, 'src', ?2, ?2, ?3, ?3) \
+             ON CONFLICT(id) DO UPDATE SET external_id = ?2, account_name = ?2, \
+               created_at = ?3, updated_at = ?3",
+        )
+        .bind(id)
+        .bind(name)
+        .bind(at as i64)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let result = exchange_gitlab_code(&pool, &KEY, "code", "src", "https://ci.example.com").await;
+    let accounts = sqlx::query_as(
+        "SELECT id, account_name FROM integration_installations \
+         WHERE account_name = external_id ORDER BY created_at",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    (result, accounts)
+}
+
+fn accounts(saved: &[(&str, &str)]) -> Vec<(String, String)> {
+    saved
+        .iter()
+        .map(|(id, name)| (id.to_string(), name.to_string()))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_source_reconnects_after_its_gitlab_user_was_renamed() {
+    let (result, saved) = reconnect(&[("ins", "old-name")]).await;
+    result.unwrap();
+    assert_eq!(saved, accounts(&[("ins", "new-name")]));
+
+    // Another account still has the saved name.
+    let (result, saved) = reconnect(&[("ins", "someone-else")]).await;
+    assert!(result.unwrap_err().contains("connected as 'someone-else'"));
+    assert_eq!(saved, accounts(&[("ins", "someone-else")]));
+}
+
+#[tokio::test]
+async fn a_source_with_two_saved_accounts_reconnects() {
+    let (result, saved) = reconnect(&[("ins", UNKNOWN_OAUTH_ACCOUNT)]).await;
+    result.unwrap();
+    assert_eq!(saved, accounts(&[("ins", "new-name")]));
+
+    for older in [UNKNOWN_OAUTH_ACCOUNT, "someone-else"] {
+        let both = [("ins", older), ("ins2", "new-name")];
+        let (result, saved) = reconnect(&both).await;
+        result.unwrap();
+        assert_eq!(saved, accounts(&both));
+    }
 }
