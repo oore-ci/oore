@@ -321,13 +321,15 @@ jobs:
           cache-workspace-crates: true
           key: darwin
 
-      # Alpha and beta builds start from what the last release compiled, so
-      # Cargo builds only what changed. Stable always builds from nothing.
-      - name: Start from the last release's build
+      # Alpha and beta builds start from what this runner's last release
+      # compiled, so Cargo builds only what changed. Cargo tells that from file
+      # times, which differ between checkouts: a directory shared by two runners
+      # could ship an old binary. Stable always builds from nothing.
+      - name: Start from this runner's last release build
         if: runner.environment == 'self-hosted' && contains(inputs.tag, '-')
         run: |
           set -euo pipefail
-          target_dir="$HOME/.cache/oore-ci/release-target/darwin"
+          target_dir="$HOME/.cache/oore-ci/release-target/$RUNNER_NAME"
           mkdir -p "$target_dir"
           # Start over when old builds have piled up.
           if (( $(du -sk "$target_dir" | cut -f1) > 10 * 1024 * 1024 )); then
