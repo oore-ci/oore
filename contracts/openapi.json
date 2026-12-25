@@ -24665,6 +24665,13 @@
           "id": {
             "type": "string"
           },
+          "issuer_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The issuer ID of an App Store Connect key."
+          },
           "kind": {
             "$ref": "#/components/schemas/CredentialKind"
           },
