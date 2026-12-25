@@ -1737,6 +1737,19 @@ pub async fn rotate_repository_webhook_secret(
     }))
 }
 
+/// A Git request that may take `time_limit` as long as GitLab keeps sending.
+fn git_transfer(
+    method: Method,
+    url: url::Url,
+    time_limit: std::time::Duration,
+) -> Result<reqwest::RequestBuilder, ApiFailure> {
+    let client = super::scm_transfer_client().map_err(log_internal_err(
+        "http_client_error",
+        "Failed to create GitLab client",
+    ))?;
+    Ok(client.request(method, url).timeout(time_limit))
+}
+
 /// Stream Git smart-HTTP through the daemon so runner jobs can clone private
 /// repositories without SCM credentials entering build snapshots or logs.
 pub async fn proxy_git_checkout(
@@ -1763,7 +1776,8 @@ pub async fn proxy_git_checkout(
 
     let pool = &state.db;
     let row = sqlx::query(
-        "SELECT i.id AS integration_id, i.host_url, i.auth_mode, r.full_name \
+        "SELECT i.id AS integration_id, i.host_url, i.auth_mode, r.full_name, \
+                COALESCE(json_extract(b.config_snapshot, '$.timeout_secs'), ?3) AS timeout_secs \
          FROM builds b \
          JOIN integration_repositories r \
            ON r.id = json_extract(b.config_snapshot, '$.repository_id') \
@@ -1776,6 +1790,7 @@ pub async fn proxy_git_checkout(
     )
     .bind(&job_id)
     .bind(&runner_id)
+    .bind(crate::background::DEFAULT_BUILD_TIMEOUT_SECS)
     .fetch_optional(pool)
     .await
     .map_err(map_store_error("Failed to resolve checkout"))?
@@ -1785,6 +1800,9 @@ pub async fn proxy_git_checkout(
     let integration_id: String = row.get("integration_id");
     let auth_mode: String = row.get("auth_mode");
     let full_name: String = row.get("full_name");
+    // A checkout never outlasts its build.
+    let time_limit =
+        std::time::Duration::from_secs(row.get::<i64, _>("timeout_secs").max(1) as u64);
 
     if !git_checkout_request_allowed(
         &method,
@@ -1809,8 +1827,7 @@ pub async fn proxy_git_checkout(
     upstream.set_query(query.as_deref());
 
     let basic = base64::engine::general_purpose::STANDARD.encode(format!("oauth2:{token}"));
-    let mut request = gitlab_http_client()?
-        .request(method, upstream)
+    let mut request = git_transfer(method, upstream, time_limit)?
         .header("Authorization", format!("Basic {basic}"))
         .header("User-Agent", "oore-ci");
     if headers.get("content-type").is_some() {
