@@ -2442,10 +2442,6 @@ pub async fn build_router_with_recovery(
             "/v1/pipelines/{pipeline_id}/publish/readiness",
             get(store_readiness::get_pipeline_publish_readiness),
         )
-        .route(
-            "/v1/pipelines/{pipeline_id}/publish/google-play/test-credentials",
-            post(pipeline_publish::test_pipeline_google_play_credentials),
-        )
         // Shared App Store Connect API keys (private keys are never returned)
         .route(
             "/v1/projects/{project_id}/stores",
