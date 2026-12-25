@@ -328,3 +328,54 @@ async fn waiting_builds_change_the_queue_but_not_the_history() {
         .unwrap();
     assert_eq!(listed, 0);
 }
+
+#[tokio::test]
+async fn kept_history_holds_through_rollbacks_and_clock_jumps() {
+    let pool = pool().await;
+    let kept = BuildHistory::default();
+    let mut dice = Dice(11);
+    let mut now = START;
+    for number in 0..120 {
+        let app = dice.below(APPS);
+        let ended = now - dice.below(200 * DAY as u64) as i64;
+        let times = (ended - 900, Some(ended - 600), Some(ended));
+        add_build(&pool, number, app, "pr", "failed", times).await;
+        let mut undone = pool.begin().await.unwrap();
+        for sql in [
+            "UPDATE builds SET status = 'expired', expired_from = 'succeeded'",
+            "DELETE FROM builds WHERE build_number % 2 = 0",
+        ] {
+            sqlx::query(sql).execute(&mut *undone).await.unwrap();
+        }
+        undone.rollback().await.unwrap();
+        match dice.below(8) {
+            0 => now += 400 * DAY,
+            1 => now -= 400 * DAY,
+            2 => now += DAY,
+            3 => now -= DAY,
+            4 => run(&pool, "VACUUM".into()).await,
+            _ => {}
+        }
+        assert_same_as_afresh(&pool, &kept, (90, 0), now, "a rollback").await;
+    }
+}
+
+/// `sqlite3 oore.db ".restore ..."` works while the daemon runs.
+#[tokio::test]
+async fn kept_history_notices_a_backup_restored_underneath_it() {
+    let pool = pool().await;
+    let kept = BuildHistory::default();
+    let times = (START - 90, Some(START - 60), Some(START - 30));
+    add_build(&pool, 1, 1, "pr", "failed", times).await;
+    let backup = pool.acquire().await.unwrap().serialize(None).await.unwrap();
+    add_build(&pool, 2, 2, "pr", "failed", times).await;
+    assert_same_as_afresh(&pool, &kept, (90, 0), START, "the lost build").await;
+
+    let mut connection = pool.acquire().await.unwrap();
+    connection.deserialize(None, backup, false).await.unwrap();
+    drop(connection);
+    // Takes the place in the list that the lost build had.
+    add_build(&pool, 3, 3, "pr", "succeeded", times).await;
+
+    assert_same_as_afresh(&pool, &kept, (90, 0), START, "the restore").await;
+}
