@@ -50,6 +50,27 @@ fn type_matches(name: &str, value: &Value) -> bool {
     }
 }
 
+/// The patterns the schema uses. A new or changed one fails here until it
+/// has its rule.
+fn pattern_matches(pattern: &str, text: &str) -> bool {
+    match pattern {
+        "^[A-Za-z0-9_-]+$" => {
+            !text.is_empty()
+                && text
+                    .chars()
+                    .all(|character| character.is_ascii_alphanumeric() || "_-".contains(character))
+        }
+        "^[a-z][a-z0-9-]{0,31}$" => {
+            text.starts_with(|first: char| first.is_ascii_lowercase())
+                && text.len() <= 32
+                && text.chars().all(|character| {
+                    character.is_ascii_lowercase() || character.is_ascii_digit() || character == '-'
+                })
+        }
+        other => panic!("schema uses unsupported pattern {other}"),
+    }
+}
+
 fn validate(root: &Value, schema: &Value, value: &Value, at: &str, errors: &mut Vec<String>) {
     let schema = resolve(root, schema);
     if let Some(kind) = schema.get("type").and_then(Value::as_str)
@@ -80,6 +101,12 @@ fn validate(root: &Value, schema: &Value, value: &Value, at: &str, errors: &mut 
         if matching != 1 {
             errors.push(format!("{at}: matches {matching} of oneOf"));
         }
+    }
+    if let Some(pattern) = schema.get("pattern").and_then(Value::as_str)
+        && let Some(text) = value.as_str()
+        && !pattern_matches(pattern, text)
+    {
+        errors.push(format!("{at}: {text} does not match {pattern}"));
     }
     if let Some(limit) = schema.get("maxLength").and_then(Value::as_u64)
         && let Some(text) = value.as_str()

@@ -310,7 +310,7 @@ esac
         executable(
             &sdk.join("emulator/emulator"),
             &format!(
-                "#!/bin/sh\necho \"emulator $*\" >> '{log}'\necho \"$2\" > '{avd}'\nexec sleep 30\n",
+                "#!/bin/sh\necho \"emulator $*\" >> '{log}'\necho \"$2\" > '{avd}'\necho $$ > '{avd}.pid'\nexec sleep 30\n",
                 log = log.display(),
                 avd = avd_file.display()
             ),
@@ -324,7 +324,7 @@ case "$*" in
   *"getprop sys.boot_completed") [ -s '{avd}' ] && echo 1 ;;
   *"getprop init.svc.bootanim") echo stopped ;;
   *"emu avd name") cat '{avd}'; echo OK ;;
-  *"emu kill") pkill -f "sleep 30" ;;
+  *"emu kill") kill "$(cat '{avd}.pid')" ;;
 esac
 "#,
                 log = log.display(),

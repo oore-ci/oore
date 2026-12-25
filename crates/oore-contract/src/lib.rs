@@ -7209,42 +7209,9 @@ pub struct AppStorePublishConfig {
 /// Whether `value` is an RFC 3339 date-time such as `2026-12-01T09:00:00Z`
 /// or `2026-12-01T09:00:00+05:30`, the form App Store Connect takes.
 pub fn is_rfc3339_date_time(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    let digits = |range: std::ops::Range<usize>| {
-        bytes
-            .get(range)
-            .is_some_and(|part| part.iter().all(u8::is_ascii_digit))
-    };
-    if bytes.len() < 20
-        || !digits(0..4)
-        || bytes[4] != b'-'
-        || !digits(5..7)
-        || bytes[7] != b'-'
-        || !digits(8..10)
-        || !matches!(bytes[10], b'T' | b't')
-        || !digits(11..13)
-        || bytes[13] != b':'
-        || !digits(14..16)
-        || bytes[16] != b':'
-        || !digits(17..19)
-    {
-        return false;
-    }
-    let mut rest = &value[19..];
-    if let Some(fraction) = rest.strip_prefix('.') {
-        let end = fraction
-            .find(|character: char| !character.is_ascii_digit())
-            .unwrap_or(fraction.len());
-        if end == 0 {
-            return false;
-        }
-        rest = &fraction[end..];
-    }
-    match rest.as_bytes() {
-        [b'Z' | b'z'] => true,
-        [b'+' | b'-', h1, h2, b':', m1, m2] => [h1, h2, m1, m2].iter().all(|b| b.is_ascii_digit()),
-        _ => false,
-    }
+    // chrono also takes a space between the date and the time.
+    matches!(value.as_bytes().get(10), Some(b'T' | b't'))
+        && chrono::DateTime::parse_from_rfc3339(value).is_ok()
 }
 
 /// When Apple releases a version App Review approved.

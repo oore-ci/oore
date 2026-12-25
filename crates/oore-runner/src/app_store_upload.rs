@@ -242,16 +242,41 @@ fn hide_environment_values(output: &str) -> String {
     let Some(start) = output.find("ENV: {") else {
         return output.to_string();
     };
-    let body_start = start + "ENV: {".len();
-    let Some(length) = output[body_start..].find('}') else {
+    let mut body = std::borrow::Cow::Borrowed(&output[start + "ENV: {".len()..]);
+    if body.starts_with("\\\"") {
+        // Quoted once more, inside JSON.
+        body = body
+            .replace("\\\\", "\0")
+            .replace("\\\"", "\"")
+            .replace('\0', "\\")
+            .into();
+    }
+    // Values may hold any character, so read the quoted strings one by one.
+    let mut names: Vec<&str> = Vec::new();
+    let mut end = None;
+    let mut quoted_from = None;
+    let mut escaped = false;
+    for (index, character) in body.char_indices() {
+        match (quoted_from, character) {
+            _ if escaped => escaped = false,
+            (Some(_), '\\') => escaped = true,
+            (Some(from), '"') => {
+                if body[index + 1..].trim_start().starts_with("=>") {
+                    names.push(&body[from..index]);
+                }
+                quoted_from = None;
+            }
+            (None, '"') => quoted_from = Some(index + 1),
+            (None, '}') => {
+                end = Some(index + 1);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let Some(end) = end else {
         return output[..start].to_string();
     };
-    let names: Vec<&str> = output[body_start..body_start + length]
-        .split("=>")
-        .filter_map(|part| part.rsplit(['{', ',']).next())
-        .map(|name| name.trim().trim_matches('"'))
-        .filter(|name| !name.is_empty() && !name.contains(' '))
-        .collect();
     let hidden: Vec<String> = names
         .iter()
         .map(|name| format!("\"{name}\"=>\"...\""))
@@ -260,7 +285,7 @@ fn hide_environment_values(output: &str) -> String {
         "{}ENV: {{{}}}{}",
         &output[..start],
         hidden.join(", "),
-        &output[body_start + length + 1..]
+        &body[end..]
     )
 }
 
@@ -298,6 +323,7 @@ impl Drop for ProcessGroupGuard {
 
 /// Runs altool in its own process group and waits at most `limit`.
 async fn run_altool(
+    action: AltoolAction,
     program: &Path,
     args: Vec<String>,
     key_dir: &Path,
@@ -319,10 +345,17 @@ async fn run_altool(
             group.0 = None;
             output.map_err(|error| anyhow::anyhow!("failed to run xcrun altool: {error}"))
         }
-        Err(_) => anyhow::bail!(
-            "App Store Connect upload timed out after {} minutes. It may still have reached Apple, so check App Store Connect before retrying.",
-            limit.as_secs() / 60
-        ),
+        Err(_) => {
+            let minutes = limit.as_secs() / 60;
+            match action {
+                AltoolAction::Upload => anyhow::bail!(
+                    "App Store Connect upload timed out after {minutes} minutes. It may still have reached Apple, so check App Store Connect before retrying."
+                ),
+                AltoolAction::Validate => {
+                    anyhow::bail!("App Store Connect validation timed out after {minutes} minutes")
+                }
+            }
+        }
     }
 }
 
@@ -422,7 +455,7 @@ async fn run_altool_with_retry(
             AltoolAction::Upload => altool_upload_args(ipa, credentials),
             AltoolAction::Validate => altool_validate_args(ipa, credentials),
         };
-        let output = run_altool(program, args, key_dir, limit).await?;
+        let output = run_altool(action, program, args, key_dir, limit).await?;
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
         let result = altool_result(&stdout);
@@ -1035,6 +1068,13 @@ mod tests {
         assert!(!hidden.contains("secret1"), "{hidden}");
         assert!(hidden.contains(r#""OORE_TOKEN"=>"...""#), "{hidden}");
         assert!(hidden.ends_with(" done"), "{hidden}");
+
+        let odd = r#"ENV: {"A"=>"x} s1, s2=>s3 \" s4", "B"=>"s5"} done"#;
+        let in_json = serde_json::to_string(odd).unwrap();
+        for output in [odd, in_json.trim_matches('"')] {
+            let hidden = hide_environment_values(output);
+            assert_eq!(hidden, r#"ENV: {"A"=>"...", "B"=>"..."} done"#);
+        }
     }
 
     fn fake_xcrun(dir: &Path, script: &str) -> PathBuf {

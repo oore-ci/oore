@@ -2287,6 +2287,7 @@ fn write_export_options_plist(
 fn install_ios_signing_bundle(
     signing_workspace: &Path,
     bundle: &RunnerIosSigningBundle,
+    lock: IosSigningLock,
 ) -> anyhow::Result<(IosSigningMaterialization, IosSigningCleanup)> {
     require_ios_signing_user_session()?;
     anyhow::ensure!(
@@ -2361,7 +2362,6 @@ fn install_ios_signing_bundle(
     let keychain_password = random_password_hex();
     let keychain_path = signing_dir.join("oore-ci-build.keychain-db");
     let kc = keychain_path.display().to_string();
-    let lock = IosSigningLock::acquire()?;
     let mut journal = IosCleanupJournal {
         keychain_path: keychain_path.clone(),
         original_default_keychain: None,
@@ -3079,16 +3079,12 @@ fn validate_ios_cleanup_journal(
         }),
         "iOS cleanup journal contains an invalid provisioning profile path"
     );
-    match &journal.original_default_keychain {
-        Some(default_keychain) => anyhow::ensure!(
-            journal.original_keychains.contains(default_keychain),
-            "iOS cleanup journal has no original default keychain"
-        ),
-        None => anyhow::ensure!(
-            journal.original_keychains.is_empty() && journal.installed_profiles.is_empty(),
-            "iOS cleanup journal mixes legacy global state with headless signing state"
-        ),
-    }
+    // The default keychain need not be in the search list.
+    anyhow::ensure!(
+        journal.original_default_keychain.is_some()
+            || (journal.original_keychains.is_empty() && journal.installed_profiles.is_empty()),
+        "iOS cleanup journal mixes legacy global state with headless signing state"
+    );
     Ok(())
 }
 
@@ -3098,6 +3094,11 @@ fn ensure_legacy_workspace_has_no_residue(path: &Path) -> anyhow::Result<()> {
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
     };
+    // Anyone can create this path in /tmp; only this account's is a leftover.
+    #[cfg(unix)]
+    if std::os::unix::fs::MetadataExt::uid(&metadata) != current_uid()? {
+        return Ok(());
+    }
     anyhow::ensure!(
         metadata.is_dir() && !metadata.file_type().is_symlink(),
         "legacy runner workspace {} is not a trusted directory; remove it before starting the runner",
@@ -5354,10 +5355,24 @@ async fn execute_build_steps(
 
     // A failed lookup here is not fatal: the publish step reloads the plan
     // and reports the error where the user looks for it.
-    let build_play_bundle = rjob
-        .fetch_signed::<RunnerPublishPlan>("publish", "publish settings", false)
-        .await
-        .is_ok_and(|plan| plan.google_play.is_some());
+    let fetch_plan =
+        || rjob.fetch_signed::<RunnerPublishPlan>("publish", "publish settings", false);
+    let mut publish_plan = fetch_plan().await;
+    if publish_plan.is_err() {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        publish_plan = fetch_plan().await;
+    }
+    let build_play_bundle = match publish_plan {
+        Ok(plan) => plan.google_play.is_some(),
+        Err(error) => {
+            rjob.stderr(
+                log_seq,
+                &format!("[oore-publish] Warning: could not read the publish settings, so the default Android build makes no App Bundle for Google Play: {error:#}"),
+            )
+            .await;
+            false
+        }
+    };
     let execution_plan = match resolve_execution_plan(&workspace, snapshot, build_play_bundle)
         .and_then(|plan| {
             require_host_can_build(std::env::consts::OS, &plan.platforms, plan.isolation)?;
@@ -6015,6 +6030,11 @@ Install the required tooling on the runner, set isolation: vm, or override build
                     Err(error) => {
                         rjob.stderr(log_seq, &format!("[oore-signing] {error:#}"))
                             .await;
+                        rjob.stdout(
+                            log_seq,
+                            &step_end_marker(signing_step_name, "failed", Some(1)),
+                        )
+                        .await;
                         return (steps, Err(error));
                     }
                 }
@@ -6033,8 +6053,19 @@ Install the required tooling on the runner, set isolation: vm, or override build
                         )),
                     );
                 };
+                // Another iOS build on this runner may be signing.
+                let lock = tokio::select! {
+                    lock = tokio::task::spawn_blocking(IosSigningLock::acquire) => {
+                        lock.map_err(anyhow::Error::from).flatten()
+                    }
+                    () = rjob.poll_cancellation(authority.clone()) => Err(authority.terminated()),
+                };
+                let lock = match lock {
+                    Ok(lock) => lock,
+                    Err(error) => return (steps, Err(error)),
+                };
                 let (materialization, mut cleanup) =
-                    match install_ios_signing_bundle(&signing_workspace, bundle) {
+                    match install_ios_signing_bundle(&signing_workspace, bundle, lock) {
                         Ok(prepared) => prepared,
                         Err(error) => return (steps, Err(error)),
                     };
@@ -7651,13 +7682,18 @@ async fn report_step_tests(
     device: Option<String>,
 ) {
     let masker = &log_seq.masker;
-    let Some(mut report) =
+    let (report, unreadable) =
         test_reports::collect_test_reports(reports_dir, workspaces, step_name, |text| {
             masker.mask(text)
-        })
-    else {
-        return;
-    };
+        });
+    for file in unreadable {
+        let line = format!(
+            "[oore-tests] Could not read {file}: it is not a complete JSON or JUnit report under {} MiB",
+            test_reports::MAX_REPORT_FILE_BYTES / (1024 * 1024)
+        );
+        rjob.stderr(log_seq, &line).await;
+    }
+    let Some(mut report) = report else { return };
     report.device = device;
     rjob.stdout(log_seq, &test_reports::summary_line(&report))
         .await;
@@ -8642,6 +8678,12 @@ fn walk_artifact_candidates(dir: &Path) -> Vec<PathBuf> {
     result
 }
 
+/// Waits between tries at sending one artifact.
+const ARTIFACT_RETRY_DELAYS: [Duration; 3] = [
+    Duration::from_secs(2),
+    Duration::from_secs(10),
+    Duration::from_secs(30),
+];
 const ARTIFACT_UPLOAD_CHUNK_BYTES: usize = 64 * 1024;
 
 async fn compute_file_sha256(path: &std::path::Path) -> anyhow::Result<String> {
@@ -8722,7 +8764,10 @@ async fn scan_and_upload_artifacts(
                 .file_name()
                 .and_then(|name| name.to_str())
                 .unwrap_or("app.app");
-            let package_dir = workspace.join(".oore-artifacts");
+            // A device and a simulator bundle can share a name.
+            let package_dir = workspace
+                .join(".oore-artifacts")
+                .join(artifacts.len().to_string());
             fs::create_dir_all(&package_dir)?;
             let package_path = package_dir.join(format!("{bundle_name}.zip"));
             let status = tokio::process::Command::new("ditto")
@@ -8781,8 +8826,47 @@ async fn scan_and_upload_artifacts(
     Ok(())
 }
 
-/// Reserves, uploads and completes one build artifact.
+/// Whether sending the artifact again may work: the connection broke, or the
+/// server had a problem.
+fn upload_may_work_later(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<reqwest::Error>())
+        .any(|error| match error.status() {
+            Some(status) => !runner_response_is_terminal(status),
+            None => !error.is_builder(),
+        })
+}
+
+/// Sends one build artifact, again after a short network cut. Each try
+/// reserves a new upload, because an upload address works once.
 async fn upload_artifact_file(
+    rjob: RunnerJob<'_>,
+    path: &Path,
+    artifact_type: &str,
+    name: &str,
+    metadata: serde_json::Value,
+) -> anyhow::Result<()> {
+    let mut delays = ARTIFACT_RETRY_DELAYS.iter();
+    loop {
+        let error =
+            match try_upload_artifact(rjob, path, artifact_type, name, metadata.clone()).await {
+                Ok(()) => return Ok(()),
+                Err(error) => error,
+            };
+        let Some(delay) = delays.next().filter(|_| upload_may_work_later(&error)) else {
+            return Err(error);
+        };
+        eprintln!(
+            "  Could not upload {name} ({error:#}); trying again in {}s",
+            delay.as_secs()
+        );
+        tokio::time::sleep(*delay).await;
+    }
+}
+
+/// Reserves, uploads and completes one build artifact.
+async fn try_upload_artifact(
     rjob: RunnerJob<'_>,
     path: &Path,
     artifact_type: &str,
@@ -8827,9 +8911,12 @@ async fn upload_artifact_file(
             .header(reqwest::header::CONTENT_LENGTH, file_size.to_string())
             .body(artifact_upload_body(file))
             .send()
-            .await?;
-        if !response.status().is_success() {
-            anyhow::bail!("upload returned HTTP {}", response.status());
+            .await
+            // The address lets anyone upload in the build's name.
+            .map_err(reqwest::Error::without_url)?;
+        if let Err(error) = response.error_for_status_ref() {
+            return Err(anyhow::Error::new(error.without_url())
+                .context(format!("upload returned HTTP {}", response.status())));
         }
         let response = rjob
             .post(&format!("artifacts/{artifact_id}/complete"))
@@ -8838,8 +8925,9 @@ async fn upload_artifact_file(
             })
             .send()
             .await?;
-        if !response.status().is_success() {
-            anyhow::bail!("completion returned HTTP {}", response.status());
+        if let Err(error) = response.error_for_status_ref() {
+            return Err(anyhow::Error::new(error.without_url())
+                .context(format!("completion returned HTTP {}", response.status())));
         }
         let _: CompleteArtifactResponse = response.json().await?;
         Ok::<_, anyhow::Error>(())
@@ -8870,9 +8958,9 @@ async fn reserve_artifact(
             .await
             .with_context(|| format!("failed to reserve artifact {name}"))?;
         let status = resp.status();
-        if status.is_success() {
+        let Err(rejected) = resp.error_for_status_ref() else {
             return Ok(resp);
-        }
+        };
         if !fell_back
             && status == reqwest::StatusCode::BAD_REQUEST
             && body["artifact_type"] == "aab"
@@ -8890,7 +8978,9 @@ async fn reserve_artifact(
                 continue;
             }
         }
-        anyhow::bail!("artifact reservation failed for {name} (HTTP {status})");
+        return Err(anyhow::Error::new(rejected.without_url()).context(format!(
+            "artifact reservation failed for {name} (HTTP {status})"
+        )));
     }
 }
 

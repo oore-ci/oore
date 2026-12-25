@@ -145,8 +145,9 @@ pub fn android_sdk_root() -> Option<PathBuf> {
         .find(|path| path.join("platform-tools/adb").is_file())
 }
 
+/// A runtime without the compiler cannot build or sign an Android app.
 fn java_home_has_java(path: &Path) -> bool {
-    path.join("bin/java").is_file()
+    path.join("bin/java").is_file() && path.join("bin/javac").is_file()
 }
 
 /// The JDK Gradle would use: `JAVA_HOME`, Android Studio's, or the system's.
