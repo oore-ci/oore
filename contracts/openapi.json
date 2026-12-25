@@ -735,7 +735,7 @@
           "Store Credentials"
         ],
         "summary": "Delete App Store Connect key",
-        "description": "Refused while an app or a pipeline uses the key, unless `force` is set. Then those apps are disconnected from App Store Connect, and pipelines that sign with the key stop signing. Requires instance settings write access, or for an app's own key the manage pipelines project permission.",
+        "description": "Refused while an app or a pipeline uses the key. Remove it from them first with `POST /v1/credentials/{id}/detach`. Requires instance settings write access, or for an app's own key the manage pipelines project permission.",
         "operationId": "delete_app_store_connect_key",
         "parameters": [
           {
@@ -745,15 +745,6 @@
             "required": true,
             "schema": {
               "type": "string"
-            }
-          },
-          {
-            "name": "force",
-            "in": "query",
-            "description": "Delete it even when apps or pipelines use it",
-            "required": false,
-            "schema": {
-              "type": "boolean"
             }
           }
         ],
@@ -4627,8 +4618,19 @@
           "Secrets"
         ],
         "summary": "List the organization's credentials",
-        "description": "Returns the secrets and App Store Connect keys that every app can use, with the apps and pipelines that use each. Values are never returned. Requires instance settings read access.",
+        "description": "Returns the secrets and App Store Connect keys that every app can use, with the apps and pipelines that use each. With `apps`, also what each app and its pipelines keep. Values are never returned. Requires instance settings read access.",
         "operationId": "list_instance_credentials",
+        "parameters": [
+          {
+            "name": "apps",
+            "in": "query",
+            "description": "Also list what each app keeps for itself",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Credentials",
@@ -4642,6 +4644,228 @@
           },
           "403": {
             "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/credentials/{id}": {
+      "delete": {
+        "tags": [
+          "Secrets"
+        ],
+        "summary": "Delete a credential",
+        "description": "Refused while an app or a pipeline uses it: remove it from them first. Cannot be undone. Requires the manage pipelines project permission, or instance settings write access for a shared one.",
+        "operationId": "delete_credential",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Credential ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Deleted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OkResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Credential not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Apps or pipelines still use it",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      },
+      "patch": {
+        "tags": [
+          "Secrets"
+        ],
+        "summary": "Rename a credential or change who can use it",
+        "description": "Works on secrets, App Store Connect keys and signing identities. Connections and pipeline settings follow the new name; pipeline files that name it do not, and `named_in` lists those. `shared` gives it to every app and `project_id` to one app, which is refused while another app uses it. Signing files stay with their app. Requires the manage pipelines project permission, or instance settings write access when it is or becomes shared.",
+        "operationId": "update_credential",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Credential ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateCredentialRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Saved",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OkResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid name or owner",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Credential not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The name is taken, or another app uses it",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/credentials/{id}/detach": {
+      "post": {
+        "tags": [
+          "Secrets"
+        ],
+        "summary": "Remove a credential from apps",
+        "description": "Takes it away from one app, or from every app, and keeps it stored. The apps are disconnected from the store or service it opened, and pipelines that signed or uploaded with it stop doing so until they are given another. Requires the manage pipelines project permission on the app, or instance settings write access to remove a shared one everywhere.",
+        "operationId": "detach_credential",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Credential ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DetachCredentialRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Removed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DetachCredentialResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Credential not found",
             "content": {
               "application/json": {
                 "schema": {
@@ -7585,15 +7809,6 @@
             "required": true,
             "schema": {
               "type": "string"
-            }
-          },
-          {
-            "name": "force",
-            "in": "query",
-            "description": "Delete even when Google Play or Firebase uses the secret",
-            "required": false,
-            "schema": {
-              "type": "boolean"
             }
           }
         ],
@@ -10840,15 +11055,6 @@
             "schema": {
               "type": "string"
             }
-          },
-          {
-            "name": "force",
-            "in": "query",
-            "description": "Delete even when Google Play or Firebase uses the secret",
-            "required": false,
-            "schema": {
-              "type": "boolean"
-            }
           }
         ],
         "responses": {
@@ -11010,7 +11216,7 @@
           "Projects"
         ],
         "summary": "Delete a signing identity",
-        "description": "Refused while a pipeline or its workflow settings pick it, unless `force` is set. Then signing is turned off in those pipelines.",
+        "description": "Refused while a pipeline signs with it. Remove it from them first with `POST /v1/credentials/{id}/detach`.",
         "operationId": "delete_signing_identity",
         "parameters": [
           {
@@ -11029,15 +11235,6 @@
             "required": true,
             "schema": {
               "type": "string"
-            }
-          },
-          {
-            "name": "force",
-            "in": "query",
-            "description": "Delete it even when pipelines sign with it",
-            "required": false,
-            "schema": {
-              "type": "boolean"
             }
           }
         ],
@@ -11073,7 +11270,8 @@
         "tags": [
           "Projects"
         ],
-        "summary": "Rename a signing identity or replace its material",
+        "summary": "Rename a signing identity or change its material",
+        "description": "What the request leaves out stays as it is, so one profile or a password can be replaced alone.",
         "operationId": "update_signing_identity",
         "parameters": [
           {
@@ -16181,15 +16379,6 @@
             "required": true,
             "schema": {
               "type": "string"
-            }
-          },
-          {
-            "name": "force",
-            "in": "query",
-            "description": "Delete even when Google Play or Firebase uses the secret",
-            "required": false,
-            "schema": {
-              "type": "boolean"
             }
           }
         ],
@@ -24050,6 +24239,13 @@
             "type": "string",
             "description": "Unique among the secrets, keys or signing identities of its scope."
           },
+          "named_in": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CredentialMention"
+            },
+            "description": "Pipeline files that name it. They do not stop a deletion, but builds\nfrom them fail once it is gone or renamed."
+          },
           "overridden": {
             "type": "boolean",
             "description": "The app has a secret of the same name, which wins over this one."
@@ -24072,6 +24268,12 @@
               "null"
             ]
           },
+          "project_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "scope": {
             "$ref": "#/components/schemas/SecretScope",
             "description": "`instance` belongs to the organization and every app can use it."
@@ -24080,12 +24282,19 @@
             "type": "integer",
             "format": "int64"
           },
+          "updated_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The name or email of who added or last changed it."
+          },
           "used_by": {
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/CredentialUse"
             },
-            "description": "Connections and pipeline settings that use it. Pipeline files and\ncommands that name it are not listed."
+            "description": "Connections and pipeline settings that use it. It cannot be deleted\nuntil it is removed from all of them."
           }
         }
       },
@@ -24099,6 +24308,27 @@
           "android_keystore",
           "ios_distribution"
         ]
+      },
+      "CredentialMention": {
+        "type": "object",
+        "description": "A pipeline file that names a stored credential, as Oore last read it on\nthe app's default branch. Oore cannot change the file.",
+        "required": [
+          "project_id",
+          "project_name",
+          "path"
+        ],
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "The file's path in the app's repository."
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "project_name": {
+            "type": "string"
+          }
+        }
       },
       "CredentialPurpose": {
         "type": "string",
@@ -24151,6 +24381,35 @@
         "properties": {
           "deleted": {
             "type": "boolean"
+          }
+        }
+      },
+      "DetachCredentialRequest": {
+        "type": "object",
+        "description": "Remove a stored credential from what uses it, without deleting it.",
+        "properties": {
+          "project_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The app to remove it from. Without it, every app."
+          }
+        },
+        "additionalProperties": false
+      },
+      "DetachCredentialResponse": {
+        "type": "object",
+        "required": [
+          "removed"
+        ],
+        "properties": {
+          "removed": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CredentialUse"
+            },
+            "description": "The uses it was removed from."
           }
         }
       },
@@ -27157,6 +27416,30 @@
             "$ref": "#/components/schemas/McpOAuthRequestStatus"
           }
         }
+      },
+      "NamedCredential": {
+        "type": "object",
+        "description": "A secret or signing identity that a pipeline file names.",
+        "required": [
+          "kind",
+          "name"
+        ],
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/NamedCredentialKind"
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      },
+      "NamedCredentialKind": {
+        "type": "string",
+        "description": "What a pipeline file calls a stored credential.",
+        "enum": [
+          "secret",
+          "signing_identity"
+        ]
       },
       "NotificationChannel": {
         "type": "object",
@@ -30432,6 +30715,13 @@
           "workflows"
         ],
         "properties": {
+          "credentials": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/NamedCredential"
+            },
+            "description": "Secrets and signing identities the file names."
+          },
           "errors": {
             "type": "array",
             "items": {
@@ -33699,6 +33989,42 @@
           }
         }
       },
+      "UpdateAndroidKeystoreInput": {
+        "type": "object",
+        "description": "Change a stored Android keystore. What is left out stays as it is.",
+        "properties": {
+          "key_alias": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "key_password": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "keystore_base64": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "keystore_filename": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "store_password": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
       "UpdateAppStoreConnectKeyRequest": {
         "type": "object",
         "description": "Rename a shared key or replace it. Omitted fields keep their stored value;\na new `key_id` requires a new private key.",
@@ -33777,6 +34103,33 @@
           }
         }
       },
+      "UpdateCredentialRequest": {
+        "type": "object",
+        "description": "Rename a stored credential, or change who can use it. What uses it\nfollows the new name.",
+        "properties": {
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "project_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The one app that keeps it. Refused while another app uses it."
+          },
+          "shared": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "`true` shares it with every app of the organization."
+          }
+        },
+        "additionalProperties": false
+      },
       "UpdateExternalAccessNetworkSettingsRequest": {
         "type": "object",
         "required": [
@@ -33844,6 +34197,50 @@
                 "$ref": "#/components/schemas/RuntimeMode"
               }
             ]
+          }
+        }
+      },
+      "UpdateIosDistributionInput": {
+        "type": "object",
+        "description": "Change a stored iOS certificate or its profiles. What is left out stays\nas it is.",
+        "properties": {
+          "keep_bundle_ids": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Bundle IDs whose stored profile stays. A new profile for the same\nbundle ID wins."
+          },
+          "p12_base64": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "p12_filename": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "p12_password": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "profiles": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/IosProfileInput"
+            },
+            "description": "New provisioning profiles. They take the place of all stored ones,\nexcept those `keep_bundle_ids` names."
           }
         }
       },
@@ -34458,7 +34855,7 @@
       },
       "UpdateSigningIdentityRequest": {
         "type": "object",
-        "description": "Rename an identity, or replace its material (the whole input for its\nkind).",
+        "description": "Rename an identity, or change its material.",
         "properties": {
           "android": {
             "oneOf": [
@@ -34466,7 +34863,7 @@
                 "type": "null"
               },
               {
-                "$ref": "#/components/schemas/AndroidKeystoreInput"
+                "$ref": "#/components/schemas/UpdateAndroidKeystoreInput"
               }
             ]
           },
@@ -34476,7 +34873,7 @@
                 "type": "null"
               },
               {
-                "$ref": "#/components/schemas/IosDistributionInput"
+                "$ref": "#/components/schemas/UpdateIosDistributionInput"
               }
             ]
           },
