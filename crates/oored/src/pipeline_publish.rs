@@ -804,7 +804,7 @@ pub async fn report_job_publish_result(
 /// Create the release record for a finished Play upload, unless this build
 /// already has one. A draft is recorded as paused at 0% so nothing rolls out
 /// until a maintainer resumes it. Returns the new release's id.
-async fn record_play_release(
+pub(crate) async fn record_play_release(
     deps: ReleaseDeps<'_>,
     build_id: &str,
     pipeline_id: &str,
@@ -856,6 +856,20 @@ async fn record_play_release(
     {
         return Ok(None);
     }
+    // The store check may have found this upload before its report came in.
+    sqlx::query(
+        "DELETE FROM releases
+         WHERE project_id = ?1 AND store = 'google_play' AND origin = 'adopted'
+           AND build_id IS NULL AND package_name = ?2 AND track = ?3 AND version_code = ?4
+           AND created_at >= (SELECT COALESCE(started_at, created_at) FROM builds WHERE id = ?5)",
+    )
+    .bind(&project_id)
+    .bind(&result.package_name)
+    .bind(oore_google_play::play_track_name(&result.track))
+    .bind(result.version_code)
+    .bind(build_id)
+    .execute(&mut *tx)
+    .await?;
     let created = insert_release(
         &mut tx,
         NewRelease {

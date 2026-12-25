@@ -1626,6 +1626,10 @@ async fn execute_promotion(
         submit_for_review: environment.submit_for_review,
         release_notes: release_notes.as_ref(),
     };
+    // Until the release is recorded, or the promotion fails.
+    let record_lock =
+        crate::release_store::release_record_lock(&source.project_id, source.store.as_str());
+    let _recording = record_lock.lock().await;
     let promoted = match deps.store.promote(source, target).await {
         Ok(promoted) => promoted,
         Err(error) => {
@@ -2574,6 +2578,105 @@ mod tests {
             (ReleaseState::Complete, 1.0)
         );
         assert_eq!(ctx.store.promotions.lock().unwrap().last().unwrap().2, None);
+    }
+
+    /// Google Play during a store check that finds the promoted release at
+    /// once, before the promotion is recorded.
+    struct CheckedMeanwhile {
+        pool: SqlitePool,
+        fails: bool,
+        check: std::sync::Mutex<Option<tokio::task::JoinHandle<bool>>>,
+    }
+
+    impl crate::releases::ReleaseStoreClient for CheckedMeanwhile {
+        fn promote<'a>(
+            &'a self,
+            _: &'a Release,
+            _: PromotionTarget<'a>,
+        ) -> crate::releases::BoxFuture<'a, anyhow::Result<crate::releases::Promoted>> {
+            Box::pin(async move {
+                let pool = self.pool.clone();
+                let check = tokio::spawn(async move {
+                    crate::store_sync::record_tests::find(&pool, "alpha").await
+                });
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                assert!(!check.is_finished());
+                *self.check.lock().unwrap() = Some(check);
+                if self.fails {
+                    anyhow::bail!("lost Google Play's reply to commit");
+                }
+                Ok(crate::releases::Promoted::default())
+            })
+        }
+
+        fn observe<'a>(
+            &'a self,
+            _: &'a Release,
+        ) -> crate::releases::BoxFuture<'a, anyhow::Result<Option<crate::releases::StoreObservation>>>
+        {
+            Box::pin(async { Ok(None) })
+        }
+
+        fn apply<'a>(
+            &'a self,
+            _: &'a Release,
+            _: crate::releases::StoreChange,
+        ) -> crate::releases::BoxFuture<'a, anyhow::Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn crash_rate<'a>(
+            &'a self,
+            _: &'a Release,
+        ) -> crate::releases::BoxFuture<'a, anyhow::Result<Option<f64>>> {
+            Box::pin(async { Ok(None) })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_store_check_during_a_promotion_records_no_second_release() {
+        for fails in [false, true] {
+            let ctx = EnvCtx::new().await;
+            let (role, actor) = maintainer();
+            // Google Play calls this track alpha.
+            let closed = ctx.env(&actor, "closed", "closed", false).await;
+            create_release(
+                ctx.deps(),
+                NewRelease {
+                    state: ReleaseState::Complete,
+                    rollout_fraction: 1.0,
+                    ..new_release("internal", Default::default())
+                },
+                &ReleaseActor::System,
+                None,
+            )
+            .await
+            .unwrap();
+            let store = CheckedMeanwhile {
+                pool: ctx.pool.clone(),
+                fails,
+                check: Default::default(),
+            };
+            let deps = ReleaseDeps {
+                store: &store,
+                ..ctx.deps()
+            };
+            let request = CreatePromotionRequest {
+                build_id: "b1".into(),
+                environment_id: closed.id.clone(),
+                reason: None,
+            };
+            let promoted = request_promotion(deps, "p1", &role, &actor, request).await;
+            assert_eq!(promoted.is_err(), fails);
+            // One that Oore could not record is found instead.
+            let check = store.check.lock().unwrap().take().unwrap();
+            assert_eq!(check.await.unwrap(), fails);
+            assert_eq!(
+                ctx.count("SELECT COUNT(*) FROM releases WHERE track IN ('closed', 'alpha')")
+                    .await,
+                1
+            );
+        }
     }
 
     #[tokio::test]
