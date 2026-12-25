@@ -9,8 +9,9 @@ jobs:
     timeout-minutes: 3
     steps:
       - run: |
-          export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"
-          sw_vers; sysctl kern.hv_support hw.memsize; df -h "$HOME" /Volumes/Vault | cat
-          command -v tart brew sshpass || true
-          tart --version && tart list || true
-          echo "TART_HOME=${TART_HOME:-}"
+          set +e
+          id -un; ls -1 /Library/LaunchDaemons "$HOME/Library/LaunchAgents" | grep -i oore
+          launchctl list | grep -i oore
+          for l in build.oore.oored build.oore.oore-web build.oore.oore-runner build.oore.updater; do launchctl print "system/$l" 2>&1 | head -4; done
+          ps -axo user,comm | grep -i oore | grep -v _work | cut -c1-150
+          ls -d "$HOME/.oore" "$HOME/.oore/install-manifest.json"
