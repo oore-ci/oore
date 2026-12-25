@@ -216,7 +216,6 @@ mod tests {
     fn wrapper_runs_ios_lifecycle_with_fake_tools() {
         let dir = scratch("ios");
         let bin = dir.join("bin");
-        std::fs::create_dir_all(&bin).unwrap();
         let log = dir.join("xcrun.log");
         let fake = format!(
             r#"#!/bin/sh
@@ -230,11 +229,7 @@ esac
 "#,
             log = log.display()
         );
-        let xcrun = bin.join("xcrun");
-        std::fs::write(&xcrun, fake).unwrap();
-        let mut perms = std::fs::metadata(&xcrun).unwrap().permissions();
-        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
-        std::fs::set_permissions(&xcrun, perms).unwrap();
+        executable(&bin.join("xcrun"), &fake);
 
         let ws = dir.join("ws");
         std::fs::create_dir_all(&ws).unwrap();
@@ -310,7 +305,7 @@ esac
         executable(
             &sdk.join("emulator/emulator"),
             &format!(
-                "#!/bin/sh\necho \"emulator $*\" >> '{log}'\necho \"$2\" > '{avd}'\nexec sleep 30\n",
+                "#!/bin/sh\necho \"emulator $*\" >> '{log}'\necho \"$2\" > '{avd}'\necho $$ > '{avd}.pid'\nexec sleep 30\n",
                 log = log.display(),
                 avd = avd_file.display()
             ),
@@ -324,7 +319,7 @@ case "$*" in
   *"getprop sys.boot_completed") [ -s '{avd}' ] && echo 1 ;;
   *"getprop init.svc.bootanim") echo stopped ;;
   *"emu avd name") cat '{avd}'; echo OK ;;
-  *"emu kill") pkill -f "sleep 30" ;;
+  *"emu kill") kill "$(cat '{avd}.pid')" ;;
 esac
 "#,
                 log = log.display(),

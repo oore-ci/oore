@@ -262,13 +262,12 @@ where
     validate_install_root(install_root)?;
     let affected = affected_paths(payload);
     let snapshot = snapshot_paths(install_root, &affected)?;
-    let result: anyhow::Result<ReleaseProvenance> = (|| {
+    let result = (|| {
         if let Some(release) = &prepared.release {
             install_selected_payload(release.stage.path(), install_root, payload)?;
         }
         verify_installed_profile(install_root, profile)?;
-        publish_manifest(&prepared.provenance)?;
-        Ok(prepared.provenance.clone())
+        publish_manifest(&prepared.provenance)
     })();
 
     if let Err(error) = result {
@@ -685,13 +684,8 @@ fn snapshot_paths(install_root: &Path, paths: &[&str]) -> anyhow::Result<tempfil
     for relative in paths {
         let source = install_root.join(relative);
         let destination = snapshot.path().join(relative);
-        let metadata = match fs::symlink_metadata(&source) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("failed to inspect {}", source.display()));
-            }
+        let Some(metadata) = crate::sys_util::symlink_metadata_opt(&source)? else {
+            continue;
         };
         anyhow::ensure!(
             metadata.uid() == crate::current_effective_uid(),

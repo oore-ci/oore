@@ -99,14 +99,6 @@ impl SessionInfo {
             None => format!("user:{}", self.user_id),
         }
     }
-
-    /// The abilities this session holds, in their fixed order.
-    pub fn abilities(&self) -> Vec<Ability> {
-        match &self.token {
-            Some(grant) => grant.abilities.clone(),
-            None => Ability::ALL.to_vec(),
-        }
-    }
 }
 
 // ── Per-request token grant ─────────────────────────────────────
@@ -228,12 +220,6 @@ pub enum AbilityCheck {
     Denied,
     /// The token holds the ability but must ask a person first.
     Gated,
-}
-
-/// Run `fut` with `grant` as the current request's token grant. Gates are
-/// not enforced; see [`scope_request`].
-pub async fn scope_request_grant<F: Future>(grant: Option<Arc<TokenGrant>>, fut: F) -> F::Output {
-    scope_request(grant, Arc::new(RequestGate::default()), fut).await
 }
 
 /// Run `fut` as a request with `grant` and its approval gate state.
@@ -358,7 +344,6 @@ pub struct SessionStore {
 }
 
 impl SessionStore {
-    /// Create a new session store backed by the given SQLite pool.
     pub fn new(pool: SqlitePool) -> Self {
         Self { pool }
     }
@@ -430,31 +415,25 @@ impl SessionStore {
             .await?;
         Ok(result.rows_affected() > 0)
     }
+}
 
-    /// Revoke all sessions for a given user.
-    pub async fn revoke_user_sessions(&self, user_id: &str) -> Result<u64, sqlx::Error> {
-        let result = sqlx::query("DELETE FROM sessions WHERE user_id = ?1")
-            .bind(user_id)
-            .execute(&self.pool)
-            .await?;
-        Ok(result.rows_affected())
-    }
+/// Remove the sessions that ended by themselves.
+pub(crate) async fn delete_expired_sessions(
+    executor: impl sqlx::SqliteExecutor<'_>,
+) -> Result<u64, sqlx::Error> {
+    let result = sqlx::query("DELETE FROM sessions WHERE expires_at <= ?1")
+        .bind(now_unix())
+        .execute(executor)
+        .await?;
+    Ok(result.rows_affected())
+}
 
-    /// Revoke every active session in the instance.
-    pub async fn revoke_all_sessions(&self) -> Result<u64, sqlx::Error> {
-        let result = sqlx::query("DELETE FROM sessions")
-            .execute(&self.pool)
-            .await?;
-        Ok(result.rows_affected())
-    }
-
-    /// Remove all expired sessions from the store.
-    pub async fn cleanup_expired(&self) -> Result<u64, sqlx::Error> {
-        let now = now_unix();
-        let result = sqlx::query("DELETE FROM sessions WHERE expires_at <= ?1")
-            .bind(now)
-            .execute(&self.pool)
-            .await?;
-        Ok(result.rows_affected())
-    }
+/// End every session in the instance.
+pub(crate) async fn revoke_all_sessions(
+    executor: impl sqlx::SqliteExecutor<'_>,
+) -> Result<u64, sqlx::Error> {
+    let result = sqlx::query("DELETE FROM sessions")
+        .execute(executor)
+        .await?;
+    Ok(result.rows_affected())
 }

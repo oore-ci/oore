@@ -143,9 +143,6 @@ macro_rules! api_op {
     (@params $ctx:tt acc = [$($acc:tt)*], in = [p($n:literal, $d:literal) $(, $($more:tt)*)?]) => {
         api_op!(@params $ctx acc = [$($acc)* ($n = String, Path, description = $d),], in = [$($($more)*)?]);
     };
-    (@params $ctx:tt acc = [$($acc:tt)*], in = [p($n:literal, $t:ty, $d:literal) $(, $($more:tt)*)?]) => {
-        api_op!(@params $ctx acc = [$($acc)* ($n = $t, Path, description = $d),], in = [$($($more)*)?]);
-    };
     (@params $ctx:tt acc = [$($acc:tt)*], in = [q($n:literal, $t:ty, $d:literal) $(, $($more:tt)*)?]) => {
         api_op!(@params $ctx acc = [$($acc)* ($n = $t, Query, description = $d),], in = [$($($more)*)?]);
     };

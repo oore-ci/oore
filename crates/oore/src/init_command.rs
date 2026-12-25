@@ -221,11 +221,7 @@ pub fn starter_file(app: &DetectedApp) -> String {
 fn platform_names(platforms: &[BuildPlatform]) -> String {
     let names = platforms
         .iter()
-        .map(|platform| match platform {
-            BuildPlatform::Android => "Android",
-            BuildPlatform::Ios => "iOS",
-            BuildPlatform::Macos => "macOS",
-        })
+        .map(oore_contract::pipeline_config::platform_title)
         .collect::<Vec<_>>();
     match names.as_slice() {
         [] => String::new(),

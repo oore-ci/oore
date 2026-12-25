@@ -1,14 +1,9 @@
-use crate::util::ApiFailure;
-use crate::util::{bad_gateway, conflict};
-use crate::util::{log_bad_gateway, log_internal_err};
-use axum::http::StatusCode;
+use crate::util::{ApiFailure, bad_gateway, conflict, log_bad_gateway, log_internal_err, now_unix};
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use oore_contract::IosExportMethod;
 use serde::{Deserialize, Serialize};
 use tracing::{error, warn};
 use uuid::Uuid;
-
-use crate::util::now_unix;
 
 const DEFAULT_APP_STORE_CONNECT_API_BASE: &str = "https://api.appstoreconnect.apple.com";
 
@@ -19,7 +14,7 @@ pub struct AppleApiCredentials {
     pub private_key_pem: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct AppleDeviceRecord {
     pub device_id: String,
     pub udid: String,
@@ -32,14 +27,12 @@ pub struct AppleDeviceRecord {
 pub struct AppleBundleIdRecord {
     pub bundle_id_id: String,
     pub identifier: String,
-    pub platform: String,
 }
 
 #[derive(Debug, Clone)]
 pub struct AppleCertificateRecord {
     pub certificate_id: String,
     pub certificate_content: Option<String>,
-    pub certificate_type: Option<String>,
     pub serial_number: Option<String>,
     pub expiration_date: Option<String>,
 }
@@ -64,6 +57,13 @@ struct AppleJwtClaims {
 #[derive(Debug, Deserialize)]
 struct AppleApiListResponse<T> {
     data: Vec<T>,
+    #[serde(default)]
+    links: AppleApiPageLinks,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct AppleApiPageLinks {
+    next: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -94,7 +94,6 @@ struct AppleBundleIdData {
 #[derive(Debug, Deserialize)]
 struct AppleBundleIdAttributes {
     identifier: String,
-    platform: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -107,8 +106,6 @@ struct AppleCertificateData {
 struct AppleCertificateAttributes {
     #[serde(rename = "certificateContent")]
     certificate_content: Option<String>,
-    #[serde(rename = "certificateType")]
-    certificate_type: Option<String>,
     #[serde(rename = "serialNumber")]
     serial_number: Option<String>,
     #[serde(rename = "expirationDate")]
@@ -295,7 +292,6 @@ fn to_bundle_id_record(data: AppleBundleIdData) -> AppleBundleIdRecord {
     AppleBundleIdRecord {
         bundle_id_id: data.id,
         identifier: data.attributes.identifier,
-        platform: data.attributes.platform,
     }
 }
 
@@ -303,7 +299,6 @@ fn to_certificate_record(data: AppleCertificateData) -> AppleCertificateRecord {
     AppleCertificateRecord {
         certificate_id: data.id,
         certificate_content: data.attributes.certificate_content,
-        certificate_type: data.attributes.certificate_type,
         serial_number: data.attributes.serial_number,
         expiration_date: data.attributes.expiration_date,
     }
@@ -324,31 +319,45 @@ pub async fn list_devices(
     creds: &AppleApiCredentials,
 ) -> Result<Vec<AppleDeviceRecord>, ApiFailure> {
     let jwt = generate_app_store_connect_jwt(creds)?;
-    let resp = client
-        .get(endpoint("/v1/devices"))
-        .query(&[
-            ("limit", "200"),
-            ("fields[devices]", "name,platform,udid,status,addedDate"),
-        ])
-        .bearer_auth(jwt)
-        .send()
-        .await
-        .map_err(log_bad_gateway(
-            "apple_api_error",
-            "Failed to list devices from Apple",
-        ))?;
+    let mut devices = Vec::new();
+    let mut request = client.get(endpoint("/v1/devices")).query(&[
+        ("limit", "200"),
+        ("fields[devices]", "name,platform,udid,status,addedDate"),
+    ]);
+    loop {
+        let resp = request
+            .bearer_auth(&jwt)
+            .send()
+            .await
+            .map_err(log_bad_gateway(
+                "apple_api_error",
+                "Failed to list devices from Apple",
+            ))?;
 
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        return Err(map_upstream_error("Apple device list", status, &body));
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(map_upstream_error("Apple device list", status, &body));
+        }
+
+        let payload: AppleApiListResponse<AppleDeviceData> = resp.json().await.map_err(
+            log_bad_gateway("apple_api_error", "Invalid response from Apple device list"),
+        )?;
+        devices.extend(payload.data.into_iter().map(to_device_record));
+        match payload.links.next {
+            // The token goes along, so only to the address asked first.
+            Some(next) if next.starts_with(&endpoint("/v1/devices")) => {
+                request = client.get(next);
+            }
+            Some(_) => {
+                return Err(bad_gateway(
+                    "apple_api_error",
+                    "Invalid next page from Apple device list",
+                ));
+            }
+            None => return Ok(devices),
+        }
     }
-
-    let payload: AppleApiListResponse<AppleDeviceData> = resp.json().await.map_err(
-        log_bad_gateway("apple_api_error", "Invalid response from Apple device list"),
-    )?;
-
-    Ok(payload.data.into_iter().map(to_device_record).collect())
 }
 
 pub async fn register_device(
@@ -500,12 +509,20 @@ pub async fn create_distribution_certificate(
     creds: &AppleApiCredentials,
     csr_content: &str,
 ) -> Result<AppleCertificateRecord, ApiFailure> {
+    enum Failed {
+        /// Apple said no to this type, so no certificate was made.
+        Rejected(ApiFailure),
+        /// The limit is reached, or Apple may have made the certificate
+        /// without its answer arriving. Asking again could make a second one.
+        Stop(ApiFailure),
+    }
+
     async fn create_certificate_with_type(
         client: &reqwest::Client,
         jwt: &str,
         csr_content: &str,
         certificate_type: &str,
-    ) -> Result<AppleCertificateRecord, ApiFailure> {
+    ) -> Result<AppleCertificateRecord, Failed> {
         let body = serde_json::json!({
             "data": {
                 "type": "certificates",
@@ -528,23 +545,24 @@ pub async fn create_distribution_certificate(
                     certificate_type = %certificate_type,
                     "failed to call App Store Connect create certificate API"
                 );
-                bad_gateway(
+                Failed::Stop(bad_gateway(
                     "apple_api_error",
                     "Failed to create iOS distribution certificate",
-                )
+                ))
             })?;
 
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
             if status == reqwest::StatusCode::CONFLICT {
-                return Err(certificate_limit_error(&body));
+                return Err(Failed::Stop(certificate_limit_error(&body)));
             }
-            return Err(map_upstream_error(
-                "Apple certificate creation",
-                status,
-                &body,
-            ));
+            let error = map_upstream_error("Apple certificate creation", status, &body);
+            return Err(if status.is_client_error() {
+                Failed::Rejected(error)
+            } else {
+                Failed::Stop(error)
+            });
         }
 
         let payload: AppleApiDataResponse<AppleCertificateData> =
@@ -554,29 +572,24 @@ pub async fn create_distribution_certificate(
                     certificate_type = %certificate_type,
                     "failed to parse App Store Connect certificate creation response"
                 );
-                bad_gateway(
+                Failed::Stop(bad_gateway(
                     "apple_api_error",
                     "Invalid response from Apple certificate creation",
-                )
+                ))
             })?;
 
         Ok(to_certificate_record(payload.data))
     }
 
     let jwt = generate_app_store_connect_jwt(creds)?;
-    let mut last_err: Option<ApiFailure> = None;
-
-    for certificate_type in ["DISTRIBUTION", "IOS_DISTRIBUTION"] {
-        match create_certificate_with_type(client, &jwt, csr_content, certificate_type).await {
-            Ok(record) => return Ok(record),
-            // The team is at Apple's limit; the legacy type would hit it too.
-            Err(err) if err.0 == StatusCode::CONFLICT => return Err(err),
-            Err(err) => last_err = Some(err),
-        }
+    match create_certificate_with_type(client, &jwt, csr_content, "DISTRIBUTION").await {
+        Ok(record) => return Ok(record),
+        Err(Failed::Stop(error)) => return Err(error),
+        Err(Failed::Rejected(_)) => {}
     }
-
-    Err(last_err
-        .unwrap_or_else(|| bad_gateway("apple_api_error", "Apple certificate creation failed")))
+    create_certificate_with_type(client, &jwt, csr_content, "IOS_DISTRIBUTION")
+        .await
+        .map_err(|(Failed::Rejected(error) | Failed::Stop(error))| error)
 }
 
 /// Revoke a certificate, which frees its place in the team's limit.

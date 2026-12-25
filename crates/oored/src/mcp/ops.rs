@@ -10,7 +10,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::answer::{ToolError, allow_waiting};
 use super::arguments;
-use super::client::{ApiClient, ApiFailure};
+use super::client::ApiClient;
 
 /// The longest one tool call takes. Clients give up on a call after a
 /// minute.
@@ -75,21 +75,8 @@ impl Api for ApiClient {
                 Method::Delete => axum::http::Method::DELETE,
             };
             let key = request.idempotency_key.as_deref();
-            Self::send(self, method, &request.target(), request.body.clone(), key)
-                .await
-                .map_err(Into::into)
+            Self::send(self, method, &request.target(), request.body.clone(), key).await
         })
-    }
-}
-
-impl From<ApiFailure> for OpError {
-    fn from(failure: ApiFailure) -> Self {
-        Self {
-            status: Some(failure.status.as_u16()),
-            hint: failure.hint,
-            approval: failure.approval,
-            ..Self::new(failure.code, failure.message)
-        }
     }
 }
 

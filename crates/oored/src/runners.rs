@@ -1,5 +1,3 @@
-use crate::util::ApiFailure;
-use crate::util::{bad_request, conflict, forbidden, not_found, unauthorized};
 use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,9 +27,10 @@ use crate::extractors::AuthUser;
 use crate::incidents::{self, IncidentInput};
 use crate::rbac::check_permission;
 use crate::token::{generate_token, hash_token};
-use crate::util::{extract_bearer, map_store_error, now_unix};
-
-use crate::util::ApiResult;
+use crate::util::{
+    ApiFailure, ApiResult, bad_request, conflict, extract_bearer, forbidden, map_store_error,
+    not_found, now_unix, unauthorized,
+};
 
 /// Resolve the pipeline for a currently assigned job. Signing bundles are
 /// available only while the build is assigned or running; requeue and terminal
@@ -91,48 +90,52 @@ pub(crate) async fn require_active_job_signing_grant(
     Ok(row.get("pipeline_id"))
 }
 
-// ── RunnerAuth extractor ────────────────────────────────────────
-
 /// Authenticated runner identity extracted from Bearer token.
 pub struct RunnerAuth {
     pub runner_id: String,
     pub runner_name: String,
 }
 
-impl FromRequestParts<Arc<AppState>> for RunnerAuth {
-    type Rejection = ApiFailure;
-
-    fn from_request_parts(
-        parts: &mut Parts,
-        state: &Arc<AppState>,
-    ) -> impl std::future::Future<Output = Result<Self, Self::Rejection>> + Send {
-        let state = state.clone();
-        let headers = parts.headers.clone();
-
-        async move {
-            let token = extract_bearer(&headers)
-                .ok_or_else(|| unauthorized("missing_auth", "Authorization header required"))?;
-
-            let token_hash = hash_token(token);
-
-            let pool = &state.db;
-
-            let row = sqlx::query("SELECT id, name FROM runners WHERE token_hash = ?1")
-                .bind(&token_hash)
-                .fetch_optional(pool)
-                .await
-                .map_err(map_store_error("Failed to authenticate runner"))?
-                .ok_or_else(|| unauthorized("invalid_token", "Invalid runner token"))?;
-
-            Ok(RunnerAuth {
-                runner_id: row.get("id"),
-                runner_name: row.get("name"),
-            })
+impl RunnerAuth {
+    /// Refuses a token that belongs to another runner than the path names.
+    pub(crate) fn require(&self, runner_id: &str) -> Result<(), ApiFailure> {
+        if self.runner_id != runner_id {
+            return Err(forbidden(
+                "runner_mismatch",
+                "Runner token does not match the requested runner ID",
+            ));
         }
+        Ok(())
     }
 }
 
-// ── Row conversion ──────────────────────────────────────────────
+impl FromRequestParts<Arc<AppState>> for RunnerAuth {
+    type Rejection = ApiFailure;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<AppState>,
+    ) -> Result<Self, Self::Rejection> {
+        let token = extract_bearer(&parts.headers)
+            .ok_or_else(|| unauthorized("missing_auth", "Authorization header required"))?;
+
+        let token_hash = hash_token(token);
+
+        let pool = &state.db;
+
+        let row = sqlx::query("SELECT id, name FROM runners WHERE token_hash = ?1")
+            .bind(&token_hash)
+            .fetch_optional(pool)
+            .await
+            .map_err(map_store_error("Failed to authenticate runner"))?
+            .ok_or_else(|| unauthorized("invalid_token", "Invalid runner token"))?;
+
+        Ok(RunnerAuth {
+            runner_id: row.get("id"),
+            runner_name: row.get("name"),
+        })
+    }
+}
 
 fn json_labels(raw: &str) -> Vec<String> {
     serde_json::from_str(raw).unwrap_or_default()
@@ -178,8 +181,6 @@ fn row_to_runner(row: &sqlx::sqlite::SqliteRow) -> Runner {
     }
 }
 
-// ── Handlers ────────────────────────────────────────────────────
-
 /// `POST /v1/runners/register` — register a new runner (admin/owner only).
 pub async fn register_runner(
     State(state): State<Arc<AppState>>,
@@ -188,7 +189,6 @@ pub async fn register_runner(
 ) -> ApiResult<RegisterRunnerResponse> {
     check_permission(&state.enforcer, &auth.0.role, "runners", "write").await?;
 
-    // Validate name
     let name = req.name.trim();
     if name.is_empty() || name.len() > 255 {
         return Err(bad_request(
@@ -272,14 +272,8 @@ pub async fn runner_heartbeat(
     Json(req): Json<RunnerHeartbeatRequest>,
 ) -> ApiResult<RunnerHeartbeatResponse> {
     // Prevent cross-runner access
-    if runner_auth.runner_id != runner_id {
-        return Err(forbidden(
-            "runner_mismatch",
-            "Runner token does not match the requested runner ID",
-        ));
-    }
+    runner_auth.require(&runner_id)?;
 
-    // Validate status
     let _status: RunnerStatus = req.status.parse().map_err(|_| {
         bad_request(
             "invalid_status",
@@ -323,10 +317,21 @@ pub async fn runner_heartbeat(
             .push(", labels = ")
             .push_bind(serde_json::to_string(&labels).unwrap_or_else(|_| "[]".to_string()));
     }
-    let metrics = req.metrics.map(|metrics| RunnerMetrics {
+    let mut metrics = req.metrics.map(|metrics| RunnerMetrics {
         collected_at: Some(now),
         ..metrics
     });
+    if let Some(current) = &metrics {
+        let pressure = runner_disk_pressure(current.disk_free_bytes);
+        if pressure != previous_pressure
+            && let Err(error) =
+                record_disk_pressure(pool, &runner_id, &runner_name, current, pressure).await
+        {
+            warn!(%error, runner_id = %runner_id, "failed to record runner disk pressure");
+            // Without the new metrics, the next heartbeat sees the change again.
+            metrics = None;
+        }
+    }
     if let Some(metrics) = &metrics {
         update
             .push(", metrics = ")
@@ -342,16 +347,6 @@ pub async fn runner_heartbeat(
 
     if result.rows_affected() == 0 {
         return Err(not_found("not_found", "Runner not found"));
-    }
-
-    if let Some(metrics) = &metrics {
-        let pressure = runner_disk_pressure(metrics.disk_free_bytes);
-        if pressure != previous_pressure
-            && let Err(error) =
-                record_disk_pressure(pool, &runner_id, &runner_name, metrics, pressure).await
-        {
-            warn!(%error, runner_id = %runner_id, "failed to record runner disk pressure");
-        }
     }
 
     // A runner reports the purge request it last completed; clear it unless a
@@ -846,12 +841,7 @@ pub async fn claim_job(
     headers: HeaderMap,
     Json(req): Json<ClaimJobRequest>,
 ) -> ApiResult<ClaimJobResponse> {
-    if runner_auth.runner_id != runner_id {
-        return Err(forbidden(
-            "runner_mismatch",
-            "Runner token does not match the requested runner ID",
-        ));
-    }
+    runner_auth.require(&runner_id)?;
     if req.protocol_version != RUNNER_PROTOCOL_VERSION {
         return Err(conflict(
             "runner_protocol_mismatch",
@@ -1019,16 +1009,10 @@ pub async fn update_job_status(
     runner_auth: RunnerAuth,
     Json(req): Json<UpdateJobStatusRequest>,
 ) -> ApiResult<BuildDetailResponse> {
-    if runner_auth.runner_id != runner_id {
-        return Err(forbidden(
-            "runner_mismatch",
-            "Runner token does not match the requested runner ID",
-        ));
-    }
+    runner_auth.require(&runner_id)?;
 
     let pool = &state.db;
 
-    // Verify build exists and belongs to this runner
     let build_row = sqlx::query("SELECT runner_id, signing_token_hash FROM builds WHERE id = ?1")
         .bind(&job_id)
         .fetch_optional(pool)
@@ -1044,7 +1028,6 @@ pub async fn update_job_status(
         ));
     }
 
-    // Parse target status
     let target_status: BuildStatus = req.status.parse().map_err(|_| {
         bad_request(
             "invalid_status",
@@ -1097,7 +1080,6 @@ pub async fn update_job_status(
     )
     .await?;
 
-    // Fetch events for the response
     let events = fetch_build_events(pool, &job_id).await?;
 
     // Publish event for notification dispatch on terminal statuses
@@ -1182,12 +1164,7 @@ pub async fn report_build_identity(
     runner_auth: RunnerAuth,
     Json(req): Json<ReportBuildIdentityRequest>,
 ) -> Result<StatusCode, ApiFailure> {
-    if runner_auth.runner_id != runner_id {
-        return Err(forbidden(
-            "runner_mismatch",
-            "Runner token does not match the requested runner ID",
-        ));
-    }
+    runner_auth.require(&runner_id)?;
     let updated = store_build_identity(&state.db, &job_id, &runner_id, &req)
         .await
         .map_err(crate::util::map_store_error(
@@ -1217,12 +1194,7 @@ pub async fn get_job_status(
     Path((runner_id, job_id)): Path<(String, String)>,
     runner_auth: RunnerAuth,
 ) -> ApiResult<JobStatusResponse> {
-    if runner_auth.runner_id != runner_id {
-        return Err(forbidden(
-            "runner_mismatch",
-            "Runner token does not match the requested runner ID",
-        ));
-    }
+    runner_auth.require(&runner_id)?;
 
     let pool = &state.db;
 
@@ -1305,7 +1277,7 @@ pub async fn list_runners(
     if let Some(search) = search {
         count
             .push(" WHERE lower(name || ' ' || id || ' ' || status || ' ' || COALESCE(registered_by, 'embedded') || ' ' || capabilities || ' ' || labels) LIKE ")
-            .push_bind(format!("%{}%", search.to_lowercase()));
+            .push_bind(crate::util::like_contains(&search.to_lowercase())).push(" ESCAPE '\\'");
     }
     let total: i64 = count
         .build_query_scalar()
@@ -1322,7 +1294,7 @@ pub async fn list_runners(
     if let Some(search) = search {
         query
             .push(" WHERE lower(name || ' ' || id || ' ' || status || ' ' || COALESCE(registered_by, 'embedded') || ' ' || capabilities || ' ' || labels) LIKE ")
-            .push_bind(format!("%{}%", search.to_lowercase()));
+            .push_bind(crate::util::like_contains(&search.to_lowercase())).push(" ESCAPE '\\'");
     }
     query
         .push(" ORDER BY ")

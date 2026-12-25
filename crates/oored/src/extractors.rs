@@ -1,6 +1,3 @@
-use crate::util::ApiFailure;
-use crate::util::log_internal_err;
-use crate::util::{forbidden, unauthorized};
 use std::sync::Arc;
 
 use axum::extract::{FromRequestParts, Request, State};
@@ -11,17 +8,9 @@ use axum::response::{IntoResponse, Response};
 use crate::AppState;
 use crate::session::SessionInfo;
 use crate::token::hash_token;
-use crate::util::extract_bearer;
+use crate::util::{ApiFailure, extract_bearer, forbidden, log_internal_err, unauthorized};
 
 /// Axum extractor that validates the bearer token and returns session info.
-///
-/// Usage in handlers:
-/// ```ignore
-/// async fn my_handler(auth: AuthUser) -> impl IntoResponse {
-///     let user_id = &auth.0.user_id;
-///     // ...
-/// }
-/// ```
 pub struct AuthUser(pub SessionInfo);
 
 impl AuthUser {
@@ -93,12 +82,12 @@ pub async fn authenticate_bearer(
     }
 
     let pool = state.db.clone();
-    let api_token_result = crate::api_tokens::validate_api_token(&pool, token)
+    let hash = hash_token(token);
+    let api_token_result = crate::api_tokens::validate_api_token_hash(&pool, &hash)
         .await
         .map_err(log_internal_err("token_error", "Token validation failed"))?;
     if api_token_result.is_some() {
         // Fire-and-forget last_used update
-        let hash = hash_token(token);
         tokio::spawn(async move {
             crate::api_tokens::update_last_used(&pool, &hash).await;
         });
@@ -164,35 +153,29 @@ pub async fn scope_request_auth(
 impl FromRequestParts<Arc<AppState>> for AuthUser {
     type Rejection = ApiFailure;
 
-    fn from_request_parts(
+    async fn from_request_parts(
         parts: &mut Parts,
         state: &Arc<AppState>,
-    ) -> impl std::future::Future<Output = Result<Self, Self::Rejection>> + Send {
-        let state = state.clone();
-        let headers = parts.headers.clone();
-        let resolved = parts.extensions.get::<ResolvedAuth>().cloned();
+    ) -> Result<Self, Self::Rejection> {
+        if let Some(ResolvedAuth(session)) = parts.extensions.get::<ResolvedAuth>().cloned() {
+            return Ok(AuthUser(session));
+        }
 
-        async move {
-            if let Some(ResolvedAuth(session)) = resolved {
-                return Ok(AuthUser(session));
+        let token = extract_bearer(&parts.headers)
+            .ok_or_else(|| unauthorized("missing_auth", "Authorization header required"))?;
+
+        match authenticate_bearer(state, token).await? {
+            // A token's limits are enforced through the request scope
+            // that `scope_request_auth` sets. Refuse a token on a route
+            // outside that layer rather than let it act unlimited.
+            Some(info) if info.token.is_some() && !crate::session::in_request_scope() => {
+                Err(forbidden(
+                    "api_token_not_supported",
+                    "API tokens cannot be used on this route",
+                ))
             }
-
-            let token = extract_bearer(&headers)
-                .ok_or_else(|| unauthorized("missing_auth", "Authorization header required"))?;
-
-            match authenticate_bearer(&state, token).await? {
-                // A token's limits are enforced through the request scope
-                // that `scope_request_auth` sets. Refuse a token on a route
-                // outside that layer rather than let it act unlimited.
-                Some(info) if info.token.is_some() && !crate::session::in_request_scope() => {
-                    Err(forbidden(
-                        "api_token_not_supported",
-                        "API tokens cannot be used on this route",
-                    ))
-                }
-                Some(info) => Ok(AuthUser(info)),
-                None => Err(unauthorized("invalid_session", "Invalid or expired token")),
-            }
+            Some(info) => Ok(AuthUser(info)),
+            None => Err(unauthorized("invalid_session", "Invalid or expired token")),
         }
     }
 }
