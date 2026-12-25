@@ -1,17 +1,18 @@
 //! What an app and the organization have stored, and what uses it.
 //!
 //! Secrets, App Store Connect keys and signing identities are stored apart.
-//! This module lists them together, says which connections and pipelines use
-//! each, and takes them away from what uses them when they are deleted.
+//! This module lists them together and says which connections and pipelines
+//! use each. `manage` renames, shares, removes and deletes them.
 
 use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use oore_contract::{
-    Credential, CredentialKind, CredentialPurpose, CredentialUse, ListCredentialsResponse,
-    SecretScope,
+    Credential, CredentialKind, CredentialMention, CredentialPurpose, CredentialUse,
+    ListCredentialsResponse, NamedCredential, NamedCredentialKind, SecretScope,
 };
+use serde::Deserialize;
 use sqlx::{FromRow, SqliteConnection, SqlitePool};
 use tracing::warn;
 
@@ -21,6 +22,51 @@ use crate::project_rbac::ProjectPermission;
 use crate::rbac::check_permission;
 use crate::util::{ApiResult, store_error};
 
+mod manage;
+
+#[cfg(test)]
+pub(crate) use manage::uses_of;
+pub(crate) use manage::{Stored, release};
+pub use manage::{delete_credential, detach_credential, update_credential};
+
+/// Whose credentials to list.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Holder<'a> {
+    /// What every app can use.
+    Organization,
+    /// What one app and its pipelines can use, shared ones included.
+    App(&'a str),
+    /// Everything stored.
+    Everyone,
+}
+
+impl<'a> Holder<'a> {
+    pub(crate) fn app(self) -> Option<&'a str> {
+        match self {
+            Self::App(project_id) => Some(project_id),
+            Self::Organization | Self::Everyone => None,
+        }
+    }
+
+    pub(crate) fn everyone(self) -> bool {
+        matches!(self, Self::Everyone)
+    }
+}
+
+/// How the person who last changed a row is shown.
+macro_rules! changed_by {
+    ($user:literal) => {
+        concat!(
+            "COALESCE(NULLIF(trim(",
+            $user,
+            ".display_name), ''), ",
+            $user,
+            ".email)"
+        )
+    };
+}
+pub(crate) use changed_by;
+
 /// Where a secret is stored, without its value.
 #[derive(Debug, Clone, FromRow)]
 struct SecretPlace {
@@ -29,11 +75,13 @@ struct SecretPlace {
     #[sqlx(try_from = "String")]
     scope: Scope,
     project_id: Option<String>,
+    project_name: Option<String>,
     pipeline_id: Option<String>,
     pipeline_name: Option<String>,
     value_encrypted: String,
     created_at: i64,
     updated_at: i64,
+    updated_by: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -132,13 +180,14 @@ async fn account_uses(
                   p.id, p.name, own.secret IS NULL \
            FROM (SELECT pipeline_id, \
                         NULLIF(trim(json_extract(config, '$.service_account_secret')), '') AS secret \
-                 FROM pipeline_publish_targets \
+                 , enabled FROM pipeline_publish_targets \
                  WHERE store = 'google_play' AND json_valid(config)) own \
            JOIN pipelines p ON p.id = own.pipeline_id \
            JOIN projects pr ON pr.id = p.project_id \
            LEFT JOIN project_store_connections c \
              ON c.project_id = p.project_id AND c.store = 'google_play' \
-           WHERE COALESCE(own.secret, c.service_account_secret) IS NOT NULL \
+           WHERE own.secret IS NOT NULL \
+              OR (own.enabled = 1 AND c.service_account_secret IS NOT NULL) \
          ) WHERE ?1 IS NULL OR project_id = ?1 \
          ORDER BY project_name, project_id, firebase, pipeline_name",
     )
@@ -147,54 +196,24 @@ async fn account_uses(
     .await
 }
 
-/// The secrets an app and its pipelines can see, or with no app the
-/// organization's.
-async fn secret_places(
-    pool: &SqlitePool,
-    project_id: Option<&str>,
-) -> sqlx::Result<Vec<SecretPlace>> {
-    sqlx::query_as(
-        "SELECT s.id, s.name, s.scope, s.project_id, s.pipeline_id, p.name AS pipeline_name, \
-                s.value_encrypted, s.created_at, s.updated_at \
-         FROM secrets s LEFT JOIN pipelines p ON p.id = s.pipeline_id \
-         WHERE s.scope = 'instance' OR s.project_id = ?1 \
-         ORDER BY s.name, s.scope, p.name",
-    )
-    .bind(project_id)
+async fn secret_places(pool: &SqlitePool, holder: Holder<'_>) -> sqlx::Result<Vec<SecretPlace>> {
+    sqlx::query_as(concat!(
+        "SELECT s.id, s.name, s.scope, s.project_id, pr.name AS project_name, s.pipeline_id, ",
+        "p.name AS pipeline_name, s.value_encrypted, s.created_at, s.updated_at, ",
+        changed_by!("u"),
+        " AS updated_by FROM secrets s LEFT JOIN pipelines p ON p.id = s.pipeline_id ",
+        "LEFT JOIN projects pr ON pr.id = s.project_id LEFT JOIN users u ON u.id = s.updated_by ",
+        "WHERE ?2 OR s.scope = 'instance' OR s.project_id = ?1 ",
+        "ORDER BY s.name, s.scope, pr.name, p.name"
+    ))
+    .bind(holder.app())
+    .bind(holder.everyone())
     .fetch_all(pool)
     .await
 }
 
-/// What stops working when the secret `name` of that place is deleted. A
-/// wider secret of the same name takes over, so its users are not listed.
-pub(crate) async fn needs_secret(
-    pool: &SqlitePool,
-    scope: SecretScope,
-    project_id: Option<&str>,
-    pipeline_id: Option<&str>,
-    name: &str,
-) -> sqlx::Result<Vec<CredentialUse>> {
-    let secrets: Vec<SecretPlace> = sqlx::query_as(
-        "SELECT id, name, scope, project_id, pipeline_id, NULL AS pipeline_name, \
-                '' AS value_encrypted, created_at, updated_at \
-         FROM secrets WHERE name = ?1",
-    )
-    .bind(name)
-    .fetch_all(pool)
-    .await?;
-    let Some(target) = secrets.iter().find(|secret| {
-        SecretScope::from(secret.scope) == scope
-            && secret.project_id.as_deref() == project_id
-            && secret.pipeline_id.as_deref() == pipeline_id
-    }) else {
-        return Ok(Vec::new());
-    };
-    let uses = account_uses(pool, project_id).await?;
-    Ok(users_of(target, &secrets, &uses, true))
-}
-
 /// The uses that read `target`. With `lost`, only those that nothing else
-/// would serve once it is gone.
+/// would serve once it is gone: a wider secret of the same name takes over.
 fn users_of(
     target: &SecretPlace,
     secrets: &[SecretPlace],
@@ -270,29 +289,91 @@ fn account_email(secret: &SecretPlace, encryption_key: &[u8]) -> Option<String> 
         .flatten()
 }
 
-async fn list(
-    state: &AppState,
+/// The pipeline files that name credentials, on the default branch of one
+/// app or of all.
+async fn naming_files(
+    pool: &SqlitePool,
     project_id: Option<&str>,
-) -> anyhow::Result<ListCredentialsResponse> {
-    let pool = &state.db;
-    // Whether an app hides an organization's secret is asked per app, so the
-    // organization's own list needs every app's secrets to count its users.
-    let secrets = secret_places(pool, project_id).await?;
-    let everywhere = match project_id {
-        Some(_) => None,
-        None => Some(
-            sqlx::query_as::<_, SecretPlace>(
-                "SELECT id, name, scope, project_id, pipeline_id, NULL AS pipeline_name, \
-                        '' AS value_encrypted, created_at, updated_at FROM secrets",
+) -> sqlx::Result<Vec<(CredentialMention, Vec<NamedCredential>)>> {
+    let rows: Vec<(String, String, String, String)> = sqlx::query_as(
+        "SELECT f.project_id, p.name, f.path, f.credentials \
+         FROM repository_config_files f JOIN projects p ON p.id = f.project_id \
+         LEFT JOIN integration_repositories r ON r.id = p.repository_id \
+         WHERE f.credentials IS NOT NULL AND (?1 IS NULL OR f.project_id = ?1) \
+           AND f.branch = COALESCE(NULLIF(TRIM(p.default_branch), ''), TRIM(r.default_branch)) \
+         ORDER BY p.name, f.project_id, f.path",
+    )
+    .bind(project_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(project_id, project_name, path, credentials)| {
+            (
+                CredentialMention {
+                    project_id,
+                    project_name,
+                    path,
+                },
+                serde_json::from_str(&credentials).unwrap_or_default(),
             )
-            .fetch_all(pool)
-            .await?,
-        ),
+        })
+        .collect())
+}
+
+/// Fills in `named_in`. A name means the app's own secret before a shared
+/// one; one that only a pipeline has is that pipeline's.
+fn note_mentions(
+    credentials: &mut [Credential],
+    secrets: &[SecretPlace],
+    files: &[(CredentialMention, Vec<NamedCredential>)],
+) {
+    for credential in credentials {
+        let kind = match credential.kind {
+            CredentialKind::Secret | CredentialKind::GoogleServiceAccount => {
+                NamedCredentialKind::Secret
+            }
+            CredentialKind::AndroidKeystore | CredentialKind::IosDistribution => {
+                NamedCredentialKind::SigningIdentity
+            }
+            CredentialKind::AppStoreConnectKey => continue,
+        };
+        // Files cannot name what a pipeline holds from before the library.
+        if kind == NamedCredentialKind::SigningIdentity && credential.pipeline_id.is_some() {
+            continue;
+        }
+        credential.named_in = files
+            .iter()
+            .filter(|(file, names)| {
+                names
+                    .iter()
+                    .any(|named| named.kind == kind && named.name == credential.name)
+                    && match &credential.project_id {
+                        Some(owner) => *owner == file.project_id,
+                        None => !secrets.iter().any(|own| {
+                            own.scope == Scope::Project
+                                && own.name == credential.name
+                                && own.project_id.as_ref() == Some(&file.project_id)
+                        }),
+                    }
+            })
+            .map(|(file, _)| file.clone())
+            .collect();
+    }
+}
+
+async fn list(state: &AppState, holder: Holder<'_>) -> anyhow::Result<ListCredentialsResponse> {
+    let pool = &state.db;
+    // Whether an app hides a shared secret is asked per app, so counting the
+    // users of one takes every app's secrets.
+    let seen = match holder {
+        Holder::App(_) => secret_places(pool, holder).await?,
+        Holder::Organization | Holder::Everyone => secret_places(pool, Holder::Everyone).await?,
     };
-    let seen = everywhere.as_deref().unwrap_or(&secrets);
-    let uses = account_uses(pool, project_id).await?;
-    let mut credentials: Vec<Credential> = secrets
+    let uses = account_uses(pool, holder.app()).await?;
+    let mut credentials: Vec<Credential> = seen
         .iter()
+        .filter(|secret| !matches!(holder, Holder::Organization) || secret.scope == Scope::Instance)
         .map(|secret| {
             let email = account_email(secret, &state.encryption_key);
             Credential {
@@ -305,35 +386,55 @@ async fn list(
                 scope: secret.scope.into(),
                 name: secret.name.clone(),
                 project_id: secret.project_id.clone(),
+                project_name: secret.project_name.clone(),
                 pipeline_id: secret.pipeline_id.clone(),
                 pipeline_name: secret.pipeline_name.clone(),
                 detail: email,
                 issuer_id: None,
                 expires_at: None,
-                overridden: secret.scope == Scope::Instance
-                    && secrets
+                overridden: holder.app().is_some()
+                    && secret.scope == Scope::Instance
+                    && seen
                         .iter()
                         .any(|other| other.scope == Scope::Project && other.name == secret.name),
-                used_by: users_of(secret, seen, &uses, false),
+                used_by: users_of(secret, &seen, &uses, false),
+                named_in: Vec::new(),
                 created_at: secret.created_at,
                 updated_at: secret.updated_at,
+                updated_by: secret.updated_by.clone(),
             }
         })
         .collect();
-    credentials.extend(crate::app_store_connect_keys::credentials(pool, project_id).await?);
-    if let Some(project_id) = project_id {
-        credentials.extend(crate::signing_identities::credentials(pool, project_id).await?);
+    credentials.extend(crate::app_store_connect_keys::credentials(pool, holder).await?);
+    if !matches!(holder, Holder::Organization) {
+        credentials.extend(crate::signing_identities::credentials(pool, holder.app()).await?);
+        credentials.extend(manage::pipeline_files(pool, holder.app()).await?);
     }
+    let files = naming_files(pool, holder.app()).await?;
+    note_mentions(&mut credentials, &seen, &files);
     Ok(ListCredentialsResponse { credentials })
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct InstanceCredentialsQuery {
+    /// Also list what each app keeps for itself.
+    #[serde(default)]
+    pub apps: bool,
 }
 
 /// `GET /v1/credentials`
 pub async fn list_instance_credentials(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
+    Query(query): Query<InstanceCredentialsQuery>,
 ) -> ApiResult<ListCredentialsResponse> {
     check_permission(&state.enforcer, &auth.0.role, "instance_settings", "read").await?;
-    list(&state, None)
+    let holder = if query.apps {
+        Holder::Everyone
+    } else {
+        Holder::Organization
+    };
+    list(&state, holder)
         .await
         .map(Json)
         .map_err(|e| store_error("Failed to list credentials", e))
@@ -352,7 +453,7 @@ pub async fn list_project_credentials(
         ProjectPermission::ManagePipelines,
     )
     .await?;
-    list(&state, Some(&project_id))
+    list(&state, Holder::App(&project_id))
         .await
         .map(Json)
         .map_err(|e| store_error("Failed to list credentials", e))
