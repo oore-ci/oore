@@ -1570,7 +1570,7 @@ async fn workflow_binding(
             })
             .ok()
     });
-    let (signing, app_store, environments, review) = plan.map_or_default(|plan| {
+    let (signing, app_store, play, environments, review) = plan.map_or_default(|plan| {
         let review = plan
             .publish
             .app_store
@@ -1582,6 +1582,7 @@ async fn workflow_binding(
         (
             plan.signing,
             plan.publish.needs_app_store_export(),
+            plan.publish.play.is_some(),
             plan.publish.environments,
             review,
         )
@@ -1598,6 +1599,7 @@ async fn workflow_binding(
     .await?;
     if !binding.publish_disabled {
         binding.app_store_review = review;
+        binding.play_upload = play;
     }
     Ok(binding)
 }

@@ -1021,6 +1021,9 @@ pub(crate) struct WorkflowBinding {
     /// The file names an App Store Connect upload for this workflow, so the
     /// upload runs even when the pipeline's App Store settings are off.
     pub app_store_upload: bool,
+    /// The file names a Google Play upload for this workflow, so it runs with
+    /// the app's connection when the file names no service account.
+    pub play_upload: bool,
     /// Environments the file's `publish.environment` names, by platform
     /// (`android` or `ios`) to environment id.
     pub publish_environments: Vec<(String, String)>,
@@ -1100,6 +1103,9 @@ impl WorkflowBinding {
         }
         if self.app_store_upload {
             snapshot["app_store_upload"] = serde_json::json!(true);
+        }
+        if self.play_upload {
+            snapshot["play_upload"] = serde_json::json!(true);
         }
         if !self.publish_environments.is_empty() {
             snapshot["publish_environments"] = serde_json::Value::Object(
@@ -1601,6 +1607,18 @@ pub(crate) async fn job_app_store(pool: &SqlitePool, job_id: &str) -> sqlx::Resu
         identity_export,
         file_upload: file_upload != 0,
     })
+}
+
+/// Whether the build's file names a Google Play upload.
+pub(crate) async fn job_play_upload(pool: &SqlitePool, job_id: &str) -> sqlx::Result<bool> {
+    let asks: Option<bool> = sqlx::query_scalar(
+        "SELECT COALESCE(json_extract(config_snapshot, '$.play_upload'), 0) = 1 \
+         FROM builds WHERE id = ?1",
+    )
+    .bind(job_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(asks.unwrap_or(false))
 }
 
 /// TestFlight groups the build's workflow settings chose, if any.
