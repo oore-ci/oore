@@ -482,7 +482,7 @@ pub async fn list_integrations(
     if let Some(search) = search {
         count
             .push(" AND lower(COALESCE(display_name, '') || ' ' || provider || ' ' || host_url || ' ' || auth_mode || ' ' || status) LIKE ")
-            .push_bind(format!("%{}%", search.to_lowercase()));
+            .push_bind(crate::util::like_contains(&search.to_lowercase())).push(" ESCAPE '\\'");
     }
     let total: i64 = count
         .build_query_scalar()
@@ -502,7 +502,7 @@ pub async fn list_integrations(
     if let Some(search) = search {
         query
             .push(" AND lower(COALESCE(display_name, '') || ' ' || provider || ' ' || host_url || ' ' || auth_mode || ' ' || status) LIKE ")
-            .push_bind(format!("%{}%", search.to_lowercase()));
+            .push_bind(crate::util::like_contains(&search.to_lowercase())).push(" ESCAPE '\\'");
     }
     query
         .push(" ORDER BY ")
@@ -553,7 +553,7 @@ pub async fn get_integration(
     .bind(&id)
     .fetch_one(pool)
     .await
-    .unwrap_or(0);
+    .map_err(map_store_error("Failed to fetch integration"))?;
 
     let repository_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM integration_repositories r \
@@ -563,7 +563,7 @@ pub async fn get_integration(
     .bind(&id)
     .fetch_one(pool)
     .await
-    .unwrap_or(0);
+    .map_err(map_store_error("Failed to fetch integration"))?;
 
     let last_webhook_at: Option<i64> = sqlx::query_scalar(
         "SELECT MAX(received_at) FROM integration_webhooks WHERE integration_id = ?1",
@@ -571,7 +571,7 @@ pub async fn get_integration(
     .bind(&id)
     .fetch_one(pool)
     .await
-    .unwrap_or(None);
+    .map_err(map_store_error("Failed to fetch integration"))?;
 
     Ok(Json(IntegrationDetailResponse {
         integration,
@@ -622,11 +622,12 @@ pub(crate) async fn delete_integration_records(
     Ok(deleted.rows_affected() > 0)
 }
 
-async fn count_active_builds_for_integration(
+/// A source cannot go while a build that needs it is on a runner.
+async fn refuse_with_active_builds(
     pool: &sqlx::SqlitePool,
     integration_id: &str,
-) -> Result<i64, sqlx::Error> {
-    sqlx::query_scalar(
+) -> Result<(), ApiFailure> {
+    let active_builds: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM builds b \
          JOIN integration_repositories r \
            ON r.id = json_extract(b.config_snapshot, '$.repository_id') \
@@ -637,6 +638,16 @@ async fn count_active_builds_for_integration(
     .bind(integration_id)
     .fetch_one(pool)
     .await
+    .map_err(map_store_error(
+        "Failed to check whether the source is in use",
+    ))?;
+    if active_builds > 0 {
+        return Err(conflict(
+            "integration_has_active_builds",
+            "This source has assigned or running builds. Let them finish, then disconnect it.",
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) async fn cancel_unassigned_builds_for_removed_repositories(
@@ -700,17 +711,7 @@ pub async fn delete_integration(
     let provider: String = row.get("provider");
     let display_name: Option<String> = row.get("display_name");
 
-    let active_builds = count_active_builds_for_integration(pool, &id)
-        .await
-        .map_err(crate::util::map_store_error(
-            "Failed to check whether the source is in use",
-        ))?;
-    if active_builds > 0 {
-        return Err(conflict(
-            "integration_has_active_builds",
-            "This source has assigned or running builds. Let them finish, then disconnect it.",
-        ));
-    }
+    refuse_with_active_builds(pool, &id).await?;
 
     // Credentials, installations, repositories, and webhooks cascade from the integration.
     delete_integration_records(pool, &id)
@@ -754,7 +755,7 @@ pub async fn list_repositories(
         .bind(&id)
         .fetch_one(pool)
         .await
-        .unwrap_or(false);
+        .map_err(map_store_error("Failed to fetch integration"))?;
 
     if !exists {
         return Err(not_found("not_found", "Integration not found"));
@@ -771,7 +772,7 @@ pub async fn list_repositories(
     if let Some(search) = search {
         count
             .push(" AND lower(r.full_name || ' ' || COALESCE(r.default_branch, '') || ' ' || CASE WHEN r.is_private THEN 'private' ELSE 'public' END) LIKE ")
-            .push_bind(format!("%{}%", search.to_lowercase()));
+            .push_bind(crate::util::like_contains(&search.to_lowercase())).push(" ESCAPE '\\'");
     }
     let total: i64 = count
         .build_query_scalar()
@@ -786,7 +787,7 @@ pub async fn list_repositories(
     if let Some(search) = search {
         query
             .push(" AND lower(r.full_name || ' ' || COALESCE(r.default_branch, '') || ' ' || CASE WHEN r.is_private THEN 'private' ELSE 'public' END) LIKE ")
-            .push_bind(format!("%{}%", search.to_lowercase()));
+            .push_bind(crate::util::like_contains(&search.to_lowercase())).push(" ESCAPE '\\'");
     }
     query
         .push(" ORDER BY r.full_name ASC LIMIT ")
@@ -829,7 +830,8 @@ pub async fn list_source_repositories(
             .push(" WHERE ")
             .push(search_sql)
             .push(" LIKE ")
-            .push_bind(format!("%{}%", search.to_lowercase()));
+            .push_bind(crate::util::like_contains(&search.to_lowercase()))
+            .push(" ESCAPE '\\'");
     }
     let total: i64 = count
         .build_query_scalar()
@@ -845,7 +847,8 @@ pub async fn list_source_repositories(
             .push(" WHERE ")
             .push(search_sql)
             .push(" LIKE ")
-            .push_bind(format!("%{}%", search.to_lowercase()));
+            .push_bind(crate::util::like_contains(&search.to_lowercase()))
+            .push(" ESCAPE '\\'");
     }
     query
         .push(" ORDER BY r.full_name ASC, r.id ASC LIMIT ")
@@ -946,7 +949,7 @@ pub async fn list_installations(
         .bind(&id)
         .fetch_one(pool)
         .await
-        .unwrap_or(false);
+        .map_err(map_store_error("Failed to fetch integration"))?;
 
     if !exists {
         return Err(not_found("not_found", "Integration not found"));

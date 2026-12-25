@@ -15,7 +15,7 @@ use oore_contract::{
 use oore_google_play::crashlytics::{
     CRASHLYTICS_SCOPE, Crashlytics, CrashlyticsError, app_platform,
 };
-use sqlx::{FromRow, SqlitePool};
+use sqlx::SqlitePool;
 use tracing::info;
 
 use crate::AppState;
@@ -71,14 +71,6 @@ pub(crate) async fn access_token(
     }))
 }
 
-#[derive(Debug, FromRow)]
-struct AppRow {
-    platform: String,
-    app_id: String,
-    read_at: Option<i64>,
-    error: Option<String>,
-}
-
 async fn load_connection(
     pool: &SqlitePool,
     project_id: &str,
@@ -92,7 +84,7 @@ async fn load_connection(
     let Some((service_account_secret, updated_at)) = row else {
         return Ok(None);
     };
-    let apps: Vec<AppRow> = sqlx::query_as(
+    let apps: Vec<(String, String, Option<i64>, Option<String>)> = sqlx::query_as(
         "SELECT platform, app_id, read_at, error FROM firebase_apps \
          WHERE project_id = ?1 ORDER BY platform",
     )
@@ -110,11 +102,11 @@ async fn load_connection(
         service_account_secret,
         apps: apps
             .into_iter()
-            .map(|app| ProjectFirebaseApp {
-                platform: app.platform,
-                app_id: app.app_id,
-                read_at: app.read_at,
-                error: app.error,
+            .map(|(platform, app_id, read_at, error)| ProjectFirebaseApp {
+                platform,
+                app_id,
+                read_at,
+                error,
             })
             .collect(),
         updated_at,

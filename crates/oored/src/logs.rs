@@ -1,5 +1,3 @@
-use crate::util::ApiFailure;
-use crate::util::{bad_request, forbidden, internal_err, not_found, unauthorized};
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -30,9 +28,10 @@ use crate::runners::RunnerAuth;
 use crate::scheduler::{BuildLogEvent, BuildStateEvent};
 use crate::session::{AuthSource, SessionInfo};
 use crate::token::{generate_token, hash_token};
-use crate::util::{api_err, map_store_error, now_unix};
-
-use crate::util::ApiResult;
+use crate::util::{
+    ApiFailure, ApiResult, api_err, bad_request, forbidden, internal_err, map_store_error,
+    not_found, now_unix, unauthorized,
+};
 
 /// Maximum number of log lines stored per build.
 const MAX_LOG_LINES_PER_BUILD: i64 = 10_000;
@@ -45,19 +44,6 @@ const LOG_HEAD_LINES: i64 = 1_000;
 
 /// Maximum content length per log line in bytes.
 const MAX_LINE_BYTES: usize = 4096;
-
-fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> &str {
-    if input.len() <= max_bytes {
-        return input;
-    }
-
-    let mut boundary = max_bytes.min(input.len());
-    while boundary > 0 && !input.is_char_boundary(boundary) {
-        boundary -= 1;
-    }
-
-    &input[..boundary]
-}
 
 /// Credential and project authorization revalidation cadence.
 const SSE_AUTHORIZATION_CHECK_INTERVAL: Duration = Duration::from_secs(1);
@@ -80,8 +66,6 @@ pub(crate) const MAX_ACTIVE_STREAMS_PER_USER: usize = 4;
 pub(crate) const MAX_ACTIVE_STREAMS_PER_PERSON: usize = 12;
 const MAX_ACTIVE_STREAMS_PER_BUILD: usize = 16;
 const MAX_ACTIVE_STREAMS_GLOBAL: usize = 128;
-
-// ── Stream token store ─────────────────────────────────────────
 
 /// Entry for a short-lived streaming token.
 #[derive(Clone)]
@@ -269,8 +253,6 @@ impl Default for StreamTokenStore {
     }
 }
 
-// ── Query parameters ────────────────────────────────────────────
-
 #[derive(Debug, Deserialize)]
 pub struct GetBuildLogsQuery {
     pub after_sequence: Option<i64>,
@@ -374,7 +356,7 @@ pub struct SseTokenQuery {
     pub token: Option<String>,
 }
 
-async fn load_build_project_id(
+pub(crate) async fn load_build_project_id(
     pool: &sqlx::SqlitePool,
     build_id: &str,
 ) -> Result<String, ApiFailure> {
@@ -415,7 +397,7 @@ pub(crate) async fn require_build_permission(
         &session.auth_source,
     )
     .await?;
-    require_project_permission(&effective, permission)
+    require_project_permission(&effective, permission).map_err(crate::project_rbac::hide_build)
 }
 
 pub(crate) async fn load_current_stream_session(
@@ -476,8 +458,6 @@ async fn require_current_stream_authorization(
     Ok(session)
 }
 
-// ── Handlers ────────────────────────────────────────────────────
-
 async fn load_pending_log_page(
     pool: &sqlx::SqlitePool,
     build_id: &str,
@@ -514,13 +494,6 @@ async fn load_build_status(
         .await
 }
 
-fn is_terminal_build_status(status: &str) -> bool {
-    matches!(
-        status,
-        "succeeded" | "failed" | "canceled" | "timed_out" | "expired"
-    )
-}
-
 enum StreamWakeup {
     AuthorizationCheck,
     Recovery,
@@ -547,17 +520,10 @@ pub async fn append_build_logs(
     runner_auth: RunnerAuth,
     Json(req): Json<AppendBuildLogsRequest>,
 ) -> ApiResult<AppendBuildLogsResponse> {
-    // Verify runner identity matches the path
-    if runner_auth.runner_id != runner_id {
-        return Err(forbidden(
-            "runner_mismatch",
-            "Runner token does not match the requested runner ID",
-        ));
-    }
+    runner_auth.require(&runner_id)?;
 
     let pool = state.db.clone();
 
-    // Verify build exists and belongs to this runner
     let build_row = sqlx::query("SELECT runner_id FROM builds WHERE id = ?1")
         .bind(&job_id)
         .fetch_optional(&pool)
@@ -629,7 +595,7 @@ async fn store_log_chunks(
             "INSERT OR IGNORE INTO build_logs (id, build_id, sequence, content, stream, created_at) ",
         );
         qb.push_values(batch, |mut b, chunk| {
-            let content = truncate_utf8_bytes(&chunk.content, MAX_LINE_BYTES);
+            let content = crate::util::truncate_bytes(&chunk.content, MAX_LINE_BYTES);
             b.push_bind(Uuid::new_v4().to_string())
                 .push_bind(build_id)
                 .push_bind(chunk.sequence)
@@ -769,7 +735,7 @@ pub async fn get_build_logs(
             .bind(&build_id)
             .fetch_one(&pool)
             .await
-            .unwrap_or(0);
+            .map_err(store_error)?;
         BuildLogsResponse { logs, total }
     } else {
         let rows = load_step_log_rows(&pool, &build_id)
@@ -778,7 +744,13 @@ pub async fn get_build_logs(
         let in_scope: Vec<StepLogRow> = rows
             .into_iter()
             .filter(|row| row.sequence > after_seq)
-            .filter(|row| step.is_none_or(|step| row.step.as_deref() == Some(step)))
+            .filter(|row| {
+                step.is_none_or(|step| {
+                    row.step
+                        .as_deref()
+                        .is_some_and(|name| name.eq_ignore_ascii_case(step.trim()))
+                })
+            })
             .collect();
         let matching = filter_with_context(in_scope, search.as_deref(), context);
         let total = matching.len() as i64;
@@ -835,7 +807,6 @@ pub async fn create_stream_token(
     Path(build_id): Path<String>,
     headers: axum::http::HeaderMap,
 ) -> ApiResult<StreamTokenResponse> {
-    // Verify build exists
     let pool = state.db.clone();
     require_build_log_read(&pool, &auth.0, &build_id).await?;
 
@@ -1036,9 +1007,10 @@ fn build_log_sse_stream(
                 StreamWakeup::CheckStatus => {
                     check_status_now = false;
                     match load_build_status(&pool, &build_id).await {
-                        Ok(Some(status)) if is_terminal_build_status(&status) => {
-                            yield Ok(Event::default().event("done").data("build_finished"));
-                            break;
+                        // Lines saved since the last fetch still go out first.
+                        Ok(Some(status)) if crate::util::is_terminal_build_status(&status) => {
+                            fetch_logs_now = true;
+                            done_after_logs = Some("build_finished");
                         }
                         Ok(Some(_)) => {}
                         Ok(None) => {
@@ -1056,7 +1028,7 @@ fn build_log_sse_stream(
                     fetch_logs_now = true;
                 }
                 StreamWakeup::BuildStateEvent(Ok(event))
-                    if event.build_id == build_id && is_terminal_build_status(&event.to_status) =>
+                    if event.build_id == build_id && crate::util::is_terminal_build_status(&event.to_status) =>
                 {
                     fetch_logs_now = true;
                     done_after_logs = Some("build_finished");

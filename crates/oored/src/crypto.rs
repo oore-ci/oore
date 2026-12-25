@@ -103,26 +103,22 @@ pub fn load_or_generate_key(path: &Path, allow_generate: bool) -> anyhow::Result
 }
 
 fn write_key_file(path: &Path, key: &[u8]) -> anyhow::Result<()> {
-    if key.len() != KEY_LEN {
-        bail!(
-            "encryption key at {} has invalid length: expected {} bytes, got {}",
-            path.display(),
-            KEY_LEN,
-            key.len()
-        );
-    }
-
-    // Ensure parent directory exists
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("failed to create directory: {}", parent.display()))?;
     }
 
-    // Write key with restrictive permissions
-    fs::write(path, key)
+    // Private from the start, so nobody else can read it in between.
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options
+        .open(path)
+        .and_then(|mut file| std::io::Write::write_all(&mut file, key))
         .with_context(|| format!("failed to write encryption key: {}", path.display()))?;
 
-    // Set file permissions to 0o600 (owner read/write only)
+    // A file that was already there keeps its old mode until now.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -206,7 +202,6 @@ pub fn encrypt(plaintext: &str, key: &[u8]) -> anyhow::Result<String> {
         .seal_in_place_append_tag(Aad::empty(), &mut in_out)
         .map_err(|_| anyhow::anyhow!("encryption failed"))?;
 
-    // Prepend nonce to ciphertext+tag
     let mut result = Vec::with_capacity(NONCE_LEN + in_out.len());
     result.extend_from_slice(&nonce_bytes);
     result.extend_from_slice(&in_out);
@@ -215,8 +210,6 @@ pub fn encrypt(plaintext: &str, key: &[u8]) -> anyhow::Result<String> {
 }
 
 /// Decrypt a base64-encoded `nonce || ciphertext || tag` string using AES-256-GCM.
-///
-/// Returns the plaintext string.
 pub fn decrypt(ciphertext_b64: &str, key: &[u8]) -> anyhow::Result<String> {
     let data = BASE64
         .decode(ciphertext_b64)

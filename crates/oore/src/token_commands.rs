@@ -6,7 +6,7 @@ use clap::{Args, Subcommand, ValueEnum};
 use oore_contract::{CreateApiTokenResponse, ListApiTokensResponse};
 use serde_json::{Value, json};
 
-use crate::admin_api::{self, api_url, call, confirm, decode, format_time, get, print_json};
+use crate::admin_api::{self, api_url, call, confirm, decode, format_time, get_all, print_json};
 use crate::build_commands::{Api, ApiConnectionArgs};
 
 /// How long a token lives when `--expires` is not given.
@@ -169,10 +169,6 @@ fn expires_at(value: &str, now: i64) -> anyhow::Result<Option<i64>> {
     Ok(Some(now.saturating_add(seconds)))
 }
 
-fn now() -> i64 {
-    chrono::Utc::now().timestamp()
-}
-
 pub(crate) async fn handle(args: TokenArgs) -> anyhow::Result<()> {
     match args.command {
         TokenSubcommand::Create(args) => create(args).await,
@@ -236,7 +232,7 @@ fn create_body(args: &TokenCreateArgs, name: &str, now: i64) -> anyhow::Result<V
 async fn create(args: TokenCreateArgs) -> anyhow::Result<()> {
     let name = args.name.trim();
     anyhow::ensure!(!name.is_empty(), "--name must not be empty");
-    let mut body = create_body(&args, name, now())?;
+    let mut body = create_body(&args, name, chrono::Utc::now().timestamp())?;
     let api = Api::connect(&args.connection)?;
     if let Some(account) = args
         .service_account
@@ -277,17 +273,8 @@ async fn create(args: TokenCreateArgs) -> anyhow::Result<()> {
 /// The ID of the service account named `wanted` (or with that ID).
 async fn resolve_service_account(api: &Api, wanted: &str) -> anyhow::Result<String> {
     let mut url = api_url(api, &["users"])?;
-    url.query_pairs_mut()
-        .append_pair("kind", "service")
-        .append_pair("limit", "100");
-    let listed = call(
-        api,
-        reqwest::Method::GET,
-        url,
-        None,
-        "service account lookup",
-    )
-    .await?;
+    url.query_pairs_mut().append_pair("kind", "service");
+    let listed = get_all(api, url, "users", "service account lookup").await?;
     let accounts = listed["users"].as_array().cloned().unwrap_or_default();
     pick_service_account(&accounts, wanted).ok_or_else(|| {
         admin_api::UsageError(format!(
@@ -314,7 +301,6 @@ fn pick_service_account(accounts: &[Value], wanted: &str) -> Option<String> {
 async fn list(args: TokenListArgs) -> anyhow::Result<()> {
     let api = Api::connect(&args.connection)?;
     let mut url = api_url(&api, &["api-tokens"])?;
-    url.query_pairs_mut().append_pair("limit", "200");
     if let Some(search) = args
         .search
         .as_deref()
@@ -323,12 +309,11 @@ async fn list(args: TokenListArgs) -> anyhow::Result<()> {
     {
         url.query_pairs_mut().append_pair("q", search);
     }
-    let response = get(&api, url, "token list").await?;
+    let response = get_all(&api, url, "tokens", "token list").await?;
     if args.json {
         return print_json(&response);
     }
     let list: ListApiTokensResponse = decode(&response, "token list")?;
-    let raw = response["tokens"].as_array().cloned().unwrap_or_default();
     if list.tokens.is_empty() {
         println!("No API tokens. Create one with `oore token create --name <name>`.");
         return Ok(());
@@ -336,8 +321,7 @@ async fn list(args: TokenListArgs) -> anyhow::Result<()> {
     let rows = list
         .tokens
         .iter()
-        .zip(raw.iter().map(Some).chain(std::iter::repeat(None)))
-        .map(|(token, raw)| {
+        .map(|token| {
             let state = if token.is_revoked {
                 "revoked"
             } else if token.is_expired {
@@ -349,7 +333,7 @@ async fn list(args: TokenListArgs) -> anyhow::Result<()> {
                 token.id.clone(),
                 token.name.clone(),
                 token.role.clone(),
-                raw.map(access_label).unwrap_or_else(|| "-".to_string()),
+                access_label(token.abilities.as_slice(), token.project_ids.len()),
                 state.to_string(),
                 token
                     .expires_at
@@ -377,22 +361,19 @@ async fn list(args: TokenListArgs) -> anyhow::Result<()> {
 }
 
 /// "read, build on 2 apps" from a listed token's abilities and apps.
-fn access_label(token: &Value) -> String {
-    let abilities = token["abilities"]
-        .as_array()
-        .map(|abilities| {
-            abilities
-                .iter()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>()
-                .join(", ")
-        })
-        .filter(|abilities| !abilities.is_empty())
-        .unwrap_or_else(|| "role".to_string());
-    match token["project_ids"].as_array().map(Vec::len) {
-        Some(0) | None => abilities,
-        Some(1) => format!("{abilities} on 1 app"),
-        Some(apps) => format!("{abilities} on {apps} apps"),
+fn access_label(abilities: &[oore_contract::TokenAbility], apps: usize) -> String {
+    let abilities = match abilities {
+        [] => "role".to_string(),
+        abilities => abilities
+            .iter()
+            .map(|ability| ability.as_str())
+            .collect::<Vec<_>>()
+            .join(", "),
+    };
+    match apps {
+        0 => abilities,
+        1 => format!("{abilities} on 1 app"),
+        apps => format!("{abilities} on {apps} apps"),
     }
 }
 
@@ -424,6 +405,7 @@ mod tests {
 
     #[test]
     fn apps_and_abilities_are_sent_only_when_given() {
+        use oore_contract::TokenAbility::{Build, Read};
         let args = |apps: Vec<&str>, abilities: Vec<TokenAbility>| TokenCreateArgs {
             name: "agent".into(),
             role: TokenRole::Developer,
@@ -463,11 +445,8 @@ mod tests {
         let mut reading = args(vec![], vec![]);
         reading.ask_first = vec![TokenAbility::Read];
         assert!(create_body(&reading, "agent", 0).is_err());
-        assert_eq!(
-            access_label(&json!({ "abilities": ["read", "build"], "project_ids": ["a", "b"] })),
-            "read, build on 2 apps"
-        );
-        assert_eq!(access_label(&json!({})), "role");
+        assert_eq!(access_label(&[Read, Build], 2), "read, build on 2 apps");
+        assert_eq!(access_label(&[], 0), "role");
 
         let accounts = [
             json!({"id": "u1", "display_name": "deploy-bot"}),

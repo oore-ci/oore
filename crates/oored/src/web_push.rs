@@ -217,9 +217,9 @@ async fn send_to_users(
     encryption_key: &[u8],
     user_ids: &[String],
     message: &PushMessage,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<usize> {
     if user_ids.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
     let key = vapid_key(pool, encryption_key).await?;
     let payload = serde_json::to_vec(message)?;
@@ -227,6 +227,7 @@ async fn send_to_users(
         .timeout(Duration::from_secs(15))
         .build()?;
     let now = now_unix();
+    let mut delivered = 0;
     for user_id in user_ids {
         let subscriptions = sqlx::query(
             "SELECT id, endpoint, p256dh, auth FROM web_push_subscriptions WHERE user_id = ?1",
@@ -267,6 +268,7 @@ async fn send_to_users(
                 .await;
             match response {
                 Ok(response) if response.status().is_success() => {
+                    delivered += 1;
                     let _ = sqlx::query(
                         "UPDATE web_push_subscriptions SET last_success_at = ?1 WHERE id = ?2",
                     )
@@ -294,7 +296,7 @@ async fn send_to_users(
             }
         }
     }
-    Ok(())
+    Ok(delivered)
 }
 
 /// Push `message` to every browser these people subscribed, and wait.
@@ -509,7 +511,7 @@ pub async fn send_test(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
 ) -> Result<StatusCode, ApiFailure> {
-    send_to_users(
+    let delivered = send_to_users(
         &state.db,
         &state.encryption_key,
         std::slice::from_ref(&auth.0.user_id),
@@ -524,6 +526,12 @@ pub async fn send_test(
         warn!(error = %e, "failed to send a test push");
         bad_gateway("web_push_failed", "The test notification could not be sent")
     })?;
+    if delivered == 0 {
+        return Err(bad_gateway(
+            "web_push_failed",
+            "The test notification reached no browser. Turn notifications on again in this one.",
+        ));
+    }
     Ok(StatusCode::ACCEPTED)
 }
 

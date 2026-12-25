@@ -9,12 +9,12 @@
 use axum::Json;
 use axum::body::{Body, to_bytes};
 use axum::extract::Request;
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use oore_contract::{ApiError, ApiErrorField};
 
-/// Error bodies larger than this are passed through untouched.
+/// A larger error body is replaced by a generic error.
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 
 /// A code's next step and whether the same request may succeed later.
@@ -520,14 +520,8 @@ pub async fn enrich_api_errors(request: Request, next: Next) -> Response {
         error.retryable =
             Some(advice.map_or_else(|| retryable_by_status(status), |advice| advice.retryable));
     }
-    let Ok(body) = serde_json::to_vec(&error) else {
-        return Response::from_parts(parts, Body::from(bytes));
-    };
+    let body = serde_json::to_vec(&error).expect("an API error serializes");
     parts.headers.remove(header::CONTENT_LENGTH);
-    parts.headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/json"),
-    );
     Response::from_parts(parts, Body::from(body))
 }
 
@@ -651,6 +645,13 @@ mod tests {
         }
     }
 
+    /// The error code in a string literal at the start of `text`.
+    fn quoted_code(text: &str) -> Option<&str> {
+        let (code, _) = text.trim_start().strip_prefix('"')?.split_once('"')?;
+        let valid = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_';
+        (!code.is_empty() && code.bytes().all(valid)).then_some(code)
+    }
+
     /// Every `api_err(StatusCode::X, "code", ...)` in the daemon, with the
     /// statuses each code is sent with.
     fn codes_in_handlers() -> BTreeMap<String, BTreeSet<u16>> {
@@ -676,24 +677,14 @@ mod tests {
                 let Some(after) = after.strip_prefix(',') else {
                     continue;
                 };
-                let Some(after) = after.trim_start().strip_prefix('"') else {
-                    continue;
-                };
-                let Some(end) = after.find('"') else { continue };
-                let code = &after[..end];
-                if let Some(status) = status
-                    && !code.is_empty()
-                    && code
-                        .bytes()
-                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-                {
+                if let (Some(status), Some(code)) = (status, quoted_code(after)) {
                     codes.entry(code.to_string()).or_default().insert(status);
                 }
             }
-            // `util::limit_reached_response("code", ..)` always answers 429.
-            // Fixed-status helpers from `crate::util` whose first argument is the error code.
+            // Fixed-status helpers whose first argument is the error code.
             for (callee, status) in [
                 ("bad_request(", 400),
+                ("refuse_errors(", 400),
                 ("log_bad_request(", 400),
                 ("unauthorized(", 401),
                 ("forbidden(", 403),
@@ -716,16 +707,7 @@ mod tests {
                     if prev == Some(&b':') && !text[..abs].ends_with("util::") {
                         continue;
                     }
-                    let Some(after) = text[offset..].trim_start().strip_prefix('"') else {
-                        continue;
-                    };
-                    let Some(end) = after.find('"') else { continue };
-                    let code = &after[..end];
-                    if !code.is_empty()
-                        && code
-                            .bytes()
-                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-                    {
+                    if let Some(code) = quoted_code(&text[offset..]) {
                         codes.entry(code.to_string()).or_default().insert(status);
                     }
                 }

@@ -926,9 +926,9 @@ Freeze store releases for one app, or for every app without --project. Needs rel
 | Flag | What it does |
 | --- | --- |
 | `--project <PROJECT_ID>` | Freeze only this app. |
+| `--reason <REASON>` | Why, recorded with the freeze. |
 | `--dry-run` | Print what would be sent, and change nothing. |
 | `-y, --yes` | Go ahead without asking. Required when no terminal is attached. |
-| `--reason <REASON>` | Why, recorded with the freeze. |
 | `--wait` | When the token must ask a person first, wait for their answer instead of exiting 2. |
 | `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
 | `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
@@ -943,7 +943,6 @@ Lift a freeze. Needs release_manage.
 | `<FREEZE_ID>` | Freeze ID, from `oore release freeze list`. Required. |
 | `--dry-run` | Print what would be sent, and change nothing. |
 | `-y, --yes` | Go ahead without asking. Required when no terminal is attached. |
-| `--reason <REASON>` | Why, recorded with the freeze. |
 | `--wait` | When the token must ask a person first, wait for their answer instead of exiting 2. |
 | `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
 | `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |

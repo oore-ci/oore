@@ -1,6 +1,5 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
-#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Component, Path as FsPath, PathBuf};
 use std::process::{Command, Output};
@@ -34,8 +33,8 @@ use crate::extractors::AuthUser;
 use crate::project_rbac::{ProjectPermission, require_pipeline_project_permission};
 use crate::runners::{RunnerAuth, require_active_job_signing_grant};
 use crate::util::{
-    ApiFailure, ApiResult, bad_gateway, bad_request, forbidden, internal_err,
-    is_foreign_key_violation, log_internal_err, map_store_error, not_found, now_unix, trim_opt,
+    ApiFailure, ApiResult, bad_gateway, bad_request, internal_err, is_foreign_key_violation,
+    log_internal_err, map_store_error, now_unix, trim_opt,
 };
 
 pub const MAX_IOS_SIGNING_REQUEST_BYTES: usize = 10 * 1024 * 1024;
@@ -94,13 +93,13 @@ struct IosDeviceRow {
 }
 
 #[derive(Debug, Clone)]
-struct ParsedProvisioningProfile {
-    bundle_id: String,
-    profile_uuid: Option<String>,
-    profile_name: Option<String>,
-    team_id: Option<String>,
-    expires_at: Option<i64>,
-    distribution: ProfileDistribution,
+pub(crate) struct ParsedProvisioningProfile {
+    pub bundle_id: String,
+    pub profile_uuid: Option<String>,
+    pub profile_name: Option<String>,
+    pub team_id: Option<String>,
+    pub expires_at: Option<i64>,
+    pub distribution: ProfileDistribution,
 }
 
 /// The parts of a provisioning profile's plist that Oore reads.
@@ -155,7 +154,7 @@ impl ParsedProvisioningProfile {
 
 /// Distribution type read from a provisioning profile's plist.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ProfileDistribution {
+pub(crate) enum ProfileDistribution {
     Development,
     AdHoc,
     AppStore,
@@ -175,7 +174,17 @@ impl ProfileDistribution {
         }
     }
 
-    fn label(self) -> &'static str {
+    /// `None` for development and enterprise profiles, which the credential
+    /// library does not sign with.
+    pub fn export_method(self) -> Option<IosExportMethod> {
+        match self {
+            Self::AdHoc => Some(IosExportMethod::AdHoc),
+            Self::AppStore => Some(IosExportMethod::AppStore),
+            Self::Development | Self::Enterprise => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
         match self {
             Self::Development => "development",
             Self::AdHoc => "ad hoc",
@@ -229,10 +238,7 @@ struct SigningScratch {
 impl SigningScratch {
     fn new() -> anyhow::Result<Self> {
         let dir = std::env::temp_dir().join(format!("oore-ios-signing-{}", Uuid::new_v4()));
-        #[cfg(unix)]
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
-        #[cfg(not(unix))]
-        fs::create_dir(&dir)?;
         Ok(Self {
             dir,
             keychain: None,
@@ -411,7 +417,7 @@ fn parse_bundle_from_application_identifier(value: &str, team_id: Option<&str>) 
     trimmed.split_once('.').map(|(_, rest)| rest.to_string())
 }
 
-async fn parse_provisioning_profile(
+pub(crate) async fn parse_provisioning_profile(
     profile_bytes: Vec<u8>,
 ) -> anyhow::Result<ParsedProvisioningProfile> {
     tokio::task::spawn_blocking(move || {
@@ -438,38 +444,6 @@ async fn parse_provisioning_profile(
     .map_err(|e| anyhow::anyhow!("parse_provisioning_profile task panicked: {e}"))?
 }
 
-/// A provisioning profile read for the project credential library.
-pub(crate) struct InspectedProfile {
-    pub bundle_id: String,
-    pub profile_uuid: Option<String>,
-    pub profile_name: Option<String>,
-    pub team_id: Option<String>,
-    pub expires_at: Option<i64>,
-    /// `None` for development and enterprise profiles, which the library
-    /// does not sign with.
-    pub export_method: Option<IosExportMethod>,
-    pub distribution: &'static str,
-}
-
-pub(crate) async fn inspect_provisioning_profile(
-    profile_bytes: Vec<u8>,
-) -> anyhow::Result<InspectedProfile> {
-    let parsed = parse_provisioning_profile(profile_bytes).await?;
-    Ok(InspectedProfile {
-        export_method: match parsed.distribution {
-            ProfileDistribution::AdHoc => Some(IosExportMethod::AdHoc),
-            ProfileDistribution::AppStore => Some(IosExportMethod::AppStore),
-            ProfileDistribution::Development | ProfileDistribution::Enterprise => None,
-        },
-        distribution: parsed.distribution.label(),
-        bundle_id: parsed.bundle_id,
-        profile_uuid: parsed.profile_uuid,
-        profile_name: parsed.profile_name,
-        team_id: parsed.team_id,
-        expires_at: parsed.expires_at,
-    })
-}
-
 /// The certificate's expiry, checking the password opens it.
 pub(crate) async fn inspect_p12(
     p12_bytes: Vec<u8>,
@@ -479,10 +453,7 @@ pub(crate) async fn inspect_p12(
 }
 
 fn set_strict_permissions(path: &FsPath) {
-    #[cfg(unix)]
-    {
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
-    }
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
 }
 
 fn random_secret_hex() -> String {
@@ -816,7 +787,6 @@ async fn generate_api_certificate_bundle(
     let key_path = scratch.path("key.pem");
     let csr_path = scratch.path("csr.pem");
 
-    // Phase 1: Generate key + CSR (blocking openssl commands)
     let csr_content = {
         let key_path = key_path.clone();
         let csr_path = csr_path.clone();
@@ -860,7 +830,6 @@ async fn generate_api_certificate_bundle(
         })?
     };
 
-    // Phase 2: Submit CSR to Apple API (async)
     let created_cert =
         apple_api::create_distribution_certificate(client, creds, &csr_content).await?;
     let certificate_id = created_cert.certificate_id.clone();
@@ -911,7 +880,6 @@ async fn bundle_api_certificate(
         )
     })?;
 
-    // Phase 3: Convert cert + export p12 (blocking openssl commands)
     let (mut p12_bytes, mut p12_password) = {
         let scratch = Arc::clone(&scratch);
         tokio::task::spawn_blocking(move || -> anyhow::Result<(Vec<u8>, String)> {
@@ -944,7 +912,6 @@ async fn bundle_api_certificate(
         })?
     };
 
-    // Phase 4: Parse p12 metadata & verify macOS keychain import compatibility
     let mut metadata = parse_p12_metadata(p12_bytes.clone(), p12_password.clone())
         .await
         .map_err(log_internal_err(
@@ -1091,30 +1058,6 @@ fn device_row_to_contract(row: IosDeviceRow) -> RegisteredIosDevice {
     }
 }
 
-fn default_ios_signing_response(pipeline_id: String) -> PipelineIosSigningResponse {
-    PipelineIosSigningResponse {
-        pipeline_id,
-        enabled: false,
-        mode: IosSigningMode::Manual,
-        team_id: None,
-        export_method: IosExportMethod::AdHoc,
-        bundle_ids: Vec::new(),
-        has_p12: false,
-        p12_filename: None,
-        p12_fingerprint: None,
-        p12_expires_at: None,
-        has_p12_password: false,
-        has_api_key: false,
-        api_key_id: None,
-        api_issuer_id: None,
-        shared_api_key: None,
-        provisioning_profiles: Vec::new(),
-        updated_at: None,
-        identity_id: None,
-        identity_name: None,
-    }
-}
-
 async fn build_public_response(
     pool: &SqlitePool,
     pipeline_id: &str,
@@ -1122,7 +1065,10 @@ async fn build_public_response(
     let settings = load_ios_settings(pool, pipeline_id).await?;
     let profiles = load_ios_profiles(pool, pipeline_id).await?;
     let Some(settings) = settings else {
-        return Ok(default_ios_signing_response(pipeline_id.to_string()));
+        return Ok(PipelineIosSigningResponse {
+            pipeline_id: pipeline_id.to_string(),
+            ..Default::default()
+        });
     };
     let shared_api_key = match settings.shared_api_key_id.as_deref() {
         Some(id) => app_store_connect_keys::load_summary(pool, id).await?,
@@ -1580,8 +1526,18 @@ async fn sync_ios_signing_assets(
         && let Some((p12_base64, password)) =
             stored.p12_base64.as_deref().zip(stored.password.as_deref())
     {
-        persist_reexported_ios_certificate(pool, encryption_key, settings, p12_base64, password)
-            .await?;
+        persist_reexported_ios_certificate(
+            pool,
+            encryption_key,
+            settings,
+            p12_base64,
+            password,
+            stored
+                .metadata
+                .as_ref()
+                .and_then(|metadata| metadata.fingerprint.as_deref()),
+        )
+        .await?;
     }
 
     persist_generated_ios_profiles(
@@ -1611,6 +1567,7 @@ async fn persist_reexported_ios_certificate(
     settings: &IosSigningSettingsRow,
     p12_base64: &str,
     password: &str,
+    fingerprint: Option<&str>,
 ) -> Result<(), ApiFailure> {
     let p12_encrypted = encrypt_secret(
         p12_base64,
@@ -1622,9 +1579,6 @@ async fn persist_reexported_ios_certificate(
         encryption_key,
         "Failed to persist iOS certificate material",
     )?;
-    let fingerprint = decode_b64(p12_base64)
-        .ok()
-        .map(|bytes| hex::encode(Sha256::digest(bytes)));
     sqlx::query(
         "UPDATE pipeline_ios_signing_settings
          SET p12_encrypted = ?1, p12_password_encrypted = ?2, p12_fingerprint = ?3, updated_at = ?4
@@ -1836,12 +1790,7 @@ async fn generate_ios_profiles(
     let mut warnings = Vec::new();
     let certificate_ids = [certificate_id.to_string()];
     for bundle_id in bundle_ids {
-        let bundle_record = bundle_records.get(bundle_id).ok_or_else(|| {
-            bad_request(
-                "invalid_state",
-                format!("Bundle identifier '{bundle_id}' is not available in Apple account"),
-            )
-        })?;
+        let bundle_record = &bundle_records[bundle_id];
         let created = apple_api::create_profile(
             client,
             creds,
@@ -2011,23 +1960,14 @@ async fn require_pipeline_manage(
     pool: &SqlitePool,
     auth: &AuthUser,
     pipeline_id: &str,
-    store_err_msg: &'static str,
 ) -> Result<(), ApiFailure> {
     require_pipeline_project_permission(
         pool,
-        &auth.0.user_id,
-        &auth.0.role,
-        &auth.0.auth_source,
+        &auth.0,
         pipeline_id,
         ProjectPermission::ManagePipelines,
     )
     .await?;
-    if !crate::util::pipeline_exists(pool, pipeline_id)
-        .await
-        .map_err(map_store_error(store_err_msg))?
-    {
-        return Err(not_found("not_found", "Pipeline not found"));
-    }
     Ok(())
 }
 
@@ -2081,13 +2021,7 @@ pub async fn get_pipeline_ios_signing(
     auth: AuthUser,
     Path(pipeline_id): Path<String>,
 ) -> ApiResult<PipelineIosSigningResponse> {
-    require_pipeline_manage(
-        &state.db,
-        &auth,
-        &pipeline_id,
-        "Failed to load iOS signing settings",
-    )
-    .await?;
+    require_pipeline_manage(&state.db, &auth, &pipeline_id).await?;
     build_public_response(&state.db, &pipeline_id)
         .await
         .map_err(map_store_error("Failed to load iOS signing settings"))
@@ -2100,13 +2034,7 @@ pub async fn update_pipeline_ios_signing(
     Path(pipeline_id): Path<String>,
     Json(req): Json<UpdatePipelineIosSigningRequest>,
 ) -> ApiResult<PipelineIosSigningResponse> {
-    require_pipeline_manage(
-        &state.db,
-        &auth,
-        &pipeline_id,
-        "Failed to save iOS signing settings",
-    )
-    .await?;
+    require_pipeline_manage(&state.db, &auth, &pipeline_id).await?;
 
     let saved = save_ios_signing(
         &state.db,
@@ -2670,7 +2598,7 @@ pub async fn list_pipeline_ios_devices(
     auth: AuthUser,
     Path(pipeline_id): Path<String>,
 ) -> ApiResult<ListPipelineIosDevicesResponse> {
-    require_pipeline_manage(&state.db, &auth, &pipeline_id, "Failed to load iOS devices").await?;
+    require_pipeline_manage(&state.db, &auth, &pipeline_id).await?;
     let devices = load_ios_devices(&state.db, &pipeline_id)
         .await
         .map_err(map_store_error("Failed to load iOS devices"))?;
@@ -2703,13 +2631,7 @@ pub async fn register_pipeline_ios_device(
         ));
     }
 
-    require_pipeline_manage(
-        &state.db,
-        &auth,
-        &pipeline_id,
-        "Failed to register iOS device",
-    )
-    .await?;
+    require_pipeline_manage(&state.db, &auth, &pipeline_id).await?;
 
     register_device_for_pipeline(
         &state,
@@ -2871,13 +2793,7 @@ pub async fn sync_pipeline_ios_signing(
     auth: AuthUser,
     Path(pipeline_id): Path<String>,
 ) -> ApiResult<SyncPipelineIosSigningResponse> {
-    require_pipeline_manage(
-        &state.db,
-        &auth,
-        &pipeline_id,
-        "Failed to sync iOS signing settings",
-    )
-    .await?;
+    require_pipeline_manage(&state.db, &auth, &pipeline_id).await?;
     let (settings, creds) = load_pipeline_api_context(
         &state.db,
         &state.encryption_key,
@@ -2927,12 +2843,7 @@ pub async fn get_job_ios_signing(
     runner_auth: RunnerAuth,
     headers: HeaderMap,
 ) -> ApiResult<RunnerIosSigningResponse> {
-    if runner_auth.runner_id != runner_id {
-        return Err(forbidden(
-            "runner_mismatch",
-            "Runner token does not match the requested runner ID",
-        ));
-    }
+    runner_auth.require(&runner_id)?;
 
     let pipeline_id =
         require_active_job_signing_grant(&state.db, &job_id, &runner_id, &headers).await?;
@@ -3192,7 +3103,6 @@ mod tests {
                 .push(apple_api::AppleCertificateRecord {
                     certificate_id: self.certificate.certificate_id.clone(),
                     certificate_content: None,
-                    certificate_type: Some("DISTRIBUTION".to_string()),
                     serial_number: self.certificate.metadata.serial_number.clone(),
                     expiration_date: None,
                 });

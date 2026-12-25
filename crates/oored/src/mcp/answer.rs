@@ -5,8 +5,6 @@ use oore_ops::OpError;
 use rmcp::model::{CallToolResult, ContentBlock, JsonObject};
 use serde_json::{Value, json};
 
-use super::client::ApiFailure;
-
 /// The code of a call that needs the `read_admin` ability.
 pub const ADMIN_READ_NOT_ALLOWED: &str = "admin_read_not_allowed";
 
@@ -99,12 +97,6 @@ impl From<OpError> for ToolError {
             hint: hint.map(|hint| oore_ops::name_operations(&hint, |meta| meta.tool.to_string())),
             approval: error.approval,
         }
-    }
-}
-
-impl From<ApiFailure> for ToolError {
-    fn from(failure: ApiFailure) -> Self {
-        OpError::from(failure).into()
     }
 }
 

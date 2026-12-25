@@ -1,8 +1,5 @@
 //! Device installation links for Android APK and signed iOS ad-hoc artifacts.
 
-use crate::util::ApiFailure;
-use crate::util::log_internal_err;
-use crate::util::{not_found, unauthorized};
 use std::sync::Arc;
 
 use axum::Json;
@@ -17,7 +14,7 @@ use url::Url;
 
 use crate::AppState;
 use crate::artifact_tokens::{
-    ValidatedDownloadToken, create_download_token_for, validate_download_token,
+    ValidatedDownloadToken, create_download_token, validate_download_token,
 };
 use crate::extractors::AuthUser;
 use crate::instance_settings::{
@@ -26,9 +23,10 @@ use crate::instance_settings::{
 use crate::project_rbac::{
     ProjectPermission, require_project_permission, resolve_effective_project_role,
 };
-use crate::util::{api_err, map_store_error, now_unix};
-
-use crate::util::ApiResult;
+use crate::util::{
+    ApiFailure, ApiResult, api_err, log_internal_err, map_store_error, not_found, now_unix,
+    unauthorized,
+};
 
 const INSTALL_TOKEN_TTL_SECS: i64 = 60 * 60;
 
@@ -144,15 +142,6 @@ fn parse_ios_manifest_metadata(metadata: &Value) -> Result<IosManifestMetadata, 
     })
 }
 
-fn escape_xml(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
-}
-
 fn ios_manifest(metadata: &IosManifestMetadata, download_url: &str) -> String {
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -189,12 +178,12 @@ fn ios_manifest(metadata: &IosManifestMetadata, download_url: &str) -> String {
 </dict>
 </plist>
 "#,
-        escape_xml(download_url),
-        escape_xml(&metadata.bundle_identifier),
-        escape_xml(&metadata.build_number),
-        escape_xml(&metadata.version),
-        escape_xml(&metadata.build_number),
-        escape_xml(&metadata.display_name),
+        crate::util::html_escape(download_url),
+        crate::util::html_escape(&metadata.bundle_identifier),
+        crate::util::html_escape(&metadata.build_number),
+        crate::util::html_escape(&metadata.version),
+        crate::util::html_escape(&metadata.build_number),
+        crate::util::html_escape(&metadata.display_name),
     )
 }
 
@@ -328,16 +317,7 @@ async fn mint_install_link(
 ) -> Result<(ArtifactInstallLinkResponse, String, String), ApiFailure> {
     let pool = state.db.clone();
     let now = now_unix();
-    if artifact
-        .expires_at
-        .is_some_and(|expires_at| expires_at <= now)
-    {
-        return Err(api_err(
-            StatusCode::GONE,
-            "artifact_expired",
-            "This artifact has expired",
-        ));
-    }
+    crate::artifacts::refuse_expired(artifact.expires_at)?;
 
     let platform = install_platform(&artifact.artifact_type, &artifact.metadata)?;
 
@@ -358,7 +338,7 @@ async fn mint_install_link(
         .map(|expires_at| (expires_at - now).min(INSTALL_TOKEN_TTL_SECS))
         .unwrap_or(INSTALL_TOKEN_TTL_SECS);
     let (token_id, token, prefix, expires_at) =
-        create_download_token_for(&pool, &artifact.id, user_id, ttl_secs, false, purpose)
+        create_download_token(&pool, &artifact.id, user_id, ttl_secs, false, purpose)
             .await
             .map_err(log_internal_err(
                 "db_error",
@@ -494,16 +474,7 @@ pub async fn ios_install_manifest(
         })?;
 
     let artifact = load_install_artifact(&pool, &validated.artifact_id).await?;
-    if artifact
-        .expires_at
-        .is_some_and(|expires_at| expires_at <= now_unix())
-    {
-        return Err(api_err(
-            StatusCode::GONE,
-            "artifact_expired",
-            "This artifact has expired",
-        ));
-    }
+    crate::artifacts::refuse_expired(artifact.expires_at)?;
     if artifact.artifact_type != "ipa" {
         return Err(api_err(
             StatusCode::UNPROCESSABLE_ENTITY,
