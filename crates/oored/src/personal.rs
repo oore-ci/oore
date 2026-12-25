@@ -24,9 +24,7 @@ use tracing::{error, warn};
 use crate::AppState;
 use crate::crypto;
 use crate::extractors::AuthUser;
-use crate::project_rbac::{
-    ProjectPermission, require_project_permission, resolve_effective_project_role,
-};
+use crate::project_rbac::{ProjectPermission, require_project_access};
 use crate::util::{
     ApiFailure, ApiResult, SqliteRowExt, bad_request, conflict, html_escape, map_store_error,
     median_upper as median, now_unix,
@@ -209,15 +207,8 @@ async fn require_readable(
     auth: &AuthUser,
     project_id: &str,
 ) -> Result<(), ApiFailure> {
-    let effective = resolve_effective_project_role(
-        &state.db,
-        &auth.0.user_id,
-        &auth.0.role,
-        project_id,
-        &auth.0.auth_source,
-    )
-    .await?;
-    require_project_permission(&effective, ProjectPermission::Read)
+    require_project_access(&state.db, &auth.0, project_id, ProjectPermission::Read).await?;
+    Ok(())
 }
 
 /// `PUT /v1/projects/{project_id}/favorite` — pin an app for yourself.

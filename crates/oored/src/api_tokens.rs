@@ -81,6 +81,7 @@ pub async fn create_api_token<'e, E>(
     role: &str,
     expires_at: Option<i64>,
     limits: &TokenLimits,
+    issued_by: Option<&str>,
 ) -> Result<CreatedApiToken, sqlx::Error>
 where
     E: sqlx::Executor<'e, Database = Sqlite>,
@@ -97,8 +98,8 @@ where
         .then(|| encode_list(limits.approval_abilities.iter().map(|a| a.as_str())));
 
     sqlx::query(
-        "INSERT INTO api_tokens (id, name, token_hash, prefix, created_by, role, expires_at, created_at, abilities, project_ids, approval_abilities) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        "INSERT INTO api_tokens (id, name, token_hash, prefix, created_by, role, expires_at, created_at, abilities, project_ids, approval_abilities, issued_by) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
     )
     .bind(&id)
     .bind(name)
@@ -111,6 +112,7 @@ where
     .bind(abilities)
     .bind(project_ids)
     .bind(approval_abilities)
+    .bind(issued_by)
     .execute(executor)
     .await?;
 
@@ -459,18 +461,10 @@ pub async fn create_api_token_handler(
         &req.role,
         expires_at,
         &limits,
+        service_account.is_some().then_some(auth.0.user_id.as_str()),
     )
     .await
     .map_err(log_internal_err("db_error", "Failed to create API token"))?;
-    if service_account.is_some()
-        && let Err(e) = sqlx::query("UPDATE api_tokens SET issued_by = ?1 WHERE id = ?2")
-            .bind(&auth.0.user_id)
-            .bind(&created.id)
-            .execute(&pool)
-            .await
-    {
-        error!(error = %e, "failed to record who made a service account token");
-    }
     let abilities = limits.abilities;
 
     let mut details = format!(
@@ -1110,11 +1104,8 @@ mod tests {
                 permission
             ));
         }
-        assert_eq!(rbac::ability_for("users", "read"), A::Read);
-        assert_eq!(rbac::ability_for("builds", "cancel"), A::Build);
-        assert_eq!(rbac::ability_for("artifacts", "write"), A::Build);
-        assert_eq!(rbac::ability_for("pipelines", "write"), A::Manage);
-        assert_eq!(rbac::ability_for("instance_settings", "write"), A::Manage);
-        assert_eq!(rbac::ability_for("api_tokens", "delete"), A::Manage);
+        assert_eq!(rbac::ability_for("read"), A::Read);
+        assert_eq!(rbac::ability_for("cancel"), A::Manage);
+        assert_eq!(rbac::ability_for("write"), A::Manage);
     }
 }

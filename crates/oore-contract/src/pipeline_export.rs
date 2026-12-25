@@ -18,13 +18,13 @@ use crate::pipeline_config::{
     plan_execution_config, platform_key, platform_title,
 };
 use crate::pipeline_migrate::{
-    Behaviour, Step, is_flow_safe, isolation_name, push_comment, push_list, push_step, scalar,
-    step_name, unique_name,
+    Behaviour, Step, push_artifacts, push_comment, push_env, push_flutter_version, push_list,
+    push_settings, push_step, scalar, unique_name, user_steps,
 };
 use crate::{
-    AppStoreDestination, AppStorePublishConfig, BuildIsolation, BuildPlatform,
-    GooglePlayPublishConfig, PipelineExecutionConfig, TriggerConfig,
-    default_artifact_patterns_for_platforms, normalize_runner_labels,
+    AppStoreDestination, AppStorePublishConfig, BuildPlatform, GooglePlayPublishConfig,
+    PipelineExecutionConfig, TriggerConfig, default_artifact_patterns_for_platforms,
+    normalize_runner_labels,
 };
 
 /// What the pipeline editor holds, as the daemon stores it.
@@ -48,8 +48,6 @@ pub struct FormExport {
     /// Settings that stay with the pipeline instead of moving to the file.
     pub notes: Vec<String>,
 }
-
-const ARTIFACTS_ANCHOR: &str = "artifacts";
 
 /// The `on` a pipeline's trigger settings map to.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -205,19 +203,7 @@ pub fn export_form_settings(settings: FormSettings<'_>) -> Result<FormExport, St
         .iter()
         .map(|target| format!("Build {}", platform_title(&target.platform)))
         .collect();
-    let user_steps = |names: &mut HashSet<String>, commands: &[String]| -> Vec<Step> {
-        commands
-            .iter()
-            .map(|command| {
-                let run = command.trim().to_string();
-                Step {
-                    name: unique_name(names, &step_name(&run)),
-                    run,
-                    comments: Vec::new(),
-                }
-            })
-            .collect()
-    };
+
     let mut pre_build = vec![Step {
         name: unique_name(&mut names, "Get packages"),
         run: "flutter pub get".to_string(),
@@ -278,24 +264,12 @@ pub fn export_form_settings(settings: FormSettings<'_>) -> Result<FormExport, St
     }
     out.push_str("version: 2\n");
 
-    out.push('\n');
-    match config
-        .flutter_version
-        .as_deref()
-        .map(str::trim)
-        .filter(|version| !version.is_empty())
-    {
-        Some(version) => {
-            out.push_str("app:\n");
-            push_comment(&mut out, 2, "A .fvmrc file still takes precedence.");
-            out.push_str(&format!("  flutter:{}\n", scalar(version, 2)));
-        }
-        None => push_comment(
-            &mut out,
-            0,
-            "No Flutter version is pinned: a .fvmrc file, else the runner's Flutter, decides. Set app.flutter to pin one.",
-        ),
-    }
+    push_flutter_version(
+        &mut out,
+        config.flutter_version.as_deref(),
+        "A .fvmrc file still takes precedence.",
+        "No Flutter version is pinned: a .fvmrc file, else the runner's Flutter, decides. Set app.flutter to pin one.",
+    );
 
     out.push_str("\ntargets:\n");
     let artifacts_warning = warnings.iter().any(|w| w.contains("collects no artifacts"));
@@ -313,20 +287,13 @@ pub fn export_form_settings(settings: FormSettings<'_>) -> Result<FormExport, St
             );
         }
         if explicit_artifacts {
-            if targets.len() == 1 {
-                out.push_str("    artifacts:\n");
-                push_list(&mut out, 6, &artifacts);
-            } else if index == 0 {
-                push_comment(
-                    &mut out,
-                    4,
-                    "The pipeline collects one artifact list for the whole build, so every target uses it.",
-                );
-                out.push_str(&format!("    artifacts: &{ARTIFACTS_ANCHOR}\n"));
-                push_list(&mut out, 6, &artifacts);
-            } else {
-                out.push_str(&format!("    artifacts: *{ARTIFACTS_ANCHOR}\n"));
-            }
+            push_artifacts(
+                &mut out,
+                &artifacts,
+                index,
+                targets.len(),
+                "The pipeline collects one artifact list for the whole build, so every target uses it.",
+            );
         }
         if target.play.is_some() || target.testflight.is_some() {
             out.push_str("    publish:\n");
@@ -374,14 +341,7 @@ pub fn export_form_settings(settings: FormSettings<'_>) -> Result<FormExport, St
             0,
             "Copied from the pipeline's environment variables. Anyone who can read the repository can read these values: keep sensitive ones in secrets and reference them as ${{ secrets.NAME }}.",
         );
-        out.push_str("env:\n");
-        for entry in &config.env {
-            out.push_str(&format!(
-                "  {}:{}\n",
-                scalar(entry.key.trim(), 0).trim_start(),
-                scalar(entry.value.trim(), 2)
-            ));
-        }
+        push_env(&mut out, &config.env);
     }
 
     if let Some(on) = &on {
@@ -394,32 +354,12 @@ pub fn export_form_settings(settings: FormSettings<'_>) -> Result<FormExport, St
         render_on(&mut out, on);
     }
 
-    let mut extra = String::new();
-    if config.build_number_offset != 0 {
-        extra.push_str(&format!(
-            "build_number_offset: {}\n",
-            config.build_number_offset
-        ));
-    }
-    if !runs_on.is_empty() {
-        extra.push_str("runs_on:");
-        if runs_on.iter().all(|label| is_flow_safe(label)) {
-            extra.push_str(&format!(" [{}]\n", runs_on.join(", ")));
-        } else {
-            extra.push('\n');
-            push_list(&mut extra, 2, &runs_on);
-        }
-    }
-    if config.isolation != BuildIsolation::default() {
-        extra.push_str(&format!(
-            "isolation: {}\n",
-            isolation_name(config.isolation)
-        ));
-    }
-    if !extra.is_empty() {
-        out.push('\n');
-        out.push_str(&extra);
-    }
+    push_settings(
+        &mut out,
+        config.build_number_offset,
+        &runs_on,
+        config.isolation,
+    );
 
     let export = FormExport {
         yaml: out,

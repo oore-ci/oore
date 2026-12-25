@@ -1,11 +1,11 @@
-use crate::util::{ApiFailure, bad_gateway, conflict, log_bad_gateway, log_internal_err, now_unix};
+use crate::util::{ApiFailure, bad_gateway, conflict, log_internal_err, now_unix};
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use oore_contract::IosExportMethod;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tracing::{error, warn};
 use uuid::Uuid;
 
-const DEFAULT_APP_STORE_CONNECT_API_BASE: &str = "https://api.appstoreconnect.apple.com";
+const API_BASE: &str = "https://api.appstoreconnect.apple.com";
 
 #[derive(Debug, Clone)]
 pub struct AppleApiCredentials {
@@ -14,37 +14,47 @@ pub struct AppleApiCredentials {
     pub private_key_pem: String,
 }
 
-#[derive(Debug, Clone)]
-pub struct AppleDeviceRecord {
-    pub device_id: String,
-    pub udid: String,
+/// One App Store Connect object, in the API's shape.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Resource<T> {
+    pub id: String,
+    pub attributes: T,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DeviceAttributes {
     pub name: String,
+    pub udid: String,
     pub platform: String,
     pub status: String,
 }
 
-#[derive(Debug, Clone)]
-pub struct AppleBundleIdRecord {
-    pub bundle_id_id: String,
+#[derive(Debug, Clone, Deserialize)]
+pub struct BundleIdAttributes {
     pub identifier: String,
 }
 
-#[derive(Debug, Clone)]
-pub struct AppleCertificateRecord {
-    pub certificate_id: String,
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CertificateAttributes {
     pub certificate_content: Option<String>,
     pub serial_number: Option<String>,
     pub expiration_date: Option<String>,
 }
 
-#[derive(Debug, Clone)]
-pub struct AppleProfileRecord {
-    pub profile_id: String,
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileAttributes {
     pub name: String,
     pub uuid: Option<String>,
     pub expiration_date: Option<String>,
     pub profile_content: Option<String>,
 }
+
+pub type AppleDevice = Resource<DeviceAttributes>;
+pub type AppleBundleId = Resource<BundleIdAttributes>;
+pub type AppleCertificate = Resource<CertificateAttributes>;
+pub type AppleProfile = Resource<ProfileAttributes>;
 
 #[derive(Serialize)]
 struct AppleJwtClaims {
@@ -72,63 +82,6 @@ struct AppleApiDataResponse<T> {
 }
 
 #[derive(Debug, Deserialize)]
-struct AppleDeviceData {
-    id: String,
-    attributes: AppleDeviceAttributes,
-}
-
-#[derive(Debug, Deserialize)]
-struct AppleDeviceAttributes {
-    name: String,
-    udid: String,
-    platform: String,
-    status: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct AppleBundleIdData {
-    id: String,
-    attributes: AppleBundleIdAttributes,
-}
-
-#[derive(Debug, Deserialize)]
-struct AppleBundleIdAttributes {
-    identifier: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct AppleCertificateData {
-    id: String,
-    attributes: AppleCertificateAttributes,
-}
-
-#[derive(Debug, Deserialize)]
-struct AppleCertificateAttributes {
-    #[serde(rename = "certificateContent")]
-    certificate_content: Option<String>,
-    #[serde(rename = "serialNumber")]
-    serial_number: Option<String>,
-    #[serde(rename = "expirationDate")]
-    expiration_date: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct AppleProfileData {
-    id: String,
-    attributes: AppleProfileAttributes,
-}
-
-#[derive(Debug, Deserialize)]
-struct AppleProfileAttributes {
-    name: String,
-    uuid: Option<String>,
-    #[serde(rename = "expirationDate")]
-    expiration_date: Option<String>,
-    #[serde(rename = "profileContent")]
-    profile_content: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
 struct AppleApiErrorEnvelope {
     errors: Vec<AppleApiError>,
 }
@@ -140,16 +93,8 @@ struct AppleApiError {
     title: Option<String>,
 }
 
-fn app_store_connect_api_base() -> String {
-    std::env::var("OORE_APP_STORE_CONNECT_API_BASE_URL")
-        .ok()
-        .map(|value| value.trim().trim_end_matches('/').to_string())
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| DEFAULT_APP_STORE_CONNECT_API_BASE.to_string())
-}
-
 pub(crate) fn endpoint(path: &str) -> String {
-    format!("{}{}", app_store_connect_api_base(), path)
+    format!("{API_BASE}{path}")
 }
 
 pub(crate) fn generate_app_store_connect_jwt(
@@ -278,46 +223,45 @@ fn certificate_limit_error(body: &str) -> ApiFailure {
     )
 }
 
-fn to_device_record(data: AppleDeviceData) -> AppleDeviceRecord {
-    AppleDeviceRecord {
-        device_id: data.id,
-        udid: data.attributes.udid,
-        name: data.attributes.name,
-        platform: data.attributes.platform,
-        status: data.attributes.status,
-    }
+async fn send(
+    request: reqwest::RequestBuilder,
+    jwt: &str,
+    scope: &str,
+) -> Result<reqwest::Response, ApiFailure> {
+    request.bearer_auth(jwt).send().await.map_err(|e| {
+        error!(error = %e, scope, "failed to reach App Store Connect");
+        bad_gateway("apple_api_error", format!("{scope} did not reach Apple"))
+    })
 }
 
-fn to_bundle_id_record(data: AppleBundleIdData) -> AppleBundleIdRecord {
-    AppleBundleIdRecord {
-        bundle_id_id: data.id,
-        identifier: data.attributes.identifier,
+/// Reads an answer of `send`. Anything but success is Apple's refusal.
+async fn read<T: DeserializeOwned>(
+    response: reqwest::Response,
+    scope: &str,
+) -> Result<T, ApiFailure> {
+    let status = response.status();
+    if !status.is_success() {
+        let body = response.text().await.unwrap_or_default();
+        return Err(map_upstream_error(scope, status, &body));
     }
+    response.json().await.map_err(|e| {
+        error!(error = %e, scope, "failed to read the App Store Connect response");
+        bad_gateway("apple_api_error", format!("Invalid response from {scope}"))
+    })
 }
 
-fn to_certificate_record(data: AppleCertificateData) -> AppleCertificateRecord {
-    AppleCertificateRecord {
-        certificate_id: data.id,
-        certificate_content: data.attributes.certificate_content,
-        serial_number: data.attributes.serial_number,
-        expiration_date: data.attributes.expiration_date,
-    }
-}
-
-fn to_profile_record(data: AppleProfileData) -> AppleProfileRecord {
-    AppleProfileRecord {
-        profile_id: data.id,
-        name: data.attributes.name,
-        uuid: data.attributes.uuid,
-        expiration_date: data.attributes.expiration_date,
-        profile_content: data.attributes.profile_content,
-    }
+async fn call<T: DeserializeOwned>(
+    request: reqwest::RequestBuilder,
+    jwt: &str,
+    scope: &str,
+) -> Result<T, ApiFailure> {
+    read(send(request, jwt, scope).await?, scope).await
 }
 
 pub async fn list_devices(
     client: &reqwest::Client,
     creds: &AppleApiCredentials,
-) -> Result<Vec<AppleDeviceRecord>, ApiFailure> {
+) -> Result<Vec<AppleDevice>, ApiFailure> {
     let jwt = generate_app_store_connect_jwt(creds)?;
     let mut devices = Vec::new();
     let mut request = client.get(endpoint("/v1/devices")).query(&[
@@ -325,25 +269,9 @@ pub async fn list_devices(
         ("fields[devices]", "name,platform,udid,status,addedDate"),
     ]);
     loop {
-        let resp = request
-            .bearer_auth(&jwt)
-            .send()
-            .await
-            .map_err(log_bad_gateway(
-                "apple_api_error",
-                "Failed to list devices from Apple",
-            ))?;
-
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            return Err(map_upstream_error("Apple device list", status, &body));
-        }
-
-        let payload: AppleApiListResponse<AppleDeviceData> = resp.json().await.map_err(
-            log_bad_gateway("apple_api_error", "Invalid response from Apple device list"),
-        )?;
-        devices.extend(payload.data.into_iter().map(to_device_record));
+        let payload: AppleApiListResponse<AppleDevice> =
+            call(request, &jwt, "Apple device list").await?;
+        devices.extend(payload.data);
         match payload.links.next {
             // The token goes along, so only to the address asked first.
             Some(next) if next.starts_with(&endpoint("/v1/devices")) => {
@@ -366,7 +294,7 @@ pub async fn register_device(
     udid: &str,
     name: &str,
     platform: &str,
-) -> Result<AppleDeviceRecord, ApiFailure> {
+) -> Result<AppleDevice, ApiFailure> {
     let jwt = generate_app_store_connect_jwt(creds)?;
     let normalized_platform = match platform.to_ascii_uppercase().as_str() {
         "IOS" => "IOS",
@@ -388,127 +316,59 @@ pub async fn register_device(
         }
     });
 
-    let resp = client
-        .post(endpoint("/v1/devices"))
-        .bearer_auth(jwt)
-        .json(&body)
-        .send()
-        .await
-        .map_err(log_bad_gateway(
-            "apple_api_error",
-            "Failed to register device with Apple",
-        ))?;
-
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        return Err(map_upstream_error(
-            "Apple device registration",
-            status,
-            &body,
-        ));
-    }
-
-    let payload: AppleApiDataResponse<AppleDeviceData> =
-        resp.json().await.map_err(log_bad_gateway(
-            "apple_api_error",
-            "Invalid response from Apple device registration",
-        ))?;
-
-    Ok(to_device_record(payload.data))
+    let payload: AppleApiDataResponse<_> = call(
+        client.post(endpoint("/v1/devices")).json(&body),
+        &jwt,
+        "Apple device registration",
+    )
+    .await?;
+    Ok(payload.data)
 }
 
 pub async fn list_bundle_ids(
     client: &reqwest::Client,
     creds: &AppleApiCredentials,
     bundle_identifiers: &[String],
-) -> Result<Vec<AppleBundleIdRecord>, ApiFailure> {
+) -> Result<Vec<AppleBundleId>, ApiFailure> {
     let jwt = generate_app_store_connect_jwt(creds)?;
-    let mut req = client
-        .get(endpoint("/v1/bundleIds"))
-        .query(&[
-            ("limit", "200"),
-            ("fields[bundleIds]", "identifier,name,platform"),
-            ("filter[platform]", "IOS"),
-        ])
-        .bearer_auth(jwt);
+    let mut req = client.get(endpoint("/v1/bundleIds")).query(&[
+        ("limit", "200"),
+        ("fields[bundleIds]", "identifier,name,platform"),
+        ("filter[platform]", "IOS"),
+    ]);
 
     if !bundle_identifiers.is_empty() {
         req = req.query(&[("filter[identifier]", bundle_identifiers.join(","))]);
     }
 
-    let resp = req.send().await.map_err(log_bad_gateway(
-        "apple_api_error",
-        "Failed to list bundle identifiers from Apple",
-    ))?;
-
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        return Err(map_upstream_error(
-            "Apple bundle identifier lookup",
-            status,
-            &body,
-        ));
-    }
-
-    let payload: AppleApiListResponse<AppleBundleIdData> =
-        resp.json().await.map_err(log_bad_gateway(
-            "apple_api_error",
-            "Invalid response from Apple bundle identifier lookup",
-        ))?;
-
-    Ok(payload.data.into_iter().map(to_bundle_id_record).collect())
+    let payload: AppleApiListResponse<_> =
+        call(req, &jwt, "Apple bundle identifier lookup").await?;
+    Ok(payload.data)
 }
 
 pub async fn list_distribution_certificates(
     client: &reqwest::Client,
     creds: &AppleApiCredentials,
-) -> Result<Vec<AppleCertificateRecord>, ApiFailure> {
+) -> Result<Vec<AppleCertificate>, ApiFailure> {
     let jwt = generate_app_store_connect_jwt(creds)?;
-    let resp = client
-        .get(endpoint("/v1/certificates"))
-        .query(&[
-            ("limit", "200"),
-            // Apple may return modern "DISTRIBUTION" and legacy "IOS_DISTRIBUTION".
-            ("filter[certificateType]", "DISTRIBUTION,IOS_DISTRIBUTION"),
-            (
-                "fields[certificates]",
-                "certificateType,serialNumber,expirationDate,certificateContent,activated",
-            ),
-        ])
-        .bearer_auth(jwt)
-        .send()
-        .await
-        .map_err(log_bad_gateway(
-            "apple_api_error",
-            "Failed to list certificates from Apple",
-        ))?;
-
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        return Err(map_upstream_error("Apple certificate list", status, &body));
-    }
-
-    let payload: AppleApiListResponse<AppleCertificateData> =
-        resp.json().await.map_err(log_bad_gateway(
-            "apple_api_error",
-            "Invalid response from Apple certificate list",
-        ))?;
-
-    Ok(payload
-        .data
-        .into_iter()
-        .map(to_certificate_record)
-        .collect())
+    let request = client.get(endpoint("/v1/certificates")).query(&[
+        ("limit", "200"),
+        // Apple may return modern "DISTRIBUTION" and legacy "IOS_DISTRIBUTION".
+        ("filter[certificateType]", "DISTRIBUTION,IOS_DISTRIBUTION"),
+        (
+            "fields[certificates]",
+            "certificateType,serialNumber,expirationDate,certificateContent,activated",
+        ),
+    ]);
+    let payload: AppleApiListResponse<_> = call(request, &jwt, "Apple certificate list").await?;
+    Ok(payload.data)
 }
 
 pub async fn create_distribution_certificate(
     client: &reqwest::Client,
     creds: &AppleApiCredentials,
     csr_content: &str,
-) -> Result<AppleCertificateRecord, ApiFailure> {
+) -> Result<AppleCertificate, ApiFailure> {
     enum Failed {
         /// Apple said no to this type, so no certificate was made.
         Rejected(ApiFailure),
@@ -522,7 +382,7 @@ pub async fn create_distribution_certificate(
         jwt: &str,
         csr_content: &str,
         certificate_type: &str,
-    ) -> Result<AppleCertificateRecord, Failed> {
+    ) -> Result<AppleCertificate, Failed> {
         let body = serde_json::json!({
             "data": {
                 "type": "certificates",
@@ -533,52 +393,24 @@ pub async fn create_distribution_certificate(
             }
         });
 
-        let resp = client
-            .post(endpoint("/v1/certificates"))
-            .bearer_auth(jwt)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| {
-                error!(
-                    error = %e,
-                    certificate_type = %certificate_type,
-                    "failed to call App Store Connect create certificate API"
-                );
-                Failed::Stop(bad_gateway(
-                    "apple_api_error",
-                    "Failed to create iOS distribution certificate",
-                ))
-            })?;
-
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            if status == reqwest::StatusCode::CONFLICT {
-                return Err(Failed::Stop(certificate_limit_error(&body)));
-            }
-            let error = map_upstream_error("Apple certificate creation", status, &body);
-            return Err(if status.is_client_error() {
-                Failed::Rejected(error)
-            } else {
-                Failed::Stop(error)
-            });
+        let scope = "Apple certificate creation";
+        let request = client.post(endpoint("/v1/certificates")).json(&body);
+        let response = send(request, jwt, scope).await.map_err(Failed::Stop)?;
+        let status = response.status();
+        if status == reqwest::StatusCode::CONFLICT {
+            let body = response.text().await.unwrap_or_default();
+            return Err(Failed::Stop(certificate_limit_error(&body)));
         }
-
-        let payload: AppleApiDataResponse<AppleCertificateData> =
-            resp.json().await.map_err(|e| {
-                error!(
-                    error = %e,
-                    certificate_type = %certificate_type,
-                    "failed to parse App Store Connect certificate creation response"
-                );
-                Failed::Stop(bad_gateway(
-                    "apple_api_error",
-                    "Invalid response from Apple certificate creation",
-                ))
-            })?;
-
-        Ok(to_certificate_record(payload.data))
+        read::<AppleApiDataResponse<_>>(response, scope)
+            .await
+            .map(|payload| payload.data)
+            .map_err(|error| {
+                if status.is_client_error() {
+                    Failed::Rejected(error)
+                } else {
+                    Failed::Stop(error)
+                }
+            })
     }
 
     let jwt = generate_app_store_connect_jwt(creds)?;
@@ -599,26 +431,16 @@ pub async fn revoke_certificate(
     certificate_id: &str,
 ) -> Result<(), ApiFailure> {
     let jwt = generate_app_store_connect_jwt(creds)?;
-    let resp = client
-        .delete(endpoint(&format!(
-            "/v1/certificates/{}",
-            urlencoding::encode(certificate_id)
-        )))
-        .bearer_auth(jwt)
-        .send()
-        .await
-        .map_err(log_bad_gateway(
-            "apple_api_error",
-            "Failed to revoke a certificate at Apple",
-        ))?;
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        return Err(map_upstream_error(
-            "Apple certificate revocation",
-            status,
-            &body,
-        ));
+    let scope = "Apple certificate revocation";
+    let request = client.delete(endpoint(&format!(
+        "/v1/certificates/{}",
+        urlencoding::encode(certificate_id)
+    )));
+    let response = send(request, &jwt, scope).await?;
+    let status = response.status();
+    if !status.is_success() {
+        let body = response.text().await.unwrap_or_default();
+        return Err(map_upstream_error(scope, status, &body));
     }
     Ok(())
 }
@@ -639,7 +461,7 @@ pub async fn create_profile(
     bundle_id_id: &str,
     certificate_ids: &[String],
     device_ids: &[String],
-) -> Result<AppleProfileRecord, ApiFailure> {
+) -> Result<AppleProfile, ApiFailure> {
     let jwt = generate_app_store_connect_jwt(creds)?;
 
     let device_data: Vec<serde_json::Value> = device_ids
@@ -678,78 +500,26 @@ pub async fn create_profile(
         }
     });
 
-    let resp = client
-        .post(endpoint("/v1/profiles"))
-        .bearer_auth(jwt)
-        .json(&body)
-        .send()
-        .await
-        .map_err(log_bad_gateway(
-            "apple_api_error",
-            "Failed to create iOS provisioning profile",
-        ))?;
-
-    let resp_status = resp.status();
-    if resp_status == reqwest::StatusCode::CONFLICT {
-        let body_text = resp.text().await.unwrap_or_default();
-        if !should_retry_profile_create_after_conflict(&body_text) {
-            return Err(map_upstream_error(
-                "Apple profile creation",
-                resp_status,
-                &body_text,
-            ));
+    let scope = "Apple profile creation";
+    let create = |body: &serde_json::Value| client.post(endpoint("/v1/profiles")).json(body);
+    let mut response = send(create(&body), &jwt, scope).await?;
+    if response.status() == reqwest::StatusCode::CONFLICT {
+        let status = response.status();
+        let answer = response.text().await.unwrap_or_default();
+        if !should_retry_profile_create_after_conflict(&answer) {
+            return Err(map_upstream_error(scope, status, &answer));
         }
         warn!(
             profile_name = %profile_name,
-            response = %body_text,
+            response = %answer,
             "Apple profile creation returned 409 Conflict; retrying with a unique name"
         );
         body["data"]["attributes"]["name"] =
             serde_json::Value::String(format!("oore-{}", Uuid::new_v4()));
-        let retry_jwt = generate_app_store_connect_jwt(creds)?;
-        let retry_resp = client
-            .post(endpoint("/v1/profiles"))
-            .bearer_auth(retry_jwt)
-            .json(&body)
-            .send()
-            .await
-            .map_err(log_bad_gateway(
-                "apple_api_error",
-                "Failed to create iOS provisioning profile on retry",
-            ))?;
-        if !retry_resp.status().is_success() {
-            let retry_status = retry_resp.status();
-            let retry_body = retry_resp.text().await.unwrap_or_default();
-            return Err(map_upstream_error(
-                "Apple profile creation (retry with unique name)",
-                retry_status,
-                &retry_body,
-            ));
-        }
-        let payload: AppleApiDataResponse<AppleProfileData> =
-            retry_resp.json().await.map_err(log_bad_gateway(
-                "apple_api_error",
-                "Invalid response from Apple profile creation retry",
-            ))?;
-        return Ok(to_profile_record(payload.data));
+        response = send(create(&body), &jwt, scope).await?;
     }
-
-    if !resp_status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
-        return Err(map_upstream_error(
-            "Apple profile creation",
-            resp_status,
-            &body,
-        ));
-    }
-
-    let payload: AppleApiDataResponse<AppleProfileData> =
-        resp.json().await.map_err(log_bad_gateway(
-            "apple_api_error",
-            "Invalid response from Apple profile creation",
-        ))?;
-
-    Ok(to_profile_record(payload.data))
+    let payload: AppleApiDataResponse<_> = read(response, scope).await?;
+    Ok(payload.data)
 }
 
 #[cfg(test)]

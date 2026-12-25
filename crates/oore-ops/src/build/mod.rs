@@ -11,7 +11,7 @@ mod wait;
 
 use oore_contract::{Build, BuildStatus};
 
-pub use diagnose::{DiagnoseBuild, Diagnosis};
+pub use diagnose::DiagnoseBuild;
 pub use files::{GetInstallLinks, ListArtifacts};
 pub use list::ListBuilds;
 pub use log::ReadBuildLog;

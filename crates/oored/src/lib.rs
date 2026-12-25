@@ -118,7 +118,7 @@ use oore_contract::{
     SetupOidcVerifyRequest, SetupOidcVerifyResponse, SetupPreferencesRequest,
     SetupPreferencesResponse, SetupSessionRecord, SetupState, SetupStateFile, SetupStatus,
     SetupSummaryResponse, SetupTrustedProxyClaimOwnerResponse, SetupTrustedProxyConfigureRequest,
-    SetupTrustedProxyConfigureResponse,
+    SetupTrustedProxyConfigureResponse, local_subject_for_email, trusted_proxy_subject_for_email,
 };
 use serde_json::json;
 use sqlx::{Row, SqlitePool};
@@ -135,8 +135,7 @@ use crate::store::SetupStore;
 use crate::token::{generate_token, hash_token};
 use crate::util::{
     ApiFailure, ApiResult, api_err, bad_request, conflict, extract_bearer, forbidden, internal_err,
-    local_subject_for_email, log_bad_request, map_store_error, now_unix,
-    trusted_proxy_subject_for_email, unauthorized,
+    log_bad_request, map_store_error, now_unix, unauthorized,
 };
 
 pub struct AppState {
@@ -197,7 +196,7 @@ fn normalize_optional_setup_owner_email(
         return Ok(None);
     }
 
-    crate::instance_settings::normalize_email_value(trimmed)
+    oore_contract::normalize_email(trimmed)
         .map(Some)
         .ok_or_else(|| {
             bad_request(
@@ -317,52 +316,6 @@ fn parse_ip_token(raw: &str) -> Option<IpAddr> {
     None
 }
 
-fn parse_x_forwarded_for(headers: &HeaderMap) -> Option<IpAddr> {
-    let raw = headers.get("x-forwarded-for")?.to_str().ok()?;
-    // X-Forwarded-For: client, proxy1, proxy2. When a same-host proxy appends
-    // to a client-provided header, the first element can be attacker-controlled.
-    // For loopback-only enforcement, return a non-loopback IP if any is present.
-    let mut first: Option<IpAddr> = None;
-    for token in raw.split(',') {
-        let Some(ip) = parse_ip_token(token) else {
-            continue;
-        };
-        if first.is_none() {
-            first = Some(ip);
-        }
-        if !ip.is_loopback() {
-            return Some(ip);
-        }
-    }
-    first
-}
-
-fn parse_forwarded_for(headers: &HeaderMap) -> Option<IpAddr> {
-    let raw = headers.get("forwarded")?.to_str().ok()?;
-    // RFC 7239: Forwarded: for=<client-ip>;proto=https;by=<proxy-ip>
-    // Multiple values are comma-separated. The left-most entry can be
-    // attacker-controlled if an upstream proxy appends to an existing header.
-    let mut first: Option<IpAddr> = None;
-    for entry in raw.split(',') {
-        for part in entry.split(';') {
-            let part = part.trim();
-            let Some(rest) = part.strip_prefix("for=") else {
-                continue;
-            };
-            let Some(ip) = parse_ip_token(rest) else {
-                continue;
-            };
-            if first.is_none() {
-                first = Some(ip);
-            }
-            if !ip.is_loopback() {
-                return Some(ip);
-            }
-        }
-    }
-    first
-}
-
 /// Determine the effective client IP address for a request.
 ///
 /// For loopback peers, this optionally consults common forwarded headers that
@@ -379,28 +332,27 @@ pub fn effective_client_ip(peer_addr: SocketAddr, headers: &HeaderMap) -> IpAddr
         return peer_ip;
     }
 
-    // Collect candidates from trusted-by-loopback forwarded headers.
-    let mut candidates = Vec::new();
-
+    // Several values are comma-separated, client first. When a same-host proxy
+    // appends to a client-provided header, the left-most one can be
+    // attacker-controlled.
+    let list = |name| {
+        let value = headers.get(name).and_then(|value| value.to_str().ok());
+        value.unwrap_or_default().split(',')
+    };
     // Cloudflare: the true client IP (when set by a same-host tunnel/proxy).
-    if let Some(ip) = parse_ip_from_header(headers, "cf-connecting-ip") {
-        candidates.push(ip);
-    }
-
-    // RFC 7239
-    if let Some(ip) = parse_forwarded_for(headers) {
-        candidates.push(ip);
-    }
-
-    // De-facto standard
-    if let Some(ip) = parse_x_forwarded_for(headers) {
-        candidates.push(ip);
-    }
-
-    // Common nginx header
-    if let Some(ip) = parse_ip_from_header(headers, "x-real-ip") {
-        candidates.push(ip);
-    }
+    let candidates: Vec<IpAddr> = parse_ip_from_header(headers, "cf-connecting-ip")
+        .into_iter()
+        // RFC 7239: Forwarded: for=<client-ip>;proto=https;by=<proxy-ip>
+        .chain(
+            list("forwarded")
+                .flat_map(|entry| entry.split(';'))
+                .filter_map(|part| parse_ip_token(part.trim().strip_prefix("for=")?)),
+        )
+        // De-facto standard: client, proxy1, proxy2
+        .chain(list("x-forwarded-for").filter_map(parse_ip_token))
+        // Common nginx header
+        .chain(parse_ip_from_header(headers, "x-real-ip"))
+        .collect();
 
     // Prefer any non-loopback claim to prevent spoofed loopback prefixes from
     // bypassing loopback-only endpoints when a proxy appends the real client IP.
@@ -618,23 +570,19 @@ async fn load_setup_modes(state: &AppState) -> Result<(RuntimeMode, RemoteAuthMo
     Ok((runtime_mode, remote_auth_mode))
 }
 
-async fn commit_setup_oidc_pending(
-    state: &Arc<AppState>,
-    state_value: String,
-    pending_auth: PendingAuth,
-) -> Result<(), ApiFailure> {
-    let authorization = pending_auth.setup.as_ref().ok_or_else(|| {
-        internal_err(
-            "invalid_setup_authorization",
-            "Failed to bind the OIDC request to setup",
-        )
-    })?;
-
+/// The setup state, once it still matches the sign-in that `authorization`
+/// started. `store` is locked by the caller, so the state cannot change
+/// before the caller saves it.
+async fn recheck_setup_oidc(
+    state: &AppState,
+    store: &SetupStore,
+    authorization: &SetupOidcAuthorization,
+    redirect_uri: &str,
+) -> Result<SetupStateFile, ApiFailure> {
     let allowed_origins = state.allowed_origins.read().await.clone();
-    validate_redirect_uri(&pending_auth.redirect_uri, &allowed_origins)?;
+    validate_redirect_uri(redirect_uri, &allowed_origins)?;
 
-    let store = state.store.lock().await;
-    let mut sf = load_setup_state(&store).await?;
+    let mut sf = load_setup_state(store).await?;
     let (runtime_mode, remote_auth_mode) = load_setup_modes(state).await?;
     let generation = state
         .pending_auth
@@ -648,9 +596,25 @@ async fn commit_setup_oidc_pending(
         &generation,
         runtime_mode,
         remote_auth_mode,
-        &pending_auth.redirect_uri,
+        redirect_uri,
     )?;
+    Ok(sf)
+}
 
+async fn commit_setup_oidc_pending(
+    state: &Arc<AppState>,
+    state_value: String,
+    pending_auth: PendingAuth,
+) -> Result<(), ApiFailure> {
+    let authorization = pending_auth.setup.as_ref().ok_or_else(|| {
+        internal_err(
+            "invalid_setup_authorization",
+            "Failed to bind the OIDC request to setup",
+        )
+    })?;
+
+    let store = state.store.lock().await;
+    let sf = recheck_setup_oidc(state, &store, authorization, &pending_auth.redirect_uri).await?;
     save_setup_state(&store, &sf).await?;
 
     let now = pending_auth.created_at;
@@ -673,26 +637,8 @@ async fn validate_setup_oidc_callback(
     authorization: &SetupOidcAuthorization,
     redirect_uri: &str,
 ) -> Result<OidcConfig, ApiFailure> {
-    let allowed_origins = state.allowed_origins.read().await.clone();
-    validate_redirect_uri(redirect_uri, &allowed_origins)?;
-
     let store = state.store.lock().await;
-    let mut sf = load_setup_state(&store).await?;
-    let (runtime_mode, remote_auth_mode) = load_setup_modes(state).await?;
-    let generation = state
-        .pending_auth
-        .lock()
-        .await
-        .setup_generation()
-        .to_string();
-    validate_setup_oidc_authorization(
-        &mut sf,
-        authorization,
-        &generation,
-        runtime_mode,
-        remote_auth_mode,
-        redirect_uri,
-    )?;
+    let sf = recheck_setup_oidc(state, &store, authorization, redirect_uri).await?;
     let oidc_config = oidc_config_from_state_file(&sf, &state.encryption_key)?;
 
     save_setup_state(&store, &sf).await?;
@@ -707,26 +653,8 @@ async fn commit_setup_oidc_owner(
     email: &str,
     subject: &str,
 ) -> Result<Option<i64>, ApiFailure> {
-    let allowed_origins = state.allowed_origins.read().await.clone();
-    validate_redirect_uri(redirect_uri, &allowed_origins)?;
-
     let store = state.store.lock().await;
-    let mut sf = load_setup_state(&store).await?;
-    let (runtime_mode, remote_auth_mode) = load_setup_modes(state).await?;
-    let generation = state
-        .pending_auth
-        .lock()
-        .await
-        .setup_generation()
-        .to_string();
-    validate_setup_oidc_authorization(
-        &mut sf,
-        authorization,
-        &generation,
-        runtime_mode,
-        remote_auth_mode,
-        redirect_uri,
-    )?;
+    let mut sf = recheck_setup_oidc(state, &store, authorization, redirect_uri).await?;
 
     let now = now_unix();
     sf.owner = Some(OwnerRecord {
@@ -1591,7 +1519,7 @@ async fn complete_setup(
                 let header_value: String = row.try_get("user_email_header").unwrap_or_else(|_| {
                     crate::instance_settings::DEFAULT_TRUSTED_PROXY_EMAIL_HEADER.to_string()
                 });
-                if crate::instance_settings::normalize_header_name(&header_value).is_none() {
+                if oore_contract::normalize_header_name(&header_value).is_none() {
                     return Err(conflict(
                         "trusted_proxy_config_invalid",
                         "Trusted proxy email header configuration is invalid",
@@ -1602,61 +1530,30 @@ async fn complete_setup(
     }
 
     let now = now_unix();
-    if let Some(owner) = sf.owner.as_mut()
-        && owner.oidc_subject.is_none()
-    {
-        owner.oidc_subject = Some(local_subject_for_email(&owner.email));
-    }
-    let instance_id = sf.instance_id.clone();
+    let owner = sf
+        .owner
+        .as_mut()
+        .ok_or_else(|| internal_err("data_error", "Setup has no owner to complete with"))?;
+    let oidc_subject = owner
+        .oidc_subject
+        .get_or_insert_with(|| local_subject_for_email(&owner.email));
 
     // Insert owner into users table before marking setup ready. That prevents
     // a half-ready instance with no usable owner if user creation fails.
-    if let Some(ref owner) = sf.owner {
-        let oidc_subject = owner
-            .oidc_subject
-            .clone()
-            .unwrap_or_else(|| local_subject_for_email(&owner.email));
-        let user_id = uuid::Uuid::new_v4().to_string();
-        let pool = &state.db;
-
-        sqlx::query(
-            "INSERT INTO users (id, email, oidc_subject, display_name, role, status, created_at, updated_at) \
-             VALUES (?1, ?2, ?3, ?4, 'owner', 'active', ?5, ?5) \
-             ON CONFLICT(email) DO UPDATE SET \
-                oidc_subject = excluded.oidc_subject, \
-                display_name = excluded.display_name, \
-                role = 'owner', \
-                status = 'active', \
-                updated_at = excluded.updated_at",
-        )
-        .bind(&user_id)
-        .bind(&owner.email)
-        .bind(&oidc_subject)
-        .bind(&owner.email)
-        .bind(now)
-        .execute(pool)
+    let owner_user_id = crate::store::upsert_owner(&state.db, &owner.email, oidc_subject, now)
         .await
         .map_err(map_store_error("Failed to create owner user"))?;
-
-        let owner_user_id: String =
-            sqlx::query_scalar("SELECT id FROM users WHERE lower(email) = lower(?1) LIMIT 1")
-                .bind(&owner.email)
-                .fetch_one(pool)
-                .await
-                .map_err(map_store_error("Failed to load owner user"))?;
-
-        crate::store::audit_event(
-            pool,
-            Some(&owner_user_id),
-            "owner_created",
-            "user",
-            Some(&owner_user_id),
-            None,
-        )
-        .await;
-
-        info!(email = %owner.email, "owner user created in users table");
-    }
+    crate::store::audit_event(
+        &state.db,
+        Some(&owner_user_id),
+        "owner_created",
+        "user",
+        Some(&owner_user_id),
+        None,
+    )
+    .await;
+    info!(email = %owner.email, "owner user created in users table");
+    let instance_id = sf.instance_id.clone();
 
     sf.setup_state = SetupState::Ready;
     sf.setup_session = None; // Clear session on completion
@@ -1709,12 +1606,8 @@ pub async fn build_router_with_recovery(
     let enforcer = rbac::init_enforcer().await?;
     let sched = scheduler::Scheduler::new(1000);
 
-    // Reload pending builds from DB into scheduler queue
     {
         let pool = store.pool();
-        if let Err(e) = sched.reload_pending(pool).await {
-            tracing::error!(error = %e, "failed to reload pending builds into scheduler");
-        }
         match environments::fail_interrupted_promotions(pool).await {
             Ok(0) => {}
             Ok(count) => {
@@ -1744,6 +1637,8 @@ pub async fn build_router_with_recovery(
             }
         }
     }
+
+    repository_config_files::spawn_note_credentials(store.pool().clone(), encryption_key.clone());
 
     let external_access_network =
         match instance_settings::load_effective_external_access_network_settings(store.pool()).await
@@ -2353,6 +2248,14 @@ pub async fn build_router_with_recovery(
             get(credentials::list_instance_credentials),
         )
         .route(
+            "/v1/credentials/{id}",
+            patch(credentials::update_credential).delete(credentials::delete_credential),
+        )
+        .route(
+            "/v1/credentials/{id}/detach",
+            post(credentials::detach_credential),
+        )
+        .route(
             "/v1/projects/{project_id}/credentials",
             get(credentials::list_project_credentials),
         )
@@ -2783,4 +2686,64 @@ pub async fn build_router_with_recovery(
     let _ = shared_state.api_router.set(router.clone());
     // MCP goes last: its tools call the API through every layer above.
     Ok(mcp::mount(router, shared_state))
+}
+
+#[cfg(test)]
+mod client_ip_tests {
+    use super::*;
+
+    #[test]
+    fn a_proxy_on_this_host_cannot_pass_a_remote_client_off_as_loopback() {
+        let client = |peer: &str, headers: &[(&'static str, &str)]| {
+            let headers = headers
+                .iter()
+                .map(|(name, value)| ((*name).try_into().unwrap(), value.parse().unwrap()))
+                .collect::<HeaderMap>();
+            effective_client_ip(SocketAddr::new(peer.parse().unwrap(), 1), &headers).to_string()
+        };
+        // A remote peer cannot choose its own address.
+        assert_eq!(
+            client("203.0.113.9", &[("x-forwarded-for", "127.0.0.1")]),
+            "203.0.113.9"
+        );
+        assert_eq!(client("127.0.0.1", &[]), "127.0.0.1");
+        for (headers, expected) in [
+            (
+                &[("x-forwarded-for", "127.0.0.1, 203.0.113.9, 10.0.0.1")][..],
+                "203.0.113.9",
+            ),
+            (
+                &[(
+                    "forwarded",
+                    "for=127.0.0.1;proto=https, for=\"[2001:db8::1]:44\"",
+                )],
+                "2001:db8::1",
+            ),
+            (
+                &[
+                    ("cf-connecting-ip", "127.0.0.1"),
+                    ("x-real-ip", "203.0.113.9"),
+                ],
+                "203.0.113.9",
+            ),
+            (
+                &[
+                    ("forwarded", "for=198.51.100.7"),
+                    ("x-forwarded-for", "203.0.113.9"),
+                ],
+                "198.51.100.7",
+            ),
+            // Only loopback claims: the first header in the fixed order wins.
+            (
+                &[
+                    ("x-real-ip", "127.0.0.4"),
+                    ("x-forwarded-for", "bad, 127.0.0.3, 127.0.0.2"),
+                ],
+                "127.0.0.3",
+            ),
+            (&[("x-forwarded-for", "unknown")], "127.0.0.1"),
+        ] {
+            assert_eq!(client("127.0.0.1", headers), expected, "{headers:?}");
+        }
+    }
 }

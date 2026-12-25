@@ -9,19 +9,20 @@
 use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use base64::Engine;
 use oore_contract::pipeline_config::{EnvironmentPublishSpec, PlannedPublish};
 use oore_contract::{
     AndroidKeystoreInput, AndroidSigningBuildType, CreateSigningIdentityRequest, Credential,
     CredentialKind, CredentialPurpose, CredentialUse, IosDistributionInput, IosExportMethod,
-    IosSigningMode, ListPipelineWorkflowSettingsResponse, ListSigningIdentitiesResponse,
-    OkResponse, PipelineWorkflowSettings, RunnerAndroidSigningProfile,
-    RunnerIosProvisioningProfile, RunnerIosSigningBundle, SecretScope, SigningIdentity,
-    SigningIdentityKind, SigningIdentityPipelineUse, SigningIdentityProfile,
-    SigningIdentityResponse, SigningIdentityUse, SigningSpec,
-    UpdatePipelineWorkflowSettingsRequest, UpdateSigningIdentityRequest, is_valid_workflow_name,
+    IosProfileInput, IosSigningMode, ListPipelineWorkflowSettingsResponse,
+    ListSigningIdentitiesResponse, OkResponse, PipelineWorkflowSettings,
+    RunnerAndroidSigningProfile, RunnerIosProvisioningProfile, RunnerIosSigningBundle, SecretScope,
+    SigningIdentity, SigningIdentityKind, SigningIdentityPipelineUse, SigningIdentityProfile,
+    SigningIdentityResponse, SigningIdentityUse, SigningSpec, UpdateAndroidKeystoreInput,
+    UpdateIosDistributionInput, UpdatePipelineWorkflowSettingsRequest,
+    UpdateSigningIdentityRequest, is_valid_workflow_name,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -31,11 +32,11 @@ use uuid::Uuid;
 use zeroize::Zeroize;
 
 use crate::AppState;
+use crate::credentials::{Stored, changed_by};
 use crate::crypto;
 use crate::extractors::AuthUser;
 use crate::project_rbac::{
-    ProjectPermission, require_pipeline_project_permission, require_project_permission,
-    resolve_effective_project_role,
+    ProjectPermission, require_pipeline_project_permission, require_project_access,
 };
 use crate::util::{
     ApiFailure, ApiResult, SqliteRowExt, bad_request, conflict, is_unique_violation,
@@ -60,7 +61,7 @@ fn parse_kind(raw: &str) -> SigningIdentityKind {
 }
 
 /// Names follow workflow names, so a file can say `signing: { ios: coin-store }`.
-fn normalize_name(name: &str) -> Result<String, ApiFailure> {
+pub(crate) fn normalize_name(name: &str) -> Result<String, ApiFailure> {
     let name = name.trim();
     if !is_valid_workflow_name(name) || name.len() > MAX_NAME_LEN {
         return Err(invalid(
@@ -357,6 +358,117 @@ async fn material_for(
     }
 }
 
+/// Stored material with the changes laid over it, checked as a new upload is.
+/// Files that no longer decrypt count as missing, so a whole upload still
+/// replaces them.
+async fn changed_material(
+    kind: SigningIdentityKind,
+    stored: Result<Material, ApiFailure>,
+    android: Option<UpdateAndroidKeystoreInput>,
+    ios: Option<UpdateIosDistributionInput>,
+) -> Result<(Material, Summary), ApiFailure> {
+    let android = android.map(|new| {
+        let mut merged = AndroidKeystoreInput {
+            keystore_filename: String::new(),
+            keystore_base64: String::new(),
+            store_password: String::new(),
+            key_alias: String::new(),
+            key_password: String::new(),
+        };
+        if let Ok(Material::AndroidKeystore {
+            keystore_filename,
+            keystore_base64,
+            store_password,
+            key_alias,
+            key_password,
+        }) = &stored
+        {
+            merged = AndroidKeystoreInput {
+                keystore_filename: keystore_filename.clone(),
+                keystore_base64: keystore_base64.clone(),
+                store_password: store_password.clone(),
+                key_alias: key_alias.clone(),
+                key_password: key_password.clone(),
+            };
+        }
+        for (field, value) in [
+            (&mut merged.keystore_filename, new.keystore_filename),
+            (&mut merged.keystore_base64, new.keystore_base64),
+            (&mut merged.store_password, new.store_password),
+            (&mut merged.key_alias, new.key_alias),
+            (&mut merged.key_password, new.key_password),
+        ] {
+            if let Some(value) = value {
+                *field = value;
+            }
+        }
+        merged
+    });
+    let ios = match ios {
+        None => None,
+        Some(new) => {
+            let mut merged = IosDistributionInput {
+                p12_filename: String::new(),
+                p12_base64: String::new(),
+                p12_password: String::new(),
+                profiles: Vec::new(),
+            };
+            let mut stored_profiles = Vec::new();
+            if let Ok(Material::IosDistribution {
+                p12_filename,
+                p12_base64,
+                p12_password,
+                profiles,
+                ..
+            }) = &stored
+            {
+                merged.p12_filename = p12_filename.clone();
+                merged.p12_base64 = p12_base64.clone();
+                merged.p12_password = p12_password.clone();
+                stored_profiles = profiles.clone();
+            }
+            for (field, value) in [
+                (&mut merged.p12_filename, new.p12_filename),
+                (&mut merged.p12_base64, new.p12_base64),
+                (&mut merged.p12_password, new.p12_password),
+            ] {
+                if let Some(value) = value {
+                    *field = value;
+                }
+            }
+            let mut replaced = Vec::new();
+            for (index, profile) in new.profiles.iter().flatten().enumerate() {
+                let field = format!("ios.profiles[{index}]");
+                let bytes = decode(
+                    &profile.profile_base64,
+                    &format!("{field}.profile_base64"),
+                    MAX_PROFILE_BYTES,
+                )?;
+                let inspected = crate::pipeline_ios_signing::parse_provisioning_profile(bytes)
+                    .await
+                    .map_err(|e| {
+                        invalid(format!("{field} is not a provisioning profile: {e:#}"))
+                    })?;
+                replaced.push(inspected.bundle_id);
+            }
+            let keep_all = new.profiles.is_none() && new.keep_bundle_ids.is_none();
+            let keep = new.keep_bundle_ids.unwrap_or_default();
+            merged.profiles = stored_profiles
+                .iter()
+                .filter(|profile| keep_all || keep.contains(&profile.bundle_id))
+                .filter(|profile| !replaced.contains(&profile.bundle_id))
+                .map(|profile| IosProfileInput {
+                    profile_filename: profile.profile_filename.clone(),
+                    profile_base64: profile.profile_base64.clone(),
+                })
+                .chain(new.profiles.unwrap_or_default())
+                .collect();
+            Some(merged)
+        }
+    };
+    material_for(kind, android.as_ref(), ios.as_ref()).await
+}
+
 fn serialize_material(
     material: &Material,
     summary: &Summary,
@@ -403,11 +515,11 @@ async fn pipeline_uses_of(
     let rows = sqlx::query(
         "SELECT s.pipeline_id, p.name AS pipeline_name, s.build_type \
          FROM pipeline_android_signing_profiles s JOIN pipelines p ON p.id = s.pipeline_id \
-         WHERE s.identity_id = ?1 \
+         WHERE s.identity_id = ?1 AND s.enabled = 1 \
          UNION ALL \
          SELECT s.pipeline_id, p.name, NULL \
          FROM pipeline_ios_signing_settings s JOIN pipelines p ON p.id = s.pipeline_id \
-         WHERE s.identity_id = ?1 \
+         WHERE s.identity_id = ?1 AND s.enabled = 1 AND s.mode = 'manual' \
          ORDER BY 2, 3",
     )
     .bind(identity_id)
@@ -429,23 +541,25 @@ async fn pipeline_uses_of(
         .collect())
 }
 
-/// An app's signing identities, as its credentials list shows them.
+/// The signing identities of one app or of all, as the credentials list
+/// shows them.
 pub(crate) async fn credentials(
     pool: &SqlitePool,
-    project_id: &str,
+    project_id: Option<&str>,
 ) -> anyhow::Result<Vec<Credential>> {
-    let project_name: String = sqlx::query_scalar("SELECT name FROM projects WHERE id = ?1")
-        .bind(project_id)
-        .fetch_one(pool)
-        .await?;
-    let rows = sqlx::query(
-        "SELECT * FROM project_signing_identities WHERE project_id = ?1 ORDER BY kind, name",
-    )
+    let rows = sqlx::query(concat!(
+        "SELECT i.*, pr.name AS project_name, ",
+        changed_by!("u"),
+        " AS changed_by FROM project_signing_identities i JOIN projects pr ON pr.id = i.project_id ",
+        "LEFT JOIN users u ON u.id = i.updated_by WHERE ?1 IS NULL OR i.project_id = ?1 ",
+        "ORDER BY i.kind, i.name, pr.name"
+    ))
     .bind(project_id)
     .fetch_all(pool)
     .await?;
     let mut found = Vec::with_capacity(rows.len());
     for row in &rows {
+        let project_name: String = row.get("project_name");
         let identity = row_to_identity(pool, row)
             .await
             .map_err(|_| anyhow::anyhow!("failed to load where an identity is used"))?;
@@ -470,7 +584,6 @@ pub(crate) async fn credentials(
             },
             scope: SecretScope::Project,
             name: identity.name,
-            project_id: Some(identity.project_id),
             pipeline_id: None,
             pipeline_name: None,
             detail: identity.key_alias.or(identity.team_id),
@@ -486,14 +599,18 @@ pub(crate) async fn credentials(
                 .into_iter()
                 .map(|(pipeline_id, pipeline_name)| CredentialUse {
                     purpose: CredentialPurpose::Signing,
-                    project_id: project_id.to_string(),
+                    project_id: identity.project_id.clone(),
                     project_name: project_name.clone(),
                     pipeline_id: Some(pipeline_id),
                     pipeline_name: Some(pipeline_name),
                 })
                 .collect(),
+            named_in: Vec::new(),
+            project_id: Some(identity.project_id),
+            project_name: Some(project_name),
             created_at: identity.created_at,
             updated_at: identity.updated_at,
+            updated_by: row.get("changed_by"),
         });
     }
     Ok(found)
@@ -548,24 +665,7 @@ async fn load_identity_response(
     })
 }
 
-async fn require_project(
-    state: &AppState,
-    auth: &AuthUser,
-    project_id: &str,
-    permission: ProjectPermission,
-) -> Result<(), ApiFailure> {
-    let effective = resolve_effective_project_role(
-        &state.db,
-        &auth.0.user_id,
-        &auth.0.role,
-        project_id,
-        &auth.0.auth_source,
-    )
-    .await?;
-    require_project_permission(&effective, permission)
-}
-
-fn map_save_identity_err(e: sqlx::Error, name: &str) -> ApiFailure {
+pub(crate) fn map_save_identity_err(e: sqlx::Error, name: &str) -> ApiFailure {
     if is_unique_violation(&e) {
         conflict(
             "name_taken",
@@ -582,7 +682,7 @@ pub async fn list_signing_identities(
     auth: AuthUser,
     Path(project_id): Path<String>,
 ) -> ApiResult<ListSigningIdentitiesResponse> {
-    require_project(&state, &auth, &project_id, ProjectPermission::Read).await?;
+    require_project_access(&state.db, &auth.0, &project_id, ProjectPermission::Read).await?;
     let rows = sqlx::query(
         "SELECT * FROM project_signing_identities WHERE project_id = ?1 ORDER BY kind, name",
     )
@@ -604,9 +704,9 @@ pub async fn create_signing_identity(
     Path(project_id): Path<String>,
     Json(req): Json<CreateSigningIdentityRequest>,
 ) -> Result<(StatusCode, Json<SigningIdentityResponse>), ApiFailure> {
-    require_project(
-        &state,
-        &auth,
+    require_project_access(
+        &state.db,
+        &auth.0,
         &project_id,
         ProjectPermission::ManagePipelines,
     )
@@ -634,6 +734,14 @@ pub async fn create_signing_identity(
     .execute(&state.db)
     .await
     .map_err(|e| map_save_identity_err(e, &name))?;
+    audit(
+        &state.db,
+        &auth,
+        "signing_identity_created",
+        &project_id,
+        &name,
+    )
+    .await;
     Ok((
         StatusCode::CREATED,
         Json(load_identity_response(&state.db, &project_id, &id).await?),
@@ -647,9 +755,9 @@ pub async fn update_signing_identity(
     Path((project_id, identity_id)): Path<(String, String)>,
     Json(req): Json<UpdateSigningIdentityRequest>,
 ) -> ApiResult<SigningIdentityResponse> {
-    require_project(
-        &state,
-        &auth,
+    require_project_access(
+        &state.db,
+        &auth.0,
         &project_id,
         ProjectPermission::ManagePipelines,
     )
@@ -661,8 +769,11 @@ pub async fn update_signing_identity(
         None => row.get("name"),
     };
     let (encrypted, summary, hash) = if req.android.is_some() || req.ios.is_some() {
-        let (material, summary) =
-            material_for(kind, req.android.as_ref(), req.ios.as_ref()).await?;
+        let stored = decrypt_material(
+            &row.get::<String, _>("material_encrypted"),
+            &state.encryption_key,
+        );
+        let (material, summary) = changed_material(kind, stored, req.android, req.ios).await?;
         let (encrypted, summary_json, hash) =
             serialize_material(&material, &summary, &state.encryption_key)?;
         (encrypted, summary_json, Some(hash))
@@ -695,22 +806,23 @@ pub async fn update_signing_identity(
         .map_err(map_store_error(
             "Failed to update the pipelines that use the identity",
         ))?;
+    audit(
+        &state.db,
+        &auth,
+        "signing_identity_updated",
+        &project_id,
+        &name,
+    )
+    .await;
     load_identity_response(&state.db, &project_id, &identity_id)
         .await
         .map(Json)
 }
 
-#[derive(Debug, Default, Deserialize)]
-pub struct ForceQuery {
-    /// Delete it also when something uses it.
-    #[serde(default)]
-    pub force: bool,
-}
-
 /// Turns signing off in the pipelines that sign with an identity, and
 /// removes the copies of its files that older pipelines still hold, so the
 /// identity can be deleted and is not brought back from them.
-async fn stop_signing_with(
+pub(crate) async fn stop_signing_with(
     connection: &mut sqlx::SqliteConnection,
     identity_id: &str,
 ) -> sqlx::Result<()> {
@@ -739,69 +851,80 @@ async fn stop_signing_with(
     Ok(())
 }
 
-pub(crate) async fn remove_identity(
+/// Everything that signs with one identity.
+pub(crate) async fn uses_of_identity(
     pool: &SqlitePool,
     identity_id: &str,
-    force: bool,
-) -> sqlx::Result<()> {
-    let mut transaction = pool.begin().await?;
-    if force {
-        stop_signing_with(&mut transaction, identity_id).await?;
-    }
-    sqlx::query("DELETE FROM project_signing_identities WHERE id = ?1")
-        .bind(identity_id)
-        .execute(&mut *transaction)
-        .await?;
-    transaction.commit().await
+) -> sqlx::Result<Vec<CredentialUse>> {
+    let rows: Vec<(String, String, String, String)> = sqlx::query_as(
+        "SELECT DISTINCT p.project_id, pr.name, p.id, p.name FROM pipelines p \
+         JOIN projects pr ON pr.id = p.project_id \
+         WHERE p.id IN ( \
+           SELECT pipeline_id FROM pipeline_workflow_settings \
+           WHERE android_identity_id = ?1 OR ios_identity_id = ?1 \
+           UNION SELECT pipeline_id FROM pipeline_android_signing_profiles \
+           WHERE identity_id = ?1 AND enabled = 1 \
+           UNION SELECT pipeline_id FROM pipeline_ios_signing_settings \
+           WHERE identity_id = ?1 AND enabled = 1 AND mode = 'manual') \
+         ORDER BY p.name, p.id",
+    )
+    .bind(identity_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(
+            |(project_id, project_name, pipeline_id, pipeline_name)| CredentialUse {
+                purpose: CredentialPurpose::Signing,
+                project_id,
+                project_name,
+                pipeline_id: Some(pipeline_id),
+                pipeline_name: Some(pipeline_name),
+            },
+        )
+        .collect())
 }
 
 /// `DELETE /v1/projects/{project_id}/signing-identities/{identity_id}`.
-/// Refused while a pipeline or its workflow settings pick it, unless forced.
+/// Refused while a pipeline or its workflow settings pick it.
 pub async fn delete_signing_identity(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
     Path((project_id, identity_id)): Path<(String, String)>,
-    Query(query): Query<ForceQuery>,
 ) -> ApiResult<OkResponse> {
-    require_project(
-        &state,
-        &auth,
+    require_project_access(
+        &state.db,
+        &auth.0,
         &project_id,
         ProjectPermission::ManagePipelines,
     )
     .await?;
-    load_identity_row(&state.db, &project_id, &identity_id).await?;
-    let pipeline_uses = pipeline_uses_of(&state.db, &identity_id).await?;
-    if !query.force && !pipeline_uses.is_empty() {
-        let mut names: Vec<&str> = pipeline_uses
-            .iter()
-            .map(|usage| usage.pipeline_name.as_str())
-            .collect();
-        names.dedup();
-        return Err(conflict(
-            "identity_in_use",
-            format!(
-                "Pipelines sign with this identity: {}. Replace its files instead, or delete those pipelines first.",
-                names.join(", ")
-            ),
-        ));
-    }
-    let uses = uses_of(&state.db, &identity_id).await?;
-    if !query.force && !uses.is_empty() {
-        let list = uses
-            .iter()
-            .map(|usage| format!("{} ({})", usage.pipeline_name, usage.workflow))
-            .collect::<Vec<_>>()
-            .join(", ");
-        return Err(conflict(
-            "identity_in_use",
-            format!("Workflow settings use this identity: {list}. Pick another there first."),
-        ));
-    }
-    remove_identity(&state.db, &identity_id, query.force)
-        .await
-        .map_err(map_store_error("Failed to delete the signing identity"))?;
-    Ok(Json(OkResponse { ok: true }))
+    let row = load_identity_row(&state.db, &project_id, &identity_id).await?;
+    let identity = Stored::Identity {
+        id: identity_id,
+        project_id,
+        name: row.get("name"),
+    };
+    crate::credentials::release(&state, &auth, &identity).await
+}
+
+pub(crate) async fn audit(
+    pool: &SqlitePool,
+    auth: &AuthUser,
+    action: &str,
+    project_id: &str,
+    name: &str,
+) {
+    let details = serde_json::json!({ "name": name, "actor": &auth.0.email }).to_string();
+    crate::store::audit_event(
+        pool,
+        Some(&auth.0.user_id),
+        action,
+        "project",
+        Some(project_id),
+        Some(&details),
+    )
+    .await;
 }
 
 fn settings_from_row(row: &sqlx::sqlite::SqliteRow) -> PipelineWorkflowSettings {
@@ -932,7 +1055,13 @@ pub async fn update_pipeline_workflow_settings(
         .map_err(map_store_error("Failed to load workflow settings"))?;
     // Changing a gate takes the same role as changing the pipeline's policy.
     if existing.as_ref().and_then(|s| s.approval_required) != req.approval_required {
-        require_project(&state, &auth, &project_id, ProjectPermission::ApproveBuild).await?;
+        require_project_access(
+            &state.db,
+            &auth.0,
+            &project_id,
+            ProjectPermission::ApproveBuild,
+        )
+        .await?;
     }
     check_identity(
         &state.db,
@@ -1259,7 +1388,7 @@ pub(crate) async fn resolve_workflow_binding(
         let Some(identity) = lookup else {
             return Err(match named {
                 Some(name) if picked.is_none() => format!(
-                    "{scope} signs {platform} with '{name}', which is not in the project's signing identities; add it under Signing and stores on the app's Stores tab, or fix signing.{platform}"
+                    "{scope} signs {platform} with '{name}', which is not in the project's signing identities; add it under Signing files on the app's Credentials tab, or fix signing.{platform}"
                 ),
                 _ => format!(
                     "{scope}'s {platform} signing identity was deleted; pick another in the pipeline's workflow settings"
@@ -2230,5 +2359,48 @@ mod tests {
         );
         assert_eq!(config.testflight_groups, vec!["QA testers"]);
         assert!(!config.submit_for_review && !config.phased_release);
+    }
+
+    #[tokio::test]
+    async fn a_keystore_keeps_what_an_edit_leaves_out() {
+        let stored = || {
+            Ok(Material::AndroidKeystore {
+                keystore_filename: "old.jks".into(),
+                keystore_base64: "b2xk".into(),
+                store_password: "store".into(),
+                key_alias: "upload".into(),
+                key_password: "key".into(),
+            })
+        };
+        let change = UpdateAndroidKeystoreInput {
+            key_alias: Some("release".into()),
+            ..UpdateAndroidKeystoreInput::default()
+        };
+        let kind = SigningIdentityKind::AndroidKeystore;
+        let (material, summary) = changed_material(kind, stored(), Some(change.clone()), None)
+            .await
+            .unwrap();
+        assert_eq!(summary.filename.as_deref(), Some("old.jks"));
+        assert_eq!(summary.key_alias.as_deref(), Some("release"));
+        let Material::AndroidKeystore {
+            keystore_base64,
+            store_password,
+            ..
+        } = &material
+        else {
+            panic!("not a keystore");
+        };
+        assert_eq!(
+            (keystore_base64.as_str(), store_password.as_str()),
+            ("b2xk", "store")
+        );
+
+        // Files that no longer decrypt must come whole.
+        let lost = Err(invalid("cannot be read"));
+        assert!(
+            changed_material(kind, lost, Some(change), None)
+                .await
+                .is_err()
+        );
     }
 }

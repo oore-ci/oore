@@ -19,7 +19,7 @@ hex.workspace = true
 jsonwebtoken.workspace = true
 lettre.workspace = true
 libc.workspace = true
-oore-contract = { path = "../oore-contract" }
+oore-contract = { path = "../oore-contract", features = ["storage"] }
 oore-ops = { path = "../oore-ops" }
 oore-google-play = { path = "../oore-google-play" }
 openidconnect.workspace = true
@@ -56,10 +56,10 @@ opentelemetry-otlp.workspace = true
 tracing-opentelemetry.workspace = true
 metrics.workspace = true
 metrics-exporter-prometheus.workspace = true
+tempfile.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework.workspace = true
 
 [dev-dependencies]
 sqlx = { workspace = true, features = ["sqlite-deserialize"] }
-tempfile.workspace = true

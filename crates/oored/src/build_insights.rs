@@ -40,17 +40,7 @@ struct Scope<'a> {
 
 impl Scope<'_> {
     fn push_conditions(&self, query: &mut QueryBuilder<Sqlite>, project_column: &str) {
-        if let Some(user_id) = self.member_user_id {
-            query
-                .push(" AND EXISTS (SELECT 1 FROM project_members pm WHERE pm.project_id = ")
-                .push(project_column)
-                .push(" AND pm.user_id = ")
-                .push_bind(user_id.to_string())
-                .push(")");
-        }
-        if let Some(limit) = crate::session::current_project_limit_sql(project_column) {
-            query.push(" AND ").push(limit);
-        }
+        crate::project_rbac::push_visible_projects(query, project_column, self.member_user_id);
         if let Some(project_id) = self.project_id {
             // `+` keeps SQLite from reading a project's whole history when it
             // looks for the builds in the queue.

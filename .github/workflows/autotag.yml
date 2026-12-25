@@ -29,7 +29,6 @@ jobs:
         id: autotag
         env:
           AUTOTAG_CHANNEL: ${{ github.ref_name }}
-          AUTOTAG_BRANCH: ${{ github.ref_name }}
           AUTOTAG_SHA: ${{ github.sha }}
         run: bash tools/autotag.sh
 

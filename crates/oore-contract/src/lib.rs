@@ -12,6 +12,8 @@ use sha2::{Digest, Sha256};
 #[cfg(feature = "openapi")]
 use utoipa::ToSchema;
 
+#[cfg(feature = "storage")]
+pub mod crypto;
 pub mod data_paths;
 pub mod install_root;
 pub mod pipeline_config;
@@ -19,6 +21,8 @@ pub mod pipeline_export;
 pub mod pipeline_import;
 pub mod pipeline_migrate;
 pub mod runtime_update_preflight;
+#[cfg(feature = "storage")]
+pub mod storage;
 
 pub use pipeline_config::{
     AppStorePublishSpec, EffectivePublish, PipelinePlan, PlanPublish, PlanRequest, PlanStep,
@@ -2361,6 +2365,32 @@ pub struct BuildTrendsResponse {
     pub slower_steps: Vec<SlowerStep>,
 }
 
+/// The subject a local account signs in as.
+pub fn local_subject_for_email(email: &str) -> String {
+    format!("local::{}", email.trim().to_lowercase())
+}
+
+/// The subject an account behind a trusted proxy signs in as.
+pub fn trusted_proxy_subject_for_email(email: &str) -> String {
+    format!("trusted-proxy::{}", email.trim().to_lowercase())
+}
+
+pub fn normalize_email(raw: &str) -> Option<String> {
+    let email = raw.trim().to_lowercase();
+    (!email.is_empty() && email.len() <= 256 && email.contains('@')).then_some(email)
+}
+
+/// The HTTP header `raw` names, in lower case, or `None` when no header can
+/// have that name.
+pub fn normalize_header_name(raw: &str) -> Option<String> {
+    let header = raw.trim().to_ascii_lowercase();
+    let valid = !header.is_empty()
+        && header
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(ch));
+    valid.then_some(header)
+}
+
 /// The first line of a failed build's log that explains the failure, with
 /// the likely cause.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -2387,6 +2417,7 @@ pub struct BuildFailureHint {
 /// The step a failed build stopped at.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct BuildDiagnosisStep {
     /// The step's name in the build, as in `step_results` and log markers.
     pub name: String,
@@ -2399,6 +2430,7 @@ pub struct BuildDiagnosisStep {
 /// One failed test, kept short.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct BuildDiagnosisTest {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2408,6 +2440,7 @@ pub struct BuildDiagnosisTest {
 /// `GET /v1/builds/{build_id}/diagnosis`: why a build failed, in one call.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct BuildDiagnosis {
     pub build_id: String,
     pub build_number: i64,
@@ -2415,11 +2448,19 @@ pub struct BuildDiagnosis {
     pub status: String,
     /// Absent when no step failed, as for a build that is still running,
     /// passed, or was cancelled before a step ran.
+    #[cfg_attr(
+        feature = "schema",
+        schemars(description = "Absent when no step failed.")
+    )]
     pub failed_step: Option<BuildDiagnosisStep>,
     /// The log line that explains the failure, with its likely cause and fix.
     pub hint: Option<BuildFailureHint>,
     /// The last lines of the failed step's log, or of the whole log when no
     /// step failed.
+    #[cfg_attr(
+        feature = "schema",
+        schemars(description = "Of the failed step, or of the whole log.")
+    )]
     pub log_tail: Vec<String>,
     /// More lines came before `log_tail`.
     pub log_tail_truncated: bool,
@@ -2427,6 +2468,7 @@ pub struct BuildDiagnosis {
     pub failed_tests: Vec<BuildDiagnosisTest>,
     pub failed_tests_total: i64,
     /// The build's page in the web app, when the instance knows its address.
+    #[cfg_attr(feature = "schema", schemars(description = "In the web app."))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
 }
@@ -3004,24 +3046,6 @@ pub fn missing_runner_labels(required: &[String], available: &[String]) -> Vec<S
         .filter(|label| !available.contains(label))
         .cloned()
         .collect()
-}
-
-/// Accept `runs_on: linux` as well as `runs_on: [macos, xcode-16]`.
-fn deserialize_runs_on<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum OneOrMany {
-        One(String),
-        Many(Vec<String>),
-    }
-    Ok(match Option::<OneOrMany>::deserialize(deserializer)? {
-        None => Vec::new(),
-        Some(OneOrMany::One(label)) => vec![label],
-        Some(OneOrMany::Many(labels)) => labels,
-    })
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -4435,7 +4459,7 @@ pub struct PipelineExecutionConfig {
     #[serde(default)]
     pub build_number_offset: i64,
     /// Runner labels a build needs, all of them. Empty means `macos`.
-    #[serde(default, deserialize_with = "deserialize_runs_on")]
+    #[serde(default, deserialize_with = "pipeline_config::one_or_many")]
     pub runs_on: Vec<String>,
     #[serde(default)]
     pub isolation: BuildIsolation,
@@ -4456,6 +4480,9 @@ pub struct RepositoryWorkflowPreview {
     #[serde(default)]
     #[cfg_attr(feature = "openapi", schema(required = true))]
     pub workflows: Vec<String>,
+    /// Secrets and signing identities the file names.
+    #[serde(default)]
+    pub credentials: Vec<NamedCredential>,
 }
 
 /// Pipeline behavior safe to show before import. Environment values are never returned.
@@ -4698,7 +4725,7 @@ struct RepositoryPipelineConfig {
     artifacts: Option<RepositoryArtifacts>,
     #[serde(default)]
     build_number_offset: i64,
-    #[serde(default, deserialize_with = "deserialize_runs_on")]
+    #[serde(default, deserialize_with = "pipeline_config::one_or_many")]
     runs_on: Vec<String>,
     #[serde(default)]
     isolation: BuildIsolation,
@@ -5503,6 +5530,17 @@ pub struct CredentialUse {
     pub pipeline_name: Option<String>,
 }
 
+/// A pipeline file that names a stored credential, as Oore last read it on
+/// the app's default branch. Oore cannot change the file.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct CredentialMention {
+    pub project_id: String,
+    pub project_name: String,
+    /// The file's path in the app's repository.
+    pub path: String,
+}
+
 /// A stored credential. Its value is never returned.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
@@ -5515,6 +5553,8 @@ pub struct Credential {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pipeline_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -5532,18 +5572,75 @@ pub struct Credential {
     /// The app has a secret of the same name, which wins over this one.
     #[serde(default)]
     pub overridden: bool,
-    /// Connections and pipeline settings that use it. Pipeline files and
-    /// commands that name it are not listed.
+    /// Connections and pipeline settings that use it. It cannot be deleted
+    /// until it is removed from all of them.
     #[serde(default)]
     pub used_by: Vec<CredentialUse>,
+    /// Pipeline files that name it. They do not stop a deletion, but builds
+    /// from them fail once it is gone or renamed.
+    #[serde(default)]
+    pub named_in: Vec<CredentialMention>,
     pub created_at: i64,
     pub updated_at: i64,
+    /// The name or email of who added or last changed it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_by: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ListCredentialsResponse {
     pub credentials: Vec<Credential>,
+}
+
+/// Rename a stored credential, or change who can use it. What uses it
+/// follows the new name.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct UpdateCredentialRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// `true` shares it with every app of the organization.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared: Option<bool>,
+    /// The one app that keeps it. Refused while another app uses it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+}
+
+/// Remove a stored credential from what uses it, without deleting it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct DetachCredentialRequest {
+    /// The app to remove it from. Without it, every app.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct DetachCredentialResponse {
+    /// The uses it was removed from.
+    pub removed: Vec<CredentialUse>,
+}
+
+/// What a pipeline file calls a stored credential.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum NamedCredentialKind {
+    Secret,
+    SigningIdentity,
+}
+
+/// A secret or signing identity that a pipeline file names.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct NamedCredential {
+    pub kind: NamedCredentialKind,
+    pub name: String,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -6312,17 +6409,53 @@ pub struct CreateSigningIdentityRequest {
     pub ios: Option<IosDistributionInput>,
 }
 
-/// Rename an identity, or replace its material (the whole input for its
-/// kind).
+/// Change a stored Android keystore. What is left out stays as it is.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct UpdateAndroidKeystoreInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keystore_filename: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keystore_base64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_password: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_alias: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_password: Option<String>,
+}
+
+/// Change a stored iOS certificate or its profiles. What is left out stays
+/// as it is.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct UpdateIosDistributionInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p12_filename: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p12_base64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p12_password: Option<String>,
+    /// New provisioning profiles. They take the place of all stored ones,
+    /// except those `keep_bundle_ids` names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profiles: Option<Vec<IosProfileInput>>,
+    /// Bundle IDs whose stored profile stays. A new profile for the same
+    /// bundle ID wins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_bundle_ids: Option<Vec<String>>,
+}
+
+/// Rename an identity, or change its material.
 #[derive(Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct UpdateSigningIdentityRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub android: Option<AndroidKeystoreInput>,
+    pub android: Option<UpdateAndroidKeystoreInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ios: Option<IosDistributionInput>,
+    pub ios: Option<UpdateIosDistributionInput>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

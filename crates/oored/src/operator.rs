@@ -244,16 +244,19 @@ async fn ensure_managed_runner(
         "runner name must be between 1 and 255 characters"
     );
     let capabilities_json = serde_json::to_string(&capabilities)?;
-    let request_hash = managed_runner_request_hash(
-        &operation_id,
-        name,
-        &capabilities_json,
-        existing_id.as_deref(),
-        existing_token.as_deref(),
-        &proposed_runner_id,
-        &proposed_runner_token,
-        adopt_installed_registration,
-    )?;
+    let request_hash = hash_token(
+        &serde_json::json!({
+            "operation_id": operation_id,
+            "name": name,
+            "capabilities": capabilities_json,
+            "existing_id": existing_id,
+            "existing_token_hash": existing_token.as_deref().map(hash_token),
+            "proposed_runner_id": proposed_runner_id,
+            "proposed_runner_token_hash": hash_token(&proposed_runner_token),
+            "adopt_installed_registration": adopt_installed_registration,
+        })
+        .to_string(),
+    );
     let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
     let instance_id = load_instance_id(&mut transaction).await?;
     create_managed_runner_receipts_table(&mut transaction).await?;
@@ -421,42 +424,6 @@ async fn ensure_managed_runner(
     })
 }
 
-#[derive(serde::Serialize)]
-struct ManagedRunnerRequestFingerprint {
-    operation_id: String,
-    name: String,
-    capabilities: String,
-    existing_id: Option<String>,
-    existing_token_hash: Option<String>,
-    proposed_runner_id: String,
-    proposed_runner_token_hash: String,
-    adopt_installed_registration: bool,
-}
-
-#[allow(clippy::too_many_arguments)]
-fn managed_runner_request_hash(
-    operation_id: &str,
-    name: &str,
-    capabilities: &str,
-    existing_id: Option<&str>,
-    existing_token: Option<&str>,
-    proposed_runner_id: &str,
-    proposed_runner_token: &str,
-    adopt_installed_registration: bool,
-) -> anyhow::Result<String> {
-    let fingerprint = ManagedRunnerRequestFingerprint {
-        operation_id: operation_id.to_string(),
-        name: name.to_string(),
-        capabilities: capabilities.to_string(),
-        existing_id: existing_id.map(str::to_string),
-        existing_token_hash: existing_token.map(hash_token),
-        proposed_runner_id: proposed_runner_id.to_string(),
-        proposed_runner_token_hash: hash_token(proposed_runner_token),
-        adopt_installed_registration,
-    };
-    Ok(hash_token(&serde_json::to_string(&fingerprint)?))
-}
-
 async fn create_managed_runner_receipts_table(
     transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
 ) -> anyhow::Result<()> {
@@ -523,25 +490,11 @@ async fn load_managed_runner_receipt(
 
     let rollback: Option<ManagedRunnerRollback> =
         serde_json::from_str(row.get::<String, _>("rollback_json").as_str())?;
-    if let Some(rollback) = rollback.as_ref() {
-        anyhow::ensure!(
-            rollback.runner_id == runner_id && rollback.issued_token_hash == issued_token_hash,
-            "managed runner receipt rollback proof is invalid"
-        );
-        if let Some(previous) = rollback.previous.as_ref() {
-            validate_rollback_record(previous, &runner_id)?;
-        }
-    }
-    let enrolled: i64 = row.get("enrolled");
-    anyhow::ensure!(
-        matches!(enrolled, 0 | 1),
-        "managed runner receipt is invalid"
-    );
     Ok(Some(OperatorResponse::ManagedRunner {
         runner_id,
         runner_name,
         runner_token: response_token.to_string(),
-        enrolled: enrolled == 1,
+        enrolled: row.get::<i64, _>("enrolled") == 1,
         rollback,
         instance_id: instance_id.to_string(),
     }))

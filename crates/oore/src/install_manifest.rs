@@ -241,15 +241,7 @@ impl InstallRelease {
         );
         validate_repository(&self.repository)?;
         validate_archive_name(&self.archive)?;
-        anyhow::ensure!(
-            self.sha256.len() == 64
-                && self
-                    .sha256
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
-            "release SHA-256 must contain 64 lowercase hexadecimal characters"
-        );
-        Ok(())
+        validate_sha256(&self.sha256)
     }
 }
 
@@ -328,7 +320,7 @@ impl InstallManifest {
         let parent = path
             .parent()
             .context("installation manifest path has no parent directory")?;
-        validate_parent_directory(parent)?;
+        crate::installer::require_owned_directory(parent)?;
 
         let mut contents = serde_json::to_vec_pretty(self)
             .context("failed to serialize the installation manifest")?;
@@ -453,11 +445,18 @@ impl InstallLifecycle {
     }
 }
 
-pub(crate) fn validate_repository(repository: &str) -> anyhow::Result<()> {
+pub(crate) fn validate_sha256(value: &str) -> anyhow::Result<()> {
     anyhow::ensure!(
-        repository == repository.trim(),
-        "release repository contains surrounding whitespace"
+        value.len() == 64
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+        "release SHA-256 must contain 64 lowercase hexadecimal characters"
     );
+    Ok(())
+}
+
+pub(crate) fn validate_repository(repository: &str) -> anyhow::Result<()> {
     let mut segments = repository.split('/');
     let owner = segments.next().unwrap_or_default();
     let name = segments.next().unwrap_or_default();
@@ -485,27 +484,6 @@ fn validate_archive_name(archive: &str) -> anyhow::Result<()> {
         Path::new(archive).file_name() == Some(OsStr::new(archive))
             && !matches!(archive, "." | ".."),
         "release archive must be a file name"
-    );
-    Ok(())
-}
-
-fn validate_parent_directory(parent: &Path) -> anyhow::Result<()> {
-    let metadata = fs::symlink_metadata(parent)
-        .with_context(|| format!("failed to inspect manifest directory {}", parent.display()))?;
-    anyhow::ensure!(
-        metadata.file_type().is_dir(),
-        "manifest parent is not a regular directory: {}",
-        parent.display()
-    );
-    anyhow::ensure!(
-        metadata.uid() == crate::current_effective_uid(),
-        "manifest parent has an unexpected owner: {}",
-        parent.display()
-    );
-    anyhow::ensure!(
-        metadata.permissions().mode() & 0o022 == 0,
-        "manifest parent is writable by another user: {}",
-        parent.display()
     );
     Ok(())
 }

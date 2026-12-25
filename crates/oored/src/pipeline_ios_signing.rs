@@ -189,7 +189,7 @@ type GeneratedIosProfile = (
     String,
     Vec<u8>,
     Option<ParsedProvisioningProfile>,
-    apple_api::AppleProfileRecord,
+    apple_api::AppleProfile,
 );
 
 struct SigningScratch {
@@ -374,21 +374,19 @@ fn normalize_serial(value: &str) -> String {
     }
 }
 
-fn find_matching_cert_id(
-    records: &[apple_api::AppleCertificateRecord],
-    serial: &str,
-) -> Option<String> {
+fn find_matching_cert_id(records: &[apple_api::AppleCertificate], serial: &str) -> Option<String> {
     records
         .iter()
         .find(|record| {
             record
+                .attributes
                 .serial_number
                 .as_deref()
                 .map(normalize_serial)
                 .as_deref()
                 == Some(serial)
         })
-        .map(|record| record.certificate_id.clone())
+        .map(|record| record.id.clone())
 }
 
 fn parse_openssl_time(value: &str) -> Option<i64> {
@@ -730,7 +728,7 @@ async fn generate_api_certificate_bundle(
 
     let created_cert =
         apple_api::create_distribution_certificate(client, creds, &csr_content).await?;
-    let certificate_id = created_cert.certificate_id.clone();
+    let certificate_id = created_cert.id.clone();
     match bundle_api_certificate(scratch, key_path, created_cert).await {
         Ok(bundle) => Ok(bundle),
         Err(failure) => {
@@ -762,14 +760,18 @@ async fn revoke_unusable_certificate(
 async fn bundle_api_certificate(
     scratch: Arc<SigningScratch>,
     key_path: PathBuf,
-    created_cert: apple_api::AppleCertificateRecord,
+    created_cert: apple_api::AppleCertificate,
 ) -> Result<GeneratedApiCertificateBundle, ApiFailure> {
-    let cert_content = created_cert.certificate_content.as_deref().ok_or_else(|| {
-        bad_gateway(
-            "apple_api_error",
-            "Apple returned certificate without certificate content",
-        )
-    })?;
+    let cert_content = created_cert
+        .attributes
+        .certificate_content
+        .as_deref()
+        .ok_or_else(|| {
+            bad_gateway(
+                "apple_api_error",
+                "Apple returned certificate without certificate content",
+            )
+        })?;
     let cert_der = decode_b64(cert_content).map_err(|e| {
         error!(error = %e, "failed to decode Apple certificate content");
         bad_gateway(
@@ -778,7 +780,7 @@ async fn bundle_api_certificate(
         )
     })?;
 
-    let (mut p12_bytes, mut p12_password) = {
+    let (p12_bytes, p12_password) = {
         let scratch = Arc::clone(&scratch);
         tokio::task::spawn_blocking(move || -> anyhow::Result<(Vec<u8>, String)> {
             let cert_der_path =
@@ -810,52 +812,22 @@ async fn bundle_api_certificate(
         })?
     };
 
-    let mut metadata = parse_p12_metadata(p12_bytes.clone(), p12_password.clone())
+    let metadata = parse_p12_metadata(p12_bytes.clone(), p12_password.clone())
         .await
         .map_err(log_internal_err(
             "ios_signing_error",
             "Failed to inspect generated iOS certificate metadata",
         ))?;
 
-    if let Err(err) =
-        verify_p12_keychain_import_compatibility(p12_bytes.clone(), p12_password.clone()).await
-    {
-        warn!(
-            certificate_id = %created_cert.certificate_id,
-            error = %err,
-            "generated API certificate bundle failed keychain import; re-exporting with legacy encoding"
-        );
-        let incompatible = || {
-            internal_err(
-                "ios_signing_error",
-                "Generated iOS certificate bundle is not compatible with macOS keychain import",
-            )
-        };
-        let (reexported_bytes, reexported_password) =
-            reexport_p12_legacy(p12_bytes, p12_password)
-                .await
-                .map_err(|e| {
-                    error!(certificate_id = %created_cert.certificate_id, error = %e, "failed to re-export generated API certificate bundle");
-                    incompatible()
-                })?;
-        verify_p12_keychain_import_compatibility(
-            reexported_bytes.clone(),
-            reexported_password.clone(),
-        )
+    verify_p12_keychain_import_compatibility(p12_bytes.clone(), p12_password.clone())
         .await
-        .map_err(|e| {
-            error!(certificate_id = %created_cert.certificate_id, error = %e, "re-exported generated API certificate bundle still failed keychain import");
-            incompatible()
-        })?;
-        metadata = parse_p12_metadata(reexported_bytes.clone(), reexported_password.clone())
-            .await
-            .unwrap_or(metadata);
-        p12_bytes = reexported_bytes;
-        p12_password = reexported_password;
-    }
+        .map_err(log_internal_err(
+            "ios_signing_error",
+            "Generated iOS certificate bundle is not compatible with macOS keychain import",
+        ))?;
 
     Ok(GeneratedApiCertificateBundle {
-        certificate_id: created_cert.certificate_id,
+        certificate_id: created_cert.id,
         p12_base64: encode_b64(&p12_bytes),
         p12_password,
         metadata,
@@ -965,7 +937,7 @@ async fn upsert_ios_device_row<'e, E: sqlx::Executor<'e, Database = sqlx::Sqlite
     row_id: &str,
     pipeline_id: &str,
     udid: &str,
-    remote: &apple_api::AppleDeviceRecord,
+    remote: &apple_api::AppleDevice,
     now: i64,
     actor_id: &str,
 ) -> Result<(), sqlx::Error> {
@@ -985,11 +957,11 @@ async fn upsert_ios_device_row<'e, E: sqlx::Executor<'e, Database = sqlx::Sqlite
     )
     .bind(row_id)
     .bind(pipeline_id)
-    .bind(&remote.device_id)
+    .bind(&remote.id)
     .bind(udid)
-    .bind(&remote.name)
-    .bind(&remote.platform)
-    .bind(&remote.status)
+    .bind(&remote.attributes.name)
+    .bind(&remote.attributes.platform)
+    .bind(&remote.attributes.status)
     .bind(now)
     .bind(actor_id)
     .execute(executor)
@@ -1001,7 +973,7 @@ async fn upsert_cached_apple_devices(
     pool: &SqlitePool,
     pipeline_id: &str,
     actor_id: &str,
-    devices: &[apple_api::AppleDeviceRecord],
+    devices: &[apple_api::AppleDevice],
 ) -> Result<(), ApiFailure> {
     let existing = load_ios_devices(pool, pipeline_id)
         .await
@@ -1017,7 +989,7 @@ async fn upsert_cached_apple_devices(
         .map_err(|error| device_cache_store_error(error, "begin transaction"))?;
 
     for remote in devices {
-        let udid = remote.udid.to_uppercase();
+        let udid = remote.attributes.udid.to_uppercase();
         let row_id = existing_by_udid
             .remove(&udid)
             .unwrap_or_else(|| Uuid::new_v4().to_string());
@@ -1203,11 +1175,11 @@ async fn sync_ios_signing_assets(
 
     let client = reqwest::Client::new();
     let remote_devices = apple_api::list_devices(&client, creds).await?;
-    let bundle_by_identifier: HashMap<String, apple_api::AppleBundleIdRecord> =
+    let bundle_by_identifier: HashMap<String, apple_api::AppleBundleId> =
         apple_api::list_bundle_ids(&client, creds, &bundle_ids)
             .await?
             .into_iter()
-            .map(|record| (record.identifier.clone(), record))
+            .map(|record| (record.attributes.identifier.clone(), record))
             .collect();
 
     let missing_bundle_ids: Vec<&str> = bundle_ids
@@ -1295,7 +1267,7 @@ async fn sync_ios_signing_assets(
                 "Stored iOS p12 certificate does not match any Apple distribution certificate and no replacement certificate could be generated",
             ));
         }
-        selected_certificate_id = cert_records.first().map(|r| r.certificate_id.clone());
+        selected_certificate_id = cert_records.first().map(|r| r.id.clone());
     }
 
     let Some(certificate_id) = selected_certificate_id else {
@@ -1318,8 +1290,8 @@ async fn sync_ios_signing_assets(
     let enabled_device_ids: Vec<String> = match export_method {
         IosExportMethod::AdHoc => remote_devices
             .iter()
-            .filter(|device| device.status.eq_ignore_ascii_case("ENABLED"))
-            .map(|device| device.device_id.clone())
+            .filter(|device| device.attributes.status.eq_ignore_ascii_case("ENABLED"))
+            .map(|device| device.id.clone())
             .collect(),
         // App Store profiles must not list devices.
         IosExportMethod::AppStore => Vec::new(),
@@ -1348,16 +1320,15 @@ async fn sync_ios_signing_assets(
         && let Some((p12_base64, password)) =
             stored.p12_base64.as_deref().zip(stored.password.as_deref())
     {
-        persist_reexported_ios_certificate(
+        store_p12(
             pool,
             encryption_key,
-            settings,
+            &settings.id,
+            actor_id,
+            None,
             p12_base64,
             password,
-            stored
-                .metadata
-                .as_ref()
-                .and_then(|metadata| metadata.fingerprint.as_deref()),
+            stored.metadata.as_ref(),
         )
         .await?;
     }
@@ -1383,42 +1354,6 @@ async fn sync_ios_signing_assets(
     Ok((bundle_ids.len(), warnings))
 }
 
-async fn persist_reexported_ios_certificate(
-    pool: &SqlitePool,
-    encryption_key: &[u8],
-    settings: &IosSigningSettingsRow,
-    p12_base64: &str,
-    password: &str,
-    fingerprint: Option<&str>,
-) -> Result<(), ApiFailure> {
-    let p12_encrypted = encrypt_secret(
-        p12_base64,
-        encryption_key,
-        "Failed to persist iOS certificate material",
-    )?;
-    let password_encrypted = encrypt_secret(
-        password,
-        encryption_key,
-        "Failed to persist iOS certificate material",
-    )?;
-    sqlx::query(
-        "UPDATE pipeline_ios_signing_settings
-         SET p12_encrypted = ?1, p12_password_encrypted = ?2, p12_fingerprint = ?3, updated_at = ?4
-         WHERE id = ?5",
-    )
-    .bind(p12_encrypted)
-    .bind(password_encrypted)
-    .bind(fingerprint)
-    .bind(now_unix())
-    .bind(&settings.id)
-    .execute(pool)
-    .await
-    .map_err(map_store_error(
-        "Failed to persist iOS certificate material",
-    ))?;
-    Ok(())
-}
-
 async fn store_api_certificate(
     pool: &SqlitePool,
     encryption_key: &[u8],
@@ -1426,41 +1361,57 @@ async fn store_api_certificate(
     actor_id: &str,
     certificate: &GeneratedApiCertificateBundle,
 ) -> Result<(), ApiFailure> {
-    let p12_encrypted = encrypt_secret(
+    store_p12(
+        pool,
+        encryption_key,
+        settings_id,
+        actor_id,
+        Some("ios-distribution-api.p12"),
         &certificate.p12_base64,
-        encryption_key,
-        "Failed to persist iOS certificate material",
-    )?;
-    let password_encrypted = encrypt_secret(
         &certificate.p12_password,
-        encryption_key,
-        "Failed to persist iOS certificate material",
-    )?;
+        Some(&certificate.metadata),
+    )
+    .await
+}
+
+/// Stores a certificate bundle on the pipeline. Without a `filename` or an
+/// expiry date the pipeline keeps the one it has.
+#[allow(clippy::too_many_arguments)]
+async fn store_p12(
+    pool: &SqlitePool,
+    encryption_key: &[u8],
+    settings_id: &str,
+    actor_id: &str,
+    filename: Option<&str>,
+    p12_base64: &str,
+    password: &str,
+    metadata: Option<&ParsedP12Metadata>,
+) -> Result<(), ApiFailure> {
+    let message = "Failed to persist iOS certificate material";
     sqlx::query(
         "UPDATE pipeline_ios_signing_settings
-         SET p12_filename = 'ios-distribution-api.p12',
-             p12_encrypted = ?1, p12_password_encrypted = ?2, p12_fingerprint = ?3,
-             p12_expires_at = ?4, updated_by = ?5, updated_at = ?6
-         WHERE id = ?7",
+         SET p12_filename = COALESCE(?1, p12_filename),
+             p12_encrypted = ?2, p12_password_encrypted = ?3, p12_fingerprint = ?4,
+             p12_expires_at = COALESCE(?5, p12_expires_at), updated_by = ?6, updated_at = ?7
+         WHERE id = ?8",
     )
-    .bind(p12_encrypted)
-    .bind(password_encrypted)
-    .bind(certificate.metadata.fingerprint.as_deref())
-    .bind(certificate.metadata.expires_at)
+    .bind(filename)
+    .bind(encrypt_secret(p12_base64, encryption_key, message)?)
+    .bind(encrypt_secret(password, encryption_key, message)?)
+    .bind(metadata.and_then(|metadata| metadata.fingerprint.as_deref()))
+    .bind(metadata.and_then(|metadata| metadata.expires_at))
     .bind(actor_id)
     .bind(now_unix())
     .bind(settings_id)
     .execute(pool)
     .await
-    .map_err(map_store_error(
-        "Failed to persist iOS certificate material",
-    ))?;
+    .map_err(map_store_error(message))?;
     Ok(())
 }
 
 /// Lists and creates an Apple team's distribution certificates.
 trait TeamCertificateAuthority {
-    async fn list(&self) -> Result<Vec<apple_api::AppleCertificateRecord>, ApiFailure>;
+    async fn list(&self) -> Result<Vec<apple_api::AppleCertificate>, ApiFailure>;
     async fn create(&self) -> Result<GeneratedApiCertificateBundle, ApiFailure>;
     /// Undo `create` for a certificate that could not be kept.
     async fn revoke(&self, certificate_id: &str);
@@ -1472,7 +1423,7 @@ struct AppleTeamCertificates<'a> {
 }
 
 impl TeamCertificateAuthority for AppleTeamCertificates<'_> {
-    async fn list(&self) -> Result<Vec<apple_api::AppleCertificateRecord>, ApiFailure> {
+    async fn list(&self) -> Result<Vec<apple_api::AppleCertificate>, ApiFailure> {
         apple_api::list_distribution_certificates(self.client, self.creds).await
     }
 
@@ -1505,7 +1456,7 @@ async fn find_team_certificate(
     encryption_key: &[u8],
     settings_id: &str,
     issuer_id: &str,
-    records: &[apple_api::AppleCertificateRecord],
+    records: &[apple_api::AppleCertificate],
 ) -> Result<Option<GeneratedApiCertificateBundle>, ApiFailure> {
     let candidates: Vec<(String, String)> = sqlx::query_as(
         "SELECT s.p12_encrypted, s.p12_password_encrypted
@@ -1603,7 +1554,7 @@ async fn generate_ios_profiles(
     client: &reqwest::Client,
     creds: &AppleApiCredentials,
     bundle_ids: &[String],
-    bundle_records: &HashMap<String, apple_api::AppleBundleIdRecord>,
+    bundle_records: &HashMap<String, apple_api::AppleBundleId>,
     certificate_id: &str,
     device_ids: &[String],
     export_method: IosExportMethod,
@@ -1618,17 +1569,21 @@ async fn generate_ios_profiles(
             creds,
             apple_api::profile_type_for_export(export_method),
             &profile_name_for_bundle(bundle_id, export_method),
-            &bundle_record.bundle_id_id,
+            &bundle_record.id,
             &certificate_ids,
             device_ids,
         )
         .await?;
-        let content = created.profile_content.as_deref().ok_or_else(|| {
-            bad_gateway(
-                "apple_api_error",
-                format!("Apple profile for '{bundle_id}' has no content"),
-            )
-        })?;
+        let content = created
+            .attributes
+            .profile_content
+            .as_deref()
+            .ok_or_else(|| {
+                bad_gateway(
+                    "apple_api_error",
+                    format!("Apple profile for '{bundle_id}' has no content"),
+                )
+            })?;
         let bytes = decode_b64(content).map_err(|error| {
             error!(%error, %bundle_id, "failed to decode Apple profile content");
             bad_gateway(
@@ -1740,13 +1695,14 @@ async fn persist_generated_ios_profiles(
         let profile_uuid = parsed
             .as_ref()
             .and_then(|p| p.profile_uuid.clone())
-            .or(created.uuid);
+            .or(created.attributes.uuid);
         let profile_name = parsed
             .as_ref()
             .and_then(|p| p.profile_name.clone())
-            .or(Some(created.name));
+            .or(Some(created.attributes.name));
         let expires_at = parsed.as_ref().and_then(|p| p.expires_at).or_else(|| {
             created
+                .attributes
                 .expiration_date
                 .as_deref()
                 .and_then(parse_rfc3339_ts)
@@ -1890,8 +1846,8 @@ pub(crate) async fn register_device_for_pipeline(
         serde_json::json!({
             "pipeline_id": &pipeline_id,
             "udid": &udid,
-            "device_name": &remote.name,
-            "platform": &remote.platform,
+            "device_name": &remote.attributes.name,
+            "platform": &remote.attributes.platform,
             "actor": actor_email,
         }),
     )
@@ -2171,7 +2127,7 @@ mod tests {
     /// often it is asked to.
     struct FakeTeam {
         certificate: GeneratedApiCertificateBundle,
-        issued: StdMutex<Vec<apple_api::AppleCertificateRecord>>,
+        issued: StdMutex<Vec<apple_api::AppleCertificate>>,
         created: AtomicUsize,
     }
 
@@ -2195,7 +2151,7 @@ mod tests {
     }
 
     impl TeamCertificateAuthority for FakeTeam {
-        async fn list(&self) -> Result<Vec<apple_api::AppleCertificateRecord>, ApiFailure> {
+        async fn list(&self) -> Result<Vec<apple_api::AppleCertificate>, ApiFailure> {
             Ok(self.issued.lock().unwrap().clone())
         }
 
@@ -2204,11 +2160,13 @@ mod tests {
             self.issued
                 .lock()
                 .unwrap()
-                .push(apple_api::AppleCertificateRecord {
-                    certificate_id: self.certificate.certificate_id.clone(),
-                    certificate_content: None,
-                    serial_number: self.certificate.metadata.serial_number.clone(),
-                    expiration_date: None,
+                .push(apple_api::AppleCertificate {
+                    id: self.certificate.certificate_id.clone(),
+                    attributes: apple_api::CertificateAttributes {
+                        certificate_content: None,
+                        serial_number: self.certificate.metadata.serial_number.clone(),
+                        expiration_date: None,
+                    },
                 });
             Ok(self.certificate.clone())
         }
@@ -2217,7 +2175,7 @@ mod tests {
             self.issued
                 .lock()
                 .unwrap()
-                .retain(|issued| issued.certificate_id != certificate_id);
+                .retain(|issued| issued.id != certificate_id);
         }
     }
 

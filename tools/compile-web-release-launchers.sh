@@ -9,7 +9,7 @@ fi
 entrypoint="$1"
 output_dir="$2"
 
-for command_name in awk bun chmod codesign curl file install jq mkdir mktemp openssl rm tar; do
+for command_name in awk bun chmod codesign curl file install mkdir mktemp openssl rm tar; do
   command -v "$command_name" >/dev/null 2>&1 || {
     echo "$command_name is required to compile the Oore web launchers." >&2
     exit 1
@@ -110,13 +110,6 @@ sign_target_binary() {
 fetch_target_runtime() {
   local target="$1"
   local package_name
-  local metadata
-  local metadata_name
-  local metadata_version
-  local tarball_url
-  local integrity
-  local pinned_integrity
-  local expected_tarball_url
   local archive
   local actual_integrity
   local member_count
@@ -124,33 +117,15 @@ fetch_target_runtime() {
   local runtime
 
   package_name="$(target_runtime_package "$target")"
-  pinned_integrity="$(target_runtime_integrity "$target")"
-  metadata="$temporary/downloads/$package_name.json"
   archive="$temporary/downloads/$package_name.tgz"
   runtime_dir="$temporary/runtimes/$package_name"
   runtime="$runtime_dir/package/bin/bun"
 
   curl --fail --location --retry 3 --retry-delay 1 --silent --show-error \
-    "https://registry.npmjs.org/%40oven%2F${package_name}/${bun_version}" \
-    --output "$metadata"
-
-  IFS=$'\t' read -r metadata_name metadata_version tarball_url integrity < <(
-    jq -er '[.name, .version, .dist.tarball, .dist.integrity] | @tsv' "$metadata"
-  )
-  expected_tarball_url="https://registry.npmjs.org/@oven/${package_name}/-/${package_name}-${bun_version}.tgz"
-  [[ "$metadata_name" == "@oven/$package_name" \
-    && "$metadata_version" == "$bun_version" \
-    && "$tarball_url" == "$expected_tarball_url" \
-    && "$integrity" == "$pinned_integrity" ]] || {
-    echo "The npm registry returned unexpected metadata for @oven/$package_name@$bun_version." >&2
-    return 1
-  }
-
-  curl --fail --location --retry 3 --retry-delay 1 --silent --show-error \
-    "$tarball_url" \
+    "https://registry.npmjs.org/@oven/${package_name}/-/${package_name}-${bun_version}.tgz" \
     --output "$archive"
   actual_integrity="sha512-$(openssl dgst -sha512 -binary "$archive" | openssl base64 -A)"
-  [[ "$actual_integrity" == "$pinned_integrity" ]] || {
+  [[ "$actual_integrity" == "$(target_runtime_integrity "$target")" ]] || {
     echo "The npm integrity check failed for @oven/$package_name@$bun_version." >&2
     return 1
   }

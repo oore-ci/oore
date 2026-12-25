@@ -356,7 +356,7 @@ impl SessionStore {
         &self,
         user_id: &str,
         ttl_secs: i64,
-    ) -> Result<String, sqlx::Error> {
+    ) -> Result<(String, i64), sqlx::Error> {
         let token = generate_token();
         let hashed = hash_token(&token);
         let now = now_unix();
@@ -372,7 +372,7 @@ impl SessionStore {
         .execute(&self.pool)
         .await?;
 
-        Ok(token)
+        Ok((token, expires_at))
     }
 
     /// Validate a session token and return the associated session info if it

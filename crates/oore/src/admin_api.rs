@@ -7,62 +7,16 @@ use std::io::{IsTerminal, Read};
 use std::path::Path;
 
 use anyhow::Context;
-use oore_contract::ApiError;
 use serde_json::Value;
 
 use crate::build_commands::Api;
-use crate::cli_contract::{CliError, exit};
-
-/// A failed daemon call. Keeps the status and the API's code so the exit
-/// code and `--json` error can be derived from it.
-#[derive(Debug)]
-pub(crate) struct ApiFailure {
-    pub(crate) what: String,
-    pub(crate) status: u16,
-    pub(crate) code: Option<String>,
-    pub(crate) message: String,
-    pub(crate) hint: Option<String>,
-}
-
-impl std::fmt::Display for ApiFailure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "{} failed (HTTP {}): {}",
-            self.what, self.status, self.message
-        )?;
-        if let Some(code) = &self.code {
-            write!(f, " [{code}]")?;
-        }
-        if let Some(hint) = &self.hint {
-            write!(f, "\n{hint}")?;
-        }
-        Ok(())
-    }
-}
-
-impl std::error::Error for ApiFailure {}
-
-impl ApiFailure {
-    /// The process exit code from the CLI's table: 4 not allowed, 5 not
-    /// found, 1 otherwise.
-    pub(crate) fn exit_code(&self) -> i32 {
-        match self.status {
-            401 | 403 => 4,
-            404 => 5,
-            _ => 1,
-        }
-    }
-}
+use crate::cli_contract::CliError;
 
 /// Adds a hint to a 403 naming what the caller needs.
 pub(crate) fn with_forbidden_hint(error: anyhow::Error, hint: &str) -> anyhow::Error {
-    match error.downcast::<ApiFailure>() {
-        Ok(mut failure) if failure.status == 403 => {
-            failure.hint = Some(hint.to_string());
-            failure.into()
-        }
-        Ok(failure) => failure.into(),
+    match error.downcast::<CliError>() {
+        Ok(cli) if cli.status == Some(403) => cli.with_hint(hint).into(),
+        Ok(cli) => cli.into(),
         Err(error) => error,
     }
 }
@@ -111,31 +65,7 @@ pub(crate) async fn call(
         return serde_json::from_str(&text)
             .with_context(|| format!("failed to parse the {what} response"));
     }
-    let (message, code) = match serde_json::from_str::<ApiError>(&text) {
-        Ok(error) => {
-            let message = match error.details.as_deref().map(str::trim) {
-                Some(details) if !details.is_empty() => format!("{}: {details}", error.error),
-                _ => error.error,
-            };
-            (message, Some(error.code))
-        }
-        Err(_) if text.trim().is_empty() => (
-            status
-                .canonical_reason()
-                .unwrap_or("request failed")
-                .to_string(),
-            None,
-        ),
-        Err(_) => (text.trim().to_string(), None),
-    };
-    Err(ApiFailure {
-        what: what.to_string(),
-        status: status.as_u16(),
-        code,
-        message,
-        hint: None,
-    }
-    .into())
+    Err(CliError::from_api(status.as_u16(), what, &text).into())
 }
 
 pub(crate) async fn get(api: &Api, url: url::Url, what: &str) -> anyhow::Result<Value> {
@@ -251,7 +181,7 @@ pub(crate) fn confirm(yes: bool, question: &str) -> anyhow::Result<()> {
         return Ok(());
     }
     if !std::io::stdin().is_terminal() {
-        return Err(UsageError(format!(
+        return Err(CliError::usage(format!(
             "{question} Pass --yes to confirm when no terminal is attached."
         ))
         .into());
@@ -263,87 +193,22 @@ pub(crate) fn confirm(yes: bool, question: &str) -> anyhow::Result<()> {
     }
 }
 
-/// A mistake in how the command was called (exit code 64).
-#[derive(Debug)]
-pub(crate) struct UsageError(pub(crate) String);
-
-impl std::fmt::Display for UsageError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for UsageError {}
-
-/// The CLI's shared error for a failure from these commands, so `--json`
-/// prints the error object and the exit code follows the table.
-pub(crate) fn into_cli_error(error: anyhow::Error) -> anyhow::Error {
-    if let Some(failure) = error.downcast_ref::<ApiFailure>() {
-        let mut cli = CliError::new(
-            u8::try_from(failure.exit_code()).unwrap_or(exit::FAILED),
-            failure
-                .code
-                .clone()
-                .unwrap_or_else(|| format!("http_{}", failure.status)),
-            format!(
-                "{} failed (HTTP {}): {}",
-                failure.what, failure.status, failure.message
-            ),
-        );
-        cli.status = Some(failure.status);
-        if let Some(hint) = &failure.hint {
-            cli = cli.with_hint(hint.clone());
-        }
-        return cli.into();
-    }
-    if let Some(usage) = error.downcast_ref::<UsageError>() {
-        return CliError::usage(usage.0.clone()).into();
-    }
-    error
-}
-
-/// Runs an admin command on a fresh runtime, with its errors in the CLI's
-/// shared shape.
-pub(crate) fn run<F>(future: F) -> anyhow::Result<()>
-where
-    F: std::future::Future<Output = anyhow::Result<()>>,
-{
-    let runtime = tokio::runtime::Runtime::new().context("failed to create tokio runtime")?;
-    runtime.block_on(future).map_err(into_cli_error)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn failure(status: u16) -> anyhow::Error {
-        ApiFailure {
-            what: "x".into(),
-            status,
-            code: None,
-            message: "no".into(),
-            hint: None,
-        }
-        .into()
-    }
-
-    #[test]
-    fn failures_become_the_shared_cli_error() {
-        let hinted = into_cli_error(with_forbidden_hint(failure(403), "needs manage"));
-        let cli = hinted.downcast_ref::<CliError>().unwrap();
-        assert_eq!(cli.exit, 4);
-        assert_eq!(cli.status, Some(403));
-        assert_eq!(cli.hint.as_deref(), Some("needs manage"));
-        let usage = into_cli_error(UsageError("bad".into()).into());
-        assert_eq!(usage.downcast_ref::<CliError>().unwrap().exit, 64);
+    fn hint_after(status: u16) -> Option<String> {
+        let error = CliError::from_api(status, "x", "").into();
+        with_forbidden_hint(error, "needs release_manage")
+            .downcast::<CliError>()
+            .unwrap()
+            .hint
     }
 
     #[test]
     fn a_forbidden_hint_only_lands_on_403() {
-        let hinted = with_forbidden_hint(failure(403), "needs release_manage");
-        assert!(hinted.to_string().contains("needs release_manage"));
-        let other = with_forbidden_hint(failure(404), "needs release_manage");
-        assert!(!other.to_string().contains("release_manage"));
+        assert_eq!(hint_after(403).as_deref(), Some("needs release_manage"));
+        assert_ne!(hint_after(404).as_deref(), Some("needs release_manage"));
     }
 
     #[test]
