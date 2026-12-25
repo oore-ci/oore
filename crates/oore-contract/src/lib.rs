@@ -12,6 +12,8 @@ use sha2::{Digest, Sha256};
 #[cfg(feature = "openapi")]
 use utoipa::ToSchema;
 
+#[cfg(feature = "storage")]
+pub mod crypto;
 pub mod data_paths;
 pub mod install_root;
 pub mod pipeline_config;
@@ -19,6 +21,8 @@ pub mod pipeline_export;
 pub mod pipeline_import;
 pub mod pipeline_migrate;
 pub mod runtime_update_preflight;
+#[cfg(feature = "storage")]
+pub mod storage;
 
 pub use pipeline_config::{
     AppStorePublishSpec, EffectivePublish, PipelinePlan, PlanPublish, PlanRequest, PlanStep,

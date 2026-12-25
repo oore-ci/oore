@@ -8,17 +8,19 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::{Local, TimeZone};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use install_manifest::{InstallComponent, InstallProfile};
 use oore_cli_ui::{PromptResult, SelectChoice, Terminal};
+use oore_contract::crypto::{encrypt, key_check_matches, load_or_generate_key};
 use oore_contract::runtime_update_preflight::{
     DAEMON_SERVICE_LABEL, SERVICE_PATH, UPDATE_SERVICE_LABEL,
 };
+use oore_contract::storage::{
+    database_holds_ciphertext, load_key_check, load_setup_state, save_setup_state,
+};
 use oore_contract::{
-    ApiError, BootstrapTokenRecord, BootstrapTokenVerifyRequest, BootstrapTokenVerifyResponse,
+    ApiError, BootstrapTokenVerifyRequest, BootstrapTokenVerifyResponse,
     DeferredRuntimeUpdateRequest, LOCAL_RECOVERY_MAX_TTL_SECS, LOCAL_RECOVERY_MIN_TTL_SECS,
     ListBuildsResponse, ListRunnersResponse, LocalLoginRequest, LocalLoginResponse,
     LocalRecoveryMintRequest, LocalRecoveryMintResponse, ManagedRunnerCapabilities,
@@ -40,11 +42,9 @@ use oore_ops::pipeline::{CheckStoreReadiness, ListPipelines, ListWorkflows};
 use oore_ops::release::PromoteBuild;
 use oore_ops::tester::ShareBuild;
 use oore_runner::RunnerConfig;
-use ring::aead::{self, AES_256_GCM, Aad, BoundKey, NONCE_LEN, Nonce, NonceSequence, UnboundKey};
-use ring::rand::{SecureRandom, SystemRandom};
 use sha2::{Digest, Sha256};
+use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
-use sqlx::{Row, SqlitePool};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UnixStream};
 
@@ -1907,15 +1907,6 @@ async fn connect_db(path: &Path) -> anyhow::Result<SqlitePool> {
     Ok(pool)
 }
 
-struct SingleNonce(Option<[u8; NONCE_LEN]>);
-
-impl NonceSequence for SingleNonce {
-    fn advance(&mut self) -> Result<Nonce, ring::error::Unspecified> {
-        let bytes = self.0.take().ok_or(ring::error::Unspecified)?;
-        Ok(Nonce::assume_unique_for_key(bytes))
-    }
-}
-
 /// Load the daemon's encryption key, generating one only for a database
 /// that holds no encrypted data. An existing key must decrypt the database's
 /// key check value, so the CLI never writes ciphertext the daemon cannot read.
@@ -1928,52 +1919,16 @@ async fn load_or_generate_encryption_key_at(
     path: &Path,
 ) -> anyhow::Result<Vec<u8>> {
     let check = load_encryption_key_check(pool).await?;
-    if path.exists() {
-        let key = fs::read(path)
-            .with_context(|| format!("failed to read encryption key: {}", path.display()))?;
-        if key.len() != 32 {
-            anyhow::bail!(
-                "encryption key at {} has invalid length: expected 32 bytes, got {}",
-                path.display(),
-                key.len()
-            );
-        }
-        if let Some(check) = check
-            && decrypt_secret(&check, &key).ok().as_deref()
-                != Some(oore_contract::data_paths::ENCRYPTION_KEY_CHECK_PLAINTEXT)
-        {
-            anyhow::bail!(
-                "encryption key {} does not match this database. Restore the original key with `oore backup restore`, or set OORED_DATA_DIR to the directory that holds it.",
-                path.display()
-            );
-        }
-        return Ok(key);
-    }
-
-    if check.is_some() || database_has_encrypted_data(pool).await? {
+    let allow_generate = check.is_none() && !database_holds_ciphertext(pool).await?;
+    let key = load_or_generate_key(path, allow_generate)?;
+    if let Some(check) = check
+        && !key_check_matches(&check, &key)
+    {
         anyhow::bail!(
-            "encryption key {} is missing, but the database already holds data encrypted with it. Refusing to generate a new key. Restore the original key with `oore backup restore`, or set OORED_DATA_DIR to the directory that holds it.",
+            "encryption key {} does not match this database. Restore the original key with `oore backup restore`, or set OORED_DATA_DIR to the directory that holds it.",
             path.display()
         );
     }
-
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create directory {}", parent.display()))?;
-    }
-
-    let rng = SystemRandom::new();
-    let mut key = vec![0u8; 32];
-    rng.fill(&mut key)
-        .map_err(|_| anyhow::anyhow!("failed to generate encryption key"))?;
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options
-        .open(path)
-        .and_then(|mut file| std::io::Write::write_all(&mut file, &key))
-        .with_context(|| format!("failed to write encryption key: {}", path.display()))?;
     Ok(key)
 }
 
@@ -1988,80 +1943,7 @@ async fn load_encryption_key_check(pool: &SqlitePool) -> anyhow::Result<Option<S
     if !has_table {
         return Ok(None);
     }
-    sqlx::query_scalar("SELECT check_ciphertext FROM encryption_key_check WHERE id = 1")
-        .fetch_optional(pool)
-        .await
-        .context("failed to load the encryption key check value")
-}
-
-/// Whether any column named like `*encrypted*` holds a value.
-async fn database_has_encrypted_data(pool: &SqlitePool) -> anyhow::Result<bool> {
-    let columns: Vec<(String, String)> = sqlx::query_as(
-        "SELECT m.name, c.name
-         FROM sqlite_master m, pragma_table_info(m.name) c
-         WHERE m.type = 'table'
-           AND m.name NOT LIKE 'sqlite_%'
-           AND c.name LIKE '%encrypted%'",
-    )
-    .fetch_all(pool)
-    .await
-    .context("failed to list encrypted columns")?;
-    for (table, column) in columns {
-        let table = format!("\"{}\"", table.replace('"', "\"\""));
-        let column = format!("\"{}\"", column.replace('"', "\"\""));
-        // Identifiers come from sqlite_master and are quoted.
-        let exists: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            "SELECT EXISTS (SELECT 1 FROM {table} WHERE {column} IS NOT NULL AND {column} != '')"
-        )))
-        .fetch_one(pool)
-        .await
-        .with_context(|| format!("failed to inspect {table}.{column}"))?;
-        if exists {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-fn decrypt_secret(ciphertext_b64: &str, key: &[u8]) -> anyhow::Result<String> {
-    let data = BASE64
-        .decode(ciphertext_b64)
-        .context("failed to decode base64 ciphertext")?;
-    anyhow::ensure!(
-        data.len() >= NONCE_LEN + AES_256_GCM.tag_len(),
-        "ciphertext too short"
-    );
-    let (nonce_bytes, ciphertext_and_tag) = data.split_at(NONCE_LEN);
-    let mut nonce = [0u8; NONCE_LEN];
-    nonce.copy_from_slice(nonce_bytes);
-    let unbound_key = UnboundKey::new(&AES_256_GCM, key)
-        .map_err(|_| anyhow::anyhow!("invalid encryption key"))?;
-    let mut opening_key = aead::OpeningKey::new(unbound_key, SingleNonce(Some(nonce)));
-    let mut in_out = ciphertext_and_tag.to_vec();
-    let plaintext = opening_key
-        .open_in_place(Aad::empty(), &mut in_out)
-        .map_err(|_| anyhow::anyhow!("decryption failed"))?;
-    String::from_utf8(plaintext.to_vec()).context("decrypted data is not valid UTF-8")
-}
-
-fn encrypt_secret(plaintext: &str, key: &[u8]) -> anyhow::Result<String> {
-    let rng = SystemRandom::new();
-    let mut nonce_bytes = [0u8; NONCE_LEN];
-    rng.fill(&mut nonce_bytes)
-        .map_err(|_| anyhow::anyhow!("failed to generate encryption nonce"))?;
-
-    let unbound_key = UnboundKey::new(&AES_256_GCM, key)
-        .map_err(|_| anyhow::anyhow!("invalid encryption key"))?;
-    let mut sealing_key = aead::SealingKey::new(unbound_key, SingleNonce(Some(nonce_bytes)));
-    let mut in_out = plaintext.as_bytes().to_vec();
-    sealing_key
-        .seal_in_place_append_tag(Aad::empty(), &mut in_out)
-        .map_err(|_| anyhow::anyhow!("encryption failed"))?;
-
-    let mut out = Vec::with_capacity(NONCE_LEN + in_out.len());
-    out.extend_from_slice(&nonce_bytes);
-    out.extend_from_slice(&in_out);
-    Ok(BASE64.encode(out))
+    load_key_check(pool).await
 }
 
 fn resolve_secret_value(
@@ -2090,179 +1972,6 @@ fn resolve_secret_value(
         anyhow::bail!("{label} file is empty: {file}");
     }
     Ok(Some(secret.to_string()))
-}
-
-async fn load_state<'e>(
-    executor: impl sqlx::Executor<'e, Database = sqlx::Sqlite>,
-) -> anyhow::Result<Option<SetupStateFile>> {
-    let row = sqlx::query("SELECT * FROM setup_state WHERE id = 1")
-        .fetch_optional(executor)
-        .await
-        .context("failed to query setup_state")?;
-
-    match row {
-        None => Ok(None),
-        Some(row) => {
-            let schema_version: i64 = row.try_get("schema_version")?;
-            let instance_id: String = row.try_get("instance_id")?;
-            let state_str: String = row.try_get("setup_state")?;
-            let setup_state = state_str
-                .parse::<SetupState>()
-                .map_err(anyhow::Error::msg)?;
-
-            let bootstrap_token = {
-                let hash: Option<String> = row.try_get("bootstrap_token_hash")?;
-                hash.map(|hash| {
-                    let expires_at: i64 = row.try_get("bootstrap_token_expires_at").unwrap_or(0);
-                    let consumed_at: Option<i64> =
-                        row.try_get("bootstrap_token_consumed_at").unwrap_or(None);
-                    BootstrapTokenRecord {
-                        hash,
-                        expires_at,
-                        consumed_at,
-                    }
-                })
-            };
-
-            let setup_session = {
-                let hash: Option<String> = row.try_get("session_hash")?;
-                hash.map(|hash| {
-                    let expires_at: i64 = row.try_get("session_expires_at").unwrap_or(0);
-                    oore_contract::SetupSessionRecord { hash, expires_at }
-                })
-            };
-
-            let oidc_config = {
-                let issuer_url: Option<String> = row.try_get("oidc_issuer_url")?;
-                issuer_url.map(|issuer_url| oore_contract::OidcConfigRecord {
-                    issuer_url,
-                    client_id: row.try_get("oidc_client_id").unwrap_or_default(),
-                    has_client_secret: row.try_get::<i32, _>("oidc_has_client_secret").unwrap_or(0)
-                        != 0,
-                    authorization_endpoint: row
-                        .try_get("oidc_authorization_endpoint")
-                        .unwrap_or_default(),
-                    token_endpoint: row.try_get("oidc_token_endpoint").unwrap_or_default(),
-                    userinfo_endpoint: row.try_get("oidc_userinfo_endpoint").unwrap_or(None),
-                    jwks_uri: row.try_get("oidc_jwks_uri").unwrap_or_default(),
-                    configured_at: row.try_get("oidc_configured_at").unwrap_or(0),
-                })
-            };
-
-            let oidc_secret = {
-                let encrypted: Option<String> = row.try_get("oidc_encrypted_client_secret")?;
-                encrypted.map(|encrypted_client_secret| oore_contract::OidcSecretRecord {
-                    encrypted_client_secret,
-                    stored_at: row.try_get("oidc_secret_stored_at").unwrap_or(0),
-                })
-            };
-
-            let owner = {
-                let email: Option<String> = row.try_get("owner_email")?;
-                email.map(|email| oore_contract::OwnerRecord {
-                    email,
-                    oidc_subject: row.try_get("owner_oidc_subject").unwrap_or(None),
-                    created_at: row.try_get("owner_created_at").unwrap_or(0),
-                })
-            };
-
-            let created_at: i64 = row.try_get("created_at")?;
-            let updated_at: i64 = row.try_get("updated_at")?;
-
-            Ok(Some(SetupStateFile {
-                schema_version: u32::try_from(schema_version)
-                    .context("schema_version out of u32 range")?,
-                instance_id,
-                setup_state,
-                bootstrap_token,
-                setup_session,
-                oidc_config,
-                oidc_secret,
-                owner,
-                created_at,
-                updated_at,
-            }))
-        }
-    }
-}
-
-async fn save_state<'e>(
-    executor: impl sqlx::Executor<'e, Database = sqlx::Sqlite>,
-    state: &SetupStateFile,
-) -> anyhow::Result<()> {
-    sqlx::query(
-        r#"
-        INSERT OR REPLACE INTO setup_state (
-            id, schema_version, instance_id, setup_state,
-            bootstrap_token_hash, bootstrap_token_expires_at, bootstrap_token_consumed_at,
-            session_hash, session_expires_at,
-            oidc_issuer_url, oidc_client_id, oidc_has_client_secret,
-            oidc_authorization_endpoint, oidc_token_endpoint,
-            oidc_userinfo_endpoint, oidc_jwks_uri, oidc_configured_at,
-            oidc_encrypted_client_secret, oidc_secret_stored_at,
-            owner_email, owner_oidc_subject, owner_created_at,
-            created_at, updated_at
-        ) VALUES (
-            1, ?1, ?2, ?3,
-            ?4, ?5, ?6,
-            ?7, ?8,
-            ?9, ?10, ?11,
-            ?12, ?13,
-            ?14, ?15, ?16,
-            ?17, ?18,
-            ?19, ?20, ?21,
-            ?22, ?23
-        )
-        "#,
-    )
-    .bind(state.schema_version as i64)
-    .bind(&state.instance_id)
-    .bind(state.setup_state.to_string())
-    .bind(state.bootstrap_token.as_ref().map(|t| &t.hash))
-    .bind(state.bootstrap_token.as_ref().map(|t| t.expires_at))
-    .bind(state.bootstrap_token.as_ref().and_then(|t| t.consumed_at))
-    .bind(state.setup_session.as_ref().map(|s| &s.hash))
-    .bind(state.setup_session.as_ref().map(|s| s.expires_at))
-    .bind(state.oidc_config.as_ref().map(|c| &c.issuer_url))
-    .bind(state.oidc_config.as_ref().map(|c| &c.client_id))
-    .bind(
-        state
-            .oidc_config
-            .as_ref()
-            .map(|c| c.has_client_secret as i32),
-    )
-    .bind(
-        state
-            .oidc_config
-            .as_ref()
-            .map(|c| &c.authorization_endpoint),
-    )
-    .bind(state.oidc_config.as_ref().map(|c| &c.token_endpoint))
-    .bind(
-        state
-            .oidc_config
-            .as_ref()
-            .and_then(|c| c.userinfo_endpoint.as_ref()),
-    )
-    .bind(state.oidc_config.as_ref().map(|c| &c.jwks_uri))
-    .bind(state.oidc_config.as_ref().map(|c| c.configured_at))
-    .bind(
-        state
-            .oidc_secret
-            .as_ref()
-            .map(|s| &s.encrypted_client_secret),
-    )
-    .bind(state.oidc_secret.as_ref().map(|s| s.stored_at))
-    .bind(state.owner.as_ref().map(|o| &o.email))
-    .bind(state.owner.as_ref().and_then(|o| o.oidc_subject.as_ref()))
-    .bind(state.owner.as_ref().map(|o| o.created_at))
-    .bind(state.created_at)
-    .bind(state.updated_at)
-    .execute(executor)
-    .await
-    .context("failed to save setup state")?;
-
-    Ok(())
 }
 
 fn new_setup_state(now: i64) -> SetupStateFile {
@@ -2529,7 +2238,7 @@ async fn handle_setup_init(args: SetupInitArgs, quiet: bool) -> anyhow::Result<(
     let db_path = resolve_db_path(args.state_file.as_deref())?;
     let pool = connect_db(&db_path).await?;
     ensure_setup_init_schema(&pool).await?;
-    if let Some(state) = load_state(&pool).await? {
+    if let Some(state) = load_setup_state(&pool).await? {
         ensure_offline_setup_init_allowed(state.setup_state, args.force)?;
     }
 
@@ -2561,7 +2270,7 @@ async fn handle_setup_init(args: SetupInitArgs, quiet: bool) -> anyhow::Result<(
             "trusted-proxy setup init requires a shared secret; pass --shared-secret-file or set OORE_TRUSTED_PROXY_SHARED_SECRET_FILE",
         )?;
         let key = load_or_generate_encryption_key(&pool).await?;
-        (Some(header), cidrs, Some(encrypt_secret(&secret, &key)?))
+        (Some(header), cidrs, Some(encrypt(&secret, &key)?))
     } else {
         (None, Vec::new(), None)
     };
@@ -2570,11 +2279,11 @@ async fn handle_setup_init(args: SetupInitArgs, quiet: bool) -> anyhow::Result<(
         .begin_with("BEGIN IMMEDIATE")
         .await
         .context("failed to begin setup initialization transaction")?;
-    let mut state = match load_state(&mut *transaction).await? {
+    let mut state = match load_setup_state(&mut *transaction).await? {
         Some(state) => state,
         None => {
             let state = new_setup_state(now);
-            save_state(&mut *transaction, &state).await?;
+            save_setup_state(&mut *transaction, &state).await?;
             state
         }
     };
@@ -2603,7 +2312,7 @@ async fn handle_setup_init(args: SetupInitArgs, quiet: bool) -> anyhow::Result<(
     state.setup_session = None;
     state.bootstrap_token = None;
     state.updated_at = now;
-    save_state(&mut *transaction, &state).await?;
+    save_setup_state(&mut *transaction, &state).await?;
     transaction
         .commit()
         .await
@@ -11879,7 +11588,7 @@ mod tests {
 
         fs::remove_file(&path).unwrap();
         sqlx::query("INSERT INTO trusted_proxy_settings VALUES (1, ?1)")
-            .bind(encrypt_secret("secret", &key).unwrap())
+            .bind(encrypt("secret", &key).unwrap())
             .execute(&pool)
             .await
             .unwrap();
@@ -11898,7 +11607,7 @@ mod tests {
         let daemon_key = [1u8; 32];
         sqlx::query("INSERT INTO encryption_key_check VALUES (1, ?1, 0)")
             .bind(
-                encrypt_secret(
+                encrypt(
                     oore_contract::data_paths::ENCRYPTION_KEY_CHECK_PLAINTEXT,
                     &daemon_key,
                 )
@@ -12050,21 +11759,24 @@ mod tests {
             (SetupState::Ready, "ready"),
         ] {
             state.setup_state = value;
-            save_state(&pool, &state).await.unwrap();
+            save_setup_state(&pool, &state).await.unwrap();
             let stored: String =
                 sqlx::query_scalar("SELECT setup_state FROM setup_state WHERE id = 1")
                     .fetch_one(&pool)
                     .await
                     .unwrap();
             assert_eq!(stored, text);
-            assert_eq!(load_state(&pool).await.unwrap().unwrap().setup_state, value);
+            assert_eq!(
+                load_setup_state(&pool).await.unwrap().unwrap().setup_state,
+                value
+            );
         }
         sqlx::query("UPDATE setup_state SET setup_state = 'invalid'")
             .execute(&pool)
             .await
             .unwrap();
         assert_eq!(
-            load_state(&pool).await.unwrap_err().to_string(),
+            load_setup_state(&pool).await.unwrap_err().to_string(),
             "unknown setup state: invalid"
         );
         pool.close().await;
