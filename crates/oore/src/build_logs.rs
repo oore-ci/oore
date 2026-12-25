@@ -107,7 +107,9 @@ pub(crate) async fn handle_build_logs(args: BuildLogsArgs) -> anyhow::Result<()>
     let mut last = log.last_sequence;
     // The daemon ends a stream every few minutes, and a connection can drop;
     // go on from the last line until the build itself has finished.
+    let mut cut_after_finish = 0;
     let build = loop {
+        let mut done = false;
         let mut stream = crate::ops::stream(
             &api,
             &Request::get(&["v1", "builds", build_id, "logs", "stream"], "log stream"),
@@ -116,6 +118,7 @@ pub(crate) async fn handle_build_logs(args: BuildLogsArgs) -> anyhow::Result<()>
         .await?;
         while let Ok(Some(event)) = stream.next().await {
             if event.event == "done" {
+                done = true;
                 break;
             }
             if event.event != "log" {
@@ -135,7 +138,12 @@ pub(crate) async fn handle_build_logs(args: BuildLogsArgs) -> anyhow::Result<()>
             .get(&format!("/v1/builds/{build_id}"), "build lookup")
             .await?;
         if oore_ops::build::is_finished(&detail.build.status) {
-            break detail.build;
+            if done {
+                break detail.build;
+            }
+            // The last lines may not have arrived, so read on from there.
+            cut_after_finish += 1;
+            anyhow::ensure!(cut_after_finish < 5, "the log stream was cut");
         }
         tokio::time::sleep(REOPEN_AFTER).await;
     };

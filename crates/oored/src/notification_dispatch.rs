@@ -964,18 +964,23 @@ fn signing_email_html(payload: &serde_json::Value, link: Option<&str>) -> (Strin
     (subject, html)
 }
 
+/// Finished builds whose result was not notified yet, longest waiting first.
+///
+/// The unary `+` keeps SQLite from using a status index: nearly every build is
+/// terminal, so that would read the whole history on every scan instead of
+/// `idx_builds_notification_due`.
+const DUE_BUILDS_SQL: &str = "SELECT id, status, notified_status, COALESCE(finished_at, updated_at) AS finished_at \
+     FROM builds WHERE notified_status IS NOT status \
+       AND +status IN ('succeeded', 'failed', 'canceled', 'timed_out', 'expired') \
+     ORDER BY updated_at LIMIT ?1";
+
 /// Record notifications for builds that finished since the last scan.
 /// Returns the deliveries to send.
 pub(crate) async fn notify_due_builds(pool: &SqlitePool) -> anyhow::Result<Vec<String>> {
-    let rows = sqlx::query(
-        "SELECT id, status, notified_status, COALESCE(finished_at, updated_at) AS finished_at \
-         FROM builds WHERE notified_status IS NOT status \
-           AND status IN ('succeeded', 'failed', 'canceled', 'timed_out', 'expired') \
-         ORDER BY updated_at LIMIT ?1",
-    )
-    .bind(BUILD_SCAN_BATCH_SIZE)
-    .fetch_all(pool)
-    .await?;
+    let rows = sqlx::query(DUE_BUILDS_SQL)
+        .bind(BUILD_SCAN_BATCH_SIZE)
+        .fetch_all(pool)
+        .await?;
 
     let mut deliveries = Vec::new();
     for row in rows {
@@ -2557,30 +2562,43 @@ async fn send_email_notification(
     }
     let transport = builder.build();
 
-    let send = async |recipient: &str| -> anyhow::Result<()> {
+    let build = |recipient: &str| -> anyhow::Result<Message> {
         let to: Mailbox = recipient
             .parse()
             .map_err(|e| anyhow::anyhow!("invalid recipient '{recipient}': {e}"))?;
 
-        let email = Message::builder()
+        Ok(Message::builder()
             .from(from.clone())
             .to(to)
             .subject(subject)
             .header(ContentType::TEXT_HTML)
-            .body(html_body.to_string())?;
-
-        tokio::time::timeout(Duration::from_secs(30), transport.send(email))
-            .await
-            .map_err(|_| anyhow::anyhow!("SMTP send timed out after 30s"))??;
-        Ok(())
+            .body(html_body.to_string())?)
     };
     let mut recipients = Vec::new();
     let mut first_error = None;
-    for recipient in &config.recipients {
-        if let Err(error) = send(recipient).await {
-            recipients.push(recipient.clone());
-            first_error.get_or_insert(error);
+    for (index, recipient) in config.recipients.iter().enumerate() {
+        let (error, server_answered) = match build(recipient) {
+            Err(error) => (error, true),
+            Ok(email) => {
+                match tokio::time::timeout(SMTP_SEND_TIMEOUT, transport.send(email)).await {
+                    Ok(Ok(_)) => continue,
+                    // The message already names its cause.
+                    Ok(Err(error)) => (
+                        anyhow::anyhow!("{error}"),
+                        error.is_permanent() || error.is_transient(),
+                    ),
+                    Err(_) => (anyhow::anyhow!("SMTP send timed out"), false),
+                }
+            }
+        };
+        first_error.get_or_insert(error);
+        if !server_answered {
+            // A server that does not answer would hold every further recipient
+            // for the full timeout, past the lease on this delivery.
+            recipients.extend_from_slice(&config.recipients[index..]);
+            break;
         }
+        recipients.push(recipient.clone());
     }
     match first_error {
         Some(error) => Err(EmailFailure {
@@ -2591,6 +2609,12 @@ async fn send_email_notification(
         None => Ok(()),
     }
 }
+
+const SMTP_SEND_TIMEOUT: Duration = if cfg!(test) {
+    Duration::from_millis(500)
+} else {
+    Duration::from_secs(30)
+};
 
 /// An email that did not reach every recipient.
 #[derive(Debug)]
@@ -3558,6 +3582,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_mail_server_that_hangs_is_tried_once() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = connections.clone();
+        tokio::spawn(async move {
+            let mut open = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                open.push(socket);
+            }
+        });
+        let config: SmtpConfig = serde_json::from_value(serde_json::json!({
+            "host": "127.0.0.1", "port": port, "username": "", "password": "",
+            "from_address": "ci@acme.test", "tls_mode": "none",
+            "recipients": ["a@acme.test", "b@acme.test", "c@acme.test"],
+        }))
+        .unwrap();
+        let error = send_email_notification(&config, "Hi", "Hi")
+            .await
+            .unwrap_err();
+        let failure = error.downcast_ref::<EmailFailure>().unwrap();
+        assert_eq!(failure.recipients, config.recipients);
+        assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
     async fn an_address_follows_the_same_rule_as_a_name() {
         let allowed = async |url: &str| {
             notification_http_client(&url.parse().unwrap())
@@ -3696,5 +3747,90 @@ mod tests {
                 None
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn the_build_scan_reads_only_builds_that_are_due() {
+        let pool = channel_pool(&[], &[7u8; 32]).await;
+        let plan: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN QUERY PLAN {DUE_BUILDS_SQL}"
+        )))
+        .bind(BUILD_SCAN_BATCH_SIZE)
+        .fetch_all(&pool)
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.get("detail"))
+        .collect();
+        assert_eq!(
+            plan,
+            ["SCAN builds USING INDEX idx_builds_notification_due"],
+            "a sort or another index reads every finished build"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_backlog_of_finished_builds_is_notified_oldest_first_in_batches() {
+        let key = vec![7u8; 32];
+        let pool = channel_pool(&[("hook", "http://127.0.0.1:1/hook".to_string())], &key).await;
+        let statuses = ["succeeded", "failed", "canceled", "timed_out", "expired"];
+        let backlog = BUILD_SCAN_BATCH_SIZE + 5;
+        // Later build numbers waited longer. Every fifth build has no
+        // finished_at and still counts as finished.
+        for number in 1..=backlog {
+            sqlx::query(
+                "INSERT INTO builds (id, project_id, pipeline_id, build_number, status, trigger_type, \
+                     config_snapshot, queued_at, finished_at, created_at, updated_at, notified_status) \
+                 VALUES ('due' || ?1, 'p1', 'pl1', ?1, ?2, 'manual', '{}', 0, ?3, 0, ?4, ?5)",
+            )
+            .bind(number)
+            .bind(statuses[number as usize % statuses.len()])
+            .bind((number % 5 != 0).then_some(1000 - number))
+            .bind(1000 - number)
+            .bind((number % 2 == 0).then_some("running"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        // Older than the whole backlog, but not due: in flight or already told.
+        for (id, number, status, notified) in [
+            ("queued", 901, "queued", None),
+            ("running", 902, "running", Some("queued")),
+            ("told", 903, "failed", Some("failed")),
+        ] {
+            sqlx::query(
+                "INSERT INTO builds (id, project_id, pipeline_id, build_number, status, trigger_type, \
+                     config_snapshot, queued_at, created_at, updated_at, notified_status) \
+                 VALUES (?1, 'p1', 'pl1', ?2, ?3, 'manual', '{}', 0, 0, 1, ?4)",
+            )
+            .bind(id)
+            .bind(number)
+            .bind(status)
+            .bind(notified)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        let mut told = Vec::new();
+        for expected in [BUILD_SCAN_BATCH_SIZE, 5, 0] {
+            let deliveries = notify_due_builds(&pool).await.unwrap();
+            assert_eq!(deliveries.len() as i64, expected);
+            for id in deliveries {
+                let build: String = sqlx::query_scalar(
+                    "SELECT build_id FROM notification_deliveries WHERE id = ?1",
+                )
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                told.push(build);
+            }
+        }
+        let oldest_first: Vec<String> = (1..=backlog)
+            .rev()
+            .map(|number| format!("due{number}"))
+            .collect();
+        assert_eq!(told, oldest_first);
     }
 }

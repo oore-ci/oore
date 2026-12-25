@@ -47,8 +47,8 @@ use crate::project_rbac::{
 use crate::rbac::check_permission;
 use crate::releases::{
     MAX_REASON_LEN, NewRelease, PromotionRefused, PromotionTarget, RELEASE_SELECT, ReleaseActor,
-    ReleaseDeps, ReleaseError, allowed_actions, clean_reason, finish_create, insert_release,
-    project_role, row_to_release, user_actor,
+    ReleaseDeps, ReleaseError, clean_reason, finish_create, insert_release, project_role,
+    row_to_release, set_allowed_actions, user_actor,
 };
 use crate::session::AuthSource;
 use crate::util::{
@@ -1101,7 +1101,7 @@ pub(crate) async fn list_environments(
         .await?;
         if let Some(latest) = latest {
             let mut release = row_to_release(&latest)?;
-            release.allowed_actions = allowed_actions(role, &release);
+            set_allowed_actions(role, &mut release);
             environment.latest_release = Some(release);
         }
         environments.push(environment);
@@ -1153,7 +1153,7 @@ fn store_slot_lock(environment: &ProjectEnvironment) -> Option<Arc<tokio::sync::
         .then(|| keyed_lock(format!("slot\n{}", environment.id)))
 }
 
-fn keyed_lock(key: String) -> Arc<tokio::sync::Mutex<()>> {
+pub(crate) fn keyed_lock(key: String) -> Arc<tokio::sync::Mutex<()>> {
     static LOCKS: LazyLock<Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>> =
         LazyLock::new(Mutex::default);
     let mut locks = LOCKS

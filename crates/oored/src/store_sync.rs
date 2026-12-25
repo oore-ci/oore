@@ -12,27 +12,31 @@
 
 use crate::util::ApiResult;
 use crate::util::forbidden;
-use std::sync::Arc;
-use std::time::Duration;
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::extract::State;
+use futures_util::{Stream, StreamExt, stream};
 use oore_contract::{
-    AppStoreDestination, AppStorePublishConfig, ReleaseOrigin, ReleasePolicy, ReleaseState,
-    ReleaseStore, StoreSyncRequest, StoreSyncResponse,
+    AppStoreDestination, AppStorePublishConfig, PUBLISH_PLAY_STEP, ReleaseOrigin, ReleasePolicy,
+    ReleaseState, ReleaseStore, StoreSyncRequest, StoreSyncResponse,
 };
-use oore_google_play::{PlayEdits, ReleaseStatus, TrackState};
+use oore_google_play::{PlayApiError, PlayEdits, ReleaseStatus, TrackState};
 use sqlx::{FromRow, SqlitePool};
 use tracing::{error, info, warn};
 
 use crate::AppState;
-use crate::app_store_connect::{AppStoreConnect, AscApi, AscListedVersion};
+use crate::app_store_connect::{AppStoreConnect, AscApi, AscError, AscListedVersion};
 use crate::app_store_publish;
 use crate::extractors::AuthUser;
+use crate::google_tokens;
+use crate::pipeline_publish::PLAY_API_BASE;
 use crate::project_rbac::{
     ProjectPermission, check_project_permission, resolve_effective_project_role,
 };
-use crate::release_store::play_service_account;
+use crate::release_store::{play_edit_lock, play_service_account};
 use crate::releases::{self, NewRelease, ReleaseActor, ReleaseDeps};
 use crate::util::{map_store_error, now_unix};
 
@@ -42,6 +46,17 @@ const SYNC_INTERVAL: Duration = Duration::from_secs(15 * 60);
 const FIRST_SYNC_DELAY: Duration = Duration::from_secs(60);
 /// App Store versions read per app; older ones are history.
 const ASC_VERSIONS: u32 = 5;
+/// Apps read from the stores at once. Google allows 3,000 publishing calls a
+/// minute per Cloud project and Apple about 3,500 an hour per API key; an app
+/// takes three calls, or two.
+const APPS_AT_ONCE: usize = 8;
+/// How long one app may take, so that a store that hangs for it holds back
+/// neither the check nor a release of the app that waits for its edit.
+const APP_READ_LIMIT: Duration = Duration::from_secs(30);
+/// How long a store account is left alone after a 429 that does not say.
+const RATE_LIMIT_PAUSE: Duration = Duration::from_secs(60);
+/// The longest it is left alone, whatever the 429 says.
+const MAX_RATE_LIMIT_PAUSE: Duration = Duration::from_secs(60 * 60);
 
 #[derive(Debug, Clone, FromRow)]
 struct KnownApp {
@@ -294,6 +309,56 @@ async fn adopt(deps: ReleaseDeps<'_>, app: &KnownApp, found: Found) -> anyhow::R
     Ok(())
 }
 
+/// Store accounts that answered 429, and when to ask them again.
+static RATE_LIMITED: LazyLock<Mutex<HashMap<String, Instant>>> = LazyLock::new(Mutex::default);
+
+fn note_rate_limit(account: &str, retry_after: Option<Duration>) {
+    let pause = retry_after.unwrap_or(RATE_LIMIT_PAUSE);
+    let until = Instant::now() + pause.min(MAX_RATE_LIMIT_PAUSE);
+    RATE_LIMITED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(account.to_string(), until);
+}
+
+/// Fails while `account` is over its rate limit, so the apps that have not
+/// been read yet do not add to it.
+fn check_rate_limit(account: &str) -> anyhow::Result<()> {
+    let now = Instant::now();
+    let mut limited = RATE_LIMITED.lock().unwrap_or_else(PoisonError::into_inner);
+    limited.retain(|_, until| *until > now);
+    if let Some(until) = limited.get(account) {
+        anyhow::bail!(
+            "not checked, the store asked Oore to slow down; try again in {} seconds",
+            (*until - now).as_secs() + 1
+        );
+    }
+    Ok(())
+}
+
+/// Whether a running build is uploading or rehearsing `package` on Google
+/// Play. The runner has an edit open then, and logs nothing between the start
+/// of the step and the end of the upload.
+async fn upload_running(pool: &SqlitePool, package: &str) -> sqlx::Result<bool> {
+    let last_lines: Vec<String> = sqlx::query_scalar(
+        "SELECT (SELECT l.content FROM build_logs l WHERE l.build_id = b.id
+                 ORDER BY l.sequence DESC LIMIT 1) AS last_line
+         FROM builds b
+         WHERE b.status = 'running' AND last_line IS NOT NULL
+           AND b.project_id IN (SELECT project_id FROM store_app_vitals
+                                WHERE store = 'google_play' AND app_identifier = ?1)",
+    )
+    .bind(package)
+    .fetch_all(pool)
+    .await?;
+    Ok(last_lines.iter().any(|line| {
+        line.lines()
+            .next_back()
+            .and_then(crate::build_failure_hint::step_started)
+            .is_some_and(|step| step == PUBLISH_PLAY_STEP || step == "rehearse-play")
+    }))
+}
+
 async fn read_play(
     state: &AppState,
     http: &reqwest::Client,
@@ -306,50 +371,126 @@ async fn read_play(
         &app.pipeline_id,
     )
     .await?;
-    let token = oore_google_play::access_token(http, &service_account).await?;
-    let edits = PlayEdits::insert(http, &token, &app.app_identifier).await?;
-    let tracks = edits.list_tracks().await;
-    if let Err(error) = edits.delete().await {
-        warn!(%error, "failed to discard the Google Play read edit");
-    }
-    Ok(play_found(&tracks?))
+    let tracks = play_tracks(
+        &state.db,
+        http,
+        PLAY_API_BASE,
+        &service_account,
+        &app.app_identifier,
+    )
+    .await?;
+    Ok(play_found(&tracks))
 }
 
+async fn play_tracks(
+    pool: &SqlitePool,
+    http: &reqwest::Client,
+    api_base: &str,
+    service_account: &str,
+    package: &str,
+) -> anyhow::Result<Vec<TrackState>> {
+    let account = oore_google_play::service_account_email(service_account)?;
+    let lock = play_edit_lock(package);
+    let _edit = lock.lock().await;
+    let account = account.as_str();
+    let read = google_tokens::with_token(
+        http,
+        service_account,
+        oore_google_play::PUBLISHER_SCOPE,
+        |token| async move {
+            check_rate_limit(account)?;
+            if upload_running(pool, package).await? {
+                anyhow::bail!("not checked, a build is uploading this app to Google Play");
+            }
+            let edits = PlayEdits::insert_at(http, api_base, api_base, &token, package).await?;
+            let tracks = edits.list_tracks().await;
+            if let Err(error) = edits.delete().await {
+                warn!(%error, "failed to discard the Google Play read edit");
+            }
+            tracks
+        },
+    )
+    .await;
+    if let Err(error) = &read
+        && let Some(refused) = error.downcast_ref::<PlayApiError>()
+        && refused.status == reqwest::StatusCode::TOO_MANY_REQUESTS
+    {
+        note_rate_limit(account, refused.retry_after);
+    }
+    read
+}
+
+/// The app's App Store Connect ID and what was found.
 async fn read_app_store(
     state: &AppState,
     http: &reqwest::Client,
-    app: &mut KnownApp,
-) -> anyhow::Result<Vec<Found>> {
+    app: KnownApp,
+) -> anyhow::Result<(Option<String>, Vec<Found>)> {
     let creds = app_store_publish::load_credentials(state, &app.pipeline_id).await?;
-    let asc = AppStoreConnect::new(http, &creds);
-    let app_id = match &app.asc_app_id {
-        Some(id) => id.clone(),
-        None => {
-            let id = asc
-                .find_app_id(&app.app_identifier)
-                .await
-                .map_err(|error| anyhow::anyhow!(error.0))?
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "no App Store Connect app has bundle ID {}",
-                        app.app_identifier
-                    )
-                })?;
-            app.asc_app_id = Some(id.clone());
-            id
+    check_rate_limit(&creds.key_id)?;
+    let failed = |error: AscError| {
+        if error.is_rate_limited() {
+            note_rate_limit(&creds.key_id, None);
         }
+        anyhow::anyhow!(error.0)
+    };
+    let asc = AppStoreConnect::new(http, &creds);
+    let app_id = match app.asc_app_id {
+        Some(id) => id,
+        None => asc
+            .find_app_id(&app.app_identifier)
+            .await
+            .map_err(failed)?
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "no App Store Connect app has bundle ID {}",
+                    app.app_identifier
+                )
+            })?,
     };
     let versions = asc
         .list_versions(&app_id, ASC_VERSIONS)
         .await
-        .map_err(|error| anyhow::anyhow!(error.0))?;
-    Ok(app_store_found(&versions))
+        .map_err(failed)?;
+    Ok((Some(app_id), app_store_found(&versions)))
 }
+
+/// Runs `read` for a few `apps` at a time, each within [`APP_READ_LIMIT`], and
+/// yields the answers as they come in with the app and its place in the list.
+///
+/// Each read is a task of its own. As plain futures they would stand still
+/// while the caller handles an answer, and one that stands still with a
+/// database connection keeps the caller from getting its own.
+fn read_apps<T: Send + 'static, F: Future<Output = anyhow::Result<T>> + Send + 'static>(
+    apps: Vec<KnownApp>,
+    read: impl Fn(KnownApp) -> F,
+) -> impl Stream<Item = (usize, KnownApp, anyhow::Result<T>)> {
+    stream::iter(apps.into_iter().enumerate())
+        .map(move |(place, app)| {
+            let task = tokio::spawn(tokio::time::timeout(APP_READ_LIMIT, read(app.clone())));
+            async move {
+                let answer = match task.await {
+                    Ok(Ok(answer)) => answer,
+                    Ok(Err(_)) => Err(anyhow::anyhow!(
+                        "the store did not answer within {} seconds",
+                        APP_READ_LIMIT.as_secs()
+                    )),
+                    Err(error) => Err(error.into()),
+                };
+                (place, app, answer)
+            }
+        })
+        .buffer_unordered(APPS_AT_ONCE)
+}
+
+/// Held while a found release is looked up and adopted, so that two checks at
+/// once never adopt it twice.
+static ADOPTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Reads the stores for the known apps, of one project or all, and adopts
 /// the releases Oore has no row for.
 pub(crate) async fn sync(
-    state: &AppState,
+    state: &Arc<AppState>,
     http: &reqwest::Client,
     project_ids: Option<&[String]>,
 ) -> anyhow::Result<StoreSyncResponse> {
@@ -367,43 +508,54 @@ pub(crate) async fn sync(
     )
     .fetch_all(&state.db)
     .await?;
-    let deps = ReleaseDeps::from(state);
-    let mut response = StoreSyncResponse::default();
-    for mut app in apps {
-        if project_ids.is_some_and(|ids| !ids.contains(&app.project_id)) {
-            continue;
+    let apps: Vec<KnownApp> = apps
+        .into_iter()
+        .filter(|app| project_ids.is_none_or(|ids| ids.contains(&app.project_id)))
+        .collect();
+    let deps = ReleaseDeps::from(&**state);
+    let mut response = StoreSyncResponse {
+        apps: apps.len() as i64,
+        ..StoreSyncResponse::default()
+    };
+    let mut errors = Vec::new();
+    let read = |app: KnownApp| {
+        let (state, http) = (Arc::clone(state), http.clone());
+        async move {
+            if app.store == "app_store" {
+                read_app_store(&state, &http, app).await
+            } else {
+                Ok((None, read_play(&state, &http, &app).await?))
+            }
         }
-        response.apps += 1;
-        let read = if app.store == "app_store" {
-            read_app_store(state, http, &mut app).await
-        } else {
-            read_play(state, http, &app).await
-        };
+    };
+    let mut reads = std::pin::pin!(read_apps(apps, read));
+    while let Some((place, mut app, read)) = reads.next().await {
+        let name = format!("{} ({})", app.app_identifier, app.store);
+        let mut failed = |error: anyhow::Error| errors.push((place, format!("{name}: {error:#}")));
         let found = match read {
-            Ok(found) => found,
+            Ok((asc_app_id, found)) => {
+                app.asc_app_id = asc_app_id;
+                found
+            }
             Err(error) => {
-                response
-                    .errors
-                    .push(format!("{} ({}): {error:#}", app.app_identifier, app.store));
+                failed(error);
                 continue;
             }
         };
         for found in found {
-            // One sync at a time from the check to the insert, so two running
-            // together do not both add it.
-            static ADOPTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
             let _adopting = ADOPTING.lock().await;
             if already_known(&state.db, &app, &found).await? {
                 continue;
             }
             match adopt(deps, &app, found).await {
                 Ok(()) => response.adopted += 1,
-                Err(error) => response
-                    .errors
-                    .push(format!("{} ({}): {error:#}", app.app_identifier, app.store)),
+                Err(error) => failed(error),
             }
         }
     }
+    // The answers came in any order; the list reads by app as it always did.
+    errors.sort_by_key(|(place, _)| *place);
+    response.errors = errors.into_iter().map(|(_, message)| message).collect();
     Ok(response)
 }
 
@@ -450,8 +602,12 @@ pub async fn sync_store_releases(
             "You can't manage releases in that project",
         ));
     }
-    sync(&state, &sync_http_client(), Some(&allowed))
+    // On its own task: a client that hangs up must not leave edits open on
+    // Google Play or an adoption half announced.
+    tokio::spawn(async move { sync(&state, &sync_http_client(), Some(&allowed)).await })
         .await
+        .map_err(anyhow::Error::from)
+        .flatten()
         .map(Json)
         .map_err(map_store_error("Failed to sync store releases"))
 }
@@ -544,5 +700,192 @@ mod tests {
         assert_eq!(found[1].state, ReleaseState::Complete);
         assert_eq!(found[1].version_name.as_deref(), Some("1.2.0"));
         assert_eq!(found[1].version_code, Some(12));
+    }
+}
+
+#[cfg(test)]
+mod read_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+    use crate::google_tokens::tests::{Google, service_account};
+
+    async fn pool() -> SqlitePool {
+        crate::store::test_db::pool_with_sql(&[
+            "INSERT INTO users (id, email, oidc_subject, role, created_at, updated_at) \
+             VALUES ('u1', 'lead@example.com', 'sub', 'owner', 0, 0)",
+            "INSERT INTO projects (id, name, created_by, created_at, updated_at) \
+             VALUES ('p1', 'Shop', 'u1', 0, 0)",
+            "INSERT INTO pipelines (id, project_id, name, created_at, updated_at) \
+             VALUES ('pl1', 'p1', 'android', 0, 0)",
+            "INSERT INTO store_app_vitals (project_id, store, app_identifier, pipeline_id) \
+             VALUES ('p1', 'google_play', 'com.shop', 'pl1')",
+            "INSERT INTO builds (id, project_id, pipeline_id, build_number, status, trigger_type, \
+             queued_at, created_at, updated_at) VALUES \
+             ('b1', 'p1', 'pl1', 1, 'running', 'manual', 0, 0, 0)",
+        ])
+        .await
+    }
+
+    async fn log(pool: &SqlitePool, sequence: i64, content: &str) {
+        sqlx::query(
+            "INSERT INTO build_logs (id, build_id, sequence, content, created_at) \
+             VALUES (?1, 'b1', ?1, ?2, 0)",
+        )
+        .bind(sequence)
+        .bind(content)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    fn app(name: usize) -> KnownApp {
+        KnownApp {
+            project_id: "p1".into(),
+            store: "google_play".into(),
+            app_identifier: format!("com.app{name}"),
+            pipeline_id: "pl1".into(),
+            asc_app_id: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_turned_down_token_is_replaced_once() {
+        let (google, base) = Google::start().await;
+        let (pool, http) = (pool().await, reqwest::Client::new());
+        let key = service_account(&base, "revoked@example.com");
+        let read = || play_tracks(&pool, &http, &base, &key, "com.revoked");
+        read().await.unwrap();
+        google.revoke_tokens();
+        read().await.unwrap();
+        read().await.unwrap();
+        assert_eq!(google.minted.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn two_reads_of_one_package_never_share_its_edit() {
+        let (google, base) = Google::start().await;
+        let (pool, http) = (pool().await, reqwest::Client::new());
+        let key = service_account(&base, "twice@example.com");
+        let read = || play_tracks(&pool, &http, &base, &key, "com.twice");
+        let (a, b) = tokio::join!(read(), read());
+        a.unwrap();
+        b.unwrap();
+        let calls = google.calls();
+        let methods: Vec<&str> = calls.iter().filter_map(|c| c.split(' ').next()).collect();
+        assert_eq!(methods, ["POST", "GET", "DELETE", "POST", "GET", "DELETE"]);
+    }
+
+    #[tokio::test]
+    async fn a_read_waits_for_a_release_change_of_the_package() {
+        let (google, base) = Google::start().await;
+        let (pool, http) = (pool().await, reqwest::Client::new());
+        let key = service_account(&base, "waits@example.com");
+        let lock = play_edit_lock("com.waits");
+        let release = lock.lock().await;
+        let waiting = play_tracks(&pool, &http, &base, &key, "com.waits");
+        let other = play_tracks(&pool, &http, &base, &key, "com.other");
+        let mut waiting = std::pin::pin!(waiting);
+        tokio::select! {
+            biased;
+            _ = &mut waiting => panic!("read during a release change"),
+            read = other => { read.unwrap(); }
+        }
+        assert!(google.calls().iter().all(|call| call.contains("com.other")));
+        drop(release);
+        waiting.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_app_a_build_is_uploading_is_left_alone() {
+        let (google, base) = Google::start().await;
+        let (pool, http) = (pool().await, reqwest::Client::new());
+        let key = service_account(&base, "upload@example.com");
+        let read = || play_tracks(&pool, &http, &base, &key, "com.shop");
+        log(&pool, 1, r#"[oore-step] {"event":"start","name":"build"}"#).await;
+        read().await.unwrap();
+        log(
+            &pool,
+            2,
+            r#"[oore-step] {"event":"start","name":"publish-play"}"#,
+        )
+        .await;
+        let before = google.calls().len();
+        let error = read().await.unwrap_err();
+        assert!(error.to_string().contains("uploading"), "{error}");
+        assert_eq!(google.calls().len(), before);
+        log(&pool, 3, "[oore-publish] Uploaded app.aab as versionCode 7").await;
+        read().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_rate_limit_stops_the_reads_that_have_not_started() {
+        let (google, base) = Google::start().await;
+        let (pool, http) = (pool().await, reqwest::Client::new());
+        google.limited.store(true, Ordering::SeqCst);
+        let key = service_account(&base, "limited@example.com");
+        let read = |package| play_tracks(&pool, &http, &base, &key, package);
+        let first = read("com.limited1").await.unwrap_err();
+        assert!(first.to_string().contains("429"), "{first}");
+        let second = read("com.limited2").await.unwrap_err();
+        assert!(second.to_string().contains("slow down"), "{second}");
+        // Google asked for a minute, so not even the first call was repeated.
+        assert_eq!(google.calls().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_slow_app_holds_back_none_of_the_others() {
+        let running = Arc::new((AtomicUsize::new(0), AtomicUsize::new(0)));
+        let others_read = Arc::new(tokio::sync::Notify::new());
+        let apps: Vec<KnownApp> = (0..30).map(app).collect();
+        let mut reads = std::pin::pin!(read_apps(apps, |app| {
+            let (running, others_read) = (Arc::clone(&running), Arc::clone(&others_read));
+            async move {
+                let (now, most) = &*running;
+                most.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                if app.app_identifier == "com.app0" {
+                    others_read.notified().await;
+                } else {
+                    tokio::task::yield_now().await;
+                }
+                now.fetch_sub(1, Ordering::SeqCst);
+                anyhow::Ok(())
+            }
+        }));
+        let mut order = Vec::new();
+        while let Some((place, app, read)) = reads.next().await {
+            read.unwrap();
+            assert_eq!(app.app_identifier, format!("com.app{place}"));
+            order.push(place);
+            if order.len() == 29 {
+                others_read.notify_one();
+            }
+        }
+        assert_eq!(order.pop(), Some(0));
+        assert_eq!(order.len(), 29);
+        assert!(running.1.load(Ordering::SeqCst) <= APPS_AT_ONCE);
+    }
+
+    #[tokio::test]
+    async fn reads_go_on_while_an_answer_is_recorded() {
+        // One database connection, as when the others are busy.
+        let connection = Arc::new(tokio::sync::Semaphore::new(1));
+        let apps: Vec<KnownApp> = (0..3).map(app).collect();
+        let mut reads = std::pin::pin!(read_apps(apps, |app| {
+            let connection = Arc::clone(&connection);
+            async move {
+                if app.app_identifier != "com.app0" {
+                    let _connection = connection.acquire().await?;
+                    tokio::task::yield_now().await;
+                }
+                anyhow::Ok(())
+            }
+        }));
+        while let Some((_, _, read)) = reads.next().await {
+            read.unwrap();
+            // Waits forever if a read holds it and stands still.
+            let recording = tokio::time::timeout(Duration::from_secs(20), connection.acquire());
+            drop(recording.await.expect("the reads stood still").unwrap());
+        }
     }
 }
