@@ -102,7 +102,7 @@ Find the most likely root cause, not just the last line: the real error usually 
 Write for a mobile developer who wants to fix it in the next few minutes:
 - summary: one short sentence naming what broke.
 - cause: two to four plain sentences on why. Use only file names, packages, versions and settings that appear in the data.
-- fix_steps: one to five concrete steps in order, with exact commands, file paths or settings to change. Put commands and paths in `backticks`. For signing or store upload problems, point to the pipeline's signing or publishing settings in Oore, not to manual codesign or fastlane. When the cause is the runner, network or a flaky test, say that running the build again is the first step.
+- fix_steps: one to five concrete steps in order, with exact commands, file paths or settings to change. Put commands and paths in `backticks`. For signing or store upload problems, point to `signing` or `publish` in the workflow file, or to the app's signing files and store connections in Oore, not to manual codesign or fastlane. When the cause is the runner, network or a flaky test, say that running the build again is the first step.
 - category: code, dependencies, config, signing, infrastructure, flaky or unknown.
 - confidence: high when the log shows the cause directly, medium when it points to it, low when you are guessing. When the data does not show enough, say what to check and use low.
 - relevant_lines: up to five lines from <log> or <earlier_errors> that show the cause, each copied exactly as shown.
@@ -1614,10 +1614,8 @@ mod tests {
                 }
             }),
         );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        (format!("http://{addr}"), seen)
+        let port = crate::store::test_db::serve(app).await;
+        (format!("http://127.0.0.1:{port}"), seen)
     }
 
     async fn configure(pool: &SqlitePool, base_url: &str, auto_explain_since: Option<i64>) {

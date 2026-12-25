@@ -516,14 +516,31 @@ impl<'a> AppStoreConnect<'a> {
         locale: &str,
         attributes: Value,
     ) -> AscResult<()> {
+        self.upsert_localization(
+            "App Store localization",
+            "appStoreVersionLocalizations",
+            ("appStoreVersion", "appStoreVersions", version_id),
+            locale,
+            attributes,
+        )
+        .await
+    }
+
+    /// Updates the `kind` localization of `parent` (its relationship name,
+    /// type and id) for `locale`, or creates it.
+    async fn upsert_localization(
+        &self,
+        scope: &str,
+        kind: &str,
+        (relationship, parent_type, parent_id): (&str, &str, &str),
+        locale: &str,
+        mut attributes: Value,
+    ) -> AscResult<()> {
         let existing: ListEnvelope = self
             .get(
-                "App Store localization lookup",
-                &format!("/v1/appStoreVersions/{version_id}/appStoreVersionLocalizations"),
-                &[
-                    ("fields[appStoreVersionLocalizations]", "locale"),
-                    ("limit", "50"),
-                ],
+                &format!("{scope} lookup"),
+                &format!("/v1/{parent_type}/{parent_id}/{kind}"),
+                &[(&format!("fields[{kind}]"), "locale"), ("limit", "50")],
             )
             .await?;
         if let Some(localization) = existing
@@ -533,30 +550,21 @@ impl<'a> AppStoreConnect<'a> {
         {
             return self
                 .patch_attributes(
-                    "App Store localization update",
-                    "appStoreVersionLocalizations",
+                    &format!("{scope} update"),
+                    kind,
                     &localization.id,
                     attributes,
                 )
                 .await;
         }
-        let mut attributes = attributes;
-        if let Value::Object(map) = &mut attributes {
-            map.insert("locale".to_string(), json!(locale));
-        }
+        attributes["locale"] = json!(locale);
+        let relationships =
+            json!({ relationship: { "data": { "type": parent_type, "id": parent_id } } });
         self.post(
-            "App Store localization creation",
-            "/v1/appStoreVersionLocalizations",
+            &format!("{scope} creation"),
+            &format!("/v1/{kind}"),
             json!({
-                "data": {
-                    "type": "appStoreVersionLocalizations",
-                    "attributes": attributes,
-                    "relationships": {
-                        "appStoreVersion": {
-                            "data": { "type": "appStoreVersions", "id": version_id }
-                        }
-                    }
-                }
+                "data": { "type": kind, "attributes": attributes, "relationships": relationships }
             }),
         )
         .await
@@ -596,6 +604,20 @@ impl<'a> AppStoreConnect<'a> {
         .map(|_| ())
     }
 
+    async fn submission_items(&self, submission_id: &str) -> AscResult<Value> {
+        self.get(
+            "Review submission items lookup",
+            &format!("/v1/reviewSubmissions/{submission_id}/items"),
+            &[
+                ("fields[reviewSubmissionItems]", "appStoreVersion"),
+                ("include", "appStoreVersion"),
+                ("fields[appStoreVersions]", "versionString"),
+                ("limit", "50"),
+            ],
+        )
+        .await
+    }
+
     /// Takes the version out of App Review by canceling the review
     /// submission that holds it (a developer reject).
     pub async fn cancel_review(&self, app_id: &str, version_id: &str) -> AscResult<()> {
@@ -615,18 +637,7 @@ impl<'a> AppStoreConnect<'a> {
             )
             .await?;
         for submission in submissions.data {
-            let items: Value = self
-                .get(
-                    "Review submission items lookup",
-                    &format!("/v1/reviewSubmissions/{}/items", submission.id),
-                    &[
-                        ("fields[reviewSubmissionItems]", "appStoreVersion"),
-                        ("include", "appStoreVersion"),
-                        ("fields[appStoreVersions]", "versionString"),
-                        ("limit", "50"),
-                    ],
-                )
-                .await?;
+            let items = self.submission_items(&submission.id).await?;
             if submission_item_versions(&items)
                 .iter()
                 .any(|item| item.as_deref() == Some(version_id))
@@ -758,18 +769,7 @@ impl<'a> AppStoreConnect<'a> {
         let Some(submission) = open.data.into_iter().next() else {
             return Ok(false);
         };
-        let items: Value = self
-            .get(
-                "Review submission items lookup",
-                &format!("/v1/reviewSubmissions/{}/items", submission.id),
-                &[
-                    ("fields[reviewSubmissionItems]", "appStoreVersion"),
-                    ("include", "appStoreVersion"),
-                    ("fields[appStoreVersions]", "versionString"),
-                    ("limit", "50"),
-                ],
-            )
-            .await?;
+        let items = self.submission_items(&submission.id).await?;
         Ok(has_other_items(&items, version_id))
     }
 
@@ -964,45 +964,14 @@ impl AscApi for AppStoreConnect<'_> {
         locale: &str,
         whats_new: &str,
     ) -> AscResult<()> {
-        let existing: ListEnvelope = self
-            .get(
-                "TestFlight notes lookup",
-                &format!("/v1/builds/{build_id}/betaBuildLocalizations"),
-                &[
-                    ("fields[betaBuildLocalizations]", "locale"),
-                    ("limit", "50"),
-                ],
-            )
-            .await?;
-        if let Some(localization) = existing
-            .data
-            .into_iter()
-            .find(|item| attr_str(item, "locale").as_deref() == Some(locale))
-        {
-            return self
-                .patch_attributes(
-                    "TestFlight notes update",
-                    "betaBuildLocalizations",
-                    &localization.id,
-                    json!({ "whatsNew": whats_new }),
-                )
-                .await;
-        }
-        self.post(
-            "TestFlight notes creation",
-            "/v1/betaBuildLocalizations",
-            json!({
-                "data": {
-                    "type": "betaBuildLocalizations",
-                    "attributes": { "locale": locale, "whatsNew": whats_new },
-                    "relationships": {
-                        "build": { "data": { "type": "builds", "id": build_id } }
-                    }
-                }
-            }),
+        self.upsert_localization(
+            "TestFlight notes",
+            "betaBuildLocalizations",
+            ("build", "builds", build_id),
+            locale,
+            json!({ "whatsNew": whats_new }),
         )
         .await
-        .map(|_| ())
     }
 
     async fn list_beta_groups(&self, app_id: &str) -> AscResult<Vec<AscBetaGroup>> {
@@ -1286,18 +1255,7 @@ impl AscApi for AppStoreConnect<'_> {
                     AscError::new("Review submission creation returned no submission".to_string())
                 })?,
         };
-        let items: Value = self
-            .get(
-                "Review submission items lookup",
-                &format!("/v1/reviewSubmissions/{submission_id}/items"),
-                &[
-                    ("fields[reviewSubmissionItems]", "appStoreVersion"),
-                    ("include", "appStoreVersion"),
-                    ("fields[appStoreVersions]", "versionString"),
-                    ("limit", "50"),
-                ],
-            )
-            .await?;
+        let items = self.submission_items(&submission_id).await?;
         let item_versions = submission_item_versions(&items);
         if has_other_items(&items, Some(version_id)) {
             if !cancel_previous {

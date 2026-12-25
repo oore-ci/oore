@@ -279,8 +279,8 @@ macro_rules! scoped_secret_ops {
             tag = "Secrets", method = delete, name = $delete_fn, path = concat!($base, "/{name}"),
             summary = [$delete_summary], desc = [],
             clauses = [
-                params = [$(p($parent_param, $parent_desc),)? p("name", "Secret name"), q("force", Option<bool>, "Delete even when Google Play publishing uses the secret")],
-                res = [(200, OkResponse, "Secret deleted"), e403, err(404, "Secret not found"), err(409, "A pipeline uses the secret as its Google Play service account")],
+                params = [$(p($parent_param, $parent_desc),)? p("name", "Secret name"), q("force", Option<bool>, "Delete even when Google Play or Firebase uses the secret")],
+                res = [(200, OkResponse, "Secret deleted"), e403, err(404, "Secret not found"), err(409, "Google Play or Firebase uses the secret as its service account")],
             ]
         );
     };
@@ -813,7 +813,7 @@ define_api! {
                 auth = public,
                 params = [p("key", "Key from the logo's `url`")],
                 res = [(200, BinaryPayload, "Logo", "image/png"), err(404, "No such logo")];
-            get list_signing_identities "/v1/projects/{project_id}/signing-identities" => "List a project's signing identities" | "The project credential library. Key material is never returned.",
+            get list_signing_identities "/v1/projects/{project_id}/signing-identities" => "List a project's signing identities" | "The app's Android keystores, and its iOS certificates with their\nprofiles. Key material is never returned.",
                 params = [project_id],
                 res = [(200, ListSigningIdentitiesResponse, "Signing identities")];
             get list_expiring_signing "/v1/signing/expiring" => "List expiring signing files" | "Certificates and provisioning profiles that expire soon or already\nhave, for every app the caller can read. Files kept on a pipeline are\nonly listed for callers who may edit the app's pipelines, and left out\nwhile the pipeline's iOS signing is off.",
@@ -827,8 +827,8 @@ define_api! {
                 params = [project_id, p("identity_id", "Identity ID")],
                 body = UpdateSigningIdentityRequest,
                 res = [(200, SigningIdentityResponse, "Identity saved"), e404];
-            delete delete_signing_identity "/v1/projects/{project_id}/signing-identities/{identity_id}" => "Delete a signing identity" | "Refused while a pipeline's workflow settings pick it.",
-                params = [project_id, p("identity_id", "Identity ID")],
+            delete delete_signing_identity "/v1/projects/{project_id}/signing-identities/{identity_id}" => "Delete a signing identity" | "Refused while a pipeline or its workflow settings pick it, unless `force` is set. Then signing is turned off in those pipelines.",
+                params = [project_id, p("identity_id", "Identity ID"), q("force", Option<bool>, "Delete it even when pipelines sign with it")],
                 res = [(200, OkResponse, "Deleted"), err(409, "In use")];
         }
         tag "Project Members" {
@@ -905,29 +905,11 @@ define_api! {
             post import_pipeline_yaml "/v1/pipelines/import-yaml" => "Import `.oore.yaml` into pipeline settings" | "Reads a `version: 2` `.oore.yaml` back into the pipeline's form\nsettings: the inverse of the export. The file is validated as\n`oore pipeline validate` does. Settings are returned only when the\nform can hold the whole file; exported again, they plan the same as\nthe file. Everything else is listed in `unsupported`. Nothing is\nsaved, and secret references stay as written.",
                 body = ImportPipelineYamlRequest,
                 res = [(200, ImportPipelineYamlResponse, "The form settings, or why the file cannot become them"), err(400, "The file is too large")];
-            get get_pipeline_app_store_publish "/v1/pipelines/{pipeline_id}/publish/app-store" => "Get App Store publish settings",
-                params = [pipeline_id],
-                res = [(200, PipelineAppStorePublishResponse, "App Store publish settings"), e404_pipeline];
-            put update_pipeline_app_store_publish "/v1/pipelines/{pipeline_id}/publish/app-store" => "Update App Store publish settings" | "Publishing uploads the pipeline's App Store IPA to App Store Connect with\nthe API key from iOS signing, then sends it to TestFlight groups or an\nApp Store version. Enabling it requires iOS signing with the `app_store`\nexport method and an App Store Connect API key.",
-                params = [pipeline_id],
-                body = AppStorePublishConfig,
-                res = [(200, PipelineAppStorePublishResponse, "App Store publish settings updated"), err(400, "Invalid settings"), e404_pipeline];
         }
         tag "Pipeline Publishing" {
-            get get_pipeline_google_play_publish "/v1/pipelines/{pipeline_id}/publish/google-play" => "Get Google Play publish settings" | "Requires project read access. Also reports whether the referenced\nservice account secret exists in a visible scope.",
-                params = [pipeline_id],
-                res = [(200, PipelineGooglePlayPublishResponse, "Google Play publish settings"), e404_pipeline];
             get get_pipeline_publish_readiness "/v1/pipelines/{pipeline_id}/publish/readiness" => "Check store readiness" | "What would stop the pipeline's next store submission: what App Store Connect shows now (unanswered age rating questions, missing App Review contact details, another open submission) and the refusals Apple or Google gave the last time, remembered until a submission goes through. Also the pre-flight level the next build uses. Requires project read access.",
                 params = [pipeline_id],
                 res = [(200, StoreReadinessResponse, "Store readiness"), e404_pipeline];
-            put update_pipeline_google_play_publish "/v1/pipelines/{pipeline_id}/publish/google-play" => "Update Google Play publish settings" | "Requires the manage pipelines project permission. The service account\nJSON is stored separately as a secret and referenced by name.",
-                params = [pipeline_id],
-                body = GooglePlayPublishConfig,
-                res = [(200, PipelineGooglePlayPublishResponse, "Saved settings"), err(400, "Invalid settings"), e403, e404_pipeline];
-            post test_pipeline_google_play_credentials "/v1/pipelines/{pipeline_id}/publish/google-play/test-credentials" => "Test Google Play credentials" | "Requires the manage pipelines project permission. Exchanges the named\nservice account key for a token, then opens and discards a Play edit\nfor the app, so nothing changes in Play Console. A rejected key or\nmissing Play Console access is reported with `ok: false`.",
-                params = [pipeline_id],
-                body = GooglePlayCredentialsTestRequest,
-                res = [(200, GooglePlayCredentialsTestResponse, "Check result"), e400_req, e403, e404_pipeline];
             get get_job_publish_plan "/v1/runners/{runner_id}/jobs/{job_id}/publish" => "Get job publish plan" | "Returns enabled store publish settings and the build changelog to the\nassigned runner while the job is active.",
                 params = [runner_id, job_id, signing_token],
                 res = [(200, RunnerPublishPlan, "Publish plan"), runner_auth, e409_job];
@@ -955,7 +937,7 @@ define_api! {
             delete delete_project_google_play_connection "/v1/projects/{project_id}/stores/google-play" => "Disconnect Google Play" | "Refused while a pipeline of the app uploads to Google Play with the app's connection. Requires the manage pipelines project permission.",
                 params = [app_id],
                 res = [(200, ProjectStoresResponse, "Store connections"), e403, e404_app, err(409, "Pipelines upload with this connection")];
-            post test_project_google_play_connection "/v1/projects/{project_id}/stores/google-play/test" => "Test a Google Play connection" | "Checks the named service account key against Google Play, as the pipeline check does, without saving the settings. Requires the manage pipelines project permission.",
+            post test_project_google_play_connection "/v1/projects/{project_id}/stores/google-play/test" => "Test a Google Play connection" | "Checks the named service account key against Google Play without saving the settings. Requires the manage pipelines project permission.",
                 params = [app_id],
                 body = UpdateProjectGooglePlayConnectionRequest,
                 res = [(200, GooglePlayCredentialsTestResponse, "Check result"), e400_req, e403, e404_app];
@@ -963,7 +945,7 @@ define_api! {
                 params = [app_id],
                 body = UpdateProjectAppStoreConnectionRequest,
                 res = [(200, ProjectStoresResponse, "Store connections"), err(400, "Unknown key or invalid bundle ID"), e403, e404_app];
-            delete delete_project_app_store_connection "/v1/projects/{project_id}/stores/app-store" => "Disconnect App Store Connect" | "Pipelines fall back to the key in their iOS signing settings. Requires the manage pipelines project permission.",
+            delete delete_project_app_store_connection "/v1/projects/{project_id}/stores/app-store" => "Disconnect App Store Connect" | "Pipelines that saved an App Store Connect key fall back to it. Requires the manage pipelines project permission.",
                 params = [app_id],
                 res = [(200, ProjectStoresResponse, "Store connections"), e403, e404_app];
             post test_project_app_store_connection "/v1/projects/{project_id}/stores/app-store/test" => "Test an App Store Connect connection" | "Signs a token with the key and looks the bundle ID up in App Store Connect, without saving the settings. A rejected key or a missing app is reported with `ok: false`. Requires the manage pipelines project permission.",
@@ -985,49 +967,30 @@ define_api! {
                 res = [(200, ProjectVersionUseResponse, "Use of each version"), e404_app];
         }
         tag "Store Credentials" {
-            get list_app_store_connect_keys "/v1/app-store-connect-keys" => "List shared App Store Connect keys" | "Returns key names, IDs and how many pipelines use each. Private keys are never returned. Requires pipeline read access.",
+            get list_app_store_connect_keys "/v1/app-store-connect-keys" => "List shared App Store Connect keys" | "Returns names and IDs of the keys every app can use, and how many pipelines use each. Keys that belong to one app are in the app's credentials. Private keys are never returned. Requires pipeline read access.",
                 res = [(200, ListAppStoreConnectKeysResponse, "Shared keys"), e403];
-            post create_app_store_connect_key "/v1/app-store-connect-keys" => "Create shared App Store Connect key" | "Stores the `.p8` private key encrypted. Requires instance settings write access.",
+            post create_app_store_connect_key "/v1/app-store-connect-keys" => "Create App Store Connect key" | "Stores the `.p8` private key encrypted. With `project_id` the key belongs to that app and requires the manage pipelines project permission. Without it every app can use the key, which requires instance settings write access.",
                 body = CreateAppStoreConnectKeyRequest,
                 res = [(201, AppStoreConnectKeyResponse, "Key created"), err(400, "Invalid name, ID or private key"), e403, err(409, "A key with this name already exists")];
-            put update_app_store_connect_key "/v1/app-store-connect-keys/{id}" => "Update shared App Store Connect key" | "Renames or replaces the key. Pipelines using it pick up the change on their next build. Requires instance settings write access.",
-                params = [p("id", "Shared key ID")],
+            put update_app_store_connect_key "/v1/app-store-connect-keys/{id}" => "Update App Store Connect key" | "Renames or replaces the key. Pipelines using it pick up the change on their next build. Requires instance settings write access, or for an app's own key the manage pipelines project permission.",
+                params = [p("id", "Key ID")],
                 body = UpdateAppStoreConnectKeyRequest,
                 res = [(200, AppStoreConnectKeyResponse, "Key updated"), err(400, "Invalid name, ID or private key"), e403, err(404, "Key not found"), err(409, "A key with this name already exists")];
-            delete delete_app_store_connect_key "/v1/app-store-connect-keys/{id}" => "Delete shared App Store Connect key" | "Refused while any pipeline uses the key. Requires instance settings write access.",
-                params = [p("id", "Shared key ID")],
-                res = [(200, OkResponse, "Key deleted"), e403, err(404, "Key not found"), err(409, "Pipelines still use this key")];
+            delete delete_app_store_connect_key "/v1/app-store-connect-keys/{id}" => "Delete App Store Connect key" | "Refused while an app or a pipeline uses the key, unless `force` is set. Then those apps are disconnected from App Store Connect, and pipelines that sign with the key stop signing. Requires instance settings write access, or for an app's own key the manage pipelines project permission.",
+                params = [p("id", "Key ID"), q("force", Option<bool>, "Delete it even when apps or pipelines use it")],
+                res = [(200, OkResponse, "Key deleted"), e403, err(404, "Key not found"), err(409, "Apps or pipelines still use this key")];
         }
         tag "Secrets" {
+            get list_instance_credentials "/v1/credentials" => "List the organization's credentials" | "Returns the secrets and App Store Connect keys that every app can use, with the apps and pipelines that use each. Values are never returned. Requires instance settings read access.",
+                res = [(200, ListCredentialsResponse, "Credentials"), e403];
+            get list_project_credentials "/v1/projects/{project_id}/credentials" => "List an app's credentials" | "Returns the secrets, App Store Connect keys and signing identities of the app and its pipelines, and the organization's credentials the app can use, with what uses each in this app. Values are never returned. Requires the manage pipelines project permission.",
+                params = [app_id],
+                res = [(200, ListCredentialsResponse, "Credentials"), e403, e404_app];
             get get_job_secrets "/v1/runners/{runner_id}/jobs/{job_id}/secrets" => "Get job-scoped secrets" | "Returns resolved instance, project and pipeline secrets (narrowest scope\nwins) only to the assigned runner while the job is active. Both the runner\nbearer token and job-scoped signing grant are required.",
                 params = [runner_id, job_id, signing_token],
                 res = [(200, RunnerJobSecretsResponse, "Resolved secrets"), runner_auth, e404_build, e409_job, err(500, "Secrets could not be loaded")];
         }
         tag "Pipeline Signing" {
-            get get_pipeline_android_signing "/v1/pipelines/{pipeline_id}/android-signing" => "Get Android signing config",
-                params = [pipeline_id],
-                res = [(200, PipelineAndroidSigningResponse, "Android signing profiles")];
-            put update_pipeline_android_signing "/v1/pipelines/{pipeline_id}/android-signing" => "Update Android signing config" | "Upload keystores and configure debug/release signing profiles.",
-                params = [pipeline_id],
-                body = UpdatePipelineAndroidSigningRequest,
-                res = [(200, PipelineAndroidSigningResponse, "Signing config updated")];
-            get get_pipeline_ios_signing "/v1/pipelines/{pipeline_id}/ios-signing" => "Get iOS signing config",
-                params = [pipeline_id],
-                res = [(200, PipelineIosSigningResponse, "iOS signing configuration")];
-            put update_pipeline_ios_signing "/v1/pipelines/{pipeline_id}/ios-signing" => "Update iOS signing config" | "Upload certificates, provisioning profiles, and API credentials.\nRequest body limit: 10 MiB.",
-                params = [pipeline_id],
-                body = UpdatePipelineIosSigningRequest,
-                res = [(200, PipelineIosSigningResponse, "Signing config updated")];
-            post sync_pipeline_ios_signing "/v1/pipelines/{pipeline_id}/ios-signing/sync" => "Sync iOS provisioning profiles" | "Re-downloads provisioning profiles from Apple via App Store Connect API.",
-                params = [pipeline_id],
-                res = [(200, SyncPipelineIosSigningResponse, "Profiles synced")];
-            get list_pipeline_ios_devices "/v1/pipelines/{pipeline_id}/ios-signing/devices" => "List registered iOS devices",
-                params = [pipeline_id],
-                res = [(200, ListPipelineIosDevicesResponse, "Device list")];
-            post register_pipeline_ios_device "/v1/pipelines/{pipeline_id}/ios-signing/devices/register" => "Register iOS test device" | "Registers a device UDID and optionally triggers a provisioning profile sync.",
-                params = [pipeline_id],
-                body = RegisterIosDeviceRequest,
-                res = [(200, RegisterIosDeviceResponse, "Device registered")];
             get get_job_android_signing "/v1/runners/{runner_id}/jobs/{job_id}/android-signing" => "Get job-scoped Android signing material" | "Returns Android signing profiles only to the assigned runner while the\njob is active. Both the runner bearer token and job-scoped signing grant\nare required.",
                 params = [runner_id, job_id, signing_token],
                 res = [(200, RunnerAndroidSigningResponse, "Android signing material"), runner_auth, e404_build, e409_job, err(500, "Signing material could not be loaded")];

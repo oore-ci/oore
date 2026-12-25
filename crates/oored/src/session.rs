@@ -5,7 +5,7 @@ use sqlx::{Row, SqlitePool};
 
 pub use oore_contract::TokenAbility as Ability;
 
-use crate::token::{generate_session_token, hash_token};
+use crate::token::{generate_token, hash_token};
 use crate::util::now_unix;
 
 /// Default session time-to-live: 24 hours in seconds.
@@ -356,8 +356,8 @@ impl SessionStore {
         &self,
         user_id: &str,
         ttl_secs: i64,
-    ) -> Result<String, sqlx::Error> {
-        let token = generate_session_token();
+    ) -> Result<(String, i64), sqlx::Error> {
+        let token = generate_token();
         let hashed = hash_token(&token);
         let now = now_unix();
         let expires_at = now + ttl_secs;
@@ -372,7 +372,7 @@ impl SessionStore {
         .execute(&self.pool)
         .await?;
 
-        Ok(token)
+        Ok((token, expires_at))
     }
 
     /// Validate a session token and return the associated session info if it

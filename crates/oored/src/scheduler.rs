@@ -4,18 +4,13 @@
 
 use std::sync::Arc;
 
-use sqlx::Row;
 use tokio::sync::broadcast;
-use tracing::{info, warn};
 
 /// A build state change event broadcast to all subscribers.
 #[derive(Debug, Clone)]
 pub struct BuildStateEvent {
     pub build_id: String,
-    pub from_status: Option<String>,
     pub to_status: String,
-    pub actor: Option<String>,
-    pub reason: Option<String>,
     pub timestamp: i64,
 }
 
@@ -151,44 +146,5 @@ impl Scheduler {
 
     pub fn publish_release_event(&self, event: ReleaseEvent) {
         let _ = self.release_event_tx.send(event);
-    }
-
-    /// Recover stale builds on daemon startup.
-    ///
-    /// Finds builds stuck in 'scheduled' state (which means a claim was in progress
-    /// when the daemon last shut down) and transitions them back to 'queued' so they
-    /// can be re-claimed. Builds already in 'queued' state need no action since
-    /// runners claim directly from SQLite.
-    pub async fn reload_pending(&self, pool: &sqlx::SqlitePool) -> Result<usize, String> {
-        let rows = sqlx::query("SELECT id FROM builds WHERE status = 'scheduled'")
-            .fetch_all(pool)
-            .await
-            .map_err(|e| format!("failed to query stale scheduled builds: {}", e))?;
-
-        let count = rows.len();
-        for row in &rows {
-            let build_id: String = row.get("id");
-            match crate::builds::transition_build(
-                pool,
-                &build_id,
-                oore_contract::BuildStatus::Queued,
-                None,
-                Some("daemon restart recovery"),
-            )
-            .await
-            {
-                Ok(_) => {
-                    info!(build_id = %build_id, "recovered stale scheduled build back to queued");
-                }
-                Err(e) => {
-                    warn!(build_id = %build_id, error = ?e, "failed to recover stale scheduled build");
-                }
-            }
-        }
-
-        if count > 0 {
-            info!(count = count, "recovered stale builds on startup");
-        }
-        Ok(count)
     }
 }

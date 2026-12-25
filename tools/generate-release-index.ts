@@ -27,7 +27,7 @@ export interface ReleaseEntry {
   download_base_url: string
 }
 
-const TAG_PATTERN = /^v?(\d+)\.(\d+)\.(\d+)(?:-(alpha|beta)\.(\d+))?$/
+const TAG_PATTERN = /^v(\d+)\.(\d+)\.(\d+)(?:-(alpha|beta)\.(\d+))?$/
 
 function parseTag(tag: string) {
   const match = TAG_PATTERN.exec(tag)
@@ -76,9 +76,7 @@ export function buildReleaseIndex(
         schema_version: 1,
         channel,
         version: release.tag_name.replace(/^v/, ''),
-        tag: release.tag_name.startsWith('v')
-          ? release.tag_name
-          : `v${release.tag_name}`,
+        tag: release.tag_name,
         published_at: release.published_at ?? release.created_at,
         release_name: release.name || release.tag_name,
         release_notes: release.body || '',

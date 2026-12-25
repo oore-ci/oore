@@ -9,16 +9,17 @@
 use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use base64::Engine;
 use oore_contract::pipeline_config::{EnvironmentPublishSpec, PlannedPublish};
 use oore_contract::{
-    AndroidKeystoreInput, AndroidSigningBuildType, CreateSigningIdentityRequest,
-    IosDistributionInput, IosExportMethod, IosSigningMode, ListPipelineWorkflowSettingsResponse,
-    ListSigningIdentitiesResponse, OkResponse, PipelineWorkflowSettings,
-    RunnerAndroidSigningProfile, RunnerIosProvisioningProfile, RunnerIosSigningBundle,
-    SigningIdentity, SigningIdentityKind, SigningIdentityPipelineUse, SigningIdentityProfile,
+    AndroidKeystoreInput, AndroidSigningBuildType, CreateSigningIdentityRequest, Credential,
+    CredentialKind, CredentialPurpose, CredentialUse, IosDistributionInput, IosExportMethod,
+    IosSigningMode, ListPipelineWorkflowSettingsResponse, ListSigningIdentitiesResponse,
+    OkResponse, PipelineWorkflowSettings, RunnerAndroidSigningProfile,
+    RunnerIosProvisioningProfile, RunnerIosSigningBundle, SecretScope, SigningIdentity,
+    SigningIdentityKind, SigningIdentityPipelineUse, SigningIdentityProfile,
     SigningIdentityResponse, SigningIdentityUse, SigningSpec,
     UpdatePipelineWorkflowSettingsRequest, UpdateSigningIdentityRequest, is_valid_workflow_name,
 };
@@ -33,8 +34,7 @@ use crate::AppState;
 use crate::crypto;
 use crate::extractors::AuthUser;
 use crate::project_rbac::{
-    ProjectPermission, require_pipeline_project_permission, require_project_permission,
-    resolve_effective_project_role,
+    ProjectPermission, require_pipeline_project_permission, require_project_access,
 };
 use crate::util::{
     ApiFailure, ApiResult, SqliteRowExt, bad_request, conflict, is_unique_violation,
@@ -428,6 +428,76 @@ async fn pipeline_uses_of(
         .collect())
 }
 
+/// An app's signing identities, as its credentials list shows them.
+pub(crate) async fn credentials(
+    pool: &SqlitePool,
+    project_id: &str,
+) -> anyhow::Result<Vec<Credential>> {
+    let project_name: String = sqlx::query_scalar("SELECT name FROM projects WHERE id = ?1")
+        .bind(project_id)
+        .fetch_one(pool)
+        .await?;
+    let rows = sqlx::query(
+        "SELECT * FROM project_signing_identities WHERE project_id = ?1 ORDER BY kind, name",
+    )
+    .bind(project_id)
+    .fetch_all(pool)
+    .await?;
+    let mut found = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let identity = row_to_identity(pool, row)
+            .await
+            .map_err(|_| anyhow::anyhow!("failed to load where an identity is used"))?;
+        let mut pipelines: Vec<(String, String)> = identity
+            .used_by_pipelines
+            .into_iter()
+            .map(|using| (using.pipeline_id, using.pipeline_name))
+            .chain(
+                identity
+                    .used_by
+                    .into_iter()
+                    .map(|using| (using.pipeline_id, using.pipeline_name)),
+            )
+            .collect();
+        pipelines.sort();
+        pipelines.dedup();
+        found.push(Credential {
+            id: identity.id,
+            kind: match identity.kind {
+                SigningIdentityKind::AndroidKeystore => CredentialKind::AndroidKeystore,
+                SigningIdentityKind::IosDistribution => CredentialKind::IosDistribution,
+            },
+            scope: SecretScope::Project,
+            name: identity.name,
+            project_id: Some(identity.project_id),
+            pipeline_id: None,
+            pipeline_name: None,
+            detail: identity.key_alias.or(identity.team_id),
+            issuer_id: None,
+            expires_at: identity
+                .profiles
+                .iter()
+                .filter_map(|profile| profile.expires_at)
+                .chain(identity.expires_at)
+                .min(),
+            overridden: false,
+            used_by: pipelines
+                .into_iter()
+                .map(|(pipeline_id, pipeline_name)| CredentialUse {
+                    purpose: CredentialPurpose::Signing,
+                    project_id: project_id.to_string(),
+                    project_name: project_name.clone(),
+                    pipeline_id: Some(pipeline_id),
+                    pipeline_name: Some(pipeline_name),
+                })
+                .collect(),
+            created_at: identity.created_at,
+            updated_at: identity.updated_at,
+        });
+    }
+    Ok(found)
+}
+
 async fn row_to_identity(
     pool: &SqlitePool,
     row: &sqlx::sqlite::SqliteRow,
@@ -477,23 +547,6 @@ async fn load_identity_response(
     })
 }
 
-async fn require_project(
-    state: &AppState,
-    auth: &AuthUser,
-    project_id: &str,
-    permission: ProjectPermission,
-) -> Result<(), ApiFailure> {
-    let effective = resolve_effective_project_role(
-        &state.db,
-        &auth.0.user_id,
-        &auth.0.role,
-        project_id,
-        &auth.0.auth_source,
-    )
-    .await?;
-    require_project_permission(&effective, permission)
-}
-
 fn map_save_identity_err(e: sqlx::Error, name: &str) -> ApiFailure {
     if is_unique_violation(&e) {
         conflict(
@@ -511,7 +564,7 @@ pub async fn list_signing_identities(
     auth: AuthUser,
     Path(project_id): Path<String>,
 ) -> ApiResult<ListSigningIdentitiesResponse> {
-    require_project(&state, &auth, &project_id, ProjectPermission::Read).await?;
+    require_project_access(&state.db, &auth.0, &project_id, ProjectPermission::Read).await?;
     let rows = sqlx::query(
         "SELECT * FROM project_signing_identities WHERE project_id = ?1 ORDER BY kind, name",
     )
@@ -533,9 +586,9 @@ pub async fn create_signing_identity(
     Path(project_id): Path<String>,
     Json(req): Json<CreateSigningIdentityRequest>,
 ) -> Result<(StatusCode, Json<SigningIdentityResponse>), ApiFailure> {
-    require_project(
-        &state,
-        &auth,
+    require_project_access(
+        &state.db,
+        &auth.0,
         &project_id,
         ProjectPermission::ManagePipelines,
     )
@@ -576,9 +629,9 @@ pub async fn update_signing_identity(
     Path((project_id, identity_id)): Path<(String, String)>,
     Json(req): Json<UpdateSigningIdentityRequest>,
 ) -> ApiResult<SigningIdentityResponse> {
-    require_project(
-        &state,
-        &auth,
+    require_project_access(
+        &state.db,
+        &auth.0,
         &project_id,
         ProjectPermission::ManagePipelines,
     )
@@ -629,23 +682,79 @@ pub async fn update_signing_identity(
         .map(Json)
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct ForceQuery {
+    /// Delete it also when something uses it.
+    #[serde(default)]
+    pub force: bool,
+}
+
+/// Turns signing off in the pipelines that sign with an identity, and
+/// removes the copies of its files that older pipelines still hold, so the
+/// identity can be deleted and is not brought back from them.
+async fn stop_signing_with(
+    connection: &mut sqlx::SqliteConnection,
+    identity_id: &str,
+) -> sqlx::Result<()> {
+    for sql in [
+        "UPDATE pipeline_workflow_settings SET \
+           android_identity_id = NULLIF(android_identity_id, ?1), \
+           ios_identity_id = NULLIF(ios_identity_id, ?1) \
+         WHERE android_identity_id = ?1 OR ios_identity_id = ?1",
+        "UPDATE pipeline_android_signing_profiles SET enabled = 0, identity_id = NULL, \
+           keystore_encrypted = NULL, store_password_encrypted = NULL, \
+           key_alias_encrypted = NULL, key_password_encrypted = NULL \
+         WHERE identity_id = ?1",
+        "UPDATE pipeline_ios_provisioning_profiles SET profile_encrypted = NULL \
+         WHERE pipeline_id IN (SELECT pipeline_id FROM pipeline_ios_signing_settings \
+                               WHERE identity_id = ?1)",
+        "UPDATE pipeline_ios_signing_settings SET \
+           enabled = CASE mode WHEN 'manual' THEN 0 ELSE enabled END, identity_id = NULL, \
+           p12_encrypted = NULL, p12_password_encrypted = NULL \
+         WHERE identity_id = ?1",
+    ] {
+        sqlx::query(sql)
+            .bind(identity_id)
+            .execute(&mut *connection)
+            .await?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn remove_identity(
+    pool: &SqlitePool,
+    identity_id: &str,
+    force: bool,
+) -> sqlx::Result<()> {
+    let mut transaction = pool.begin().await?;
+    if force {
+        stop_signing_with(&mut transaction, identity_id).await?;
+    }
+    sqlx::query("DELETE FROM project_signing_identities WHERE id = ?1")
+        .bind(identity_id)
+        .execute(&mut *transaction)
+        .await?;
+    transaction.commit().await
+}
+
 /// `DELETE /v1/projects/{project_id}/signing-identities/{identity_id}`.
-/// Refused while a pipeline's workflow settings pick it.
+/// Refused while a pipeline or its workflow settings pick it, unless forced.
 pub async fn delete_signing_identity(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
     Path((project_id, identity_id)): Path<(String, String)>,
+    Query(query): Query<ForceQuery>,
 ) -> ApiResult<OkResponse> {
-    require_project(
-        &state,
-        &auth,
+    require_project_access(
+        &state.db,
+        &auth.0,
         &project_id,
         ProjectPermission::ManagePipelines,
     )
     .await?;
     load_identity_row(&state.db, &project_id, &identity_id).await?;
     let pipeline_uses = pipeline_uses_of(&state.db, &identity_id).await?;
-    if !pipeline_uses.is_empty() {
+    if !query.force && !pipeline_uses.is_empty() {
         let mut names: Vec<&str> = pipeline_uses
             .iter()
             .map(|usage| usage.pipeline_name.as_str())
@@ -654,13 +763,13 @@ pub async fn delete_signing_identity(
         return Err(conflict(
             "identity_in_use",
             format!(
-                "Pipelines sign with this identity: {}. Pick another in their signing settings first.",
+                "Pipelines sign with this identity: {}. Replace its files instead, or delete those pipelines first.",
                 names.join(", ")
             ),
         ));
     }
     let uses = uses_of(&state.db, &identity_id).await?;
-    if !uses.is_empty() {
+    if !query.force && !uses.is_empty() {
         let list = uses
             .iter()
             .map(|usage| format!("{} ({})", usage.pipeline_name, usage.workflow))
@@ -671,9 +780,7 @@ pub async fn delete_signing_identity(
             format!("Workflow settings use this identity: {list}. Pick another there first."),
         ));
     }
-    sqlx::query("DELETE FROM project_signing_identities WHERE id = ?1")
-        .bind(&identity_id)
-        .execute(&state.db)
+    remove_identity(&state.db, &identity_id, query.force)
         .await
         .map_err(map_store_error("Failed to delete the signing identity"))?;
     Ok(Json(OkResponse { ok: true }))
@@ -807,7 +914,13 @@ pub async fn update_pipeline_workflow_settings(
         .map_err(map_store_error("Failed to load workflow settings"))?;
     // Changing a gate takes the same role as changing the pipeline's policy.
     if existing.as_ref().and_then(|s| s.approval_required) != req.approval_required {
-        require_project(&state, &auth, &project_id, ProjectPermission::ApproveBuild).await?;
+        require_project_access(
+            &state.db,
+            &auth.0,
+            &project_id,
+            ProjectPermission::ApproveBuild,
+        )
+        .await?;
     }
     check_identity(
         &state.db,
@@ -896,6 +1009,9 @@ pub(crate) struct WorkflowBinding {
     /// The file names an App Store Connect upload for this workflow, so the
     /// upload runs even when the pipeline's App Store settings are off.
     pub app_store_upload: bool,
+    /// The file names a Google Play upload for this workflow, so it runs with
+    /// the app's connection when the file names no service account.
+    pub play_upload: bool,
     /// Environments the file's `publish.environment` names, by platform
     /// (`android` or `ios`) to environment id.
     pub publish_environments: Vec<(String, String)>,
@@ -975,6 +1091,9 @@ impl WorkflowBinding {
         }
         if self.app_store_upload {
             snapshot["app_store_upload"] = serde_json::json!(true);
+        }
+        if self.play_upload {
+            snapshot["play_upload"] = serde_json::json!(true);
         }
         if !self.publish_environments.is_empty() {
             snapshot["publish_environments"] = serde_json::Value::Object(
@@ -1339,60 +1458,8 @@ pub(crate) async fn pipeline_ios_bundle(
 fn missing_pipeline_identity() -> ApiFailure {
     conflict(
         "signing_identity_missing",
-        "The pipeline's signing identity is missing from the app's signing library; pick another in the pipeline's signing settings",
+        "The pipeline's signing identity is missing from the app's signing library; name one in the workflow file under `signing`",
     )
-}
-
-/// What a pipeline copies from the identity it picks.
-pub(crate) struct PickedIdentity {
-    pub id: String,
-    pub team_id: Option<String>,
-    pub export_method: Option<IosExportMethod>,
-    pub bundle_ids: Vec<String>,
-}
-
-/// Check that `identity_id` is a `kind` identity of the pipeline's app.
-pub(crate) async fn pick_for_pipeline(
-    pool: &SqlitePool,
-    pipeline_id: &str,
-    identity_id: &str,
-    kind: SigningIdentityKind,
-) -> Result<PickedIdentity, ApiFailure> {
-    let row = sqlx::query(
-        "SELECT i.id, i.kind, i.summary FROM project_signing_identities i \
-         JOIN pipelines p ON p.project_id = i.project_id \
-         WHERE p.id = ?1 AND i.id = ?2",
-    )
-    .bind(pipeline_id)
-    .bind(identity_id.trim())
-    .fetch_optional(pool)
-    .await
-    .map_err(map_store_error("Failed to load the signing identity"))?
-    .ok_or_else(|| invalid("The signing identity is not in this app's signing library"))?;
-    if parse_kind(&row.get::<String, _>("kind")) != kind {
-        return Err(invalid(format!("Pick an {} identity here", kind.as_str())));
-    }
-    let summary = parse_summary(&row.get::<String, _>("summary"));
-    Ok(PickedIdentity {
-        id: row.get("id"),
-        team_id: summary.team_id,
-        export_method: summary.export_method,
-        bundle_ids: summary.profiles.into_iter().map(|p| p.bundle_id).collect(),
-    })
-}
-
-/// The name of a library identity, for the pipeline signing responses.
-pub(crate) async fn identity_name(
-    pool: &SqlitePool,
-    identity_id: Option<&str>,
-) -> sqlx::Result<Option<String>> {
-    let Some(identity_id) = identity_id else {
-        return Ok(None);
-    };
-    sqlx::query_scalar("SELECT name FROM project_signing_identities WHERE id = ?1")
-        .bind(identity_id)
-        .fetch_optional(pool)
-        .await
 }
 
 /// Copy an iOS identity's team, export method and bundle IDs onto the
@@ -1528,6 +1595,18 @@ pub(crate) async fn job_app_store(pool: &SqlitePool, job_id: &str) -> sqlx::Resu
         identity_export,
         file_upload: file_upload != 0,
     })
+}
+
+/// Whether the build's file names a Google Play upload.
+pub(crate) async fn job_play_upload(pool: &SqlitePool, job_id: &str) -> sqlx::Result<bool> {
+    let asks: Option<bool> = sqlx::query_scalar(
+        "SELECT COALESCE(json_extract(config_snapshot, '$.play_upload'), 0) = 1 \
+         FROM builds WHERE id = ?1",
+    )
+    .bind(job_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(asks.unwrap_or(false))
 }
 
 /// TestFlight groups the build's workflow settings chose, if any.

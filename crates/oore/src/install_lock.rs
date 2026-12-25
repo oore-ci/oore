@@ -8,9 +8,52 @@ use std::process::{Command, Stdio};
 
 use anyhow::Context;
 
-pub(crate) struct InstallLock {
-    file: File,
+/// A private file this process holds an exclusive `flock(2)` on until drop.
+pub(crate) struct LockedFile(File);
+
+impl LockedFile {
+    pub(crate) fn acquire(path: &Path, name: &str, busy: &'static str) -> anyhow::Result<Self> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+            .with_context(|| format!("failed to open {name} {}", path.display()))?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("failed to secure {name} {}", path.display()))?;
+        let metadata = file
+            .metadata()
+            .with_context(|| format!("failed to inspect {name} {}", path.display()))?;
+        anyhow::ensure!(
+            metadata.file_type().is_file() && metadata.uid() == crate::current_effective_uid(),
+            "{name} must be a regular file owned by the current user"
+        );
+
+        // SAFETY: `file` owns a valid descriptor for this call and remains open
+        // for the lifetime of the returned guard. The macOS `lockf` utility used
+        // by the bootstrap script also takes a BSD `flock(2)` lock.
+        let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if result != 0 {
+            let error = std::io::Error::last_os_error();
+            anyhow::ensure!(error.kind() != std::io::ErrorKind::WouldBlock, busy);
+            return Err(error).with_context(|| format!("failed to take the {name}"));
+        }
+        Ok(Self(file))
+    }
 }
+
+impl Drop for LockedFile {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` still owns a valid descriptor during `drop`.
+        unsafe {
+            libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+pub(crate) struct InstallLock(#[allow(dead_code)] LockedFile);
 
 /// How `oore-web recover-update` is asked to coordinate with the lifecycle lock.
 #[derive(Clone, Copy)]
@@ -74,42 +117,12 @@ impl InstallLock {
     }
 
     fn lock(path: &Path) -> anyhow::Result<Self> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(path)
-            .with_context(|| format!("failed to open installation lock {}", path.display()))?;
-        file.set_permissions(fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("failed to secure installation lock {}", path.display()))?;
-        let metadata = file
-            .metadata()
-            .with_context(|| format!("failed to inspect installation lock {}", path.display()))?;
-        anyhow::ensure!(
-            metadata.file_type().is_file() && metadata.uid() == crate::current_effective_uid(),
-            "installation lock must be a regular file owned by the current user"
-        );
-
-        // SAFETY: `file` owns a valid descriptor for this call and remains open
-        // for the lifetime of the returned guard. The macOS `lockf` utility used
-        // by the bootstrap script also takes a BSD `flock(2)` lock.
-        let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if result != 0 {
-            let error = std::io::Error::last_os_error();
-            if matches!(
-                error.raw_os_error(),
-                Some(code) if code == libc::EWOULDBLOCK || code == libc::EAGAIN
-            ) {
-                anyhow::bail!(
-                    "another Oore install, setup, update, or uninstall operation is active"
-                );
-            }
-            return Err(error).context("failed to lock the Oore installation");
-        }
-
-        Ok(Self { file })
+        LockedFile::acquire(
+            path,
+            "installation lock",
+            "another Oore install, setup, update, or uninstall operation is active",
+        )
+        .map(Self)
     }
 }
 
@@ -186,15 +199,6 @@ fn recover_interrupted_frontend_update(
         "frontend update recovery failed with status {status}"
     );
     Ok(true)
-}
-
-impl Drop for InstallLock {
-    fn drop(&mut self) {
-        // SAFETY: `self.file` still owns a valid descriptor during `drop`.
-        unsafe {
-            libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
-        }
-    }
 }
 
 #[cfg(test)]

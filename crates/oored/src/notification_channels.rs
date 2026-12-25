@@ -24,7 +24,7 @@ use crate::util::{
     now_unix,
 };
 
-fn channel_type(row: &sqlx::sqlite::SqliteRow) -> NotificationChannelType {
+pub(crate) fn channel_type(row: &sqlx::sqlite::SqliteRow) -> NotificationChannelType {
     row.get::<String, _>("channel_type")
         .parse()
         .unwrap_or(NotificationChannelType::Webhook)

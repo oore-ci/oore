@@ -51,11 +51,6 @@ pub const EXPOSURE: &[(&str, Exposure)] = &[
     ("list_operator_incidents", Read),
     ("list_all_pipelines", Read),
     ("get_pipeline", Read),
-    ("get_pipeline_android_signing", Read),
-    ("get_pipeline_ios_signing", Read),
-    ("list_pipeline_ios_devices", Read),
-    ("get_pipeline_app_store_publish", Read),
-    ("get_pipeline_google_play_publish", Read),
     ("list_pipeline_workflow_settings", Read),
     ("plan_pipeline_ref", Read),
     ("get_project", Read),
@@ -94,6 +89,8 @@ pub const EXPOSURE: &[(&str, Exposure)] = &[
     ("list_pipeline_secrets", AdminRead),
     ("list_project_secrets", AdminRead),
     ("list_instance_secrets", AdminRead),
+    ("list_instance_credentials", AdminRead),
+    ("list_project_credentials", AdminRead),
     ("get_ai_settings", AdminRead),
     ("get_artifact_storage_settings", AdminRead),
     ("get_external_access_network_settings", AdminRead),
@@ -261,8 +258,6 @@ mod tests {
             "AiSettings.api_key_last4",
             "four characters, to tell keys apart",
         ),
-        ("AndroidSigningProfile.keystore_checksum", "a checksum"),
-        ("AndroidSigningProfile.keystore_filename", "a file name"),
         (
             "Artifact.metadata",
             "what the runner read from the file, such as version and signing team",
@@ -283,19 +278,6 @@ mod tests {
         (
             "GooglePlayCredentialsTestResponse.service_account_secret",
             "the secret's name",
-        ),
-        (
-            "GooglePlayPublishConfig.service_account_secret",
-            "the secret's name",
-        ),
-        (
-            "PipelineIosSigningResponse.api_key_id",
-            "an ID; the key itself is never returned",
-        ),
-        ("PipelineIosSigningResponse.p12_filename", "a file name"),
-        (
-            "PipelineIosSigningResponse.p12_fingerprint",
-            "a certificate fingerprint",
         ),
         ("Project.settings", "app settings every member sees"),
         (

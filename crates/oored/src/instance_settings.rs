@@ -16,6 +16,7 @@ use oore_contract::{
     TestOidcConnectionResponse, TrustedProxySettingsPublic, TrustedProxySettingsResponse,
     UpdateArtifactStorageSettingsRequest, UpdateExternalAccessNetworkSettingsRequest,
     UpdateInstancePreferencesRequest, UpdateTrustedProxySettingsRequest, WarpgateTicketSource,
+    normalize_email, normalize_header_name,
 };
 use sqlx::Row;
 use tracing::info;
@@ -155,16 +156,6 @@ fn parse_db_trusted_proxy_cidrs(raw_json: &str) -> Vec<String> {
     dedupe_preserve_order(parsed.into_iter().filter_map(|v| trim_opt(Some(v))))
 }
 
-pub(crate) fn normalize_header_name(raw: &str) -> Option<String> {
-    let trimmed = raw.trim().to_ascii_lowercase();
-    if trimmed.is_empty() {
-        return None;
-    }
-    HeaderName::from_bytes(trimmed.as_bytes())
-        .ok()
-        .map(|header| header.as_str().to_string())
-}
-
 /// The email header someone asked for, or the default when they left it empty.
 pub(crate) fn requested_email_header(raw: Option<&str>) -> Result<String, ApiFailure> {
     match raw.map(str::trim) {
@@ -176,11 +167,6 @@ pub(crate) fn requested_email_header(raw: Option<&str>) -> Result<String, ApiFai
             )
         }),
     }
-}
-
-pub(crate) fn normalize_email_value(raw: &str) -> Option<String> {
-    let trimmed = raw.trim().to_lowercase();
-    (!trimmed.is_empty() && trimmed.len() <= 256 && trimmed.contains('@')).then_some(trimmed)
 }
 
 fn parse_cidr_list(cidr_strings: &[String]) -> Vec<IpNet> {
@@ -303,7 +289,7 @@ pub async fn load_effective_trusted_proxy_settings(
         .map_or_default(|value| parse_db_trusted_proxy_cidrs(&value));
     let setup_owner_email = row
         .opt::<String>("setup_owner_email")
-        .and_then(|value| normalize_email_value(&value));
+        .and_then(|value| normalize_email(&value));
     let trusted_proxy_networks = parse_cidr_list(&trusted_proxy_cidrs);
     let encrypted_shared_secret = row.opt::<String>("encrypted_shared_secret");
     let encrypted_warpgate_ticket = row.opt::<String>("encrypted_warpgate_ticket");
@@ -529,7 +515,7 @@ pub fn extract_trusted_proxy_email(
             )
         })?;
 
-    normalize_email_value(raw_identity).ok_or_else(|| {
+    normalize_email(raw_identity).ok_or_else(|| {
         unauthorized(
             "trusted_proxy_identity_invalid",
             "Trusted proxy identity must be an email address. Configure the upstream proxy to forward an email identity.",
@@ -599,7 +585,7 @@ async fn evaluate_external_access_preflight(
 
     match remote_auth_mode {
         RemoteAuthMode::Oidc => {
-            let (ok, msg) = match crate::auth::load_oidc_config_for_setup(state).await {
+            let (ok, msg) = match crate::auth::load_oidc_config(state).await {
                 Ok(_) => (
                     true,
                     "OIDC configuration is present and valid for runtime auth.".to_string(),
@@ -790,7 +776,7 @@ async fn require_owner_loopback_if_local(
     Ok(runtime_mode)
 }
 
-fn update_optional_secret(
+pub(crate) fn update_optional_secret(
     requested: Option<String>,
     existing: Option<String>,
     max_len: usize,
@@ -1555,7 +1541,6 @@ pub async fn update_instance_preferences(
     // File mode is the only supported mode in this release. The runtime key was
     // already loaded from (or created in) file storage during daemon startup, so
     // updating unrelated preferences must not rewrite it through a global path.
-    let active_source = crypto::KeySource::LegacyFile;
 
     let mut tx = state
         .db
@@ -1643,7 +1628,6 @@ pub async fn update_instance_preferences(
         "runtime_mode": persisted.runtime_mode.to_string(),
         "remote_auth_mode": persisted.remote_auth_mode.to_string(),
         "direct_macos_runner_paused": persisted.direct_macos_runner_paused,
-        "active_key_source": active_source.as_str(),
     });
     if let Some(result) = preflight_result.as_ref() {
         details_value["external_access_preflight_ready"] = serde_json::json!(result.ready);
@@ -1718,7 +1702,6 @@ pub async fn update_instance_preferences(
             to_mode = %runtime_mode,
             from_remote_auth_mode = %existing.remote_auth_mode,
             to_remote_auth_mode = %remote_auth_mode,
-            source = %active_source.as_str(),
             revoked_sessions,
             user_id = %auth.0.user_id,
             "instance preferences updated and sessions revoked after auth policy change"
@@ -1728,7 +1711,6 @@ pub async fn update_instance_preferences(
             mode = %KeyStorageMode::File,
             runtime_mode = %runtime_mode,
             remote_auth_mode = %remote_auth_mode,
-            source = %active_source.as_str(),
             user_id = %auth.0.user_id,
             "instance preferences updated"
         );

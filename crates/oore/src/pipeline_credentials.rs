@@ -169,7 +169,7 @@ pub(crate) fn render_credentials(config: &RepositoryConfig, plan: &PipelinePlan)
                 secret.name, secret.field
             ),
             None => format!(
-                "google play: the service account secret in the pipeline's Google Play settings ({} sets no service_account)",
+                "google play: the service account of the app's Google Play connection ({} sets no service_account)",
                 play.source
             ),
         });
@@ -690,7 +690,7 @@ workflows:
             "  signing:\n\
              \x20   android: the pipeline's Android signing settings\n\
              \x20 store credentials:\n\
-             \x20   google play: the service account secret in the pipeline's Google Play settings (targets.android.publish.play sets no service_account)\n"
+             \x20   google play: the service account of the app's Google Play connection (targets.android.publish.play sets no service_account)\n"
         );
     }
 

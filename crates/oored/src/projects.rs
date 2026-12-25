@@ -15,9 +15,7 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::extractors::AuthUser;
-use crate::integrations::local_git::{
-    assert_git_repo, normalize_repo_path, resolve_default_branch,
-};
+use crate::integrations::local_git::{inspect_local_git_repo, register_local_git_repo};
 use crate::project_rbac::{EffectiveProjectRole, ProjectPermission, effective_member_role};
 use crate::rbac::check_permission;
 use crate::util::{
@@ -88,43 +86,12 @@ fn project_role_for_response(
     }
 }
 
-struct LocalRepoInspection {
-    canonical_str: String,
-    default_branch: Option<String>,
-    repo_name: String,
-}
-
-async fn inspect_local_repo_for_project(raw_path: &str) -> Result<LocalRepoInspection, ApiFailure> {
-    let raw_path = raw_path.to_string();
-    tokio::task::spawn_blocking(move || {
-        let canonical_path = normalize_repo_path(&raw_path, "local_repository_path")?;
-        assert_git_repo(&canonical_path, "local_repository_path")?;
-
-        let default_branch = resolve_default_branch(&canonical_path);
-        let canonical_str = canonical_path.to_string_lossy().into_owned();
-        let repo_name = canonical_path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| "local-repo".to_string());
-
-        Ok(LocalRepoInspection {
-            canonical_str,
-            default_branch,
-            repo_name,
-        })
-    })
-    .await
-    .map_err(map_store_error("Failed to inspect local repository"))?
-}
-
 async fn ensure_local_repository_for_project(
     pool: &sqlx::SqlitePool,
     actor_user_id: &str,
     raw_path: &str,
 ) -> Result<(String, Option<String>), ApiFailure> {
-    let inspection = inspect_local_repo_for_project(raw_path).await?;
-    let canonical_str = inspection.canonical_str.clone();
+    let inspection = inspect_local_git_repo(raw_path, "local_repository_path").await?;
 
     let existing = sqlx::query(
         "SELECT r.id as repository_id, r.default_branch as default_branch \
@@ -134,7 +101,7 @@ async fn ensure_local_repository_for_project(
          WHERE i.provider = 'local_git' AND r.external_id = ?1 \
          LIMIT 1",
     )
-    .bind(&canonical_str)
+    .bind(&inspection.canonical_str)
     .fetch_optional(pool)
     .await
     .map_err(map_store_error(
@@ -147,53 +114,11 @@ async fn ensure_local_repository_for_project(
         return Ok((repository_id, default_branch));
     }
 
-    let default_branch = inspection.default_branch;
-    let repo_name = inspection.repo_name;
-    let now = now_unix();
-    let integration_id = Uuid::new_v4().to_string();
-    let installation_id = Uuid::new_v4().to_string();
-    let repository_id = Uuid::new_v4().to_string();
-
-    sqlx::query(
-        "INSERT INTO integrations (id, provider, host_url, auth_mode, status, display_name, created_by, created_at, updated_at) \
-         VALUES (?1, 'local_git', 'local://filesystem', 'local_path', 'active', ?2, ?3, ?4, ?4)",
-    )
-    .bind(&integration_id)
-    .bind(&repo_name)
-    .bind(actor_user_id)
-    .bind(now)
-    .execute(pool)
-    .await
-    .map_err(map_store_error("Failed to register local repository"))?;
-
-    sqlx::query(
-        "INSERT INTO integration_installations (id, integration_id, external_id, account_name, account_type, permissions, created_at, updated_at) \
-         VALUES (?1, ?2, ?3, 'local', 'filesystem', '{}', ?4, ?4)",
-    )
-    .bind(&installation_id)
-    .bind(&integration_id)
-    .bind(&canonical_str)
-    .bind(now)
-    .execute(pool)
-    .await
-    .map_err(map_store_error("Failed to register local repository"))?;
-
-    sqlx::query(
-        "INSERT INTO integration_repositories (id, installation_id, external_id, full_name, default_branch, is_private, html_url, created_at, updated_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, ?7)",
-    )
-    .bind(&repository_id)
-    .bind(&installation_id)
-    .bind(&canonical_str)
-    .bind(&repo_name)
-    .bind(&default_branch)
-    .bind(&canonical_str)
-    .bind(now)
-    .execute(pool)
-    .await
-    .map_err(map_store_error("Failed to register local repository"))?;
-
-    Ok((repository_id, default_branch))
+    let registration =
+        register_local_git_repo(pool, actor_user_id, &inspection.repo_name, &inspection)
+            .await
+            .map_err(map_store_error("Failed to register local repository"))?;
+    Ok((registration.repository_id, inspection.default_branch))
 }
 
 async fn require_local_mode(pool: &SqlitePool) -> Result<(), ApiFailure> {
@@ -958,6 +883,10 @@ pub async fn delete_project(
     .execute(&mut *tx)
     .await
     .map_err(map_store_error("Failed to delete project"))?;
+
+    crate::credentials::release_all_of_project(&mut tx, &project_id)
+        .await
+        .map_err(map_store_error("Failed to delete project"))?;
 
     sqlx::query("DELETE FROM projects WHERE id = ?1")
         .bind(&project_id)

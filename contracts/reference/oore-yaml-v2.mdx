@@ -103,7 +103,7 @@ files:
 | `vars`                | map                | No       | `{}`                       |
 | `on`                  | object             | No       | Pipeline trigger settings  |
 | `workflows`           | map                | No       | One implicit workflow      |
-| `signing`             | object             | No       | Pipeline signing settings  |
+| `signing`             | object             | No       | Saved signing settings     |
 | `build_number_offset` | integer            | No       | `0`                        |
 | `runs_on`             | string or string[] | No       | `[macos]`                  |
 | `isolation`           | string             | No       | `host`                     |
@@ -245,16 +245,16 @@ workflows:
 
 ### What a workflow inherits
 
-| Field                                                                | Left out of the workflow                                      | Set in the workflow                                                                           |
-| -------------------------------------------------------------------- | ------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
-| `on`                                                                 | The top-level `on`, else the pipeline's trigger settings      | Replaces the top-level `on`                                                                   |
-| `targets`                                                            | Every top-level target, as written                            | `[android]` picks top-level targets; a map overrides them per field (see below)               |
-| `flavors`                                                            | `app.flavors`                                                 | A subset of `app.flavors`                                                                     |
-| `steps`                                                              | The top-level steps                                           | Replaces them. Entries can name top-level steps                                               |
-| `env`                                                                | The top-level env                                             | Adds to or replaces top-level values by name                                                  |
-| `vars`                                                               | The top-level vars                                            | Adds to or replaces top-level vars by name, also where other vars use them                    |
-| `signing`                                                            | The top-level `signing`, else the pipeline's signing settings | Replaces the top-level `signing` per platform; a platform it leaves out keeps the top level's |
-| `name`, `app.flutter`, `build_number_offset`, `runs_on`, `isolation` | Always the top level's                                        | Not available in a workflow                                                                   |
+| Field                                                                | Left out of the workflow                                  | Set in the workflow                                                                           |
+| -------------------------------------------------------------------- | --------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
+| `on`                                                                 | The top-level `on`, else the pipeline's trigger settings  | Replaces the top-level `on`                                                                   |
+| `targets`                                                            | Every top-level target, as written                        | `[android]` picks top-level targets; a map overrides them per field (see below)               |
+| `flavors`                                                            | `app.flavors`                                             | A subset of `app.flavors`                                                                     |
+| `steps`                                                              | The top-level steps                                       | Replaces them. Entries can name top-level steps                                               |
+| `env`                                                                | The top-level env                                         | Adds to or replaces top-level values by name                                                  |
+| `vars`                                                               | The top-level vars                                        | Adds to or replaces top-level vars by name, also where other vars use them                    |
+| `signing`                                                            | The top-level `signing`, else what the pipeline has saved | Replaces the top-level `signing` per platform; a platform it leaves out keeps the top level's |
+| `name`, `app.flutter`, `build_number_offset`, `runs_on`, `isolation` | Always the top level's                                    | Not available in a workflow                                                                   |
 
 A `targets` map entry overrides one top-level target field by field:
 
@@ -309,7 +309,7 @@ file with different gates or identities. See
 | `play.track`                           | `android` | `internal`, `closed`, `open`, `production`, or a custom track name.                                                                                                           |
 | `play.rollout`                         | `android` | Staged rollout as a fraction greater than 0 and at most 1, such as `0.05` for 5%. Left out, the Google Play settings decide.                                                  |
 | `play.draft`                           | `android` | `true` creates a draft release in Play Console instead of rolling out. Left out, the Google Play settings decide.                                                             |
-| `play.service_account`                 | `android` | Name of the secret holding the Google service account JSON key. Set, the upload needs no pipeline Google Play settings.                                                       |
+| `play.service_account`                 | `android` | Name of the secret holding the Google service account JSON key. Left out, the account connected on the app's Stores tab is used.                                              |
 | `testflight.group`                     | `ios`     | The TestFlight group to add the build to: one name, without commas, at most 128 characters, and not `app_store`.                                                              |
 | `app_store.destination`                | `ios`     | `app_store` (default) attaches the build to the App Store version; `testflight` adds it to TestFlight groups.                                                                 |
 | `app_store.groups`                     | `ios`     | TestFlight groups, for `destination: testflight`. Left out, the App Store settings' groups apply.                                                                             |
@@ -389,10 +389,9 @@ Publish settings for that store:
   file sets them. With `service_account`, the upload needs no Google Play
   settings; without them it sends the app version's release notes,
   uploads `mapping.txt` and checks no expected package. Without
-  `service_account`, the pipeline's Google Play settings must have
-  **Publish** on. When they are on, the expected package,
-  release notes, mapping upload, in-app update priority and rollout policy
-  come from them.
+  `service_account`, the pipeline must have saved Google Play settings that are
+  on. When it has, the expected package, release notes, mapping upload, in-app
+  update priority and rollout policy come from them.
 - **App Store Connect** (`app_store` or `testflight`): the file's destination,
   groups, `submit_for_review` and `phased_release` replace the settings' own.
   The App Store Connect API key comes from the app's App Store Connect
@@ -412,9 +411,8 @@ Problems with `publish` never stop the build: it runs and keeps its
 artifacts, and only its `publish-play` or `publish-app-store` step fails, with
 a message saying what to fix. That happens when:
 
-- the store is not set up in the pipeline, for App Store Connect or for a
-  Google Play upload without `service_account` (the message names the
-  settings to turn on);
+- the app has no App Store connection, or a Google Play upload names no
+  `service_account` and the pipeline has no saved settings;
 - the target builds more than one flavor, since a store takes one build
   (narrow it with `flavors: [<one flavor>]` on the workflow);
 - `track` or `group`, once vars are resolved, is not a valid name, or refers
@@ -470,8 +468,8 @@ workflows:
 | `ios`     | An iOS distribution identity: a certificate and its profiles. |
 
 The names carry no secrets; the key material stays in Oore. A workflow without
-`signing` uses the pipeline's signing settings, as before. The pipeline's
-workflow settings can pick a different identity for a workflow, or turn
+`signing` uses what its pipeline saved before signing moved to the file, if
+anything. The pipeline's workflow settings can pick a different identity for a workflow, or turn
 its publishing off, without changing the file. See
 [Move credentials into the app library](/build/sign/project-library).
 

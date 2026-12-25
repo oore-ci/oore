@@ -2462,7 +2462,6 @@ dependencies = [
  "oore-runner",
  "rand 0.8.7",
  "reqwest",
- "ring",
  "semver",
  "serde",
  "serde_json",
@@ -2488,13 +2487,17 @@ dependencies = [
 name = "oore-contract"
 version = "0.1.54"
 dependencies = [
+ "anyhow",
+ "base64 0.22.1",
  "chrono",
  "hex",
+ "ring",
  "schemars 1.2.1",
  "serde",
  "serde_json",
  "serde_yaml",
  "sha2 0.10.9",
+ "sqlx",
  "tempfile",
  "utoipa",
 ]

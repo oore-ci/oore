@@ -85,8 +85,8 @@ async fn daemon_with(doc: Value) -> Daemon {
     }
     enable(&pool, true).await;
     let sessions = crate::session::SessionStore::new(pool.clone());
-    let admin = sessions.create_session("adm", 3600).await.unwrap();
-    let developer = sessions.create_session("dev", 3600).await.unwrap();
+    let admin = sessions.create_session("adm", 3600).await.unwrap().0;
+    let developer = sessions.create_session("dev", 3600).await.unwrap().0;
     let base = crate::store::test_db::spawn_router(store, vec![7u8; 32]).await;
     let client_id = client_server(doc).await;
     Daemon {

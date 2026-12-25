@@ -70,12 +70,6 @@ impl RecoveryCapabilityStore {
         user_email: String,
         ttl_seconds: u64,
     ) -> anyhow::Result<(String, String, i64)> {
-        if !(LOCAL_RECOVERY_MIN_TTL_SECS..=LOCAL_RECOVERY_MAX_TTL_SECS).contains(&ttl_seconds) {
-            bail!(
-                "recovery capability TTL must be between {LOCAL_RECOVERY_MIN_TTL_SECS} and {LOCAL_RECOVERY_MAX_TTL_SECS} seconds"
-            );
-        }
-
         let now = now_unix();
         let expires_at = now + i64::try_from(ttl_seconds).unwrap_or(i64::MAX);
         let raw = format!("{CAPABILITY_PREFIX}{}", generate_token());

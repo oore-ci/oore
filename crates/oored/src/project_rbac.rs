@@ -1,11 +1,31 @@
 use oore_contract::ProjectRole;
-use sqlx::Row;
 
 use crate::session::{
     Ability, AbilityCheck, AuthSource, GateCheck, current_ability_check, current_allows_project,
     current_gate, last_project, note_project, record_gated,
 };
-use crate::util::{ApiFailure, forbidden, internal_err, map_store_error, not_found};
+use crate::util::{ApiFailure, forbidden, map_store_error, not_found};
+
+/// Keeps a query to the apps the caller can see: those `member_user_id`
+/// belongs to (`None` for owners and admins), within the token's own limit.
+/// `project_column` names the query's project id.
+pub(crate) fn push_visible_projects(
+    query: &mut sqlx::QueryBuilder<sqlx::Sqlite>,
+    project_column: &str,
+    member_user_id: Option<&str>,
+) {
+    if let Some(user_id) = member_user_id {
+        query
+            .push(" AND EXISTS (SELECT 1 FROM project_members pm WHERE pm.project_id = ")
+            .push(project_column)
+            .push(" AND pm.user_id = ")
+            .push_bind(user_id.to_string())
+            .push(")");
+    }
+    if let Some(limit) = crate::session::current_project_limit_sql(project_column) {
+        query.push(" AND ").push(limit);
+    }
+}
 
 /// The resolved permission level a user has on a specific project.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -168,30 +188,9 @@ async fn stored_project_role(
     project_id: &str,
     auth_source: &AuthSource,
 ) -> Result<EffectiveProjectRole, ApiFailure> {
-    if instance_role == "owner" || instance_role == "admin" {
-        return Ok(EffectiveProjectRole::InstanceAdmin);
-    }
-
-    let row =
-        sqlx::query("SELECT role FROM project_members WHERE project_id = ?1 AND user_id = ?2")
-            .bind(project_id)
-            .bind(user_id)
-            .fetch_optional(pool)
-            .await
-            .map_err(map_store_error("Failed to check project membership"))?;
-
-    if let Some(row) = row {
-        let role_str: String = row.get("role");
-        let role: ProjectRole = role_str
-            .parse()
-            .map_err(|_| internal_err("data_error", "Invalid project role in database"))?;
-
-        let effective = effective_member_role(role, instance_role, auth_source);
-
-        return Ok(EffectiveProjectRole::Member(effective));
-    }
-
-    Ok(EffectiveProjectRole::None)
+    project_role(pool, user_id, instance_role, project_id, auth_source)
+        .await
+        .map_err(map_store_error("Failed to check project membership"))
 }
 
 /// A person's role on a project as their own signed-in session would have
@@ -201,6 +200,23 @@ pub(crate) async fn person_project_role(
     user_id: &str,
     instance_role: &str,
     project_id: &str,
+) -> sqlx::Result<EffectiveProjectRole> {
+    project_role(
+        pool,
+        user_id,
+        instance_role,
+        project_id,
+        &AuthSource::Session,
+    )
+    .await
+}
+
+async fn project_role(
+    pool: &sqlx::SqlitePool,
+    user_id: &str,
+    instance_role: &str,
+    project_id: &str,
+    auth_source: &AuthSource,
 ) -> sqlx::Result<EffectiveProjectRole> {
     if instance_role == "owner" || instance_role == "admin" {
         return Ok(EffectiveProjectRole::InstanceAdmin);
@@ -215,11 +231,7 @@ pub(crate) async fn person_project_role(
     Ok(role
         .and_then(|role| role.parse::<ProjectRole>().ok())
         .map_or(EffectiveProjectRole::None, |role| {
-            EffectiveProjectRole::Member(effective_member_role(
-                role,
-                instance_role,
-                &AuthSource::Session,
-            ))
+            EffectiveProjectRole::Member(effective_member_role(role, instance_role, auth_source))
         }))
 }
 

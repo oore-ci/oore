@@ -101,6 +101,7 @@ async fn run_server(args: RunArgs) -> anyhow::Result<()> {
         .listen
         .parse()
         .with_context(|| format!("invalid listen address: {}", args.listen))?;
+    let _ = oored::runtime_updates::LISTEN_ADDRESS.set(addr);
 
     let db_path = SetupStore::resolve_path(args.state_file.as_deref())
         .context("failed to resolve database path")?;
@@ -120,33 +121,22 @@ async fn run_server(args: RunArgs) -> anyhow::Result<()> {
         "database ready"
     );
 
-    // Backfill owner user if upgrading from before migration 002
-    store
-        .ensure_owner_user()
-        .await
-        .context("failed to ensure owner user")?;
-
     // Load the AES-256 encryption key for secrets at rest.
-    let key_storage_mode = oore_contract::KeyStorageMode::File;
     // A key is generated only when the database holds no ciphertext, and an
     // existing key must decrypt the database's key check value.
-    let (runtime_key, key_check) = oored::key_check::load_verified_runtime_key(
-        store.pool(),
-        key_storage_mode,
-        crypto::resolve_key_path()?,
-    )
-    .await
-    .with_context(|| {
-        format!(
-            "failed to load the runtime encryption key for database {}",
-            db_path.display()
-        )
-    })?;
+    let key_path = crypto::resolve_key_path()?;
+    let (encryption_key, key_check) =
+        oored::key_check::load_verified_runtime_key(store.pool(), &key_path)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to load the runtime encryption key for database {}",
+                    db_path.display()
+                )
+            })?;
     info!(
-        mode = %key_storage_mode,
-        source = runtime_key.source.as_str(),
         check = ?key_check,
-        legacy_file_path = %runtime_key.legacy_file_path.display(),
+        path = %key_path.display(),
         "encryption key ready"
     );
 
@@ -154,7 +144,7 @@ async fn run_server(args: RunArgs) -> anyhow::Result<()> {
     let recovery_capabilities = RecoveryCapabilityStore::default();
     let app = build_router_with_recovery(
         store,
-        runtime_key.key,
+        encryption_key,
         metrics_handle,
         recovery_capabilities.clone(),
     )
@@ -416,7 +406,6 @@ fn service_environment(overrides: &[String]) -> anyhow::Result<BTreeMap<String, 
         "OORE_CORS_ORIGINS",
         "OORE_CORS_ORIGIN",
         "OORE_COOKIE_SECURE",
-        "OORE_APP_STORE_CONNECT_API_BASE_URL",
         "OTEL_EXPORTER_OTLP_ENDPOINT",
         "OTEL_RESOURCE_ATTRIBUTES",
     ] {

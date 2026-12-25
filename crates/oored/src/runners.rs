@@ -90,6 +90,39 @@ pub(crate) async fn require_active_job_signing_grant(
     Ok(row.get("pipeline_id"))
 }
 
+/// The status, project and pipeline of a build, for the runner it is assigned
+/// to. Any other runner is refused.
+pub(crate) struct AssignedBuild {
+    pub status: String,
+    pub project_id: String,
+    pub pipeline_id: String,
+}
+
+pub(crate) async fn require_assigned_build(
+    pool: &sqlx::SqlitePool,
+    runner_id: &str,
+    build_id: &str,
+) -> Result<AssignedBuild, ApiFailure> {
+    let row =
+        sqlx::query("SELECT runner_id, status, project_id, pipeline_id FROM builds WHERE id = ?1")
+            .bind(build_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(map_store_error("Failed to fetch build"))?
+            .ok_or_else(|| not_found("not_found", "Build not found"))?;
+    if row.get::<Option<String>, _>("runner_id").as_deref() != Some(runner_id) {
+        return Err(forbidden(
+            "runner_mismatch",
+            "This build is not assigned to your runner",
+        ));
+    }
+    Ok(AssignedBuild {
+        status: row.get("status"),
+        project_id: row.get("project_id"),
+        pipeline_id: row.get("pipeline_id"),
+    })
+}
+
 /// Authenticated runner identity extracted from Bearer token.
 pub struct RunnerAuth {
     pub runner_id: String,
@@ -781,10 +814,7 @@ pub(crate) async fn release_runner_builds_except(
                 if target == BuildStatus::Failed {
                     scheduler.publish_event(crate::scheduler::BuildStateEvent {
                         build_id: build_id.clone(),
-                        from_status: Some(from_status),
                         to_status: target.to_string(),
-                        actor: Some("system".to_string()),
-                        reason: Some(reason.to_string()),
                         timestamp: now_unix(),
                     });
                     failed.push(build_id);
@@ -1088,10 +1118,7 @@ pub async fn update_job_status(
             .scheduler
             .publish_event(crate::scheduler::BuildStateEvent {
                 build_id: job_id.clone(),
-                from_status: None,
                 to_status: target_status.to_string(),
-                actor: Some(actor_str.clone()),
-                reason: Some(reason.to_string()),
                 timestamp: crate::util::now_unix(),
             });
     }
@@ -1198,22 +1225,7 @@ pub async fn get_job_status(
 
     let pool = &state.db;
 
-    let row = sqlx::query("SELECT status, runner_id FROM builds WHERE id = ?1")
-        .bind(&job_id)
-        .fetch_optional(pool)
-        .await
-        .map_err(map_store_error("Failed to fetch build"))?
-        .ok_or_else(|| not_found("not_found", "Build not found"))?;
-
-    let build_runner_id: Option<String> = row.get("runner_id");
-    if build_runner_id.as_deref() != Some(&runner_id) {
-        return Err(forbidden(
-            "runner_mismatch",
-            "This build is not assigned to your runner",
-        ));
-    }
-
-    let status: String = row.get("status");
+    let AssignedBuild { status, .. } = require_assigned_build(pool, &runner_id, &job_id).await?;
     Ok(Json(JobStatusResponse { status }))
 }
 

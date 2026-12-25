@@ -392,6 +392,30 @@ pub async fn invite_user(
     Ok((StatusCode::CREATED, Json(InviteUserResponse { user })))
 }
 
+/// The role and status of a user the caller may manage: never the owner, which
+/// is refused with `owner_refusal`, and an admin only for the owner.
+async fn load_manageable_user(
+    pool: &sqlx::SqlitePool,
+    auth: &AuthUser,
+    user_id: &str,
+    owner_refusal: ApiFailure,
+) -> Result<(String, String), ApiFailure> {
+    let (role, status): (String, String) =
+        sqlx::query_as("SELECT role, status FROM users WHERE id = ?1")
+            .bind(user_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(map_store_error("Failed to look up user"))?
+            .ok_or_else(|| not_found("user_not_found", "User not found"))?;
+    if role == "owner" {
+        return Err(owner_refusal);
+    }
+    if role == "admin" {
+        auth.require_owner()?;
+    }
+    Ok((role, status))
+}
+
 /// `PATCH /v1/users/{user_id}/role` — change a user's role (owner/admin only).
 pub async fn update_user_role(
     State(state): State<Arc<AppState>>,
@@ -411,26 +435,13 @@ pub async fn update_user_role(
 
     let pool = &state.db;
 
-    // Check target user exists and isn't the owner
-    let target_role: Option<String> = sqlx::query_scalar("SELECT role FROM users WHERE id = ?1")
-        .bind(&user_id)
-        .fetch_optional(pool)
-        .await
-        .map_err(map_store_error("Failed to look up user"))?;
-
-    let current_role = target_role.ok_or_else(|| not_found("user_not_found", "User not found"))?;
-
-    if current_role == "owner" {
-        return Err(forbidden(
-            "cannot_change_owner",
-            "The owner role cannot be changed",
-        ));
-    }
-
-    // Only the owner can modify admin users
-    if current_role == "admin" {
-        auth.require_owner()?;
-    }
+    let (current_role, _) = load_manageable_user(
+        pool,
+        &auth,
+        &user_id,
+        forbidden("cannot_change_owner", "The owner role cannot be changed"),
+    )
+    .await?;
 
     let now = now_unix();
     sqlx::query("UPDATE users SET role = ?1, updated_at = ?2 WHERE id = ?3")
@@ -479,26 +490,16 @@ pub async fn delete_user(
 
     let pool = &state.db;
 
-    // Check target user exists and isn't the owner
-    let target_role: Option<String> = sqlx::query_scalar("SELECT role FROM users WHERE id = ?1")
-        .bind(&user_id)
-        .fetch_optional(pool)
-        .await
-        .map_err(map_store_error("Failed to look up user"))?;
-
-    let current_role = target_role.ok_or_else(|| not_found("user_not_found", "User not found"))?;
-
-    if current_role == "owner" {
-        return Err(forbidden(
+    load_manageable_user(
+        pool,
+        &auth,
+        &user_id,
+        forbidden(
             "cannot_delete_owner",
             "The owner account cannot be disabled",
-        ));
-    }
-
-    // Only the owner can disable admin users
-    if current_role == "admin" {
-        auth.require_owner()?;
-    }
+        ),
+    )
+    .await?;
 
     let now = now_unix();
     let mut transaction = pool
@@ -572,29 +573,16 @@ pub async fn re_enable_user(
 
     let pool = &state.db;
 
-    // Check target user exists, get role and status
-    let row = sqlx::query("SELECT role, status FROM users WHERE id = ?1")
-        .bind(&user_id)
-        .fetch_optional(pool)
-        .await
-        .map_err(map_store_error("Failed to look up user"))?
-        .ok_or_else(|| not_found("user_not_found", "User not found"))?;
-
-    let current_role: String = row.get("role");
-    let current_status: String = row.get("status");
-
-    // Cannot enable the owner
-    if current_role == "owner" {
-        return Err(forbidden(
+    let (_, current_status) = load_manageable_user(
+        pool,
+        &auth,
+        &user_id,
+        forbidden(
             "cannot_enable_owner",
             "The owner account cannot be re-enabled this way",
-        ));
-    }
-
-    // Only owner can re-enable admin users
-    if current_role == "admin" {
-        auth.require_owner()?;
-    }
+        ),
+    )
+    .await?;
 
     if current_status != "disabled" {
         return Err(conflict("not_disabled", "User is not currently disabled"));
@@ -853,7 +841,7 @@ mod service_account_tests {
 
         // Even a session row made behind the daemon's back is not honoured.
         let sessions = crate::session::SessionStore::new(d.pool.clone());
-        let session = sessions.create_session(&account, 3600).await.unwrap();
+        let session = sessions.create_session(&account, 3600).await.unwrap().0;
         let (status, _) = d.call("GET", &session, "/v1/users/me", json!({})).await;
         assert_eq!(status, 401);
 

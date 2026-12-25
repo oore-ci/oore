@@ -436,10 +436,8 @@ resolve_release() {
     RESOLVED_CHANNEL="$(infer_channel "$tag")"
   fi
 
-  [[ "$tag" == v* ]] || tag="v$tag"
   RELEASE_TAG="$tag"
   RELEASE_VERSION="${tag#v}"
-  [[ -n "$RELEASE_VERSION" ]] || die 'The resolved release version is empty.'
   [[ "$RELEASE_TAG" =~ ^v[A-Za-z0-9._-]+$ ]] \
     || die 'The resolved release tag contains unsupported characters.'
 
@@ -466,9 +464,6 @@ download_release() {
       'release manifest'
   fi
   MANIFEST_SHA256="$(compute_sha256 "$TMP_DIR/$CHECKSUM_NAME")"
-  MANIFEST_SHA256="$(printf '%s' "$MANIFEST_SHA256" | tr '[:upper:]' '[:lower:]')"
-  [[ "$MANIFEST_SHA256" =~ ^[a-f0-9]{64}$ ]] \
-    || die 'The release manifest SHA-256 is invalid.'
 
   if [[ -n "$(checksum_for_archive "$CLI_ARCHIVE_NAME")" ]]; then
     ARCHIVE_NAME="$CLI_ARCHIVE_NAME"
@@ -498,7 +493,6 @@ verify_release() {
   [[ "$expected" =~ ^[A-Fa-f0-9]{64}$ ]] \
     || die "The checksum for $ARCHIVE_NAME is invalid."
   actual="$(compute_sha256 "$TMP_DIR/$ARCHIVE_NAME")"
-  actual="$(printf '%s' "$actual" | tr '[:upper:]' '[:lower:]')"
   expected="$(printf '%s' "$expected" | tr '[:upper:]' '[:lower:]')"
   [[ "$actual" == "$expected" ]] || die "Checksum verification failed for $ARCHIVE_NAME."
   ARCHIVE_SHA256="$actual"
@@ -652,18 +646,14 @@ preflight_install_root() {
 
 validate_guard_file() {
   local path="$1" description="$2" maximum_size="$3" access="$4"
-  local metadata="" device="" inode="" owner="" mode="" links="" size="" modified="" changed=""
+  local metadata="" mode="" links="" size=""
 
   [[ ! -L "$path" ]] || die "$description cannot be a symbolic link: $path"
   [[ -f "$path" ]] || die "$description is not a regular file: $path"
   [[ -O "$path" ]] || die "$description is not owned by the current user: $path"
   metadata="$(file_identity "$path")" \
     || die "Could not inspect $description: $path"
-  IFS=: read -r device inode owner mode links size modified changed <<< "$metadata"
-  [[ "$device" =~ ^[0-9]+$ && "$inode" =~ ^[0-9]+$ && "$owner" =~ ^[0-9]+$ \
-    && "$mode" =~ ^[0-7]+$ && "$links" =~ ^[0-9]+$ && "$size" =~ ^[0-9]+$ \
-    && "$modified" =~ ^[0-9]+$ && "$changed" =~ ^[0-9]+$ ]] \
-    || die "$description has ambiguous metadata: $path"
+  IFS=: read -r _ _ _ mode links size _ <<< "$metadata"
   [[ "$links" -eq 1 ]] || die "$description cannot be hard-linked: $path"
   [[ "$size" -gt 0 && "$size" -le "$maximum_size" ]] \
     || die "$description has an unsafe size: $path"

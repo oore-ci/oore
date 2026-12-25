@@ -10,12 +10,10 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::Json;
-use axum::extract::{Path, State};
 use oore_contract::{
-    AppStoreDestination, AppStorePublishConfig, AppStoreReleaseNote, IosExportMethod,
-    PipelineAppStorePublishResponse, Release, ReleasePolicy, ReleaseState, ReleaseStore,
-    RunnerAppStorePublishPlan, RunnerAppStoreUploadCredentials, RunnerPublishResult,
+    AppStoreDestination, AppStorePublishConfig, AppStoreReleaseNote, IosExportMethod, Release,
+    ReleasePolicy, ReleaseState, ReleaseStore, RunnerAppStorePublishPlan,
+    RunnerAppStoreUploadCredentials, RunnerPublishResult,
 };
 use serde_json::Value;
 use sqlx::{FromRow, SqlitePool};
@@ -28,16 +26,14 @@ use crate::app_store_connect::{
 };
 use crate::apple_api::AppleApiCredentials;
 use crate::crypto;
-use crate::extractors::AuthUser;
 use crate::phased_release;
-use crate::project_rbac::{ProjectPermission, require_pipeline_project_permission};
 use crate::releases::{
     self, BoxFuture, NewRelease, Promoted, PromotionRefused, PromotionTarget, ReleaseActor,
     ReleaseChange, ReleaseDeps, ReleaseError, ReleaseStoreClient, StoreChange, StoreSubmission,
 };
 use crate::signing_identities::JobAppStore;
 use crate::store_readiness;
-use crate::util::{ApiResult, bad_request, map_store_error, now_unix};
+use crate::util::now_unix;
 
 const STORE: &str = "app_store";
 const MAX_GROUPS: usize = 20;
@@ -283,19 +279,6 @@ async fn load_signing_key_row_as(
     .await
 }
 
-/// Whether the pipeline's app holds an iOS identity with App Store profiles.
-async fn app_has_app_store_identity(pool: &SqlitePool, pipeline_id: &str) -> sqlx::Result<bool> {
-    sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM project_signing_identities i \
-         JOIN pipelines p ON p.project_id = i.project_id \
-         WHERE p.id = ?1 AND i.kind = 'ios_distribution' \
-           AND json_extract(i.summary, '$.export_method') = 'app_store')",
-    )
-    .bind(pipeline_id)
-    .fetch_one(pool)
-    .await
-}
-
 fn decrypt_credentials(
     row: &SigningKeyRow,
     encryption_key: &[u8],
@@ -312,148 +295,6 @@ fn decrypt_credentials(
         issuer_id,
         private_key_pem: crypto::decrypt(encrypted, encryption_key)?,
     }))
-}
-
-async fn build_response(
-    pool: &SqlitePool,
-    pipeline_id: &str,
-) -> sqlx::Result<PipelineAppStorePublishResponse> {
-    let stored = load_config(pool, pipeline_id).await?;
-    let signing = load_signing_key_row(pool, pipeline_id).await?;
-    let (config, updated_at) = match stored {
-        Some((config, updated_at)) => (config, Some(updated_at)),
-        None => (AppStorePublishConfig::default(), None),
-    };
-    // A workflow can sign with an App Store identity from the app's library
-    // even when the pipeline's own iOS signing is ad hoc.
-    let app_store_export = signing.as_ref().is_some_and(|row| {
-        row.enabled != 0
-            && IosExportMethod::from_stored(&row.export_method) == IosExportMethod::AppStore
-    }) || app_has_app_store_identity(pool, pipeline_id).await?;
-    Ok(PipelineAppStorePublishResponse {
-        pipeline_id: pipeline_id.to_string(),
-        config,
-        has_api_key: signing
-            .as_ref()
-            .is_some_and(|row| row.api_private_key_encrypted.is_some()),
-        app_store_export,
-        updated_at,
-    })
-}
-
-pub async fn get_pipeline_app_store_publish(
-    State(state): State<Arc<AppState>>,
-    auth: AuthUser,
-    Path(pipeline_id): Path<String>,
-) -> ApiResult<PipelineAppStorePublishResponse> {
-    require_pipeline_project_permission(&state.db, &auth.0, &pipeline_id, ProjectPermission::Read)
-        .await?;
-    Ok(Json(
-        build_response(&state.db, &pipeline_id)
-            .await
-            .map_err(map_store_error("Failed to load App Store publish settings"))?,
-    ))
-}
-
-pub async fn update_pipeline_app_store_publish(
-    State(state): State<Arc<AppState>>,
-    auth: AuthUser,
-    Path(pipeline_id): Path<String>,
-    Json(request): Json<AppStorePublishConfig>,
-) -> ApiResult<PipelineAppStorePublishResponse> {
-    require_pipeline_project_permission(
-        &state.db,
-        &auth.0,
-        &pipeline_id,
-        ProjectPermission::ManagePipelines,
-    )
-    .await?;
-
-    let config = normalize_config(request)
-        .map_err(|errors| bad_request("invalid_publish_config", errors.join("; ")))?;
-    if config.enabled {
-        let signing = load_signing_key_row_as(
-            &state.db,
-            &pipeline_id,
-            Some(config.upload_with_signing_key),
-        )
-        .await
-        .map_err(map_store_error("Failed to load App Store publish settings"))?;
-        let pipeline_exports = signing.as_ref().is_some_and(|row| {
-            row.enabled != 0
-                && IosExportMethod::from_stored(&row.export_method) == IosExportMethod::AppStore
-        });
-        // Workflows can sign with an App Store identity from the app's
-        // signing library while the pipeline's own iOS signing stays ad hoc.
-        if !pipeline_exports
-            && !app_has_app_store_identity(&state.db, &pipeline_id)
-                .await
-                .map_err(map_store_error("Failed to load App Store publish settings"))?
-        {
-            return Err(bad_request(
-                "invalid_publish_config",
-                "Sign iOS builds with App Store profiles before publishing to App Store Connect: set the pipeline's iOS export method to App Store, or add an App Store identity to the app's signing library for a workflow to use",
-            ));
-        }
-        if signing
-            .as_ref()
-            .is_none_or(|row| row.api_private_key_encrypted.is_none())
-        {
-            return Err(bad_request(
-                "invalid_publish_config",
-                "Connect App Store Connect in the app's Stores, or add an API key in iOS signing, before publishing",
-            ));
-        }
-    }
-
-    let now = now_unix();
-    let config_json = serde_json::to_string(&config)
-        .map_err(map_store_error("Failed to save App Store publish settings"))?;
-    sqlx::query(
-        "INSERT INTO pipeline_publish_targets (
-            id, pipeline_id, store, enabled, config, created_by, updated_by, created_at, updated_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?7)
-         ON CONFLICT(pipeline_id, store) DO UPDATE SET
-            enabled = excluded.enabled,
-            config = excluded.config,
-            updated_by = excluded.updated_by,
-            updated_at = excluded.updated_at",
-    )
-    .bind(uuid::Uuid::new_v4().to_string())
-    .bind(&pipeline_id)
-    .bind(STORE)
-    .bind(i64::from(config.enabled))
-    .bind(&config_json)
-    .bind(&auth.0.user_id)
-    .bind(now)
-    .execute(&state.db)
-    .await
-    .map_err(map_store_error("Failed to save App Store publish settings"))?;
-
-    let details = serde_json::json!({
-        "pipeline_id": &pipeline_id,
-        "enabled": config.enabled,
-        "destination": config.destination.as_str(),
-        "testflight_groups": &config.testflight_groups,
-        "submit_for_review": config.submit_for_review,
-        "phased_release": config.phased_release,
-    })
-    .to_string();
-    crate::store::audit_event(
-        &state.db,
-        Some(&auth.0.user_id),
-        "pipeline_app_store_publish_updated",
-        "pipeline",
-        Some(&pipeline_id),
-        Some(&details),
-    )
-    .await;
-
-    Ok(Json(
-        build_response(&state.db, &pipeline_id)
-            .await
-            .map_err(map_store_error("Failed to load App Store publish settings"))?,
-    ))
 }
 
 /// The App Store settings a build uploads with, or `None` when it should not
@@ -733,10 +574,9 @@ fn settings_track(config: &AppStorePublishConfig) -> String {
 /// The settings an upload went out with. The runner reports the TestFlight
 /// groups it uploaded for, which a `.oore.yaml` `publish.testflight` may
 /// have chosen and the saved settings may no longer list, so the release and
-/// its monitor use them. A runner that predates `testflight_groups` reports
-/// only the track; a track the saved settings don't produce is read as its
-/// groups. Credentials stay the saved ones; release notes the runner read
-/// from the repository (`release_notes_dir`) replace the saved ones.
+/// its monitor use them. An App Store upload reports none. Credentials stay
+/// the saved ones; release notes the runner read from the repository
+/// (`release_notes_dir`) replace the saved ones.
 fn uploaded_config(
     mut config: AppStorePublishConfig,
     reported: &RunnerPublishResult,
@@ -758,22 +598,12 @@ fn uploaded_config(
             .filter(|group| !group.is_empty())
             .collect(),
         None => {
-            let track = reported.track.trim();
             // The file can send to the App Store a pipeline whose settings
             // name TestFlight.
-            if track == "app_store" {
+            if reported.track.trim() == "app_store" {
                 config.destination = AppStoreDestination::AppStore;
-                return config;
             }
-            if track.is_empty() || track == settings_track(&config) {
-                return config;
-            }
-            track
-                .split(", ")
-                .map(str::trim)
-                .filter(|group| !group.is_empty())
-                .map(str::to_string)
-                .collect()
+            return config;
         }
     };
     if groups.is_empty() {
@@ -2349,29 +2179,15 @@ pub(crate) async fn promote_with(
             "Oore did not upload this release to App Store Connect, so it cannot find its build there",
         )
     })?;
-    let build_id = link.asc_build_id.clone().ok_or_else(|| {
-        refused(
+    // The upload's monitor stores both together once Apple lists the build.
+    let (Some(app_id), Some(build_id)) = (link.asc_app_id.clone(), link.asc_build_id.clone())
+    else {
+        return Err(refused(
             "no_source_release",
             "App Store Connect has not listed this build yet; promote it once it is in TestFlight",
-        )
-    })?;
-    let label = format!("{} ({})", link.version, link.build_number);
-    let app_id = match link.asc_app_id.clone() {
-        Some(id) => id,
-        None => asc
-            .find_app_id(&link.bundle_id)
-            .await
-            .map_err(asc_failed)?
-            .ok_or_else(|| {
-                refused(
-                    "no_source_release",
-                    format!(
-                        "App Store Connect has no app with bundle ID {}",
-                        link.bundle_id
-                    ),
-                )
-            })?,
+        ));
     };
+    let label = format!("{} ({})", link.version, link.build_number);
     let beta = asc.beta_detail(&build_id).await.map_err(asc_failed)?;
     if testflight_expired(&beta) {
         return Err(refused(
@@ -2758,7 +2574,7 @@ mod tests {
         assert_eq!(ctx.load(&release.id).await.state, ReleaseState::Failed);
         let event = events.try_recv().unwrap();
         assert_eq!(
-            crate::notification_dispatch::release_event_type_name(event.kind),
+            crate::notification_dispatch::release_event_type(event.kind),
             Some("release_failed")
         );
         assert!(event.reason.unwrap().contains("within six hours"));
@@ -3248,17 +3064,15 @@ mod tests {
 
     #[tokio::test]
     async fn an_upload_records_the_groups_the_runner_reports() {
-        for (track, groups) in [("Beta", Some(&["Beta"][..])), ("Beta", None)] {
-            let ctx = MonitorCtx::upload().await;
-            record_upload(ctx.deps(), "b1", &reported(track, groups))
-                .await
-                .unwrap()
-                .unwrap();
-            let (track, config) = recorded(&ctx.pool).await;
-            assert_eq!(track, "Beta");
-            assert_eq!(config.destination, AppStoreDestination::Testflight);
-            assert_eq!(config.testflight_groups, vec!["Beta"]);
-        }
+        let ctx = MonitorCtx::upload().await;
+        record_upload(ctx.deps(), "b1", &reported("Beta", Some(&["Beta"])))
+            .await
+            .unwrap()
+            .unwrap();
+        let (track, config) = recorded(&ctx.pool).await;
+        assert_eq!(track, "Beta");
+        assert_eq!(config.destination, AppStoreDestination::Testflight);
+        assert_eq!(config.testflight_groups, vec!["Beta"]);
     }
 
     #[test]
@@ -3308,21 +3122,9 @@ mod tests {
     }
 
     #[test]
-    fn without_reported_groups_a_matching_track_keeps_the_settings() {
-        let saved = AppStorePublishConfig {
-            destination: AppStoreDestination::AppStore,
-            submit_for_review: true,
-            ..testflight(&["QA"])
-        };
+    fn without_reported_groups_the_settings_stay() {
+        let saved = testflight(&["QA"]);
         assert_eq!(uploaded_config(saved.clone(), &reported("", None)), saved);
-        let file = uploaded_config(saved, &reported("Beta", None));
-        assert_eq!(file.destination, AppStoreDestination::Testflight);
-        assert_eq!(file.testflight_groups, vec!["Beta"]);
-        let both = testflight(&["Internal", "QA"]);
-        assert_eq!(
-            uploaded_config(both.clone(), &reported("Internal, QA", None)),
-            both
-        );
     }
 
     #[derive(Default)]

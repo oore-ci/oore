@@ -4,11 +4,7 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use anyhow::Context;
-use oore_google_play::play_json;
-use serde::Deserialize;
-
-const PLAY_API_BASE: &str = "https://androidpublisher.googleapis.com/androidpublisher/v3";
+use oore_google_play::{PlayEdits, TrackState};
 
 /// Version codes Google Play already holds for one app.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -19,66 +15,22 @@ pub struct PlayVersionCodes {
     pub used: BTreeSet<i64>,
 }
 
-#[derive(Debug, Deserialize)]
-struct PlayEdit {
-    id: String,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct PlayTracks {
-    #[serde(default)]
-    tracks: Vec<PlayTrack>,
-}
-
-#[derive(Debug, Deserialize)]
-struct PlayTrack {
-    track: String,
-    #[serde(default)]
-    releases: Vec<PlayRelease>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PlayRelease {
-    #[serde(default)]
-    version_codes: Vec<String>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct PlayBundles {
-    #[serde(default)]
-    bundles: Vec<PlayBundle>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PlayBundle {
-    version_code: i64,
-}
-
-fn parse_play_version_codes(
-    tracks: PlayTracks,
-    bundles: PlayBundles,
-    track: &str,
-) -> anyhow::Result<PlayVersionCodes> {
-    let mut codes = PlayVersionCodes::default();
-    for entry in tracks.tracks {
-        for release in entry.releases {
-            for raw in release.version_codes {
-                let code: i64 = raw
-                    .parse()
-                    .with_context(|| format!("Google Play returned version code {raw:?}"))?;
-                codes.used.insert(code);
-                if entry.track == track {
-                    codes.track_highest = codes.track_highest.max(Some(code));
-                }
+fn collect_version_codes(tracks: &[TrackState], bundles: &[i64], track: &str) -> PlayVersionCodes {
+    let mut codes = PlayVersionCodes {
+        track_highest: None,
+        used: bundles.iter().copied().collect(),
+    };
+    for entry in tracks {
+        for release in &entry.releases {
+            codes.used.extend(&release.version_codes);
+            if entry.track == track {
+                codes.track_highest = codes
+                    .track_highest
+                    .max(release.version_codes.iter().copied().max());
             }
         }
     }
     codes
-        .used
-        .extend(bundles.bundles.iter().map(|bundle| bundle.version_code));
-    Ok(codes)
 }
 
 /// Reads the version codes Google Play holds for `package_name` through a
@@ -89,53 +41,25 @@ pub async fn fetch_play_version_codes(
     package_name: &str,
     track: &str,
 ) -> anyhow::Result<PlayVersionCodes> {
-    fetch_play_version_codes_from(PLAY_API_BASE, client, access_token, package_name, track).await
+    read_version_codes(
+        PlayEdits::insert(client, access_token, package_name).await?,
+        track,
+    )
+    .await
 }
 
-async fn fetch_play_version_codes_from(
-    api_base: &str,
-    client: &reqwest::Client,
-    access_token: &str,
-    package_name: &str,
-    track: &str,
-) -> anyhow::Result<PlayVersionCodes> {
-    let app = format!("{api_base}/applications/{package_name}");
-    let edit: PlayEdit = play_json(
-        client
-            .post(format!("{app}/edits"))
-            .bearer_auth(access_token)
-            .json(&serde_json::json!({})),
-        "open an edit",
-    )
-    .await?;
-    let edit_url = format!("{app}/edits/{}", edit.id);
-
+async fn read_version_codes(edit: PlayEdits<'_>, track: &str) -> anyhow::Result<PlayVersionCodes> {
     let read = async {
-        let tracks: PlayTracks = play_json(
-            client
-                .get(format!("{edit_url}/tracks"))
-                .bearer_auth(access_token),
-            "list tracks",
-        )
-        .await?;
-        let bundles: PlayBundles = play_json(
-            client
-                .get(format!("{edit_url}/bundles"))
-                .bearer_auth(access_token),
-            "list bundles",
-        )
-        .await?;
-        parse_play_version_codes(tracks, bundles, track)
+        Ok(collect_version_codes(
+            &edit.list_tracks().await?,
+            &edit.list_bundles().await?,
+            track,
+        ))
     }
     .await;
-
     // The edit only existed to read state; leaving it open would block the
     // next edit's commit, so delete it whether or not the reads succeeded.
-    let _ = client
-        .delete(&edit_url)
-        .bearer_auth(access_token)
-        .send()
-        .await;
+    let _ = edit.delete().await;
     read
 }
 
@@ -261,22 +185,16 @@ mod tests {
     }
 
     fn codes(track: &str) -> PlayVersionCodes {
-        let tracks: PlayTracks = serde_json::from_value(serde_json::json!({
-            "tracks": [
+        let tracks: Vec<TrackState> = serde_json::from_value(serde_json::json!([
                 {"track": "production", "releases": [
                     {"status": "completed", "versionCodes": ["120"]},
                     {"status": "inProgress", "versionCodes": ["130", "131"]}
                 ]},
-                {"track": "internal", "releases": [{"versionCodes": ["150"]}]},
+                {"track": "internal", "releases": [{"status": "draft", "versionCodes": ["150"]}]},
                 {"track": "beta"}
-            ]
-        }))
+        ]))
         .unwrap();
-        let bundles: PlayBundles = serde_json::from_value(serde_json::json!({
-            "bundles": [{"versionCode": 140, "sha256": "x"}, {"versionCode": 150}]
-        }))
-        .unwrap();
-        parse_play_version_codes(tracks, bundles, track).unwrap()
+        collect_version_codes(&tracks, &[140, 150], track)
     }
 
     #[test]
@@ -339,7 +257,7 @@ mod tests {
                 let body = if line.starts_with("POST") {
                     r#"{"id":"e1"}"#
                 } else if line.contains("/tracks") {
-                    r#"{"tracks":[{"track":"production","releases":[{"versionCodes":["7"]}]}]}"#
+                    r#"{"tracks":[{"track":"production","releases":[{"status":"completed","versionCodes":["7"]}]}]}"#
                 } else if line.contains("/bundles") {
                     r#"{"bundles":[{"versionCode":9}]}"#
                 } else {
@@ -356,18 +274,18 @@ mod tests {
         });
 
         let client = reqwest::Client::new();
-        let codes =
-            fetch_play_version_codes_from(&base, &client, "token", "com.example", "production")
-                .await
-                .unwrap();
+        let edit = PlayEdits::insert_at(&client, &base, &base, "token", "com.example")
+            .await
+            .unwrap();
+        let codes = read_version_codes(edit, "production").await.unwrap();
         assert_eq!(codes.track_highest, Some(7));
         assert_eq!(codes.used.iter().copied().collect::<Vec<_>>(), [7, 9]);
 
         let requests = server.await.unwrap();
-        assert!(requests[0].starts_with("POST /applications/com.example/edits "));
-        assert!(requests[1].starts_with("GET /applications/com.example/edits/e1/tracks "));
-        assert!(requests[2].starts_with("GET /applications/com.example/edits/e1/bundles "));
-        assert!(requests[3].starts_with("DELETE /applications/com.example/edits/e1 "));
+        assert!(requests[0].starts_with("POST /com.example/edits "));
+        assert!(requests[1].starts_with("GET /com.example/edits/e1/tracks "));
+        assert!(requests[2].starts_with("GET /com.example/edits/e1/bundles "));
+        assert!(requests[3].starts_with("DELETE /com.example/edits/e1 "));
     }
 
     #[tokio::test]
@@ -389,11 +307,11 @@ mod tests {
         });
 
         let client = reqwest::Client::new();
-        let error =
-            fetch_play_version_codes_from(&base, &client, "token", "com.example", "internal")
-                .await
-                .unwrap_err()
-                .to_string();
+        let error = PlayEdits::insert_at(&client, &base, &base, "token", "com.example")
+            .await
+            .err()
+            .unwrap()
+            .to_string();
         server.await.unwrap();
         assert!(
             error.starts_with(

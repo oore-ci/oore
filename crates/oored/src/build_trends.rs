@@ -35,21 +35,6 @@ pub struct BuildTrendsQuery {
     pub days: Option<i64>,
 }
 
-/// Members see trends of their apps; owners and admins see every app.
-fn push_scope(query: &mut QueryBuilder<Sqlite>, member_user_id: Option<&str>) {
-    if let Some(user_id) = member_user_id {
-        query.push(
-            " AND EXISTS (SELECT 1 FROM project_members pm \
-             WHERE pm.project_id = b.project_id AND pm.user_id = ",
-        );
-        query.push_bind(user_id.to_string());
-        query.push(")");
-    }
-    if let Some(limit) = crate::session::current_project_limit_sql("b.project_id") {
-        query.push(" AND ").push(limit);
-    }
-}
-
 /// `GET /v1/builds/trends`
 pub async fn get_build_trends(
     State(state): State<Arc<AppState>>,
@@ -99,7 +84,7 @@ async fn flaky_tests(
            AND b.commit_sha IS NOT NULL AND b.created_at >= ",
     );
     query.push_bind(since);
-    push_scope(&mut query, member_user_id);
+    crate::project_rbac::push_visible_projects(&mut query, "b.project_id", member_user_id);
     query.push(
         ") SELECT f.test_key, f.suite, f.name, b.project_id, pr.name AS project_name, \
          b.pipeline_id, pl.name AS pipeline_name, b.id AS failed_id, \
@@ -197,7 +182,7 @@ async fn slower_steps(
          WHERE +b.status = 'succeeded' AND b.step_results IS NOT NULL AND b.finished_at >= ",
     );
     query.push_bind(since);
-    push_scope(&mut query, member_user_id);
+    crate::project_rbac::push_visible_projects(&mut query, "b.project_id", member_user_id);
     // Builds that finished in the same second need a fixed order at the limit.
     query.push(" ORDER BY b.finished_at DESC, b.started_at, b.rowid LIMIT ");
     query.push_bind(MAX_BUILDS_SCANNED);

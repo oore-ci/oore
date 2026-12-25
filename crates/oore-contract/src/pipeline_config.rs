@@ -494,7 +494,7 @@ impl PlanPublish {
                             ..GooglePlayPublishConfig::from_file_defaults()
                         })),
                         None => Err(format!(
-                            "{} publishes with the pipeline's Google Play settings, which are off. Name the service account secret with `service_account`, or connect Google Play on the app's Stores tab and turn on \"Publish\" under Google Play in the pipeline's Setup; the file's track, rollout and draft replace the settings' own",
+                            "{} names no Google Play service account and the app has none connected. Connect Google Play on the app's Stores tab, or add `service_account` with the name of the secret that holds the key",
                             play.source
                         )),
                     },
@@ -1055,7 +1055,7 @@ pub struct ConfigV2 {
     /// Signing identities every workflow uses unless it names its own.
     #[serde(default)]
     pub signing: SigningSpec,
-    #[serde(default, deserialize_with = "crate::deserialize_runs_on")]
+    #[serde(default, deserialize_with = "one_or_many")]
     pub runs_on: Vec<String>,
     #[serde(default)]
     pub isolation: BuildIsolation,
@@ -1241,8 +1241,8 @@ pub struct PlayPublishSpec {
     /// Left out, the pipeline's Google Play settings decide.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft: Option<bool>,
-    /// Name of the secret holding the service account JSON key. Set, the
-    /// upload needs no pipeline Google Play settings.
+    /// Name of the secret holding the service account JSON key. Left out, the
+    /// app's Google Play connection decides.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_account: Option<String>,
     /// What a failed pre-flight check does: auto, block, warn or off.
@@ -1702,7 +1702,9 @@ impl TriggerSpec {
     }
 }
 
-fn one_or_many<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+pub(crate) fn one_or_many<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<String>, D::Error> {
     struct OneOrMany;
 
     impl<'de> Visitor<'de> for OneOrMany {
@@ -2176,7 +2178,7 @@ impl ConfigV2 {
         });
         if declares_publish {
             notices.push(
-                "`publish` replaces the pipeline's Publish settings for the stores it names: the file sets the Google Play track, rollout, draft and service account, and the App Store Connect destination and groups; a Google Play upload without `service_account` still needs Google Play turned on in the pipeline's Publish settings, and an App Store Connect upload needs the app's App Store Connect connection and iOS signing with App Store profiles, or the publish step fails"
+                "`publish` replaces the pipeline's Publish settings for the stores it names: the file sets the Google Play track, rollout, draft and service account, and the App Store Connect destination and groups; a Google Play upload needs `service_account` unless the pipeline has saved Google Play settings, and an App Store Connect upload needs the app's App Store Connect connection and iOS signing with App Store profiles, or the publish step fails"
                     .to_string(),
             );
             notices.extend(self.publish_notices());
@@ -2568,94 +2570,68 @@ impl ConfigV2 {
         }
 
         let mut targets: Vec<EffectiveTarget<'_>> = Vec::new();
-        match workflow_spec.and_then(|spec| spec.targets.as_ref()) {
-            Some(overrides) => {
-                for (platform, spec) in overrides.0.iter() {
-                    let key = platform_key(platform);
-                    let base = self.targets.get(platform);
-                    let (build, build_source) = match (
-                        &spec.build,
-                        base.and_then(|b| b.build.as_ref()),
-                    ) {
-                        (Some(build), _) => {
-                            (build.as_str(), format!("{prefix}targets.{key}.build"))
-                        }
-                        (None, Some(build)) => (build.as_str(), format!("targets.{key}.build")),
-                        (None, None) => {
-                            errors.push(format!(
+        let nothing_changed = TargetSpec::default();
+        let specs: Vec<(&BuildPlatform, &TargetSpec)> =
+            match workflow_spec.and_then(|spec| spec.targets.as_ref()) {
+                Some(overrides) => overrides.0.iter().collect(),
+                None => self
+                    .targets
+                    .iter()
+                    .filter(|(_, spec)| spec.build.is_some())
+                    .map(|(platform, _)| (platform, &nothing_changed))
+                    .collect(),
+            };
+        for (platform, spec) in specs {
+            let key = platform_key(platform);
+            let base = self.targets.get(platform);
+            let (build, build_source) = match (&spec.build, base.and_then(|b| b.build.as_ref())) {
+                (Some(build), _) => (build.as_str(), format!("{prefix}targets.{key}.build")),
+                (None, Some(build)) => (build.as_str(), format!("targets.{key}.build")),
+                (None, None) => {
+                    errors.push(format!(
                                 "{prefix}targets.{key} needs a build command, because there is no top-level targets.{key}"
                             ));
-                            continue;
-                        }
-                    };
-                    let artifacts = match (&spec.artifacts, base.and_then(|b| b.artifacts.as_ref()))
-                    {
-                        (Some(patterns), _) => Some((
-                            patterns.as_slice(),
-                            format!("{prefix}targets.{key}.artifacts"),
-                        )),
-                        (None, Some(patterns)) => {
-                            Some((patterns.as_slice(), format!("targets.{key}.artifacts")))
-                        }
-                        (None, None) => None,
-                    };
-                    // The top-level publish uploads what the top-level build
-                    // makes, so it applies only while the workflow keeps it.
-                    // `false` drops it.
-                    let publish = match &spec.publish {
-                        Some(publish) => publish
-                            .spec()
-                            .map(|publish| (publish, format!("{prefix}targets.{key}.publish"))),
-                        None if spec.build.is_none() => base
-                            .and_then(|b| b.publish.as_ref())
-                            .and_then(TargetPublish::spec)
-                            .map(|publish| (publish, format!("targets.{key}.publish"))),
-                        None => None,
-                    };
-                    // Budgets limit what the target makes whatever command
-                    // makes it, so they apply until the workflow sets its own.
-                    let budgets = match (&spec.budgets, base.and_then(|b| b.budgets.as_ref())) {
-                        (Some(budgets), _) => {
-                            Some((budgets, format!("{prefix}targets.{key}.budgets")))
-                        }
-                        (None, Some(budgets)) => Some((budgets, format!("targets.{key}.budgets"))),
-                        (None, None) => None,
-                    };
-                    targets.push(EffectiveTarget {
-                        platform: platform.clone(),
-                        build,
-                        build_source,
-                        artifacts,
-                        publish,
-                        budgets,
-                    });
+                    continue;
                 }
-            }
-            None => {
-                for (platform, spec) in self.targets.iter() {
-                    let key = platform_key(platform);
-                    let Some(build) = spec.build.as_deref() else {
-                        continue;
-                    };
-                    targets.push(EffectiveTarget {
-                        platform: platform.clone(),
-                        build,
-                        build_source: format!("targets.{key}.build"),
-                        artifacts: spec.artifacts.as_ref().map(|patterns| {
-                            (patterns.as_slice(), format!("targets.{key}.artifacts"))
-                        }),
-                        publish: spec
-                            .publish
-                            .as_ref()
-                            .and_then(TargetPublish::spec)
-                            .map(|publish| (publish, format!("targets.{key}.publish"))),
-                        budgets: spec
-                            .budgets
-                            .as_ref()
-                            .map(|budgets| (budgets, format!("targets.{key}.budgets"))),
-                    });
+            };
+            let artifacts = match (&spec.artifacts, base.and_then(|b| b.artifacts.as_ref())) {
+                (Some(patterns), _) => Some((
+                    patterns.as_slice(),
+                    format!("{prefix}targets.{key}.artifacts"),
+                )),
+                (None, Some(patterns)) => {
+                    Some((patterns.as_slice(), format!("targets.{key}.artifacts")))
                 }
-            }
+                (None, None) => None,
+            };
+            // The top-level publish uploads what the top-level build
+            // makes, so it applies only while the workflow keeps it.
+            // `false` drops it.
+            let publish = match &spec.publish {
+                Some(publish) => publish
+                    .spec()
+                    .map(|publish| (publish, format!("{prefix}targets.{key}.publish"))),
+                None if spec.build.is_none() => base
+                    .and_then(|b| b.publish.as_ref())
+                    .and_then(TargetPublish::spec)
+                    .map(|publish| (publish, format!("targets.{key}.publish"))),
+                None => None,
+            };
+            // Budgets limit what the target makes whatever command
+            // makes it, so they apply until the workflow sets its own.
+            let budgets = match (&spec.budgets, base.and_then(|b| b.budgets.as_ref())) {
+                (Some(budgets), _) => Some((budgets, format!("{prefix}targets.{key}.budgets"))),
+                (None, Some(budgets)) => Some((budgets, format!("targets.{key}.budgets"))),
+                (None, None) => None,
+            };
+            targets.push(EffectiveTarget {
+                platform: platform.clone(),
+                build,
+                build_source,
+                artifacts,
+                publish,
+                budgets,
+            });
         }
         if let Some(selected) = selected_platforms {
             if selected.is_empty() {
@@ -4954,13 +4930,11 @@ mod tests {
         let effective = publish_of(PUBLISHING, None).apply(settings);
         let play = effective.google_play.unwrap_err();
         assert!(
-            play.starts_with(
-                "targets.android.publish.play publishes with the pipeline's Google Play settings, which are off"
-            ),
+            play.starts_with("targets.android.publish.play names no Google Play service account"),
             "{play}"
         );
         assert!(
-            play.contains("turn on \"Publish\" under Google Play"),
+            play.contains("Connect Google Play on the app's Stores tab"),
             "{play}"
         );
         let app_store = effective.app_store.unwrap_err();

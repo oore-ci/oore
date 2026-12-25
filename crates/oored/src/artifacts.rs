@@ -16,15 +16,13 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::extractors::AuthUser;
-use crate::project_rbac::{
-    ProjectPermission, require_project_permission, resolve_effective_project_role,
-};
+use crate::project_rbac::{ProjectPermission, require_project_access};
 use crate::retention::load_effective_policy;
 use crate::runners::RunnerAuth;
 use crate::storage::LocalUploadOutcome;
 use crate::util::{
-    ApiFailure, ApiResult, api_err, bad_request, conflict, forbidden, log_internal_err,
-    map_store_error, not_found, now_unix, unauthorized,
+    ApiFailure, ApiResult, api_err, bad_request, conflict, log_internal_err, map_store_error,
+    not_found, now_unix, unauthorized,
 };
 
 /// Upload URL TTL: 30 minutes for uploads.
@@ -72,15 +70,8 @@ pub(crate) async fn require_project_artifact_read(
     auth: &AuthUser,
     project_id: &str,
 ) -> Result<(), ApiFailure> {
-    let effective = resolve_effective_project_role(
-        pool,
-        &auth.0.user_id,
-        &auth.0.role,
-        project_id,
-        &auth.0.auth_source,
-    )
-    .await?;
-    require_project_permission(&effective, ProjectPermission::ReadArtifacts)
+    require_project_access(pool, &auth.0, project_id, ProjectPermission::ReadArtifacts).await?;
+    Ok(())
 }
 
 pub(crate) fn refuse_expired(expires_at: Option<i64>) -> Result<(), ApiFailure> {
@@ -124,23 +115,10 @@ pub async fn create_artifact(
 
     let pool = state.db.clone();
 
-    let build_row = sqlx::query("SELECT id, runner_id, project_id FROM builds WHERE id = ?1")
-        .bind(&job_id)
-        .fetch_optional(&pool)
-        .await
-        .map_err(map_store_error("Failed to fetch build"))?
-        .ok_or_else(|| not_found("not_found", "Build not found"))?;
-
-    let build_runner_id: Option<String> = build_row.get("runner_id");
-    if build_runner_id.as_deref() != Some(&runner_id) {
-        return Err(forbidden(
-            "runner_mismatch",
-            "This build is not assigned to your runner",
-        ));
-    }
-
-    let build_id: String = build_row.get("id");
-    let project_id: String = build_row.get("project_id");
+    let project_id = crate::runners::require_assigned_build(&pool, &runner_id, &job_id)
+        .await?
+        .project_id;
+    let build_id = job_id;
     let checksum = req
         .checksum
         .as_deref()
@@ -462,17 +440,11 @@ pub async fn list_build_artifacts(
 
     // Every project role can read artifacts. Instance owners/admins have implicit
     // access; all other identities must still have an explicit project membership.
-    if !is_instance_admin {
-        query.push(
-            " AND EXISTS (SELECT 1 FROM project_members pm \
-             WHERE pm.project_id = b.project_id AND pm.user_id = ",
-        );
-        query.push_bind(&auth.0.user_id);
-        query.push(")");
-    }
-    if let Some(limit) = crate::session::current_project_limit_sql("b.project_id") {
-        query.push(" AND ").push(limit);
-    }
+    crate::project_rbac::push_visible_projects(
+        &mut query,
+        "b.project_id",
+        (!is_instance_admin).then_some(auth.0.user_id.as_str()),
+    );
     query.push(" ORDER BY a.created_at DESC");
 
     let rows = query

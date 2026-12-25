@@ -4,26 +4,20 @@ use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::HeaderMap;
 use oore_contract::{
-    GooglePlayCredentialsTestRequest, GooglePlayCredentialsTestResponse, GooglePlayPublishConfig,
-    GooglePlayReleaseNotesSource, OkResponse, PipelineGooglePlayPublishResponse,
-    ProjectEnvironment, PublishStore, ReleaseState, ReleaseStore, RunnerPublishPlan,
-    RunnerPublishResult, RunnerRehearsalPlan, validate_google_play_publish_config,
+    GooglePlayPublishConfig, GooglePlayReleaseNotesSource, OkResponse, ProjectEnvironment,
+    PublishStore, ReleaseState, ReleaseStore, RunnerPublishPlan, RunnerPublishResult,
+    RunnerRehearsalPlan,
 };
 use sqlx::{Row, SqlitePool};
 use tracing::{error, info, warn};
-use uuid::Uuid;
 
 use crate::AppState;
-use crate::extractors::AuthUser;
-use crate::project_rbac::{ProjectPermission, require_pipeline_project_permission};
 use crate::releases::{
     NewRelease, ReleaseActor, ReleaseDeps, find_build_release, finish_create, insert_release,
 };
 use crate::runners::{RunnerAuth, require_active_job_signing_grant};
-use crate::secrets::{resolve_secret_value, secret_name_visible, visible_secret_version};
-use crate::util::{ApiResult, SqliteRowExt, bad_request, internal_err, now_unix, store_error};
+use crate::util::{ApiResult, internal_err, store_error};
 
-const GOOGLE_PLAY: &str = "google_play";
 pub(crate) const PLAY_API_BASE: &str =
     "https://androidpublisher.googleapis.com/androidpublisher/v3/applications";
 pub(crate) const PLAY_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -69,344 +63,6 @@ pub(crate) async fn load_google_play_stored(
         Ok((serde_json::from_str(&config)?, row.get("updated_at")))
     })
     .transpose()
-}
-
-async fn google_play_response(
-    state: &AppState,
-    project_id: &str,
-    pipeline_id: String,
-) -> ApiResult<PipelineGooglePlayPublishResponse> {
-    let loaded = load_google_play_stored(&state.db, &pipeline_id)
-        .await
-        .map_err(|e| store_error("Failed to load Google Play settings", e))?;
-    let effective = load_google_play(&state.db, &pipeline_id)
-        .await
-        .map_err(|e| store_error("Failed to load Google Play settings", e))?;
-    let service_account_secret_present = match &effective {
-        Some((config, _)) if config.service_account_secret.is_empty() => false,
-        Some((config, _)) => secret_name_visible(
-            &state.db,
-            project_id,
-            Some(&pipeline_id),
-            &config.service_account_secret,
-        )
-        .await
-        .map_err(|e| store_error("Failed to check the service account secret", e))?,
-        None => false,
-    };
-    let last_credentials_check = load_credentials_check(&state.db, project_id, &pipeline_id)
-        .await
-        .map_err(|e| store_error("Failed to load the last Google Play check", e))?;
-    let (config, updated_at) = loaded.unzip();
-    Ok(Json(PipelineGooglePlayPublishResponse {
-        pipeline_id,
-        config,
-        service_account_secret_present,
-        updated_at,
-        last_credentials_check,
-    }))
-}
-
-/// The pipeline's latest credentials check, unless the key behind its secret
-/// name was rotated, deleted or overridden since.
-async fn load_credentials_check(
-    pool: &SqlitePool,
-    project_id: &str,
-    pipeline_id: &str,
-) -> anyhow::Result<Option<GooglePlayCredentialsTestResponse>> {
-    let Some(row) = sqlx::query(
-        "SELECT service_account_secret, secret_version, ok, message, package_name, \
-                service_account_email, checked_at \
-         FROM pipeline_google_play_checks WHERE pipeline_id = ?1",
-    )
-    .bind(pipeline_id)
-    .fetch_optional(pool)
-    .await?
-    else {
-        return Ok(None);
-    };
-    let secret: String = row.get("service_account_secret");
-    let version = visible_secret_version(pool, project_id, Some(pipeline_id), &secret).await?;
-    if version.as_deref() != Some(row.get::<String, _>("secret_version").as_str()) {
-        return Ok(None);
-    }
-    Ok(Some(GooglePlayCredentialsTestResponse {
-        ok: row.flag("ok"),
-        service_account_secret: secret,
-        message: row.get("message"),
-        package_name: row.get("package_name"),
-        service_account_email: row.get("service_account_email"),
-        checked_at: row.get("checked_at"),
-    }))
-}
-
-async fn save_credentials_check(
-    pool: &SqlitePool,
-    pipeline_id: &str,
-    secret_version: &str,
-    check: &GooglePlayCredentialsTestResponse,
-) -> sqlx::Result<()> {
-    sqlx::query(
-        "INSERT INTO pipeline_google_play_checks ( \
-            pipeline_id, service_account_secret, secret_version, ok, message, \
-            package_name, service_account_email, checked_at \
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
-         ON CONFLICT (pipeline_id) DO UPDATE SET \
-            service_account_secret = excluded.service_account_secret, \
-            secret_version = excluded.secret_version, \
-            ok = excluded.ok, \
-            message = excluded.message, \
-            package_name = excluded.package_name, \
-            service_account_email = excluded.service_account_email, \
-            checked_at = excluded.checked_at",
-    )
-    .bind(pipeline_id)
-    .bind(&check.service_account_secret)
-    .bind(secret_version)
-    .bind(i32::from(check.ok))
-    .bind(&check.message)
-    .bind(&check.package_name)
-    .bind(&check.service_account_email)
-    .bind(check.checked_at)
-    .execute(pool)
-    .await?;
-    Ok(())
-}
-
-/// `GET /v1/pipelines/{pipeline_id}/publish/google-play`
-pub async fn get_pipeline_google_play_publish(
-    State(state): State<Arc<AppState>>,
-    auth: AuthUser,
-    Path(pipeline_id): Path<String>,
-) -> ApiResult<PipelineGooglePlayPublishResponse> {
-    let project_id = require_pipeline_project_permission(
-        &state.db,
-        &auth.0,
-        &pipeline_id,
-        ProjectPermission::Read,
-    )
-    .await?;
-    google_play_response(&state, &project_id, pipeline_id).await
-}
-
-/// `PUT /v1/pipelines/{pipeline_id}/publish/google-play`
-pub async fn update_pipeline_google_play_publish(
-    State(state): State<Arc<AppState>>,
-    auth: AuthUser,
-    Path(pipeline_id): Path<String>,
-    Json(mut config): Json<GooglePlayPublishConfig>,
-) -> ApiResult<PipelineGooglePlayPublishResponse> {
-    let project_id = require_pipeline_project_permission(
-        &state.db,
-        &auth.0,
-        &pipeline_id,
-        ProjectPermission::ManagePipelines,
-    )
-    .await?;
-
-    config.service_account_secret = config.service_account_secret.trim().to_string();
-    config.track = config.track.trim().to_string();
-    config.release_notes_locale = config.release_notes_locale.trim().to_string();
-    let mut errors = validate_google_play_publish_config(&config);
-    if config.service_account_secret.is_empty()
-        && crate::store_connections::google_play_connection(&state.db, &project_id)
-            .await
-            .map_err(|e| store_error("Failed to load the app's Google Play connection", e))?
-            .is_none()
-    {
-        errors.push(
-            "service_account_secret is required until the app's Google Play store is connected"
-                .to_string(),
-        );
-    }
-    if !errors.is_empty() {
-        return Err(bad_request("invalid_publish_config", errors.join("; ")));
-    }
-
-    let serialized = serde_json::to_string(&config)
-        .map_err(|e| store_error("Failed to save Google Play settings", e))?;
-    let now = now_unix();
-    sqlx::query(
-        "INSERT INTO pipeline_publish_targets (
-            id, pipeline_id, store, enabled, config, created_by, updated_by, created_at, updated_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?7)
-         ON CONFLICT (pipeline_id, store) DO UPDATE SET
-            enabled = excluded.enabled,
-            config = excluded.config,
-            updated_by = excluded.updated_by,
-            updated_at = excluded.updated_at",
-    )
-    .bind(Uuid::new_v4().to_string())
-    .bind(&pipeline_id)
-    .bind(GOOGLE_PLAY)
-    .bind(i32::from(config.enabled))
-    .bind(serialized)
-    .bind(&auth.0.user_id)
-    .bind(now)
-    .execute(&state.db)
-    .await
-    .map_err(|e| store_error("Failed to save Google Play settings", e))?;
-
-    let details = serde_json::json!({
-        "pipeline_id": &pipeline_id,
-        "updated_by": &auth.0.email,
-        "enabled": config.enabled,
-        "track": &config.track,
-        "rollout_percent": config.rollout_percent,
-        "draft": config.draft,
-    })
-    .to_string();
-    crate::store::audit_event(
-        &state.db,
-        Some(&auth.0.user_id),
-        "pipeline_google_play_publish_updated",
-        "pipeline",
-        Some(&pipeline_id),
-        Some(&details),
-    )
-    .await;
-    info!(pipeline_id = %pipeline_id, actor = %auth.0.email, "updated Google Play publish settings");
-
-    google_play_response(&state, &project_id, pipeline_id).await
-}
-
-/// `POST /v1/pipelines/{pipeline_id}/publish/google-play/test-credentials`
-/// — check a service account key against Google Play without a build.
-///
-/// Opens a Play edit for the app and discards it, which needs the same
-/// Play Console access as an upload and changes nothing.
-pub async fn test_pipeline_google_play_credentials(
-    State(state): State<Arc<AppState>>,
-    auth: AuthUser,
-    Path(pipeline_id): Path<String>,
-    Json(request): Json<GooglePlayCredentialsTestRequest>,
-) -> ApiResult<GooglePlayCredentialsTestResponse> {
-    let project_id = require_pipeline_project_permission(
-        &state.db,
-        &auth.0,
-        &pipeline_id,
-        ProjectPermission::ManagePipelines,
-    )
-    .await?;
-
-    // Empty checks the app's Google Play connection.
-    let app_secret = match request.service_account_secret.trim() {
-        "" => crate::store_connections::google_play_connection(&state.db, &project_id)
-            .await
-            .map_err(|e| store_error("Failed to load the app's Google Play connection", e))?
-            .map(|connection| connection.service_account_secret),
-        _ => None,
-    };
-    let secret_name = app_secret
-        .as_deref()
-        .unwrap_or_else(|| request.service_account_secret.trim());
-    if let Err(error) = oore_contract::validate_secret_name(secret_name) {
-        return Err(bad_request(
-            "invalid_secret_name",
-            format!("service_account_secret {error}"),
-        ));
-    }
-    let requested_package = request
-        .package_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|package| !package.is_empty());
-    let package_name = match requested_package {
-        Some(package) => Some(package.to_string()),
-        None => default_play_package(&state.db, &pipeline_id)
-            .await
-            .map_err(|e| store_error("Failed to load Google Play settings", e))?,
-    };
-    let secret_version =
-        visible_secret_version(&state.db, &project_id, Some(&pipeline_id), secret_name)
-            .await
-            .map_err(|e| store_error("Failed to read the service account secret", e))?;
-    let service_account = resolve_secret_value(
-        &state.db,
-        &state.encryption_key,
-        &project_id,
-        Some(&pipeline_id),
-        secret_name,
-    )
-    .await
-    .map_err(|e| store_error("Failed to read the service account secret", e))?
-    .map(zeroize::Zeroizing::new);
-
-    let http = reqwest::Client::builder()
-        .timeout(PLAY_CHECK_TIMEOUT)
-        .build()
-        .map_err(|e| store_error("Failed to start the Google Play check", e))?;
-    let outcome = check_play_credentials(
-        &http,
-        PLAY_API_BASE,
-        secret_name,
-        service_account.as_ref().map(|value| value.as_str()),
-        package_name.as_deref(),
-    )
-    .await;
-    let response = GooglePlayCredentialsTestResponse {
-        ok: outcome.ok,
-        service_account_secret: secret_name.to_string(),
-        message: outcome.message,
-        package_name,
-        service_account_email: outcome.service_account_email,
-        checked_at: now_unix(),
-    };
-    // Kept so the Publishing tab still shows it after a reload. A secret that
-    // is not visible has nothing to pin the result to.
-    if let Some(version) = &secret_version
-        && let Err(error) =
-            save_credentials_check(&state.db, &pipeline_id, version, &response).await
-    {
-        warn!(%error, pipeline_id = %pipeline_id, "failed to save the Google Play check");
-    }
-
-    let details = serde_json::json!({
-        "pipeline_id": &pipeline_id,
-        "checked_by": &auth.0.email,
-        "service_account_secret": secret_name,
-        "package_name": &response.package_name,
-        "ok": response.ok,
-    })
-    .to_string();
-    crate::store::audit_event(
-        &state.db,
-        Some(&auth.0.user_id),
-        "pipeline_google_play_credentials_tested",
-        "pipeline",
-        Some(&pipeline_id),
-        Some(&details),
-    )
-    .await;
-    info!(
-        pipeline_id = %pipeline_id,
-        actor = %auth.0.email,
-        ok = response.ok,
-        "tested Google Play credentials"
-    );
-    Ok(Json(response))
-}
-
-/// The app to check when the form names none: the saved expected package,
-/// then the package of the pipeline's latest Google Play release.
-async fn default_play_package(
-    pool: &SqlitePool,
-    pipeline_id: &str,
-) -> anyhow::Result<Option<String>> {
-    if let Some(package) = load_google_play(pool, pipeline_id)
-        .await?
-        .and_then(|(config, _)| config.package_name)
-    {
-        return Ok(Some(package));
-    }
-    Ok(sqlx::query_scalar(
-        "SELECT r.package_name FROM releases r JOIN builds b ON b.id = r.build_id \
-         WHERE b.pipeline_id = ?1 AND r.store = 'google_play' AND r.package_name IS NOT NULL \
-         ORDER BY r.created_at DESC LIMIT 1",
-    )
-    .bind(pipeline_id)
-    .fetch_optional(pool)
-    .await?)
 }
 
 #[derive(Debug)]
@@ -516,6 +172,42 @@ pub(crate) async fn job_environment(
     }
 }
 
+/// The file's defaults with the app's Google Play connection. The service
+/// account is empty when the app has none.
+async fn google_play_from_connection(
+    pool: &SqlitePool,
+    pipeline_id: &str,
+) -> anyhow::Result<GooglePlayPublishConfig> {
+    let mut config = GooglePlayPublishConfig::from_file_defaults();
+    if let Some(connection) =
+        crate::store_connections::pipeline_google_play_connection(pool, pipeline_id).await?
+    {
+        config.service_account_secret = connection.service_account_secret;
+        config.package_name = connection.package_name;
+    }
+    Ok(config)
+}
+
+/// Google Play settings for a build's own upload: what the pipeline saved,
+/// or the app's connection when the build's file asks for the upload.
+async fn job_google_play(
+    pool: &SqlitePool,
+    job_id: &str,
+    pipeline_id: &str,
+) -> anyhow::Result<Option<GooglePlayPublishConfig>> {
+    if let Some((config, _)) = load_google_play(pool, pipeline_id)
+        .await?
+        .filter(|(config, _)| config.enabled)
+    {
+        return Ok(Some(config));
+    }
+    if !crate::signing_identities::job_play_upload(pool, job_id).await? {
+        return Ok(None);
+    }
+    Ok(Some(google_play_from_connection(pool, pipeline_id).await?)
+        .filter(|config| !config.service_account_secret.trim().is_empty()))
+}
+
 /// Google Play settings for an upload to `environment`: its track and
 /// rollout policy over the pipeline's Google Play settings, or the file
 /// defaults with the app's Google Play connection. `None` without a service
@@ -527,16 +219,7 @@ pub(crate) async fn environment_google_play(
 ) -> anyhow::Result<Option<GooglePlayPublishConfig>> {
     let mut config = match load_google_play(pool, pipeline_id).await? {
         Some((config, _)) => config,
-        None => {
-            let mut config = GooglePlayPublishConfig::from_file_defaults();
-            if let Some(connection) =
-                crate::store_connections::pipeline_google_play_connection(pool, pipeline_id).await?
-            {
-                config.service_account_secret = connection.service_account_secret;
-                config.package_name = connection.package_name;
-            }
-            config
-        }
+        None => google_play_from_connection(pool, pipeline_id).await?,
     };
     if config.service_account_secret.trim().is_empty() {
         return Ok(None);
@@ -605,11 +288,9 @@ pub async fn get_job_publish_plan(
             .await
             .map_err(|e| store_error("Failed to load publish settings", e))?,
         Some(None) => None,
-        None => load_google_play(&state.db, &pipeline_id)
+        None => job_google_play(&state.db, &job_id, &pipeline_id)
             .await
-            .map_err(|e| store_error("Failed to load publish settings", e))?
-            .map(|(config, _)| config)
-            .filter(|config| config.enabled),
+            .map_err(|e| store_error("Failed to load publish settings", e))?,
     };
 
     let mut job_app_store = crate::signing_identities::job_app_store(&state.db, &job_id)
@@ -943,123 +624,53 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_saved_check_lasts_until_the_key_behind_its_name_changes() {
+    async fn settings_saved_on_a_pipeline_still_drive_its_uploads() {
         let pool = pool().await;
-        let insert_secret = |id: &'static str, scope: &'static str, updated_at: i64| {
-            let pool = pool.clone();
-            async move {
-                let (project, pipeline) = match scope {
-                    "instance" => (None, None),
-                    "project" => (Some("p1"), None),
-                    _ => (Some("p1"), Some("pl1")),
-                };
-                sqlx::query(
-                    "INSERT INTO secrets (id, scope, project_id, pipeline_id, name, value_encrypted, created_at, updated_at) \
-                     VALUES (?1, ?2, ?3, ?4, 'PLAY', 'x', 0, ?5)",
-                )
-                .bind(id)
-                .bind(scope)
-                .bind(project)
-                .bind(pipeline)
-                .bind(updated_at)
-                .execute(&pool)
-                .await
-                .unwrap();
-            }
-        };
-        let version = || async {
-            visible_secret_version(&pool, "p1", Some("pl1"), "PLAY")
-                .await
-                .unwrap()
-                .unwrap()
-        };
-        let check = GooglePlayCredentialsTestResponse {
-            ok: true,
-            service_account_secret: "PLAY".into(),
-            message: "ok".into(),
-            package_name: Some("com.example.app".into()),
-            service_account_email: Some("sa@example.iam.gserviceaccount.com".into()),
-            checked_at: 5,
-        };
-        assert!(
-            load_credentials_check(&pool, "p1", "pl1")
-                .await
-                .unwrap()
-                .is_none()
-        );
-
-        insert_secret("s1", "instance", 1).await;
-        save_credentials_check(&pool, "pl1", &version().await, &check)
-            .await
-            .unwrap();
-        let loaded = load_credentials_check(&pool, "p1", "pl1")
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(loaded.ok);
-        assert_eq!(loaded.package_name.as_deref(), Some("com.example.app"));
-        assert_eq!(loaded.checked_at, 5);
-
-        // A narrower secret of the same name now wins, so the check is stale.
-        insert_secret("s2", "project", 1).await;
-        assert!(
-            load_credentials_check(&pool, "p1", "pl1")
-                .await
-                .unwrap()
-                .is_none()
-        );
-        save_credentials_check(&pool, "pl1", &version().await, &check)
-            .await
-            .unwrap();
-        assert!(
-            load_credentials_check(&pool, "p1", "pl1")
-                .await
-                .unwrap()
-                .is_some()
-        );
-
-        // Rotating it makes the check stale too.
-        sqlx::query("UPDATE secrets SET updated_at = 9 WHERE id = 's2'")
-            .execute(&pool)
-            .await
-            .unwrap();
-        assert!(
-            load_credentials_check(&pool, "p1", "pl1")
-                .await
-                .unwrap()
-                .is_none()
-        );
+        sqlx::raw_sql(
+            "INSERT INTO pipeline_publish_targets (id, pipeline_id, store, enabled, config, created_at, updated_at) \
+             VALUES ('t1', 'pl1', 'google_play', 1, \
+             '{\"enabled\":true,\"service_account_secret\":\"PLAY\",\"track\":\"internal\",\"package_name\":\"com.example.app\"}', 0, 7)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let (config, updated_at) = load_google_play(&pool, "pl1").await.unwrap().unwrap();
+        assert!(config.enabled);
+        assert_eq!(config.service_account_secret, "PLAY");
+        assert_eq!(config.track, "internal");
+        assert_eq!(config.package_name.as_deref(), Some("com.example.app"));
+        assert_eq!(updated_at, 7);
     }
 
     #[tokio::test]
-    async fn the_check_falls_back_to_the_latest_play_release_package() {
+    async fn an_upload_the_file_names_takes_the_apps_connection() {
         let pool = pool().await;
-        assert_eq!(default_play_package(&pool, "pl1").await.unwrap(), None);
-
-        sqlx::query(
-            "INSERT INTO releases (id, project_id, build_id, store, track, package_name, state, created_at, updated_at) \
-             VALUES ('r1', 'p1', 'b1', 'google_play', 'internal', 'com.example.app', 'complete', 1, 1)",
+        sqlx::raw_sql(
+            "INSERT INTO project_store_connections \
+               (id, project_id, store, service_account_secret, app_identifier, created_at, updated_at) \
+             SELECT 'c1', project_id, 'google_play', 'PLAY_TEAM', 'com.example.app', 0, 0 \
+             FROM pipelines WHERE id = 'pl1'",
         )
         .execute(&pool)
         .await
         .unwrap();
-        assert_eq!(
-            default_play_package(&pool, "pl1").await.unwrap().as_deref(),
-            Some("com.example.app")
-        );
-
-        sqlx::query(
-            "INSERT INTO pipeline_publish_targets (id, pipeline_id, store, enabled, config, created_at, updated_at) \
-             VALUES ('t1', 'pl1', 'google_play', 1, \
-             '{\"service_account_secret\":\"PLAY\",\"track\":\"internal\",\"package_name\":\"com.example.expected\"}', 0, 0)",
+        // The build's file asks for no upload.
+        assert!(job_google_play(&pool, "b1", "pl1").await.unwrap().is_none());
+        sqlx::raw_sql(
+            "UPDATE builds SET config_snapshot = '{\"play_upload\":true}' WHERE id = 'b1'",
         )
         .execute(&pool)
         .await
         .unwrap();
-        assert_eq!(
-            default_play_package(&pool, "pl1").await.unwrap().as_deref(),
-            Some("com.example.expected")
-        );
+        let config = job_google_play(&pool, "b1", "pl1").await.unwrap().unwrap();
+        assert_eq!(config.service_account_secret, "PLAY_TEAM");
+        assert_eq!(config.package_name.as_deref(), Some("com.example.app"));
+        // Without a connection the runner says what the file is missing.
+        sqlx::raw_sql("DELETE FROM project_store_connections")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(job_google_play(&pool, "b1", "pl1").await.unwrap().is_none());
     }
 
     #[tokio::test]
