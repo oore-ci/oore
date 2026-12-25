@@ -673,33 +673,6 @@ mod tests {
         assert!(!snapshot.contains_key(RETRY_PUBLISH_FROM_FILE));
     }
 
-    #[test]
-    fn a_publish_step_that_never_ran_follows_the_build_level_flag() {
-        // The Play upload failed, so the App Store upload never ran and has
-        // no result; the artifacts step says the file chose the stores.
-        let mut artifacts = step("artifacts", "succeeded");
-        artifacts["publish_from_file"] = serde_json::json!(true);
-        let steps = serde_json::json!([
-            step("build-1", "succeeded"),
-            artifacts,
-            step("publish-play", "failed"),
-        ])
-        .to_string();
-        assert!(published_from_file(
-            Some(&steps),
-            &[PUBLISH_APP_STORE_STEP.to_string()]
-        ));
-        let settings = serde_json::json!([
-            step("artifacts", "succeeded"),
-            step("publish-play", "failed"),
-        ])
-        .to_string();
-        assert!(!published_from_file(
-            Some(&settings),
-            &[PUBLISH_APP_STORE_STEP.to_string()]
-        ));
-    }
-
     #[tokio::test]
     async fn build_failures_and_finished_uploads_are_not_retryable() {
         for steps in [

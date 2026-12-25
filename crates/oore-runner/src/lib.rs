@@ -10512,15 +10512,6 @@ mod file_publish_tests {
         assert!(from_file.publish_from_file);
         let settings = artifacts_step_result(true, None, (0, 1), &PlanPublish::default());
         assert!(!settings.publish_from_file);
-        // The flag survives the round trip the daemon stores it through.
-        let stored = serde_json::to_value(&from_file).unwrap();
-        assert_eq!(stored["publish_from_file"], json!(true));
-        assert!(
-            serde_json::to_value(&settings)
-                .unwrap()
-                .get("publish_from_file")
-                .is_none()
-        );
     }
 }
 

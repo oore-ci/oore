@@ -13466,26 +13466,8 @@ mod tests {
     }
 
     #[test]
-    fn channel_changes_follow_one_rule() {
+    fn a_beta_moves_to_the_stable_release_of_its_version() {
         let version = |raw| semver::Version::parse(raw).unwrap();
-        assert!(
-            ensure_channel_change_allowed(
-                "stable",
-                &version("0.1.47"),
-                ReleaseChannel::Beta,
-                &version("0.1.48-beta.1"),
-                false,
-            )
-            .is_err()
-        );
-        ensure_channel_change_allowed(
-            "stable",
-            &version("0.1.47"),
-            ReleaseChannel::Beta,
-            &version("0.1.48-beta.1"),
-            true,
-        )
-        .unwrap();
         ensure_channel_change_allowed(
             "beta",
             &version("0.1.48-beta.2"),

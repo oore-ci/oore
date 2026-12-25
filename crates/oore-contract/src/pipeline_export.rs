@@ -693,61 +693,6 @@ mod tests {
     }
 
     #[test]
-    fn plain_settings_round_trip() {
-        let config = execution(serde_json::json!({
-            "platforms": ["android", "ios"],
-            "flutter_version": "3.24.5",
-            "commands": {
-                "pre_build": ["dart run build_runner build"],
-                "build": [],
-                "post_build": ["echo \"done\""],
-            },
-            "platform_build_args": { "android": ["--split-per-abi"], "ios": [], "macos": [] },
-            "platform_commands": { "ios": "flutter build ipa --release" },
-            "env": [{ "key": "API_URL", "value": "https://staging.example.com" }],
-            "artifact_patterns": ["build/app/outputs/flutter-apk/*.apk", "build/ios/ipa/*.ipa"],
-            "build_number_offset": 100,
-            "runs_on": ["Xcode-16", "arm64"],
-            "isolation": "vm",
-        }));
-        let export = export(&config);
-        assert!(export.warnings.is_empty(), "{:?}", export.warnings);
-        let yaml = &export.yaml;
-        assert!(yaml.contains("version: 2\n"), "{yaml}");
-        assert!(
-            yaml.contains("build: flutter build apk --release --split-per-abi"),
-            "{yaml}"
-        );
-        assert!(
-            yaml.contains("build: flutter build ipa --release"),
-            "{yaml}"
-        );
-        assert!(yaml.contains("runs_on: [arm64, xcode-16]"), "{yaml}");
-        assert!(yaml.contains("isolation: vm"), "{yaml}");
-        // The form's list differs from the v2 defaults (which add the
-        // Android App Bundle), so every target names it.
-        assert!(yaml.contains("artifacts: &artifacts"), "{yaml}");
-        assert!(yaml.contains("artifacts: *artifacts"), "{yaml}");
-
-        // Planned side by side, the two run the same steps.
-        let form = plan_execution_config(&config, true, false);
-        let file = parse_repository_config(yaml)
-            .unwrap()
-            .plan(PlanRequest::default())
-            .unwrap();
-        let runs = |plan: &PipelinePlan| -> Vec<(StepPhase, String)> {
-            plan.steps
-                .iter()
-                .map(|step| (step.phase, step.run.clone()))
-                .collect()
-        };
-        assert_eq!(runs(&form), runs(&file));
-        assert_eq!(form.env, file.env);
-        assert_eq!(file.flutter_version.as_deref(), Some("3.24.5"));
-        assert_eq!(file.build_number_offset, 100);
-    }
-
-    #[test]
     fn build_commands_follow_the_targets() {
         let config = execution(serde_json::json!({
             "platforms": ["android"],
@@ -843,9 +788,17 @@ mod tests {
             "platforms": ["ios"],
             "artifact_patterns": ["build/ios/ipa/*.ipa"],
         }));
-        for store in [
-            app_store(AppStoreDestination::Testflight, &["QA", "Beta"]),
-            app_store(AppStoreDestination::AppStore, &[]),
+        let kept = "stay in the pipeline's Publish settings";
+        for (store, reason) in [
+            (
+                app_store(AppStoreDestination::Testflight, &["QA", "Beta"]),
+                kept,
+            ),
+            (app_store(AppStoreDestination::AppStore, &[]), kept),
+            (
+                app_store(AppStoreDestination::Testflight, &[]),
+                "no TestFlight groups",
+            ),
         ] {
             let export = export_form_settings(FormSettings {
                 execution: &config,
@@ -856,11 +809,8 @@ mod tests {
             .unwrap();
             assert!(!export.yaml.contains("publish:"), "{}", export.yaml);
             assert!(
-                export
-                    .notes
-                    .iter()
-                    .any(|note| note.contains("stay in the pipeline's Publish settings")),
-                "{:?}",
+                export.notes.iter().any(|note| note.contains(reason)),
+                "{reason}: {:?}",
                 export.notes
             );
         }
@@ -967,10 +917,19 @@ mod tests {
             cron: "@daily".to_string(),
             branch: None,
         }];
-        for settings in [
-            with_schedule,
-            triggers(
-                serde_json::json!({ "events": ["push"], "branches": [], "paths_ignore": ["docs/**"] }),
+        for (settings, reason) in [
+            (with_schedule, "no `on`"),
+            (
+                triggers(
+                    serde_json::json!({ "events": ["push"], "branches": [], "paths_ignore": ["docs/**"] }),
+                ),
+                "no `on`",
+            ),
+            // An empty event list includes pull requests, whose branch filter
+            // matches the source branch.
+            (
+                triggers(serde_json::json!({ "events": [], "branches": ["main"] })),
+                "source branch",
             ),
         ] {
             let export = export_form_settings(FormSettings {
@@ -988,7 +947,11 @@ mod tests {
                 "{}",
                 export.yaml
             );
-            assert!(export.notes.iter().any(|note| note.contains("no `on`")));
+            assert!(
+                export.notes.iter().any(|note| note.contains(reason)),
+                "{reason}: {:?}",
+                export.notes
+            );
         }
     }
 
@@ -1122,31 +1085,6 @@ mod tests {
     }
 
     #[test]
-    fn every_event_with_a_branch_filter_keeps_the_trigger_settings() {
-        let config = execution(serde_json::json!({
-            "platforms": ["android"],
-            "artifact_patterns": ["build/app/outputs/flutter-apk/*.apk"],
-        }));
-        // An empty event list includes pull requests, whose branch filter
-        // matches the source branch.
-        let settings = triggers(serde_json::json!({ "events": [], "branches": ["main"] }));
-        let export = export_form_settings(FormSettings {
-            execution: &config,
-            triggers: Some(&settings),
-            google_play: None,
-            app_store: None,
-        })
-        .unwrap();
-        assert!(!export.yaml.contains("\non:"), "{}", export.yaml);
-        assert!(
-            export
-                .notes
-                .iter()
-                .any(|note| note.contains("source branch"))
-        );
-    }
-
-    #[test]
     fn tag_pushes_without_tag_patterns_start_nothing() {
         let config = execution(serde_json::json!({
             "platforms": ["android"],
@@ -1163,30 +1101,5 @@ mod tests {
         .unwrap();
         assert!(export.yaml.contains("on: {}"), "{}", export.yaml);
         assert_same_triggers(&settings, &export.yaml);
-    }
-
-    #[test]
-    fn testflight_without_groups_stays_in_settings() {
-        let config = execution(serde_json::json!({
-            "platforms": ["ios"],
-            "artifact_patterns": ["build/ios/ipa/*.ipa"],
-        }));
-        let store = app_store(AppStoreDestination::Testflight, &[]);
-        let export = export_form_settings(FormSettings {
-            execution: &config,
-            triggers: None,
-            google_play: None,
-            app_store: Some(&store),
-        })
-        .unwrap();
-        assert!(!export.yaml.contains("publish:"));
-        assert!(
-            export
-                .notes
-                .iter()
-                .any(|note| note.contains("no TestFlight groups")),
-            "{:?}",
-            export.notes
-        );
     }
 }

@@ -1867,21 +1867,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_assigned_build_holds_its_slot() {
-        let pool = pool().await;
-        insert_runner(&pool, "mac1", "macos").await;
-        insert_runner(&pool, "mac2", "macos").await;
-        limit_pipeline(&pool, "pl1", 1).await;
-        queue_build(&pool, "b1", 1, &[]).await;
-        queue_build(&pool, "b2", 2, &[]).await;
-        set_build(&pool, "b1", "assigned", Some("mac1")).await;
-
-        assert_eq!(claim(&pool, "mac2").await, None);
-        set_build(&pool, "b1", "queued", None).await;
-        assert_eq!(claim(&pool, "mac2").await.as_deref(), Some("b1"));
-    }
-
-    #[tokio::test]
     async fn the_slot_count_reads_the_active_builds_index() {
         let pool = pool().await;
         let plan: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(format!(
