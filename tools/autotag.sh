@@ -5,8 +5,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
 CHANNEL="${AUTOTAG_CHANNEL:-}"
-BRANCH="${AUTOTAG_BRANCH:-$CHANNEL}"
-SHA="${AUTOTAG_SHA:-}"
+TARGET_SHA="${AUTOTAG_SHA:?AUTOTAG_SHA is required}"
 
 if [[ -z "$CHANNEL" ]]; then
   echo "AUTOTAG_CHANNEL is required (stable|alpha|beta)." >&2
@@ -68,21 +67,10 @@ existing_tag_for_commit() {
   printf '%s\n' "$match"
 }
 
-message="$(git log -1 --pretty=%B || true)"
-if echo "$message" | grep -q "\\[CI SKIP\\]"; then
-  summary "[autotag:$CHANNEL] skipped a CI-generated commit. No tag."
-  exit 0
-fi
-
-git fetch origin "+refs/heads/$BRANCH:refs/remotes/origin/$BRANCH" "+refs/tags/*:refs/tags/*"
-if [[ -n "$SHA" ]]; then
-  git merge-base --is-ancestor "$SHA" "origin/$BRANCH" \
-    || { echo "Validated commit $SHA is not on origin/$BRANCH" >&2; exit 1; }
-  git checkout --detach "$SHA"
-else
-  git checkout -B "$BRANCH" "origin/$BRANCH"
-fi
-TARGET_SHA="$(git rev-parse HEAD)"
+git fetch origin "+refs/heads/$CHANNEL:refs/remotes/origin/$CHANNEL" "+refs/tags/*:refs/tags/*"
+git merge-base --is-ancestor "$TARGET_SHA" "origin/$CHANNEL" \
+  || { echo "Validated commit $TARGET_SHA is not on origin/$CHANNEL" >&2; exit 1; }
+git checkout --detach "$TARGET_SHA"
 
 cargo_ver="$(workspace_version Cargo.toml)"
 if [[ ! "$cargo_ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
