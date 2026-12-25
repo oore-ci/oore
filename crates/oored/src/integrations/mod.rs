@@ -717,6 +717,7 @@ pub async fn delete_integration(
     delete_integration_records(pool, &id)
         .await
         .map_err(map_store_error("Failed to delete integration"))?;
+    github::forget_installation_tokens(&id);
 
     let details = serde_json::json!({
         "provider": provider,

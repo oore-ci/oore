@@ -21,6 +21,8 @@ pub mod build_failure_hint;
 pub mod build_feedback;
 pub mod build_history;
 pub mod build_insights;
+#[cfg(test)]
+mod build_list_tests;
 pub mod build_trends;
 pub mod builds;
 pub mod commit_checks;

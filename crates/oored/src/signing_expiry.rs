@@ -72,7 +72,9 @@ pub(crate) struct Expiry {
     /// The app a provisioning profile is for; None for a certificate.
     pub bundle_id: Option<String>,
     pub source: Source,
-    /// False while the pipeline that holds it does not sign with it.
+    /// False while iOS signing is off in the pipeline that holds it. Every
+    /// signing mode hands builds the stored files, also the ones Oore got from
+    /// App Store Connect, and nothing renews those by itself.
     pub in_use: bool,
 }
 
@@ -96,7 +98,7 @@ pub(crate) async fn expiring(
         "SELECT 'pipeline-certificate:' || pl.id AS key, pl.id AS pipeline_id, pl.name AS holder, \
                 p.id AS project_id, p.name AS project_name, \
                 'Distribution certificate' AS what, NULL AS bundle_id, s.p12_expires_at AS expires_at, \
-                s.enabled = 1 AND s.mode <> 'api' AS in_use \
+                s.enabled = 1 AS in_use \
          FROM pipeline_ios_signing_settings s \
          JOIN pipelines pl ON pl.id = s.pipeline_id JOIN projects p ON p.id = pl.project_id \
          WHERE s.p12_expires_at BETWEEN ?1 AND ?2 AND s.identity_id IS NULL \
@@ -104,7 +106,7 @@ pub(crate) async fn expiring(
          SELECT 'pipeline-profile:' || pp.id, pl.id, pl.name, p.id, p.name, \
                 'Profile for ' || pp.bundle_id, pp.bundle_id, pp.expires_at, \
                 EXISTS (SELECT 1 FROM pipeline_ios_signing_settings s \
-                        WHERE s.pipeline_id = pp.pipeline_id AND s.enabled = 1 AND s.mode <> 'api') \
+                        WHERE s.pipeline_id = pp.pipeline_id AND s.enabled = 1) \
          FROM pipeline_ios_provisioning_profiles pp \
          JOIN pipelines pl ON pl.id = pp.pipeline_id JOIN projects p ON p.id = pl.project_id \
          WHERE pp.expires_at BETWEEN ?1 AND ?2 \
@@ -268,14 +270,14 @@ async fn expiring_for(
 /// The certificate and profiles a pipeline signs its iOS builds with, from
 /// its own signing settings or the library identity it uses, as what each
 /// file is and when it expires, soonest first. None when its iOS signing is
-/// off or left to App Store Connect, so stale uploads are not reported.
+/// off, so files no build uses are not reported.
 pub(crate) async fn pipeline_files(
     pool: &SqlitePool,
     pipeline_id: &str,
 ) -> sqlx::Result<Vec<(String, i64)>> {
     let settings: Option<(Option<String>, Option<i64>)> = sqlx::query_as(
         "SELECT identity_id, p12_expires_at FROM pipeline_ios_signing_settings \
-         WHERE pipeline_id = ?1 AND enabled = 1 AND mode <> 'api'",
+         WHERE pipeline_id = ?1 AND enabled = 1",
     )
     .bind(pipeline_id)
     .fetch_optional(pool)
@@ -545,15 +547,33 @@ mod tests {
     async fn files_no_build_uses_send_nothing() {
         let pool = pool().await;
         set_certificate(&pool, NOW + 5 * DAY).await;
-        for off in ["enabled = 0", "enabled = 1, mode = 'api'"] {
-            sqlx::query(sqlx::AssertSqlSafe(format!(
-                "UPDATE pipeline_ios_signing_settings SET {off}"
-            )))
+        sqlx::query("UPDATE pipeline_ios_signing_settings SET enabled = 0")
             .execute(&pool)
             .await
             .unwrap();
-            assert!(remind(&pool, NOW).await.is_empty());
-        }
+        assert!(remind(&pool, NOW).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn files_from_app_store_connect_send_reminders_too() {
+        let pool = pool().await;
+        set_certificate(&pool, NOW + 5 * DAY).await;
+        sqlx::query("UPDATE pipeline_ios_signing_settings SET enabled = 1, mode = 'api'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO pipeline_ios_provisioning_profiles (id, pipeline_id, bundle_id, expires_at, created_at, updated_at) \
+             VALUES ('pp1', 'pl1', 'com.shop', ?1, 0, 0)",
+        )
+        .bind(NOW + 6 * DAY)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let sent = remind(&pool, NOW).await;
+        let keys: Vec<&str> = sent.iter().map(|(expiry, _)| expiry.key.as_str()).collect();
+        assert_eq!(keys, ["pipeline-certificate:pl1", "pipeline-profile:pp1"]);
+        assert_eq!(pipeline_files(&pool, "pl1").await.unwrap().len(), 2);
     }
 
     #[tokio::test]
