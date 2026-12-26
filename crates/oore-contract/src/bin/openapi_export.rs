@@ -1070,7 +1070,7 @@ define_api! {
                 params = [idempotency, p("build_id", "Source build ID to re-run")],
                 res = [(201, RerunBuildResponse, "Re-run build queued"), err(404, "Source build not found"), err(409, "Source build is not in a terminal state")];
             post retry_build_step "/v1/builds/{build_id}/retry-step" => "Retry a build step" | "Queues a new build that runs one store upload of a finished build again,\nplus any later upload that has not succeeded, with the artifacts the\nbuild already stored. Only steps listed in the build's\n`retryable_steps` can be retried; other steps need a full re-run.",
-                params = [p("build_id", "Build whose step to retry")],
+                params = [idempotency, p("build_id", "Build whose step to retry")],
                 body = RetryBuildStepRequest,
                 res = [(201, RerunBuildResponse, "Retry build queued"), err(400, "The step can never be retried on its own"), e403, e404_build, err(409, "The build is still running, or this step cannot be retried for it")];
             get list_build_feedback "/v1/builds/{build_id}/feedback" => "List build feedback" | "Notes testers sent about this build, oldest first. Needs read access\nto the build's project.",

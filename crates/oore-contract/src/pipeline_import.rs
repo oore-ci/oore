@@ -289,7 +289,7 @@ pub fn import_form_settings(yaml: &str, context: ImportContext<'_>) -> Result<Fo
                 "publish.play: turn on Google Play upload in the pipeline's Publish settings; the form cannot".to_string(),
             ),
             (Some(settings), _) if !same_play_upload(&spec, settings) => unsupported.push(
-                "publish.play: the file's service_account or preflight differs from the pipeline's Google Play settings; change them in the Publish settings".to_string(),
+                "publish.play: the file's service_account, preflight, listing_dir, in_app_update_priority or upload_mapping differs from the pipeline's Google Play settings; change them in the Publish settings".to_string(),
             ),
             (Some(_), Some(expected)) if !same_play(&spec, &expected) => unsupported.push(format!(
                 "publish.play: the pipeline's Google Play settings upload to {}; change the track, rollout or draft in the Publish settings",
@@ -609,6 +609,16 @@ fn same_play_upload(file: &PlayPublishSpec, settings: &GooglePlayPublishConfig) 
         && file
             .preflight
             .is_none_or(|preflight| preflight == settings.preflight)
+        && file
+            .listing_dir
+            .as_ref()
+            .is_none_or(|dir| Some(dir) == settings.listing_dir.as_ref())
+        && file
+            .in_app_update_priority
+            .is_none_or(|priority| Some(priority) == settings.in_app_update_priority)
+        && file
+            .upload_mapping
+            .is_none_or(|upload| upload == settings.upload_mapping)
 }
 
 fn describe_play(spec: &PlayPublishSpec) -> String {

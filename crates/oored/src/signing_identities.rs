@@ -1162,6 +1162,9 @@ pub(crate) struct WorkflowBinding {
     /// The App Review settings of a file's `publish.app_store` with
     /// destination app_store, which the release monitor follows.
     pub app_store_review: Option<AppStoreReview>,
+    /// The export compliance answer of a file's `publish.app_store`, for
+    /// either destination.
+    pub export_compliance: Option<bool>,
 }
 
 /// The App Review fields a file's `publish.app_store` sets for destination
@@ -1249,6 +1252,9 @@ impl WorkflowBinding {
         }
         if let Some(review) = &self.app_store_review {
             snapshot["app_store_review"] = serde_json::json!(review);
+        }
+        if let Some(answer) = self.export_compliance {
+            snapshot["export_compliance"] = serde_json::json!(answer);
         }
     }
 }
@@ -1761,6 +1767,20 @@ pub(crate) async fn job_testflight_groups(
         .filter(|groups| !groups.is_empty()))
 }
 
+/// The export compliance answer the build's file gave, if any.
+pub(crate) async fn job_export_compliance(
+    pool: &SqlitePool,
+    job_id: &str,
+) -> sqlx::Result<Option<bool>> {
+    Ok(sqlx::query_scalar::<_, Option<bool>>(
+        "SELECT json_extract(config_snapshot, '$.export_compliance') FROM builds WHERE id = ?1",
+    )
+    .bind(job_id)
+    .fetch_optional(pool)
+    .await?
+    .flatten())
+}
+
 /// The App Review settings the build's file set, from the snapshot.
 pub(crate) async fn job_app_store_review(
     pool: &SqlitePool,
@@ -2111,6 +2131,7 @@ mod tests {
         let mut snapshot = serde_json::json!({});
         WorkflowBinding {
             app_store_review: Some(review.clone()),
+            export_compliance: Some(true),
             ..WorkflowBinding::default()
         }
         .write_to(&mut snapshot);
@@ -2118,6 +2139,10 @@ mod tests {
         assert_eq!(
             job_app_store_review(&pool, "b-review").await.unwrap(),
             Some(review.clone())
+        );
+        assert_eq!(
+            job_export_compliance(&pool, "b-review").await.unwrap(),
+            Some(true)
         );
 
         let mut config = AppStorePublishConfig {

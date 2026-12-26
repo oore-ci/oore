@@ -26,6 +26,10 @@ use sha2::{Digest, Sha256};
 
 pub(crate) const CACHE_DIR_ENV: &str = "OORE_RUNNER_CACHE_DIR";
 pub(crate) const CACHE_MAX_GB_ENV: &str = "OORE_RUNNER_CACHE_MAX_GB";
+/// Days a project's source clone is kept after its last build. With 0 the
+/// runner keeps no source.
+pub(crate) const SOURCE_CACHE_DAYS_ENV: &str = "OORE_RUNNER_SOURCE_CACHE_DAYS";
+const DEFAULT_SOURCE_DAYS: u32 = 14;
 const DEFAULT_MAX_BYTES: u64 = 50 * GIB;
 const GIB: u64 = 1024 * 1024 * 1024;
 const STATE_FILE: &str = "state.json";
@@ -182,6 +186,9 @@ const CACHE_DIRS: [CacheDirSpec; 7] = [
     },
 ];
 
+/// The Gradle property that turns on its build cache.
+const GRADLE_CACHING: &str = "org.gradle.caching";
+
 /// The lockfiles that key each dependency cache.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LockKind {
@@ -261,6 +268,8 @@ pub(crate) struct CacheObservation {
     pub_packages: Vec<(String, String)>,
     /// Lines for the build log, one per cache.
     pub lines: Vec<String>,
+    /// Whether the build should turn on Gradle's build cache.
+    pub gradle_build_cache: bool,
     /// Whether the host's DerivedData has this project. Only logged for host
     /// builds: a VM build restores its own copy.
     pub derived_data_line: Option<String>,
@@ -269,6 +278,7 @@ pub(crate) struct CacheObservation {
 pub(crate) struct RunnerCaches {
     root: PathBuf,
     max_bytes: u64,
+    source_days: u32,
     /// Xcode's default DerivedData folder. Host builds leave DerivedData
     /// there; folders whose workspace is one of this runner's are ours.
     xcode_derived_data: Option<PathBuf>,
@@ -311,6 +321,12 @@ impl RunnerCaches {
             .as_ref()
             .map(|home| home.join("Library/Developer/Xcode/DerivedData"));
         let mut caches = Self::new(root, max_bytes, xcode_derived_data, workspace_prefix)?;
+        if let Some(days) = std::env::var(SOURCE_CACHE_DAYS_ENV)
+            .ok()
+            .and_then(|value| value.trim().parse().ok())
+        {
+            caches.source_days = days;
+        }
         caches.host_gradle_home = std::env::var_os("GRADLE_USER_HOME")
             .filter(|value| !value.is_empty())
             .map(PathBuf::from)
@@ -334,6 +350,7 @@ impl RunnerCaches {
         let caches = Self {
             root,
             max_bytes,
+            source_days: DEFAULT_SOURCE_DAYS,
             xcode_derived_data,
             host_gradle_home: None,
             workspace_marker: format!("/{workspace_prefix}"),
@@ -428,15 +445,36 @@ impl RunnerCaches {
 
     /// Where the runner keeps its clone of `repo_url` for one project. Projects
     /// never share a clone, even of the same repository, so a build cannot see
-    /// objects that only another project's credentials could fetch.
-    pub(crate) fn source_dir(&self, project_id: &str, repo_url: &str) -> std::io::Result<PathBuf> {
+    /// objects that only another project's credentials could fetch. `None` if
+    /// the runner keeps no source.
+    pub(crate) fn source_dir(&self, project_id: &str, repo_url: &str) -> Option<PathBuf> {
+        if self.source_days == 0 {
+            return None;
+        }
         let digest = Sha256::digest(format!("{project_id}\0{repo_url}"));
         let dir = self
             .root
             .join(SOURCE_CACHE)
             .join(hex::encode(&digest[..16]));
-        create_private_dir_all(&dir)?;
-        Ok(dir)
+        create_private_dir_all(&dir).ok()?;
+        Some(dir)
+    }
+
+    /// Deletes the clones no build used for `source_days`. The runner is not
+    /// told when a project is deleted, so this is what ends its source.
+    fn remove_old_source(&self, now: i64) {
+        let oldest = now - i64::from(self.source_days) * 24 * 60 * 60;
+        let (_, clones) = measure_cache_dir(&self.root.join(SOURCE_CACHE), &[(".", 1)]);
+        for clone in clones {
+            if (self.source_days == 0 || clone.last_used < oldest)
+                && let Err(error) = remove_path(&clone.path)
+            {
+                eprintln!(
+                    "Warning: could not remove {}: {error}",
+                    clone.path.display()
+                );
+            }
+        }
     }
 
     /// The last measurement, so a restarted runner reports sizes at once.
@@ -475,6 +513,16 @@ impl RunnerCaches {
             observation.lines.push(format!(
                 "  gradle: could not remove init scripts of earlier builds: {error}"
             ));
+        }
+        match remove_damaged_gradle_outputs(&gradle) {
+            Ok(true) => observation.lines.push(
+                "  gradle: removed the compiled code of earlier builds, because a file of it was damaged"
+                    .to_string(),
+            ),
+            Ok(false) => {}
+            Err(error) => observation.lines.push(format!(
+                "  gradle: could not remove damaged compiled code: {error}"
+            )),
         }
         match self.sync_host_gradle_properties(&gradle) {
             Ok(Some(source)) => observation.lines.push(format!(
@@ -527,6 +575,12 @@ impl RunnerCaches {
                 }
             }
             observation.keys.push((kind, key));
+            if kind == LockKind::Gradle && !sets_gradle_caching(&gradle, &files) {
+                observation.gradle_build_cache = true;
+                observation.lines.push(format!(
+                    "  gradle: reusing compiled code of earlier builds ({GRADLE_CACHING}=false in gradle.properties turns this off)"
+                ));
+            }
         }
 
         let derived_data_hit = self
@@ -652,9 +706,10 @@ impl RunnerCaches {
         }
     }
 
-    /// Measures every cache, evicts least recently used entries above the cap,
-    /// and stores the result.
+    /// Removes old source, measures every cache, evicts least recently used
+    /// entries above the cap, and stores the result.
     pub(crate) fn maintain(&self, now: i64) -> CacheStats {
+        self.remove_old_source(now);
         let mut units = Vec::new();
         let mut kinds: Vec<CacheUsage> = CACHE_DIRS
             .iter()
@@ -872,6 +927,78 @@ fn find_lockfiles(workspace: &Path) -> Vec<(String, PathBuf)> {
     }
     found.sort();
     found
+}
+
+/// Empties Gradle's build cache when a build found a damaged entry in it.
+/// Gradle fails such a build and renames the entry to `*.failed`. It meets only
+/// one per build, so a disk that lost several would fail a build for each.
+fn remove_damaged_gradle_outputs(gradle_home: &Path) -> std::io::Result<bool> {
+    let Some(dir) = real_subdir(gradle_home, "caches/build-cache-1") else {
+        return Ok(false);
+    };
+    let entries: Vec<PathBuf> = fs::read_dir(dir)?
+        .flatten()
+        .map(|entry| entry.path())
+        .collect();
+    let damaged = |path: &PathBuf| path.extension().is_some_and(|ending| ending == "failed");
+    if !entries.iter().any(damaged) {
+        return Ok(false);
+    }
+    // Entries have no ending. The lock and the cleanup dates stay.
+    for path in entries
+        .iter()
+        .filter(|path| path.extension().is_none() || damaged(path))
+    {
+        remove_path(path)?;
+    }
+    Ok(true)
+}
+
+/// Whether the Gradle home or one of the project's builds has its own say on
+/// Gradle's build cache.
+fn sets_gradle_caching(gradle_home: &Path, files: &[&(String, PathBuf)]) -> bool {
+    let builds = files.iter().filter_map(|(relative, path)| {
+        // `gradle/wrapper/gradle-wrapper.properties` and
+        // `gradle/libs.versions.toml` sit below the build's folder.
+        let above = match file_name_of(relative) {
+            "gradle-wrapper.properties" => 3,
+            "libs.versions.toml" => 2,
+            _ => 1,
+        };
+        path.ancestors().nth(above)
+    });
+    builds.chain([gradle_home]).any(|dir| {
+        fs::read_to_string(dir.join("gradle.properties")).is_ok_and(|content| {
+            content
+                .lines()
+                .any(|line| line.trim_start().starts_with(GRADLE_CACHING))
+        })
+    })
+}
+
+/// Turns on Gradle's build cache in a build's environment, unless `GRADLE_OPTS`
+/// has its own say. Every build starts from a fresh checkout, so without it
+/// Gradle compiles everything again. It is passed as a system property, which
+/// reaches only this build and leaves its files alone.
+pub(crate) fn add_gradle_build_cache(env: &mut Vec<(String, String)>, inherited: Option<String>) {
+    let current = env
+        .iter_mut()
+        .rev()
+        .find_map(|(key, value)| (key == "GRADLE_OPTS").then_some(value));
+    let options = match &current {
+        Some(value) => value.as_str(),
+        None => inherited.as_deref().unwrap_or_default(),
+    };
+    if options.contains(GRADLE_CACHING) {
+        return;
+    }
+    let options = format!("{options} -D{GRADLE_CACHING}=true")
+        .trim_start()
+        .to_string();
+    match current {
+        Some(value) => *value = options,
+        None => env.push(("GRADLE_OPTS".to_string(), options)),
+    }
 }
 
 fn lockfile_key(files: &[&(String, PathBuf)]) -> String {
@@ -1240,6 +1367,106 @@ mod tests {
     }
 
     #[test]
+    fn gradle_reuses_outputs_unless_the_app_or_the_host_decides() {
+        let dir = temp_dir("gradle-cache");
+        let caches = caches(&dir, GIB);
+        let workspace = dir.join("workspace");
+        let turned_on = || {
+            caches
+                .observe(CacheScope::HOST, &workspace)
+                .gradle_build_cache
+        };
+        write(&workspace.join("pubspec.lock"), b"packages:\n");
+        assert!(!turned_on(), "no Gradle build");
+
+        let wrapper = workspace.join("app/android/gradle/wrapper/gradle-wrapper.properties");
+        write(&wrapper, b"distributionUrl=gradle-9.5.0-all.zip\n");
+        let properties = workspace.join("app/android/gradle.properties");
+        write(&properties, b"# org.gradle.caching=false\n");
+        assert!(turned_on());
+        for value in ["org.gradle.caching=false", "  org.gradle.caching = true"] {
+            write(&properties, format!("a=b\n{value}\n").as_bytes());
+            assert!(!turned_on(), "{value}");
+        }
+
+        // Also when only its settings file or its version catalog is found.
+        fs::remove_file(&wrapper).unwrap();
+        for file in ["settings.gradle.kts", "gradle/libs.versions.toml"] {
+            let file = workspace.join("app/android").join(file);
+            write(&file, b"");
+            assert!(!turned_on(), "{}", file.display());
+            fs::remove_file(&properties).unwrap();
+            assert!(turned_on(), "{}", file.display());
+            write(&properties, b"org.gradle.caching=false\n");
+            fs::remove_file(&file).unwrap();
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn one_damaged_gradle_output_removes_them_all() {
+        let dir = temp_dir("gradle-damaged");
+        let caches = caches(&dir, GIB);
+        let workspace = dir.join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        let outputs = caches
+            .scope_root(&CacheScope::HOST)
+            .join("gradle/caches/build-cache-1");
+        for name in ["0a", "0b", "build-cache-1.lock", "gc.properties"] {
+            write(&outputs.join(name), b"x");
+        }
+        let names = || {
+            let mut names: Vec<_> = fs::read_dir(&outputs)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+        caches.observe(CacheScope::HOST, &workspace);
+        assert_eq!(names().len(), 4);
+
+        fs::rename(outputs.join("0a"), outputs.join("0a.failed")).unwrap();
+        let observation = caches.observe(CacheScope::HOST, &workspace);
+        assert_eq!(names(), ["build-cache-1.lock", "gc.properties"]);
+        assert!(
+            observation
+                .lines
+                .iter()
+                .any(|line| line.contains("damaged"))
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_gradle_build_cache_joins_the_options_a_build_already_has() {
+        let env = |pairs: &[(&str, &str)], inherited: Option<&str>| {
+            let mut env: Vec<_> = pairs
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect();
+            add_gradle_build_cache(&mut env, inherited.map(String::from));
+            env.into_iter()
+                .collect::<BTreeMap<_, _>>()
+                .remove("GRADLE_OPTS")
+        };
+        let on = "-Dorg.gradle.caching=true";
+        assert_eq!(env(&[], None).as_deref(), Some(on));
+        assert_eq!(
+            env(&[], Some("-Xmx1g")).unwrap(),
+            format!("-Xmx1g {on}"),
+            "the runner's own"
+        );
+        assert_eq!(
+            env(&[("GRADLE_OPTS", "-Xmx2g")], Some("-Xmx1g")).unwrap(),
+            format!("-Xmx2g {on}")
+        );
+        let off = "-Dorg.gradle.caching=false";
+        assert_eq!(env(&[("GRADLE_OPTS", off)], None).unwrap(), off);
+        assert_eq!(env(&[], Some(off)), None, "still inherited");
+    }
+
+    #[test]
     fn lockfiles_in_build_outputs_are_ignored() {
         let dir = temp_dir("skip");
         write(&dir.join("app/pubspec.lock"), b"a");
@@ -1470,6 +1697,34 @@ sdks:
         assert!(!root.join("android-sdk").exists());
         assert!(!own.join("pub").exists());
         assert!(root.join("pub/hosted/pub.dev/args-2.5.0/lib.dart").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn source_goes_some_time_after_the_last_build_or_is_never_kept() {
+        let dir = temp_dir("source-age");
+        let mut caches = caches(&dir, GIB);
+        let clone = caches.source_dir("p1", "https://x/y.git").unwrap();
+        write(&clone.join("repo.git/pack"), b"source");
+        write(&dir.join("caches/pub/hosted/pub.dev/a-1/a.dart"), b"a");
+        let built = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let day = 24 * 60 * 60;
+        caches.maintain(built + 13 * day);
+        assert!(clone.exists());
+        caches.maintain(built + 15 * day);
+        assert!(!clone.exists());
+        // Only source goes by age.
+        assert!(dir.join("caches/pub/hosted/pub.dev/a-1").exists());
+
+        let clone = caches.source_dir("p1", "https://x/y.git").unwrap();
+        write(&clone.join("repo.git/pack"), b"source");
+        caches.source_days = 0;
+        assert_eq!(caches.source_dir("p1", "https://x/y.git"), None);
+        caches.maintain(built);
+        assert!(!clone.exists());
         fs::remove_dir_all(dir).unwrap();
     }
 

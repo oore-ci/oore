@@ -531,14 +531,13 @@ async fn token_with_role(d: &Daemon, session: &str, role: &str, abilities: Value
     body["token"].as_str().unwrap().to_string()
 }
 
-const OPERATE_TOOLS: [&str; 2] = ["pause_release", "halt_release"];
-const MANAGE_TOOLS: [&str; 7] = [
+const OPERATE_TOOLS: [&str; 3] = ["pause_release", "halt_release", "retry_release"];
+const MANAGE_TOOLS: [&str; 6] = [
     "resume_release",
     "update_rollout",
     "complete_release",
     "approve_release",
     "release_now",
-    "retry_release",
     "promote_build",
 ];
 
@@ -577,7 +576,7 @@ async fn release_tools_need_a_token_with_the_ability() {
     assert!(old.contains(&"run_build".to_string()), "{old:?}");
     assert!(!old.contains(&"pause_release".to_string()), "{old:?}");
 
-    // release_operate shows pause and halt only, marked destructive.
+    // release_operate shows pause, halt and retry only, marked destructive.
     let operator = token_with(&d, &d.dev, json!(["build", "release_operate"])).await;
     let listed = ask(&d, &operator, &body).await;
     let operate = tool_names(&listed);

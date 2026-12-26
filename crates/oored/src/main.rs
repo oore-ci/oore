@@ -477,6 +477,8 @@ fn render_launchd_plist(
     out.push_str("    <key>Umask</key>\n    <integer>63</integer>\n");
     out.push_str("    <key>RunAtLoad</key>\n    <true/>\n");
     out.push_str("    <key>KeepAlive</key>\n    <true/>\n");
+    // Without it launchd limits the CPU and disk speed of the daemon and its children.
+    out.push_str("    <key>ProcessType</key>\n    <string>Interactive</string>\n");
     out.push_str(&format!(
         "    <key>StandardOutPath</key>\n    <string>{}</string>\n",
         xml_escape(&log_path.display().to_string())

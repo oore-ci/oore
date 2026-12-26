@@ -649,12 +649,13 @@ rm -rf \"$tmp\" {to}/\"$entry\"/\"${{tmp##*/}}\"; done; done",
 }
 
 /// Gives the guest Gradle home the host's `gradle.properties`, as a host
-/// build gets, and turns Gradle's build cache on unless that file decides.
+/// build gets. Without one, only the line that earlier runners added for the
+/// build cache goes: in this file it would overrule the app's own setting.
 fn gradle_properties_script(shared: &str, local: &str) -> String {
     let source = shell_quote(&format!("{shared}/gradle.properties"));
     let target = shell_quote(&format!("{local}/gradle.properties"));
     format!(
-        "mkdir -p {local} && if [ -f {source} ]; then cp {source} {target}; fi && {{ grep -qs '^[[:space:]]*org\\.gradle\\.caching[[:space:]]*[=:]' {target} || echo 'org.gradle.caching=true' >> {target}; }}",
+        "mkdir -p {local} && if [ -f {source} ]; then cp {source} {target}; elif [ -f {target} ]; then {{ grep -vx 'org\\.gradle\\.caching=true' {target} || true; }} > {target}.tmp && mv {target}.tmp {target}; fi",
         local = shell_quote(local),
     )
 }
@@ -1788,7 +1789,6 @@ mod tests {
 
         let properties = gradle_properties_script("/s", "/l");
         assert!(properties.contains("cp '/s/gradle.properties' '/l/gradle.properties'"));
-        assert!(properties.contains("echo 'org.gradle.caching=true' >> '/l/gradle.properties'"));
     }
 
     /// Runs the copy scripts against temp directories where rsync sits at the
@@ -1835,7 +1835,7 @@ mod tests {
         ));
         assert_eq!(
             fs::read_to_string(root.join("gradle-local/gradle.properties")).unwrap(),
-            "systemProp.https.proxyHost=proxy\norg.gradle.caching=true\n"
+            "systemProp.https.proxyHost=proxy\n"
         );
         for (rel, body) in [
             ("gradle-local/caches/transforms-4/abc/result.jar", "t"),
@@ -1930,19 +1930,22 @@ mod tests {
             "A"
         );
 
-        // A project that turns the build cache off keeps it off.
+        // A warm image keeps the file an earlier runner wrote.
+        fs::remove_file(root.join("gradle-share/gradle.properties")).unwrap();
         root.write(
-            "gradle-share/gradle.properties",
-            "org.gradle.caching=false\n",
+            "gradle-local/gradle.properties",
+            "org.gradle.jvmargs=-Xmx2g\norg.gradle.caching=true\n",
         );
-        run_sh_ok(&gradle_properties_script(
-            &path("gradle-share"),
-            &path("gradle-local"),
-        ));
-        assert_eq!(
-            fs::read_to_string(root.join("gradle-local/gradle.properties")).unwrap(),
-            "org.gradle.caching=false\n"
-        );
+        for _ in 0..2 {
+            run_sh_ok(&gradle_properties_script(
+                &path("gradle-share"),
+                &path("gradle-local"),
+            ));
+            assert_eq!(
+                fs::read_to_string(root.join("gradle-local/gradle.properties")).unwrap(),
+                "org.gradle.jvmargs=-Xmx2g\n"
+            );
+        }
 
         // Android SDK: only packages the image lacked are saved, and restored later.
         root.write("sdk/platforms/android-36/package.xml", "image");
@@ -2307,6 +2310,50 @@ mod tests {
                 "rename oore-r1-build oore-flutter-warm-x"
             ]
         );
+    }
+
+    /// What `tart` does when a good build from the plain or the warm image ends.
+    async fn end_of_good_build(from_warm_image: bool) -> Vec<String> {
+        let dir = TempDir::new("oore-tart-end");
+        let log = shell_quote(dir.join("calls.log").to_str().unwrap());
+        let tart = dir.write_exec(
+            "tart",
+            &format!(
+                "#!/bin/sh\ncase \"$1 $*\" in exec*ditto-or-copy*) echo save;; exec*) echo exec;; *) echo \"$1\";; esac >> {log}\n"
+            ),
+        );
+        let mut vm = test_vm(tart, from_warm_image);
+        if !from_warm_image {
+            vm.derived_data_sync = Some(("/ditto-or-copy".to_string(), "/local".to_string()));
+        }
+        let config = crate::test_support::runner_config(&crate::test_support::unreachable_url());
+        let client = crate::runner_http_client().unwrap();
+        let rjob = crate::RunnerJob::new(&client, &config.daemon_url, &config, "b1", "");
+        let build_vm = crate::BuildVm {
+            vm,
+            warm: Some(crate::WarmImage {
+                lock_dir: dir.path().to_path_buf(),
+                name: "oore-flutter-warm-x".to_string(),
+                created: 1,
+            }),
+            _slot: try_acquire_slot(dir.path(), 1).unwrap().unwrap(),
+        };
+        let mut log_seq = crate::BuildLogCursor::default();
+        crate::shutdown_build_vm(build_vm, true, true, rjob, &mut log_seq).await;
+        assert_eq!(
+            read_warm_created(dir.path(), "oore-flutter-warm-x"),
+            Some(1)
+        );
+        fake_tart_calls(&dir)
+    }
+
+    #[tokio::test]
+    async fn a_build_from_the_plain_image_saves_its_caches_before_its_vm_is_kept() {
+        let kept = ["exec", "exec", "stop", "list", "rename"];
+        assert_eq!(end_of_good_build(true).await, kept);
+        let saved = end_of_good_build(false).await;
+        assert_eq!(saved[0], "save");
+        assert_eq!(saved[1..], kept);
     }
 
     #[tokio::test]

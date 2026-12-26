@@ -4511,6 +4511,8 @@ const RUNNER_DRAIN_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const RUNNER_CLAIM_BARRIER_RENEW_INTERVAL: Duration = Duration::from_secs(60);
 const RUNNER_CLAIM_BARRIER_PLANNED_OUTAGE_LIMIT: Duration = Duration::from_secs(4 * 60);
 const RUNNER_CLAIM_BARRIER_PAUSE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the backend keeps the lease after each renewal.
+const RUNNER_CLAIM_BARRIER_LEASE: Duration = Duration::from_secs(5 * 60);
 
 struct RunnerClaimBarrier {
     daemon_url: String,
@@ -4684,6 +4686,43 @@ impl RunnerClaimBarrier {
             return Err(error);
         }
         Ok(())
+    }
+
+    /// Renews the lease in the database of the stopped backend and starts the
+    /// outage window again, because copying a large database can outlast both.
+    /// Does nothing when no outage is planned.
+    async fn extend_planned_daemon_outage(&self, database: &Path) -> anyhow::Result<()> {
+        use sqlx::{ConnectOptions, Connection};
+
+        if !self.planned_daemon_outage_active() {
+            return Ok(());
+        }
+        let mut connection = SqliteConnectOptions::new()
+            .filename(database)
+            .busy_timeout(Duration::from_secs(5))
+            .connect()
+            .await
+            .context("failed to open the stopped backend's database")?;
+        let expires_at = now_epoch_secs() + RUNNER_CLAIM_BARRIER_LEASE.as_secs() as i64;
+        let renewed = sqlx::query(
+            "UPDATE runner_service_transition_lease SET expires_at = ?1 \
+             WHERE id = 1 AND token = ?2",
+        )
+        .bind(expires_at)
+        .bind(&self.token)
+        .execute(&mut connection)
+        .await
+        .context("failed to extend the runner claim barrier")?;
+        connection.close().await?;
+        anyhow::ensure!(
+            renewed.rows_affected() == 1,
+            "the runner claim barrier was lost while the backend was stopped"
+        );
+        self.renewal_pause
+            .send(Some(
+                Instant::now() + RUNNER_CLAIM_BARRIER_PLANNED_OUTAGE_LIMIT,
+            ))
+            .map_err(|_| anyhow::anyhow!("runner claim barrier renewal stopped"))
     }
 
     async fn end_planned_daemon_outage(&self) -> anyhow::Result<()> {
@@ -5736,7 +5775,13 @@ const BACKUP_FORMAT_V2: &str = "oore-backup-v2";
 const BACKUP_MANAGED_RUNNER_MAX_BYTES: usize = 64 * 1024;
 const BACKUP_RESTORE_JOURNAL_MAX_BYTES: u64 = 64 * 1024;
 const BACKUP_RESTORE_JOURNAL_SCHEMA_VERSION: u32 = 1;
-const UPDATE_BACKUP_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// How long an update may spend on a backup or a restore of a database of
+/// this size. It only has to stop a process that hangs, so it leaves room for
+/// a slow disk: every 10 MB add a second to the 90 that a small one gets.
+fn update_backup_time_limit(database_bytes: u64) -> Duration {
+    Duration::from_secs(90 + database_bytes / 10_000_000)
+}
 
 struct ManagedCompleteBackupContext {
     install_root: PathBuf,
@@ -6211,7 +6256,10 @@ fn unpack_backup(input: &Path, destination: &Path) -> anyhow::Result<BackupManif
         if found.insert(name.clone(), ()).is_some() {
             anyhow::bail!("backup contains duplicate path: {name}");
         }
-        if !entry.header().entry_type().is_file() {
+        // Backups of a database over 1 GiB made on Linux up to 0.1.54 hold it as
+        // a sparse file.
+        let entry_type = entry.header().entry_type();
+        if !(entry_type.is_file() || name == BACKUP_DATABASE_FILE && entry_type.is_gnu_sparse()) {
             anyhow::bail!("backup entry {name} must be a regular file");
         }
         if name == BACKUP_MANAGED_RUNNER_FILE
@@ -6380,15 +6428,61 @@ fn create_backup_archive_in_stage(
     )
     .context("failed to write backup manifest")?;
 
-    // An earlier attempt that failed or was stopped leaves this file behind.
-    let temp_output = backup_temporary_output(output)?;
-    sys_util::remove_file_if_present(&temp_output, "stale backup file")?;
-    let file = create_private_file(&temp_output)
-        .with_context(|| format!("failed to create backup {}", temp_output.display()))?;
-    let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::default());
-    let mut archive = tar::Builder::new(encoder);
     archive_files.push(BACKUP_MANIFEST_FILE);
-    for name in archive_files {
+    let temp_output = backup_temporary_output(output)?;
+    write_backup_archive(stage, &archive_files, &temp_output)?;
+    fs::rename(&temp_output, output)
+        .with_context(|| format!("failed to publish backup {}", output.display()))?;
+    sync_directory(parent)?;
+    Ok(())
+}
+
+/// Packs the staged files into `temp_output` and leaves nothing there when it
+/// fails. The fastest level takes a sixth of the time of the default one and
+/// makes a file about a tenth larger, so a disk without room for that gets
+/// the default level.
+fn write_backup_archive(stage: &Path, names: &[&str], temp_output: &Path) -> anyhow::Result<()> {
+    let fast = write_backup_archive_at(stage, names, temp_output, flate2::Compression::fast());
+    let result = match fast {
+        Err(error) if is_out_of_space(&error) => {
+            write_backup_archive_at(stage, names, temp_output, flate2::Compression::default())
+        }
+        result => result,
+    };
+    if result.is_err() {
+        let _ = fs::remove_file(temp_output);
+    }
+    result
+}
+
+fn is_out_of_space(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+        .any(|cause| {
+            matches!(
+                cause.kind(),
+                std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
+            )
+        })
+}
+
+fn write_backup_archive_at(
+    stage: &Path,
+    names: &[&str],
+    temp_output: &Path,
+    level: flate2::Compression,
+) -> anyhow::Result<()> {
+    // An earlier attempt that failed or was stopped leaves this file behind.
+    sys_util::remove_file_if_present(temp_output, "stale backup file")?;
+    let file = create_private_file(temp_output)
+        .with_context(|| format!("failed to create backup {}", temp_output.display()))?;
+    let encoder = flate2::write::GzEncoder::new(file, level);
+    let mut archive = tar::Builder::new(encoder);
+    // SQLite never writes the page at 1 GiB, so a larger database has a hole.
+    // Recorded as a sparse file it is one that restore refuses.
+    archive.sparse(false);
+    for name in names {
         archive
             .append_path_with_name(stage.join(name), name)
             .with_context(|| format!("failed to add {name} to backup"))?;
@@ -6402,14 +6496,10 @@ fn create_backup_archive_in_stage(
     let archive_file = encoder
         .finish()
         .context("failed to finalize backup compression")?;
-    set_private_permissions(&temp_output)?;
+    set_private_permissions(temp_output)?;
     archive_file
         .sync_all()
-        .context("failed to sync the completed backup archive")?;
-    fs::rename(&temp_output, output)
-        .with_context(|| format!("failed to publish backup {}", output.display()))?;
-    sync_directory(parent)?;
-    Ok(())
+        .context("failed to sync the completed backup archive")
 }
 
 fn create_backup_archive(database: &Path, key: &Path, output: &Path) -> anyhow::Result<()> {
@@ -6449,6 +6539,7 @@ fn backup_temporary_output(output: &Path) -> anyhow::Result<PathBuf> {
 async fn run_bounded_backup_subcommand(
     args: &[&OsStr],
     label: &str,
+    limit: Duration,
     cleanup_on_fail: &[&Path],
 ) -> anyhow::Result<()> {
     let executable = std::env::current_exe().context("failed to identify the current Oore CLI")?;
@@ -6461,7 +6552,7 @@ async fn run_bounded_backup_subcommand(
         .spawn()
         .with_context(|| format!("failed to start the bounded {label}"))?;
 
-    let status = match tokio::time::timeout(UPDATE_BACKUP_TIMEOUT, child.wait()).await {
+    let status = match tokio::time::timeout(limit, child.wait()).await {
         Ok(status) => status.with_context(|| format!("failed to wait for the {label}"))?,
         Err(_) => {
             let kill_result = child.kill().await;
@@ -6472,7 +6563,7 @@ async fn run_bounded_backup_subcommand(
                 .with_context(|| format!("the {label} timed out and could not be stopped"))?;
             anyhow::bail!(
                 "the {label} exceeded its {}-second safety limit",
-                UPDATE_BACKUP_TIMEOUT.as_secs()
+                limit.as_secs()
             );
         }
     };
@@ -6490,6 +6581,13 @@ async fn create_bounded_update_backup(
     key: &Path,
     output: &Path,
 ) -> anyhow::Result<()> {
+    let limit = update_backup_time_limit(
+        [database, &sqlite_sidecar_path(database, "-wal")]
+            .iter()
+            .filter_map(|path| fs::metadata(path).ok())
+            .map(|metadata| metadata.len())
+            .sum(),
+    );
     let database = database
         .to_str()
         .context("managed state database path is not valid UTF-8")?;
@@ -6527,6 +6625,7 @@ async fn create_bounded_update_backup(
             stage.path().as_os_str(),
         ],
         "pre-update backup",
+        limit,
         &[&temporary_output, output],
     )
     .await?;
@@ -6556,6 +6655,15 @@ fn restore_stage(database: &Path, prefix: &str) -> anyhow::Result<tempfile::Temp
     Ok(stage)
 }
 
+/// The unpacked size of the database in a backup, which is always its first
+/// entry.
+fn archived_database_bytes(input: &Path) -> Option<u64> {
+    let decoder = flate2::read::GzDecoder::new(fs::File::open(input).ok()?);
+    let mut archive = tar::Archive::new(decoder);
+    let entry = archive.entries().ok()?.next()?.ok()?;
+    Some(entry.size())
+}
+
 async fn restore_bounded_update_backup(
     input: &Path,
     database: &Path,
@@ -6582,6 +6690,7 @@ async fn restore_bounded_update_backup(
             OsStr::new("--prepare-only"),
         ],
         "backup restore",
+        update_backup_time_limit(archived_database_bytes(input).unwrap_or(0)),
         &[],
     )
     .await?;
@@ -7222,6 +7331,13 @@ fn backup_restore(args: BackupRestoreArgs) -> anyhow::Result<()> {
         );
     }
 
+    admin_api::confirm(
+        args.yes,
+        &format!(
+            "Replace the Oore state in {} with this backup?",
+            database.display()
+        ),
+    )?;
     let outcome = restore_verified_backup(&args.input, &database, &key)?;
     println!("Restored backup: {}", args.input.display());
     print_managed_runner_recovery(&outcome);
@@ -7649,7 +7765,7 @@ fn render_runner_launch_daemon(
     <string>{}</string>
     <key>StandardErrorPath</key>
     <string>{}</string>
-</dict>
+{}</dict>
 </plist>
 "#,
         sys_util::xml_escape(&home.display().to_string()),
@@ -7659,6 +7775,7 @@ fn render_runner_launch_daemon(
         sys_util::xml_escape(&working_dir.display().to_string()),
         sys_util::xml_escape(&log_path.display().to_string()),
         sys_util::xml_escape(&log_path.display().to_string()),
+        managed_services::PROCESS_TYPE_ENTRY,
     )
 }
 
@@ -7962,6 +8079,20 @@ fn ensure_system_runner_service_active(
         "managed runner did not become active after launchd started it",
         || launchd_service_output(service),
     )
+}
+
+/// launchd reads a definition when it loads the job, and an update restarts the
+/// runner without loading it again.
+fn runner_keeps_launchd_limits(plist: &Path, service: &str) -> bool {
+    fs::read_to_string(plist).is_ok_and(|definition| {
+        launchd_service_output(service).is_ok_and(|output| {
+            output.status.success()
+                && managed_services::keeps_launchd_limits(
+                    &definition,
+                    &String::from_utf8_lossy(&output.stdout),
+                )
+        })
+    })
 }
 
 fn restore_legacy_runner_service(plist: &Path, domain: &str, service: &str) -> anyhow::Result<()> {
@@ -9415,11 +9546,15 @@ impl UpdateServiceControl for LiveUpdateServiceControl<'_> {
     ) -> anyhow::Result<()> {
         let (plist, system) = managed_service_plist(label)?;
         if system {
-            ensure_system_runner_service_active(
-                &plist,
-                &format!("system/{RUNNER_SERVICE_LABEL}"),
-                previous_pid,
-            )?;
+            let service = format!("system/{RUNNER_SERVICE_LABEL}");
+            ensure_system_runner_service_active(&plist, &service, previous_pid)?;
+            if activation == ReleaseActivation::Installed
+                && runner_keeps_launchd_limits(&plist, &service)
+            {
+                println!(
+                    "Note: builds keep the macOS limits for background services until this Mac restarts. After that they run at full speed."
+                );
+            }
         } else {
             let config = runner_config_from_program_arguments(&plist_program_arguments(&plist)?)
                 .context("legacy runner service does not specify --config")?
@@ -9748,6 +9883,14 @@ async fn install_release_with_rollback<C: UpdateServiceControl>(
                     }
                     restore_bounded_update_backup(&state.backup, &state.database, &state.key)
                         .await?;
+                    // The restored database holds the lease as it was before
+                    // the backup, which may have run out by now.
+                    if let Some(barrier) = claim_barrier
+                        && let Err(error) =
+                            barrier.extend_planned_daemon_outage(&state.database).await
+                    {
+                        eprintln!("Warning: {error:#}");
+                    }
                 }
             }
             if let Some(transaction) = transaction.as_deref_mut()
@@ -10470,7 +10613,9 @@ async fn run_deferred_update(
     };
 
     let backup_path = pre_update_backup_path(install_root, &current);
-    if let Err(error) = create_bounded_update_backup(database, key, &backup_path).await {
+    let backup = create_bounded_update_backup(database, key, &backup_path).await;
+    let extended = barrier.extend_planned_daemon_outage(database).await;
+    if let Err(error) = backup.and(extended) {
         let recovery = async {
             held.restore()?;
             recover_daemon_and_release_barrier(
@@ -10992,6 +11137,11 @@ async fn handle_update(args: UpdateArgs) -> anyhow::Result<()> {
     // From here until the update finishes or rolls back, an interrupted
     // process would leave services stopped or files half replaced.
     let interrupt_shield = InterruptShield::engage()?;
+    // All work is drained and the services restart below, which is when launchd
+    // reads the new definitions. The update does not depend on it.
+    if let Err(error) = managed_services::lift_launchd_limits(&install_root) {
+        eprintln!("Warning: could not lift the launchd speed limits: {error:#}");
+    }
     if daemon_service_is_installed {
         barrier.begin_planned_daemon_outage().await?;
         if let Err(error) = stop_launchd_service(DAEMON_SERVICE_LABEL) {
@@ -11010,7 +11160,9 @@ async fn handle_update(args: UpdateArgs) -> anyhow::Result<()> {
         }
     }
     let backup_path = pre_update_backup_path(&install_root, &current);
-    if let Err(error) = create_bounded_update_backup(&database, &key, &backup_path).await {
+    let backup = create_bounded_update_backup(&database, &key, &backup_path).await;
+    let extended = barrier.extend_planned_daemon_outage(&database).await;
+    if let Err(error) = backup.and(extended) {
         if !daemon_service_is_installed {
             return Err(release_barrier_on_err(&barrier, error).await);
         }
@@ -12077,6 +12229,253 @@ mod tests {
         assert!(installed_version_matches_binary("0.1.48-alpha.3", "0.1.48"));
         assert!(installed_version_matches_binary("0.1.48", "0.1.48"));
         assert!(!installed_version_matches_binary("0.1.49", "0.1.48"));
+    }
+
+    /// A state directory with a database of a few thousand rows and a key.
+    async fn backup_fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        use sqlx::{ConnectOptions, Connection};
+
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("oore.db");
+        let key = dir.path().join("encryption.key");
+        fs::write(&key, [7u8; 32]).unwrap();
+        let mut connection = SqliteConnectOptions::new()
+            .filename(&database)
+            .create_if_missing(true)
+            .connect()
+            .await
+            .unwrap();
+        for statement in [
+            "CREATE TABLE lines (id INTEGER PRIMARY KEY, content TEXT)",
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5000) \
+             INSERT INTO lines SELECT i, 'line ' || i || ' ' || hex(randomblob(i % 40)) FROM n",
+            "CREATE TABLE runner_service_transition_lease \
+             (id INTEGER PRIMARY KEY CHECK (id = 1), token TEXT NOT NULL, expires_at INTEGER NOT NULL)",
+            "INSERT INTO runner_service_transition_lease VALUES (1, 'ours', 5)",
+        ] {
+            sqlx::query(statement)
+                .execute(&mut connection)
+                .await
+                .unwrap();
+        }
+        connection.close().await.unwrap();
+        (dir, database, key)
+    }
+
+    async fn query<T>(database: &Path, sql: &'static str) -> Vec<T>
+    where
+        T: Send + Unpin + for<'r> sqlx::Decode<'r, sqlx::Sqlite> + sqlx::Type<sqlx::Sqlite>,
+    {
+        use sqlx::{ConnectOptions, Connection};
+
+        let mut connection = SqliteConnectOptions::new()
+            .filename(database)
+            .connect()
+            .await
+            .unwrap();
+        let rows = sqlx::query_scalar(sql)
+            .fetch_all(&mut connection)
+            .await
+            .unwrap();
+        connection.close().await.unwrap();
+        rows
+    }
+
+    async fn in_background<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+        tokio::task::spawn_blocking(work).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_backup_unpacks_to_the_same_rows_and_a_damaged_one_is_refused() {
+        const ROWS: &str = "SELECT id || content FROM lines ORDER BY id";
+        let (dir, database, key) = backup_fixture().await;
+        let backup = dir.path().join("b.tar.gz");
+        let unpacked = dir.path().join("unpacked");
+        fs::create_dir(&unpacked).unwrap();
+        {
+            let (database, key, backup, unpacked) = (
+                database.clone(),
+                key.clone(),
+                backup.clone(),
+                unpacked.clone(),
+            );
+            in_background(move || {
+                create_backup_archive(&database, &key, &backup).unwrap();
+                unpack_backup(&backup, &unpacked).unwrap();
+            })
+            .await;
+        }
+        let rows = query::<String>(&database, ROWS).await;
+        assert_eq!(rows.len(), 5000);
+        assert_eq!(query::<String>(&unpacked.join("oore.db"), ROWS).await, rows);
+        assert_eq!(
+            fs::read(unpacked.join("encryption.key")).unwrap(),
+            [7u8; 32]
+        );
+
+        let whole = fs::read(&backup).unwrap();
+        let mut flipped = whole.clone();
+        flipped[whole.len() / 2] ^= 0x10;
+        for damaged in [&whole[..whole.len() / 2], &flipped[..]] {
+            fs::write(&backup, damaged).unwrap();
+            let backup = backup.clone();
+            in_background(move || {
+                let stage = tempfile::tempdir().unwrap();
+                assert!(unpack_backup(&backup, stage.path()).is_err());
+            })
+            .await;
+        }
+    }
+
+    #[test]
+    fn a_backup_that_cannot_be_packed_leaves_no_partial_file() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("oore.db"), vec![1u8; 200_000]).unwrap();
+        let output = dir.path().join(".b.tar.gz.tmp");
+        assert!(write_backup_archive(dir.path(), &["oore.db", "missing"], &output).is_err());
+        assert!(!output.exists());
+    }
+
+    #[tokio::test]
+    async fn a_database_with_a_hole_is_stored_whole_and_older_sparse_backups_restore() {
+        let (dir, database, key) = backup_fixture().await;
+        in_background(move || {
+            let backup = dir.path().join("b.tar.gz");
+            let stage = dir.path().join("stage");
+            fs::create_dir(&stage).unwrap();
+            create_backup_archive(&database, &key, &backup).unwrap();
+            let mut manifest = unpack_backup(&backup, &stage).unwrap();
+
+            // The space after the last page stands in for the page at 1 GiB.
+            let staged = stage.join(BACKUP_DATABASE_FILE);
+            let length = fs::metadata(&staged).unwrap().len() + 4 * 1024 * 1024;
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&staged)
+                .unwrap()
+                .set_len(length)
+                .unwrap();
+            manifest.files.insert(
+                BACKUP_DATABASE_FILE.to_string(),
+                sha256_file(&staged).unwrap(),
+            );
+            fs::write(
+                stage.join(BACKUP_MANIFEST_FILE),
+                serde_json::to_vec(&manifest).unwrap(),
+            )
+            .unwrap();
+            let names = [BACKUP_DATABASE_FILE, BACKUP_KEY_FILE, BACKUP_MANIFEST_FILE];
+            let entry_type = |path: &Path| {
+                let file = flate2::read::GzDecoder::new(fs::File::open(path).unwrap());
+                let mut archive = tar::Archive::new(file);
+                let entry = archive.entries().unwrap().next().unwrap().unwrap();
+                entry.header().entry_type()
+            };
+
+            let whole = dir.path().join("whole.tar.gz");
+            write_backup_archive(&stage, &names, &whole).unwrap();
+            assert!(entry_type(&whole).is_file());
+
+            let older = dir.path().join("older.tar.gz");
+            let encoder = flate2::write::GzEncoder::new(
+                fs::File::create(&older).unwrap(),
+                flate2::Compression::default(),
+            );
+            let mut archive = tar::Builder::new(encoder);
+            for name in names {
+                archive
+                    .append_path_with_name(stage.join(name), name)
+                    .unwrap();
+            }
+            archive.into_inner().unwrap().finish().unwrap();
+            #[cfg(target_os = "linux")]
+            assert!(entry_type(&older).is_gnu_sparse());
+
+            for path in [&whole, &older] {
+                assert_eq!(archived_database_bytes(path), Some(length));
+                let unpacked = tempfile::tempdir().unwrap();
+                unpack_backup(path, unpacked.path()).unwrap();
+                assert_eq!(
+                    sha256_file(&unpacked.path().join(BACKUP_DATABASE_FILE)).unwrap(),
+                    sha256_file(&staged).unwrap()
+                );
+            }
+        })
+        .await;
+    }
+
+    #[test]
+    fn only_a_full_disk_counts_as_out_of_space() {
+        let error = |kind| anyhow::Error::from(std::io::Error::from(kind)).context("packing");
+        assert!(is_out_of_space(&error(std::io::ErrorKind::StorageFull)));
+        assert!(is_out_of_space(&error(std::io::ErrorKind::QuotaExceeded)));
+        assert!(!is_out_of_space(&error(std::io::ErrorKind::NotFound)));
+        assert!(!is_out_of_space(&anyhow::anyhow!("no space")));
+    }
+
+    #[tokio::test]
+    async fn the_backup_time_limit_grows_with_the_database() {
+        assert_eq!(update_backup_time_limit(0), Duration::from_secs(90));
+        assert_eq!(
+            update_backup_time_limit(3_700_000_000),
+            Duration::from_secs(460)
+        );
+
+        // A restore knows the size only from the archive.
+        let (dir, database, key) = backup_fixture().await;
+        let backup = dir.path().join("b.tar.gz");
+        let archive = backup.clone();
+        in_background(move || create_backup_archive(&database, &key, &archive).unwrap()).await;
+        let bytes = archived_database_bytes(&backup).unwrap();
+        assert!(bytes > 100_000, "{bytes}");
+        fs::write(&backup, "no archive").unwrap();
+        assert_eq!(archived_database_bytes(&backup), None);
+    }
+
+    fn barrier_with(token: &str, outage_deadline: Option<Instant>) -> RunnerClaimBarrier {
+        let (_, renewal_failure) = tokio::sync::watch::channel(None);
+        let (renewal_pause, _) = tokio::sync::watch::channel(outage_deadline);
+        let mut pause = renewal_pause.subscribe();
+        let (_, renewal_paused) = tokio::sync::watch::channel(outage_deadline.is_some());
+        RunnerClaimBarrier {
+            daemon_url: "http://127.0.0.1:1".to_string(),
+            state_file: None,
+            token: token.to_string(),
+            renewal: tokio::spawn(async move { while pause.changed().await.is_ok() {} }),
+            renewal_failure,
+            renewal_pause,
+            renewal_paused,
+            released: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_long_backup_does_not_cost_the_update_its_runner_claim_barrier() {
+        const LEASE: &str = "SELECT expires_at FROM runner_service_transition_lease";
+        let (_dir, database, _key) = backup_fixture().await;
+        let past = Instant::now();
+        tokio::time::sleep(Duration::from_millis(2)).await;
+
+        // No outage: the backend renews the lease itself.
+        let running = barrier_with("ours", None);
+        running
+            .extend_planned_daemon_outage(&database)
+            .await
+            .unwrap();
+        assert_eq!(query::<i64>(&database, LEASE).await, [5]);
+
+        // Another update's lease stays as it is, and so does the deadline.
+        let other = barrier_with("theirs", Some(past));
+        assert!(other.extend_planned_daemon_outage(&database).await.is_err());
+        assert_eq!(query::<i64>(&database, LEASE).await, [5]);
+        assert!(other.ensure_healthy().await.is_err());
+
+        let ours = barrier_with("ours", Some(past));
+        assert!(ours.ensure_healthy().await.is_err());
+        ours.extend_planned_daemon_outage(&database).await.unwrap();
+        ours.ensure_healthy().await.unwrap();
+        assert!(ours.planned_daemon_outage_active());
+        assert!(query::<i64>(&database, LEASE).await[0] > now_epoch_secs() + 240);
     }
 
     #[derive(Default)]
