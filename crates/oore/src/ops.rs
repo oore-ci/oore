@@ -107,7 +107,7 @@ where
     settle(&args.op, &out)
 }
 
-fn context(api: &Api) -> Cx<'_> {
+pub(crate) fn context(api: &Api) -> Cx<'_> {
     Cx {
         api,
         longest_wait: None,

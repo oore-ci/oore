@@ -16,15 +16,15 @@ const METHODS: [&str; 7] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OP
 #[command(after_help = "Examples:
   oore api GET '/v1/builds?limit=5'
   oore api list_builds -q limit=5 -q status=failed
-  oore api get_build -p build_id=b_123
+  oore api get_build -p build_id=Kite#12
   oore api POST /v1/builds/b_123/cancel
   oore api update_release_notes -p project_id=p1 -p version_name=1.2.0 -f text='Fixes'
   oore api list_projects --paginate
   oore api create_project --describe
   oore api --list --tag Builds")]
 pub(crate) struct ApiArgs {
-    /// An HTTP method followed by a path, or an operation ID such as
-    /// list_builds.
+    /// An operation ID such as list_builds, or an HTTP method followed by a
+    /// path. A path alone is a GET.
     #[arg(value_name = "METHOD|OPERATION")]
     target: Option<String>,
 
@@ -32,7 +32,8 @@ pub(crate) struct ApiArgs {
     #[arg(value_name = "PATH")]
     path: Option<String>,
 
-    /// A path parameter, as key=value, for an operation ID's path.
+    /// A path parameter, as key=value, for an operation ID's path. Apps,
+    /// pipelines and builds go by name or number too, such as build_id=Kite#12.
     #[arg(short = 'p', long = "path-param", value_name = "KEY=VALUE")]
     path_params: Vec<String>,
 
@@ -444,7 +445,28 @@ async fn call(
     Err(CliError::from_api(status, &format!("{method} {path}"), &text).into())
 }
 
-pub(crate) async fn handle_api(args: ApiArgs) -> anyhow::Result<()> {
+/// Puts IDs in place of the names of apps, pipelines and builds. Only for an
+/// operation ID: a method and path go out as they were written.
+async fn resolve_names(api: &Api, args: &mut ApiArgs) -> anyhow::Result<()> {
+    let cx = crate::ops::context(api);
+    let ApiArgs {
+        path_params,
+        query,
+        fields,
+        ..
+    } = args;
+    for pair in path_params.iter_mut().chain(query).chain(fields) {
+        if let Some((field, value)) = pair.split_once('=') {
+            let id = oore_ops::names::id_for(&cx, field, value)
+                .await
+                .map_err(crate::ops::into_cli)?;
+            *pair = format!("{field}={id}");
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn handle_api(mut args: ApiArgs) -> anyhow::Result<()> {
     if args.list {
         return list_operations(&args);
     }
@@ -452,6 +474,19 @@ pub(crate) async fn handle_api(args: ApiArgs) -> anyhow::Result<()> {
         return describe(target.trim(), args.json);
     }
     crate::approval_wait::wait_for_approval(args.wait);
+    if args.path.is_none() {
+        // A path alone is read.
+        args.path = args.target.take_if(|target| target.starts_with('/'));
+        if args.path.is_some() {
+            args.target = Some("GET".into());
+        }
+    }
+    // Says what is missing before anything goes out.
+    target(&args)?;
+    let api = Api::connect(&args.connection)?;
+    if args.path.is_none() {
+        resolve_names(&api, &mut args).await?;
+    }
     let (method, path) = target(&args)?;
     let mut query = Vec::new();
     for raw in &args.query {
@@ -467,7 +502,6 @@ pub(crate) async fn handle_api(args: ApiArgs) -> anyhow::Result<()> {
         }
         body = None;
     }
-    let api = Api::connect(&args.connection)?;
 
     if args.paginate {
         let page_size = query

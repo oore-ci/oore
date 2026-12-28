@@ -2,7 +2,7 @@
 
 Save an API key or password in Oore and read it by name in the pipeline file.
 
-1. Save it, from standard input so it stays out of the shell's history: `oore secret set SENTRY_DSN --app Kite < dsn.txt`. Without `--app` every app gets it. With `--pipeline Kite/Android` one pipeline does. In the web app: the app's **Settings > Signing and secrets**, or **Settings > Secrets and credentials** for all apps.
+1. Save it, from standard input so it stays out of the shell's history: `oore secret set SENTRY_DSN --app Kite < dsn.txt`. Without `--app` every app gets it. With `--pipeline Kite/Android` one pipeline does. In the web app: the app's **Settings > Signing and secrets**, or **Settings > Signing and secrets** for all apps.
 2. Read it in the pipeline file:
 
    ```yaml

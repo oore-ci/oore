@@ -7,6 +7,14 @@ This app builds on [Oore](https://oore.build), a self-hosted CI for Flutter apps
 - Read the token from the `OORE_TOKEN` environment variable and the instance from `OORE_URL`. Never print the token, write it to a file, or put it in a commit, log or message.
 - If no token is set, ask the person for one. They create it with `oore token create --name <name>` or in Settings > API tokens.
 
+### Find your way
+
+- Find the command, API call or guide for something: `oore find "<what you want>"`.
+- See what an app still needs, and how: `oore next --app <app>`.
+- Read a short guide: `oore docs <topic>`. `oore docs` lists them.
+- See everything a command takes: `oore <command> --help`, or `oore api <operation> --describe`.
+- Name apps, pipelines and builds as people do: `--app Kite`, `--pipeline Release`, `latest`, `42`.
+
 ### Change the pipeline file
 
 1. Check the file: `oore pipeline validate`. It needs no sign-in.

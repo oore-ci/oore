@@ -1,12 +1,16 @@
-//! `find_data` and `read_data`: everything an agent may read that has no
-//! tool of its own.
+//! The tools that are not operations of `oore-ops`: `find` and `read_guide`
+//! say what there is, `read_data` and `change_data` reach what has no tool of
+//! its own.
 //!
-//! Both work from the API contract and the labels in [`super::exposure`], so
-//! a new `GET` operation becomes readable by labelling it. `read_data` sends
-//! `GET` requests only, and only to operations labelled readable.
+//! All work from the API contract and the labels in [`super::exposure`], so
+//! an operation becomes reachable by labelling it. `oore find`, `oore docs`
+//! and `oore api` are the commands that do the same.
 
 use std::sync::{Arc, LazyLock};
 
+use axum::http::Method;
+use oore_ops::contract::{self, Operation};
+use oore_ops::names;
 use rmcp::model::{Tool, ToolAnnotations};
 use serde_json::{Map, Value, json};
 
@@ -14,64 +18,101 @@ use super::answer::ToolError;
 use super::arguments;
 use super::client::ApiClient;
 use super::exposure::{self, Exposure};
+use super::find::{self, Allowed};
+use super::ops::context;
 
 /// How much of an answer one call returns, in bytes of JSON. About 10,000
 /// tokens.
 const MAX_ANSWER: usize = 40_000;
 
-/// The two tools that are not operations of `oore-ops`: they work from this
-/// daemon's own contract. `oore api` is the command that does the same.
-pub static TOOLS: LazyLock<[Tool; 2]> = LazyLock::new(|| {
-    let find = json!({
-        "type": "object",
-        "properties": {
-            "question": {"type": "string", "description": "What you want to know, in a few words, such as \"build success rate\"."},
-            "limit": {"type": "integer", "minimum": 1, "maximum": 20, "default": 5},
-        },
-        "required": ["question"],
-        "additionalProperties": false,
-    });
-    let found = json!({
-        "type": "object",
-        "properties": {
-            "found": {"type": "array", "items": {"type": "object"}, "description": "Operations: operation, what, parameters, required, returns. Those with use_tool have their own tool."},
-            "also_readable": {"type": "array", "items": {"type": "string"}, "description": "Every other readable operation, by name."},
-            "next": {"type": "string"},
-        },
-        "required": ["found", "also_readable"],
-    });
-    let read = json!({
-        "type": "object",
-        "properties": {
-            "operation": {"type": "string", "description": "The operation, from find_data."},
-            "parameters": {"type": "object", "additionalProperties": true, "description": "Its parameters by name, as find_data lists them. Apps, pipelines and builds go by ID."},
-            "path": {"type": "string", "description": "Only this part of the answer, such as build.config_snapshot or entries.0."},
-        },
-        "required": ["operation"],
-        "additionalProperties": false,
-    });
+pub const CHANGE_NEEDS: &str = "a token with the manage or release_manage ability";
+
+const CHANGE: &str = "change_data";
+
+/// Whether the tool changes something, so only some callers see it.
+pub fn is_change(tool: &Tool) -> bool {
+    tool.name == CHANGE
+}
+
+pub static TOOLS: LazyLock<[Tool; 4]> = LazyLock::new(|| {
+    let input = |properties: Value, required: Value| {
+        object(json!({
+            "type": "object",
+            "properties": properties,
+            "required": required,
+            "additionalProperties": false,
+        }))
+    };
+    let parameters = json!({"type": "object", "additionalProperties": true, "description": "Its path and query parameters by name."});
     let tool = |name, title, about, input| {
-        Tool::new(name, about, object(input))
+        Tool::new(name, about, input)
             .with_title(title)
             .with_annotations(ToolAnnotations::new().read_only(true).open_world(false))
     };
     [
         tool(
-            "find_data",
-            "Find other data",
-            "Finds what else can be read when no other tool fits: insights and trends, app sizes, \
-             test results, members, runners, feedback, store vitals, settings, the audit log and \
-             more. Returns operations with their parameters, to read with read_data.",
-            find,
+            "find",
+            "Find what Oore can do",
+            "Finds what does a job, in plain words: tools, everything else that can be read or \
+             changed, and short guides such as how to sign an app or connect a store. Call it \
+             before saying that Oore cannot do something. An exact name gives every field.",
+            input(
+                json!({
+                    "question": {"type": "string", "description": "What you want to do or know, such as \"build success rate\" or \"add an app\"."},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 20, "default": 5},
+                }),
+                json!(["question"]),
+            ),
         )
-        .with_raw_output_schema(object(found)),
+        .with_raw_output_schema(object(json!({
+            "type": "object",
+            "properties": {
+                "found": {"type": "array", "items": {"type": "object"}},
+                "next": {"type": "string"},
+            },
+            "required": ["found"],
+        }))),
+        tool(
+            "read_guide",
+            "Read a guide",
+            "Reads one short guide that find returned.",
+            input(json!({"topic": {"type": "string"}}), json!(["topic"])),
+        ),
         // What it answers depends on the operation, so no schema fits.
         tool(
             "read_data",
             "Read other data",
-            "Reads one operation that find_data returned. Changes nothing. Use a tool of its own \
-             where there is one: its answer is smaller.",
-            read,
+            "Reads one operation that find returned. Changes nothing.",
+            input(
+                json!({
+                    "operation": {"type": "string"},
+                    "parameters": parameters,
+                    "path": {"type": "string", "description": "Only this part of the answer, such as build.config_snapshot or entries.0."},
+                }),
+                json!(["operation"]),
+            ),
+        ),
+        tool(
+            CHANGE,
+            "Change something else",
+            "Runs one operation that find returned for change_data: add an app or pipeline, \
+             connect a store with a saved key, freeze releases and more. Do it only when the \
+             person asked for that change.",
+            input(
+                json!({
+                    "operation": {"type": "string"},
+                    "parameters": parameters,
+                    "body": {"type": "object", "additionalProperties": true, "description": "The fields to send. find with the operation's name lists them."},
+                    "dry_run": {"type": "boolean", "description": "Only check the arguments and show the request."},
+                }),
+                json!(["operation"]),
+            ),
+        )
+        .with_annotations(
+            ToolAnnotations::new()
+                .read_only(false)
+                .destructive(true)
+                .open_world(false),
         ),
     ]
 });
@@ -87,231 +128,55 @@ pub fn tool(name: &str) -> Option<&'static Tool> {
     TOOLS.iter().find(|tool| tool.name == name)
 }
 
-/// Runs one of the two.
+/// Runs one of them.
 pub async fn call(
     tool: &Tool,
     api: &ApiClient,
     arguments: &Map<String, Value>,
-    may_read_admin: bool,
+    allowed: Allowed<'_>,
 ) -> Result<Value, ToolError> {
     let schema = Value::Object(tool.input_schema.as_ref().clone());
     arguments::check(&schema, arguments).map_err(ToolError::usage)?;
     let text = |name: &str| arguments.get(name).and_then(Value::as_str);
-    if tool.name == "find_data" {
-        let limit = arguments.get("limit").and_then(Value::as_u64).unwrap_or(5);
-        let question = text("question").unwrap_or_default();
-        return Ok(find(question, limit as usize, may_read_admin));
-    }
     let none = Map::new();
-    let parameters = arguments.get("parameters").and_then(Value::as_object);
-    read(
-        api,
-        text("operation").unwrap_or_default().trim(),
-        parameters.unwrap_or(&none),
-        text("path"),
-        may_read_admin,
-    )
-    .await
-}
-
-struct Operation {
-    id: String,
-    path: String,
-    area: String,
-    summary: String,
-    description: String,
-    exposure: Exposure,
-    /// The parameters as one object schema.
-    parameters: Value,
-    /// Names of the parameters that are part of the path.
-    in_path: Vec<String>,
-    /// The fields of the answer.
-    returns: Vec<String>,
-}
-
-/// The operations an agent can reach, in the contract's order.
-static OPERATIONS: LazyLock<Vec<Operation>> = LazyLock::new(|| {
-    let spec: Value = serde_json::from_str(crate::meta::OPENAPI_JSON).unwrap_or_default();
-    let mut operations = Vec::new();
-    for (path, methods) in spec["paths"].as_object().into_iter().flatten() {
-        let operation = &methods["get"];
-        let Some(id) = operation["operationId"].as_str() else {
-            continue;
-        };
-        let Some(exposure) = exposure::of(id).filter(|e| !matches!(e, Exposure::Never(_))) else {
-            continue;
-        };
-        operations.push(read_operation(&spec, path, id, operation, exposure));
+    let parameters = arguments
+        .get("parameters")
+        .and_then(Value::as_object)
+        .unwrap_or(&none);
+    let id = text("operation").unwrap_or_default().trim();
+    match tool.name.as_ref() {
+        "find" => {
+            let limit = arguments.get("limit").and_then(Value::as_u64).unwrap_or(5);
+            let question = text("question").unwrap_or_default();
+            Ok(find::find(question, limit as usize, allowed))
+        }
+        "read_guide" => find::read_guide(text("topic").unwrap_or_default()),
+        CHANGE => {
+            let is_dry = arguments.get("dry_run") == Some(&Value::Bool(true));
+            change(api, id, parameters, arguments.get("body"), is_dry).await
+        }
+        _ => read(api, id, parameters, text("path"), allowed.read_admin).await,
     }
-    operations
-});
-
-/// The schema a `$ref` points at, or the schema itself.
-fn resolve<'a>(spec: &'a Value, schema: &'a Value) -> &'a Value {
-    schema["$ref"]
-        .as_str()
-        .and_then(|reference| spec.pointer(reference.trim_start_matches('#')))
-        .unwrap_or(schema)
 }
 
-fn read_operation(
-    spec: &Value,
-    path: &str,
+/// The operation behind `id` when it has the label that `wanted` accepts, or
+/// where to go instead.
+fn operation(
     id: &str,
-    operation: &Value,
-    exposure: Exposure,
-) -> Operation {
-    let text = |key: &str| operation[key].as_str().unwrap_or_default().to_string();
-    let mut properties = Map::new();
-    let mut required = Vec::new();
-    let mut in_path = Vec::new();
-    for parameter in operation["parameters"].as_array().into_iter().flatten() {
-        let Some(name) = parameter["name"].as_str() else {
-            continue;
-        };
-        match parameter["in"].as_str() {
-            Some("path") => in_path.push(name.to_string()),
-            Some("query") => {}
-            _ => continue,
-        }
-        let mut schema = Map::new();
-        let from = resolve(spec, &parameter["schema"]);
-        for key in ["type", "enum", "items", "minimum", "maximum"] {
-            if let Some(value) = from.get(key) {
-                schema.insert(key.to_string(), value.clone());
-            }
-        }
-        if let Some(description) = parameter.get("description") {
-            schema.insert("description".to_string(), description.clone());
-        }
-        if parameter["required"] == true {
-            required.push(name);
-        }
-        properties.insert(name.to_string(), Value::Object(schema));
-    }
-    let answer = resolve(
-        spec,
-        &operation["responses"]["200"]["content"]["application/json"]["schema"],
-    );
-    Operation {
-        id: id.to_string(),
-        path: path.to_string(),
-        area: operation["tags"][0]
-            .as_str()
-            .unwrap_or_default()
-            .to_string(),
-        summary: text("summary"),
-        description: text("description"),
-        exposure,
-        parameters: json!({"type": "object", "properties": properties, "required": required}),
-        in_path,
-        returns: answer["properties"]
-            .as_object()
-            .map(|fields| fields.keys().cloned().collect())
-            .unwrap_or_default(),
-    }
-}
-
-/// The words of a question or an operation, in lower case and without a
-/// plural "s", so "secrets" finds "secret". The API calls an app a project
-/// and a person a user.
-fn words(text: &str) -> Vec<String> {
-    text.split(|c: char| !c.is_alphanumeric())
-        .filter(|word| word.len() > 1)
-        .map(|word| {
-            let word = word.to_lowercase();
-            let stem = match word.strip_suffix('s') {
-                Some(stem) if stem.len() > 2 && !stem.ends_with('s') => stem,
-                _ => &word,
-            };
-            match stem {
-                "app" => "project",
-                "person" | "people" => "user",
-                stem => stem,
-            }
-            .to_string()
-        })
-        .collect()
-}
-
-/// How well each operation fits the question. A word counts most in an
-/// operation's name, then in its area and summary, then in its description
-/// and answer. A word that many operations have says little.
-fn scores(question: &str) -> Vec<(f64, &'static Operation)> {
-    let texts: Vec<[Vec<String>; 3]> = OPERATIONS
-        .iter()
-        .map(|operation| {
-            [
-                words(&operation.id),
-                words(&format!("{} {}", operation.area, operation.summary)),
-                words(&format!(
-                    "{} {}",
-                    operation.description,
-                    operation.returns.join(" ")
-                )),
-            ]
-        })
-        .collect();
-    let mut scores: Vec<(f64, &Operation)> = OPERATIONS
-        .iter()
-        .map(|operation| (0.0, operation))
-        .collect();
-    for word in words(question) {
-        let in_text = |text: &[Vec<String>; 3]| text.iter().position(|part| part.contains(&word));
-        let having = texts.iter().filter(|text| in_text(text).is_some()).count();
-        let weight = (texts.len() as f64 / having.max(1) as f64).ln();
-        for (text, (score, _)) in texts.iter().zip(&mut scores) {
-            if let Some(part) = in_text(text) {
-                *score += weight * [6.0, 3.0, 1.0][part];
-            }
-        }
-    }
-    for (score, operation) in &mut scores {
-        if operation.id == question.trim() {
-            *score = f64::INFINITY;
-        }
-    }
-    scores.retain(|(score, _)| *score > 0.0);
-    // Stable, so equal scores keep the contract's order.
-    scores.sort_by(|(a, _), (b, _)| b.total_cmp(a));
-    scores
-}
-
-fn find(question: &str, limit: usize, may_read_admin: bool) -> Value {
-    let found = scores(question);
-    let shown = &found[..found.len().min(limit)];
-    // Word matching misses questions such as "who deleted the pipeline", so
-    // the agent also gets every other name to choose from.
-    let others: Vec<&str> = OPERATIONS
-        .iter()
-        .filter(|operation| !matches!(operation.exposure, Exposure::Tool(_)))
-        .filter(|operation| !shown.iter().any(|(_, found)| found.id == operation.id))
-        .map(|operation| operation.id.as_str())
-        .collect();
-    json!({
-        "found": shown
-            .iter()
-            .map(|(_, operation)| describe(operation, may_read_admin))
-            .collect::<Vec<_>>(),
-        "also_readable": others,
-        "next": "Read one with read_data. If one of also_readable fits better, call find_data with its name for its parameters.",
-    })
-}
-
-fn describe(operation: &Operation, may_read_admin: bool) -> Value {
-    let mut out = json!({"what": operation.summary, "area": operation.area});
-    if let Exposure::Tool(tool) = operation.exposure {
-        out["use_tool"] = json!(tool);
-        return out;
-    }
-    out["operation"] = json!(operation.id);
-    out["parameters"] = operation.parameters["properties"].clone();
-    out["required"] = operation.parameters["required"].clone();
-    out["returns"] = json!(operation.returns);
-    if operation.exposure == Exposure::AdminRead && !may_read_admin {
-        out["needs"] = json!("A token with the read_admin ability. This one does not have it.");
-    }
-    out
+    wanted: impl Fn(Exposure) -> bool,
+) -> Result<(&'static Operation, Exposure), ToolError> {
+    let found = contract::operation(id).zip(exposure::of(id));
+    let instead = match found {
+        Some((operation, exposure)) if wanted(exposure) => return Ok((operation, exposure)),
+        Some((_, Exposure::Never(reason))) => format!(
+            "{id} is not for agents over MCP: {reason}. A person does it in the web app or with `oore api {id}`."
+        ),
+        Some((_, Exposure::Tool(tool))) => format!("{id} has its own tool. Call {tool}."),
+        Some((_, Exposure::Change)) => format!("{id} changes something. Call {CHANGE}."),
+        Some(_) => format!("{id} changes nothing. Call read_data."),
+        None => format!("There is no operation {id}. Call find with what you want to do."),
+    };
+    Err(ToolError::usage(instead))
 }
 
 async fn read(
@@ -321,31 +186,85 @@ async fn read(
     path: Option<&str>,
     may_read_admin: bool,
 ) -> Result<Value, ToolError> {
-    let Some(operation) = OPERATIONS.iter().find(|operation| operation.id == id) else {
-        return Err(ToolError::usage(match exposure::of(id) {
-            Some(Exposure::Never(reason)) => {
-                format!("{id} cannot be read over MCP: {reason}.")
-            }
-            Some(Exposure::Tool(tool)) => format!("{id} has its own tool. Call {tool}."),
-            _ => format!("There is no readable operation {id}. Call find_data to find one."),
-        }));
-    };
-    match operation.exposure {
-        Exposure::Tool(tool) => {
-            return Err(ToolError::usage(format!(
-                "{id} has its own tool. Call {tool}."
-            )));
-        }
-        Exposure::AdminRead if !may_read_admin => return Err(ToolError::admin_read_not_allowed()),
-        _ => {}
+    let (operation, exposure) = operation(id, |label| {
+        matches!(label, Exposure::Read | Exposure::AdminRead)
+    })?;
+    if exposure == Exposure::AdminRead && !may_read_admin {
+        return Err(ToolError::admin_read_not_allowed());
     }
     arguments::check(&operation.parameters, parameters).map_err(ToolError::usage)?;
-    let answer = api.get(&request_path(operation, parameters)).await?;
+    let parameters = names::ids_for(&context(api), parameters).await?;
+    let answer = api.get(&request_path(operation, &parameters)).await?;
     let data = match path {
         Some(path) => part(&answer, path)?.clone(),
         None => answer,
     };
     Ok(fit(id, data))
+}
+
+async fn change(
+    api: &ApiClient,
+    id: &str,
+    parameters: &Map<String, Value>,
+    body: Option<&Value>,
+    is_dry: bool,
+) -> Result<Value, ToolError> {
+    let (operation, _) = operation(id, |label| label == Exposure::Change)?;
+    arguments::check(&operation.parameters, parameters).map_err(ToolError::usage)?;
+    if let Some(schema) = operation.body() {
+        // Only the names: the API checks the values and says more.
+        let sent = body.and_then(Value::as_object);
+        let known = schema["properties"].as_object();
+        let unknown = sent.into_iter().flat_map(|body| body.keys()).find(|name| {
+            known.is_some_and(|known| !known.is_empty() && !known.contains_key(*name))
+        });
+        let missing = schema["required"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|name| {
+                name.as_str()
+                    .is_some_and(|name| !sent.is_some_and(|body| body.contains_key(name)))
+            });
+        let problem = match (unknown, missing.and_then(Value::as_str)) {
+            (Some(name), _) => format!("The body has no field {name}."),
+            (None, Some(name)) => format!("The body needs {name}."),
+            (None, None) => String::new(),
+        };
+        if !problem.is_empty() {
+            return Err(ToolError::usage(format!(
+                "{problem} It takes: {}. Call find with {id} for what each is.",
+                operation.takes().join(", ")
+            )));
+        }
+    } else if body.is_some_and(|body| body.as_object().is_some_and(|body| !body.is_empty())) {
+        return Err(ToolError::usage(format!("{id} takes no body.")));
+    }
+    let cx = context(api);
+    let parameters = names::ids_for(&cx, parameters).await?;
+    let body = match body {
+        Some(Value::Object(body)) => Some(Value::Object(names::ids_for(&cx, body).await?)),
+        _ => None,
+    };
+    let path = request_path(operation, &parameters);
+    if is_dry {
+        return Ok(json!({
+            "dry_run": true,
+            "request": {"method": operation.method, "path": path, "body": body},
+            "next": "Nothing was changed. Call again without dry_run to do it.",
+        }));
+    }
+    let method = Method::from_bytes(operation.method.as_bytes())
+        .map_err(|_| ToolError::usage(format!("{id} cannot be called")))?;
+    let body = match (operation.body(), body) {
+        (Some(_), None) => Some(json!({})),
+        (_, body) => body,
+    };
+    let answer = api.send(method, &path, body, None).await?;
+    if answer.is_null() {
+        return Ok(json!({"operation": id, "done": true}));
+    }
+    Ok(fit(id, answer))
 }
 
 /// A parameter as it goes into a URL.
@@ -485,111 +404,9 @@ fn fit(id: &str, mut data: Value) -> Value {
 mod tests {
     use super::*;
 
-    fn first(question: &str) -> String {
-        let found = find(question, 5, true);
-        let first = &found["found"][0];
-        first["operation"]
-            .as_str()
-            .or(first["use_tool"].as_str())
-            .unwrap_or_default()
-            .to_string()
-    }
-
-    #[test]
-    fn questions_find_the_right_operation() {
-        for (question, expected) in [
-            ("audit log", "list_audit_logs"),
-            ("all users and their roles", "list_users"),
-            ("build success rate trends", "get_build_trends"),
-            ("app size report of a build", "get_build_size_report"),
-            ("members of a project", "list_project_members"),
-            ("runners online", "list_runners"),
-            ("tester feedback recent", "list_recent_feedback"),
-            ("store crash vitals", "get_store_vitals"),
-            ("release freezes", "list_release_freezes"),
-            ("notification channels", "list_notification_channels"),
-            ("which API tokens exist", "list_api_tokens"),
-            ("failed tests of a build", "get_build_test_results"),
-            ("retention policy", "get_retention_policy"),
-            ("list builds", "list_builds"),
-        ] {
-            assert_eq!(first(question), expected, "{question}");
-        }
-        let nothing = find("zzzz", 5, true);
-        assert_eq!(nothing["found"], json!([]));
-        let others = nothing["also_readable"].as_array().unwrap();
-        assert!(others.contains(&json!("list_audit_logs")));
-        assert!(!others.contains(&json!("list_builds")));
-        // Any of those names finds its operation.
-        for name in others {
-            assert_eq!(first(name.as_str().unwrap()), *name);
-        }
-    }
-
-    #[test]
-    fn plain_questions_find_the_operation_among_the_first_three() {
-        for (question, expected) in [
-            ("average build duration over time", "get_build_trends"),
-            ("which runner is offline", "list_runners"),
-            ("runner disk space", "get_runner"),
-            ("who installed this build", "list_build_installs"),
-            ("crash rate in the store", "get_store_vitals"),
-            ("is there a release freeze", "list_release_freezes"),
-            (
-                "what secrets does the pipeline have",
-                "list_pipeline_secrets",
-            ),
-            (
-                "when does the iOS certificate expire",
-                "list_expiring_signing",
-            ),
-            ("android keystore", "list_signing_identities"),
-            ("where are notifications sent", "list_notification_channels"),
-            (
-                "is an update of Oore available",
-                "get_runtime_update_status",
-            ),
-            ("connected GitHub repositories", "list_repositories"),
-            ("release notes of a version", "get_release_notes"),
-            ("environments of an app", "list_project_environments"),
-            ("AI settings", "get_ai_settings"),
-            ("my inbox", "get_inbox"),
-            ("open incidents", "list_operator_incidents"),
-            ("full pipeline configuration", "get_pipeline"),
-        ] {
-            let found = find(question, 3, true);
-            let names: Vec<&str> = found["found"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter_map(|o| o["operation"].as_str().or(o["use_tool"].as_str()))
-                .collect();
-            assert!(names.contains(&expected), "{question}: {names:?}");
-        }
-    }
-
-    #[test]
-    fn every_path_parameter_is_known_and_required() {
-        for operation in OPERATIONS.iter() {
-            let required = operation.parameters["required"].as_array().unwrap();
-            assert_eq!(
-                operation.path.matches('{').count(),
-                operation.in_path.len(),
-                "{}",
-                operation.id
-            );
-            for name in &operation.in_path {
-                assert!(required.contains(&json!(name)), "{} {name}", operation.id);
-            }
-        }
-    }
-
     #[test]
     fn parameters_go_into_the_path_and_query() {
-        let operation = OPERATIONS
-            .iter()
-            .find(|operation| operation.id == "get_build_size_report")
-            .unwrap();
+        let operation = contract::operation("get_build_size_report").unwrap();
         let parameters = json!({"build_id": "a/../b", "none": null, "x": "1 2", "n": 3});
         assert_eq!(
             request_path(operation, parameters.as_object().unwrap()),

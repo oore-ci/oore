@@ -2,7 +2,7 @@
 
 mod diagnose;
 mod files;
-mod find;
+pub(crate) mod find;
 mod list;
 mod log;
 mod show;

@@ -18,6 +18,8 @@ pub mod contract;
 pub mod exit;
 pub mod guides;
 pub mod logs;
+pub mod names;
+pub mod next;
 pub mod notes;
 mod op;
 pub mod pipeline;

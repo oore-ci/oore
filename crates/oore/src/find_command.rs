@@ -8,10 +8,6 @@ use oore_ops::search::{self, Text};
 
 use crate::cli_contract::{CliError, exit, print_json};
 
-/// What an API operation counts next to a command that does the same: a
-/// command takes names and says more.
-const OPERATION_WEIGHT: f64 = 0.7;
-
 #[derive(Debug, Args)]
 pub(crate) struct FindArgs {
     /// What you want to do or know, in your own words.
@@ -99,28 +95,23 @@ pub(crate) fn find(cli: &Command, question: &str, limit: usize) -> Vec<Found> {
         .into_iter()
         .map(|(found, text)| (Some(found), text))
         .unzip();
-    let mut ranked = search::rank(question, &texts);
-    for (index, score) in &mut ranked {
-        if *index >= operations {
-            *score *= OPERATION_WEIGHT;
-        }
+    let ranked = search::rank(question, &texts, |index| {
         // The exact name of a command or operation is what was meant.
-        let exact = found[*index]
+        let exact = found[index]
             .as_ref()
             .is_some_and(|found| names_exactly(&found.command, question));
-        if exact {
-            *score = if *index < commands {
-                f64::MAX
-            } else {
-                f64::MAX / 2.0
-            };
-        }
-    }
-    ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let kind = match index {
+            _ if index < commands => 1.0,
+            _ if index < operations => search::GUIDE,
+            // A command that does the same takes names and says more.
+            _ => 0.7,
+        };
+        if exact { kind * 1e6 } else { kind }
+    });
     ranked
         .into_iter()
         .take(limit)
-        .filter_map(|(index, _)| found[index].take())
+        .filter_map(|index| found[index].take())
         .collect()
 }
 
@@ -228,6 +219,11 @@ mod tests {
         let cli = crate::help::command();
         let mut missed = Vec::new();
         for (question, expected) in [
+            ("what should I do next", "oore next"),
+            ("add an app", "oore app add"),
+            ("connect google play", "oore store connect"),
+            ("testflight", "oore docs store-app-store"),
+            ("firebase crashes", "oore docs store-firebase"),
             ("invite a teammate", "oore docs people"),
             ("invite a teammate", "oore api invite_user"),
             ("why did my build fail", "oore build why"),

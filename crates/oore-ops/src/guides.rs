@@ -71,6 +71,21 @@ pub static GUIDES: LazyLock<Vec<Guide>> = LazyLock::new(|| {
             &["secret"]
         ),
         guide!(
+            "store-google-play",
+            "play store console service account json key track internal connect publish upload",
+            &["store"]
+        ),
+        guide!(
+            "store-app-store",
+            "apple testflight app store connect key p8 issuer publish upload review",
+            &["store"]
+        ),
+        guide!(
+            "store-firebase",
+            "crashlytics crash free firebase connect stability",
+            &["store"]
+        ),
+        guide!(
             "testers",
             "install link phone device qa share beta download apk",
             &["tester", "artifact", "build share", "build install-link"]

@@ -7,10 +7,10 @@ use crate::cli_contract::EXIT_CODES_HELP;
 
 /// The commands by what they are for, in the order `oore --help` shows them.
 const GROUPS: &[(&str, &[&str])] = &[
-    ("Find your way", &["find", "docs", "commands"]),
+    ("Find your way", &["next", "find", "docs", "commands"]),
     (
         "Apps and pipelines",
-        &["app", "init", "pipeline", "secret", "signing"],
+        &["app", "init", "pipeline", "secret", "signing", "store"],
     ),
     ("Builds", &["build", "artifact", "tester"]),
     ("Releases", &["release", "promote", "notes"]),
@@ -47,6 +47,22 @@ const EXAMPLES: &[(&str, &[&str])] = &[
         ],
     ),
     ("docs", &["oore docs", "oore docs signing-ios"]),
+    (
+        "app add",
+        &[
+            "oore app add",
+            "oore app add zerodha/kite --name Kite",
+            "oore app add ~/projects/kite",
+        ],
+    ),
+    (
+        "store connect",
+        &[
+            "oore store connect google-play --app Kite --key play.json",
+            "oore store connect app-store --app Kite --key AuthKey_ABC123.p8 --issuer-id 69a6de70-0000-0000-0000-000000000000",
+            "oore store connect firebase --app Kite --android-app-id 1:123:android:abc",
+        ],
+    ),
     (
         "build run",
         &[

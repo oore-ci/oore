@@ -6,7 +6,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 
 use crate::api::{Api, OpError, Request};
-use crate::{BoxFuture, app, approval, build, notes, pipeline, release, schema, tester};
+use crate::{BoxFuture, app, approval, build, next, notes, pipeline, release, schema, tester};
 
 /// What an operation may change, which decides who is offered it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -182,6 +182,7 @@ pub static REGISTRY: &[Entry] = &[
     Entry::of::<build::ListBuilds>(),
     Entry::of::<build::ShowBuild>(),
     Entry::of::<build::DiagnoseBuild>(),
+    Entry::of::<next::NextSteps>(),
     Entry::of::<build::ReadBuildLog>(),
     Entry::of::<build::ListArtifacts>(),
     Entry::of::<build::GetInstallLinks>(),

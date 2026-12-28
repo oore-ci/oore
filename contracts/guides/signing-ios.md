@@ -11,7 +11,7 @@ Save the distribution certificate and its profiles in Oore and name them in the 
      ios: app-store
    targets:
      ios:
-       build: flutter build ipa --release --export-method app-store-connect
+       build: flutter build ipa --release
        artifacts: [build/ios/ipa/*.ipa]
    ```
 

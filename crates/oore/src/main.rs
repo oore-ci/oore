@@ -38,6 +38,7 @@ use oore_ops::build::{
     CancelBuild, DiagnoseBuild, GetInstallLinks, ListArtifacts, ListBuilds, ReadBuildLog,
     RerunBuild, RetryStep, RunBuild, ShowBuild, WaitForBuild,
 };
+use oore_ops::next::NextSteps;
 use oore_ops::pipeline::{CheckStoreReadiness, ListPipelines, ListWorkflows};
 use oore_ops::release::PromoteBuild;
 use oore_ops::tester::ShareBuild;
@@ -73,6 +74,7 @@ mod release_commands;
 mod secret_commands;
 mod setup_journey;
 mod signing_commands;
+mod store_commands;
 mod sys_util;
 mod tester_commands;
 mod token_commands;
@@ -202,13 +204,17 @@ enum Commands {
     Pipeline(PipelineArgs),
     /// List, start, follow and explain builds
     Build(BuildArgs),
-    /// List the apps you can see
+    /// List the apps you can see, or add one
     #[command(name = "app", alias = "project")]
     App(ProjectArgs),
     /// Download a build file
     Artifact(build_commands::ArtifactArgs),
     /// Call any Oore API operation, by method and path or by operation ID
     Api(api_command::ApiArgs),
+    #[command(about = NextSteps::META.about)]
+    Next(ops::OpArgs<NextSteps>),
+    /// Connect an app to Google Play, the App Store or Firebase
+    Store(store_commands::StoreArgs),
     /// Find the command, API operation or guide for what you want to do
     Find(find_command::FindArgs),
     /// Read a short guide, such as how to sign an app or send it to a store
@@ -841,6 +847,8 @@ struct ProjectArgs {
 enum ProjectSubcommand {
     #[command(about = ListApps::META.about)]
     List(ops::OpArgs<ListApps>),
+    /// Add a repository as an app, with a pipeline for each Oore file in it
+    Add(store_commands::AppAddArgs),
 }
 
 #[derive(Debug, Args)]
@@ -11635,6 +11643,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         },
         Commands::App(project) => match project.command {
             ProjectSubcommand::List(args) => block_on(ops::run(args)),
+            ProjectSubcommand::Add(args) => block_on(store_commands::handle_app_add(args)),
         },
         Commands::Artifact(artifact) => match artifact.command {
             build_commands::ArtifactSubcommand::Download(args) => {
@@ -11642,6 +11651,8 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             }
         },
         Commands::Api(args) => block_on(api_command::handle_api(args)),
+        Commands::Next(args) => block_on(ops::run(args)),
+        Commands::Store(args) => block_on(store_commands::handle_store(args)),
         Commands::Find(args) => find_command::handle_find(args),
         Commands::Docs(args) => find_command::handle_docs(args),
         Commands::CommandTree(args) => command_tree::handle_commands(args, help::command()),

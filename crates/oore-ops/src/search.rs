@@ -44,11 +44,11 @@ const NOISE: &[&str] = &[
 /// What people say, and the words Oore uses for it. Both sides are stems.
 const ALSO: &[(&str, &[&str])] = &[
     ("account", &["credential"]),
-    ("add", &["create"]),
     ("androidmanifest", &["android"]),
     ("apk", &["artifact", "install"]),
     ("appstore", &["store", "app"]),
     ("attach", &["connect"]),
+    ("available", &["runtime"]),
     ("back", &["backup"]),
     ("beta", &["tester"]),
     ("broke", &["fail", "diagnose"]),
@@ -77,8 +77,6 @@ const ALSO: &[(&str, &[&str])] = &[
     ("keystore", &["sign", "android"]),
     ("link", &["repository"]),
     ("machine", &["runner"]),
-    ("make", &["create"]),
-    ("new", &["create"]),
     ("password", &["secret"]),
     ("permission", &["role", "member", "ability"]),
     ("person", &["user"]),
@@ -103,7 +101,7 @@ const ALSO: &[(&str, &[&str])] = &[
     ("team", &["user", "member"]),
     ("trigger", &["run"]),
     ("undo", &["delete", "halt"]),
-    ("upgrade", &["update"]),
+    ("upgrade", &["update", "runtime"]),
     ("upload", &["store", "release"]),
     ("variable", &["secret", "environment"]),
     ("webhook", &["notification"]),
@@ -113,7 +111,7 @@ const ALSO: &[(&str, &[&str])] = &[
 ];
 
 /// The stem of a word: "secrets", "signing" and "signed" find "secret" and
-/// "sign". The API calls an app a project and a person a user.
+/// "sign". The API calls an app a project, and "add" and "new" say "create".
 fn stem(word: &str) -> String {
     let word = word.to_lowercase();
     let cut = |end: &str, keep: usize| word.strip_suffix(end).filter(|stem| stem.len() >= keep);
@@ -141,7 +139,7 @@ fn stem(word: &str) -> String {
     match stem {
         "app" | "apps" => "project",
         "people" => "person",
-        "setting" => "sett",
+        "add" | "new" | "make" | "mak" => "creat",
         stem => stem,
     }
     .to_string()
@@ -154,10 +152,14 @@ fn words(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// The entries that fit `question`, best first, each with its score. A word
-/// that many entries have says little, and a word that only means the same
-/// counts for less than the word itself.
-pub fn rank(question: &str, texts: &[Text]) -> Vec<(usize, f64)> {
+/// How much more a guide counts than one step it describes.
+pub const GUIDE: f64 = 1.5;
+
+/// The entries that fit `question`, best first, by their place in `texts`. A
+/// word that many entries have says little, and a word that only means the
+/// same counts for less than the word itself. `weight` sets how much an entry
+/// counts next to the others.
+pub fn rank(question: &str, texts: &[Text], weight: impl Fn(usize) -> f64) -> Vec<usize> {
     let mut asked: Vec<(String, f64)> = Vec::new();
     for word in question
         .split(|c: char| !c.is_alphanumeric())
@@ -194,12 +196,12 @@ pub fn rank(question: &str, texts: &[Text]) -> Vec<(usize, f64)> {
         .map(|(index, score)| {
             // A long name matches more by chance.
             let length = texts[index].name.len().max(1) as f64;
-            (index, score / (1.0 + length / 20.0))
+            (index, weight(index) * score / (1.0 + length / 20.0))
         })
         .collect();
     // Stable, so equal scores keep the caller's order.
     ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
-    ranked
+    ranked.into_iter().map(|(index, _)| index).collect()
 }
 
 fn is_who(word: &str) -> bool {
@@ -234,9 +236,8 @@ mod tests {
             Text::new("create_secret", "Create a secret", ""),
             Text::new("list_builds", "List builds", ""),
         ];
-        let ranked = rank("how do I add a password", &texts);
-        assert_eq!(ranked[0].0, 1);
-        assert!(ranked.iter().all(|(index, _)| *index != 2));
-        assert!(rank("zzzz", &texts).is_empty());
+        let ranked = rank("how do I add a password", &texts, |_| 1.0);
+        assert_eq!(ranked, [1, 0]);
+        assert!(rank("zzzz", &texts, |_| 1.0).is_empty());
     }
 }

@@ -514,6 +514,19 @@ List apps, with the ID first.
 | `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
 | `--json` | Print the answer as JSON. |
 
+## `oore app add`
+
+Add a repository as an app, with a pipeline for each Oore file in it.
+
+| Flag | What it does |
+| --- | --- |
+| `<REPOSITORY\|PATH>` | The repository, such as zerodha/kite, or the path of a Git folder on the Oore Mac. Without it, the repository of the current folder. |
+| `--name <NAME>` | The app's name. Without it, the repository's. |
+| `--branch <BRANCH>` | The branch to build by default. Without it, the repository's own. |
+| `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
+| `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
+| `--json` | Print `{"app", "pipelines"}` as JSON. |
+
 ## `oore artifact download`
 
 Download one build file, by the ID `oore build artifacts` prints.
@@ -532,9 +545,9 @@ Call any Oore API operation, by method and path or by operation ID.
 
 | Flag | What it does |
 | --- | --- |
-| `<METHOD\|OPERATION>` | An HTTP method followed by a path, or an operation ID such as list_builds. |
+| `<METHOD\|OPERATION>` | An operation ID such as list_builds, or an HTTP method followed by a path. A path alone is a GET. |
 | `<PATH>` | The path, such as /v1/builds, when the first argument is a method. |
-| `-p, --path-param <KEY=VALUE>` | A path parameter, as key=value, for an operation ID's path. |
+| `-p, --path-param <KEY=VALUE>` | A path parameter, as key=value, for an operation ID's path. Apps, pipelines and builds go by name or number too, such as build_id=Kite#12. |
 | `-q, --query <KEY=VALUE>` | A query parameter, as key=value. Repeat for several. |
 | `-f, --field <KEY=VALUE>` | A string field of the JSON body, as key=value. On GET it becomes a query parameter. |
 | `-F, --typed-field <KEY=VALUE>` | A typed field of the JSON body, as key=value, where the value is JSON: true, 3, null, ["a"] or \{"a": 1\}. |
@@ -542,11 +555,86 @@ Call any Oore API operation, by method and path or by operation ID.
 | `--paginate` | Follow limit and offset lists until `total` is reached, and print one merged answer. |
 | `-o, --output <FILE>` | Write the answer to this file instead of printing it, for downloads. |
 | `--list` | List the operations instead of calling one. |
+| `--describe` | Say what the operation takes and answers with instead of calling it. Also takes the name of a schema that another description mentions. |
 | `--tag <TAG>` | With --list, only operations with this tag, such as Builds. |
 | `--wait` | When the token must ask a person first, wait for their answer instead of exiting 2. |
 | `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
 | `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
 | `--json` | Answers are JSON already; with --json a failure is a JSON object on stderr too. |
+
+## `oore next`
+
+Show what an app still needs, from its first build to testers and stores.
+
+| Flag | What it does |
+| --- | --- |
+| `--app <APP>` | The app, by name or ID. Not needed when there is only one. |
+| `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
+| `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
+| `--json` | Print the answer as JSON. |
+
+## `oore store status`
+
+Show which stores an app is connected to, and what is wrong.
+
+| Flag | What it does |
+| --- | --- |
+| `--app <APP>` | The app, by name or ID. Not needed in a clone of its repository. |
+| `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
+| `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
+| `--json` | Print the connections as JSON. |
+
+## `oore store connect`
+
+Connect an app to Google Play, the App Store or Firebase.
+
+| Flag | What it does |
+| --- | --- |
+| `<STORE>` | Required. One of `google-play`, `app-store`, `firebase`. |
+| `--app <APP>` | The app, by name or ID. Not needed in a clone of its repository. |
+| `--key <FILE>` | A new key: the service account's .json for Google Play and Firebase, or the App Store Connect key's .p8. Without it, a key Oore already has is used. |
+| `--shared` | With --key, let every app use the key. |
+| `--account <NAME>` | Which saved key to use, by its name, email or key ID, when there are several. |
+| `--key-id <ID>` | App Store: the key's ID. Read from the file name AuthKey_&lt;ID>.p8 when left out. |
+| `--issuer-id <ID>` | App Store: the issuer ID, shown above the keys in App Store Connect. |
+| `--package <PACKAGE>` | The app at the store: its package name on Google Play or its bundle ID on the App Store. Oore reads it from the last build when left out. |
+| `--android-app-id <ID>` | Firebase: the Android app's ID, such as 1:123:android:abc. |
+| `--ios-app-id <ID>` | Firebase: the iOS app's ID, such as 1:123:ios:abc. |
+| `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
+| `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
+| `--json` | Print the connection as JSON. |
+
+## `oore store disconnect`
+
+Disconnect an app from a store. Its pipelines stop uploading there.
+
+| Flag | What it does |
+| --- | --- |
+| `<STORE>` | Required. One of `google-play`, `app-store`, `firebase`. |
+| `--app <APP>` | The app, by name or ID. Not needed in a clone of its repository. |
+| `-y, --yes` | Disconnect without asking. Required when no terminal is attached. |
+| `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
+| `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
+| `--json` | Print the answer as JSON. |
+
+## `oore find`
+
+Find the command, API operation or guide for what you want to do.
+
+| Flag | What it does |
+| --- | --- |
+| `<WORDS>` | What you want to do or know, in your own words. Required. |
+| `--limit <LIMIT>` | How many results to print. Default `5`. |
+| `--json` | Print `[{"command", "summary"}]` as JSON. |
+
+## `oore docs`
+
+Read a short guide, such as how to sign an app or send it to a store.
+
+| Flag | What it does |
+| --- | --- |
+| `<TOPIC>` | The guide to read. Without it, the guides are listed. |
+| `--json` | Print the guide, or the list, as JSON. |
 
 ## `oore commands`
 
