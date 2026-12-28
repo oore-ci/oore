@@ -1394,10 +1394,10 @@ pub(crate) async fn resolve_workflow_binding(
         let Some(identity) = lookup else {
             return Err(match named {
                 Some(name) if picked.is_none() => format!(
-                    "{scope} signs {platform} with '{name}', which is not in the project's signing identities; add it under Signing files on the app's Credentials tab, or fix signing.{platform}"
+                    "{scope} signs {platform} with '{name}', which is not in the project's signing identities; add it under Signing files on the app's Settings tab, or fix signing.{platform}"
                 ),
                 _ => format!(
-                    "{scope}'s {platform} signing files were deleted; add them again on the app's Credentials tab, and name them under `signing` in `.oore.yaml`"
+                    "{scope}'s {platform} signing files were deleted; add them again on the app's Settings tab, and name them under `signing` in `.oore.yaml`"
                 ),
             });
         };
