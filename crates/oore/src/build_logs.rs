@@ -171,7 +171,7 @@ pub(crate) struct BuildWhyArgs {
     connection: ApiConnectionArgs,
 
     /// Also ask the instance's language model to explain the failure and how
-    /// to fix it. Needs AI explanations turned on in Settings > General.
+    /// to fix it. Needs AI explanations turned on in Settings > AI and agents.
     #[arg(long)]
     explain: bool,
 

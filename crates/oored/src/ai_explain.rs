@@ -1,6 +1,6 @@
 //! Explanations of failed builds by a language model, opt in.
 //!
-//! The owner picks a provider, model and key in Settings > General. People
+//! The owner picks a provider, model and key in Settings > AI and agents. People
 //! who can run builds in an app can then ask for an explanation of a failed
 //! build there; the daemon sends the build's diagnosis (failed step, its log,
 //! failed tests, the pattern hint) to the provider in the background and
@@ -507,7 +507,7 @@ impl ProviderError {
     fn public_message(&self) -> &'static str {
         match self.code {
             "ai_auth_failed" => {
-                "The provider rejected the API key. The owner can check it in Settings > General."
+                "The provider rejected the API key. The owner can check it in Settings > AI and agents."
             }
             "ai_rate_limited" => "The provider is busy or rate limiting. Try again in a minute.",
             "ai_timeout" => "The provider did not answer in time. Try again.",
@@ -1143,7 +1143,7 @@ impl StartError {
             ),
             Self::NotEnabled => conflict(
                 "ai_not_enabled",
-                "AI explanations are off. The owner can turn them on in Settings > General.",
+                "AI explanations are off. The owner can turn them on in Settings > AI and agents.",
             ),
             Self::LimitReached => api_err(
                 StatusCode::TOO_MANY_REQUESTS,
