@@ -38,8 +38,8 @@ pub fn input<T: JsonSchema>() -> Map<String, Value> {
 }
 
 /// What a tool answers, once [`without_nulls`] went over it. Only the
-/// top-level fields are described: the names below them speak for themselves,
-/// and an answer shows its own value of an enum.
+/// top-level fields are there: every client reads all schemas up front, and
+/// the answer itself shows what is inside them.
 pub fn output<T: JsonSchema>() -> Map<String, Value> {
     let mut schema = generate::<T>(SchemaSettings::draft2020_12().for_serialize());
     RecursiveTransform(absent_when_null).transform(&mut schema);
@@ -50,7 +50,7 @@ pub fn output<T: JsonSchema>() -> Map<String, Value> {
             let about = property
                 .as_object_mut()
                 .and_then(|property| property.remove("description"));
-            strip_descriptions(property);
+            keep_type(property);
             if let (Some(property), Some(about)) = (property.as_object_mut(), about) {
                 property.insert("description".into(), about);
             }
@@ -156,22 +156,12 @@ fn drop_null(schema: &mut Schema) {
     }
 }
 
-/// Removes the `description` of every schema at or below `schema`, and not
-/// a property that is called that.
-fn strip_descriptions(schema: &mut Value) {
+/// Leaves only the type of a schema, and of the items of a list.
+fn keep_type(schema: &mut Value) {
     let Value::Object(map) = schema else { return };
-    map.remove("description");
-    for (keyword, inner) in map {
-        match (keyword.as_str(), inner) {
-            ("properties", Value::Object(properties)) => {
-                properties.values_mut().for_each(strip_descriptions);
-            }
-            ("anyOf" | "oneOf", Value::Array(variants)) => {
-                variants.iter_mut().for_each(strip_descriptions);
-            }
-            ("items" | "additionalProperties", inner) => strip_descriptions(inner),
-            _ => {}
-        }
+    map.retain(|keyword, _| matches!(keyword.as_str(), "type" | "items"));
+    if let Some(items) = map.get_mut("items") {
+        keep_type(items);
     }
 }
 
@@ -215,12 +205,7 @@ mod tests {
                 "properties": {
                     "name": {"type": "string", "description": "The thing's name."},
                     "colour": {"type": "string"},
-                    "inner": {
-                        "type": "object",
-                        "description": "What is in it.",
-                        "properties": {"size": {"type": "integer"}},
-                        "required": ["size"],
-                    },
+                    "inner": {"type": "object", "description": "What is in it."},
                 },
                 "required": ["name"],
             })

@@ -89,7 +89,7 @@ enum FreezeSubcommand {
     /// List the freezes in force.
     List(FreezeListArgs),
     /// Freeze store releases for one app, or for every app without
-    /// --project. Needs release_manage.
+    /// --app. Needs release_manage.
     Set(FreezeSetArgs),
     /// Lift a freeze. Needs release_manage.
     Clear(FreezeClearArgs),
@@ -108,8 +108,8 @@ struct FreezeListArgs {
 #[derive(Debug, Args)]
 struct FreezeSetArgs {
     /// Freeze only this app.
-    #[arg(long, value_name = "PROJECT_ID")]
-    project: Option<String>,
+    #[arg(long = "app", alias = "project", value_name = "APP")]
+    app: Option<String>,
 
     /// Why, recorded with the freeze.
     #[arg(long)]
@@ -224,9 +224,10 @@ async fn set_freeze(args: FreezeSetArgs) -> anyhow::Result<()> {
         .map(str::trim)
         .filter(|reason| !reason.is_empty())
         .ok_or_else(|| CliError::usage("--reason is required to set a freeze"))?;
+    let api = Api::connect(&args.write.connection)?;
     let mut body = json!({ "reason": reason });
-    if let Some(project) = &args.project {
-        body["project_id"] = json!(project.trim());
+    if let Some(app) = &args.app {
+        body["project_id"] = json!(ops::app_id(&api, app).await?);
     }
     if args.write.dry_run {
         return print_plan(
@@ -235,16 +236,15 @@ async fn set_freeze(args: FreezeSetArgs) -> anyhow::Result<()> {
         );
     }
     let scope = args
-        .project
+        .app
         .as_deref()
-        .map(|project| format!("app {project}"))
+        .map(|app| format!("app {app}"))
         .unwrap_or_else(|| "every app".to_string());
     confirm(
         args.write.yes,
         &format!("Freeze store releases for {scope}?"),
     )?;
     crate::approval_wait::wait_for_approval(args.write.wait);
-    let api = Api::connect(&args.write.connection)?;
     let saved = call(
         &api,
         reqwest::Method::PUT,

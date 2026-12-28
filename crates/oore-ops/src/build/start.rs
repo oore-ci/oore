@@ -7,7 +7,7 @@ use oore_contract::{
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::headline;
+use super::{calls_to_find_a_build, headline, resolve};
 use crate::api::{OpError, Request};
 use crate::args::Id;
 use crate::pipeline::{self, calls_to_find_a_pipeline};
@@ -68,13 +68,14 @@ pub fn platform(value: &str) -> Result<BuildPlatform, String> {
 #[derive(Debug, clap::Args, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RunBuild {
-    /// Pipeline to build. Takes a name or an ID.
+    /// Pipeline to build, by name (Kite/Android) or ID. May be left out when
+    /// the app has only one.
     #[arg(long)]
-    pub pipeline: Id,
+    pub pipeline: Option<Id>,
 
     /// App the pipeline belongs to, by name or ID, when its name is not
     /// unique.
-    #[arg(long = "project", value_name = "APP")]
+    #[arg(long = "app", alias = "project", value_name = "APP")]
     pub app: Option<Id>,
 
     /// `.oore.yaml` version 2 workflow to build. Defaults to the pipeline's
@@ -153,9 +154,8 @@ impl Op for RunBuild {
     type View = ChangedBuildView;
 
     async fn run(&self, cx: &Cx<'_>) -> Result<QueuedBuild, OpError> {
-        let app = self.app.as_ref().map(Id::as_str);
         // Builds are created under the pipeline's app.
-        let pipeline = pipeline::resolve(cx.api, self.pipeline.as_str(), app).await?;
+        let pipeline = pipeline::choose(cx, self.pipeline.as_ref(), self.app.as_ref()).await?;
         let path = ["v1", "projects", &pipeline.project_id, "builds"];
         let request = Request::post(&path, "build request")
             .body(&self.request(pipeline.id))
@@ -196,7 +196,9 @@ impl Op for RunBuild {
 #[derive(Debug, clap::Args, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CancelBuild {
-    /// The build's ID.
+    /// The build: its ID, its number as Oore shows it (12, or Kite#12 when
+    /// several apps have one), or latest.
+    #[arg(value_name = "BUILD")]
     pub build_id: Id,
 }
 
@@ -207,7 +209,7 @@ impl Op for CancelBuild {
         title: "Cancel a build",
         about: "Stop a queued or running build.",
         for_agents: "",
-        calls: &["cancel_build"],
+        calls: calls_to_find_a_build!["cancel_build"],
         effect: Effect::Build,
         destructive: true,
         idempotent: true,
@@ -216,7 +218,12 @@ impl Op for CancelBuild {
     type View = ChangedBuildView;
 
     async fn run(&self, cx: &Cx<'_>) -> Result<Build, OpError> {
-        let path = ["v1", "builds", self.build_id.as_str(), "cancel"];
+        let path = [
+            "v1",
+            "builds",
+            &resolve(cx, &self.build_id).await?,
+            "cancel",
+        ];
         let answer: CancelBuildResponse = cx.api.read(Request::post(&path, "cancel")).await?;
         Ok(answer.build)
     }
@@ -236,7 +243,9 @@ impl Op for CancelBuild {
 #[derive(Debug, clap::Args, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RerunBuild {
-    /// The build's ID.
+    /// The build: its ID, its number as Oore shows it (12, or Kite#12 when
+    /// several apps have one), or latest.
+    #[arg(value_name = "BUILD")]
     pub build_id: Id,
 
     /// Send the same key when retrying, so it runs once.
@@ -251,7 +260,7 @@ impl Op for RerunBuild {
         title: "Re-run a build",
         about: "Start a new build of the same commit and settings.",
         for_agents: "",
-        calls: &["rerun_build"],
+        calls: calls_to_find_a_build!["rerun_build"],
         effect: Effect::Build,
         destructive: false,
         idempotent: false,
@@ -260,7 +269,7 @@ impl Op for RerunBuild {
     type View = ChangedBuildView;
 
     async fn run(&self, cx: &Cx<'_>) -> Result<Build, OpError> {
-        let path = ["v1", "builds", self.build_id.as_str(), "rerun"];
+        let path = ["v1", "builds", &resolve(cx, &self.build_id).await?, "rerun"];
         let request = Request::post(&path, "re-run").once(self.idempotency_key.as_deref());
         let answer: RerunBuildResponse = cx.api.read(request).await?;
         Ok(answer.build)
@@ -281,7 +290,9 @@ impl Op for RerunBuild {
 #[derive(Debug, clap::Args, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RetryStep {
-    /// The build whose step to run again.
+    /// The build whose step to run again: its ID, number (12 or Kite#12) or
+    /// latest.
+    #[arg(value_name = "BUILD")]
     pub build_id: Id,
 
     /// Step to run again, such as publish-play or publish-app-store.
@@ -300,7 +311,7 @@ impl Op for RetryStep {
         title: "Retry a step",
         about: "Run one step of a finished build again, such as a store upload.",
         for_agents: "retryable_steps of get_build lists the steps that can.",
-        calls: &["retry_build_step"],
+        calls: calls_to_find_a_build!["retry_build_step"],
         effect: Effect::Build,
         destructive: false,
         idempotent: false,
@@ -309,7 +320,12 @@ impl Op for RetryStep {
     type View = ChangedBuildView;
 
     async fn run(&self, cx: &Cx<'_>) -> Result<Build, OpError> {
-        let path = ["v1", "builds", self.build_id.as_str(), "retry-step"];
+        let path = [
+            "v1",
+            "builds",
+            &resolve(cx, &self.build_id).await?,
+            "retry-step",
+        ];
         let request = Request::post(&path, "step retry")
             .body(&RetryBuildStepRequest {
                 step: self.step.as_str().to_string(),
@@ -348,7 +364,7 @@ mod tests {
         use clap::Parser;
         let op =
             Wrapper::try_parse_from(["oore", "--pipeline", " pipe-1 "].iter().chain(flags))?.op;
-        assert_eq!(op.pipeline.as_str(), "pipe-1");
+        assert_eq!(op.pipeline.as_ref().map(Id::as_str), Some("pipe-1"));
         Ok(serde_json::to_value(op.request("pl1".into())).unwrap())
     }
 

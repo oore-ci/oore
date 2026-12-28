@@ -13,7 +13,7 @@ use crate::{Command, Cx, Effect, Meta, Op, app, pipeline};
 #[serde(deny_unknown_fields)]
 pub struct ListBuilds {
     /// Only this app's builds. Takes a name or an ID.
-    #[arg(long = "project", value_name = "APP")]
+    #[arg(long = "app", alias = "project", value_name = "APP")]
     pub app: Option<Id>,
 
     /// Only this pipeline's builds. Takes a name or an ID.
@@ -118,6 +118,9 @@ impl Op for ListBuilds {
                 let context = build.context.as_ref();
                 vec![
                     build.id.clone(),
+                    context
+                        .and_then(|context| context.project_name.clone())
+                        .unwrap_or_default(),
                     format!("#{}", build.build_number),
                     build.status.replace('_', " "),
                     context
@@ -130,7 +133,7 @@ impl Op for ListBuilds {
             })
             .collect();
         let header = [
-            "ID", "BUILD", "STATUS", "PIPELINE", "BRANCH", "COMMIT", "CREATED",
+            "ID", "APP", "BUILD", "STATUS", "PIPELINE", "BRANCH", "COMMIT", "CREATED",
         ];
         render_table(&header, &rows)
     }

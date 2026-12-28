@@ -8,9 +8,7 @@ use clap::Args;
 
 use crate::build_commands::{Api, ApiConnectionArgs};
 use crate::cli_contract::{CliError, print_json};
-
-/// The OpenAPI document this CLI was built with.
-const OPENAPI: &str = include_str!("../../../contracts/openapi.json");
+use oore_ops::contract::{self, OPERATIONS, Operation};
 
 const METHODS: [&str; 7] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
 
@@ -18,14 +16,15 @@ const METHODS: [&str; 7] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OP
 #[command(after_help = "Examples:
   oore api GET '/v1/builds?limit=5'
   oore api list_builds -q limit=5 -q status=failed
-  oore api get_build -p build_id=b_123
+  oore api get_build -p build_id=Kite#12
   oore api POST /v1/builds/b_123/cancel
   oore api update_release_notes -p project_id=p1 -p version_name=1.2.0 -f text='Fixes'
   oore api list_projects --paginate
+  oore api create_project --describe
   oore api --list --tag Builds")]
 pub(crate) struct ApiArgs {
-    /// An HTTP method followed by a path, or an operation ID such as
-    /// list_builds.
+    /// An operation ID such as list_builds, or an HTTP method followed by a
+    /// path. A path alone is a GET.
     #[arg(value_name = "METHOD|OPERATION")]
     target: Option<String>,
 
@@ -33,7 +32,8 @@ pub(crate) struct ApiArgs {
     #[arg(value_name = "PATH")]
     path: Option<String>,
 
-    /// A path parameter, as key=value, for an operation ID's path.
+    /// A path parameter, as key=value, for an operation ID's path. Apps,
+    /// pipelines and builds go by name or number too, such as build_id=Kite#12.
     #[arg(short = 'p', long = "path-param", value_name = "KEY=VALUE")]
     path_params: Vec<String>,
 
@@ -68,6 +68,11 @@ pub(crate) struct ApiArgs {
     #[arg(long)]
     list: bool,
 
+    /// Say what the operation takes and answers with instead of calling it.
+    /// Also takes the name of a schema that another description mentions.
+    #[arg(long, conflicts_with_all = ["list", "path"], requires = "target")]
+    describe: bool,
+
     /// With --list, only operations with this tag, such as Builds.
     #[arg(long, requires = "list")]
     tag: Option<String>,
@@ -84,53 +89,6 @@ pub(crate) struct ApiArgs {
     /// stderr too.
     #[arg(long)]
     json: bool,
-}
-
-/// One operation of the OpenAPI document.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-pub(crate) struct Operation {
-    pub(crate) id: String,
-    pub(crate) method: String,
-    pub(crate) path: String,
-    pub(crate) summary: Option<String>,
-    pub(crate) tags: Vec<String>,
-}
-
-pub(crate) fn operations() -> anyhow::Result<Vec<Operation>> {
-    let spec: serde_json::Value =
-        serde_json::from_str(OPENAPI).context("the embedded OpenAPI document is not valid")?;
-    let mut operations = Vec::new();
-    let paths = spec["paths"].as_object().cloned().unwrap_or_default();
-    for (path, item) in paths {
-        let Some(item) = item.as_object() else {
-            continue;
-        };
-        for (method, operation) in item {
-            let method = method.to_ascii_uppercase();
-            if !METHODS.contains(&method.as_str()) {
-                continue;
-            }
-            let Some(id) = operation["operationId"].as_str() else {
-                continue;
-            };
-            operations.push(Operation {
-                id: id.to_string(),
-                method,
-                path: path.clone(),
-                summary: operation["summary"].as_str().map(str::to_string),
-                tags: operation["tags"]
-                    .as_array()
-                    .map(|tags| {
-                        tags.iter()
-                            .filter_map(|tag| tag.as_str().map(str::to_string))
-                            .collect()
-                    })
-                    .unwrap_or_default(),
-            });
-        }
-    }
-    operations.sort_by(|a, b| a.path.cmp(&b.path).then(a.method.cmp(&b.method)));
-    Ok(operations)
 }
 
 fn key_value(raw: &str, flag: &str) -> anyhow::Result<(String, String)> {
@@ -178,6 +136,145 @@ fn fill_path(template: &str, params: &BTreeMap<String, String>) -> anyhow::Resul
     Ok(out)
 }
 
+/// The operation with this ID, or an error that names those that fit.
+fn operation(id: &str) -> anyhow::Result<&'static Operation> {
+    contract::operation(id).ok_or_else(|| {
+        let found = crate::find_command::find(&crate::help::command(), &id.replace('_', " "), 20);
+        let close: Vec<&str> = found
+            .iter()
+            .filter_map(|found| found.command.strip_prefix("oore api "))
+            .take(5)
+            .collect();
+        CliError::usage(format!("no operation is called '{id}'"))
+            .with_hint(if close.is_empty() {
+                "Run `oore api --list` to see the operations.".to_string()
+            } else {
+                format!("Did you mean {}?", close.join(", "))
+            })
+            .into()
+    })
+}
+
+/// A call with a place for everything it needs.
+fn example(operation: &Operation) -> String {
+    let mut line = format!("oore api {}", operation.id);
+    let required = |schema: &serde_json::Value| -> Vec<String> {
+        let names = schema["required"].as_array().into_iter().flatten();
+        names
+            .filter_map(|name| name.as_str().map(str::to_string))
+            .collect()
+    };
+    for name in required(&operation.parameters) {
+        let flag = if operation.in_path.contains(&name) {
+            "-p"
+        } else {
+            "-q"
+        };
+        line.push_str(&format!(" {flag} {name}=..."));
+    }
+    if let Some(body) = operation.body() {
+        for name in required(&body) {
+            let flag = if body["properties"][&name]["type"] == "string" {
+                "-f"
+            } else {
+                "-F"
+            };
+            line.push_str(&format!(" {flag} {name}=..."));
+        }
+    }
+    line
+}
+
+/// One row for each field, with inner fields as `outer.inner`.
+fn field_rows(schema: &serde_json::Value, outer: &str, rows: &mut Vec<Vec<String>>) {
+    for (name, field) in schema["properties"].as_object().into_iter().flatten() {
+        let name = format!("{outer}{name}");
+        let is_list = field["items"].is_object();
+        let of = if is_list { &field["items"] } else { field };
+        let kind = match (of["schema"].as_str(), of["type"].as_str()) {
+            (Some(schema), _) => schema,
+            (None, Some(kind)) => kind,
+            (None, None) if of["enum"].is_array() => "string",
+            (None, None) => "any",
+        };
+        let is_required = schema["required"].as_array().is_some_and(|required| {
+            required
+                .iter()
+                .any(|r| *r == *name.trim_start_matches(outer))
+        });
+        let mut about: Vec<String> = Vec::new();
+        if is_required {
+            about.push("Required.".into());
+        }
+        if let Some(allowed) = of["enum"].as_array() {
+            let allowed: Vec<&str> = allowed.iter().filter_map(|value| value.as_str()).collect();
+            about.push(format!("One of {}.", allowed.join(", ")));
+        }
+        if let Some(text) = field["description"].as_str() {
+            about.push(text.split_whitespace().collect::<Vec<_>>().join(" "));
+        }
+        rows.push(vec![
+            name.clone(),
+            format!("{kind}{}", if is_list { "[]" } else { "" }),
+            about.join(" "),
+        ]);
+        let inner = if is_list {
+            format!("{name}[].")
+        } else {
+            format!("{name}.")
+        };
+        field_rows(of, &inner, rows);
+    }
+}
+
+fn describe(name: &str, json: bool) -> anyhow::Result<()> {
+    use oore_ops::text::render_table;
+    let table = |schema: &serde_json::Value| {
+        let mut rows = Vec::new();
+        field_rows(schema, "", &mut rows);
+        render_table(&["FIELD", "TYPE", "WHAT IT IS"], &rows)
+    };
+    if contract::operation(name).is_none()
+        && let Some(schema) = contract::schema(name)
+    {
+        if json {
+            return print_json(&schema);
+        }
+        print!("{}", table(&schema));
+        return Ok(());
+    }
+    let operation = operation(name)?;
+    let example = example(operation);
+    if json {
+        let mut value = operation.describe();
+        value["example"] = example.into();
+        return print_json(&value);
+    }
+    println!(
+        "{}  ({} {})",
+        operation.summary, operation.method, operation.path
+    );
+    if !operation.about.is_empty() {
+        println!("\n{}", operation.about);
+    }
+    println!("\n  {example}");
+    if operation.parameters["properties"]
+        .as_object()
+        .is_some_and(|fields| !fields.is_empty())
+    {
+        println!("\nParameters (-p in the path, -q in the query)");
+        print!("{}", table(&operation.parameters));
+    }
+    if let Some(body) = operation.body() {
+        println!("\nBody (-f for text, -F for JSON, --input for a whole file)");
+        print!("{}", table(&body));
+    }
+    if !operation.returns.is_empty() {
+        println!("\nAnswers with {}", operation.returns.join(", "));
+    }
+    Ok(())
+}
+
 /// The method and path a call goes to.
 fn target(args: &ApiArgs) -> anyhow::Result<(reqwest::Method, String)> {
     let first = args.target.as_deref().map(str::trim).unwrap_or_default();
@@ -219,25 +316,7 @@ fn target(args: &ApiArgs) -> anyhow::Result<(reqwest::Method, String)> {
         ))
         .into());
     }
-    let operations = operations()?;
-    let operation = operations
-        .iter()
-        .find(|operation| operation.id == first)
-        .ok_or_else(|| {
-            let close: Vec<&str> = operations
-                .iter()
-                .filter(|operation| operation.id.contains(first) || first.contains(&operation.id))
-                .take(5)
-                .map(|operation| operation.id.as_str())
-                .collect();
-            let mut error = CliError::usage(format!("no operation is called '{first}'"));
-            error = if close.is_empty() {
-                error.with_hint("Run `oore api --list` to see the operations.")
-            } else {
-                error.with_hint(format!("Did you mean {}?", close.join(", ")))
-            };
-            error
-        })?;
+    let operation = operation(first)?;
     let method = reqwest::Method::from_bytes(operation.method.as_bytes())?;
     Ok((method, fill_path(&operation.path, &params)?))
 }
@@ -283,28 +362,32 @@ fn list_field(value: &serde_json::Value) -> Option<String> {
 }
 
 fn list_operations(args: &ApiArgs) -> anyhow::Result<()> {
-    let operations: Vec<Operation> = operations()?
-        .into_iter()
-        .filter(|operation| {
-            args.tag.as_deref().is_none_or(|tag| {
-                operation
-                    .tags
-                    .iter()
-                    .any(|candidate| candidate.eq_ignore_ascii_case(tag.trim()))
-            })
-        })
-        .collect();
+    let operations = OPERATIONS.iter().filter(|operation| {
+        args.tag
+            .as_deref()
+            .is_none_or(|tag| operation.area.eq_ignore_ascii_case(tag.trim()))
+    });
     if args.json {
+        let operations: Vec<_> = operations
+            .map(|operation| {
+                serde_json::json!({
+                    "id": operation.id,
+                    "method": operation.method,
+                    "path": operation.path,
+                    "summary": operation.summary,
+                    "tags": [operation.area],
+                })
+            })
+            .collect();
         return print_json(&operations);
     }
     let rows: Vec<Vec<String>> = operations
-        .iter()
         .map(|operation| {
             vec![
                 operation.id.clone(),
                 operation.method.clone(),
                 operation.path.clone(),
-                operation.summary.clone().unwrap_or_default(),
+                operation.summary.clone(),
             ]
         })
         .collect();
@@ -362,11 +445,48 @@ async fn call(
     Err(CliError::from_api(status, &format!("{method} {path}"), &text).into())
 }
 
-pub(crate) async fn handle_api(args: ApiArgs) -> anyhow::Result<()> {
+/// Puts IDs in place of the names of apps, pipelines and builds. Only for an
+/// operation ID: a method and path go out as they were written.
+async fn resolve_names(api: &Api, args: &mut ApiArgs) -> anyhow::Result<()> {
+    let cx = crate::ops::context(api);
+    let ApiArgs {
+        path_params,
+        query,
+        fields,
+        ..
+    } = args;
+    for pair in path_params.iter_mut().chain(query).chain(fields) {
+        if let Some((field, value)) = pair.split_once('=') {
+            let id = oore_ops::names::id_for(&cx, field, value)
+                .await
+                .map_err(crate::ops::into_cli)?;
+            *pair = format!("{field}={id}");
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn handle_api(mut args: ApiArgs) -> anyhow::Result<()> {
     if args.list {
         return list_operations(&args);
     }
+    if let (true, Some(target)) = (args.describe, args.target.as_deref()) {
+        return describe(target.trim(), args.json);
+    }
     crate::approval_wait::wait_for_approval(args.wait);
+    if args.path.is_none() {
+        // A path alone is read.
+        args.path = args.target.take_if(|target| target.starts_with('/'));
+        if args.path.is_some() {
+            args.target = Some("GET".into());
+        }
+    }
+    // Says what is missing before anything goes out.
+    target(&args)?;
+    let api = Api::connect(&args.connection)?;
+    if args.path.is_none() {
+        resolve_names(&api, &mut args).await?;
+    }
     let (method, path) = target(&args)?;
     let mut query = Vec::new();
     for raw in &args.query {
@@ -382,7 +502,6 @@ pub(crate) async fn handle_api(args: ApiArgs) -> anyhow::Result<()> {
         }
         body = None;
     }
-    let api = Api::connect(&args.connection)?;
 
     if args.paginate {
         let page_size = query
@@ -468,19 +587,16 @@ mod tests {
     }
 
     #[test]
-    fn every_operation_in_the_spec_is_listed_once() {
-        let operations = operations().unwrap();
-        assert!(operations.len() > 200);
-        let mut ids: Vec<&str> = operations.iter().map(|op| op.id.as_str()).collect();
-        ids.sort_unstable();
-        let before = ids.len();
-        ids.dedup();
-        assert_eq!(before, ids.len(), "operation IDs are unique");
-        let list = operations.iter().find(|op| op.id == "list_builds").unwrap();
+    fn a_description_shows_a_call_and_its_fields() {
+        let operation = operation("add_project_member").unwrap();
         assert_eq!(
-            (list.method.as_str(), list.path.as_str()),
-            ("GET", "/v1/builds")
+            example(operation),
+            "oore api add_project_member -p project_id=... -f user_id=... -f role=..."
         );
+        let mut rows = Vec::new();
+        field_rows(&operation.body().unwrap(), "", &mut rows);
+        let role = rows.iter().find(|row| row[0] == "role").unwrap();
+        assert!(role[2].starts_with("Required. One of "), "{role:?}");
     }
 
     #[test]

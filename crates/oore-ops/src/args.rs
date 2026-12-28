@@ -16,6 +16,12 @@ impl Id {
     }
 }
 
+impl From<&str> for Id {
+    fn from(value: &str) -> Self {
+        Self(value.trim().to_string())
+    }
+}
+
 impl FromStr for Id {
     type Err = &'static str;
 

@@ -16,7 +16,7 @@ fn no_files(_: &str) -> Result<ReleaseNotesLocale, String> {
 #[serde(deny_unknown_fields)]
 pub struct SetReleaseNotes {
     /// App the version belongs to. Takes a name or an ID.
-    #[arg(long = "project", value_name = "APP")]
+    #[arg(long = "app", alias = "project", value_name = "APP")]
     pub app: Id,
 
     /// App version, as in pubspec.yaml without the +build number, such as

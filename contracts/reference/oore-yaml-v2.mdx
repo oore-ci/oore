@@ -309,7 +309,7 @@ file with different gates or identities. See
 | `play.track`                           | `android` | `internal`, `closed`, `open`, `production`, or a custom track name.                                                                                                           |
 | `play.rollout`                         | `android` | Staged rollout as a fraction greater than 0 and at most 1, such as `0.05` for 5%. Left out, the Google Play settings decide.                                                  |
 | `play.draft`                           | `android` | `true` creates a draft release in Play Console instead of rolling out. Left out, the Google Play settings decide.                                                             |
-| `play.service_account`                 | `android` | Name of the secret holding the Google service account JSON key. Left out, the account connected on the app's Stores tab is used.                                              |
+| `play.service_account`                 | `android` | Name of the secret holding the Google service account JSON key. Left out, the account connected on the app's Releases tab is used.                                            |
 | `play.listing_dir`                     | `android` | Repository directory with the store listing in fastlane's layout, such as `fastlane/metadata/android`. Sent with every upload.                                                |
 | `play.in_app_update_priority`          | `android` | How urgent the update is for Google's in-app updates, 0 to 5.                                                                                                                 |
 | `play.upload_mapping`                  | `android` | `false` leaves out R8's `mapping.txt`. Left out, it is uploaded when the build made one.                                                                                      |
@@ -367,7 +367,7 @@ workflows:
   approve it.
 - The key is checked when the build is created: a key the app does not have,
   or a track on the other store, refuses a manual build, and fails a webhook
-  or scheduled build at its signing step. `oore pipeline validate --project`
+  or scheduled build at its signing step. `oore pipeline validate --app`
   checks the keys before you push.
 
 `track` and `group` can use `${{ vars.NAME }}`, so a workflow can change them
@@ -480,7 +480,7 @@ its publishing off, without changing the file. See
 Oore checks the names when a build is created. A name the library does not
 hold, or an identity of the wrong kind, refuses a manual build with
 `invalid_signing`; a build started by a webhook fails at its signing step
-with the same message. `oore pipeline validate --project` runs the same checks
+with the same message. `oore pipeline validate --app` runs the same checks
 before you push, and `oore pipeline plan` prints the identities each workflow
 names.
 

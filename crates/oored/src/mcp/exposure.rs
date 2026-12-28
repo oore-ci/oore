@@ -1,12 +1,14 @@
-//! What agents may read over MCP, one label per API operation that reads.
+//! What agents may do over MCP, one label per API operation.
 //!
-//! Every `GET` needs a label, and a test fails without one, so a new
-//! endpoint is out of reach until someone decides. Operations that change
-//! something are reachable only through a tool of their own.
+//! Every operation needs a label, and a test fails without one, so a new
+//! endpoint is out of reach until someone decides.
 //!
 //! Before giving an operation [`Exposure::Read`] or [`Exposure::AdminRead`],
 //! check that it changes nothing, not even an audit entry, and returns no
-//! secret. A test finds the fields that look like one.
+//! secret. [`Exposure::Change`] is for what can be changed back and takes no
+//! key or password. It must not decide who may use Oore, who approves a
+//! release, or where Oore sends data. Tests find the fields that look like a
+//! secret.
 
 /// How an agent reaches an API operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,11 +20,26 @@ pub enum Exposure {
     /// Readable only with separate consent: people, settings, the audit log
     /// and the names of secrets.
     AdminRead,
+    /// Changes something, for a token that was given a managing ability.
+    Change,
     /// Not over MCP, and why.
     Never(&'static str),
 }
 
-use Exposure::{AdminRead, Never, Read, Tool};
+use Exposure::{AdminRead, Change, Never, Read, Tool};
+
+const PERSON: Exposure = Never("a person decides this");
+const ACCESS: Exposure = Never("it decides who may do what");
+const KEYS: Exposure = Never("keys and passwords do not go through an agent");
+const DELETES: Exposure = Never("it deletes for good");
+const SETTINGS: Exposure = Never("a setting of the whole instance");
+const LINKS: Exposure = Never("links anyone can open");
+const BROWSER: Exposure = Never("needs a browser");
+const OWN: Exposure = Never("a person's own");
+const SIGN_IN: Exposure = Never("sign-in");
+const SETUP: Exposure = Never("instance setup");
+const RUNNERS: Exposure = Never("for runners");
+const HOOKS: Exposure = Never("for GitHub and GitLab");
 
 /// The label of each operation, by operation ID.
 pub const EXPOSURE: &[(&str, Exposure)] = &[
@@ -192,7 +209,7 @@ pub const EXPOSURE: &[(&str, Exposure)] = &[
     ("get_mcp_oauth_request", Never("sign-in")),
     (
         "get_openapi_spec",
-        Never("the contract itself; find_data searches it"),
+        Never("the contract itself; find searches it"),
     ),
     (
         "list_latest_install_links",
@@ -232,11 +249,176 @@ pub const EXPOSURE: &[(&str, Exposure)] = &[
         Never("runs checks and writes to the audit log"),
     ),
     ("get_setup_summary", Never("instance setup")),
+    ("keep_build", Change),
+    ("unkeep_build", Change),
+    ("explain_build", Change),
+    ("sync_installations", Change),
+    ("check_gitlab_personal_token", Change),
+    ("plan_pipeline", Change),
+    ("export_pipeline_yaml", Change),
+    ("import_pipeline_yaml", Change),
+    ("create_pipeline", Change),
+    ("update_pipeline", Change),
+    ("update_pipeline_workflow_settings", Change),
+    ("create_project", Change),
+    ("create_sample_project", Change),
+    ("update_project", Change),
+    ("add_project_favorite", Change),
+    ("remove_project_favorite", Change),
+    ("refresh_repository_config_files", Change),
+    ("update_project_firebase", Change),
+    ("update_project_app_store_connection", Change),
+    ("test_project_app_store_connection", Change),
+    ("update_project_google_play_connection", Change),
+    ("test_project_google_play_connection", Change),
+    ("set_release_freeze", Change),
+    ("delete_release_freeze", Change),
+    ("create_release", Change),
+    ("sync_store_releases", Change),
+    ("attach_schedule_release", Change),
+    ("detach_schedule_release", Change),
+    ("mark_rejected_release", Change),
+    ("mark_sent_for_review_release", Change),
+    ("pull_from_review_release", Change),
+    ("resubmit_release", Change),
+    ("schedule_submission", Change),
+    ("cancel_submission", Change),
+    ("refresh_store_vitals", Change),
+    ("update_runner", Change),
+    ("purge_runner_caches", Change),
+    ("create_tester_group", Change),
+    ("update_tester_group", Change),
+    ("test_notification_channel", Change),
+    ("approve_approval_request", PERSON),
+    ("deny_approval_request", PERSON),
+    ("approve_build", PERSON),
+    ("reject_build", PERSON),
+    ("approve_promotion", PERSON),
+    ("reject_promotion", PERSON),
+    ("approve_device_login", PERSON),
+    ("deny_device_login", PERSON),
+    ("approve_mcp_oauth_request", PERSON),
+    ("deny_mcp_oauth_request", PERSON),
+    ("invite_user", ACCESS),
+    ("delete_user", ACCESS),
+    ("re_enable_user", ACCESS),
+    ("update_user_role", ACCESS),
+    ("create_service_account", ACCESS),
+    ("add_project_member", ACCESS),
+    ("remove_project_member", ACCESS),
+    ("update_project_member", ACCESS),
+    ("create_project_environment", ACCESS),
+    ("update_project_environment", ACCESS),
+    ("create_api_token", ACCESS),
+    ("revoke_api_token", ACCESS),
+    ("create_app_store_connect_key", KEYS),
+    ("update_app_store_connect_key", KEYS),
+    ("create_pipeline_secret", KEYS),
+    ("rotate_pipeline_secret", KEYS),
+    ("create_project_secret", KEYS),
+    ("rotate_project_secret", KEYS),
+    ("create_instance_secret", KEYS),
+    ("rotate_instance_secret", KEYS),
+    ("create_signing_identity", KEYS),
+    ("update_signing_identity", KEYS),
+    ("update_credential", KEYS),
+    ("detach_credential", KEYS),
+    ("replace_gitlab_personal_token", KEYS),
+    ("rotate_gitlab_repository_webhook_secret", KEYS),
+    ("delete_app_store_connect_key", DELETES),
+    ("delete_credential", DELETES),
+    ("delete_local_git_integration", DELETES),
+    ("delete_integration", DELETES),
+    ("delete_pipeline", DELETES),
+    ("delete_pipeline_secret", DELETES),
+    ("delete_project", DELETES),
+    ("delete_project_environment", DELETES),
+    ("delete_project_firebase", DELETES),
+    ("delete_project_app_store_connection", DELETES),
+    ("delete_project_google_play_connection", DELETES),
+    ("remove_project_logo", DELETES),
+    ("delete_project_secret", DELETES),
+    ("delete_signing_identity", DELETES),
+    ("delete_instance_secret", DELETES),
+    ("delete_notification_channel", DELETES),
+    ("delete_tester_group", DELETES),
+    ("delete_runner", DELETES),
+    ("update_project_retention", DELETES),
+    ("delete_project_retention", DELETES),
+    ("update_retention_policy", DELETES),
+    ("update_ai_settings", SETTINGS),
+    ("test_ai_settings", SETTINGS),
+    ("update_artifact_storage_settings", SETTINGS),
+    ("update_external_access_network_settings", SETTINGS),
+    ("configure_external_access_oidc", SETTINGS),
+    ("test_oidc_connection", SETTINGS),
+    ("update_external_access_trusted_proxy_settings", SETTINGS),
+    ("create_notification_channel", SETTINGS),
+    ("update_notification_channel", SETTINGS),
+    ("update_instance_preferences", SETTINGS),
+    ("start_runtime_update", SETTINGS),
+    ("create_local_git_integration", SETTINGS),
+    ("revoke_scoped_download_token", LINKS),
+    ("generate_download_link", LINKS),
+    ("create_scoped_download_token", LINKS),
+    ("create_latest_install_link", LINKS),
+    ("delete_latest_install_link", LINKS),
+    ("create_device_registration", LINKS),
+    ("github_complete", BROWSER),
+    ("github_start", BROWSER),
+    ("gitlab_authorize", BROWSER),
+    ("gitlab_start", BROWSER),
+    ("frontend_pair", BROWSER),
+    ("subscribe_web_push", BROWSER),
+    ("send_test_web_push", BROWSER),
+    ("unsubscribe_web_push", BROWSER),
+    ("create_stream_token", BROWSER),
+    ("set_project_logo", BROWSER),
+    ("create_build_feedback", OWN),
+    ("mark_operator_incident_read", OWN),
+    ("send_weekly_digest", OWN),
+    ("update_notification_preferences", OWN),
+    ("start_device_login", SIGN_IN),
+    ("poll_device_login", SIGN_IN),
+    ("local_login", SIGN_IN),
+    ("logout", SIGN_IN),
+    ("oidc_callback", SIGN_IN),
+    ("trusted_proxy_login", SIGN_IN),
+    ("verify_bootstrap_token", SETUP),
+    ("complete_setup", SETUP),
+    ("setup_local_owner_create", SETUP),
+    ("configure_oidc", SETUP),
+    ("setup_owner_claim_trusted_proxy", SETUP),
+    ("setup_oidc_start", SETUP),
+    ("setup_oidc_verify", SETUP),
+    ("setup_preferences", SETUP),
+    ("setup_trusted_proxy_configure", SETUP),
+    ("upload_local_artifact", RUNNERS),
+    ("register_runner", RUNNERS),
+    ("claim_job", RUNNERS),
+    ("runner_heartbeat", RUNNERS),
+    ("report_job_analysis", RUNNERS),
+    ("check_job_app_store_preflight", RUNNERS),
+    ("create_artifact", RUNNERS),
+    ("abort_artifact", RUNNERS),
+    ("complete_artifact", RUNNERS),
+    ("gitlab_checkout_upload_pack", RUNNERS),
+    ("report_build_identity", RUNNERS),
+    ("append_build_logs", RUNNERS),
+    ("report_job_publish_result", RUNNERS),
+    ("report_job_rehearsal", RUNNERS),
+    ("update_job_status", RUNNERS),
+    ("report_job_test_results", RUNNERS),
+    ("github_webhook", HOOKS),
+    ("gitlab_webhook", HOOKS),
+    (
+        "list_build_artifacts",
+        Never("for the web app; list_artifacts reads one build's files"),
+    ),
     ("get_web_push_config", Never("for the browser")),
 ];
 
-/// The label of an operation, or `None` for one that changes something and
-/// has no tool.
+/// The label of an operation.
 pub fn of(operation_id: &str) -> Option<Exposure> {
     EXPOSURE
         .iter()
@@ -301,7 +483,7 @@ mod tests {
     ];
 
     fn spec() -> Value {
-        serde_json::from_str(crate::meta::OPENAPI_JSON).unwrap()
+        serde_json::from_str(oore_ops::contract::OPENAPI).unwrap()
     }
 
     /// `(method, operation)` of every operation.
@@ -321,17 +503,17 @@ mod tests {
     }
 
     #[test]
-    fn every_read_has_one_label() {
+    fn every_operation_has_one_label() {
         let spec = spec();
         let operations = operations(&spec);
         let unlabelled: Vec<&str> = operations
             .iter()
-            .filter(|(method, operation)| *method == "get" && of(id(operation)).is_none())
+            .filter(|(_, operation)| of(id(operation)).is_none())
             .map(|(_, operation)| id(operation))
             .collect();
         assert!(
             unlabelled.is_empty(),
-            "decide in mcp/exposure.rs whether agents may read {unlabelled:?}"
+            "decide in mcp/exposure.rs whether agents may use {unlabelled:?}"
         );
 
         let known: BTreeSet<&str> = operations.iter().map(|(_, o)| id(o)).collect();
@@ -388,6 +570,41 @@ mod tests {
         );
         let stale: Vec<_> = reviewed.difference(&found).collect();
         assert!(stale.is_empty(), "no longer readable: {stale:?}");
+    }
+
+    /// `change_data` takes these though they are named like a secret.
+    const NAMES_OF_KEYS: &[&str] = &[
+        // The ID of a saved key, and the name of a saved secret.
+        "credential_id",
+        "service_account_secret",
+    ];
+
+    #[test]
+    fn changes_take_no_secret() {
+        let spec = spec();
+        let mut found = BTreeSet::new();
+        for (_, operation) in operations(&spec) {
+            if of(id(operation)) != Some(Change) {
+                continue;
+            }
+            let body = &operation["requestBody"]["content"]["application/json"]["schema"];
+            let mut fields = BTreeSet::new();
+            suspicious(
+                &spec,
+                body,
+                id(operation),
+                &mut BTreeSet::new(),
+                &mut fields,
+            );
+            found.extend(fields.into_iter().filter(|field| {
+                let name = field.rsplit('.').next().unwrap();
+                looks_secret(name) && !NAMES_OF_KEYS.contains(&name)
+            }));
+        }
+        assert!(
+            found.is_empty(),
+            "label the operation Never, or add a field that only names a key: {found:#?}"
+        );
     }
 
     /// Adds the fields under `schema` that are named like a secret and hold

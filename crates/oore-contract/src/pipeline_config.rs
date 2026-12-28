@@ -456,7 +456,7 @@ impl PlanPublish {
                     }
                     None => {
                         return Err(format!(
-                            "{} names no Google Play service account and the app has none connected. Connect Google Play on the app's Stores tab, or add `service_account` with the name of the secret that holds the key",
+                            "{} names no Google Play service account and the app has none connected. Connect Google Play on the app's Releases tab, or add `service_account` with the name of the secret that holds the key",
                             play.source
                         ));
                     }
@@ -5120,7 +5120,7 @@ mod tests {
             "{play}"
         );
         assert!(
-            play.contains("Connect Google Play on the app's Stores tab"),
+            play.contains("Connect Google Play on the app's Releases tab"),
             "{play}"
         );
         let app_store = effective.app_store.unwrap_err();

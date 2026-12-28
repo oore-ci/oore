@@ -1,0 +1,24 @@
+# Send builds to Google Play
+
+Give Oore a service account, connect the app, and name a track in the pipeline file.
+
+1. The app must exist in Play Console with one release uploaded by hand. Google does not let the API make the first one.
+2. Get a key: in https://console.cloud.google.com/iam-admin/serviceaccounts make a service account, then **Keys > Add key > JSON**. Invite its email in Play Console under **Users and permissions**, with release permissions for the app.
+3. Connect the app, on the computer that has the file: `oore store connect google-play --app Kite --key play.json --package com.example.kite`. Add `--shared` when every app is in the same Play account. An account that Oore already has needs no `--key`. In the web app: the app's **Releases** tab.
+4. See whether Google answers: `oore store status --app Kite`. It says what is wrong and where to fix it.
+5. Say where builds go, in the pipeline file of a signed `.aab` build (see signing-android):
+
+   ```yaml
+   targets:
+     android:
+       build: flutter build appbundle --release
+       artifacts: ['build/app/outputs/bundle/release/*.aab']
+       publish:
+         play: { track: internal }
+   ```
+
+   Tracks are `internal`, `closed`, `open`, `production` or a custom name. `rollout: 0.05` starts with 5% of users, `draft: true` leaves the release for you to start.
+
+6. Check what Google would refuse: `[get_store_readiness]`. Then build.
+
+Each upload needs a higher version code: the number after `+` in `pubspec.yaml`. What comes after the upload: the releases guide. Never paste the key into a chat with an agent.

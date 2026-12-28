@@ -41,7 +41,7 @@ pub(crate) const CATALOG: &[CodeAdvice] = &[
     advice(
         "ai_not_enabled",
         false,
-        "The owner turns on AI explanations in Settings > General, with a provider and API key. `oore build why` works without them.",
+        "The owner turns on AI explanations in Settings > AI and agents, with a provider and API key. `oore build why` works without them.",
     ),
     advice(
         "ai_owner_required",
@@ -51,7 +51,7 @@ pub(crate) const CATALOG: &[CodeAdvice] = &[
     advice(
         "ai_api_key_required",
         false,
-        "Send `api_key` with the provider's API key, or set it in Settings > General.",
+        "Send `api_key` with the provider's API key, or set it in Settings > AI and agents.",
     ),
     advice(
         "ai_base_url_required",
@@ -812,28 +812,22 @@ mod tests {
 
     /// Messages send people to screens. These are the ones the web app has;
     /// change them here when it does.
-    const SETTINGS_PAGES: [&str; 11] = [
+    const SETTINGS_PAGES: [&str; 12] = [
         "General",
-        "Updates",
-        "Runners",
-        "Sources",
-        "Storage",
-        "Secrets and credentials",
         "Notifications",
-        "Tester groups",
-        "Users",
+        "AI and agents",
+        "Git sources",
+        "Store accounts",
+        "Signing and secrets",
         "API tokens",
+        "Users",
         "Audit log",
+        "Runners",
+        "Storage",
+        "Updates",
     ];
-    const APP_TABS: [&str; 8] = [
-        "Overview",
-        "Pipelines",
-        "Builds",
-        "Releases",
-        "Stores",
-        "Health",
-        "Credentials",
-        "Settings",
+    const APP_TABS: [&str; 6] = [
+        "Overview", "Builds", "Testers", "Releases", "Health", "Settings",
     ];
     const REMOVED: [&str; 5] = [
         "Publish settings",

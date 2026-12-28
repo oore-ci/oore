@@ -44,6 +44,18 @@ pub fn describe(entry: &Entry) -> Tool {
     .with_raw_output_schema(Arc::new(output))
 }
 
+/// How the shared operations run here.
+pub fn context(api: &ApiClient) -> Cx<'_> {
+    Cx {
+        api,
+        longest_wait: Some(LONGEST_WAIT),
+        poll: POLL,
+        here: None,
+        // Answers are plain JSON, so there is nowhere to send progress.
+        report: &|_, _| Ok(()),
+    }
+}
+
 pub async fn call(
     entry: &Entry,
     api: &ApiClient,
@@ -52,13 +64,7 @@ pub async fn call(
 ) -> Result<Value, ToolError> {
     arguments::check(&Value::Object((entry.input_schema)()), &arguments)
         .map_err(ToolError::usage)?;
-    let cx = Cx {
-        api,
-        longest_wait: Some(LONGEST_WAIT),
-        poll: POLL,
-        // Answers are plain JSON, so there is nowhere to send progress.
-        report: &|_, _| Ok(()),
-    };
+    let cx = context(api);
     tokio::select! {
         answer = (entry.call)(arguments, &cx) => answer.map_err(Into::into),
         () = cancel.cancelled() => Err(ToolError::usage("The call was cancelled.")),
@@ -102,7 +108,7 @@ mod tests {
     }
 
     fn operation_id(method: &str, path: &str) -> String {
-        let spec: Value = serde_json::from_str(crate::meta::OPENAPI_JSON).unwrap();
+        let spec: Value = serde_json::from_str(oore_ops::contract::OPENAPI).unwrap();
         let wanted: Vec<&str> = path.split('/').collect();
         let fits = |template: &str| {
             let parts: Vec<&str> = template.split('/').collect();
@@ -211,6 +217,7 @@ mod tests {
             api: &api,
             longest_wait: Some(Duration::from_secs(1)),
             poll: Duration::from_secs(1),
+            here: None,
             report: &|_, _| Ok(()),
         };
         let Value::Object(arguments) = arguments else {
@@ -239,6 +246,7 @@ mod tests {
             let arguments = match entry.meta.tool {
                 "get_build" | "diagnose_build" | "wait_for_build" => json!({"build_id": "b1"}),
                 "list_apps" => json!({"search": "kite"}),
+                "next_steps" => json!({"app": "Kite"}),
                 "list_pipelines" => json!({"app": "Kite"}),
                 "list_workflows" | "get_store_readiness" => json!({"pipeline": "Android"}),
                 "validate_pipeline_file" => json!({"yaml": "version: 9"}),
@@ -283,7 +291,7 @@ mod tests {
     /// label cannot send an agent to a tool that does not read it.
     #[test]
     fn labels_name_tools_that_make_the_call() {
-        let spec = crate::meta::OPENAPI_JSON.replace("\": \"", "\":\"");
+        let spec = oore_ops::contract::OPENAPI.replace("\": \"", "\":\"");
         for (id, exposure) in exposure::EXPOSURE {
             if let Exposure::Tool(tool) = exposure
                 && let Some(entry) = oore_ops::find(tool)

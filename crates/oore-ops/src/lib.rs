@@ -14,13 +14,18 @@ pub mod app;
 pub mod approval;
 pub mod args;
 pub mod build;
+pub mod contract;
 pub mod exit;
+pub mod guides;
 pub mod logs;
+pub mod names;
+pub mod next;
 pub mod notes;
 mod op;
 pub mod pipeline;
 pub mod release;
 mod schema;
+pub mod search;
 pub mod tester;
 pub mod text;
 

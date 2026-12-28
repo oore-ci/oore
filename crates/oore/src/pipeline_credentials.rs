@@ -1,5 +1,5 @@
 //! The credentials a `.oore.yaml` file names. `oore pipeline plan` prints
-//! them per workflow, and `oore pipeline validate --project` checks them, and
+//! them per workflow, and `oore pipeline validate --app` checks them, and
 //! every `${{ secrets.NAME }}` reference, against the project's signing
 //! library and secrets.
 //!
@@ -313,7 +313,7 @@ pub(crate) fn check_credentials(
                 push_once(
                     &mut outcome.errors,
                     format!(
-                        "{} names signing identity '{}', which project {project_id} does not have; add it under Signing files on the app's Credentials tab",
+                        "{} names signing identity '{}', which project {project_id} does not have; add it under Signing files on the app's Settings tab",
                         named.field, named.name
                     ),
                 );
@@ -515,22 +515,22 @@ pub(crate) struct ProjectCheck {
     pub(crate) notes: Vec<String>,
 }
 
-/// `oore pipeline validate --project`: check the file's names through the API.
+/// `oore pipeline validate --app`: check the file's names through the API.
 pub(crate) async fn validate_against_project(
     path: &str,
     config: &RepositoryConfig,
-    project_id: &str,
-    pipeline_id: Option<&str>,
+    app: &str,
+    pipeline: Option<&str>,
     connection: &ApiConnectionArgs,
 ) -> anyhow::Result<ProjectCheck> {
-    let project_id = project_id.trim();
-    let pipeline_id = pipeline_id.map(str::trim).filter(|id| !id.is_empty());
-    if project_id.is_empty() {
-        anyhow::bail!("--project must name a project id");
-    }
     let plans = plan_every_workflow(config)?;
     let api = Api::connect(connection)?;
-    let project = load_project_credentials(&api, project_id, pipeline_id).await?;
+    let project_id = &crate::ops::app_id(&api, app).await?;
+    let pipeline_id = match pipeline {
+        Some(pipeline) => Some(crate::ops::pipeline_id(&api, pipeline, Some(project_id)).await?),
+        None => None,
+    };
+    let project = load_project_credentials(&api, project_id, pipeline_id.as_deref()).await?;
     let outcome = check_credentials(config, &plans, &project, project_id);
     for note in &outcome.notes {
         eprintln!("note: {note}");
@@ -540,7 +540,7 @@ pub(crate) async fn validate_against_project(
     }
     if !outcome.errors.is_empty() {
         anyhow::bail!(
-            "{path} has {} against project {project_id}",
+            "{path} has {} against app {app}",
             match outcome.errors.len() {
                 1 => "1 credential error".to_string(),
                 count => format!("{count} credential errors"),
@@ -549,7 +549,7 @@ pub(crate) async fn validate_against_project(
     }
     Ok(ProjectCheck {
         summary: format!(
-            "{path} is valid; checked {} against project {project_id}",
+            "{path} is valid; checked {} against app {app}",
             checked_summary(&outcome)
         ),
         notes: outcome.notes,
@@ -758,7 +758,7 @@ workflows:
             vec![
                 // Inherited by both workflows, reported once.
                 "signing.android names 'upload-key', which is an iOS distribution identity; android signing needs an Android keystore identity".to_string(),
-                "workflows.adhoc.signing.ios names signing identity 'coin-adhoc', which project proj-1 does not have; add it under Signing files on the app's Credentials tab".to_string(),
+                "workflows.adhoc.signing.ios names signing identity 'coin-adhoc', which project proj-1 does not have; add it under Signing files on the app's Settings tab".to_string(),
                 "workflow release uploads to App Store Connect, but workflows.release.signing.ios names 'coin-store', which holds ad hoc profiles; use an identity with App Store profiles".to_string(),
                 "workflows.release.targets.android.publish.play.service_account names secret 'PLAY_RELEASE', which is not a project, pipeline or instance secret".to_string(),
             ]

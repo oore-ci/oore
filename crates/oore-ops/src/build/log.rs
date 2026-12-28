@@ -1,8 +1,10 @@
-use oore_contract::BuildLogChunk;
+use oore_contract::{BuildDetailResponse, BuildLogChunk};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use super::{calls_to_find_a_build, is_finished, resolve};
 use crate::api::{OpError, Request};
+use crate::app::same_name;
 use crate::args::Id;
 use crate::logs::{LogFilter, LogLine, StepMarker, fetch_chunks, log_lines};
 use crate::text::filled;
@@ -18,10 +20,13 @@ const DEFAULT_LINES: usize = 100;
 #[derive(Debug, clap::Args, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ReadBuildLog {
-    /// The build's ID.
+    /// The build: its ID, its number as Oore shows it (12, or Kite#12 when
+    /// several apps have one), or latest.
+    #[arg(value_name = "BUILD")]
     pub build_id: Id,
 
-    /// Only the lines of this step, such as "Build Android".
+    /// Only the lines of this step, such as "Build Android". A part of the
+    /// name will do.
     #[arg(long)]
     pub step: Option<String>,
 
@@ -68,7 +73,7 @@ impl Op for ReadBuildLog {
         about: "Read a build's log.",
         for_agents: "Answers the last 100 lines unless tail says otherwise; narrow it with step \
                      and search.",
-        calls: &["get_build_logs", "get_instance_meta"],
+        calls: calls_to_find_a_build!["get_build_logs", "get_instance_meta", "get_build"],
         effect: Effect::Read,
         destructive: false,
         idempotent: true,
@@ -77,8 +82,11 @@ impl Op for ReadBuildLog {
     type View = BuildLogView;
 
     async fn run(&self, cx: &Cx<'_>) -> Result<BuildLog, OpError> {
-        let build_id = self.build_id.as_str();
-        let filter = self.filter();
+        let build_id = &resolve(cx, &self.build_id).await?;
+        let mut filter = self.filter();
+        if let Some(step) = &filter.step {
+            filter.step = Some(step_name(cx, build_id, step).await?);
+        }
         // An older daemon ignores the filters, so they run here instead.
         let on_server = filter.is_set() && server_filters(cx).await;
         let (chunks, total) = fetch_chunks(
@@ -170,6 +178,44 @@ impl ReadBuildLog {
     }
 }
 
+/// The step of this build that `value` names: its whole name, or a part that
+/// only one step has.
+async fn step_name(cx: &Cx<'_>, build_id: &str, value: &str) -> Result<String, OpError> {
+    let build = Request::get(&["v1", "builds", build_id], "build lookup");
+    let build = cx.api.read::<BuildDetailResponse>(build).await?.build;
+    let steps: Vec<String> = build
+        .step_results
+        .unwrap_or_default()
+        .into_iter()
+        .map(|step| step.name)
+        .collect();
+    pick_step(steps, value, is_finished(&build.status))
+}
+
+fn pick_step(steps: Vec<String>, value: &str, finished: bool) -> Result<String, OpError> {
+    if let Some(step) = steps.iter().find(|step| same_name(step, value)) {
+        return Ok(step.clone());
+    }
+    let part = value.to_lowercase();
+    let close: Vec<&String> = steps
+        .iter()
+        .filter(|step| step.to_lowercase().contains(&part))
+        .collect();
+    if let [step] = close.as_slice() {
+        return Ok((*step).clone());
+    }
+    // A build that still runs reports a step once it is over, so the log may
+    // already have one that is not listed.
+    if steps.is_empty() || (close.is_empty() && !finished) {
+        return Ok(value.to_string());
+    }
+    Err(OpError::not_found(match close.len() {
+        0 => format!("this build has no step '{value}'"),
+        count => format!("{count} steps of this build match '{value}'"),
+    })
+    .with_hint(format!("Its steps are: {}", steps.join(", "))))
+}
+
 async fn server_filters(cx: &Cx<'_>) -> bool {
     #[derive(Deserialize)]
     struct Features {
@@ -208,6 +254,22 @@ mod tests {
             last_sequence: None,
             step: None,
         })
+    }
+
+    #[test]
+    fn a_step_goes_by_a_part_of_its_name() {
+        let pick = |value: &str, finished| {
+            let steps = ["Install", "Build Android", "Build iOS"];
+            pick_step(steps.map(str::to_string).to_vec(), value, finished)
+        };
+        assert_eq!(pick("install", true).unwrap(), "Install");
+        assert_eq!(pick("android", true).unwrap(), "Build Android");
+        let several = pick("build", true).unwrap_err();
+        assert!(several.message.contains("2 steps"), "{}", several.message);
+        let none = pick("sign", true).unwrap_err();
+        assert!(none.hint.unwrap().contains("Install, Build Android"));
+        // It may not have ended yet.
+        assert_eq!(pick("sign", false).unwrap(), "sign");
     }
 
     #[test]

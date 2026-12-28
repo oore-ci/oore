@@ -675,10 +675,11 @@ fn an_approval_request_is_reported_as_waiting() {
 async fn other_data_is_found_and_read_as_the_caller() {
     let d = daemon().await;
     enable(&d.pool).await;
-    let found = call(&d, &d.dev, "find_data", json!({"question": "app members"})).await;
+    let found = call(&d, &d.dev, "find", json!({"question": "app members"})).await;
     let first = &found["structuredContent"]["found"][0];
     assert_eq!(first["operation"], "list_project_members");
-    assert_eq!(first["required"], json!(["project_id"]));
+    assert_eq!(first["use"], "read_data");
+    assert_eq!(first["takes"][0], "project_id");
 
     let read = |token: String, arguments: Value| {
         let d = &d;
@@ -714,8 +715,9 @@ async fn other_data_is_found_and_read_as_the_caller() {
         ),
         (
             json!({"operation": "create_api_token"}),
-            "no readable operation",
+            "decides who may do what",
         ),
+        (json!({"operation": "create_project"}), "Call change_data"),
     ] {
         let refused = read(d.dev.clone(), arguments).await;
         let text = refused["content"][0]["text"].as_str().unwrap();
@@ -756,4 +758,76 @@ async fn admin_data_needs_its_own_ability() {
         .unwrap();
     let refused = call(&d, &admin, "read_data", users).await;
     assert_eq!(refused["isError"], true);
+}
+
+#[tokio::test]
+async fn changes_need_a_managing_token_and_a_labelled_operation() {
+    let d = daemon().await;
+    enable(&d.pool).await;
+    sqlx::query("UPDATE users SET role = 'admin' WHERE id = 'dev'")
+        .execute(&d.pool)
+        .await
+        .unwrap();
+    let app: String = sqlx::query_scalar("SELECT name FROM projects WHERE id = 'p1'")
+        .fetch_one(&d.pool)
+        .await
+        .unwrap();
+    let rename = json!({
+        "operation": "update_project",
+        "parameters": {"project_id": app},
+        "body": {"description": "Funds"},
+    });
+
+    // Neither a session nor a token that only builds is offered it.
+    let building = token_with_role(&d, &d.dev, "admin", json!(["read", "build"])).await;
+    for token in [&d.dev, &building] {
+        let body = rpc(
+            "tools/call",
+            json!({"name": "change_data", "arguments": rename}),
+        );
+        let reply = ask(&d, token, &body).await;
+        assert!(reply.get("error").is_some(), "{reply}");
+    }
+
+    let managing = token_with_role(&d, &d.dev, "admin", json!(["read", "manage"])).await;
+    let description = || async {
+        sqlx::query_scalar::<_, Option<String>>("SELECT description FROM projects WHERE id = 'p1'")
+            .fetch_one(&d.pool)
+            .await
+            .unwrap()
+    };
+    let mut dry = rename.clone();
+    dry["dry_run"] = json!(true);
+    let answer = call(&d, &managing, "change_data", dry).await;
+    assert_eq!(
+        answer["structuredContent"]["request"]["path"],
+        "/v1/projects/p1"
+    );
+    assert_ne!(description().await.as_deref(), Some("Funds"));
+
+    let answer = call(&d, &managing, "change_data", rename).await;
+    assert_eq!(answer["isError"], false, "{answer}");
+    assert_eq!(description().await.as_deref(), Some("Funds"));
+
+    for (arguments, expected) in [
+        (
+            json!({"operation": "update_project", "parameters": {"project_id": "p1"}, "body": {"nme": "x"}}),
+            "no field nme",
+        ),
+        (json!({"operation": "create_project"}), "needs name"),
+        (
+            json!({"operation": "delete_project", "parameters": {"project_id": "p1"}}),
+            "it deletes for good",
+        ),
+        (
+            json!({"operation": "create_project_secret"}),
+            "do not go through an agent",
+        ),
+        (json!({"operation": "get_project"}), "Call read_data"),
+        (json!({"operation": "cancel_build"}), "Call cancel_build"),
+    ] {
+        let refused = call(&d, &managing, "change_data", arguments).await;
+        let text = refused["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains(expected), "{text}");
+    }
 }
