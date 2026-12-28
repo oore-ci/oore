@@ -2343,7 +2343,7 @@ async fn print_ready(
 
     let message = match manifest.profile {
         InstallProfile::ControlPlane => format!(
-            "Control plane setup is ready.\n\nControl plane:\n  {backend_url}\n\nNext: run `oore status` to inspect this instance."
+            "Control plane setup is ready.\n\nControl plane:\n  {backend_url}\n\nNext: run `oore next`, which says what is left before the first build."
         ),
         InstallProfile::Runner => format!(
             "Runner setup is ready.\n\nConnected control plane:\n  {backend_url}\n\nNext: run `oore status` to inspect the connected instance."
@@ -2372,7 +2372,7 @@ async fn print_ready(
             }
         }
         InstallProfile::CliOnly => format!(
-            "CLI-only setup is ready.\n\nConnected control plane:\n  {backend_url}\n\nNext: run `oore status`."
+            "CLI-only setup is ready.\n\nConnected control plane:\n  {backend_url}\n\nNext: run `oore next`."
         ),
         InstallProfile::Complete => unreachable!(),
     };

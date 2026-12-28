@@ -197,7 +197,7 @@ async fn run_server(args: RunArgs) -> anyhow::Result<()> {
 
     validate_runner_mode(std::env::var("OORED_RUNNER_MODE"))
         .context("failed to initialize embedded runner")?;
-    info!("embedded runner disabled; use an external Direct macOS runner");
+    info!("embedded runner disabled; use a runner");
 
     let server = axum::serve(
         listener,
@@ -269,9 +269,9 @@ fn validate_runner_mode(value: Result<String, std::env::VarError>) -> anyhow::Re
         .as_deref()
     {
         None | Some("external") => Ok(()),
-        Some("embedded" | "hybrid") => anyhow::bail!(
-            "embedded runner execution is disabled; use an external Direct macOS runner"
-        ),
+        Some("embedded" | "hybrid") => {
+            anyhow::bail!("embedded runner execution is disabled; use a runner")
+        }
         Some(raw) => anyhow::bail!("invalid OORED_RUNNER_MODE: {raw:?}"),
     }
 }
@@ -1226,7 +1226,7 @@ mod tests {
                 validate_runner_mode(Ok(value.to_string()))
                     .unwrap_err()
                     .to_string(),
-                "embedded runner execution is disabled; use an external Direct macOS runner"
+                "embedded runner execution is disabled; use a runner"
             );
         }
         for value in ["", "  ", "unknown"] {

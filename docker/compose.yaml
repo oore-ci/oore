@@ -5,9 +5,11 @@
 #   docker compose exec oore link      the link to set up Oore, later to sign in
 #
 # To reach it from other computers, and to add a Mac for iOS, give it a domain
-# that points here:
+# that points here. Put these lines in a file named .env beside this one, then
+# run docker compose up -d again:
 #
-#   OORE_DOMAIN=ci.example.com docker compose --profile https up -d
+#   OORE_DOMAIN=ci.example.com
+#   COMPOSE_PROFILES=https
 #
 # Update: docker compose pull && docker compose up -d
 name: oore

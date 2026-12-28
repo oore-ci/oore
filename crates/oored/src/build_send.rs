@@ -22,7 +22,7 @@ use sqlx::SqlitePool;
 use crate::AppState;
 use crate::extractors::AuthUser;
 use crate::project_rbac::ProjectPermission;
-use crate::util::{ApiFailure, bad_request, conflict, not_found, store_error};
+use crate::util::{ApiFailure, bad_request, conflict, forbidden, not_found, store_error};
 
 /// Where the snapshot keeps what a person picked.
 pub(crate) const SNAPSHOT_KEY: &str = "send_to";
@@ -318,11 +318,43 @@ pub async fn send_build(
     let environment = matching_environment(pool, &build.project_id, &to)
         .await
         .map_err(|e| store_error("Failed to load the app's release path", e))?;
+    // What the public gets takes the same role as promoting into that track,
+    // unless someone else approves it first.
+    let approved_later = environment
+        .as_ref()
+        .is_some_and(|environment| environment.approval_required);
+    if reaches_the_public(&to) && !approved_later {
+        crate::project_rbac::require_project_access(
+            pool,
+            &auth.0,
+            &build.project_id,
+            ProjectPermission::ManageReleases,
+        )
+        .await
+        .map_err(|error| match error.0 {
+            StatusCode::FORBIDDEN => forbidden(
+                "forbidden",
+                format!(
+                    "Sending to {store} {} reaches the public, which takes the maintainer role. Send it to testers first, or ask a maintainer",
+                    to.track
+                ),
+            ),
+            _ => error,
+        })?;
+    }
     let steps = vec![step_of(to.store).to_string()];
     let sending = Sending { to, environment };
     let build =
         crate::builds::queue_rerun(&state, &auth, build_id, Some(steps), Some(&sending)).await?;
     Ok((StatusCode::CREATED, Json(RerunBuildResponse { build })))
+}
+
+/// Whether people outside the team can get the build without another step.
+fn reaches_the_public(to: &SendBuildRequest) -> bool {
+    match to.store {
+        ReleaseStore::GooglePlay => !to.draft && crate::environments::play_track_stages(&to.track),
+        ReleaseStore::AppStore => to.track == APP_STORE_TRACK,
+    }
 }
 
 fn check(to: &mut SendBuildRequest) -> Result<(), ApiFailure> {
@@ -604,6 +636,23 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn only_what_the_public_gets_asks_for_more_than_a_build_permission() {
+        assert!(reaches_the_public(&to_play("production")));
+        assert!(reaches_the_public(&to_play("open")));
+        assert!(!reaches_the_public(&to_play("internal")));
+        assert!(!reaches_the_public(&SendBuildRequest {
+            draft: true,
+            ..to_play("production")
+        }));
+        let to_apple = |track: &str| SendBuildRequest {
+            store: ReleaseStore::AppStore,
+            ..to_play(track)
+        };
+        assert!(reaches_the_public(&to_apple(APP_STORE_TRACK)));
+        assert!(!reaches_the_public(&to_apple(TESTFLIGHT_TRACK)));
     }
 
     #[test]

@@ -36,7 +36,7 @@ use oore_ops::Op as _;
 use oore_ops::app::ListApps;
 use oore_ops::build::{
     CancelBuild, DiagnoseBuild, GetInstallLinks, ListArtifacts, ListBuilds, ReadBuildLog,
-    RerunBuild, RetryStep, RunBuild, ShowBuild, WaitForBuild,
+    RerunBuild, RetryStep, RunBuild, SendBuild, ShowBuild, WaitForBuild,
 };
 use oore_ops::next::NextSteps;
 use oore_ops::pipeline::{CheckStoreReadiness, ListPipelines, ListWorkflows};
@@ -889,6 +889,8 @@ enum BuildSubcommand {
     Rerun(ops::OpArgs<RerunBuild>),
     #[command(about = RetryStep::META.about)]
     RetryStep(ops::OpArgs<RetryStep>),
+    #[command(about = SendBuild::META.about)]
+    Send(ops::OpArgs<SendBuild>),
     #[command(about = ListArtifacts::META.about)]
     Artifacts(ops::OpArgs<ListArtifacts>),
     #[command(about = GetInstallLinks::META.about)]
@@ -11778,6 +11780,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             BuildSubcommand::Cancel(args) => block_on(ops::run(args)),
             BuildSubcommand::Rerun(args) => block_on(ops::run(args)),
             BuildSubcommand::RetryStep(args) => block_on(ops::run(args)),
+            BuildSubcommand::Send(args) => block_on(ops::run(args)),
             BuildSubcommand::Artifacts(args) => block_on(ops::run(args)),
             BuildSubcommand::InstallLink(args) => block_on(ops::run(args)),
             BuildSubcommand::Share(args) => block_on(ops::run(args)),

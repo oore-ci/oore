@@ -133,6 +133,7 @@ pub const EXPOSURE: &[(&str, Exposure)] = &[
     ("get_build_logs", Tool("get_build_logs")),
     ("rerun_build", Tool("rerun_build")),
     ("retry_build_step", Tool("retry_step")),
+    ("send_build", Tool("send_build")),
     ("send_build_to_group", Tool("share_build_with_testers")),
     ("validate_pipeline", Tool("validate_pipeline_file")),
     (
@@ -395,6 +396,8 @@ pub const EXPOSURE: &[(&str, Exposure)] = &[
     ("setup_trusted_proxy_configure", SETUP),
     ("upload_local_artifact", RUNNERS),
     ("register_runner", RUNNERS),
+    ("create_runner_invite", KEYS),
+    ("join_runner", RUNNERS),
     ("claim_job", RUNNERS),
     ("runner_heartbeat", RUNNERS),
     ("report_job_analysis", RUNNERS),

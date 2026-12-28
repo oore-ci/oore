@@ -488,6 +488,22 @@ Run one step of a finished build again, such as a store upload.
 | `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
 | `--json` | Print the answer as JSON. |
 
+## `oore build send`
+
+Send a finished build to Google Play, TestFlight or the App Store.
+
+| Flag | What it does |
+| --- | --- |
+| `<BUILD>` | The finished build to send: its ID, number (12 or Kite#12) or latest. Required. |
+| `--to <TRACK>` | Where it goes. Google Play: internal, closed, open, production or a custom track. Apple: testflight or app_store. Required. |
+| `--group <NAME>` | TestFlight group that gets the build. Repeat for more. |
+| `--rollout <PERCENT>` | Google Play: the percent of users who get it first, on production and open testing. |
+| `--draft` | Google Play: leave the release as a draft for someone to start. |
+| `--idempotency-key <KEY>` | Send the same key when retrying, so it runs once. |
+| `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
+| `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
+| `--json` | Print the answer as JSON. |
+
 ## `oore build artifacts`
 
 List the files a build made.
