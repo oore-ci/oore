@@ -348,7 +348,9 @@ pub(crate) async fn create_invite(
     created_by: &str,
     ttl_secs: i64,
 ) -> Result<CreateRunnerInviteResponse, sqlx::Error> {
-    let code = format!("{RUNNER_JOIN_CODE_PREFIX}{}", generate_token());
+    // Short enough to read in a command. 96 random bits are plenty for a code
+    // that works once and for an hour.
+    let code = format!("{RUNNER_JOIN_CODE_PREFIX}{}", &generate_token()[..24]);
     let id = Uuid::new_v4().to_string();
     let now = now_unix();
     let expires_at = now + ttl_secs;
