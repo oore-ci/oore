@@ -125,7 +125,7 @@ pub fn import_form_settings(yaml: &str, context: ImportContext<'_>) -> Result<Fo
     }
     if plan.publish.app_store.is_some() {
         unsupported.push(
-            "publish.app_store: set the App Store Connect upload up in the pipeline's Publish settings"
+            "publish.app_store: saved upload settings cannot hold this; keep it in the file"
                 .to_string(),
         );
     }
@@ -277,7 +277,7 @@ pub fn import_form_settings(yaml: &str, context: ImportContext<'_>) -> Result<Fo
     }
 
     // Publish: the form does not hold store settings, so the file must
-    // say what the pipeline's Publish settings already do.
+    // say what the pipeline's saved upload settings already do.
     let mut play = None;
     if let Some(planned) = &plan.publish.play {
         if let Some(error) = &planned.error {
@@ -286,13 +286,13 @@ pub fn import_form_settings(yaml: &str, context: ImportContext<'_>) -> Result<Fo
         let spec = planned.spec.clone();
         match (play_upload, expected_play(play_upload, &plan.platforms)) {
             (None, _) => unsupported.push(
-                "publish.play: turn on Google Play upload in the pipeline's Publish settings; the form cannot".to_string(),
+                "publish.play: the pipeline has no saved Google Play upload, and none can be added; keep publish.play in the file".to_string(),
             ),
             (Some(settings), _) if !same_play_upload(&spec, settings) => unsupported.push(
-                "publish.play: the file's service_account, preflight, listing_dir, in_app_update_priority or upload_mapping differs from the pipeline's Google Play settings; change them in the Publish settings".to_string(),
+                "publish.play: the file's service_account, preflight, listing_dir, in_app_update_priority or upload_mapping differs from the pipeline's saved Google Play upload; keep publish.play in the file".to_string(),
             ),
             (Some(_), Some(expected)) if !same_play(&spec, &expected) => unsupported.push(format!(
-                "publish.play: the pipeline's Google Play settings upload to {}; change the track, rollout or draft in the Publish settings",
+                "publish.play: the pipeline's saved Google Play upload goes to {}; keep publish.play in the file",
                 describe_play(&expected)
             )),
             _ => {}
@@ -307,14 +307,14 @@ pub fn import_form_settings(yaml: &str, context: ImportContext<'_>) -> Result<Fo
         let spec = planned.spec.clone();
         match app_store {
             None => unsupported.push(
-                "publish.testflight: turn on App Store Connect upload in the pipeline's Publish settings; the form cannot".to_string(),
+                "publish.testflight: the pipeline has no saved App Store Connect upload, and none can be added; keep publish.testflight in the file".to_string(),
             ),
             Some(store) => {
                 let matches = store.destination == AppStoreDestination::Testflight
                     && matches!(store.testflight_groups.as_slice(), [group] if group.trim() == spec.group);
                 if !matches {
                     unsupported.push(
-                        "publish.testflight: the pipeline's App Store Connect settings upload elsewhere; change the TestFlight group in the Publish settings".to_string(),
+                        "publish.testflight: the pipeline's saved App Store Connect upload goes elsewhere; keep publish.testflight in the file".to_string(),
                     );
                 }
             }
@@ -580,7 +580,7 @@ fn target_inputs(
     (Some(build.to_string()), Vec::new())
 }
 
-/// The `publish.play` the Publish settings export to, as in the export.
+/// The `publish.play` the saved upload settings export to, as in the export.
 fn expected_play(
     play: Option<&GooglePlayPublishConfig>,
     platforms: &[BuildPlatform],
@@ -591,7 +591,7 @@ fn expected_play(
         .then(|| play_spec(play))
 }
 
-/// A field the file leaves out is left to the Publish settings, so it
+/// A field the file leaves out is left to the saved upload settings, so it
 /// matches them.
 fn same_play(file: &PlayPublishSpec, settings: &PlayPublishSpec) -> bool {
     file.track == settings.track
@@ -922,11 +922,11 @@ mod tests {
             ),
             (
                 "version: 2\ntargets:\n  android:\n    build: flutter build appbundle --release\n    publish:\n      play: { track: internal }\nsteps:\n  - name: Get packages\n    run: flutter pub get\n  - build\n".to_string(),
-                "turn on Google Play upload",
+                "no saved Google Play upload",
             ),
             (
                 "version: 2\ntargets:\n  ios:\n    build: flutter build ipa\n    publish:\n      testflight: { group: QA }\nsteps:\n  - name: Get packages\n    run: flutter pub get\n  - build\n".to_string(),
-                "turn on App Store Connect upload",
+                "no saved App Store Connect upload",
             ),
             (
                 "version: 1\nplatforms: [android]\n".to_string(),
@@ -1053,7 +1053,7 @@ mod tests {
         // The default build with the bundle Play needs reads back as no override.
         assert_eq!(import.execution.unwrap().platform_commands.android, None);
 
-        // A different track is the Publish settings' to change.
+        // A different track is the saved upload settings' to change.
         let changed = yaml.replace("track: production", "track: beta");
         let import = import_form_settings(&changed, context).unwrap();
         assert!(import.execution.is_none());

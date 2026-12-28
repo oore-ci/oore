@@ -461,6 +461,7 @@ define_api! {
         oore_contract::BuildChangedEvent,
         oore_contract::RunnerChangedEvent,
         oore_contract::ReleaseChangedEvent,
+        oore_contract::StoreChangedEvent,
         oore_contract::EventStreamReady,
         oore_contract::EventStreamResync,
     ],
@@ -930,13 +931,13 @@ define_api! {
             get get_project_stores "/v1/projects/{project_id}/stores" => "Get the app's store connections" | "The Google Play and App Store Connect connections the app's pipelines upload with, and the pipelines that keep their own credentials instead. Requires project read access.",
                 params = [app_id],
                 res = [(200, ProjectStoresResponse, "Store connections"), e404_app];
-            put update_project_google_play_connection "/v1/projects/{project_id}/stores/google-play" => "Connect Google Play" | "Sets the service account secret and package the app's pipelines upload with. Requires the manage pipelines project permission.",
+            put update_project_google_play_connection "/v1/projects/{project_id}/stores/google-play" => "Connect Google Play" | "Sets the service account and package the app's pipelines upload with, and reads the store with them at once. `credential_id` picks exactly one account; a name follows whichever secret has it. Requires the manage pipelines project permission.",
                 params = [app_id],
                 body = UpdateProjectGooglePlayConnectionRequest,
                 res = [(200, ProjectStoresResponse, "Store connections"), err(400, "Invalid secret name or package"), e403, e404_app];
-            delete delete_project_google_play_connection "/v1/projects/{project_id}/stores/google-play" => "Disconnect Google Play" | "Refused while a pipeline of the app uploads to Google Play with the app's connection. Requires the manage pipelines project permission.",
+            delete delete_project_google_play_connection "/v1/projects/{project_id}/stores/google-play" => "Disconnect Google Play" | "The app's pipelines stop uploading to Google Play until it is connected again; `uploads` in the app's stores lists them. Pipelines with their own account go on. Requires the manage pipelines project permission.",
                 params = [app_id],
-                res = [(200, ProjectStoresResponse, "Store connections"), e403, e404_app, err(409, "Pipelines upload with this connection")];
+                res = [(200, ProjectStoresResponse, "Store connections"), e403, e404_app];
             post test_project_google_play_connection "/v1/projects/{project_id}/stores/google-play/test" => "Test a Google Play connection" | "Checks the named service account key against Google Play without saving the settings. Requires the manage pipelines project permission.",
                 params = [app_id],
                 body = UpdateProjectGooglePlayConnectionRequest,
@@ -955,10 +956,13 @@ define_api! {
             get get_project_firebase "/v1/projects/{project_id}/firebase" => "Get the app's Firebase connection" | "The Firebase apps Oore reads Crashlytics for, when each was last read and why a read failed. Requires project read access.",
                 params = [app_id],
                 res = [(200, ProjectFirebaseResponse, "Firebase connection"), e404_app];
-            put update_project_firebase "/v1/projects/{project_id}/firebase" => "Connect Firebase" | "Reads Crashlytics with the service account for each app ID, and saves the connection only if every read works. The service account needs the Firebase Crashlytics Viewer role, and the Firebase Crashlytics API must be on in the Firebase project. Requires the manage pipelines project permission.",
+            put update_project_firebase "/v1/projects/{project_id}/firebase" => "Connect Firebase" | "Saves the connection and reads Crashlytics for each app ID at once. `status` of each app says how its read went. The service account needs the Firebase Crashlytics Viewer role, and the Firebase Crashlytics API must be on in the Firebase project. Requires the manage pipelines project permission.",
                 params = [app_id],
                 body = UpdateProjectFirebaseRequest,
-                res = [(200, ProjectFirebaseResponse, "Firebase connection"), err(400, "Invalid app ID, or Crashlytics refused; the message says what to change"), e403, e404_app, err(502, "Google did not answer")];
+                res = [(200, ProjectFirebaseResponse, "Firebase connection"), err(400, "Invalid app ID, or not a Google service account key"), e403, e404_app];
+            get list_project_firebase_apps "/v1/projects/{project_id}/firebase/apps" => "List the Firebase apps an account can see" | "The Android and iOS apps of the Firebase projects the service account can open, to pick from instead of typing app IDs. When Google does not list them, `apps` is empty and `problem` says why; an app ID can still be typed. Requires the manage pipelines project permission.",
+                params = [app_id, q("credential_id", String, "The service account's credential ID")],
+                res = [(200, ListFirebaseAppsResponse, "Firebase apps"), err(400, "Not a credential the app can use"), e403, e404_app];
             delete delete_project_firebase "/v1/projects/{project_id}/firebase" => "Disconnect Firebase" | "Oore stops reading Crashlytics for the app. The days read so far are kept for a later connection of the same Firebase app. Requires the manage pipelines project permission.",
                 params = [app_id],
                 res = [(200, ProjectFirebaseResponse, "Firebase connection"), e403, e404_app];
@@ -991,7 +995,7 @@ define_api! {
                 params = [p("id", "Credential ID")],
                 body = UpdateCredentialRequest,
                 res = [(200, OkResponse, "Saved"), err(400, "Invalid name or owner"), e403, err(404, "Credential not found"), err(409, "The name is taken, or another app uses it")];
-            post detach_credential "/v1/credentials/{id}/detach" => "Remove a credential from apps" | "Takes it away from one app, or from every app, and keeps it stored. The apps are disconnected from the store or service it opened, and pipelines that signed or uploaded with it stop doing so until they are given another. Requires the manage pipelines project permission on the app, or instance settings write access to remove a shared one everywhere.",
+            post detach_credential "/v1/credentials/{id}/detach" => "Remove a credential from apps" | "Takes it away from one app, or from every app, and keeps it stored. The apps are disconnected from the store or service it opened, and pipelines that signed or uploaded with it stop doing so until the app is given another. `delete_unused` also deletes an app's own credential once nothing uses it. Requires the manage pipelines project permission on the app, or instance settings write access to remove a shared one everywhere.",
                 params = [p("id", "Credential ID")],
                 body = DetachCredentialRequest,
                 res = [(200, DetachCredentialResponse, "Removed"), e403, err(404, "Credential not found")];
@@ -1101,7 +1105,7 @@ define_api! {
         tag "Releases" {
             get get_store_vitals "/v1/store-vitals" => "Get store vitals" | "Google Play crash and ANR rates with top issues and rates per app\nversion, and App Store hang rate and launch time, for every app the caller's projects released to a\nstore. The daemon reads the stores every few hours with the projects'\npublishing credentials and serves its latest copy.",
                 res = [(200, StoreVitalsResponse, "Store vitals")];
-            post refresh_store_vitals "/v1/store-vitals/refresh" => "Refresh store vitals" | "Asks the daemon to read the stores now for the caller's apps, for\nexample right after granting a missing permission. Waits up to 20\nseconds for the reads and returns what has been read by then. Apps read\nin the last 30 seconds are not read again. One call reads up to 20 store\nentries; `refresh` in the answer says how many were read and how many wait.",
+            post refresh_store_vitals "/v1/store-vitals/refresh" => "Refresh store vitals" | "Asks the daemon to read the stores now for the caller's apps, for\nexample right after granting a missing permission. Waits up to 20\nseconds for the reads and returns what has been read by then. Apps read\nin the last 30 seconds are not read again. One call reads up to 20 store\nentries; `refresh` in the answer says how many were read and how many wait.\nWith `wait: false` it answers at once and reads every app, its Firebase\napps and its store releases in the background; the `store` event says\nwhen each is read.",
                 body = (Option<RefreshStoreVitalsRequest>, "Optional app"),
                 res = [(200, StoreVitalsResponse, "Store vitals after the refresh"), err(404, "Project not found")];
             get list_releases "/v1/releases" => "List releases" | "Releases in projects the caller can read, newest first.",
@@ -1251,7 +1255,7 @@ define_api! {
                 res = [(200, StreamTokenResponse, "Streaming token created")];
         }
         tag "Events" {
-            get stream_events "/v1/events" => "Stream live events (SSE)" | "Server-sent event stream of build, runner and release changes, so\nclients can refresh without polling. Every connection starts with a\n`ready` event (`EventStreamReady`). Then: `build` (`BuildChangedEvent`),\n`release` (`ReleaseChangedEvent`), `runner` (`RunnerChangedEvent`, only\nfor users who can read runners), `resync` (`EventStreamResync`, events\nwere dropped and clients should refetch) and `done` (the stream ends,\ndata is the reason). Build and release events are limited to projects\nthe caller can read. Build, release and runner events carry an\nincreasing SSE `id`. A client that reconnects with `Last-Event-ID` (or\n`since`) gets the events it missed first; when they are no longer kept,\nit gets a `resync` with reason `replay_unavailable` and should refetch.\nWithout either, refetch once on `ready`. Comment keepalives are sent\nevery 15 seconds.",
+            get stream_events "/v1/events" => "Stream live events (SSE)" | "Server-sent event stream of build, runner, release and store changes, so\nclients can refresh without polling. Every connection starts with a\n`ready` event (`EventStreamReady`). Then: `build` (`BuildChangedEvent`),\n`release` (`ReleaseChangedEvent`), `store` (`StoreChangedEvent`), `runner` (`RunnerChangedEvent`, only\nfor users who can read runners), `resync` (`EventStreamResync`, events\nwere dropped and clients should refetch) and `done` (the stream ends,\ndata is the reason). Build, release and store events are limited to projects\nthe caller can read. Build, release, store and runner events carry an\nincreasing SSE `id`. A client that reconnects with `Last-Event-ID` (or\n`since`) gets the events it missed first; when they are no longer kept,\nit gets a `resync` with reason `replay_unavailable` and should refetch.\nWithout either, refetch once on `ready`. Comment keepalives are sent\nevery 15 seconds.",
                 params = [q("project_id", Option<String>, "Only send build and release events for this project"), q("since", Option<i64>, "Replay events after this event id, like `Last-Event-ID`"), h("Last-Event-ID", Option<String>, "The id of the last event received; events after it are replayed first")],
                 res = [(200, String, "SSE event stream", "text/event-stream"), err(401, "Missing or invalid token"), err(403, "No read access to the project"), err(429, "Too many open event streams")];
         }

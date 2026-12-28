@@ -26,7 +26,7 @@ mod manage;
 
 #[cfg(test)]
 pub(crate) use manage::uses_of;
-pub(crate) use manage::{Stored, release};
+pub(crate) use manage::{Stored, read_again, release};
 pub use manage::{delete_credential, detach_credential, update_credential};
 
 /// Whose credentials to list.
@@ -139,7 +139,8 @@ impl AccountUse {
         }
     }
 
-    /// The secret this use reads: the narrowest one of that name it can see.
+    /// The secret this use reads: the exact one it points at by id, else the
+    /// narrowest one of that name it can see.
     /// `without` is left out, to see what would take over once it is gone.
     fn reads<'a>(
         &self,
@@ -148,7 +149,10 @@ impl AccountUse {
     ) -> Option<&'a SecretPlace> {
         secrets
             .iter()
-            .filter(|secret| secret.name == self.secret && Some(secret.id.as_str()) != without)
+            .filter(|secret| {
+                (secret.id == self.secret || secret.name == self.secret)
+                    && Some(secret.id.as_str()) != without
+            })
             .filter(|secret| match secret.scope {
                 Scope::Instance => true,
                 Scope::Project => secret.project_id.as_ref() == Some(&self.project_id),

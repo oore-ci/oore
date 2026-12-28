@@ -2510,6 +2510,7 @@ dependencies = [
  "async-stream",
  "chrono",
  "flate2",
+ "futures-util",
  "jsonwebtoken",
  "reqwest",
  "serde",

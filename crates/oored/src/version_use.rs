@@ -11,8 +11,8 @@ use axum::Json;
 use axum::extract::{Path, State};
 use chrono::{DateTime, Days, NaiveDate, NaiveTime, Utc};
 use oore_contract::{
-    ProjectVersionUseResponse, ReleaseStore, StoreVersionUse, VersionComparison, VersionIssue,
-    VersionUse,
+    ProjectVersionUseResponse, ReleaseStore, StoreProblem, StoreVersionUse, VersionComparison,
+    VersionIssue, VersionUse,
 };
 use oore_google_play::crashlytics::{
     Crashlytics, CrashlyticsError, IssueReport, Span, VersionReport,
@@ -23,13 +23,15 @@ use tracing::{error, warn};
 
 use crate::AppState;
 use crate::extractors::AuthUser;
-use crate::firebase::{IOS, Refusal, access_token};
+use crate::firebase::{IOS, access_token};
 use crate::project_rbac::ProjectPermission;
 use crate::store_connections::require_project;
 use crate::util::{ApiResult, now_unix, store_error};
 
 const MONITOR_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const READ_AFTER_SECS: i64 = 30 * 60;
+/// A read that runs longer than this was cut off.
+const READ_LIMIT_SECS: i64 = 5 * 60;
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
 /// The days Crashlytics remembers, today included.
 const HISTORY_DAYS: u64 = 90;
@@ -41,6 +43,11 @@ const NEWEST: usize = 3;
 const MAX_ISSUES: usize = 10;
 
 static MONITOR_WAKE: Notify = Notify::const_new();
+
+/// Whether an app is being read, or is next in line because someone asked.
+pub(crate) fn is_reading(next_read_at: i64, reading_since: Option<i64>, now: i64) -> bool {
+    next_read_at == 0 || reading_since.is_some_and(|since| since > now - READ_LIMIT_SECS)
+}
 
 /// Read what is due now.
 pub(crate) fn wake() {
@@ -107,7 +114,7 @@ fn store_of(platform: &str) -> ReleaseStore {
 /// hold the others up.
 async fn claim_due(pool: &SqlitePool, now: i64) -> sqlx::Result<Option<DueApp>> {
     sqlx::query_as(
-        "UPDATE firebase_apps SET next_read_at = ?1 WHERE rowid = ( \
+        "UPDATE firebase_apps SET next_read_at = ?1, reading_since = ?2 WHERE rowid = ( \
            SELECT rowid FROM firebase_apps WHERE next_read_at <= ?2 \
            ORDER BY next_read_at LIMIT 1) \
          RETURNING project_id, platform, app_id, \
@@ -276,34 +283,13 @@ fn new_issues(
     new
 }
 
-/// Why a read failed: Google's refusal, or Oore's own store.
-enum ReadError {
-    Refused(Refusal),
-    Store(anyhow::Error),
-}
-
-impl From<CrashlyticsError> for ReadError {
-    fn from(error: CrashlyticsError) -> Self {
-        Self::Refused(error.into())
-    }
-}
-
-impl From<sqlx::Error> for ReadError {
-    fn from(error: sqlx::Error) -> Self {
-        Self::Store(error.into())
-    }
-}
-
 async fn read(
     state: &AppState,
     http: &reqwest::Client,
     app: &DueApp,
-) -> Result<Vec<VersionUse>, ReadError> {
-    let token = access_token(state, http, &app.project_id, &app.secret)
-        .await
-        .map_err(ReadError::Store)?
-        .map_err(ReadError::Refused)?;
-    let crashlytics = Crashlytics::new(http, &token, &app.app_id);
+    token: &str,
+) -> anyhow::Result<Vec<VersionUse>> {
+    let crashlytics = Crashlytics::new(http, token, &app.app_id);
     let now = Utc::now();
     let week = last_week(now);
     let unread = unread_days(now, newest_day(&state.db, app).await?);
@@ -359,15 +345,19 @@ async fn read(
 async fn record(
     pool: &SqlitePool,
     app: &DueApp,
-    read: Result<Vec<VersionUse>, String>,
+    read: Result<Vec<VersionUse>, StoreProblem>,
     now: i64,
 ) -> sqlx::Result<()> {
-    let (versions, error) = match read {
-        Ok(versions) => (serde_json::to_string(&versions).ok(), None),
-        Err(error) => (None, Some(error)),
+    let (versions, error, problem) = match read {
+        Ok(versions) => (serde_json::to_string(&versions).ok(), None, None),
+        Err(problem) => {
+            let raw = serde_json::to_string(&problem).ok();
+            (None, problem.detail.or(Some(problem.message)), raw)
+        }
     };
     sqlx::query(
         "UPDATE firebase_apps SET versions_json = COALESCE(?1, versions_json), error = ?2, \
+           problem = ?6, reading_since = NULL, checked_at = ?3, \
            read_at = CASE WHEN ?2 IS NULL THEN ?3 ELSE read_at END \
          WHERE project_id = ?4 AND app_id = ?5",
     )
@@ -376,6 +366,7 @@ async fn record(
     .bind(now)
     .bind(&app.project_id)
     .bind(&app.app_id)
+    .bind(problem)
     .execute(pool)
     .await?;
     Ok(())
@@ -383,17 +374,23 @@ async fn record(
 
 async fn read_due(state: &AppState, http: &reqwest::Client) -> sqlx::Result<()> {
     while let Some(app) = claim_due(&state.db, now_unix()).await? {
-        let found = read(state, http, &app).await.map_err(|error| match error {
-            ReadError::Refused(refusal) => {
-                warn!(project_id = %app.project_id, app = %app.app_id, error = %refusal.message, "Crashlytics could not be read");
-                refusal.message
-            }
-            ReadError::Store(error) => {
-                error!(project_id = %app.project_id, app = %app.app_id, %error, "failed to keep Crashlytics numbers");
-                "Oore could not keep the numbers. See the server log".to_string()
+        state.events.store_changed(&app.project_id, true);
+        let (account, token) = access_token(state, http, &app.project_id, &app.secret).await;
+        let found = match token {
+            Ok(token) => read(state, http, &app, &token).await,
+            Err(error) => Err(error),
+        };
+        let found = found.map_err(|error| {
+            warn!(project_id = %app.project_id, app = %app.app_id, %error, "Crashlytics could not be read");
+            match error.downcast_ref::<CrashlyticsError>() {
+                Some(refused) => {
+                    crate::store_problem::explain_crashlytics(&app.app_id, account, refused)
+                }
+                None => crate::store_problem::explain("Firebase", account, &error),
             }
         });
         record(&state.db, &app, found, now_unix()).await?;
+        state.events.store_changed(&app.project_id, false);
     }
     Ok(())
 }
@@ -686,9 +683,14 @@ mod tests {
             ..VersionUse::default()
         };
         record(&pool, &app, Ok(vec![own]), 70).await.unwrap();
-        record(&pool, &app, Err("The API is off".into()), 90)
-            .await
-            .unwrap();
+        let refused = StoreProblem {
+            code: oore_contract::StoreProblemCode::ApiOff,
+            message: "Crashlytics is off".into(),
+            detail: Some("The API is off".into()),
+            account: None,
+            fix_url: None,
+        };
+        record(&pool, &app, Err(refused), 90).await.unwrap();
 
         let loaded = load(&pool, "p1", day(TODAY)).await.unwrap();
         assert!(loaded.connected);

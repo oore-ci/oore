@@ -11,11 +11,12 @@ use oore_google_play::{PlayEdits, ReleaseStatus, TrackRelease};
 use sqlx::SqlitePool;
 use zeroize::Zeroizing;
 
-use crate::pipeline_publish::load_google_play;
+use crate::pipeline_publish::{google_play_settings, load_google_play};
 use crate::releases::{
     BoxFuture, Promoted, PromotionTarget, ReleaseStoreClient, StoreChange, StoreObservation,
 };
 use crate::secrets::resolve_secret_value;
+use crate::store_problem::NotConnected;
 
 pub struct PlayReleaseStoreClient {
     pool: SqlitePool,
@@ -38,9 +39,10 @@ pub(crate) async fn play_service_account(
     project_id: &str,
     pipeline_id: &str,
 ) -> anyhow::Result<(Zeroizing<String>, oore_contract::GooglePlayPublishConfig)> {
-    let (config, _) = load_google_play(pool, pipeline_id)
-        .await?
-        .context("the pipeline has no Google Play settings")?;
+    let config = google_play_settings(pool, pipeline_id).await?;
+    if config.service_account_secret.trim().is_empty() {
+        return Err(NotConnected("Google Play is not connected in the app's Stores".into()).into());
+    }
     let service_account_json = resolve_secret_value(
         pool,
         encryption_key,
@@ -50,13 +52,25 @@ pub(crate) async fn play_service_account(
     )
     .await?
     .map(Zeroizing::new)
-    .with_context(|| {
-        format!(
-            "the service account secret {} is not set",
+    .ok_or_else(|| {
+        NotConnected(format!(
+            "the service account secret {} is not stored",
             config.service_account_secret
-        )
+        ))
     })?;
     Ok((service_account_json, config))
+}
+
+/// The email of the account `play_service_account` uses, when there is one.
+pub(crate) async fn play_account(
+    state: &crate::AppState,
+    project_id: &str,
+    pipeline_id: &str,
+) -> Option<String> {
+    let (key, _) = play_service_account(&state.db, &state.encryption_key, project_id, pipeline_id)
+        .await
+        .ok()?;
+    oore_google_play::service_account_email(&key).ok()
 }
 
 /// One lock per Play package, held while the daemon has an edit open. A new

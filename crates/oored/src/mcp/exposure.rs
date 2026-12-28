@@ -91,6 +91,7 @@ pub const EXPOSURE: &[(&str, Exposure)] = &[
     ("list_instance_secrets", AdminRead),
     ("list_instance_credentials", AdminRead),
     ("list_project_credentials", AdminRead),
+    ("list_project_firebase_apps", AdminRead),
     ("get_ai_settings", AdminRead),
     ("get_artifact_storage_settings", AdminRead),
     ("get_external_access_network_settings", AdminRead),
@@ -289,6 +290,14 @@ mod tests {
             "the secret's name",
         ),
         ("Runner.capabilities", "the runner's tools and versions"),
+        (
+            "ProjectFirebaseConnection.credential_id",
+            "an ID, not the key",
+        ),
+        (
+            "ProjectGooglePlayConnection.credential_id",
+            "an ID, not the key",
+        ),
     ];
 
     fn spec() -> Value {

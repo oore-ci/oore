@@ -14,7 +14,7 @@ use oore_contract::{
     validate_secret_name,
 };
 use sqlx::{Row, SqliteConnection, SqlitePool};
-use tracing::info;
+use tracing::{info, warn};
 
 use super::{AccountUse, Scope, SecretPlace, account_uses, changed_by, name_uses, users_of};
 use crate::AppState;
@@ -276,15 +276,14 @@ async fn readers(pool: &SqlitePool, id: &str, name: &str) -> sqlx::Result<Vec<Ac
     Ok(uses)
 }
 
-/// Stops an account's use: a connection is disconnected, a pipeline stops
-/// uploading. Pipelines that took the account from the app's Google Play
-/// connection stop too, or every build of theirs would be refused.
+/// Stops an account's use: a connection is disconnected, and a pipeline with
+/// an account of its own goes back to the app's. Without an account a
+/// pipeline does not upload; it starts again once the app is connected.
 async fn stop_use(connection: &mut SqliteConnection, using: &AccountUse) -> sqlx::Result<()> {
     let (statements, bound): (&[&str], &str) = match (&using.pipeline_id, using.firebase) {
         (Some(pipeline), _) => (
             &["UPDATE pipeline_publish_targets \
-               SET enabled = 0, config = json_set(config, '$.enabled', json('false'), \
-                                                  '$.service_account_secret', '') \
+               SET config = json_set(config, '$.service_account_secret', '') \
                WHERE pipeline_id = ?1 AND store = 'google_play' AND json_valid(config)"],
             pipeline,
         ),
@@ -293,15 +292,8 @@ async fn stop_use(connection: &mut SqliteConnection, using: &AccountUse) -> sqlx
             &using.project_id,
         ),
         (None, false) => (
-            &[
-                "DELETE FROM project_store_connections \
-                 WHERE project_id = ?1 AND store = 'google_play'",
-                "UPDATE pipeline_publish_targets \
-                 SET enabled = 0, config = json_set(config, '$.enabled', json('false')) \
-                 WHERE store = 'google_play' AND enabled = 1 AND json_valid(config) \
-                   AND trim(COALESCE(json_extract(config, '$.service_account_secret'), '')) = '' \
-                   AND pipeline_id IN (SELECT id FROM pipelines WHERE project_id = ?1)",
-            ],
+            &["DELETE FROM project_store_connections \
+               WHERE project_id = ?1 AND store = 'google_play'"],
             &using.project_id,
         ),
     };
@@ -513,6 +505,13 @@ pub(crate) async fn release(
     Ok(Json(OkResponse { ok: true }))
 }
 
+/// Reads the stores again with the accounts they have now.
+pub(crate) async fn read_again(state: &AppState, project_id: Option<&str>) {
+    if let Err(error) = crate::store_vitals::account_changed(state, project_id).await {
+        warn!(%error, "failed to read the stores again after a change");
+    }
+}
+
 /// `DELETE /v1/credentials/{id}`
 pub async fn delete_credential(
     State(state): State<Arc<AppState>>,
@@ -533,6 +532,7 @@ pub async fn detach_credential(
 ) -> ApiResult<DetachCredentialResponse> {
     let project_id = trim_opt(request.project_id);
     let (stored, owner) = load(&state, &auth, &id).await?;
+    let owned = owner.is_some();
     // Someone who manages an app may stop it from using a shared credential.
     let asked = match owner {
         Some(owner) => Some(owner),
@@ -543,10 +543,19 @@ pub async fn detach_credential(
         .await
         .map_err(|e| store_error("Failed to remove the credential", e))?;
     if !removed.is_empty() {
-        crate::version_use::wake();
         note(&state, &auth, "detached", &stored).await;
+        read_again(&state, project_id.as_deref()).await;
     }
-    Ok(Json(DetachCredentialResponse { removed }))
+    let deleted = request.delete_unused == Some(true)
+        && owned
+        && uses_of(&state.db, &stored)
+            .await
+            .map_err(|e| store_error("Failed to check where the credential is used", e))?
+            .is_empty();
+    if deleted {
+        let _ = release(&state, &auth, &stored).await?;
+    }
+    Ok(Json(DetachCredentialResponse { removed, deleted }))
 }
 
 /// Who a credential belongs to once it is changed.
@@ -611,7 +620,8 @@ pub(super) async fn change_secret(
         place.project_id.clone_from(&new_target.project_id);
         place.pipeline_id.clone_from(&new_target.pipeline_id);
     }
-    for using in &mut reading {
+    // What points at the secret by its id finds it under any name.
+    for using in reading.iter_mut().filter(|using| using.secret == name) {
         using.secret = new_name.to_string();
     }
     let mut lost: Vec<CredentialUse> = Vec::new();
@@ -656,7 +666,10 @@ pub(super) async fn change_secret(
         }
     })?;
     if new_name != name {
-        for using in reading.iter().filter(|using| !using.follows_app) {
+        for using in reading
+            .iter()
+            .filter(|using| !using.follows_app && using.secret == new_name)
+        {
             let (sql, bound) = match (&using.pipeline_id, using.firebase) {
                 (Some(pipeline), _) => (
                     "UPDATE pipeline_publish_targets \

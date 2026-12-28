@@ -1547,7 +1547,9 @@ async fn require_google_play_secret(
     else {
         return Ok(());
     };
+    // A pipeline without an account builds and does not upload.
     if !config.enabled
+        || config.service_account_secret.trim().is_empty()
         || crate::secrets::secret_name_visible(
             pool,
             project_id,
@@ -1562,8 +1564,8 @@ async fn require_google_play_secret(
     Err(conflict(
         "publish_secret_missing",
         format!(
-            "Google Play publishing needs the secret {}, which is not set. Add it or turn off \
-             Google Play publishing before running this build.",
+            "This pipeline uploads to Google Play with the secret {}, which is not stored. Add \
+             it to the app's credentials, then run the build again.",
             config.service_account_secret
         ),
     ))

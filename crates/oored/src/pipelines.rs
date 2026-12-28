@@ -1788,7 +1788,7 @@ fn export_yaml_request(req: &ExportPipelineYamlRequest) -> ExportPipelineYamlRes
     if let Some(triggers) = &req.trigger_config {
         errors.extend(validate_trigger_config(triggers));
     }
-    // The Publish settings get the checks their own endpoints apply, so a
+    // The saved upload settings get the checks their own endpoints apply, so a
     // bad value comes back as that error instead of a generated file that
     // fails to validate.
     if let Some(play) = &req.google_play {
@@ -2511,7 +2511,7 @@ mod export_tests {
             response.errors
         );
 
-        // Publish settings get their own endpoints' checks.
+        // saved upload settings get their own endpoints' checks.
         let mut req = form_request();
         req.google_play.as_mut().unwrap().track = "no spaces allowed".to_string();
         req.app_store.as_mut().unwrap().testflight_groups.clear();
@@ -2624,7 +2624,7 @@ targets: [",
             response.unsupported
         );
 
-        // A changed publish target belongs to the Publish settings.
+        // A changed publish target belongs to the saved upload settings.
         let yaml = export_yaml_request(&req)
             .yaml
             .unwrap()

@@ -73,12 +73,12 @@ fn signing_items(files: &[(String, i64)], now: i64) -> Vec<StoreReadinessItem> {
                 format!("{what} {when}"),
                 if expired {
                     format!(
-                        "It ran out on {}. Replace it in the pipeline's iOS signing, then rehearse again.",
+                        "It ran out on {}. Replace it on the app's Credentials tab, then rehearse again.",
                         format_day(*expires_at)
                     )
                 } else {
                     format!(
-                        "It runs out on {}. A release after that date fails to sign; replace it in the pipeline's iOS signing first.",
+                        "It runs out on {}. A release after that date fails to sign; replace it on the app's Credentials tab first.",
                         format_day(*expires_at)
                     )
                 },

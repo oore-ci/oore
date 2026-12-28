@@ -38,6 +38,7 @@ use crate::release_store::{
     play_edit_lock, play_service_account, play_upload_running, release_record_lock,
 };
 use crate::releases::{self, NewRelease, ReleaseActor, ReleaseDeps};
+use crate::store_problem::Postponed;
 use crate::util::{ApiResult, forbidden, map_store_error, now_unix};
 
 /// How often the background sync reads the stores.
@@ -348,10 +349,11 @@ pub(crate) fn check_rate_limit(account: &str) -> anyhow::Result<()> {
     let mut limited = RATE_LIMITED.lock().unwrap_or_else(PoisonError::into_inner);
     limited.retain(|_, until| *until > now);
     if let Some(until) = limited.get(account) {
-        anyhow::bail!(
+        return Err(Postponed(format!(
             "not checked, the store asked Oore to slow down; try again in {} seconds",
             (*until - now).as_secs() + 1
-        );
+        ))
+        .into());
     }
     Ok(())
 }
@@ -397,7 +399,10 @@ async fn play_tracks(
         |token| async move {
             check_rate_limit(account)?;
             if play_upload_running(pool, package).await? {
-                anyhow::bail!("not checked, a build is uploading this app to Google Play");
+                return Err(Postponed(
+                    "not checked, a build is uploading this app to Google Play".into(),
+                )
+                .into());
             }
             let edits = PlayEdits::insert_at(http, api_base, api_base, &token, package).await?;
             let tracks = edits.list_tracks().await;
@@ -429,7 +434,7 @@ async fn read_app_store(
         if error.is_rate_limited() {
             note_rate_limit(&creds.key_id, None);
         }
-        anyhow::anyhow!(error.0)
+        anyhow::Error::new(error)
     };
     let asc = AppStoreConnect::new(http, &creds);
     let app_id = match app.asc_app_id {
@@ -479,6 +484,45 @@ fn read_apps<T: Send + 'static, F: Future<Output = anyhow::Result<T>> + Send + '
             }
         })
         .buffer_unordered(APPS_AT_ONCE)
+}
+
+/// Keeps why an app's releases could not be read, so the app can say so. A
+/// read that was only put off says nothing about the account.
+async fn note_sync(state: &AppState, app: &KnownApp, error: Option<&anyhow::Error>) {
+    if error.is_some_and(|error| error.is::<Postponed>()) {
+        return;
+    }
+    let problem = match error {
+        None => None,
+        Some(error) => {
+            let (name, account) = if app.store == "app_store" {
+                let key = app_store_publish::load_credentials(state, &app.pipeline_id).await;
+                ("App Store Connect", key.ok().map(|key| key.key_id))
+            } else {
+                (
+                    "Google Play",
+                    crate::release_store::play_account(state, &app.project_id, &app.pipeline_id)
+                        .await,
+                )
+            };
+            serde_json::to_string(&crate::store_problem::explain(name, account, error)).ok()
+        }
+    };
+    let changed = sqlx::query(
+        "UPDATE store_app_vitals SET sync_problem = ?1 \
+         WHERE project_id = ?2 AND store = ?3 AND app_identifier = ?4 AND sync_problem IS NOT ?1",
+    )
+    .bind(problem)
+    .bind(&app.project_id)
+    .bind(&app.store)
+    .bind(&app.app_identifier)
+    .execute(&state.db)
+    .await;
+    match changed {
+        Ok(done) if done.rows_affected() > 0 => state.events.store_changed(&app.project_id, false),
+        Ok(_) => {}
+        Err(error) => warn!(%error, "failed to keep a store sync result"),
+    }
 }
 
 /// Reads the stores for the known apps, of one project or all, and adopts
@@ -531,6 +575,7 @@ pub(crate) async fn sync(
     while let Some((place, mut app, read)) = reads.next().await {
         let name = format!("{} ({})", app.app_identifier, app.store);
         let mut failed = |error: anyhow::Error| errors.push((place, format!("{name}: {error:#}")));
+        note_sync(state, &app, read.as_ref().err()).await;
         let found = match read {
             Ok((asc_app_id, found)) => {
                 app.asc_app_id = asc_app_id;
@@ -566,28 +611,9 @@ pub async fn sync_store_releases(
     auth: AuthUser,
     Json(request): Json<StoreSyncRequest>,
 ) -> ApiResult<StoreSyncResponse> {
-    let project_ids: Vec<String> = match &request.project_id {
-        Some(project_id) => vec![project_id.clone()],
-        None => sqlx::query_scalar("SELECT id FROM projects")
-            .fetch_all(&state.db)
-            .await
-            .map_err(map_store_error("Failed to sync store releases"))?,
-    };
-    let mut allowed = Vec::new();
-    for project_id in project_ids {
-        let role = resolve_effective_project_role(
-            &state.db,
-            &auth.0.user_id,
-            &auth.0.role,
-            &project_id,
-            &auth.0.auth_source,
-        )
-        .await;
-        if role.is_ok_and(|role| check_project_permission(&role, ProjectPermission::ManageReleases))
-        {
-            allowed.push(project_id);
-        }
-    }
+    let allowed = may_sync(&state, &auth, request.project_id.as_deref())
+        .await
+        .map_err(map_store_error("Failed to sync store releases"))?;
     if allowed.is_empty() {
         return Err(forbidden(
             "forbidden",
@@ -609,6 +635,55 @@ pub async fn sync_store_releases(
     .flatten()
     .map(Json)
     .map_err(map_store_error("Failed to sync store releases"))
+}
+
+/// The apps, or the one app, whose releases the person may change.
+async fn may_sync(
+    state: &AppState,
+    auth: &AuthUser,
+    project_id: Option<&str>,
+) -> sqlx::Result<Vec<String>> {
+    let project_ids: Vec<String> = match project_id {
+        Some(project_id) => vec![project_id.to_string()],
+        None => {
+            sqlx::query_scalar("SELECT id FROM projects")
+                .fetch_all(&state.db)
+                .await?
+        }
+    };
+    let mut allowed = Vec::new();
+    for project_id in project_ids {
+        let role = resolve_effective_project_role(
+            &state.db,
+            &auth.0.user_id,
+            &auth.0.role,
+            &project_id,
+            &auth.0.auth_source,
+        )
+        .await;
+        if role.is_ok_and(|role| check_project_permission(&role, ProjectPermission::ManageReleases))
+        {
+            allowed.push(project_id);
+        }
+    }
+    Ok(allowed)
+}
+
+/// Reads the store releases the person may change, without waiting for them.
+pub(crate) fn sync_soon(state: Arc<AppState>, auth: AuthUser, project_id: Option<String>) {
+    tokio::spawn(async move {
+        let read = async {
+            let allowed = may_sync(&state, &auth, project_id.as_deref()).await?;
+            if !allowed.is_empty() {
+                let http = app_store_publish::app_store_http_client();
+                sync(&state, &http, Some(&allowed)).await?;
+            }
+            anyhow::Ok(())
+        };
+        if let Err(error) = read.await {
+            error!(%error, "store sync failed");
+        }
+    });
 }
 
 pub fn start_store_sync(state: Arc<AppState>) {
