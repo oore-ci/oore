@@ -20085,7 +20085,8 @@
         "description": "Who explains failed builds. `anthropic` calls the Claude API;\n`openai_compatible` calls any `/chat/completions` endpoint, such as\nOpenAI, OpenRouter or a local Ollama. New values may be added.",
         "enum": [
           "anthropic",
-          "openai_compatible"
+          "openai_compatible",
+          "chatgpt"
         ]
       },
       "AiSettings": {
@@ -20164,7 +20165,7 @@
               "string",
               "null"
             ],
-            "description": "Why the call failed: `ai_auth_failed`, `ai_rate_limited`,\n`ai_timeout`, `ai_refused` or `ai_provider_error`."
+            "description": "Why the call failed: `ai_auth_failed`, `ai_rate_limited`,\n`ai_timeout`, `ai_refused`, `ai_codex_missing` or `ai_provider_error`."
           },
           "message": {
             "type": [
