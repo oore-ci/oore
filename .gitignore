@@ -1,14 +1,10 @@
 # dependencies
 node_modules/
-apps/*/node_modules/
 
 # bun
 bun.lockb
 
 # build output
-apps/*/dist/
-apps/*/.output/
-apps/*/.source/
 dist/web-production/
 dist/web-demo/
 dist/docs/

@@ -1,7 +1,7 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset=".github/wordmark-dark.svg" />
-    <img src=".github/wordmark.svg" alt="Oore" width="188" height="50" />
+    <source media="(prefers-color-scheme: dark)" srcset="shared/brand/wordmark-dark.svg" />
+    <img src="shared/brand/wordmark.svg" alt="Oore" width="188" height="50" />
   </picture>
 </p>
 
@@ -140,7 +140,12 @@ Notes:
 
 ## Project Structure
 
+See [repository boundaries](CONTRIBUTING.md#repository-boundaries) for where
+to make a change, how to test it locally and which revision ships.
+
 ```
+scripts/                 Install and uninstall entry points
+tools/website/           Installer routing and Pages headers
 tools/web/               Standalone oore-web server and updater
 contracts/               Core API, CLI, pipeline and daemon reference files
 crates/oored/            Daemon — Axum HTTP server
@@ -150,6 +155,7 @@ crates/oore-contract/    Shared data types (Serde structs)
 crates/oore-ops/         Operations shared by the CLI and the MCP server
 crates/oore-google-play/ Google Play Developer API client
 crates/oore-cli-ui/      Shared terminal presentation for the CLIs
+shared/brand/            Brand guidelines and source artwork
 shared/media/            Product screenshots used by the README
 ```
 

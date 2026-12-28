@@ -4,7 +4,7 @@
 
 Do not open a public issue for a security report.
 
-Use [GitHub Security Advisories](https://github.com/oore-ci/oore.build/security/advisories/new) for private disclosure.
+Use [GitHub Security Advisories](https://github.com/oore-ci/oore/security/advisories/new) for private disclosure.
 
 If you cannot use an advisory, request a private contact channel in a minimal issue.
 Do not include exploit details, secrets, or sensitive logs.

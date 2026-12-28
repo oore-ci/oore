@@ -8,8 +8,5 @@
   "[rust]": {
     "editor.defaultFormatter": "rust-lang.rust-analyzer"
   },
-  "files.associations": {
-    "*.css": "tailwindcss"
-  },
   "oxc.enable.oxfmt": true
 }
