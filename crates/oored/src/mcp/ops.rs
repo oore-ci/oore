@@ -57,6 +57,7 @@ pub async fn call(
         longest_wait: Some(LONGEST_WAIT),
         poll: POLL,
         // Answers are plain JSON, so there is nowhere to send progress.
+        here: None,
         report: &|_, _| Ok(()),
     };
     tokio::select! {
@@ -211,6 +212,7 @@ mod tests {
             api: &api,
             longest_wait: Some(Duration::from_secs(1)),
             poll: Duration::from_secs(1),
+            here: None,
             report: &|_, _| Ok(()),
         };
         let Value::Object(arguments) = arguments else {

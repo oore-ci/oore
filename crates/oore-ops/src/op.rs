@@ -63,6 +63,9 @@ pub struct Cx<'a> {
     /// How long to pause between checks when nothing says that something
     /// changed.
     pub poll: Duration,
+    /// The repository the caller works in, such as `zerodha/kite`, to know
+    /// which app is meant when none is named.
+    pub here: Option<&'a str>,
     /// Hears of progress, as one line of JSON and as text.
     pub report: &'a (dyn Fn(&str, &str) -> Result<(), OpError> + Send + Sync),
 }

@@ -41,8 +41,8 @@ pub(crate) enum SigningSubcommand {
 #[derive(Debug, Args)]
 pub(crate) struct SigningListArgs {
     /// App whose library to list.
-    #[arg(long, value_name = "PROJECT_ID")]
-    project: String,
+    #[arg(long = "app", alias = "project", value_name = "APP")]
+    app: String,
 
     #[command(flatten)]
     connection: ApiConnectionArgs,
@@ -55,8 +55,8 @@ pub(crate) struct SigningListArgs {
 #[derive(Debug, Args)]
 pub(crate) struct SigningAddArgs {
     /// App to add the identity to.
-    #[arg(long, value_name = "PROJECT_ID")]
-    project: String,
+    #[arg(long = "app", alias = "project", value_name = "APP")]
+    app: String,
 
     /// Name in the app, as a v2 file's `signing` names it.
     #[arg(long)]
@@ -93,8 +93,8 @@ pub(crate) struct SigningRemoveArgs {
     identity_id: String,
 
     /// App the identity belongs to.
-    #[arg(long, value_name = "PROJECT_ID")]
-    project: String,
+    #[arg(long = "app", alias = "project", value_name = "APP")]
+    app: String,
 
     /// Remove without asking. Required when no terminal is attached.
     #[arg(long, short = 'y', default_value = "false")]
@@ -139,9 +139,10 @@ fn identity_detail(identity: &SigningIdentity) -> String {
 
 async fn list(args: SigningListArgs) -> anyhow::Result<()> {
     let api = Api::connect(&args.connection)?;
+    let app = crate::ops::app_id(&api, &args.app).await?;
     let response = get(
         &api,
-        api_url(&api, &["projects", &args.project, "signing-identities"])?,
+        api_url(&api, &["projects", &app, "signing-identities"])?,
         "signing list",
     )
     .await?;
@@ -314,10 +315,11 @@ fn add_request(args: &SigningAddArgs) -> anyhow::Result<Value> {
 async fn add(args: SigningAddArgs) -> anyhow::Result<()> {
     let body = add_request(&args)?;
     let api = Api::connect(&args.connection)?;
+    let app = crate::ops::app_id(&api, &args.app).await?;
     let saved = call(
         &api,
         reqwest::Method::POST,
-        api_url(&api, &["projects", &args.project, "signing-identities"])?,
+        api_url(&api, &["projects", &app, "signing-identities"])?,
         Some(&body),
         "signing add",
     )
@@ -345,10 +347,11 @@ async fn remove(args: SigningRemoveArgs) -> anyhow::Result<()> {
         ),
     )?;
     let api = Api::connect(&args.connection)?;
+    let app = crate::ops::app_id(&api, &args.app).await?;
     let response = call(
         &api,
         reqwest::Method::DELETE,
-        api_url(&api, &["projects", &args.project, "signing-identities", id])?,
+        api_url(&api, &["projects", &app, "signing-identities", id])?,
         None,
         "signing remove",
     )
@@ -385,7 +388,7 @@ mod tests {
             std::env::set_var(KEY_PASSWORD_ENV, "key-pw");
         }
         let args = SigningAddArgs {
-            project: "p1".into(),
+            app: "p1".into(),
             name: "upload".into(),
             keystore: Some(keystore),
             alias: Some("upload".into()),

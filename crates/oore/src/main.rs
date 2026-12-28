@@ -56,6 +56,7 @@ mod build_logs;
 mod cli_contract;
 mod command_tree;
 mod device_login;
+mod here;
 mod init_command;
 mod install_lock;
 mod install_manifest;
@@ -106,6 +107,9 @@ struct StatusSummary {
     installation_state: Option<install_manifest::InstallState>,
     setup_status: SetupStatus,
     authenticated: bool,
+    /// Who the CLI is signed in as.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    user: Option<serde_json::Value>,
     queue_depth: Option<i64>,
     active_builds: Option<i64>,
     recent_builds: Option<Vec<oore_contract::Build>>,
@@ -179,6 +183,8 @@ enum Commands {
     Frontend(FrontendArgs),
     /// Create a Local Only session or import an existing session
     Login(LoginArgs),
+    /// Forget the saved session and end it on the server
+    Logout(JsonFlag),
     /// Mint a single-use browser recovery link over the local management socket.
     Recovery(RecoveryArgs),
     /// Show public setup status and authenticated runtime details
@@ -196,7 +202,8 @@ enum Commands {
     /// List, start, follow and explain builds
     Build(BuildArgs),
     /// List the apps you can see
-    Project(ProjectArgs),
+    #[command(name = "app", alias = "project")]
+    App(ProjectArgs),
     /// Download a build file
     Artifact(build_commands::ArtifactArgs),
     /// Call any Oore API operation, by method and path or by operation ID
@@ -875,12 +882,12 @@ struct PipelineValidateArgs {
     #[arg(default_value = ".oore.yaml")]
     path: PathBuf,
     /// Also check the signing identities and secrets the file names,
-    /// including `${{ secrets.NAME }}` references, against this project, with
+    /// including `${{ secrets.NAME }}` references, against this app, with
     /// the stored session.
-    #[arg(long, value_name = "PROJECT_ID")]
-    project: Option<String>,
-    /// With --project, also look for secrets in this pipeline's scope.
-    #[arg(long, value_name = "PIPELINE_ID", requires = "project")]
+    #[arg(long = "app", alias = "project", value_name = "APP")]
+    app: Option<String>,
+    /// With --app, also look for secrets in this pipeline's scope.
+    #[arg(long, value_name = "PIPELINE", requires = "app")]
     pipeline: Option<String>,
     #[command(flatten)]
     connection: build_commands::ApiConnectionArgs,
@@ -939,12 +946,12 @@ fn handle_pipeline_validate(args: PipelineValidateArgs) -> anyhow::Result<()> {
         eprintln!("note: {notice}");
     }
     let mut summary = format!("{path} is valid");
-    if let Some(project) = args.project.as_deref() {
+    if let Some(app) = args.app.as_deref() {
         let runtime = tokio::runtime::Runtime::new().context("failed to create tokio runtime")?;
         let checked = runtime.block_on(pipeline_credentials::validate_against_project(
             &path,
             &config,
-            project,
+            app,
             args.pipeline.as_deref(),
             &args.connection,
         ))?;
@@ -1560,13 +1567,19 @@ struct ConfigArgs {
 
 #[derive(Debug, Subcommand)]
 enum ConfigSubcommand {
+    /// List the saved settings, without the session token itself
+    List(JsonFlag),
+    /// Save a setting
     Set(ConfigSetArgs),
+    /// Print a saved setting
     Get(ConfigGetArgs),
 }
 
 #[derive(Debug, Args)]
 struct ConfigSetArgs {
+    /// The setting: `daemon_url` or `session_token`.
     key: String,
+    /// Its new value.
     value: String,
     /// Print what was saved as JSON.
     #[arg(long)]
@@ -1575,6 +1588,7 @@ struct ConfigSetArgs {
 
 #[derive(Debug, Args)]
 struct ConfigGetArgs {
+    /// The setting: `daemon_url` or `session_token`.
     key: String,
     /// Print the value as JSON.
     #[arg(long)]
@@ -3782,6 +3796,7 @@ async fn handle_status(args: StatusArgs) -> anyhow::Result<()> {
         installation_state,
         setup_status,
         authenticated: false,
+        user: None,
         queue_depth: None,
         active_builds: None,
         recent_builds: None,
@@ -3792,8 +3807,12 @@ async fn handle_status(args: StatusArgs) -> anyhow::Result<()> {
 
     if let Some(token) = resolve_session_token(args.token.as_deref(), &daemon_url)?.as_deref() {
         match fetch_user_profile(&client, &daemon_url, token).await {
-            Ok(_) => {
+            Ok(profile) => {
                 summary.authenticated = true;
+                summary.user = Some(serde_json::json!({
+                    "email": profile.user.email,
+                    "role": profile.user.role,
+                }));
                 let (queued, running, recent, runners) = tokio::try_join!(
                     fetch_build_list(&client, &daemon_url, token, Some("queued"), Some(1)),
                     fetch_build_list(&client, &daemon_url, token, Some("running"), Some(1)),
@@ -3848,7 +3867,13 @@ async fn handle_status(args: StatusArgs) -> anyhow::Result<()> {
     }
 
     if summary.authenticated {
-        println!("\nCLI session:   signed in");
+        let user = summary.user.as_ref();
+        let part = |key: &str| user.and_then(|user| user[key].as_str()).unwrap_or("?");
+        println!(
+            "\nCLI session:   signed in as {} ({})",
+            part("email"),
+            part("role")
+        );
         if let Some(queue_depth) = summary.queue_depth {
             println!("Queue depth:   {queue_depth}");
         }
@@ -4877,6 +4902,55 @@ fn handle_config_set(args: ConfigSetArgs) -> anyhow::Result<()> {
         }));
     }
     println!("Saved {} to {}", args.key, path.display());
+    Ok(())
+}
+
+fn handle_config_list(json: bool) -> anyhow::Result<()> {
+    let cfg = load_cli_config()?;
+    let token = cfg.session_token.map(|_| "saved".to_string());
+    if json {
+        return cli_contract::print_json(&serde_json::json!({
+            CONFIG_KEY_DAEMON_URL: cfg.daemon_url,
+            CONFIG_KEY_SESSION_TOKEN: token,
+        }));
+    }
+    let rows = [
+        (CONFIG_KEY_DAEMON_URL, cfg.daemon_url),
+        (CONFIG_KEY_SESSION_TOKEN, token),
+    ]
+    .map(|(key, value)| vec![key.to_string(), value.unwrap_or_else(|| "not set".into())]);
+    print!(
+        "{}",
+        oore_ops::text::render_table(&["SETTING", "VALUE"], &rows)
+    );
+    Ok(())
+}
+
+/// Ends the saved session on the server and forgets it here.
+async fn handle_logout(json: bool) -> anyhow::Result<()> {
+    let mut cfg = load_cli_config()?;
+    let Some(token) = cfg.session_token.take() else {
+        if json {
+            return cli_contract::print_json(&serde_json::json!({ "signed_out": false }));
+        }
+        println!("You were not signed in.");
+        return Ok(());
+    };
+    let daemon_url = resolve_daemon_url(cfg.daemon_url.as_deref())?;
+    save_cli_config(&cfg)?;
+    // An API token stays valid until it is revoked, and a server that cannot
+    // be reached is no reason to stay signed in here.
+    if let Ok(client) = endpoint_http_client_builder(&daemon_url).build() {
+        let _ = client
+            .post(endpoint_url(&daemon_url, "/v1/auth/logout"))
+            .bearer_auth(token)
+            .send()
+            .await;
+    }
+    if json {
+        return cli_contract::print_json(&serde_json::json!({ "signed_out": true }));
+    }
+    println!("Signed out of {daemon_url}.");
     Ok(())
 }
 
@@ -11349,10 +11423,13 @@ fn handle_bootstrap_guard(args: BootstrapGuardArgs) -> anyhow::Result<()> {
 }
 
 fn main() -> std::process::ExitCode {
-    let json = cli_contract::json_requested(std::env::args_os());
-    let cli = match Cli::try_parse() {
+    let args: Vec<_> = std::env::args_os().collect();
+    let json = cli_contract::json_requested(&args);
+    let cli = match Cli::try_parse_from(&args) {
         Ok(cli) => cli,
-        Err(error) => return std::process::ExitCode::from(report_usage_error(&error, json)),
+        Err(error) => {
+            return std::process::ExitCode::from(report_usage_error(&error, &args, json));
+        }
     };
     let code = match cli_contract::init_extra_headers(&cli.headers).and_then(|()| run(cli)) {
         Ok(()) => cli_contract::exit::OK,
@@ -11363,7 +11440,7 @@ fn main() -> std::process::ExitCode {
 
 /// Prints help and version as usual, and any other parse failure as a usage
 /// error with exit code 64 (clap's own 2 means "blocked" here).
-fn report_usage_error(error: &clap::Error, json: bool) -> u8 {
+fn report_usage_error(error: &clap::Error, args: &[std::ffi::OsString], json: bool) -> u8 {
     use clap::error::ErrorKind;
     if matches!(
         error.kind(),
@@ -11378,28 +11455,30 @@ fn report_usage_error(error: &clap::Error, json: bool) -> u8 {
             cli_contract::exit::OK
         };
     }
-    if json {
-        let detail = error
-            .to_string()
-            .lines()
-            .next()
-            .unwrap_or_default()
-            .trim_start_matches("error: ")
-            .to_string();
-        eprintln!(
-            "{}",
-            serde_json::json!({
-                "error": if detail.is_empty() { error.kind().to_string() } else { detail },
-                "code": "usage",
-                "status": null,
-                "exit_code": cli_contract::exit::USAGE,
-                "hint": "Run the command with --help to see its flags.",
-            })
-        );
-    } else {
-        let _ = error.print();
-    }
-    cli_contract::exit::USAGE
+    let failure = usage_failure(error, args);
+    cli_contract::report_failure(&failure.into(), json)
+}
+
+/// What was wrong with the arguments, and how the command is called.
+fn usage_failure(error: &clap::Error, args: &[std::ffi::OsString]) -> cli_contract::CliError {
+    let text = error.to_string();
+    // Clap's own usage line counts flags that came from the environment, and
+    // its last line does not say which command to ask for help.
+    let said = text
+        .split("\n\nUsage:")
+        .next()
+        .unwrap_or_default()
+        .trim_start_matches("error: ");
+    let mut cli = <Cli as clap::CommandFactory>::command();
+    cli.build();
+    let command = command_tree::named_in(&cli, args.iter().skip(1));
+    let usage = command.clone().render_usage().to_string();
+    let path = command.get_bin_name().unwrap_or("oore");
+    let usage = usage
+        .trim_start_matches("Usage: ")
+        .replace(" [OPTIONS]", "");
+    let hint = format!("Use `{usage}`. `{path} --help` says what each part means.");
+    cli_contract::CliError::usage(said.trim()).with_hint(hint)
 }
 
 /// Runs a command that reports in prose as it goes. With `--json` the prose
@@ -11447,6 +11526,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             FrontendSubcommand::Invite(args) => block_on(handle_frontend_invite(args)),
         },
         Commands::Login(args) => block_on(handle_login(args, false)),
+        Commands::Logout(flag) => block_on(handle_logout(flag.json)),
         Commands::Recovery(args) => block_on(handle_recovery(args)),
         Commands::Status(args) => block_on(handle_status(args)),
         Commands::Runner(runner) => match runner.command {
@@ -11485,6 +11565,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             RunnerSubcommand::List(args) => block_on(tester_commands::list_runners(args)),
         },
         Commands::Config(config) => match config.command {
+            ConfigSubcommand::List(flag) => handle_config_list(flag.json),
             ConfigSubcommand::Set(args) => handle_config_set(args),
             ConfigSubcommand::Get(args) => handle_config_get(args),
         },
@@ -11528,7 +11609,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             BuildSubcommand::InstallLink(args) => block_on(ops::run(args)),
             BuildSubcommand::Share(args) => block_on(ops::run(args)),
         },
-        Commands::Project(project) => match project.command {
+        Commands::App(project) => match project.command {
             ProjectSubcommand::List(args) => block_on(ops::run(args)),
         },
         Commands::Artifact(artifact) => match artifact.command {

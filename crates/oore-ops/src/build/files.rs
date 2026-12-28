@@ -6,7 +6,8 @@ use oore_contract::{
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::api::{Api, OpError, Request};
+use super::{calls_to_find_a_build, resolve};
+use crate::api::{OpError, Request};
 use crate::args::Id;
 use crate::text::{human_size, render_table};
 use crate::{Command, Cx, Effect, Meta, Op};
@@ -14,7 +15,9 @@ use crate::{Command, Cx, Effect, Meta, Op};
 #[derive(Debug, clap::Args, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ListArtifacts {
-    /// The build's ID.
+    /// The build: its ID, its number as Oore shows it (12, or Kite#12 when
+    /// several apps have one), or latest.
+    #[arg(value_name = "BUILD")]
     pub build_id: Id,
 }
 
@@ -40,7 +43,7 @@ impl Op for ListArtifacts {
         title: "List build artifacts",
         about: "List the files a build made.",
         for_agents: "",
-        calls: &["list_artifacts"],
+        calls: calls_to_find_a_build!["list_artifacts"],
         effect: Effect::Read,
         destructive: false,
         idempotent: true,
@@ -49,7 +52,7 @@ impl Op for ListArtifacts {
     type View = ArtifactsView;
 
     async fn run(&self, cx: &Cx<'_>) -> Result<Self::Out, OpError> {
-        list(cx.api, &self.build_id).await
+        list(cx, &self.build_id).await
     }
 
     fn view(&self, out: Self::Out) -> ArtifactsView {
@@ -90,9 +93,9 @@ impl Op for ListArtifacts {
     }
 }
 
-async fn list(api: &dyn Api, build_id: &Id) -> Result<ListArtifactsResponse, OpError> {
-    let path = ["v1", "builds", build_id.as_str(), "artifacts"];
-    api.read(Request::get(&path, "artifact listing")).await
+async fn list(cx: &Cx<'_>, build: &Id) -> Result<ListArtifactsResponse, OpError> {
+    let path = ["v1", "builds", &resolve(cx, build).await?, "artifacts"];
+    cx.api.read(Request::get(&path, "artifact listing")).await
 }
 
 #[derive(
@@ -107,7 +110,8 @@ pub enum InstallPlatform {
 #[derive(Debug, clap::Args, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct GetInstallLinks {
-    /// The build to install.
+    /// The build to install: its ID, number (12 or Kite#12) or latest.
+    #[arg(value_name = "BUILD")]
     pub build_id: Id,
 
     /// Which app to link to when the build made both.
@@ -138,7 +142,7 @@ impl Op for GetInstallLinks {
         title: "Get an install link",
         about: "Make a link to install the build on a phone.",
         for_agents: "Anyone who has the link can use it until it expires.",
-        calls: &["list_artifacts", "create_artifact_install_link"],
+        calls: calls_to_find_a_build!["list_artifacts", "create_artifact_install_link"],
         effect: Effect::Link,
         destructive: false,
         idempotent: false,
@@ -147,7 +151,7 @@ impl Op for GetInstallLinks {
     type View = InstallLinks;
 
     async fn run(&self, cx: &Cx<'_>) -> Result<InstallLinks, OpError> {
-        let files = list(cx.api, &self.build_id).await?.artifacts;
+        let files = list(cx, &self.build_id).await?.artifacts;
         let mut candidates: Vec<&Artifact> =
             files.iter().filter(|file| self.installs(file)).collect();
         // When none is marked available yet, let the daemon say why.
