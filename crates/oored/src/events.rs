@@ -19,7 +19,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use oore_contract::{
     BuildChangedEvent, EventStreamReady, EventStreamResync, ReleaseChangedEvent, ReleaseState,
-    RunnerChangedEvent,
+    RunnerChangedEvent, StoreChangedEvent,
 };
 use serde::Deserialize;
 use sqlx::{Row, SqlitePool};
@@ -77,6 +77,7 @@ pub enum LiveEvent {
     Build(BuildChangedEvent),
     Runner(RunnerChangedEvent),
     Release(ReleaseChangedEvent),
+    Store(StoreChangedEvent),
     /// The watcher could not describe every change; clients must refetch.
     Resync(&'static str),
 }
@@ -150,6 +151,15 @@ impl EventHub {
         self.replay
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Reads of an app's stores are not rows the watcher could tell apart
+    /// from a refresh of the same row, so who reads says so.
+    pub(crate) fn store_changed(&self, project_id: &str, reading: bool) {
+        self.publish(LiveEvent::Store(StoreChangedEvent {
+            project_id: project_id.to_string(),
+            reading,
+        }));
     }
 
     fn publish(&self, event: LiveEvent) {
@@ -694,6 +704,15 @@ impl ProjectAccess {
                 }
                 self.project_event(pool, session, &event.project_id, || {
                     json_event("release", event)
+                })
+                .await
+            }
+            LiveEvent::Store(event) => {
+                if project_filter.is_some_and(|id| id != event.project_id) {
+                    return None;
+                }
+                self.project_event(pool, session, &event.project_id, || {
+                    json_event("store", event)
                 })
                 .await
             }

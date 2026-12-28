@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 mod aab;
 pub mod crashlytics;
+pub mod firebase;
 mod pace;
 
 pub use aab::{AabManifest, read_aab_manifest};
@@ -82,10 +83,43 @@ struct JwtClaims<'a> {
     exp: u64,
 }
 
+/// The stored value is no Google service account key.
+#[derive(Debug)]
+pub struct InvalidKey(&'static str);
+
+impl std::fmt::Display for InvalidKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for InvalidKey {}
+
+const NOT_A_KEY: InvalidKey =
+    InvalidKey("the service account secret is not a Google service account JSON key");
+
+/// Google gave no token for the key, such as one that was revoked.
+#[derive(Debug, Clone)]
+pub struct TokenRefused {
+    pub status: reqwest::StatusCode,
+    pub message: String,
+}
+
+impl std::fmt::Display for TokenRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Google rejected the service account ({}): {}",
+            self.status, self.message
+        )
+    }
+}
+
+impl std::error::Error for TokenRefused {}
+
 /// The `client_email` of a service account JSON key.
 pub fn service_account_email(service_account_json: &str) -> anyhow::Result<String> {
-    let key: ServiceAccountKey = serde_json::from_str(service_account_json)
-        .context("the service account secret is not a Google service account JSON key")?;
+    let key: ServiceAccountKey = serde_json::from_str(service_account_json).context(NOT_A_KEY)?;
     Ok(key.client_email)
 }
 
@@ -121,8 +155,7 @@ pub async fn request_access_token(
     service_account_json: &str,
     scope: &str,
 ) -> anyhow::Result<AccessToken> {
-    let key: ServiceAccountKey = serde_json::from_str(service_account_json)
-        .context("the service account secret is not a Google service account JSON key")?;
+    let key: ServiceAccountKey = serde_json::from_str(service_account_json).context(NOT_A_KEY)?;
     let token_uri = key.token_uri.as_deref().unwrap_or(DEFAULT_TOKEN_URI);
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     let claims = JwtClaims {
@@ -132,8 +165,9 @@ pub async fn request_access_token(
         iat: now,
         exp: now + 3600,
     };
-    let signing_key = jsonwebtoken::EncodingKey::from_rsa_pem(key.private_key.as_bytes())
-        .context("the service account private_key is not a valid RSA PEM key")?;
+    let signing_key = jsonwebtoken::EncodingKey::from_rsa_pem(key.private_key.as_bytes()).context(
+        InvalidKey("the service account private_key is not a valid RSA PEM key"),
+    )?;
     let assertion = jsonwebtoken::encode(
         &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256),
         &claims,
@@ -153,10 +187,11 @@ pub async fn request_access_token(
     let status = response.status();
     let body = response.text().await?;
     if !status.is_success() {
-        bail!(
-            "Google rejected the service account ({status}): {}",
-            google_error_message(&body)
-        );
+        return Err(TokenRefused {
+            status,
+            message: google_error_message(&body),
+        }
+        .into());
     }
     #[derive(Deserialize)]
     struct TokenResponse {

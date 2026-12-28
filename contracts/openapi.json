@@ -4832,7 +4832,7 @@
           "Secrets"
         ],
         "summary": "Remove a credential from apps",
-        "description": "Takes it away from one app, or from every app, and keeps it stored. The apps are disconnected from the store or service it opened, and pipelines that signed or uploaded with it stop doing so until they are given another. Requires the manage pipelines project permission on the app, or instance settings write access to remove a shared one everywhere.",
+        "description": "Takes it away from one app, or from every app, and keeps it stored. The apps are disconnected from the store or service it opened, and pipelines that signed or uploaded with it stop doing so until the app is given another. `delete_unused` also deletes an app's own credential once nothing uses it. Requires the manage pipelines project permission on the app, or instance settings write access to remove a shared one everywhere.",
         "operationId": "detach_credential",
         "parameters": [
           {
@@ -4947,7 +4947,7 @@
           "Events"
         ],
         "summary": "Stream live events (SSE)",
-        "description": "Server-sent event stream of build, runner and release changes, so\nclients can refresh without polling. Every connection starts with a\n`ready` event (`EventStreamReady`). Then: `build` (`BuildChangedEvent`),\n`release` (`ReleaseChangedEvent`), `runner` (`RunnerChangedEvent`, only\nfor users who can read runners), `resync` (`EventStreamResync`, events\nwere dropped and clients should refetch) and `done` (the stream ends,\ndata is the reason). Build and release events are limited to projects\nthe caller can read. Build, release and runner events carry an\nincreasing SSE `id`. A client that reconnects with `Last-Event-ID` (or\n`since`) gets the events it missed first; when they are no longer kept,\nit gets a `resync` with reason `replay_unavailable` and should refetch.\nWithout either, refetch once on `ready`. Comment keepalives are sent\nevery 15 seconds.",
+        "description": "Server-sent event stream of build, runner, release and store changes, so\nclients can refresh without polling. Every connection starts with a\n`ready` event (`EventStreamReady`). Then: `build` (`BuildChangedEvent`),\n`release` (`ReleaseChangedEvent`), `store` (`StoreChangedEvent`), `runner` (`RunnerChangedEvent`, only\nfor users who can read runners), `resync` (`EventStreamResync`, events\nwere dropped and clients should refetch) and `done` (the stream ends,\ndata is the reason). Build, release and store events are limited to projects\nthe caller can read. Build, release, store and runner events carry an\nincreasing SSE `id`. A client that reconnects with `Last-Event-ID` (or\n`since`) gets the events it missed first; when they are no longer kept,\nit gets a `resync` with reason `replay_unavailable` and should refetch.\nWithout either, refetch once on `ready`. Comment keepalives are sent\nevery 15 seconds.",
         "operationId": "stream_events",
         "parameters": [
           {
@@ -9294,7 +9294,7 @@
           "App Stores"
         ],
         "summary": "Connect Firebase",
-        "description": "Reads Crashlytics with the service account for each app ID, and saves the connection only if every read works. The service account needs the Firebase Crashlytics Viewer role, and the Firebase Crashlytics API must be on in the Firebase project. Requires the manage pipelines project permission.",
+        "description": "Saves the connection and reads Crashlytics for each app ID at once. `status` of each app says how its read went. The service account needs the Firebase Crashlytics Viewer role, and the Firebase Crashlytics API must be on in the Firebase project. Requires the manage pipelines project permission.",
         "operationId": "update_project_firebase",
         "parameters": [
           {
@@ -9329,7 +9329,7 @@
             }
           },
           "400": {
-            "description": "Invalid app ID, or Crashlytics refused; the message says what to change",
+            "description": "Invalid app ID, or not a Google service account key",
             "content": {
               "application/json": {
                 "schema": {
@@ -9350,16 +9350,6 @@
           },
           "404": {
             "description": "App not found",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiError"
-                }
-              }
-            }
-          },
-          "502": {
-            "description": "Google did not answer",
             "content": {
               "application/json": {
                 "schema": {
@@ -9400,6 +9390,83 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProjectFirebaseResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "App not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/projects/{project_id}/firebase/apps": {
+      "get": {
+        "tags": [
+          "App Stores"
+        ],
+        "summary": "List the Firebase apps an account can see",
+        "description": "The Android and iOS apps of the Firebase projects the service account can open, to pick from instead of typing app IDs. When Google does not list them, `apps` is empty and `problem` says why; an app ID can still be typed. Requires the manage pipelines project permission.",
+        "operationId": "list_project_firebase_apps",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "App ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "credential_id",
+            "in": "query",
+            "description": "The service account's credential ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Firebase apps",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListFirebaseAppsResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Not a credential the app can use",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
                 }
               }
             }
@@ -11610,7 +11677,7 @@
           "App Stores"
         ],
         "summary": "Connect Google Play",
-        "description": "Sets the service account secret and package the app's pipelines upload with. Requires the manage pipelines project permission.",
+        "description": "Sets the service account and package the app's pipelines upload with, and reads the store with them at once. `credential_id` picks exactly one account; a name follows whichever secret has it. Requires the manage pipelines project permission.",
         "operationId": "update_project_google_play_connection",
         "parameters": [
           {
@@ -11686,7 +11753,7 @@
           "App Stores"
         ],
         "summary": "Disconnect Google Play",
-        "description": "Refused while a pipeline of the app uploads to Google Play with the app's connection. Requires the manage pipelines project permission.",
+        "description": "The app's pipelines stop uploading to Google Play until it is connected again; `uploads` in the app's stores lists them. Pipelines with their own account go on. Requires the manage pipelines project permission.",
         "operationId": "delete_project_google_play_connection",
         "parameters": [
           {
@@ -11722,16 +11789,6 @@
           },
           "404": {
             "description": "App not found",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ApiError"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "Pipelines upload with this connection",
             "content": {
               "application/json": {
                 "schema": {
@@ -18449,7 +18506,7 @@
           "Releases"
         ],
         "summary": "Refresh store vitals",
-        "description": "Asks the daemon to read the stores now for the caller's apps, for\nexample right after granting a missing permission. Waits up to 20\nseconds for the reads and returns what has been read by then. Apps read\nin the last 30 seconds are not read again. One call reads up to 20 store\nentries; `refresh` in the answer says how many were read and how many wait.",
+        "description": "Asks the daemon to read the stores now for the caller's apps, for\nexample right after granting a missing permission. Waits up to 20\nseconds for the reads and returns what has been read by then. Apps read\nin the last 30 seconds are not read again. One call reads up to 20 store\nentries; `refresh` in the answer says how many were read and how many wait.\nWith `wait: false` it answers at once and reads every app, its Firebase\napps and its store releases in the background; the `store` event says\nwhen each is read.",
         "operationId": "refresh_store_vitals",
         "requestBody": {
           "description": "Optional app",
@@ -20295,6 +20352,17 @@
           },
           "ok": {
             "type": "boolean"
+          },
+          "problem": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/StoreProblem",
+                "description": "The same in one line, when it failed."
+              }
+            ]
           }
         }
       },
@@ -24403,6 +24471,13 @@
         "type": "object",
         "description": "Remove a stored credential from what uses it, without deleting it.",
         "properties": {
+          "delete_unused": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Also delete an app's own secret or key once nothing uses it. Shared\nones stay stored."
+          },
           "project_id": {
             "type": [
               "string",
@@ -24416,9 +24491,14 @@
       "DetachCredentialResponse": {
         "type": "object",
         "required": [
-          "removed"
+          "removed",
+          "deleted"
         ],
         "properties": {
+          "deleted": {
+            "type": "boolean",
+            "description": "Whether it was deleted too."
+          },
           "removed": {
             "type": "array",
             "items": {
@@ -25369,6 +25449,39 @@
           "unknown"
         ]
       },
+      "FirebaseAppChoice": {
+        "type": "object",
+        "required": [
+          "platform",
+          "app_id",
+          "identifier",
+          "firebase_project"
+        ],
+        "properties": {
+          "app_id": {
+            "type": "string",
+            "description": "Such as `1:1234567890:android:321abc456def7890`."
+          },
+          "firebase_project": {
+            "type": "string",
+            "description": "The Firebase project it is in."
+          },
+          "identifier": {
+            "type": "string",
+            "description": "The package name or bundle ID."
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "platform": {
+            "type": "string",
+            "description": "`android` or `ios`."
+          }
+        }
+      },
       "FlakyTest": {
         "type": "object",
         "description": "A test that failed and then passed on the same commit, so the failure\nwas not the code's.",
@@ -25699,6 +25812,17 @@
             ],
             "description": "The app the check opened, when one was known."
           },
+          "problem": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/StoreProblem",
+                "description": "The same in one line, when it failed."
+              }
+            ]
+          },
           "service_account_email": {
             "type": [
               "string",
@@ -25992,7 +26116,7 @@
               "boolean",
               "null"
             ],
-            "description": "Left out, the Publish settings decide."
+            "description": "Left out, the saved upload settings decide."
           },
           "rollout_percent": {
             "type": [
@@ -26000,7 +26124,7 @@
               "null"
             ],
             "format": "double",
-            "description": "The staged rollout as a percentage. Left out, the Publish settings\ndecide."
+            "description": "The staged rollout as a percentage. Left out, the saved upload settings\ndecide."
           },
           "track": {
             "type": "string"
@@ -26779,6 +26903,32 @@
               "$ref": "#/components/schemas/ExpiringSigning"
             },
             "description": "Soonest first; what already expired comes before the rest."
+          }
+        }
+      },
+      "ListFirebaseAppsResponse": {
+        "type": "object",
+        "description": "`GET /v1/projects/{project_id}/firebase/apps`: the Firebase apps a stored\nservice account can see, to pick from.",
+        "required": [
+          "apps"
+        ],
+        "properties": {
+          "apps": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FirebaseAppChoice"
+            }
+          },
+          "problem": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/StoreProblem",
+                "description": "Why the list may be empty or short."
+              }
+            ]
           }
         }
       },
@@ -28428,7 +28578,7 @@
               "boolean",
               "null"
             ],
-            "description": "`false` stops every store upload for the workflow. Unset follows\nthe file and the pipeline's Publish settings."
+            "description": "`false` stops every store upload for the workflow. Unset follows\nthe file and the pipeline's saved upload settings."
           },
           "testflight_groups": {
             "type": [
@@ -28895,6 +29045,7 @@
         "description": "An app's App Store Connect connection: a stored API key and the app's\nbundle ID.",
         "required": [
           "key",
+          "status",
           "updated_at"
         ],
         "properties": {
@@ -28917,6 +29068,9 @@
                 "description": "The latest connection test, while the key is unchanged."
               }
             ]
+          },
+          "status": {
+            "$ref": "#/components/schemas/StoreReadStatus"
           },
           "updated_at": {
             "type": "integer",
@@ -29086,7 +29240,8 @@
         "type": "object",
         "required": [
           "platform",
-          "app_id"
+          "app_id",
+          "status"
         ],
         "properties": {
           "app_id": {
@@ -29111,6 +29266,9 @@
             ],
             "format": "int64",
             "description": "When Oore last read Crashlytics for it."
+          },
+          "status": {
+            "$ref": "#/components/schemas/StoreReadStatus"
           }
         }
       },
@@ -29119,16 +29277,31 @@
         "description": "The Firebase project an app reports its crashes to.",
         "required": [
           "service_account_secret",
+          "shared",
           "service_account_secret_present",
           "apps",
           "updated_at"
         ],
         "properties": {
+          "account": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The service account's email."
+          },
           "apps": {
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/ProjectFirebaseApp"
             }
+          },
+          "credential_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The exact stored secret, by its ID in `GET /v1/credentials`."
           },
           "service_account_secret": {
             "type": "string",
@@ -29137,6 +29310,10 @@
           "service_account_secret_present": {
             "type": "boolean",
             "description": "Whether the app can read a secret with that name."
+          },
+          "shared": {
+            "type": "boolean",
+            "description": "Whether the secret is stored for the whole organization."
           },
           "updated_at": {
             "type": "integer",
@@ -29172,10 +29349,26 @@
         "description": "An app's Google Play connection: the service account key its pipelines\nupload with, and the app's package.",
         "required": [
           "service_account_secret",
+          "shared",
           "service_account_secret_present",
+          "status",
           "updated_at"
         ],
         "properties": {
+          "account": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The service account's email."
+          },
+          "credential_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The exact stored secret, by its ID in `GET /v1/credentials`. Absent\nwhile nothing with that name is stored."
+          },
           "last_check": {
             "oneOf": [
               {
@@ -29183,7 +29376,7 @@
               },
               {
                 "$ref": "#/components/schemas/GooglePlayCredentialsTestResponse",
-                "description": "The latest connection test, while the key it checked is still the\none the secret name resolves to."
+                "description": "The latest connection test, while the key it checked is unchanged."
               }
             ]
           },
@@ -29195,11 +29388,18 @@
           },
           "service_account_secret": {
             "type": "string",
-            "description": "Name of the secret holding the service account JSON key, resolved in\nthe app's scope, then the instance's."
+            "description": "Name of the secret holding the service account JSON key."
           },
           "service_account_secret_present": {
             "type": "boolean",
             "description": "Whether that secret exists in the app or the instance."
+          },
+          "shared": {
+            "type": "boolean",
+            "description": "Whether the secret is stored for the whole organization."
+          },
+          "status": {
+            "$ref": "#/components/schemas/StoreReadStatus"
           },
           "updated_at": {
             "type": "integer",
@@ -29445,12 +29645,38 @@
           }
         }
       },
+      "ProjectStoreUpload": {
+        "type": "object",
+        "description": "A pipeline with saved settings that upload with the app's account.",
+        "required": [
+          "pipeline_id",
+          "pipeline_name",
+          "store",
+          "enabled"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "description": "Whether its builds upload while the app is connected. A workflow file\nthat asks for an upload gets one either way."
+          },
+          "pipeline_id": {
+            "type": "string"
+          },
+          "pipeline_name": {
+            "type": "string"
+          },
+          "store": {
+            "$ref": "#/components/schemas/PublishStore"
+          }
+        }
+      },
       "ProjectStoresResponse": {
         "type": "object",
         "description": "`GET /v1/projects/{project_id}/stores`",
         "required": [
           "project_id",
-          "overrides"
+          "overrides",
+          "uploads"
         ],
         "properties": {
           "app_store": {
@@ -29482,6 +29708,13 @@
           },
           "project_id": {
             "type": "string"
+          },
+          "uploads": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProjectStoreUpload"
+            },
+            "description": "Pipelines whose saved settings use the app's Google Play account."
           }
         }
       },
@@ -29635,6 +29868,13 @@
               "null"
             ],
             "description": "Only this project's apps. Omitted reads every app the caller can see."
+          },
+          "wait": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "`false` answers at once, while the stores are still read. Each app's\n`status`, and `store` events, tell when its read is over."
           }
         }
       },
@@ -33036,7 +33276,8 @@
           "store",
           "app_identifier",
           "vitals",
-          "issues"
+          "issues",
+          "status"
         ],
         "properties": {
           "app_identifier": {
@@ -33071,6 +33312,9 @@
             "format": "int64",
             "description": "When Oore last read the store; absent until the first read finishes."
           },
+          "status": {
+            "$ref": "#/components/schemas/StoreReadStatus"
+          },
           "store": {
             "$ref": "#/components/schemas/ReleaseStore"
           },
@@ -33089,6 +33333,23 @@
             "items": {
               "$ref": "#/components/schemas/StoreVital"
             }
+          }
+        }
+      },
+      "StoreChangedEvent": {
+        "type": "object",
+        "description": "`store` event on `GET /v1/events`: Oore began or ended reading one of an\napp's stores, or its account changed.",
+        "required": [
+          "project_id",
+          "reading"
+        ],
+        "properties": {
+          "project_id": {
+            "type": "string"
+          },
+          "reading": {
+            "type": "boolean",
+            "description": "Whether a read is under way."
           }
         }
       },
@@ -33156,6 +33417,90 @@
           "users": {
             "type": "integer",
             "format": "int64"
+          }
+        }
+      },
+      "StoreProblem": {
+        "type": "object",
+        "description": "Why Oore could not read or use a store, in one line people can act on.",
+        "required": [
+          "code",
+          "message"
+        ],
+        "properties": {
+          "account": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The account that was refused: a service account's email or an App\nStore Connect key ID."
+          },
+          "code": {
+            "$ref": "#/components/schemas/StoreProblemCode"
+          },
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The store's own full answer."
+          },
+          "fix_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Where at the store this is fixed."
+          },
+          "message": {
+            "type": "string",
+            "description": "One short sentence."
+          }
+        }
+      },
+      "StoreProblemCode": {
+        "type": "string",
+        "description": "What kind of problem it is, and so who can fix it where.",
+        "enum": [
+          "not_connected",
+          "app_unknown",
+          "key_invalid",
+          "no_access",
+          "api_off",
+          "app_not_found",
+          "unavailable",
+          "other"
+        ]
+      },
+      "StoreReadStatus": {
+        "type": "object",
+        "description": "What Oore last heard from a store with an account.",
+        "required": [
+          "reading"
+        ],
+        "properties": {
+          "checked_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When the store last answered or refused."
+          },
+          "problem": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/StoreProblem",
+                "description": "What is wrong, unless a read of it is under way."
+              }
+            ]
+          },
+          "reading": {
+            "type": "boolean",
+            "description": "Oore is reading the store now, or is about to."
           }
         }
       },
@@ -34596,16 +34941,20 @@
       },
       "UpdateProjectFirebaseRequest": {
         "type": "object",
-        "description": "`PUT /v1/projects/{project_id}/firebase`. At least one app ID is needed.",
-        "required": [
-          "service_account_secret"
-        ],
+        "description": "`PUT /v1/projects/{project_id}/firebase`. At least one app ID is needed.\nAn app that Google refuses is saved too, with the problem in its status.",
         "properties": {
           "android_app_id": {
             "type": [
               "string",
               "null"
             ]
+          },
+          "credential_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The exact stored secret, by its ID in `GET /v1/credentials`."
           },
           "ios_app_id": {
             "type": [
@@ -34614,7 +34963,11 @@
             ]
           },
           "service_account_secret": {
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Name of the secret with the service account key: the app's own before\na shared one. Not needed with `credential_id`."
           }
         },
         "additionalProperties": false
@@ -34622,10 +34975,14 @@
       "UpdateProjectGooglePlayConnectionRequest": {
         "type": "object",
         "description": "`PUT /v1/projects/{project_id}/stores/google-play`",
-        "required": [
-          "service_account_secret"
-        ],
         "properties": {
+          "credential_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The exact stored secret, by its ID in `GET /v1/credentials`."
+          },
           "package_name": {
             "type": [
               "string",
@@ -34633,7 +34990,18 @@
             ]
           },
           "service_account_secret": {
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Name of the secret with the service account key: the app's own before\na shared one. Not needed with `credential_id`."
+          },
+          "turn_on_uploads": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Also turn uploads on for the pipelines in `uploads` that have them\noff."
           }
         },
         "additionalProperties": false

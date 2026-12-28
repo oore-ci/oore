@@ -289,6 +289,14 @@ mod tests {
             "the secret's name",
         ),
         ("Runner.capabilities", "the runner's tools and versions"),
+        (
+            "ProjectFirebaseConnection.credential_id",
+            "an ID, not the key",
+        ),
+        (
+            "ProjectGooglePlayConnection.credential_id",
+            "an ID, not the key",
+        ),
     ];
 
     fn spec() -> Value {

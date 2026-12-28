@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use oore_google_play::PlayApiError;
+use oore_google_play::{PlayApiError, TokenRefused};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
@@ -31,6 +31,7 @@ enum Answer {
     Failed {
         at: Instant,
         message: String,
+        refused: Option<TokenRefused>,
     },
 }
 
@@ -68,8 +69,15 @@ async fn token(
             secret,
             fresh_until,
         }) if *fresh_until > Instant::now() => return Ok((secret.clone(), true)),
-        Some(Answer::Failed { at, message }) if *at >= asked_at => {
-            anyhow::bail!("{message}")
+        Some(Answer::Failed {
+            at,
+            message,
+            refused,
+        }) if *at >= asked_at => {
+            return Err(match refused {
+                Some(refused) => refused.clone().into(),
+                None => anyhow::anyhow!("{message}"),
+            });
         }
         _ => {}
     }
@@ -87,6 +95,7 @@ async fn token(
             *slot = Some(Answer::Failed {
                 at: Instant::now(),
                 message: format!("{error:#}"),
+                refused: error.downcast_ref().cloned(),
             });
             Err(error)
         }

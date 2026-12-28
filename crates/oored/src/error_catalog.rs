@@ -34,6 +34,11 @@ const fn advice(code: &'static str, retryable: bool, hint: &'static str) -> Code
 
 pub(crate) const CATALOG: &[CodeAdvice] = &[
     advice(
+        "invalid_credential",
+        false,
+        "Pick a stored Google service account key. `GET /v1/projects/{project_id}/credentials` lists what the app can use.",
+    ),
+    advice(
         "ai_not_enabled",
         false,
         "The owner turns on AI explanations in Settings > General, with a provider and API key. `oore build why` works without them.",
@@ -279,16 +284,6 @@ pub(crate) const CATALOG: &[CodeAdvice] = &[
         "store_rejected",
         false,
         "The store refused the request. Read `error` for its reason, fix it in the store or the pipeline, then try again.",
-    ),
-    advice(
-        "firebase_refused",
-        false,
-        "Do what `error` says in the Google Cloud or Firebase console, then connect again.",
-    ),
-    advice(
-        "firebase_unavailable",
-        true,
-        "Google did not answer. Try again in a few minutes.",
     ),
     advice(
         "build_not_terminal",
@@ -813,6 +808,78 @@ mod tests {
                 entry.code
             );
         }
+    }
+
+    /// Messages send people to screens. These are the ones the web app has;
+    /// change them here when it does.
+    const SETTINGS_PAGES: [&str; 11] = [
+        "General",
+        "Updates",
+        "Runners",
+        "Sources",
+        "Storage",
+        "Secrets and credentials",
+        "Notifications",
+        "Tester groups",
+        "Users",
+        "API tokens",
+        "Audit log",
+    ];
+    const APP_TABS: [&str; 8] = [
+        "Overview",
+        "Pipelines",
+        "Builds",
+        "Releases",
+        "Stores",
+        "Health",
+        "Credentials",
+        "Settings",
+    ];
+    const REMOVED: [&str; 5] = [
+        "Publish settings",
+        "Publishing tab",
+        "in the pipeline's iOS signing",
+        "in the pipeline's Android signing",
+        "Settings > Integrations",
+    ];
+
+    #[test]
+    fn messages_name_only_screens_that_exist() {
+        let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut files = Vec::new();
+        for name in ["oored", "oore", "oore-ops", "oore-contract"] {
+            rust_files(&crates.join(name).join("src"), &mut files);
+        }
+        let mut wrong = Vec::new();
+        let starts = |text: &str, names: &[&str]| names.iter().any(|name| text.starts_with(name));
+        for file in files
+            .iter()
+            .filter(|file| !file.ends_with("error_catalog.rs"))
+        {
+            let text = std::fs::read_to_string(file).unwrap();
+            for (number, line) in text.lines().enumerate() {
+                let page = line.split_once("Settings > ").map(|(_, rest)| rest);
+                let tab = line
+                    .split_once("app's ")
+                    .map(|(_, rest)| rest)
+                    .filter(|rest| {
+                        rest.split_once(" tab")
+                            .is_some_and(|(name, _)| !name.contains(' '))
+                    });
+                if page.is_some_and(|page| !starts(page, &SETTINGS_PAGES))
+                    || tab.is_some_and(|tab| !starts(tab, &APP_TABS))
+                    || REMOVED.iter().any(|name| line.contains(name))
+                {
+                    wrong.push(format!(
+                        "{}:{}: {}",
+                        file.display(),
+                        number + 1,
+                        line.trim()
+                    ));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     /// Keeps the docs' code table equal to the handlers. Run

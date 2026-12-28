@@ -5410,11 +5410,11 @@ pub struct ImportPipelineYamlRequest {
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ImportedPlayPublish {
     pub track: String,
-    /// The staged rollout as a percentage. Left out, the Publish settings
+    /// The staged rollout as a percentage. Left out, the saved upload settings
     /// decide.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rollout_percent: Option<f64>,
-    /// Left out, the Publish settings decide.
+    /// Left out, the saved upload settings decide.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft: Option<bool>,
 }
@@ -5617,6 +5617,10 @@ pub struct DetachCredentialRequest {
     /// The app to remove it from. Without it, every app.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
+    /// Also delete an app's own secret or key once nothing uses it. Shared
+    /// ones stay stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delete_unused: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -5624,6 +5628,10 @@ pub struct DetachCredentialRequest {
 pub struct DetachCredentialResponse {
     /// The uses it was removed from.
     pub removed: Vec<CredentialUse>,
+    /// Whether it was deleted too.
+    #[serde(default)]
+    #[cfg_attr(feature = "openapi", schema(required = true))]
+    pub deleted: bool,
 }
 
 /// What a pipeline file calls a stored credential.
@@ -5896,7 +5904,7 @@ fn default_release_notes_locale() -> String {
 
 impl GooglePlayPublishConfig {
     /// Settings for an upload a v2 file sets up on its own, with
-    /// `publish.play.service_account`: the Publish settings form's defaults,
+    /// `publish.play.service_account`: the saved upload settings form's defaults,
     /// release notes from the changelog.
     pub fn from_file_defaults() -> Self {
         GooglePlayPublishConfig {
@@ -6003,6 +6011,47 @@ pub fn validate_google_play_publish_config(config: &GooglePlayPublishConfig) -> 
     errors
 }
 
+/// Why Oore could not read or use a store, in one line people can act on.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct StoreProblem {
+    pub code: StoreProblemCode,
+    /// One short sentence.
+    pub message: String,
+    /// The store's own full answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// The account that was refused: a service account's email or an App
+    /// Store Connect key ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    /// Where at the store this is fixed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fix_url: Option<String>,
+}
+
+/// What kind of problem it is, and so who can fix it where.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum StoreProblemCode {
+    /// The app has no account for this store.
+    NotConnected,
+    /// Oore does not know the app's package name or bundle ID.
+    AppUnknown,
+    /// The key is broken, revoked or not a key of this kind.
+    KeyInvalid,
+    /// The account lacks a permission.
+    NoAccess,
+    /// A Google API is switched off in the account's Cloud project.
+    ApiOff,
+    /// The store has no such app.
+    AppNotFound,
+    /// The store did not answer or asked to slow down. Oore tries again.
+    Unavailable,
+    Other,
+}
+
 /// Outcome of a Google Play credentials check. A failed check is a normal
 /// answer, with Google's reason in `message`, not an HTTP error.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -6020,6 +6069,9 @@ pub struct GooglePlayCredentialsTestResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub service_account_email: Option<String>,
     pub checked_at: i64,
+    /// The same in one line, when it failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<StoreProblem>,
 }
 
 /// Publish work for the runner, fetched with the job-scoped grant.
@@ -6477,7 +6529,7 @@ pub struct PipelineWorkflowSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ios_identity_id: Option<String>,
     /// `false` stops every store upload for the workflow. Unset follows
-    /// the file and the pipeline's Publish settings.
+    /// the file and the pipeline's saved upload settings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub publish_enabled: Option<bool>,
     /// Replaces the pipeline's approval policy for the workflow's builds.
@@ -6652,22 +6704,56 @@ pub struct UpdateAppStoreConnectKeyRequest {
 
 impl_redacted_debug!(UpdateAppStoreConnectKeyRequest { name, key_id, issuer_id, redacted_opt private_key_base64 });
 
+/// What Oore last heard from a store with an account.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct StoreReadStatus {
+    /// Oore is reading the store now, or is about to.
+    pub reading: bool,
+    /// When the store last answered or refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked_at: Option<i64>,
+    /// What is wrong, unless a read of it is under way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<StoreProblem>,
+}
+
+/// A pipeline with saved settings that upload with the app's account.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct ProjectStoreUpload {
+    pub pipeline_id: String,
+    pub pipeline_name: String,
+    pub store: PublishStore,
+    /// Whether its builds upload while the app is connected. A workflow file
+    /// that asks for an upload gets one either way.
+    pub enabled: bool,
+}
+
 /// An app's Google Play connection: the service account key its pipelines
 /// upload with, and the app's package.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ProjectGooglePlayConnection {
-    /// Name of the secret holding the service account JSON key, resolved in
-    /// the app's scope, then the instance's.
+    /// Name of the secret holding the service account JSON key.
     pub service_account_secret: String,
+    /// The exact stored secret, by its ID in `GET /v1/credentials`. Absent
+    /// while nothing with that name is stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_id: Option<String>,
+    /// The service account's email.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    /// Whether the secret is stored for the whole organization.
+    pub shared: bool,
     /// Whether that secret exists in the app or the instance.
     pub service_account_secret_present: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub package_name: Option<String>,
-    /// The latest connection test, while the key it checked is still the
-    /// one the secret name resolves to.
+    /// The latest connection test, while the key it checked is unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_check: Option<GooglePlayCredentialsTestResponse>,
+    pub status: StoreReadStatus,
     pub updated_at: i64,
 }
 
@@ -6682,6 +6768,7 @@ pub struct ProjectAppStoreConnection {
     /// The latest connection test, while the key is unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_check: Option<AppStoreConnectionTestResponse>,
+    pub status: StoreReadStatus,
     pub updated_at: i64,
 }
 
@@ -6710,6 +6797,10 @@ pub struct ProjectStoresResponse {
     #[serde(default)]
     #[cfg_attr(feature = "openapi", schema(required = true))]
     pub overrides: Vec<ProjectStoreOverride>,
+    /// Pipelines whose saved settings use the app's Google Play account.
+    #[serde(default)]
+    #[cfg_attr(feature = "openapi", schema(required = true))]
+    pub uploads: Vec<ProjectStoreUpload>,
 }
 
 /// `GET /v1/projects/{project_id}/firebase`
@@ -6728,6 +6819,14 @@ pub struct ProjectFirebaseResponse {
 pub struct ProjectFirebaseConnection {
     /// The secret holding the service account JSON key.
     pub service_account_secret: String,
+    /// The exact stored secret, by its ID in `GET /v1/credentials`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_id: Option<String>,
+    /// The service account's email.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    /// Whether the secret is stored for the whole organization.
+    pub shared: bool,
     /// Whether the app can read a secret with that name.
     pub service_account_secret_present: bool,
     pub apps: Vec<ProjectFirebaseApp>,
@@ -6747,14 +6846,48 @@ pub struct ProjectFirebaseApp {
     /// Why the newest read failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    pub status: StoreReadStatus,
+}
+
+/// `GET /v1/projects/{project_id}/firebase/apps`: the Firebase apps a stored
+/// service account can see, to pick from.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct ListFirebaseAppsResponse {
+    pub apps: Vec<FirebaseAppChoice>,
+    /// Why the list may be empty or short.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<StoreProblem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct FirebaseAppChoice {
+    /// `android` or `ios`.
+    pub platform: String,
+    /// Such as `1:1234567890:android:321abc456def7890`.
+    pub app_id: String,
+    /// The package name or bundle ID.
+    pub identifier: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// The Firebase project it is in.
+    pub firebase_project: String,
 }
 
 /// `PUT /v1/projects/{project_id}/firebase`. At least one app ID is needed.
+/// An app that Google refuses is saved too, with the problem in its status.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct UpdateProjectFirebaseRequest {
-    pub service_account_secret: String,
+    /// Name of the secret with the service account key: the app's own before
+    /// a shared one. Not needed with `credential_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_account_secret: Option<String>,
+    /// The exact stored secret, by its ID in `GET /v1/credentials`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub android_app_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -6852,9 +6985,19 @@ pub struct VersionIssue {
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct UpdateProjectGooglePlayConnectionRequest {
-    pub service_account_secret: String,
+    /// Name of the secret with the service account key: the app's own before
+    /// a shared one. Not needed with `credential_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_account_secret: Option<String>,
+    /// The exact stored secret, by its ID in `GET /v1/credentials`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub package_name: Option<String>,
+    /// Also turn uploads on for the pipelines in `uploads` that have them
+    /// off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_on_uploads: Option<bool>,
 }
 
 /// `PUT /v1/projects/{project_id}/stores/app-store`
@@ -6879,6 +7022,9 @@ pub struct AppStoreConnectionTestResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bundle_id: Option<String>,
     pub checked_at: i64,
+    /// The same in one line, when it failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<StoreProblem>,
 }
 
 /// Where an App Store Connect upload goes once Apple finishes processing it.
@@ -7104,6 +7250,16 @@ pub struct ReleaseChangedEvent {
     /// Fraction of users, 0..1.
     pub rollout_fraction: f64,
     pub updated_at: i64,
+}
+
+/// `store` event on `GET /v1/events`: Oore began or ended reading one of an
+/// app's stores, or its account changed.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct StoreChangedEvent {
+    pub project_id: String,
+    /// Whether a read is under way.
+    pub reading: bool,
 }
 
 /// `ready` event, the first event on every `GET /v1/events` connection.
@@ -7775,6 +7931,7 @@ pub struct StoreAppVitals {
     /// Why the last read failed, such as missing credentials or access.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    pub status: StoreReadStatus,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -7793,6 +7950,10 @@ pub struct RefreshStoreVitalsRequest {
     /// Only this project's apps. Omitted reads every app the caller can see.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
+    /// `false` answers at once, while the stores are still read. Each app's
+    /// `status`, and `store` events, tell when its read is over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait: Option<bool>,
 }
 
 /// How far a refresh got, counted in store entries: one app in one store.

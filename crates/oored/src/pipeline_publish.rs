@@ -6,7 +6,7 @@ use axum::http::HeaderMap;
 use oore_contract::{
     GooglePlayPublishConfig, GooglePlayReleaseNotesSource, OkResponse, ProjectEnvironment,
     PublishStore, ReleaseState, ReleaseStore, RunnerPublishPlan, RunnerPublishResult,
-    RunnerRehearsalPlan,
+    RunnerRehearsalPlan, StoreProblem, StoreProblemCode,
 };
 use sqlx::{Row, SqlitePool};
 use tracing::{error, info, warn};
@@ -68,15 +68,42 @@ pub(crate) async fn load_google_play_stored(
 #[derive(Debug)]
 pub(crate) struct PlayCheck {
     pub ok: bool,
+    pub problem: Option<StoreProblem>,
     pub message: String,
     pub service_account_email: Option<String>,
 }
 
 impl PlayCheck {
-    fn failed(message: impl Into<String>, service_account_email: Option<String>) -> Self {
+    fn failed(
+        code: StoreProblemCode,
+        short: &str,
+        message: impl Into<String>,
+        service_account_email: Option<String>,
+    ) -> Self {
+        let message = message.into();
         Self {
             ok: false,
-            message: message.into(),
+            problem: Some(StoreProblem {
+                code,
+                message: short.to_string(),
+                detail: Some(message.clone()),
+                account: service_account_email.clone(),
+                fix_url: None,
+            }),
+            message,
+            service_account_email,
+        }
+    }
+
+    fn refused(error: &anyhow::Error, service_account_email: Option<String>) -> Self {
+        Self {
+            ok: false,
+            problem: Some(crate::store_problem::explain(
+                "Google Play",
+                service_account_email.clone(),
+                error,
+            )),
+            message: format!("{error:#}"),
             service_account_email,
         }
     }
@@ -94,14 +121,18 @@ pub(crate) async fn check_play_credentials(
 ) -> PlayCheck {
     let Some(service_account) = service_account else {
         return PlayCheck::failed(
+            StoreProblemCode::KeyInvalid,
+            "This account's key is not stored",
             format!(
-                "No secret named {secret_name} is set. Add it to the pipeline, its app or the instance."
+                "No secret named {secret_name} is stored. Add it to the app or to the shared credentials."
             ),
             None,
         );
     };
     let Ok(email) = oore_google_play::service_account_email(service_account) else {
         return PlayCheck::failed(
+            StoreProblemCode::KeyInvalid,
+            "This is not a Google service account key",
             format!(
                 "{secret_name} does not hold a Google service account JSON key. Store the whole key file downloaded from Google Cloud."
             ),
@@ -110,21 +141,24 @@ pub(crate) async fn check_play_credentials(
     };
     let token = match oore_google_play::access_token(http, service_account).await {
         Ok(token) => token,
-        Err(error) => return PlayCheck::failed(format!("{error:#}"), Some(email)),
+        Err(error) => return PlayCheck::refused(&error, Some(email)),
     };
     let Some(package_name) = package_name else {
         return PlayCheck::failed(
-            "Google accepted the key, but Oore does not know which app to check yet. Set the expected package under Advanced, then test again.",
+            StoreProblemCode::AppUnknown,
+            "The app's package name is missing",
+            "Google accepted the key, but Oore does not know which app to check. Add the package name to the app's Google Play connection.",
             Some(email),
         );
     };
     match open_and_discard_edit(http, api_base, &token, package_name).await {
         Ok(()) => PlayCheck {
             ok: true,
+            problem: None,
             message: format!("{email} can publish {package_name} on Google Play."),
             service_account_email: Some(email),
         },
-        Err(error) => PlayCheck::failed(format!("{error:#}"), Some(email)),
+        Err(error) => PlayCheck::refused(&error, Some(email)),
     }
 }
 
@@ -172,6 +206,18 @@ pub(crate) async fn job_environment(
     }
 }
 
+/// The settings a pipeline works on Google Play with: its saved ones, or the
+/// file's defaults with the app's connection.
+pub(crate) async fn google_play_settings(
+    pool: &SqlitePool,
+    pipeline_id: &str,
+) -> anyhow::Result<GooglePlayPublishConfig> {
+    match load_google_play(pool, pipeline_id).await? {
+        Some((config, _)) => Ok(config),
+        None => google_play_from_connection(pool, pipeline_id).await,
+    }
+}
+
 /// The file's defaults with the app's Google Play connection. The service
 /// account is empty when the app has none.
 async fn google_play_from_connection(
@@ -197,7 +243,7 @@ async fn job_google_play(
 ) -> anyhow::Result<Option<GooglePlayPublishConfig>> {
     if let Some((config, _)) = load_google_play(pool, pipeline_id)
         .await?
-        .filter(|(config, _)| config.enabled)
+        .filter(|(config, _)| config.enabled && !config.service_account_secret.trim().is_empty())
     {
         return Ok(Some(config));
     }
@@ -217,10 +263,7 @@ pub(crate) async fn environment_google_play(
     pipeline_id: &str,
     environment: &ProjectEnvironment,
 ) -> anyhow::Result<Option<GooglePlayPublishConfig>> {
-    let mut config = match load_google_play(pool, pipeline_id).await? {
-        Some((config, _)) => config,
-        None => google_play_from_connection(pool, pipeline_id).await?,
-    };
+    let mut config = google_play_settings(pool, pipeline_id).await?;
     if config.service_account_secret.trim().is_empty() {
         return Ok(None);
     }
@@ -257,6 +300,19 @@ pub(crate) fn apply_app_store_environment(
         config.phased_release = false;
         config.phased_release_policy = None;
     }
+}
+
+async fn runner_account(
+    pool: &SqlitePool,
+    pipeline_id: &str,
+    config: &GooglePlayPublishConfig,
+) -> anyhow::Result<String> {
+    let project_id: String = sqlx::query_scalar("SELECT project_id FROM pipelines WHERE id = ?1")
+        .bind(pipeline_id)
+        .fetch_one(pool)
+        .await?;
+    let account = &config.service_account_secret;
+    crate::secrets::runner_secret_name(pool, &project_id, pipeline_id, account).await
 }
 
 /// `GET /v1/runners/{runner_id}/jobs/{job_id}/publish` — publish work for an
@@ -315,9 +371,13 @@ pub async fn get_job_publish_plan(
         Some(None) => app_store = None,
         None => {}
     }
-    // The runner gets a decided pre-flight level, not `auto`.
+    // The runner gets a decided pre-flight level, not `auto`, and the name it
+    // finds the account under.
     let mut google_play = google_play;
     if let Some(config) = google_play.as_mut() {
+        config.service_account_secret = runner_account(&state.db, &pipeline_id, config)
+            .await
+            .map_err(|e| store_error("Failed to load publish settings", e))?;
         config.preflight =
             crate::store_readiness::resolve_preflight(&state.db, &pipeline_id, config.preflight)
                 .await;
