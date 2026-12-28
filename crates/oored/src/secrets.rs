@@ -69,6 +69,7 @@ pub(crate) fn parse_scope(raw: &str) -> SecretScope {
 
 fn row_to_summary(row: &sqlx::sqlite::SqliteRow) -> SecretSummary {
     SecretSummary {
+        id: row.get("id"),
         name: row.get("name"),
         scope: parse_scope(row.get::<String, _>("scope").as_str()),
         project_id: row.get("project_id"),
@@ -100,7 +101,7 @@ async fn find_summary(
     name: &str,
 ) -> Result<Option<SecretSummary>, ApiFailure> {
     let row = sqlx::query(
-        "SELECT name, scope, project_id, pipeline_id, created_at, updated_at \
+        "SELECT id, name, scope, project_id, pipeline_id, created_at, updated_at \
          FROM secrets WHERE scope = ?1 AND project_id IS ?2 AND pipeline_id IS ?3 AND name = ?4",
     )
     .bind(target.scope.as_str())
@@ -118,7 +119,7 @@ async fn list_for_target(
     target: &SecretTarget,
 ) -> ApiResult<ListSecretsResponse> {
     let rows = sqlx::query(
-        "SELECT name, scope, project_id, pipeline_id, created_at, updated_at \
+        "SELECT id, name, scope, project_id, pipeline_id, created_at, updated_at \
          FROM secrets WHERE scope = ?1 AND project_id IS ?2 AND pipeline_id IS ?3 \
          ORDER BY name ASC",
     )

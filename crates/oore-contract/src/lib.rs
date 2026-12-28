@@ -5475,6 +5475,8 @@ impl_string_enum!(SecretScope, as_str, {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct SecretSummary {
+    /// What a store connection picks it by, as `credential_id`.
+    pub id: String,
     pub name: String,
     pub scope: SecretScope,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -7936,8 +7938,23 @@ pub struct StoreAppVitals {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct FirebaseAppRead {
+    pub project_id: String,
+    pub project_name: String,
+    /// `android` or `ios`.
+    pub platform: String,
+    pub app_id: String,
+    pub status: StoreReadStatus,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct StoreVitalsResponse {
     pub apps: Vec<StoreAppVitals>,
+    /// How the last read of each connected Firebase app went.
+    #[serde(default)]
+    #[cfg_attr(feature = "openapi", schema(required = true))]
+    pub firebase: Vec<FirebaseAppRead>,
     /// What a refresh did. Only in the answer to a refresh.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refresh: Option<StoreVitalsRefresh>,

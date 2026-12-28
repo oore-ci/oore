@@ -8,8 +8,8 @@ use std::time::Duration;
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use oore_contract::{
-    FirebaseAppChoice, ListFirebaseAppsResponse, ProjectFirebaseApp, ProjectFirebaseConnection,
-    ProjectFirebaseResponse, UpdateProjectFirebaseRequest,
+    FirebaseAppChoice, FirebaseAppRead, ListFirebaseAppsResponse, ProjectFirebaseApp,
+    ProjectFirebaseConnection, ProjectFirebaseResponse, UpdateProjectFirebaseRequest,
 };
 use oore_google_play::crashlytics::{CRASHLYTICS_SCOPE, app_platform};
 use serde::Deserialize;
@@ -82,6 +82,46 @@ impl SavedApp {
             error: self.error,
         }
     }
+}
+
+/// How the last read of every connected app went, for the pages that watch
+/// over all of them. `member` limits it to the projects of one person.
+pub(crate) async fn reads(
+    pool: &SqlitePool,
+    member: Option<&String>,
+    now: i64,
+) -> sqlx::Result<Vec<FirebaseAppRead>> {
+    #[derive(FromRow)]
+    struct Found {
+        project_id: String,
+        project_name: String,
+        #[sqlx(flatten)]
+        app: SavedApp,
+    }
+    let found: Vec<Found> = sqlx::query_as(
+        "SELECT f.project_id, p.name AS project_name, f.platform, f.app_id, f.read_at, f.error, \
+           f.next_read_at, f.reading_since, f.checked_at, f.problem \
+         FROM firebase_apps f JOIN projects p ON p.id = f.project_id \
+         WHERE ?1 IS NULL OR EXISTS (SELECT 1 FROM project_members pm \
+           WHERE pm.project_id = f.project_id AND pm.user_id = ?1) \
+         ORDER BY p.name COLLATE NOCASE, f.platform",
+    )
+    .bind(member)
+    .fetch_all(pool)
+    .await?;
+    Ok(found
+        .into_iter()
+        .map(|row| {
+            let app = row.app.shown(now);
+            FirebaseAppRead {
+                project_id: row.project_id,
+                project_name: row.project_name,
+                platform: app.platform,
+                app_id: app.app_id,
+                status: app.status,
+            }
+        })
+        .collect())
 }
 
 type Saved = (String, i64, Vec<ProjectFirebaseApp>);
@@ -497,5 +537,11 @@ mod tests {
         .unwrap();
         let (_, _, saved) = load_saved(&pool, "p1").await.unwrap().unwrap();
         assert_eq!(saved.len(), 1);
+        let member = "u1".to_string();
+        assert_eq!(
+            reads(&pool, None, 5).await.unwrap()[0].app_id,
+            "1:42:ios:ee"
+        );
+        assert!(reads(&pool, Some(&member), 5).await.unwrap().is_empty());
     }
 }

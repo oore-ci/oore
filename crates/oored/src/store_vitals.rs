@@ -471,8 +471,15 @@ async fn load_vitals(state: &AppState, auth: &AuthUser) -> Result<StoreVitalsRes
             })
         })
         .collect();
+    let firebase = crate::firebase::reads(&state.db, (!privileged).then_some(&auth.0.user_id), now)
+        .await
+        .map_err(map_store_error("Failed to load store vitals"))?
+        .into_iter()
+        .filter(|read| auth.0.allows_project(&read.project_id))
+        .collect();
     Ok(StoreVitalsResponse {
         apps,
+        firebase,
         refresh: None,
     })
 }

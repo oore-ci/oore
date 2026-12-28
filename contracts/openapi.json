@@ -25482,6 +25482,34 @@
           }
         }
       },
+      "FirebaseAppRead": {
+        "type": "object",
+        "required": [
+          "project_id",
+          "project_name",
+          "platform",
+          "app_id",
+          "status"
+        ],
+        "properties": {
+          "app_id": {
+            "type": "string"
+          },
+          "platform": {
+            "type": "string",
+            "description": "`android` or `ios`."
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "project_name": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/StoreReadStatus"
+          }
+        }
+      },
       "FlakyTest": {
         "type": "object",
         "description": "A test that failed and then passed on the same commit, so the failure\nwas not the code's.",
@@ -32301,6 +32329,7 @@
         "type": "object",
         "description": "Secret metadata. Values are write-only and never returned by the user API.",
         "required": [
+          "id",
           "name",
           "scope",
           "created_at",
@@ -32310,6 +32339,10 @@
           "created_at": {
             "type": "integer",
             "format": "int64"
+          },
+          "id": {
+            "type": "string",
+            "description": "What a store connection picks it by, as `credential_id`."
           },
           "name": {
             "type": "string"
@@ -33845,7 +33878,8 @@
       "StoreVitalsResponse": {
         "type": "object",
         "required": [
-          "apps"
+          "apps",
+          "firebase"
         ],
         "properties": {
           "apps": {
@@ -33853,6 +33887,13 @@
             "items": {
               "$ref": "#/components/schemas/StoreAppVitals"
             }
+          },
+          "firebase": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FirebaseAppRead"
+            },
+            "description": "How the last read of each connected Firebase app went."
           },
           "refresh": {
             "oneOf": [
