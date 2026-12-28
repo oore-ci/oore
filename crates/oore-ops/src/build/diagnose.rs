@@ -5,7 +5,7 @@ use oore_contract::{
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use super::{is_failure, is_finished};
+use super::{calls_to_find_a_build, is_failure, is_finished, resolve};
 use crate::api::{Api, OpError, Request};
 use crate::args::{Bounded, Id};
 use crate::logs::{LogFilter, fetch_chunks, log_lines};
@@ -14,7 +14,9 @@ use crate::{Command, Cx, Effect, Meta, Op};
 #[derive(Debug, clap::Args, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DiagnoseBuild {
-    /// The build's ID.
+    /// The build: its ID, its number as Oore shows it (12, or Kite#12 when
+    /// several apps have one), or latest.
+    #[arg(value_name = "BUILD")]
     pub build_id: Id,
 
     /// Lines of the failed step to show.
@@ -31,7 +33,7 @@ impl Op for DiagnoseBuild {
         about: "Explain why a build failed: the step, the likely cause and fix, the failed tests \
                 and the last lines of the log.",
         for_agents: "Start here for any failed build.",
-        calls: &[
+        calls: calls_to_find_a_build![
             "get_build_diagnosis",
             // For a daemon without the one above.
             "get_build",
@@ -47,7 +49,7 @@ impl Op for DiagnoseBuild {
     type View = BuildDiagnosis;
 
     async fn run(&self, cx: &Cx<'_>) -> Result<BuildDiagnosis, OpError> {
-        let build_id = self.build_id.as_str();
+        let build_id = &resolve(cx, &self.build_id).await?;
         let request = Request::get(&["v1", "builds", build_id, "diagnosis"], "build diagnosis")
             .query("tail", self.tail);
         match cx.api.read_if_supported(request).await? {

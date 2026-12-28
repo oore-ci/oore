@@ -107,11 +107,12 @@ where
     settle(&args.op, &out)
 }
 
-fn context(api: &Api) -> Cx<'_> {
+pub(crate) fn context(api: &Api) -> Cx<'_> {
     Cx {
         api,
         longest_wait: None,
         poll: POLL,
+        here: crate::here::repository(),
         report: &|_, _| Ok(()),
     }
 }
@@ -133,6 +134,7 @@ pub(crate) async fn follow<T: Op>(
         api,
         longest_wait: None,
         poll,
+        here: crate::here::repository(),
         report: &|line, text| {
             print_line(if json { line } else { text }).map_err(|error| from_cli(error.into()))
         },
@@ -169,6 +171,22 @@ fn from_cli(error: anyhow::Error) -> OpError {
         cause: Some(error),
         ..OpError::new(described.code, described.message)
     }
+}
+
+/// The ID of the app that `value` names, by ID, name or repository.
+pub(crate) async fn app_id(api: &Api, value: &str) -> anyhow::Result<String> {
+    let app = oore_ops::app::resolve(api, value).await;
+    Ok(app.map_err(into_cli)?.id)
+}
+
+/// The ID of the pipeline that `value` names, by ID or name.
+pub(crate) async fn pipeline_id(
+    api: &Api,
+    value: &str,
+    app: Option<&str>,
+) -> anyhow::Result<String> {
+    let pipeline = oore_ops::pipeline::resolve(api, value, app).await;
+    Ok(pipeline.map_err(into_cli)?.id)
 }
 
 pub(crate) fn into_cli(error: OpError) -> anyhow::Error {

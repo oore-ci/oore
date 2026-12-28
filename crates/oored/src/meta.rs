@@ -16,7 +16,7 @@ use crate::util::{ApiResult, internal_err};
 
 /// The OpenAPI file generated from this source tree. `make check-openapi`
 /// keeps it equal to what `openapi-export` prints.
-pub(crate) const OPENAPI_JSON: &str = include_str!("../../../contracts/openapi.json");
+pub(crate) const OPENAPI_JSON: &str = oore_ops::contract::OPENAPI;
 
 /// Optional API features every daemon of this version has. Add one string
 /// per feature a client may want to detect; clients ignore unknown ones.

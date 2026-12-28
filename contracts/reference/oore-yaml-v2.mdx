@@ -367,7 +367,7 @@ workflows:
   approve it.
 - The key is checked when the build is created: a key the app does not have,
   or a track on the other store, refuses a manual build, and fails a webhook
-  or scheduled build at its signing step. `oore pipeline validate --project`
+  or scheduled build at its signing step. `oore pipeline validate --app`
   checks the keys before you push.
 
 `track` and `group` can use `${{ vars.NAME }}`, so a workflow can change them
@@ -480,7 +480,7 @@ its publishing off, without changing the file. See
 Oore checks the names when a build is created. A name the library does not
 hold, or an identity of the wrong kind, refuses a manual build with
 `invalid_signing`; a build started by a webhook fails at its signing step
-with the same message. `oore pipeline validate --project` runs the same checks
+with the same message. `oore pipeline validate --app` runs the same checks
 before you push, and `oore pipeline plan` prints the identities each workflow
 names.
 

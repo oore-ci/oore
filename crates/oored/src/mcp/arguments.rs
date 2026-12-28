@@ -39,11 +39,10 @@ fn check_object(schema: &Value, value: &Map<String, Value>, at: &str) -> Result<
             format!("{at}.{key}")
         }
     };
-    let none = Map::new();
-    let properties = schema
-        .get("properties")
-        .and_then(Value::as_object)
-        .unwrap_or(&none);
+    // An object that lists no properties takes any.
+    let Some(properties) = schema.get("properties").and_then(Value::as_object) else {
+        return Ok(());
+    };
     for (key, item) in value {
         match properties.get(key) {
             None if schema.get("additionalProperties") == Some(&Value::Bool(true)) => {}

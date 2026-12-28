@@ -98,7 +98,7 @@ pub(crate) struct TokenCreateArgs {
 
     /// Limit the token to this app. Repeat for several. Without it the
     /// token reaches every app you can.
-    #[arg(long = "app", value_name = "PROJECT_ID")]
+    #[arg(long = "app", alias = "project", value_name = "APP")]
     apps: Vec<String>,
 
     /// What the token may do. Repeat for several. Without it the token may
@@ -239,6 +239,11 @@ async fn create(args: TokenCreateArgs) -> anyhow::Result<()> {
     anyhow::ensure!(!name.is_empty(), "--name must not be empty");
     let mut body = create_body(&args, name, chrono::Utc::now().timestamp())?;
     let api = Api::connect(&args.connection)?;
+    if let Some(apps) = body["project_ids"].as_array_mut() {
+        for app in apps {
+            *app = json!(crate::ops::app_id(&api, app.as_str().unwrap_or_default()).await?);
+        }
+    }
     if let Some(account) = args
         .service_account
         .as_deref()

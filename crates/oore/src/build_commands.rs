@@ -279,9 +279,10 @@ pub(crate) struct ArtifactDownloadArgs {
     /// The artifact to download.
     artifact_id: String,
 
-    /// Where to write the file. `-` writes it to standard output.
+    /// Where to write the file. `-` writes it to standard output. Without it
+    /// the file keeps its name and goes into this folder.
     #[arg(long, short = 'o', value_name = "PATH")]
-    output: std::path::PathBuf,
+    output: Option<std::path::PathBuf>,
 
     #[command(flatten)]
     connection: ApiConnectionArgs,
@@ -291,10 +292,22 @@ pub(crate) struct ArtifactDownloadArgs {
     json: bool,
 }
 
+/// The name the server gives a download, without any folder in it.
+fn file_name(response: &reqwest::Response) -> Option<String> {
+    let header = response.headers().get(reqwest::header::CONTENT_DISPOSITION);
+    let named = header
+        .and_then(|value| value.to_str().ok()?.split_once("filename="))
+        .map(|(_, name)| name.split(';').next().unwrap_or_default());
+    let name = named.or_else(|| response.url().path_segments()?.next_back())?;
+    let name = std::path::Path::new(name.trim().trim_matches('"')).file_name()?;
+    Some(name.to_str()?.to_string())
+}
+
 pub(crate) async fn handle_artifact_download(args: ArtifactDownloadArgs) -> anyhow::Result<()> {
     use tokio::io::AsyncWriteExt;
     let api = Api::connect(&args.connection)?;
-    let path = api.url_with(&["v1", "artifacts", args.artifact_id.trim(), "download-link"])?;
+    let artifact_id = args.artifact_id.trim().to_string();
+    let path = api.url_with(&["v1", "artifacts", &artifact_id, "download-link"])?;
     let link: ArtifactDownloadLinkResponse =
         api.send(api.client.post(path), "download link").await?;
     let base = url::Url::parse(&format!("{}/", api.daemon_url))?;
@@ -319,7 +332,21 @@ pub(crate) async fn handle_artifact_download(args: ArtifactDownloadArgs) -> anyh
             .await
             .into());
     }
-    let to_stdout = args.output.as_os_str() == "-";
+    let output = match args.output {
+        Some(output) => output,
+        None => {
+            let name = std::path::PathBuf::from(file_name(&response).unwrap_or(args.artifact_id));
+            if name.exists() {
+                return Err(
+                    CliError::usage(format!("{} is already here", name.display()))
+                        .with_hint("Pass --output to write the file somewhere else.")
+                        .into(),
+                );
+            }
+            name
+        }
+    };
+    let to_stdout = output.as_os_str() == "-";
     let mut written: u64 = 0;
     if to_stdout {
         let mut stdout = tokio::io::stdout();
@@ -330,7 +357,7 @@ pub(crate) async fn handle_artifact_download(args: ArtifactDownloadArgs) -> anyh
         return Ok(());
     }
     let staged = {
-        let mut name = args.output.as_os_str().to_owned();
+        let mut name = output.as_os_str().to_owned();
         name.push(format!(".{}.oore-download", std::process::id()));
         std::path::PathBuf::from(name)
     };
@@ -343,19 +370,19 @@ pub(crate) async fn handle_artifact_download(args: ArtifactDownloadArgs) -> anyh
     }
     file.flush().await?;
     drop(file);
-    tokio::fs::rename(&staged, &args.output)
+    tokio::fs::rename(&staged, &output)
         .await
-        .with_context(|| format!("failed to write {}", args.output.display()))?;
+        .with_context(|| format!("failed to write {}", output.display()))?;
     if args.json {
         return print_json(&serde_json::json!({
-            "artifact_id": args.artifact_id.trim(),
-            "path": args.output,
+            "artifact_id": artifact_id,
+            "path": output,
             "bytes": written,
         }));
     }
     println!(
         "Saved {} ({})",
-        args.output.display(),
+        output.display(),
         human_size(i64::try_from(written).ok())
     );
     Ok(())

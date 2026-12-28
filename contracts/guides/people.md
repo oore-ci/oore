@@ -1,0 +1,16 @@
+# Invite people
+
+Give teammates and testers an account, a role and the apps they work on.
+
+Inviting takes an owner or admin, and an Oore that others can open: **Settings > General > External access**.
+
+1. Open **Settings > Users > Invite**. Enter the emails, pick a role and tick the apps.
+   - **Admin** manages settings, people and every app.
+   - **Developer** builds and changes the apps they are added to.
+   - **Tester** installs builds of the apps they are added to.
+2. Oore sends no email. Copy the sign-in link it shows and send it yourself.
+3. The person signs in with the same email and is active.
+
+More apps later: the app's **Settings > Access > Add**. From a terminal: `oore api invite_user` and `oore api add_project_member`.
+
+Who has access: `[list_users]`, and per app `[list_project_members]`.

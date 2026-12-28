@@ -51,10 +51,10 @@ pub struct AppView {
 impl Op for ListApps {
     const META: Meta = Meta {
         tool: "list_apps",
-        command: Command::Is("project list"),
+        command: Command::Is("app list"),
         title: "List apps",
         about: "List apps, with the ID first.",
-        for_agents: "The CLI and API call an app a project.",
+        for_agents: "The API calls an app a project.",
         calls: &["list_projects"],
         effect: Effect::Read,
         destructive: false,
@@ -168,6 +168,12 @@ pub async fn resolve(api: &dyn Api, value: &str) -> Result<Project, OpError> {
         "[list_apps]",
         "Pass the app's ID instead.",
     )
+}
+
+/// The app of the repository the caller works in, when it is known and is an
+/// app here.
+pub(crate) async fn here(cx: &Cx<'_>) -> Option<Project> {
+    resolve(cx.api, cx.here?).await.ok()
 }
 
 /// The ID of the app that `value` names, when one is named.

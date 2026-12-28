@@ -20,7 +20,7 @@ use crate::{Command, Cx, Effect, Failure, Meta, Op, exit};
 #[serde(deny_unknown_fields)]
 pub struct ListPipelines {
     /// Only this app's pipelines. Takes a name or an ID.
-    #[arg(long = "project", value_name = "APP")]
+    #[arg(long = "app", alias = "project", value_name = "APP")]
     pub app: Option<Id>,
 
     /// Only pipelines whose name contains this text.
@@ -214,6 +214,63 @@ pub async fn resolve(api: &dyn Api, value: &str, app: Option<&str>) -> Result<Pi
         }
         return Ok(pipeline);
     }
+    let found = named(api, value, app).await;
+    match (&found, app, value.split_once('/')) {
+        // `Kite/Android`, unless a pipeline is called that.
+        (Err(error), None, Some((app, name))) if error.code == "not_found" => {
+            named(api, name.trim(), Some(app.trim())).await
+        }
+        _ => found,
+    }
+}
+
+/// The pipeline to use: the one that is named, or else the only one there is
+/// to build in the app that is named, that the caller works in, or that is
+/// the only app.
+pub async fn choose(
+    cx: &Cx<'_>,
+    pipeline: Option<&Id>,
+    app: Option<&Id>,
+) -> Result<Pipeline, OpError> {
+    if let Some(pipeline) = pipeline {
+        return resolve(cx.api, pipeline.as_str(), app.map(Id::as_str)).await;
+    }
+    let app = match app {
+        Some(app) => Some(app::resolve(cx.api, app.as_str()).await?),
+        None => app::here(cx).await,
+    };
+    let (mut pipelines, apps) = match app {
+        Some(app) => {
+            let pipelines = list_in(cx.api, &app.id, None).await?;
+            (pipelines, HashMap::from([(app.id, app.name)]))
+        }
+        None => list_all(cx.api, None).await?,
+    };
+    pipelines.retain(|pipeline| pipeline.enabled);
+    match pipelines.len() {
+        0 => Err(OpError::not_found("there is no pipeline to use")
+            .with_hint("See the pipelines with [list_pipelines].")),
+        1 => Ok(pipelines.remove(0)),
+        count => {
+            let listed: String = pipelines
+                .iter()
+                .take(20)
+                .map(|pipeline| {
+                    let app = apps.get(&pipeline.project_id);
+                    let app = app.unwrap_or(&pipeline.project_id);
+                    format!("\n  {app}/{}", pipeline.name)
+                })
+                .collect();
+            Err(OpError::new(
+                "pipeline_required",
+                format!("name a pipeline, there are {count}:{listed}"),
+            )
+            .with_hint("Pass one of them as the pipeline, as listed."))
+        }
+    }
+}
+
+async fn named(api: &dyn Api, value: &str, app: Option<&str>) -> Result<Pipeline, OpError> {
     let (mut matches, apps) = match app {
         Some(app) => {
             let app = app::resolve(api, app).await?;
@@ -230,15 +287,15 @@ pub async fn resolve(api: &dyn Api, value: &str, app: Option<&str>) -> Result<Pi
         |pipeline| {
             let app = apps.get(&pipeline.project_id);
             format!(
-                "{}  {} (app {})",
-                pipeline.id,
+                "{}/{}  {}",
+                app.unwrap_or(&pipeline.project_id),
                 pipeline.name,
-                app.unwrap_or(&pipeline.project_id)
+                pipeline.id
             )
         },
         "[list_pipelines]",
         if app.is_none() {
-            "Name the app too, or pass the pipeline's ID."
+            "Name the app too, as listed, or pass the pipeline's ID."
         } else {
             "Pass the pipeline's ID instead."
         },
@@ -263,13 +320,13 @@ pub(crate) use calls_to_find_a_pipeline;
 #[derive(Debug, clap::Args, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ListWorkflows {
-    /// Pipeline whose file to read. Takes a name or an ID.
-    #[arg(value_name = "PIPELINE_ID")]
-    pub pipeline: Id,
+    /// Pipeline whose file to read, by name (Kite/Android) or ID. May be left
+    /// out when the app has only one.
+    pub pipeline: Option<Id>,
 
     /// App the pipeline belongs to, by name or ID, when its name is not
     /// unique.
-    #[arg(long = "project", value_name = "APP")]
+    #[arg(long = "app", alias = "project", value_name = "APP")]
     pub app: Option<Id>,
 
     /// Branch, tag or commit to read the file at. Defaults to the project's
@@ -316,8 +373,7 @@ impl Op for ListWorkflows {
     type View = WorkflowsView;
 
     async fn run(&self, cx: &Cx<'_>) -> Result<Self::Out, OpError> {
-        let app = self.app.as_ref().map(Id::as_str);
-        let pipeline = resolve(cx.api, self.pipeline.as_str(), app).await?;
+        let pipeline = choose(cx, self.pipeline.as_ref(), self.app.as_ref()).await?;
         let path = ["v1", "pipelines", &pipeline.id, "workflows"];
         let request =
             Request::get(&path, "workflow listing").maybe("ref", filled(self.reference.as_deref()));
@@ -510,13 +566,13 @@ impl Op for CheckPipelineFile {
 #[derive(Debug, clap::Args, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CheckStoreReadiness {
-    /// Pipeline whose next store upload to check. Takes a name or an ID.
-    #[arg(value_name = "PIPELINE_ID")]
-    pub pipeline: Id,
+    /// Pipeline whose next store upload to check, by name (Kite/Android) or
+    /// ID. May be left out when the app has only one.
+    pub pipeline: Option<Id>,
 
     /// App the pipeline belongs to, by name or ID, when its name is not
     /// unique.
-    #[arg(long = "project", value_name = "APP")]
+    #[arg(long = "app", alias = "project", value_name = "APP")]
     pub app: Option<Id>,
 }
 
@@ -536,8 +592,7 @@ impl Op for CheckStoreReadiness {
     type View = StoreReadinessResponse;
 
     async fn run(&self, cx: &Cx<'_>) -> Result<Self::Out, OpError> {
-        let app = self.app.as_ref().map(Id::as_str);
-        let pipeline = resolve(cx.api, self.pipeline.as_str(), app).await?;
+        let pipeline = choose(cx, self.pipeline.as_ref(), self.app.as_ref()).await?;
         let path = ["v1", "pipelines", &pipeline.id, "publish", "readiness"];
         cx.api.read(Request::get(&path, "readiness check")).await
     }

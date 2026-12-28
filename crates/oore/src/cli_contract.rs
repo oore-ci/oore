@@ -95,6 +95,16 @@ impl CliError {
         if let Some(details) = field("details") {
             message = format!("{message}: {details}");
         }
+        for rejected in parsed
+            .iter()
+            .flat_map(|value| value["fields"].as_array().into_iter().flatten())
+        {
+            if let (Some(path), Some(why)) =
+                (rejected["path"].as_str(), rejected["message"].as_str())
+            {
+                message.push_str(&format!("\n  {path}: {why}"));
+            }
+        }
         Self {
             message: format!("{what} failed (HTTP {status}): {message}"),
             code,
@@ -370,10 +380,10 @@ mod tests {
         use anyhow::Context;
         let error: anyhow::Result<()> =
             Err(CliError::new(exit::NOT_FOUND, "not_found", "no app named coin").into());
-        let error = error.context("resolving --project").unwrap_err();
+        let error = error.context("resolving --app").unwrap_err();
         let failure = describe_failure(&error);
         assert_eq!(failure.exit, exit::NOT_FOUND);
-        assert_eq!(failure.message, "resolving --project: no app named coin");
+        assert_eq!(failure.message, "resolving --app: no app named coin");
 
         let plain = anyhow::anyhow!("disk full");
         assert_eq!(describe_failure(&plain).exit, exit::FAILED);
