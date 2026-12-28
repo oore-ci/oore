@@ -39,6 +39,14 @@ pub fn resolve_oored_data_dir() -> anyhow::Result<PathBuf> {
         .context("could not determine platform data directory (dirs::data_dir)")
 }
 
+/// Whether Oore runs in a container, which its image says.
+///
+/// There a request over loopback proves nothing: a published port reaches the
+/// daemon through the web server beside it, whoever sent it.
+pub fn in_container() -> bool {
+    std::env::var_os("OORE_CONTAINER").is_some_and(|value| value == "1")
+}
+
 pub fn extract_bearer(headers: &HeaderMap) -> Option<&str> {
     headers
         .get("authorization")

@@ -18,7 +18,7 @@ pub(crate) use find::{calls_to_find_a_build, resolve};
 pub use list::ListBuilds;
 pub use log::ReadBuildLog;
 pub use show::ShowBuild;
-pub use start::{CancelBuild, RerunBuild, RetryStep, RunBuild, platform};
+pub use start::{CancelBuild, RerunBuild, RetryStep, RunBuild, SendBuild, platform};
 pub use wait::{WaitForBuild, Waited};
 
 /// Whether the build has ended, however it did.

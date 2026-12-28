@@ -98,7 +98,19 @@ const EXAMPLES: &[(&str, &[&str])] = &[
     ),
     (
         "build retry-step",
-        &["oore build retry-step 12 --step publish-google-play"],
+        &["oore build retry-step 12 --step publish-play"],
+    ),
+    (
+        "build send",
+        &[
+            "oore build send 12 --to internal",
+            "oore build send Kite#12 --to testflight --group QA",
+            "oore build send latest --to production --rollout 5",
+        ],
+    ),
+    (
+        "runner join",
+        &["oore runner join https://ci.example.com K7QF-2MXD"],
     ),
     (
         "build install-link",

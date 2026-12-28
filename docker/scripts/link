@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# The link a person needs now: to set Oore up, or to sign in.
+set -euo pipefail
+export OORE_WEB_URL="${OORE_WEB_URL:-$OORE_PUBLIC_URL}"
+
+if [[ "$(curl -fsS "$OORE_DAEMON_URL/v1/public/setup-status" | jq -r .is_configured)" != true ]]; then
+  exec oore setup token --ttl 1h
+fi
+exec oore recovery "$@"

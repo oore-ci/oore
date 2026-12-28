@@ -5,6 +5,12 @@
 /uninstall
   Cache-Control: no-store
   Content-Type: text/plain; charset=utf-8
+/google-key
+  Cache-Control: no-store
+  Content-Type: text/plain; charset=utf-8
+/compose.yaml
+  Cache-Control: no-store
+  Content-Type: text/plain; charset=utf-8
 
 # HTML — always revalidate
 /

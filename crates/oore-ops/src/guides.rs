@@ -46,6 +46,11 @@ pub static GUIDES: LazyLock<Vec<Guide>> = LazyLock::new(|| {
             &["init", "setup", "install"]
         ),
         guide!(
+            "docker",
+            "container compose image linux server self host devops domain https mac runner",
+            &["runner join", "runner invite"]
+        ),
+        guide!(
             "add-app",
             "new create project repository repo connect",
             &["app"]

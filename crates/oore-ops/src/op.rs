@@ -191,6 +191,7 @@ pub static REGISTRY: &[Entry] = &[
     Entry::of::<build::CancelBuild>(),
     Entry::of::<build::RerunBuild>(),
     Entry::of::<build::RetryStep>(),
+    Entry::of::<build::SendBuild>(),
     Entry::of::<notes::SetReleaseNotes>(),
     Entry::of::<tester::ListTesterGroups>(),
     Entry::of::<tester::ShareBuild>(),

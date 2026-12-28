@@ -15,8 +15,8 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use oore_contract::{
     Build, BuildRetryRef, PUBLISH_APP_STORE_STEP, PUBLISH_PLAY_STEP, RETRYABLE_BUILD_STEPS,
-    RerunBuildResponse, RetryBuildStepRequest, RunnerRetryArtifact, RunnerRetryArtifactsResponse,
-    StepResult,
+    ReleaseStore, RerunBuildResponse, RetryBuildStepRequest, RunnerRetryArtifact,
+    RunnerRetryArtifactsResponse, StepResult,
 };
 use serde_json::Value;
 use sqlx::{FromRow, Row, SqlitePool};
@@ -139,6 +139,51 @@ fn pick_bundle(artifacts: &[StoredArtifact]) -> Option<&StoredArtifact> {
         [bundle] => Some(bundle),
         _ => None,
     }
+}
+
+/// The package name or bundle ID in the files for `store`, when the runner
+/// read one.
+pub(crate) async fn app_id_in(
+    pool: &SqlitePool,
+    build_id: &str,
+    store: ReleaseStore,
+) -> anyhow::Result<Option<String>> {
+    let pointer = match store {
+        ReleaseStore::GooglePlay => "/android_app/package_name",
+        ReleaseStore::AppStore => "/ios_app/bundle_identifier",
+    };
+    let artifacts = stored_artifacts(pool, build_id).await?;
+    Ok(artifacts.iter().find_map(|artifact| {
+        let metadata: serde_json::Value = serde_json::from_str(&artifact.metadata).ok()?;
+        Some(metadata.pointer(pointer)?.as_str()?.to_string())
+    }))
+}
+
+/// Whether a build stored the file `store` takes, or `None` when it made
+/// nothing for that store's platform.
+pub(crate) async fn file_for(
+    pool: &SqlitePool,
+    build_id: &str,
+    store: ReleaseStore,
+) -> anyhow::Result<Option<bool>> {
+    let artifacts = stored_artifacts(pool, build_id).await?;
+    let made = |endings: &[&str]| {
+        artifacts.iter().any(|artifact| {
+            let name = artifact.name.to_ascii_lowercase();
+            endings.iter().any(|ending| name.ends_with(ending))
+        })
+    };
+    Ok(match store {
+        ReleaseStore::GooglePlay => {
+            made(&[".aab", ".apk"]).then(|| pick_bundle(&artifacts).is_some())
+        }
+        ReleaseStore::AppStore if made(&[".ipa", ".app", ".app.zip", ".xcarchive.zip"]) => Some(
+            crate::app_store_publish::uploaded_ipa_artifact_id(pool, build_id)
+                .await?
+                .is_some(),
+        ),
+        ReleaseStore::AppStore => None,
+    })
 }
 
 /// The terminal statuses as an SQL list.
@@ -386,7 +431,7 @@ pub async fn retry_build_step(
         ));
     }
 
-    let build = crate::builds::queue_rerun(&state, &auth, build_id, Some(steps)).await?;
+    let build = crate::builds::queue_rerun(&state, &auth, build_id, Some(steps), None).await?;
     Ok((StatusCode::CREATED, Json(RerunBuildResponse { build })))
 }
 

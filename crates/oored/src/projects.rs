@@ -122,6 +122,12 @@ async fn ensure_local_repository_for_project(
 }
 
 async fn require_local_mode(pool: &SqlitePool) -> Result<(), ApiFailure> {
+    if crate::util::in_container() {
+        return Err(forbidden(
+            "mode_restricted",
+            "Oore runs in a container and cannot read folders of this computer. Connect GitHub or GitLab instead",
+        ));
+    }
     let mode = crate::instance_settings::load_runtime_mode(pool)
         .await
         .map_err(map_store_error("Failed to determine runtime mode"))?;

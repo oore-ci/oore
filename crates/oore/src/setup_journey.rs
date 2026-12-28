@@ -635,15 +635,15 @@ async fn setup_runner(
         };
         if options.runner_token.is_none() && saved_token.is_none() && terminal.is_interactive() {
             terminal.note(
-                "Create a Runner token",
-                "Use a browser-connected Oore UI. Sign in as Owner or Admin, then open Settings > API tokens. A Control plane profile needs a Web node or another configured web client first.",
+                "Get a join code",
+                "Open Oore in a browser as Owner or Admin, go to Settings > Runners and press Add runner. The code works once, for an hour.",
             )?;
         }
         let token = required_secret(
             options.runner_token.clone().or(saved_token),
             terminal,
-            "Owner or Admin Oore API or session token",
-            "create an Owner or Admin token under Settings > API tokens, then set OORE_SESSION_TOKEN or runner_token_file",
+            "Join code",
+            "make a join code under Settings > Runners, then set OORE_SESSION_TOKEN or runner_token_file",
         )?
         .context("runner setup was cancelled")?;
         let name = optional_value(
@@ -2343,7 +2343,7 @@ async fn print_ready(
 
     let message = match manifest.profile {
         InstallProfile::ControlPlane => format!(
-            "Control plane setup is ready.\n\nControl plane:\n  {backend_url}\n\nNext: run `oore status` to inspect this instance."
+            "Control plane setup is ready.\n\nControl plane:\n  {backend_url}\n\nNext: run `oore next`, which says what is left before the first build."
         ),
         InstallProfile::Runner => format!(
             "Runner setup is ready.\n\nConnected control plane:\n  {backend_url}\n\nNext: run `oore status` to inspect the connected instance."
@@ -2372,7 +2372,7 @@ async fn print_ready(
             }
         }
         InstallProfile::CliOnly => format!(
-            "CLI-only setup is ready.\n\nConnected control plane:\n  {backend_url}\n\nNext: run `oore status`."
+            "CLI-only setup is ready.\n\nConnected control plane:\n  {backend_url}\n\nNext: run `oore next`."
         ),
         InstallProfile::Complete => unreachable!(),
     };

@@ -2,7 +2,7 @@
 
 use oore_contract::{
     Build, BuildPlatform, CancelBuildResponse, CreateBuildRequest, CreateBuildResponse,
-    RerunBuildResponse, RetryBuildStepRequest,
+    ReleaseStore, RerunBuildResponse, RetryBuildStepRequest, SendBuildRequest,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -344,6 +344,97 @@ impl Op for RetryStep {
             "Queued build #{} to run {} again\nBuild id: {}\n",
             out.build_number,
             self.step.as_str(),
+            out.id
+        )
+    }
+}
+
+#[derive(Debug, clap::Args, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SendBuild {
+    /// The finished build to send: its ID, number (12 or Kite#12) or latest.
+    #[arg(value_name = "BUILD")]
+    pub build_id: Id,
+
+    /// Where it goes. Google Play: internal, closed, open, production or a
+    /// custom track. Apple: testflight or app_store.
+    #[arg(long = "to", value_name = "TRACK")]
+    pub track: Id,
+
+    /// TestFlight group that gets the build. Repeat for more.
+    #[arg(long = "group", value_name = "NAME")]
+    #[serde(default)]
+    pub testflight_groups: Vec<String>,
+
+    /// Google Play: the percent of users who get it first, on production and
+    /// open testing.
+    #[arg(long, value_name = "PERCENT")]
+    pub rollout: Option<f64>,
+
+    /// Google Play: leave the release as a draft for someone to start.
+    #[arg(long)]
+    #[serde(default)]
+    pub draft: bool,
+
+    /// Send the same key when retrying, so it runs once.
+    #[arg(long, value_name = "KEY")]
+    pub idempotency_key: Option<String>,
+}
+
+impl SendBuild {
+    /// The Apple names are fixed, so any other track is Google Play's.
+    fn destination(&self) -> (ReleaseStore, String) {
+        let track = self.track.as_str();
+        match track.to_ascii_lowercase().replace(['-', ' '], "_").as_str() {
+            "testflight" => (ReleaseStore::AppStore, "testflight".to_string()),
+            "app_store" | "appstore" => (ReleaseStore::AppStore, "app_store".to_string()),
+            _ => (ReleaseStore::GooglePlay, track.to_string()),
+        }
+    }
+}
+
+impl Op for SendBuild {
+    const META: Meta = Meta {
+        tool: "send_build",
+        command: Command::Is("build send"),
+        title: "Send a build to a store",
+        about: "Send a finished build to Google Play, TestFlight or the App Store.",
+        for_agents: "It uploads the files the build stored, so nothing is built again and the \
+                     pipeline file needs no publish step. Production, open testing and the App \
+                     Store reach the public and need release_manage: ask the user first.",
+        calls: calls_to_find_a_build!["send_build"],
+        effect: Effect::Build,
+        destructive: true,
+        idempotent: false,
+    };
+    type Out = Build;
+    type View = ChangedBuildView;
+
+    async fn run(&self, cx: &Cx<'_>) -> Result<Build, OpError> {
+        let path = ["v1", "builds", &resolve(cx, &self.build_id).await?, "send"];
+        let (store, track) = self.destination();
+        let request = Request::post(&path, "send")
+            .body(&SendBuildRequest {
+                store,
+                track,
+                testflight_groups: self.testflight_groups.clone(),
+                draft: self.draft,
+                rollout_percent: self.rollout,
+            })
+            .once(self.idempotency_key.as_deref());
+        let answer: RerunBuildResponse = cx.api.read(request).await?;
+        Ok(answer.build)
+    }
+
+    fn view(&self, out: Build) -> ChangedBuildView {
+        ChangedBuildView::started(out)
+    }
+
+    fn text(&self, out: &Build) -> String {
+        format!(
+            "Queued build #{} to send it to {}\nBuild id: {}\n",
+            out.build_number,
+            self.destination().1,
             out.id
         )
     }

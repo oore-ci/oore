@@ -174,10 +174,9 @@ fn set_cookie_headers(resp: &mut Response, cookie: &str) {
 
 /// Build the GitHub App manifest JSON.
 fn build_manifest(webhook_url: &str, callback_url: &str, setup_url: &str) -> serde_json::Value {
-    serde_json::json!({
+    let mut manifest = serde_json::json!({
         "name": "oore-ci",
         "url": "https://oore.build",
-        "hook_attributes": { "url": webhook_url, "active": true },
         "redirect_url": callback_url,
         "setup_url": setup_url,
         "setup_on_update": true,
@@ -188,9 +187,25 @@ fn build_manifest(webhook_url: &str, callback_url: &str, setup_url: &str) -> ser
             "pull_requests": "write",
             "statuses": "write",
             "checks": "write"
-        },
-        "default_events": ["push", "pull_request", "check_run", "check_suite"]
-    })
+        }
+    });
+    // GitHub refuses an app whose webhook goes to a computer it cannot reach.
+    // Such an Oore reads code and reports checks, and builds when asked to.
+    if !is_loopback_url(webhook_url) {
+        manifest["hook_attributes"] = serde_json::json!({ "url": webhook_url, "active": true });
+        manifest["default_events"] =
+            serde_json::json!(["push", "pull_request", "check_run", "check_suite"]);
+    }
+    manifest
+}
+
+fn is_loopback_url(raw: &str) -> bool {
+    match url::Url::parse(raw).ok().as_ref().and_then(url::Url::host) {
+        Some(url::Host::Domain(name)) => name == "localhost" || name.ends_with(".localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
 }
 
 /// Derive the backend base URL from the webhook URL.
@@ -1944,6 +1959,33 @@ pub(crate) mod tests {
     thread_local! {
         /// Set by a test; its runtime runs on the test's own thread.
         pub(crate) static API_BASE_URL: RefCell<Option<String>> = const { RefCell::new(None) };
+    }
+
+    #[test]
+    fn a_computer_github_cannot_reach_asks_for_no_webhook() {
+        let manifest = |base: &str| {
+            build_manifest(
+                &format!("{base}/v1/webhooks/github"),
+                &format!("{base}/callback"),
+                &format!("{base}/installed"),
+            )
+        };
+        for base in [
+            "http://localhost:4173",
+            "http://127.0.0.1:4173",
+            "http://[::1]:4173",
+        ] {
+            let local = manifest(base);
+            assert!(local.get("hook_attributes").is_none(), "{base}");
+            assert!(local.get("default_events").is_none(), "{base}");
+            assert_eq!(local["redirect_url"], format!("{base}/callback"));
+        }
+        let hosted = manifest("https://ci.example.com");
+        assert_eq!(
+            hosted["hook_attributes"]["url"],
+            "https://ci.example.com/v1/webhooks/github"
+        );
+        assert!(hosted["default_events"].is_array());
     }
 
     const KEY: [u8; 32] = [7; 32];
