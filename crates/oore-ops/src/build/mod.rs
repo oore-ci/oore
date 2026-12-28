@@ -2,6 +2,7 @@
 
 mod diagnose;
 mod files;
+pub(crate) mod find;
 mod list;
 mod log;
 mod show;
@@ -13,6 +14,7 @@ use oore_contract::{Build, BuildStatus};
 
 pub use diagnose::DiagnoseBuild;
 pub use files::{GetInstallLinks, ListArtifacts};
+pub(crate) use find::{calls_to_find_a_build, resolve};
 pub use list::ListBuilds;
 pub use log::ReadBuildLog;
 pub use show::ShowBuild;

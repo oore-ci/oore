@@ -8,7 +8,7 @@ use crate::api::{Api, OpError, Request};
 use crate::app::same_name;
 use crate::args::Id;
 use crate::text::filled;
-use crate::{Command, Cx, Effect, Meta, Op};
+use crate::{Command, Cx, Effect, Meta, Op, build};
 
 #[derive(Debug, clap::Args, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -112,7 +112,8 @@ fn find(mut groups: Vec<TesterGroup>, value: &str) -> Result<TesterGroup, OpErro
 #[derive(Debug, clap::Args, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ShareBuild {
-    /// Build to send.
+    /// The build to send: its ID, number (12 or Kite#12) or latest.
+    #[arg(value_name = "BUILD")]
     pub build_id: Id,
 
     /// Tester group to send it to, by name or ID.
@@ -154,7 +155,7 @@ impl Op for ShareBuild {
         title: "Send a build to testers",
         about: "Send a build to a tester group by email.",
         for_agents: "Each member gets an install link.",
-        calls: &["list_tester_groups", "send_build_to_group"],
+        calls: build::calls_to_find_a_build!["list_tester_groups", "send_build_to_group"],
         effect: Effect::Build,
         destructive: false,
         idempotent: false,
@@ -164,7 +165,12 @@ impl Op for ShareBuild {
 
     async fn run(&self, cx: &Cx<'_>) -> Result<BuildShare, OpError> {
         let group = resolve(cx.api, self.group.as_str()).await?;
-        let path = ["v1", "builds", self.build_id.as_str(), "shares"];
+        let path = [
+            "v1",
+            "builds",
+            &build::resolve(cx, &self.build_id).await?,
+            "shares",
+        ];
         let request = Request::post(&path, "build share")
             .body(&SendBuildToGroupRequest {
                 group_id: group.id,

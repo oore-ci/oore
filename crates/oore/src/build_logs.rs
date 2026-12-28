@@ -102,7 +102,7 @@ pub(crate) async fn handle_build_logs(args: BuildLogsArgs) -> anyhow::Result<()>
         tail: None,
         ..args.op.filter()
     };
-    let build_id = args.op.build_id.as_str();
+    let build_id = log.build_id.as_str();
     let mut current = log.step;
     let mut last = log.last_sequence;
     // The daemon ends a stream every few minutes, and a connection can drop;
@@ -310,7 +310,7 @@ pub(crate) async fn handle_build_why(args: BuildWhyArgs) -> anyhow::Result<()> {
         print!("{}", args.op.text(&diagnosis));
     }
     let result = if failed {
-        Some(fetch_explanation(&api, args.op.build_id.as_str(), args.refresh, args.json).await)
+        Some(fetch_explanation(&api, &diagnosis.build_id, args.refresh, args.json).await)
     } else {
         None
     };

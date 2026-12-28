@@ -16,7 +16,7 @@ use crate::api::{OpError, Request};
 use crate::app::{self, same_name};
 use crate::args::{Bounded, Id, Percent};
 use crate::text::{filled, percent, render_table, time};
-use crate::{Act, Command, Cx, Effect, Failure, Meta, Op, Plan, exit};
+use crate::{Act, Command, Cx, Effect, Failure, Meta, Op, Plan, build, exit};
 
 fn state_parser() -> impl TypedValueParser<Value = ReleaseState> {
     PossibleValuesParser::new([
@@ -39,11 +39,11 @@ fn state_parser() -> impl TypedValueParser<Value = ReleaseState> {
 #[serde(deny_unknown_fields)]
 pub struct ListReleases {
     /// Only this app's releases. Takes a name or an ID.
-    #[arg(long = "project", value_name = "APP")]
+    #[arg(long = "app", alias = "project", value_name = "APP")]
     pub app: Option<Id>,
 
-    /// Only releases of this build.
-    #[arg(long = "build", value_name = "BUILD_ID")]
+    /// Only releases of this build, by ID or number (12 or Kite#12).
+    #[arg(long = "build", value_name = "BUILD")]
     pub build_id: Option<Id>,
 
     /// Only releases in this state.
@@ -134,7 +134,7 @@ impl Op for ListReleases {
         title: "List store releases",
         about: "List store releases, newest first.",
         for_agents: "allowed_actions says what can be done with each now.",
-        calls: &["get_project", "list_projects", "list_releases"],
+        calls: build::calls_to_find_a_build!["list_releases"],
         effect: Effect::Read,
         destructive: false,
         idempotent: true,
@@ -144,10 +144,14 @@ impl Op for ListReleases {
 
     async fn run(&self, cx: &Cx<'_>) -> Result<Self::Out, OpError> {
         let app = app::resolve_id(cx.api, self.app.as_ref()).await?;
+        let build = match &self.build_id {
+            Some(build) => Some(build::resolve(cx, build).await?),
+            None => None,
+        };
         let request = Request::get(&["v1", "releases"], "release list")
             .query("limit", self.limit)
             .maybe("project_id", app)
-            .maybe("build_id", self.build_id.as_ref().map(Id::as_str))
+            .maybe("build_id", build)
             .maybe("state", self.state);
         cx.api.read(request).await
     }
@@ -541,7 +545,9 @@ release_action! {
 #[derive(Debug, clap::Args, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PromoteBuild {
-    /// Build whose release to promote.
+    /// The build whose release to promote: its ID, number (12 or Kite#12) or
+    /// latest.
+    #[arg(value_name = "BUILD")]
     pub build_id: Id,
 
     /// Track to promote into, by name, key or ID, such as production.
@@ -571,7 +577,7 @@ pub struct PromotionView {
 
 impl Act for PromoteBuild {
     async fn plan(&self, cx: &Cx<'_>, _preview: bool) -> Result<Plan, OpError> {
-        let build_id = self.build_id.as_str();
+        let build_id = &build::resolve(cx, &self.build_id).await?;
         let build = Request::get(&["v1", "builds", build_id], "build lookup");
         let app = cx.api.read::<BuildDetailResponse>(build).await?;
         let app = app.build.project_id;
@@ -610,7 +616,11 @@ impl Op for PromoteBuild {
         title: "Promote a build",
         about: "Promote a build's release into another track. Needs release_manage.",
         for_agents: "Into production, this can publish it to the store.",
-        calls: &["get_build", "list_project_environments", "promote_build"],
+        calls: build::calls_to_find_a_build![
+            "get_build",
+            "list_project_environments",
+            "promote_build",
+        ],
         effect: Effect::ReleaseManage,
         destructive: true,
         idempotent: false,

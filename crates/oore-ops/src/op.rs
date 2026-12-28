@@ -6,7 +6,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 
 use crate::api::{Api, OpError, Request};
-use crate::{BoxFuture, app, approval, build, notes, pipeline, release, schema, tester};
+use crate::{BoxFuture, app, approval, build, next, notes, pipeline, release, schema, tester};
 
 /// What an operation may change, which decides who is offered it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,6 +63,9 @@ pub struct Cx<'a> {
     /// How long to pause between checks when nothing says that something
     /// changed.
     pub poll: Duration,
+    /// The repository the caller works in, such as `zerodha/kite`, to know
+    /// which app is meant when none is named.
+    pub here: Option<&'a str>,
     /// Hears of progress, as one line of JSON and as text.
     pub report: &'a (dyn Fn(&str, &str) -> Result<(), OpError> + Send + Sync),
 }
@@ -179,6 +182,7 @@ pub static REGISTRY: &[Entry] = &[
     Entry::of::<build::ListBuilds>(),
     Entry::of::<build::ShowBuild>(),
     Entry::of::<build::DiagnoseBuild>(),
+    Entry::of::<next::NextSteps>(),
     Entry::of::<build::ReadBuildLog>(),
     Entry::of::<build::ListArtifacts>(),
     Entry::of::<build::GetInstallLinks>(),
@@ -207,19 +211,24 @@ pub static REGISTRY: &[Entry] = &[
 /// Fills in the names of operations in a hint: `name` turns the operation
 /// that `[list_apps]` stands for into what the reader calls it.
 pub fn name_operations(hint: &str, name: impl Fn(&Meta) -> String) -> String {
+    fill_names(hint, |tool| find(tool).map(|entry| name(&entry.meta)))
+}
+
+/// Replaces each `[name]` that `fill` knows and leaves other brackets alone.
+pub(crate) fn fill_names(text: &str, fill: impl Fn(&str) -> Option<String>) -> String {
     let mut out = String::new();
-    let mut rest = hint;
+    let mut rest = text;
     while let Some((before, after)) = rest.split_once('[') {
         out.push_str(before);
         match after
             .split_once(']')
-            .map(|(tool, after)| (find(tool), after))
+            .and_then(|(name, after)| Some((fill(name)?, after)))
         {
-            Some((Some(entry), after)) => {
-                out.push_str(&name(&entry.meta));
+            Some((name, after)) => {
+                out.push_str(&name);
                 rest = after;
             }
-            _ => {
+            None => {
                 out.push('[');
                 rest = after;
             }

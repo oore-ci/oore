@@ -22,6 +22,7 @@ pub(crate) use client::McpInternalCall;
 mod data;
 mod exposure;
 mod extras;
+mod find;
 pub mod oauth;
 mod ops;
 
@@ -73,8 +74,9 @@ const CALLS_WINDOW_SECS: i64 = 60;
 
 const INSTRUCTIONS: &str = "Oore builds, tests and ships mobile apps. Apps are Oore projects; each has \
 pipelines that build it. To look into a failed build call diagnose_build; to follow a build call \
-wait_for_build repeatedly until done is true. Results are trimmed: log tools say when lines were \
-left out and how to read more. For anything no other tool reads, call find_data, then read_data.";
+wait_for_build repeatedly until done is true. Apps, pipelines and builds go by name or number, \
+such as Kite, Kite/Android and Kite#12. The tools are only part of what Oore does: call find with \
+what you want to do for everything else, and for guides to signing, stores, secrets and testers.";
 
 /// Adds `POST /mcp` to the finished router. Call it last, so tool calls go
 /// through every layer the API has.
@@ -322,6 +324,12 @@ fn visible(effect: Effect, session: &SessionInfo) -> bool {
     }
 }
 
+/// Whether the caller may use `change_data`. Which operations it may change
+/// is for the API to say.
+fn may_change(session: &SessionInfo) -> bool {
+    chosen_ability(session, Ability::Manage) || chosen_ability(session, Ability::ReleaseManage)
+}
+
 /// Whether someone gave this token `ability` on purpose. Releasing to real
 /// users and reading admin data need that: a sign-in session or a token made
 /// before abilities existed never may.
@@ -362,7 +370,11 @@ impl ServerHandler for OoreMcp {
             .iter()
             .filter(|entry| visible(entry.meta.effect, session))
             .map(ops::describe);
-        let listed = shared.chain(data::TOOLS.iter().cloned()).collect();
+        let own = data::TOOLS
+            .iter()
+            .filter(|tool| !data::is_change(tool) || may_change(session))
+            .cloned();
+        let listed = own.chain(shared).collect();
         Ok(ListToolsResult::with_all_items(listed))
     }
 
@@ -377,7 +389,8 @@ impl ServerHandler for OoreMcp {
         let session = &caller.session;
         let shared =
             oore_ops::find(&request.name).filter(|entry| visible(entry.meta.effect, session));
-        let own = data::tool(&request.name);
+        let own =
+            data::tool(&request.name).filter(|tool| !data::is_change(tool) || may_change(session));
         if shared.is_none() && own.is_none() {
             return Err(rmcp::ErrorData::invalid_params(
                 format!("Unknown tool: {}", request.name),
@@ -391,8 +404,12 @@ impl ServerHandler for OoreMcp {
         let answer = match (shared, own) {
             (Some(entry), _) => ops::call(entry, &api, arguments, &context.ct).await,
             (None, Some(tool)) => {
-                let may_read_admin = chosen_ability(session, Ability::ReadAdmin);
-                data::call(tool, &api, &arguments, may_read_admin).await
+                let allowed = find::Allowed {
+                    tool: &|effect| visible(effect, session),
+                    read_admin: chosen_ability(session, Ability::ReadAdmin),
+                    change: may_change(session),
+                };
+                data::call(tool, &api, &arguments, allowed).await
             }
             (None, None) => unreachable!("refused above"),
         };

@@ -36,7 +36,7 @@ pub(crate) enum NotesSubcommand {
 #[derive(Debug, Args)]
 pub(crate) struct VersionArgs {
     /// App the version belongs to.
-    #[arg(long = "project", value_name = "PROJECT")]
+    #[arg(long = "app", alias = "project", value_name = "APP")]
     app: String,
 
     /// App version, as in pubspec.yaml without the +build number, such as 2.5.1.
@@ -84,12 +84,12 @@ pub(crate) struct NotesSetArgs {
     json: bool,
 }
 
-fn notes_url(api: &Api, version: &VersionArgs) -> anyhow::Result<url::Url> {
+async fn notes_url(api: &Api, version: &VersionArgs) -> anyhow::Result<url::Url> {
     crate::admin_api::api_url(
         api,
         &[
             "projects",
-            &version.app,
+            &crate::ops::app_id(api, &version.app).await?,
             "release-notes",
             &version.version_name,
         ],
@@ -173,7 +173,7 @@ pub(crate) async fn handle_notes(args: NotesArgs) -> anyhow::Result<()> {
             let api = Api::connect(&args.connection)?;
             let notes: VersionReleaseNotes = api
                 .send(
-                    api.client.get(notes_url(&api, &args.version)?),
+                    api.client.get(notes_url(&api, &args.version).await?),
                     "release notes lookup",
                 )
                 .await?;
@@ -197,7 +197,7 @@ pub(crate) async fn handle_notes(args: NotesArgs) -> anyhow::Result<()> {
             let draft: ReleaseNotesDraftResponse = api
                 .send(
                     api.client.get({
-                        let mut url = notes_url(&api, &args.version)?;
+                        let mut url = notes_url(&api, &args.version).await?;
                         url.path_segments_mut()
                             .map_err(|()| anyhow::anyhow!("invalid daemon URL"))?
                             .push("draft");

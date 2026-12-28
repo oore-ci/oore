@@ -47,32 +47,40 @@ fn stderr_json(output: &Output) -> serde_json::Value {
 
 /// Answers one request with `status` and `body`, and sends back the
 /// request's head.
-fn one_shot_server(status: &str, body: &'static str) -> (String, mpsc::Receiver<String>) {
+fn one_shot_server(status: &str, body: &str) -> (String, mpsc::Receiver<String>) {
+    server(status, &[body])
+}
+
+/// Answers one request with each body in turn, and sends the head of each.
+fn server(status: &str, bodies: &[&str]) -> (String, mpsc::Receiver<String>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let (sender, receiver) = mpsc::channel();
     let status = status.to_string();
+    let bodies: Vec<String> = bodies.iter().map(ToString::to_string).collect();
     std::thread::spawn(move || {
-        let (stream, _) = listener.accept().unwrap();
-        let mut reader = BufReader::new(stream.try_clone().unwrap());
-        let mut head = String::new();
-        loop {
-            let mut line = String::new();
-            if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
-                break;
+        for body in bodies {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut head = String::new();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+                head.push_str(&line);
             }
-            head.push_str(&line);
-        }
-        let mut stream = stream;
-        write!(
+            let mut stream = stream;
+            write!(
             stream,
             "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
             body.len()
         )
         .unwrap();
-        let _ = stream.flush();
-        let _ = reader.read(&mut [0; 1]);
-        sender.send(head).unwrap();
+            let _ = stream.flush();
+            let _ = reader.read(&mut [0; 1]);
+            sender.send(head).unwrap();
+        }
     });
     (url, receiver)
 }
@@ -312,13 +320,18 @@ fn a_backup_to_a_bare_file_name_lands_in_the_current_directory() {
 
 #[test]
 fn notes_draft_reads_the_draft_route() {
-    let (url, head) = one_shot_server("200 OK", r#"{"text":"- Faster sync"}"#);
+    let app = r#"{"project":{"id":"p1","name":"Kite","settings":{},"created_by":"u1",
+        "created_at":0,"updated_at":0,"current_user_role":"developer"},
+        "pipeline_count":1,"build_count":0,"current_user_role":"developer"}"#;
+    let (url, head) = server("200 OK", &[app, r#"{"text":"- Faster sync"}"#]);
     let output = oore(
-        &["notes", "draft", "--project", "p1", "--version", "2.5.1"],
+        &["notes", "draft", "--app", "p1", "--version", "2.5.1"],
         &[("OORE_URL", &url), ("OORE_TOKEN", "oore_test")],
     );
     assert!(output.status.success(), "{output:?}");
     assert_eq!(output.stdout, b"- Faster sync\n");
+    let lookup = head.recv().unwrap();
+    assert!(lookup.starts_with("GET /v1/projects/p1 "), "{lookup}");
     let head = head.recv().unwrap();
     // The daemon answers this path to GET only.
     assert!(

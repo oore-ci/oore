@@ -2,7 +2,7 @@ use oore_contract::BuildDetailResponse;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use super::{headline, view::BuildView};
+use super::{calls_to_find_a_build, headline, resolve, view::BuildView};
 use crate::api::{OpError, Request};
 use crate::args::Id;
 use crate::text::{ago, short_sha};
@@ -11,7 +11,9 @@ use crate::{Command, Cx, Effect, Meta, Op};
 #[derive(Debug, clap::Args, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ShowBuild {
-    /// The build's ID.
+    /// The build: its ID, its number as Oore shows it (12, or Kite#12 when
+    /// several apps have one), or latest.
+    #[arg(value_name = "BUILD")]
     pub build_id: Id,
 }
 
@@ -22,7 +24,7 @@ impl Op for ShowBuild {
         title: "Get a build",
         about: "Show one build: status, commit, version, steps and store release.",
         for_agents: "",
-        calls: &["get_build"],
+        calls: calls_to_find_a_build!["get_build"],
         effect: Effect::Read,
         destructive: false,
         idempotent: true,
@@ -31,11 +33,9 @@ impl Op for ShowBuild {
     type View = BuildView;
 
     async fn run(&self, cx: &Cx<'_>) -> Result<Self::Out, OpError> {
+        let build = resolve(cx, &self.build_id).await?;
         cx.api
-            .read(Request::get(
-                &["v1", "builds", self.build_id.as_str()],
-                "build lookup",
-            ))
+            .read(Request::get(&["v1", "builds", &build], "build lookup"))
             .await
     }
 

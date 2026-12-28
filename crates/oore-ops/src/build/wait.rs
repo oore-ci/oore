@@ -6,7 +6,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
-use super::{headline, is_failure, is_finished, view::BuildRow};
+use super::{calls_to_find_a_build, headline, is_failure, is_finished, resolve, view::BuildRow};
 use crate::api::{Events, OpError, Request};
 use crate::args::Id;
 use crate::logs::StepMarker;
@@ -18,7 +18,9 @@ const HOLD: Duration = Duration::from_secs(50);
 #[derive(Debug, clap::Args, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WaitForBuild {
-    /// The build's ID.
+    /// The build: its ID, its number as Oore shows it (12, or Kite#12 when
+    /// several apps have one), or latest.
+    #[arg(value_name = "BUILD")]
     pub build_id: Id,
 
     /// Keep waiting after the build succeeds until the store is done with
@@ -106,7 +108,7 @@ impl Op for WaitForBuild {
         about: "Follow a build to its result, or with `store` to the store's answer.",
         for_agents: "Answers within a minute. If done is false, call it again after \
                      next_check_seconds. Builds take 10 to 40 minutes.",
-        calls: &["get_build", "stream_build_logs"],
+        calls: calls_to_find_a_build!["get_build", "stream_build_logs"],
         effect: Effect::Read,
         destructive: false,
         idempotent: true,
@@ -120,9 +122,10 @@ impl Op for WaitForBuild {
             .map(|seconds| Duration::from_secs(seconds.into()));
         let limit = [asked, cx.longest_wait].into_iter().flatten().min();
         let deadline = limit.map(|limit| Instant::now() + limit);
+        let id = &resolve(cx, &self.build_id).await?;
         let mut headline_told = String::new();
         let mut steps = Steps::default();
-        let mut build = self.fetch(cx, None).await?;
+        let mut build = self.fetch(cx, id, None).await?;
         loop {
             let headline = headline(&build);
             if headline != headline_told {
@@ -147,14 +150,14 @@ impl Op for WaitForBuild {
             }
             let pause = cx.poll.min(left);
             if steps.follow(cx, &build, pause).await? {
-                build = self.fetch(cx, None).await?;
+                build = self.fetch(cx, id, None).await?;
                 continue;
             }
             // The daemon holds the request until the build changes. One that
             // cannot answers at once, so then pause before asking again.
             let started = Instant::now();
             let seen = build.updated_at;
-            build = match self.fetch(cx, Some((left.min(HOLD), seen))).await {
+            build = match self.fetch(cx, id, Some((left.min(HOLD), seen))).await {
                 Err(error) if error.status == Some(429) => build,
                 answer => answer?,
             };
@@ -225,8 +228,13 @@ impl Op for WaitForBuild {
 impl WaitForBuild {
     /// The build now, or with `hold` once it has changed since `updated_at`
     /// or the time is up.
-    async fn fetch(&self, cx: &Cx<'_>, hold: Option<(Duration, i64)>) -> Result<Build, OpError> {
-        let mut request = Request::get(&["v1", "builds", self.build_id.as_str()], "build lookup");
+    async fn fetch(
+        &self,
+        cx: &Cx<'_>,
+        id: &str,
+        hold: Option<(Duration, i64)>,
+    ) -> Result<Build, OpError> {
+        let mut request = Request::get(&["v1", "builds", id], "build lookup");
         if let Some((wait, updated_at)) = hold {
             request = request
                 .query("wait", wait.as_secs().max(1))
@@ -388,6 +396,7 @@ mod tests {
             api,
             longest_wait: longest.map(Duration::from_secs),
             poll: Duration::from_secs(10),
+            here: None,
             report: &|_, text| {
                 told.lock().unwrap().push(text.to_string());
                 Ok(())

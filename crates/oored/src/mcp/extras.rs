@@ -1,50 +1,57 @@
-//! MCP resources and prompts: the `.oore.yaml` reference for agents that
-//! write pipeline files, and a "diagnose this build" prompt.
+//! MCP resources and prompts: the guides, the `.oore.yaml` reference, and a "diagnose this build" prompt.
 
+use oore_ops::guides;
 use rmcp::model::{
     GetPromptResult, Prompt, PromptArgument, PromptMessage, ReadResourceResult, Resource,
     ResourceContents, Role,
 };
 
 pub const OORE_YAML_URI: &str = "oore://docs/oore-yaml-v2.md";
-
-/// The docs page, read when the daemon is built, so it always matches this
-/// version. Its front matter is dropped.
-const OORE_YAML_PAGE: &str = include_str!("../../../../contracts/reference/oore-yaml-v2.mdx");
+const GUIDE_URI: &str = "oore://guides/";
 
 fn oore_yaml_markdown() -> String {
-    let body = OORE_YAML_PAGE
-        .strip_prefix("---")
-        .and_then(|rest| rest.split_once("\n---"))
-        .map_or(OORE_YAML_PAGE, |(_, body)| body)
-        .trim_start();
+    let reference = guides::find("yaml-reference").map(super::find::guide_text);
     format!(
         "# .oore.yaml version 2 reference\n\nFrom https://docs.oore.build/reference/config/oore-yaml-v2 \
-         for this Oore version. Check a file with the validate_pipeline_file tool.\n\n{body}"
+         for this Oore version. Check a file with the validate_pipeline_file tool.\n\n{}",
+        reference.unwrap_or_default()
     )
 }
 
+/// The guides, and the reference under its own address.
 pub fn resources() -> Vec<Resource> {
-    vec![
-        Resource::new(OORE_YAML_URI, "oore-yaml-v2")
-            .with_title(".oore.yaml reference")
-            .with_description(
-                "How to write an Oore pipeline file (.oore.yaml version 2): app, targets, steps, \
-                 workflows, vars and secrets.",
-            )
-            .with_mime_type("text/markdown")
-            .with_size(oore_yaml_markdown().len() as u64),
-    ]
+    let yaml = Resource::new(OORE_YAML_URI, "oore-yaml-v2")
+        .with_title(".oore.yaml reference")
+        .with_description(
+            "How to write an Oore pipeline file (.oore.yaml version 2): app, targets, steps, \
+             workflows, vars and secrets.",
+        )
+        .with_mime_type("text/markdown")
+        .with_size(oore_yaml_markdown().len() as u64);
+    let guides = guides::GUIDES
+        .iter()
+        .filter(|guide| guide.topic != "yaml-reference")
+        .map(|guide| {
+            Resource::new(format!("{GUIDE_URI}{}.md", guide.topic), guide.topic)
+                .with_title(guide.title)
+                .with_description(guide.about)
+                .with_mime_type("text/markdown")
+        });
+    std::iter::once(yaml).chain(guides).collect()
 }
 
 pub fn read(uri: &str) -> Option<ReadResourceResult> {
-    (uri == OORE_YAML_URI).then(|| {
-        let mut contents = ResourceContents::text(oore_yaml_markdown(), uri);
-        if let ResourceContents::TextResourceContents { mime_type, .. } = &mut contents {
-            *mime_type = Some("text/markdown".into());
-        }
-        ReadResourceResult::new(vec![contents])
-    })
+    let text = if uri == OORE_YAML_URI {
+        oore_yaml_markdown()
+    } else {
+        let topic = uri.strip_prefix(GUIDE_URI)?.strip_suffix(".md")?;
+        super::find::guide_text(guides::find(topic)?)
+    };
+    let mut contents = ResourceContents::text(text, uri);
+    if let ResourceContents::TextResourceContents { mime_type, .. } = &mut contents {
+        *mime_type = Some("text/markdown".into());
+    }
+    Some(ReadResourceResult::new(vec![contents]))
 }
 
 pub const DIAGNOSE: &str = "diagnose_build";
@@ -122,6 +129,9 @@ mod tests {
         assert!(markdown.contains("version: 2"));
         assert!(read(OORE_YAML_URI).is_some());
         assert!(read("oore://other").is_none());
+        for resource in resources() {
+            assert!(read(&resource.uri).is_some(), "{}", resource.uri);
+        }
     }
 
     #[test]

@@ -13,6 +13,7 @@ use crate::admin_api::{
 };
 use crate::build_commands::{Api, ApiConnectionArgs};
 use crate::cli_contract::CliError;
+use crate::ops;
 
 #[derive(Debug, Args)]
 pub(crate) struct SecretArgs {
@@ -35,28 +36,36 @@ pub(crate) enum SecretSubcommand {
 #[derive(Debug, Args)]
 pub(crate) struct SecretScopeArgs {
     /// An app's secrets, shared by its pipelines.
-    #[arg(long, value_name = "PROJECT_ID", conflicts_with = "pipeline")]
-    project: Option<String>,
+    #[arg(
+        long = "app",
+        alias = "project",
+        value_name = "APP",
+        conflicts_with = "pipeline"
+    )]
+    app: Option<String>,
 
-    /// One pipeline's secrets.
-    #[arg(long, value_name = "PIPELINE_ID")]
+    /// One pipeline's secrets, by name (Kite/Android) or ID.
+    #[arg(long, value_name = "PIPELINE")]
     pipeline: Option<String>,
 }
 
 impl SecretScopeArgs {
-    fn segments<'a>(&'a self, rest: &[&'a str]) -> Vec<&'a str> {
-        let mut segments = match (&self.project, &self.pipeline) {
-            (Some(project), _) => vec!["projects", project.as_str(), "secrets"],
-            (None, Some(pipeline)) => vec!["pipelines", pipeline.as_str(), "secrets"],
-            (None, None) => vec!["secrets"],
-        };
-        segments.extend_from_slice(rest);
-        segments
+    /// The path of the scope's secrets, once its app or pipeline is found.
+    async fn path(&self, api: &Api) -> anyhow::Result<Vec<String>> {
+        let owned = |segments: &[&str]| segments.iter().map(|s| (*s).to_string()).collect();
+        Ok(match (&self.app, &self.pipeline) {
+            (Some(app), _) => owned(&["projects", &ops::app_id(api, app).await?, "secrets"]),
+            (None, Some(pipeline)) => {
+                let id = ops::pipeline_id(api, pipeline, None).await?;
+                owned(&["pipelines", &id, "secrets"])
+            }
+            (None, None) => owned(&["secrets"]),
+        })
     }
 
     fn label(&self) -> String {
-        match (&self.project, &self.pipeline) {
-            (Some(project), _) => format!("app {project}"),
+        match (&self.app, &self.pipeline) {
+            (Some(app), _) => format!("app {app}"),
             (None, Some(pipeline)) => format!("pipeline {pipeline}"),
             (None, None) => "this instance".to_string(),
         }
@@ -128,14 +137,21 @@ pub(crate) async fn handle(args: SecretArgs) -> anyhow::Result<()> {
     }
 }
 
+/// The address of a scope's secrets, or of the one called `name`.
+async fn secrets_url(
+    api: &Api,
+    scope: &SecretScopeArgs,
+    name: Option<&str>,
+) -> anyhow::Result<url::Url> {
+    let path = scope.path(api).await?;
+    let path: Vec<&str> = path.iter().map(String::as_str).chain(name).collect();
+    api_url(api, &path)
+}
+
 async fn list(args: SecretListArgs) -> anyhow::Result<()> {
     let api = Api::connect(&args.connection)?;
-    let response = get(
-        &api,
-        api_url(&api, &args.scope.segments(&[]))?,
-        "secret list",
-    )
-    .await?;
+    let url = secrets_url(&api, &args.scope, None).await?;
+    let response = get(&api, url, "secret list").await?;
     if args.json {
         return print_json(&response);
     }
@@ -172,10 +188,11 @@ async fn set(args: SecretSetArgs) -> anyhow::Result<()> {
     };
     let value = admin_api::read_secret(source, &format!("Value for {name}"))?;
     let api = Api::connect(&args.connection)?;
+    let url = secrets_url(&api, &args.scope, None).await?;
     let created = call(
         &api,
         reqwest::Method::POST,
-        api_url(&api, &args.scope.segments(&[]))?,
+        url,
         Some(&json!({ "name": name, "value": value })),
         "secret create",
     )
@@ -187,10 +204,11 @@ async fn set(args: SecretSetArgs) -> anyhow::Result<()> {
                 .downcast_ref::<CliError>()
                 .is_some_and(|failure| failure.status == Some(409)) =>
         {
+            let named_url = secrets_url(&api, &args.scope, Some(name)).await?;
             let rotated = call(
                 &api,
                 reqwest::Method::PUT,
-                api_url(&api, &args.scope.segments(&[name]))?,
+                named_url,
                 Some(&json!({ "value": value })),
                 "secret update",
             )
@@ -213,10 +231,11 @@ async fn delete(args: SecretDeleteArgs) -> anyhow::Result<()> {
         &format!("Delete secret {name} from {}?", args.scope.label()),
     )?;
     let api = Api::connect(&args.connection)?;
+    let named_url = secrets_url(&api, &args.scope, Some(name)).await?;
     let response = call(
         &api,
         reqwest::Method::DELETE,
-        api_url(&api, &args.scope.segments(&[name]))?,
+        named_url,
         None,
         "secret delete",
     )
@@ -226,28 +245,4 @@ async fn delete(args: SecretDeleteArgs) -> anyhow::Result<()> {
     }
     println!("Deleted secret {name} from {}.", args.scope.label());
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_scope_picks_the_route() {
-        let instance = SecretScopeArgs {
-            project: None,
-            pipeline: None,
-        };
-        assert_eq!(instance.segments(&["KEY"]), vec!["secrets", "KEY"]);
-        let app = SecretScopeArgs {
-            project: Some("p1".into()),
-            pipeline: None,
-        };
-        assert_eq!(app.segments(&[]), vec!["projects", "p1", "secrets"]);
-        let pipeline = SecretScopeArgs {
-            project: None,
-            pipeline: Some("pl".into()),
-        };
-        assert_eq!(pipeline.segments(&[]), vec!["pipelines", "pl", "secrets"]);
-    }
 }

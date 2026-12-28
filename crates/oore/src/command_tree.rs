@@ -25,6 +25,20 @@ pub(crate) struct CompletionsArgs {
     shell: clap_complete::Shell,
 }
 
+/// The command that these arguments name, as deep as they go.
+pub(crate) fn named_in<'a>(
+    root: &'a Command,
+    args: impl Iterator<Item = &'a std::ffi::OsString>,
+) -> &'a Command {
+    let mut command = root;
+    for arg in args {
+        if let Some(next) = arg.to_str().and_then(|arg| command.find_subcommand(arg)) {
+            command = next;
+        }
+    }
+    command
+}
+
 fn arg_value(arg: &Arg) -> serde_json::Value {
     let takes_value = arg.get_action().takes_values();
     let possible: Vec<String> = arg
