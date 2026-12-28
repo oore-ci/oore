@@ -355,7 +355,7 @@ pub(crate) async fn runner_plan(
             return Ok(None);
         }
         anyhow::bail!(
-            "App Store publishing is on but there is no App Store Connect API key: connect App Store Connect in the app's Stores, or add a key in the pipeline's iOS signing"
+            "App Store publishing is on but there is no App Store Connect API key. Connect App Store Connect in the app's Stores"
         );
     };
     Ok(Some(RunnerAppStorePublishPlan {
@@ -1607,7 +1607,7 @@ pub(crate) async fn upload_credentials(
     }
 }
 
-const NO_API_KEY: &str = "pipeline has no App Store Connect API key";
+const NO_API_KEY: &str = "App Store Connect is not connected in the app's Stores";
 
 pub(crate) async fn load_credentials(
     state: &AppState,
@@ -1615,7 +1615,7 @@ pub(crate) async fn load_credentials(
 ) -> anyhow::Result<AppleApiCredentials> {
     upload_credentials(&state.db, &state.encryption_key, pipeline_id)
         .await?
-        .ok_or_else(|| anyhow::anyhow!(NO_API_KEY))
+        .ok_or_else(|| crate::store_problem::NotConnected(NO_API_KEY.into()).into())
 }
 
 async fn due_links(pool: &SqlitePool) -> sqlx::Result<Vec<LinkRow>> {

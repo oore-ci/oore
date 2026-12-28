@@ -8,7 +8,7 @@
 //!
 //! Secret values never reach the file. Commands and env values are copied as
 //! written, so a `${{ secrets.NAME }}` reference stays a reference, and the
-//! Publish settings contribute only where to upload, never their credentials.
+//! saved upload settings contribute only where to upload, never their credentials.
 
 use std::collections::HashSet;
 
@@ -144,11 +144,11 @@ pub fn export_form_settings(settings: FormSettings<'_>) -> Result<FormExport, St
                     });
                 }
                 (AppStoreDestination::Testflight, groups) => notes.push(format!(
-                    "App Store Connect uploads stay in the pipeline's Publish settings: they name {} TestFlight groups, and publish.testflight names exactly one",
+                    "App Store Connect uploads stay in the pipeline's saved upload settings: they name {} TestFlight groups, and publish.testflight names exactly one",
                     if groups.is_empty() { "no" } else { "several" }
                 )),
                 (AppStoreDestination::AppStore, _) => notes.push(
-                    "App Store Connect uploads stay in the pipeline's Publish settings: they submit to the App Store, and publish.testflight only uploads to TestFlight".to_string(),
+                    "App Store Connect uploads stay in the pipeline's saved upload settings: they submit to the App Store, and publish.testflight only uploads to TestFlight".to_string(),
                 ),
             }
         }
@@ -175,7 +175,7 @@ pub fn export_form_settings(settings: FormSettings<'_>) -> Result<FormExport, St
         .any(|t| t.play.is_some() || t.testflight.is_some())
     {
         notes.push(
-            "Store credentials and release notes stay in the pipeline's Publish settings; the file's publish says where each build uploads. Keep the store's \"Publish\" on: turned off later, the publish step fails".to_string(),
+            "Store credentials and release notes stay in the pipeline's saved upload settings; the file's publish says where each build uploads. Keep the store's \"Publish\" on: turned off later, the publish step fails".to_string(),
         );
     }
 
@@ -731,7 +731,7 @@ mod tests {
             "platforms": ["ios"],
             "artifact_patterns": ["build/ios/ipa/*.ipa"],
         }));
-        let kept = "stay in the pipeline's Publish settings";
+        let kept = "stay in the pipeline's saved upload settings";
         for (store, reason) in [
             (
                 app_store(AppStoreDestination::Testflight, &["QA", "Beta"]),

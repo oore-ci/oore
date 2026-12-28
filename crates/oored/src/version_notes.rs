@@ -457,7 +457,7 @@ async fn refresh(
     }
 
     // A project's first notes start from the notes its pipeline used to
-    // send to TestFlight, which the Publishing tab no longer edits.
+    // send to TestFlight, which no screen edits any more.
     if existing.is_none() && first_notes_of_project(pool, &build.project_id).await? {
         let saved_notes = crate::app_store_publish::load_config(pool, &build.pipeline_id)
             .await

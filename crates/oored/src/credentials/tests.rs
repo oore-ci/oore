@@ -196,15 +196,15 @@ async fn an_account_is_removed_from_one_app_or_all_before_it_is_deleted() {
         ["Google Play of Coin", "Firebase of Coin"]
     );
 
-    // The pipeline took the account from the connection. Left on, all of its
-    // builds would be refused for want of an account.
+    // The pipeline took the account from the connection. Its upload stays on,
+    // so connecting the app again is all it takes.
     manage::detach(&pool, &play, None).await.unwrap();
     assert!(needed(&pool, "s-org").await.is_empty());
     let enabled: i64 = sqlx::query_scalar("SELECT enabled FROM pipeline_publish_targets")
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(enabled, 0);
+    assert_eq!(enabled, 1);
     manage::remove(&pool, &play).await.unwrap();
     assert!(manage::find(&pool, "s-org").await.unwrap().is_none());
 }

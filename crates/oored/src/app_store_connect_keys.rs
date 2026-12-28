@@ -549,6 +549,7 @@ pub async fn update_app_store_connect_key(
     )
     .await;
     info!(name = %name, key_id = %key_id, actor = %auth.0.email, "updated shared App Store Connect key");
+    crate::credentials::read_again(&state, None).await;
 
     let key = load_summary(&state.db, &id)
         .await

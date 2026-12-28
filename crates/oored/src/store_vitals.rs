@@ -16,8 +16,8 @@ use axum::Json;
 use axum::extract::State;
 use oore_contract::{
     RefreshStoreVitalsRequest, ReleaseStore, StoreAppVersion, StoreAppVitals, StoreErrorIssue,
-    StoreVersionVitals, StoreVital, StoreVitalKind, StoreVitalPoint, StoreVitalsRefresh,
-    StoreVitalsResponse,
+    StoreProblem, StoreReadStatus, StoreVersionVitals, StoreVital, StoreVitalKind, StoreVitalPoint,
+    StoreVitalsRefresh, StoreVitalsResponse,
 };
 use oore_google_play::{
     Pace, PlayApiError, PlayErrorIssue, PlayVersionRate, PlayVitalsDay, PlayVitalsKind,
@@ -50,7 +50,7 @@ const MANUAL_REFRESH_WAIT: Duration = Duration::from_secs(20);
 /// example because the daemon stopped mid-read.
 const CLAIM_SECS: i64 = RETRY_AFTER_SECS;
 
-/// Wakes the monitor for rows a manual refresh marked due.
+/// Wakes the monitor for rows that a person or a changed account made due.
 static MONITOR_WAKE: Notify = Notify::const_new();
 /// Tells waiting refreshes about each row the monitor has read.
 static READ_DONE: LazyLock<broadcast::Sender<FinishedRead>> =
@@ -103,8 +103,120 @@ struct StoredVital {
     versions: Option<Vec<StoreVersionVitals>>,
 }
 
+/// A failed read, explained for people. It reads as the error it holds.
+#[derive(Debug)]
+struct Explained {
+    problem: StoreProblem,
+    error: anyhow::Error,
+}
+
+impl std::fmt::Display for Explained {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:#}", self.error)
+    }
+}
+
+impl std::error::Error for Explained {}
+
+/// The store's name for people.
+fn store_name(store: &str) -> &'static str {
+    match store {
+        "google_play" => "Google Play",
+        _ => "App Store Connect",
+    }
+}
+
+/// Whether a row is being read or is next in line because someone asked.
+/// `next_refresh_at` is 0 only for those and for new rows.
+fn is_reading(next_refresh_at: i64, reading_since: Option<i64>, now: i64) -> bool {
+    next_refresh_at == 0 || reading_since.is_some_and(|since| since > now - CLAIM_SECS)
+}
+
+#[derive(Debug, FromRow)]
+struct StatusRow {
+    next_refresh_at: i64,
+    reading_since: Option<i64>,
+    checked_at: Option<i64>,
+    problem: Option<String>,
+}
+
+impl StatusRow {
+    fn status(&self, now: i64) -> StoreReadStatus {
+        crate::store_problem::status(
+            is_reading(self.next_refresh_at, self.reading_since, now),
+            self.checked_at,
+            self.problem.as_deref(),
+        )
+    }
+}
+
+/// How the reads of one of an app's stores stand, over all of its packages.
+pub(crate) async fn store_status(
+    pool: &SqlitePool,
+    project_id: &str,
+    store: &str,
+) -> sqlx::Result<StoreReadStatus> {
+    let rows: Vec<StatusRow> = sqlx::query_as(
+        "SELECT next_refresh_at, reading_since, checked_at, \
+           COALESCE(problem, sync_problem) AS problem \
+         FROM store_app_vitals WHERE project_id = ?1 AND store = ?2 ORDER BY app_identifier",
+    )
+    .bind(project_id)
+    .bind(store)
+    .fetch_all(pool)
+    .await?;
+    let now = now_unix();
+    Ok(rows
+        .iter()
+        .map(|row| row.status(now))
+        .fold(StoreReadStatus::default(), |all, one| StoreReadStatus {
+            reading: all.reading || one.reading,
+            checked_at: all.checked_at.max(one.checked_at),
+            problem: all.problem.or(one.problem),
+        }))
+}
+
+/// Forgets what the stores said about an app's old account and reads them
+/// again now, Crashlytics included. Without a project, everything that
+/// failed is tried again: a key several apps share was changed.
+pub(crate) async fn account_changed(
+    state: &AppState,
+    project_id: Option<&str>,
+) -> sqlx::Result<()> {
+    discover_apps(&state.db).await?;
+    let mut changed: Vec<String> = sqlx::query_scalar(
+        "UPDATE store_app_vitals \
+         SET error = NULL, problem = NULL, sync_problem = NULL, next_refresh_at = 0 \
+         WHERE project_id = ?1 OR (?1 IS NULL AND COALESCE(problem, sync_problem) IS NOT NULL) \
+         RETURNING project_id",
+    )
+    .bind(project_id)
+    .fetch_all(&state.db)
+    .await?;
+    changed.extend(
+        sqlx::query_scalar::<_, String>(
+            "UPDATE firebase_apps SET error = NULL, problem = NULL, next_read_at = 0 \
+             WHERE project_id = ?1 OR (?1 IS NULL AND problem IS NOT NULL) RETURNING project_id",
+        )
+        .bind(project_id)
+        .fetch_all(&state.db)
+        .await?,
+    );
+    changed.extend(project_id.map(str::to_string));
+    changed.sort();
+    changed.dedup();
+    for project_id in &changed {
+        state.events.store_changed(project_id, true);
+    }
+    MONITOR_WAKE.notify_one();
+    crate::version_use::wake();
+    Ok(())
+}
+
 #[derive(Debug, FromRow)]
 struct VitalsRow {
+    #[sqlx(flatten)]
+    read: StatusRow,
     project_id: String,
     project_name: String,
     store: String,
@@ -131,7 +243,9 @@ pub async fn refresh_store_vitals(
     auth: AuthUser,
     body: Option<Json<RefreshStoreVitalsRequest>>,
 ) -> ApiResult<StoreVitalsResponse> {
-    let project_id = body.and_then(|Json(request)| request.project_id);
+    let request = body.map(|Json(request)| request).unwrap_or_default();
+    let wait = request.wait.unwrap_or(true);
+    let project_id = request.project_id;
     if let Some(project_id) = &project_id {
         crate::project_rbac::require_project_access(
             &state.db,
@@ -153,10 +267,31 @@ pub async fn refresh_store_vitals(
     // Listen before marking, so no read is missed.
     let mut reads = READ_DONE.subscribe();
     let now = now_unix();
-    let marked = mark_due(&state.db, &scope, now).await.map_err(store_err)?;
+    // Someone who does not wait may ask for every app: the monitor paces them.
+    let limit = if wait { MANUAL_REFRESH_LIMIT } else { -1 };
+    let marked = mark_due(&state.db, &scope, now, limit)
+        .await
+        .map_err(store_err)?;
     let mut refresh = marked.progress;
+    let crash_reads = mark_crash_reads_due(&state.db, &scope)
+        .await
+        .map_err(store_err)?;
+    for project_id in marked
+        .apps
+        .iter()
+        .map(|app| &app.project_id)
+        .chain(&crash_reads)
+        .collect::<HashSet<_>>()
+    {
+        state.events.store_changed(project_id, true);
+    }
+    if !crash_reads.is_empty() {
+        crate::version_use::wake();
+    }
     if !marked.apps.is_empty() {
         MONITOR_WAKE.notify_one();
+    }
+    if wait && !marked.apps.is_empty() {
         // A slow store must not hold the request open; whatever is still
         // being read shows up on a later load.
         let _ = tokio::time::timeout(
@@ -167,6 +302,9 @@ pub async fn refresh_store_vitals(
     }
     let mut response = load_vitals(&state, &auth).await?;
     response.refresh = Some(refresh);
+    if !wait {
+        crate::store_sync::sync_soon(state, auth, project_id);
+    }
     Ok(Json(response))
 }
 
@@ -210,6 +348,20 @@ impl RefreshScope<'_> {
     }
 }
 
+/// Crashlytics is read with the stores when someone asks.
+async fn mark_crash_reads_due(
+    pool: &SqlitePool,
+    scope: &RefreshScope<'_>,
+) -> sqlx::Result<Vec<String>> {
+    let mut query = QueryBuilder::<Sqlite>::new(
+        "UPDATE firebase_apps SET next_read_at = 0 WHERE rowid IN ( \
+           SELECT v.rowid FROM firebase_apps v WHERE 1 = 1",
+    );
+    scope.push_conditions(&mut query);
+    query.push(") RETURNING project_id");
+    query.build_query_scalar().fetch_all(pool).await
+}
+
 struct Marked {
     /// Rows the monitor reads next.
     apps: HashSet<AppKey>,
@@ -220,7 +372,12 @@ struct Marked {
 /// Mark the scope's apps due so the monitor reads them next, skipping rows
 /// read in the last few seconds. The longest unread go first, so asking again
 /// moves on even while a store keeps refusing some of them.
-async fn mark_due(pool: &SqlitePool, scope: &RefreshScope<'_>, now: i64) -> sqlx::Result<Marked> {
+async fn mark_due(
+    pool: &SqlitePool,
+    scope: &RefreshScope<'_>,
+    now: i64,
+    limit: i64,
+) -> sqlx::Result<Marked> {
     discover_apps(pool).await?;
     let fresh_since = now - MANUAL_REFRESH_COOLDOWN_SECS;
     let mut query = QueryBuilder::<Sqlite>::new(
@@ -245,7 +402,7 @@ async fn mark_due(pool: &SqlitePool, scope: &RefreshScope<'_>, now: i64) -> sqlx
         .push(" ELSE ")
         .push_bind(RETRY_AFTER_SECS)
         .push(" END, v.rowid LIMIT ")
-        .push_bind(MANUAL_REFRESH_LIMIT)
+        .push_bind(limit)
         .push(") RETURNING project_id, store, app_identifier");
     let apps = query
         .build_query_as::<AppKey>()
@@ -268,7 +425,8 @@ async fn load_vitals(state: &AppState, auth: &AuthUser) -> Result<StoreVitalsRes
     let privileged = auth.0.role == "owner" || auth.0.role == "admin";
     let rows = sqlx::query_as::<_, VitalsRow>(
         "SELECT v.project_id, p.name AS project_name, v.store, v.app_identifier, v.vitals_json, \
-         v.issues_json, v.error, v.refreshed_at \
+         v.issues_json, v.error, v.refreshed_at, v.next_refresh_at, v.reading_since, \
+         v.checked_at, COALESCE(v.problem, v.sync_problem) AS problem \
          FROM store_app_vitals v JOIN projects p ON p.id = v.project_id \
          WHERE ?1 OR EXISTS (SELECT 1 FROM project_members pm \
            WHERE pm.project_id = v.project_id AND pm.user_id = ?2) \
@@ -279,6 +437,7 @@ async fn load_vitals(state: &AppState, auth: &AuthUser) -> Result<StoreVitalsRes
     .fetch_all(&state.db)
     .await
     .map_err(map_store_error("Failed to load store vitals"))?;
+    let now = now_unix();
     let apps = rows
         .into_iter()
         .filter(|row| auth.0.allows_project(&row.project_id))
@@ -296,6 +455,7 @@ async fn load_vitals(state: &AppState, auth: &AuthUser) -> Result<StoreVitalsRes
                 })
                 .collect();
             Some(StoreAppVitals {
+                status: row.read.status(now),
                 project_id: row.project_id,
                 project_name: row.project_name,
                 store,
@@ -311,10 +471,37 @@ async fn load_vitals(state: &AppState, auth: &AuthUser) -> Result<StoreVitalsRes
             })
         })
         .collect();
+    let firebase = crate::firebase::reads(&state.db, (!privileged).then_some(&auth.0.user_id), now)
+        .await
+        .map_err(map_store_error("Failed to load store vitals"))?
+        .into_iter()
+        .filter(|read| auth.0.allows_project(&read.project_id))
+        .collect();
     Ok(StoreVitalsResponse {
         apps,
+        firebase,
         refresh: None,
     })
+}
+
+/// The app a store connection names. New pipelines publish from their
+/// workflow file and have no saved settings; any of them reads the store with
+/// the app's account, and one with settings for the same app goes first.
+macro_rules! connected_apps {
+    ($store:literal) => {
+        concat!(
+            "SELECT a.project_id, p.id, -1, TRIM(a.app_identifier) \
+             FROM project_store_connections a JOIN pipelines p ON p.id = ( \
+               SELECT p2.id FROM pipelines p2 WHERE p2.project_id = a.project_id \
+               ORDER BY EXISTS (SELECT 1 FROM pipeline_publish_targets t2 \
+                 WHERE t2.pipeline_id = p2.id AND t2.store = '",
+            $store,
+            "'), p2.created_at, p2.id LIMIT 1) \
+             WHERE TRIM(COALESCE(a.app_identifier, '')) <> '' AND a.store = '",
+            $store,
+            "'"
+        )
+    };
 }
 
 /// Google Play apps named by a pipeline's saved settings: the expected
@@ -322,7 +509,8 @@ async fn load_vitals(state: &AppState, auth: &AuthUser) -> Result<StoreVitalsRes
 /// the app's own Google Play connection when the pipeline uses that.
 macro_rules! configured_play_apps {
     () => {
-        "SELECT p.project_id, t.pipeline_id, t.updated_at, \
+        concat!(
+            "SELECT p.project_id, t.pipeline_id, t.updated_at, \
            COALESCE(NULLIF(TRIM(json_extract(t.config, '$.package_name')), ''), \
              c.package_name, NULLIF(TRIM(a.app_identifier), '')) AS package_name \
          FROM pipeline_publish_targets t JOIN pipelines p ON p.id = t.pipeline_id \
@@ -330,7 +518,10 @@ macro_rules! configured_play_apps {
          LEFT JOIN project_store_connections a ON a.project_id = p.project_id \
            AND a.store = 'google_play' \
            AND TRIM(COALESCE(json_extract(t.config, '$.service_account_secret'), '')) = '' \
-         WHERE t.store = 'google_play'"
+         WHERE t.store = 'google_play' \
+         UNION ALL ",
+            connected_apps!("google_play")
+        )
     };
 }
 
@@ -340,7 +531,8 @@ macro_rules! configured_play_apps {
 /// connection.
 macro_rules! configured_app_store_apps {
     () => {
-        "SELECT p.project_id, t.pipeline_id, t.updated_at, \
+        concat!(
+            "SELECT p.project_id, t.pipeline_id, t.updated_at, \
            (SELECT TRIM(j.value) FROM json_each(s.bundle_ids_json) j \
             WHERE TRIM(j.value) <> '' ORDER BY length(TRIM(j.value)), TRIM(j.value) LIMIT 1) \
              AS bundle_id \
@@ -350,7 +542,10 @@ macro_rules! configured_app_store_apps {
              OR s.shared_api_key_id IS NOT NULL \
              OR EXISTS (SELECT 1 FROM project_store_connections a \
                WHERE a.project_id = p.project_id AND a.store = 'app_store')) \
-           AND json_valid(s.bundle_ids_json)"
+           AND json_valid(s.bundle_ids_json) \
+         UNION ALL ",
+            connected_apps!("app_store")
+        )
     };
 }
 
@@ -472,7 +667,7 @@ async fn claim_apps(
 ) -> sqlx::Result<Vec<DueRow>> {
     let reading = serde_json::json!(reading.collect::<Vec<_>>()).to_string();
     sqlx::query_as::<_, DueRow>(
-        "UPDATE store_app_vitals SET next_refresh_at = ?1 WHERE rowid IN ( \
+        "UPDATE store_app_vitals SET next_refresh_at = ?1, reading_since = ?2 WHERE rowid IN ( \
            SELECT rowid FROM store_app_vitals WHERE next_refresh_at <= ?2 \
              AND rowid NOT IN (SELECT value FROM json_each(?4)) \
            ORDER BY next_refresh_at LIMIT ?3) \
@@ -490,7 +685,12 @@ async fn claim_apps(
 /// Read every due row, a few at a time. A row is claimed when its read
 /// starts, so a stop in the middle leaves the rest due. This task alone
 /// writes, one row after the other.
-async fn refresh_due<F>(pool: &SqlitePool, read: impl Fn(DueRow) -> F) -> sqlx::Result<()>
+/// `changed` hears of each project whose read began (`true`) or ended.
+async fn refresh_due<F>(
+    pool: &SqlitePool,
+    read: impl Fn(DueRow) -> F,
+    changed: impl Fn(&str, bool),
+) -> sqlx::Result<()>
 where
     F: Future<Output = anyhow::Result<StoreRead>> + Send + 'static,
 {
@@ -504,6 +704,7 @@ where
             match claim_apps(pool, started, free, busy).await {
                 Ok(rows) => {
                     for row in rows {
+                        changed(&row.project_id, true);
                         let read = tokio::time::timeout(APP_READ_LIMIT, read(row.clone()));
                         reading.insert(reads.spawn(read).id(), (row, started));
                     }
@@ -533,6 +734,7 @@ where
             error!(%error, app = %row.app_identifier, "store vitals: failed to record a store read");
             continue;
         }
+        changed(&row.project_id, false);
         // No refresh may be waiting; then nobody hears it.
         let _ = READ_DONE.send(FinishedRead {
             app: AppKey {
@@ -567,6 +769,7 @@ async fn record_read(
     started: i64,
     read: anyhow::Result<StoreRead>,
 ) -> sqlx::Result<()> {
+    let mut problem = None;
     let (vitals_json, issues_json, asc_app_id, error, next_refresh_at) = match read {
         Ok(read) => (
             Some(
@@ -580,6 +783,11 @@ async fn record_read(
         ),
         Err(error) => {
             warn!(%error, project_id = %row.project_id, app = %row.app_identifier, "store vitals read failed");
+            let explained = match error.downcast_ref::<Explained>() {
+                Some(explained) => explained.problem.clone(),
+                None => crate::store_problem::explain(store_name(&row.store), None, &error),
+            };
+            problem = serde_json::to_string(&explained).ok();
             (
                 None,
                 None,
@@ -594,7 +802,8 @@ async fn record_read(
     sqlx::query(
         "UPDATE store_app_vitals SET \
            vitals_json = COALESCE(?1, vitals_json), issues_json = COALESCE(?2, issues_json), \
-           asc_app_id = COALESCE(?3, asc_app_id), error = ?4, \
+           asc_app_id = COALESCE(?3, asc_app_id), error = ?4, problem = ?11, \
+           reading_since = NULL, checked_at = ?12, \
            refreshed_at = CASE WHEN ?4 IS NULL THEN ?5 ELSE refreshed_at END, \
            next_refresh_at = CASE WHEN next_refresh_at = ?6 THEN ?7 ELSE next_refresh_at END \
          WHERE project_id = ?8 AND store = ?9 AND app_identifier = ?10 \
@@ -610,6 +819,8 @@ async fn record_read(
     .bind(&row.project_id)
     .bind(&row.store)
     .bind(&row.app_identifier)
+    .bind(problem)
+    .bind(now_unix())
     .execute(pool)
     .await?;
     Ok(())
@@ -881,7 +1092,7 @@ async fn read_app_store(
         if error.is_rate_limited() {
             note_rate_limit(&creds.key_id, None);
         }
-        anyhow::anyhow!(error.0)
+        anyhow::Error::new(error)
     };
     let pace = pace(&creds.key_id, APP_STORE_CALLS);
     let asc = AppStoreConnect::new(http, &creds);
@@ -996,6 +1207,16 @@ fn parse_xcode_metrics(document: &Value) -> Vec<StoreVital> {
     .collect()
 }
 
+/// Who a row is read as, to say who was refused.
+async fn account_of(state: &AppState, row: &DueRow) -> Option<String> {
+    if row.store == "google_play" {
+        crate::release_store::play_account(state, &row.project_id, &row.pipeline_id).await
+    } else {
+        let key = crate::app_store_publish::load_credentials(state, &row.pipeline_id).await;
+        key.ok().map(|key| key.key_id)
+    }
+}
+
 pub fn start_store_vitals_monitor(state: Arc<AppState>) {
     tokio::spawn(async move {
         let http = match reqwest::Client::builder()
@@ -1011,16 +1232,36 @@ pub fn start_store_vitals_monitor(state: Arc<AppState>) {
         let read = |row: DueRow| {
             let (state, http) = (Arc::clone(&state), http.clone());
             async move {
-                match row.store.as_str() {
+                let read = match row.store.as_str() {
                     "google_play" => read_play(&state, &http, &row).await,
                     _ => read_app_store(&state, &http, &row).await,
+                };
+                match read {
+                    Ok(read) => Ok(read),
+                    Err(error) => {
+                        let account = account_of(&state, &row).await;
+                        let problem =
+                            crate::store_problem::explain(store_name(&row.store), account, &error);
+                        Err(Explained { problem, error }.into())
+                    }
                 }
             }
         };
+        // Reads that a stop cut off are started again.
+        if let Err(error) = sqlx::query(
+            "UPDATE store_app_vitals SET reading_since = NULL, next_refresh_at = 0 \
+             WHERE reading_since IS NOT NULL",
+        )
+        .execute(&state.db)
+        .await
+        {
+            error!(%error, "store vitals: failed to resume reads");
+        }
+        let changed = |project_id: &str, reading| state.events.store_changed(project_id, reading);
         loop {
             if let Err(error) = discover_apps(&state.db).await {
                 error!(%error, "store vitals: failed to discover apps");
-            } else if let Err(error) = refresh_due(&state.db, read).await {
+            } else if let Err(error) = refresh_due(&state.db, read, changed).await {
                 error!(%error, "store vitals: failed to claim due apps");
             }
             tokio::select! {
@@ -1171,13 +1412,20 @@ mod tests {
                 .await
                 .contains(&("com.shop.auto".to_string(), "pl10".to_string()))
         );
-        sqlx::raw_sql(
-            "DELETE FROM project_store_connections; \
-             DELETE FROM pipeline_publish_targets WHERE id = 't10'",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
+        // One set up only in its workflow file has no saved settings, and the
+        // connection alone is enough.
+        for (statement, tracked) in [
+            (
+                "DELETE FROM pipeline_publish_targets WHERE id = 't10'",
+                true,
+            ),
+            ("DELETE FROM project_store_connections", false),
+        ] {
+            sqlx::query(statement).execute(&pool).await.unwrap();
+            discover_apps(&pool).await.unwrap();
+            let apps = play_apps(&pool).await;
+            assert_eq!(apps.iter().any(|(app, _)| app == "com.shop.auto"), tracked);
+        }
 
         // Moving the app to another pipeline follows it; dropping the
         // settings drops an app that was never released.
@@ -1323,7 +1571,11 @@ mod tests {
 
         // Someone asks for a refresh while the read is running.
         assert_eq!(
-            mark_due(&pool, &EVERY_APP, 110).await.unwrap().apps.len(),
+            mark_due(&pool, &EVERY_APP, 110, MANUAL_REFRESH_LIMIT)
+                .await
+                .unwrap()
+                .apps
+                .len(),
             2
         );
         let play = claimed
@@ -1347,7 +1599,9 @@ mod tests {
             .into_iter()
             .find(|row| row.store == "google_play")
             .unwrap();
-        mark_due(&pool, &EVERY_APP, 150).await.unwrap();
+        mark_due(&pool, &EVERY_APP, 150, MANUAL_REFRESH_LIMIT)
+            .await
+            .unwrap();
         let fast = claim_due(&pool, 150)
             .await
             .unwrap()
@@ -1376,7 +1630,9 @@ mod tests {
         let row = |rows: Vec<DueRow>| rows.into_iter().find(|r| r.store == "google_play").unwrap();
         let first = row(claim_due(&pool, 100).await.unwrap());
         record_read(&pool, &first, 100, read(0.002)).await.unwrap();
-        mark_due(&pool, &EVERY_APP, 200).await.unwrap();
+        mark_due(&pool, &EVERY_APP, 200, MANUAL_REFRESH_LIMIT)
+            .await
+            .unwrap();
         let second = row(claim_due(&pool, 200).await.unwrap());
 
         record_read(
@@ -1404,7 +1660,9 @@ mod tests {
             record_read(&pool, &row, 100, read(0.002)).await.unwrap();
         }
 
-        let recent = mark_due(&pool, &EVERY_APP, 110).await.unwrap();
+        let recent = mark_due(&pool, &EVERY_APP, 110, MANUAL_REFRESH_LIMIT)
+            .await
+            .unwrap();
         assert!(recent.apps.is_empty());
         assert_eq!(
             recent.progress,
@@ -1419,11 +1677,17 @@ mod tests {
             member_user_id: Some("u1"),
             project_id: None,
         };
-        let theirs = mark_due(&pool, &not_a_member, 200).await.unwrap();
+        let theirs = mark_due(&pool, &not_a_member, 200, MANUAL_REFRESH_LIMIT)
+            .await
+            .unwrap();
         assert!(theirs.apps.is_empty());
         assert_eq!(theirs.progress, StoreVitalsRefresh::default());
         assert_eq!(
-            mark_due(&pool, &EVERY_APP, 200).await.unwrap().apps.len(),
+            mark_due(&pool, &EVERY_APP, 200, MANUAL_REFRESH_LIMIT)
+                .await
+                .unwrap()
+                .apps
+                .len(),
             2
         );
     }
@@ -1471,12 +1735,16 @@ mod tests {
             project_id: Some(project_id),
         };
 
-        let shop = mark_due(&pool, &only("p1"), 100).await.unwrap();
+        let shop = mark_due(&pool, &only("p1"), 100, MANUAL_REFRESH_LIMIT)
+            .await
+            .unwrap();
         assert_eq!(shop.apps.len(), 2);
         assert!(shop.apps.iter().all(|app| app.project_id == "p1"));
         assert_eq!((shop.progress.total, shop.progress.waiting), (2, 2));
 
-        let many = mark_due(&pool, &only("p2"), 100).await.unwrap();
+        let many = mark_due(&pool, &only("p2"), 100, MANUAL_REFRESH_LIMIT)
+            .await
+            .unwrap();
         assert_eq!(many.apps.len(), 20);
         assert_eq!((many.progress.total, many.progress.waiting), (25, 25));
 
@@ -1498,7 +1766,9 @@ mod tests {
             .await
             .unwrap();
         }
-        let again = mark_due(&pool, &only("p2"), 200).await.unwrap();
+        let again = mark_due(&pool, &only("p2"), 200, MANUAL_REFRESH_LIMIT)
+            .await
+            .unwrap();
         assert_eq!(again.apps.len(), 20);
         assert_eq!(again.apps.difference(&many.apps).count(), 5);
     }
@@ -1858,7 +2128,7 @@ mod refresh_tests {
                 Ok(numbers())
             }
         };
-        tokio::time::timeout(Duration::from_secs(30), refresh_due(&pool, read))
+        tokio::time::timeout(Duration::from_secs(30), refresh_due(&pool, read, |_, _| ()))
             .await
             .expect("the app that hangs held back the others")
             .unwrap();
@@ -1883,7 +2153,7 @@ mod refresh_tests {
             }
         };
         tokio::select! {
-            _ = refresh_due(&pool, read) => unreachable!("no app answers"),
+            _ = refresh_due(&pool, read, |_, _| ()) => unreachable!("no app answers"),
             () = async {
                 while started.load(Ordering::SeqCst) < APPS_AT_ONCE {
                     tokio::task::yield_now().await;
@@ -1921,7 +2191,7 @@ mod refresh_tests {
                 Ok(numbers())
             }
         };
-        refresh_due(&pool, read).await.unwrap();
+        refresh_due(&pool, read, |_, _| ()).await.unwrap();
         assert_eq!(reads.load(Ordering::SeqCst), 2);
         assert_eq!(outcome(&pool).await, (1, Vec::new()));
     }

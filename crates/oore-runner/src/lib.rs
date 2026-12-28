@@ -6350,7 +6350,7 @@ struct PublishInputs<'a> {
     /// upload the pipeline turns on.
     only: Option<&'a [String]>,
     authority: &'a Arc<BuildAuthorityState>,
-    /// The v2 file's uploads, which replace the Publish settings' targets.
+    /// The v2 file's uploads, which replace the saved upload settings' targets.
     file_publish: &'a PlanPublish,
     /// The platforms the build ran. An upload for a platform it did not
     /// build is skipped, not failed. `None` (a step retry) skips nothing.

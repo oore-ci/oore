@@ -69,6 +69,7 @@ pub(crate) fn parse_scope(raw: &str) -> SecretScope {
 
 fn row_to_summary(row: &sqlx::sqlite::SqliteRow) -> SecretSummary {
     SecretSummary {
+        id: row.get("id"),
         name: row.get("name"),
         scope: parse_scope(row.get::<String, _>("scope").as_str()),
         project_id: row.get("project_id"),
@@ -100,7 +101,7 @@ async fn find_summary(
     name: &str,
 ) -> Result<Option<SecretSummary>, ApiFailure> {
     let row = sqlx::query(
-        "SELECT name, scope, project_id, pipeline_id, created_at, updated_at \
+        "SELECT id, name, scope, project_id, pipeline_id, created_at, updated_at \
          FROM secrets WHERE scope = ?1 AND project_id IS ?2 AND pipeline_id IS ?3 AND name = ?4",
     )
     .bind(target.scope.as_str())
@@ -118,7 +119,7 @@ async fn list_for_target(
     target: &SecretTarget,
 ) -> ApiResult<ListSecretsResponse> {
     let rows = sqlx::query(
-        "SELECT name, scope, project_id, pipeline_id, created_at, updated_at \
+        "SELECT id, name, scope, project_id, pipeline_id, created_at, updated_at \
          FROM secrets WHERE scope = ?1 AND project_id IS ?2 AND pipeline_id IS ?3 \
          ORDER BY name ASC",
     )
@@ -257,6 +258,8 @@ async fn rotate_for_target(
 
     audit(&state.db, auth, "secret_rotated", &target, &name).await;
     info!(name = %name, scope = target.scope.as_str(), actor = %auth.0.email, "rotated secret");
+    // It may be the account a store is read with.
+    crate::credentials::read_again(state, target.project_id.as_deref()).await;
 
     let secret = find_summary(&state.db, &target, &name)
         .await?
@@ -498,7 +501,7 @@ async fn visible_secret_rows(
          WHERE (scope = 'instance' \
             OR (scope = 'project' AND project_id = ?1) \
             OR (scope = 'pipeline' AND pipeline_id IS ?2 AND ?2 IS NOT NULL)) \
-           AND (?3 IS NULL OR name = ?3)",
+           AND (?3 IS NULL OR name = ?3 OR id = ?3)",
     )
     .bind(project_id)
     .bind(pipeline_id)
@@ -558,10 +561,9 @@ pub async fn resolve_secret_value(
 ) -> anyhow::Result<Option<String>> {
     visible_secret_rows(pool, project_id, pipeline_id, Some(name))
         .await?
-        .remove(name)
-        .map(|(scope, encrypted)| {
-            decrypt_visible(name.to_string(), scope, &encrypted, encryption_key)
-                .map(|secret| secret.value)
+        .pop_first()
+        .map(|(name, (scope, encrypted))| {
+            decrypt_visible(name, scope, &encrypted, encryption_key).map(|secret| secret.value)
         })
         .transpose()
 }
@@ -577,7 +579,7 @@ pub async fn visible_secret_version(
 ) -> anyhow::Result<Option<String>> {
     Ok(sqlx::query_scalar(
         "SELECT id || ':' || updated_at FROM secrets \
-         WHERE name = ?3 \
+         WHERE (name = ?3 OR id = ?3) \
            AND (scope = 'instance' \
             OR (scope = 'project' AND project_id = ?1) \
             OR (scope = 'pipeline' AND pipeline_id IS ?2 AND ?2 IS NOT NULL)) \
@@ -591,6 +593,57 @@ pub async fn visible_secret_version(
     .await?)
 }
 
+/// The id of the secret a name means in an app, when there is one. An id
+/// means itself while the app can see that secret.
+pub(crate) async fn visible_secret_id(
+    pool: &SqlitePool,
+    project_id: &str,
+    reference: &str,
+) -> sqlx::Result<Option<String>> {
+    sqlx::query_scalar(
+        "SELECT id FROM secrets WHERE (name = ?2 OR id = ?2) \
+           AND (scope = 'instance' OR (scope = 'project' AND project_id = ?1)) \
+         ORDER BY CASE scope WHEN 'project' THEN 0 ELSE 1 END LIMIT 1",
+    )
+    .bind(project_id)
+    .bind(reference)
+    .fetch_optional(pool)
+    .await
+}
+
+/// The name people know a secret by, for a reference that may be its id.
+pub(crate) async fn secret_name(pool: &SqlitePool, reference: &str) -> sqlx::Result<String> {
+    Ok(sqlx::query_scalar("SELECT name FROM secrets WHERE id = ?1")
+        .bind(reference)
+        .fetch_optional(pool)
+        .await?
+        .unwrap_or_else(|| reference.to_string()))
+}
+
+/// What a runner calls the app's Google Play account when the account's own
+/// name means another secret in the build.
+const APP_PLAY_ACCOUNT: &str = "OORE_GOOGLE_PLAY_ACCOUNT";
+
+/// The name a runner finds `reference` under among the build's secrets.
+pub(crate) async fn runner_secret_name(
+    pool: &SqlitePool,
+    project_id: &str,
+    pipeline_id: &str,
+    reference: &str,
+) -> anyhow::Result<String> {
+    let name = secret_name(pool, reference).await?;
+    if name == reference {
+        return Ok(name);
+    }
+    let named = visible_secret_version(pool, project_id, Some(pipeline_id), &name).await?;
+    let exact = visible_secret_version(pool, project_id, Some(pipeline_id), reference).await?;
+    Ok(if named == exact {
+        name
+    } else {
+        APP_PLAY_ACCOUNT.to_string()
+    })
+}
+
 /// Whether a secret named `name` is visible to a pipeline, without
 /// decrypting anything.
 pub async fn secret_name_visible(
@@ -602,6 +655,33 @@ pub async fn secret_name_visible(
     Ok(visible_secret_version(pool, project_id, pipeline_id, name)
         .await?
         .is_some())
+}
+
+/// Every secret a build sees, and the app's Google Play account under a name
+/// of its own when another secret has taken its name.
+async fn job_secrets(
+    state: &AppState,
+    project_id: &str,
+    pipeline_id: &str,
+) -> anyhow::Result<Vec<RunnerJobSecret>> {
+    let (pool, key) = (&state.db, &state.encryption_key);
+    let mut secrets = resolve_secrets(pool, key, project_id, Some(pipeline_id)).await?;
+    let connection =
+        crate::store_connections::pipeline_google_play_connection(pool, pipeline_id).await?;
+    if let Some(connection) = connection {
+        let reference = &connection.service_account_secret;
+        if runner_secret_name(pool, project_id, pipeline_id, reference).await? == APP_PLAY_ACCOUNT
+            && let Some(value) =
+                resolve_secret_value(pool, key, project_id, Some(pipeline_id), reference).await?
+        {
+            secrets.push(RunnerJobSecret {
+                name: APP_PLAY_ACCOUNT.to_string(),
+                value,
+                scope: SecretScope::Project,
+            });
+        }
+    }
+    Ok(secrets)
 }
 
 /// `GET /v1/runners/{runner_id}/jobs/{job_id}/secrets` — deliver resolved
@@ -622,20 +702,15 @@ pub async fn get_job_secrets(
         .map_err(|e| store_error("Failed to load build secrets", e))?
         .ok_or_else(|| not_found("not_found", "Pipeline not found"))?;
 
-    let secrets = resolve_secrets(
-        &state.db,
-        &state.encryption_key,
-        &project_id,
-        Some(&pipeline_id),
-    )
-    .await
-    .map_err(|e| {
-        error!(error = %e, job_id = %job_id, "failed to resolve job secrets");
-        internal_err(
-            "decryption_error",
-            format!("Failed to load build secrets: {e:#}"),
-        )
-    })?;
+    let secrets = job_secrets(&state, &project_id, &pipeline_id)
+        .await
+        .map_err(|e| {
+            error!(error = %e, job_id = %job_id, "failed to resolve job secrets");
+            internal_err(
+                "decryption_error",
+                format!("Failed to load build secrets: {e:#}"),
+            )
+        })?;
     Ok(Json(RunnerJobSecretsResponse { secrets }))
 }
 
@@ -731,6 +806,41 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(project_only.as_deref(), Some("project"));
+    }
+
+    #[tokio::test]
+    async fn an_app_uses_the_account_it_picked_not_one_of_the_same_name() {
+        let pool = pool().await;
+        let key = vec![7u8; 32];
+        insert(&pool, &key, "instance", None, None, "PLAY", "shared").await;
+        insert(&pool, &key, "project", Some("p1"), None, "PLAY", "own").await;
+        let shared: String = sqlx::query_scalar("SELECT id FROM secrets WHERE scope = 'instance'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let value = |reference: String| {
+            let (pool, key) = (pool.clone(), key.clone());
+            async move {
+                resolve_secret_value(&pool, &key, "p1", Some("pl1"), &reference)
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(value("PLAY".into()).await.as_deref(), Some("own"));
+        assert_eq!(value(shared.clone()).await.as_deref(), Some("shared"));
+
+        // The app's own key takes the name in a build, so the account the app
+        // picked reaches the runner under a name of its own.
+        let runner = |project: &'static str, pipeline: &'static str| {
+            let (pool, shared) = (pool.clone(), shared.clone());
+            async move {
+                runner_secret_name(&pool, project, pipeline, &shared)
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(runner("p1", "pl1").await, APP_PLAY_ACCOUNT);
+        assert_eq!(runner("p2", "pl3").await, "PLAY");
     }
 
     #[tokio::test]

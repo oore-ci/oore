@@ -86,6 +86,7 @@ pub mod step_retry;
 pub mod storage;
 pub mod store;
 pub mod store_connections;
+pub(crate) mod store_problem;
 pub mod store_readiness;
 pub mod store_sync;
 pub mod store_vitals;
@@ -2227,6 +2228,10 @@ pub async fn build_router_with_recovery(
         .route(
             "/v1/projects/{project_id}/stores/app-store/test",
             post(store_connections::test_project_app_store_connection),
+        )
+        .route(
+            "/v1/projects/{project_id}/firebase/apps",
+            get(firebase::list_project_firebase_apps),
         )
         .route(
             "/v1/projects/{project_id}/firebase",

@@ -1397,7 +1397,7 @@ pub(crate) async fn resolve_workflow_binding(
                     "{scope} signs {platform} with '{name}', which is not in the project's signing identities; add it under Signing files on the app's Credentials tab, or fix signing.{platform}"
                 ),
                 _ => format!(
-                    "{scope}'s {platform} signing identity was deleted; pick another in the pipeline's workflow settings"
+                    "{scope}'s {platform} signing files were deleted; add them again on the app's Credentials tab, and name them under `signing` in `.oore.yaml`"
                 ),
             });
         };

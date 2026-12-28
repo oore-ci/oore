@@ -84,7 +84,7 @@ pub struct PipelinePlan {
     pub runs_on: Vec<String>,
     pub isolation: BuildIsolation,
     /// Store uploads a v2 file asks for. Empty for v1 files and form settings,
-    /// where the pipeline's Publish settings decide.
+    /// where the pipeline's saved upload settings decide.
     #[serde(skip_serializing_if = "PlanPublish::is_empty")]
     pub publish: PlanPublish,
     /// Signing identities the file names, from the project's credential
@@ -155,7 +155,7 @@ pub struct PlannedPublish<T> {
 
 /// Where a v2 workflow publishes, after workflow overrides and the run's
 /// platform selection. A store that is set here replaces the pipeline's
-/// Publish settings for that store; credentials still come from them.
+/// saved upload settings for that store; credentials still come from them.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct PlanPublish {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -317,7 +317,7 @@ impl PlanPublish {
         lines
     }
 
-    /// Settings the Publish settings would reject, which the upload adjusts
+    /// Settings the saved upload settings would reject, which the upload adjusts
     /// instead of failing the build, as `oore pipeline validate` notes.
     fn adjustment_notes(&self) -> Vec<String> {
         let Some(play) = self.play.as_ref().filter(|play| play.error.is_none()) else {
@@ -341,7 +341,7 @@ impl PlanPublish {
 }
 
 /// The store uploads a build runs once a v2 file's `publish` is applied to
-/// the pipeline's Publish settings.
+/// the pipeline's saved upload settings.
 #[derive(Debug, Clone)]
 pub struct EffectivePublish {
     pub changelog: Option<String>,
@@ -356,7 +356,7 @@ pub struct EffectivePublish {
 }
 
 impl PlanPublish {
-    /// Apply the file's uploads to the pipeline's Publish settings, as the
+    /// Apply the file's uploads to the pipeline's saved upload settings, as the
     /// runner fetched them. A store the file names replaces where the
     /// settings upload to and turns the upload on; `rollout` and `draft` the
     /// file leaves out keep the settings' values. The settings still supply
@@ -397,7 +397,7 @@ impl PlanPublish {
                 google_play: Ok(None),
                 app_store: Ok(None),
                 notes: vec![
-                    "Publishing is off for this workflow in the pipeline's workflow settings"
+                    "Publishing is off for this workflow in the settings saved for it before `.oore.yaml` held them"
                         .to_string(),
                 ],
             };
@@ -2252,7 +2252,7 @@ impl ConfigV2 {
         });
         if declares_publish {
             notices.push(
-                "`publish` replaces the pipeline's Publish settings for the stores it names: the file sets the Google Play track, rollout, draft and service account, and the App Store Connect destination and groups; a Google Play upload needs `service_account` unless the pipeline has saved Google Play settings, and an App Store Connect upload needs the app's App Store Connect connection and iOS signing with App Store profiles, or the publish step fails"
+                "`publish` replaces the pipeline's saved upload settings for the stores it names: the file sets the Google Play track, rollout, draft and service account, and the App Store Connect destination and groups; a Google Play upload needs `service_account` unless the app is connected to Google Play in its Stores tab, and an App Store Connect upload needs the app's App Store Connect connection and iOS signing with App Store profiles, or the publish step fails"
                     .to_string(),
             );
             notices.extend(self.publish_notices());
@@ -4439,7 +4439,7 @@ mod tests {
         let notices = config.notices();
         assert_eq!(notices.len(), 3, "{notices:?}");
         assert!(notices[0].starts_with("`on` replaces the pipeline's trigger settings"));
-        assert!(notices[1].starts_with("`publish` replaces the pipeline's Publish settings"));
+        assert!(notices[1].starts_with("`publish` replaces the pipeline's saved upload settings"));
         assert!(
             notices[2].starts_with("targets.android.publish.play uploads an App Bundle"),
             "{notices:?}"
@@ -4584,7 +4584,7 @@ mod tests {
             .publish;
         assert!(android_only.play.is_some());
         assert!(android_only.testflight.is_none());
-        // Platforms without publish keep the pipeline's Publish settings.
+        // Platforms without publish keep the pipeline's saved upload settings.
         assert!(publish_of(BASE, None).is_empty());
     }
 

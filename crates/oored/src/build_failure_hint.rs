@@ -47,7 +47,7 @@ const PATTERNS: &[Pattern] = &[
         category: "signing",
         cause: "Xcode found no certificate to sign with.",
         fix: Some(
-            "Check the pipeline's iOS signing: the certificate must match the profile's team and type.",
+            "Check the signing files on the app's Credentials tab: the certificate must match the profile's team and type.",
         ),
     },
     Pattern {
@@ -55,20 +55,22 @@ const PATTERNS: &[Pattern] = &[
         category: "signing",
         cause: "The provisioning profile does not fit this app or certificate.",
         fix: Some(
-            "Check the bundle ID, team and expiry of the profile in the pipeline's iOS signing.",
+            "Check the bundle ID, team and expiry of the profile on the app's Credentials tab.",
         ),
     },
     Pattern {
         needle: "code signing is required",
         category: "signing",
         cause: "Xcode needs signing for this build and none was set up.",
-        fix: Some("Add iOS signing to the pipeline, or build with --no-codesign."),
+        fix: Some(
+            "Add iOS signing files on the app's Credentials tab and name them under `signing` in `.oore.yaml`, or build with --no-codesign.",
+        ),
     },
     Pattern {
         needle: "keystore was tampered with",
         category: "signing",
         cause: "The Android keystore password is wrong.",
-        fix: Some("Re-enter the keystore and key passwords in the pipeline's Android signing."),
+        fix: Some("Add the keystore again with the right passwords on the app's Credentials tab."),
     },
     Pattern {
         needle: "cocoapods could not find compatible versions",

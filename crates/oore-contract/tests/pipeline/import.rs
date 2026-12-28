@@ -80,7 +80,7 @@ impl Case {
         }
     }
 
-    /// Export the import's settings with this case's Publish settings.
+    /// Export the import's settings with this case's saved upload settings.
     fn reexport(&self, import: &FormImport) -> String {
         let execution = import
             .execution
