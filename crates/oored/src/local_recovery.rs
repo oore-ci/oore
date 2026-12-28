@@ -553,7 +553,7 @@ async fn try_mint_capability(
     let runtime_mode = load_runtime_mode(pool)
         .await
         .map_err(|_| ("store_error", "Failed to load runtime mode"))?;
-    if runtime_mode != RuntimeMode::Remote {
+    if runtime_mode != RuntimeMode::Remote && !crate::util::in_container() {
         return Err((
             "mode_restricted",
             "Recovery capabilities are only available in External Access mode",

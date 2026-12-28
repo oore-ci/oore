@@ -12,14 +12,14 @@ verify() {
     -o "$tmp/$file" && cmp "$dist/$file" "$tmp/$file"
 }
 
-for file in install uninstall; do
+for file in install uninstall google-key compose.yaml; do
   test -s "$dist/$file"
 done
 
 for delay in 0 5 10 20 30 45; do
   sleep "$delay"
-  if verify install && verify uninstall; then
-    echo 'Production installer and uninstaller match the staged files.'
+  if verify install && verify uninstall && verify google-key && verify compose.yaml; then
+    echo 'Production scripts match the staged files.'
     exit 0
   fi
 done

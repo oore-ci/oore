@@ -8,14 +8,15 @@ use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode};
 use oore_contract::{
     BuildDetailResponse, BuildStatus, ClaimJobRequest, ClaimJobResponse, ClaimedJob,
-    JobStatusResponse, ListRunnersResponse, MAX_RUNNER_CONCURRENT_BUILDS, RUNNER_PROTOCOL_VERSION,
+    CreateRunnerInviteResponse, JobStatusResponse, JoinRunnerRequest, ListRunnersResponse,
+    MAX_RUNNER_CONCURRENT_BUILDS, RUNNER_JOIN_CODE_PREFIX, RUNNER_PROTOCOL_VERSION,
     RegisterRunnerRequest, RegisterRunnerResponse, ReportBuildIdentityRequest, Runner,
     RunnerDiskPressure, RunnerHeartbeatRequest, RunnerHeartbeatResponse, RunnerMetrics,
     RunnerStatus, RunnerToolchainCheck, UpdateJobStatusRequest, UpdateRunnerRequest,
     UpdateRunnerResponse, effective_runner_labels, normalize_runner_labels, runner_disk_pressure,
 };
 use serde::Deserialize;
-use sqlx::{QueryBuilder, Row, Sqlite};
+use sqlx::{QueryBuilder, Row, Sqlite, SqliteConnection, SqlitePool};
 use tokio::sync::{Mutex, Notify};
 use tokio::time::Instant;
 use tracing::{info, warn};
@@ -221,80 +222,230 @@ pub async fn register_runner(
     Json(req): Json<RegisterRunnerRequest>,
 ) -> ApiResult<RegisterRunnerResponse> {
     check_permission(&state.enforcer, &auth.0.role, "runners", "write").await?;
+    let new = NewRunner::check(req)?;
+    let mut connection = state
+        .db
+        .acquire()
+        .await
+        .map_err(map_store_error("Failed to register runner"))?;
+    let answer = insert_runner(&mut connection, new, &auth.0.user_id).await?;
+    drop(connection);
+    audit_registered(&state.db, &answer.runner, &auth.0.user_id, None).await;
+    Ok(Json(answer))
+}
 
-    let name = req.name.trim();
-    if name.is_empty() || name.len() > 255 {
-        return Err(bad_request(
-            "invalid_name",
-            "Runner name must be between 1 and 255 characters",
-        ));
+/// A runner that asks to be let in, with its name and labels checked.
+struct NewRunner {
+    name: String,
+    capabilities: serde_json::Value,
+    custom_labels: Vec<String>,
+}
+
+impl NewRunner {
+    fn check(req: RegisterRunnerRequest) -> Result<Self, ApiFailure> {
+        let name = req.name.trim();
+        if name.is_empty() || name.len() > 255 {
+            return Err(bad_request(
+                "invalid_name",
+                "Runner name must be between 1 and 255 characters",
+            ));
+        }
+        Ok(Self {
+            name: name.to_string(),
+            custom_labels: normalize_runner_labels(&req.labels)
+                .map_err(|error| bad_request("invalid_labels", error))?,
+            capabilities: req.capabilities,
+        })
     }
+}
 
-    let custom_labels = normalize_runner_labels(&req.labels)
-        .map_err(|error| bad_request("invalid_labels", error))?;
-    let labels = effective_runner_labels(&req.capabilities, &custom_labels);
+async fn insert_runner(
+    connection: &mut SqliteConnection,
+    new: NewRunner,
+    registered_by: &str,
+) -> Result<RegisterRunnerResponse, ApiFailure> {
+    let NewRunner {
+        name,
+        capabilities,
+        custom_labels,
+    } = new;
+    let labels = effective_runner_labels(&capabilities, &custom_labels);
 
     let token = generate_token();
     let token_hash = hash_token(&token);
     let runner_id = Uuid::new_v4().to_string();
     let now = now_unix();
-    let caps_str = serde_json::to_string(&req.capabilities).unwrap_or_else(|_| "{}".to_string());
-
-    let pool = &state.db;
+    let caps_str = serde_json::to_string(&capabilities).unwrap_or_else(|_| "{}".to_string());
 
     sqlx::query(
         "INSERT INTO runners (id, name, token_hash, status, capabilities, custom_labels, labels, registered_by, created_at, updated_at) \
          VALUES (?1, ?2, ?3, 'offline', ?4, ?5, ?6, ?7, ?8, ?8)",
     )
     .bind(&runner_id)
-    .bind(name)
+    .bind(&name)
     .bind(&token_hash)
     .bind(&caps_str)
     .bind(serde_json::to_string(&custom_labels).unwrap_or_else(|_| "[]".to_string()))
     .bind(serde_json::to_string(&labels).unwrap_or_else(|_| "[]".to_string()))
-    .bind(&auth.0.user_id)
+    .bind(registered_by)
     .bind(now)
-    .execute(pool)
+    .execute(connection)
     .await
     .map_err(map_store_error("Failed to register runner"))?;
 
-    let details = serde_json::json!({
-        "runner_id": runner_id,
-        "runner_name": name,
-        "registered_by": auth.0.email,
-    })
-    .to_string();
-    crate::store::audit_event(
-        pool,
-        Some(&auth.0.user_id),
-        "runner_registered",
-        "runner",
-        Some(&runner_id),
-        Some(&details),
-    )
-    .await;
-
-    info!(runner_id = %runner_id, name = %name, registered_by = %auth.0.email, "runner registered");
-
     let runner = Runner {
         id: runner_id,
-        name: name.to_string(),
+        name,
         status: "offline".to_string(),
-        toolchain: runner_toolchain(&req.capabilities),
-        capabilities: req.capabilities,
+        toolchain: runner_toolchain(&capabilities),
+        capabilities,
         labels,
         custom_labels,
         metrics: None,
         disk_pressure: None,
         last_heartbeat_at: None,
-        registered_by: Some(auth.0.user_id),
+        registered_by: Some(registered_by.to_string()),
         cache_purge_requested_at: None,
         max_concurrent_builds: 1,
         created_at: now,
         updated_at: now,
     };
 
-    Ok(Json(RegisterRunnerResponse { runner, token }))
+    Ok(RegisterRunnerResponse { runner, token })
+}
+
+async fn audit_registered(
+    pool: &SqlitePool,
+    runner: &Runner,
+    registered_by: &str,
+    invite_id: Option<&str>,
+) {
+    let details = serde_json::json!({
+        "runner_id": runner.id,
+        "runner_name": runner.name,
+        "invite_id": invite_id,
+    })
+    .to_string();
+    crate::store::audit_event(
+        pool,
+        Some(registered_by),
+        "runner_registered",
+        "runner",
+        Some(&runner.id),
+        Some(&details),
+    )
+    .await;
+    info!(runner_id = %runner.id, name = %runner.name, %registered_by, "runner registered");
+}
+
+/// How long a join code made in the web app works: long enough to install
+/// Oore on the machine first.
+const INVITE_TTL_SECS: i64 = 60 * 60;
+
+/// Stores a new join code for one runner and returns it.
+pub(crate) async fn create_invite(
+    pool: &SqlitePool,
+    created_by: &str,
+    ttl_secs: i64,
+) -> Result<CreateRunnerInviteResponse, sqlx::Error> {
+    // Short enough to read in a command. 96 random bits are plenty for a code
+    // that works once and for an hour.
+    let code = format!("{RUNNER_JOIN_CODE_PREFIX}{}", &generate_token()[..24]);
+    let id = Uuid::new_v4().to_string();
+    let now = now_unix();
+    let expires_at = now + ttl_secs;
+    // Codes nobody used say nothing worth keeping.
+    sqlx::query("DELETE FROM runner_invites WHERE consumed_at IS NULL AND expires_at < ?1")
+        .bind(now)
+        .execute(pool)
+        .await?;
+    sqlx::query(
+        "INSERT INTO runner_invites (id, code_hash, created_by, expires_at, created_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+    )
+    .bind(&id)
+    .bind(hash_token(&code))
+    .bind(created_by)
+    .bind(expires_at)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    crate::store::audit_event(
+        pool,
+        Some(created_by),
+        "runner_invite_created",
+        "runner_invite",
+        Some(&id),
+        None,
+    )
+    .await;
+    Ok(CreateRunnerInviteResponse { code, expires_at })
+}
+
+/// `POST /v1/runners/invites` — a code that registers one runner, once.
+pub async fn create_runner_invite(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+) -> ApiResult<CreateRunnerInviteResponse> {
+    check_permission(&state.enforcer, &auth.0.role, "runners", "write").await?;
+    create_invite(&state.db, &auth.0.user_id, INVITE_TTL_SECS)
+        .await
+        .map(Json)
+        .map_err(map_store_error("Failed to create the join code"))
+}
+
+/// `POST /v1/runners/join` — register a runner with a join code. The code is
+/// the only proof, so nothing else is asked for.
+pub async fn join_runner(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<JoinRunnerRequest>,
+) -> ApiResult<RegisterRunnerResponse> {
+    const FAILED: &str = "Failed to register runner";
+    let new = NewRunner::check(req.runner)?;
+    let mut transaction = state
+        .db
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(map_store_error(FAILED))?;
+    let now = now_unix();
+    // Whoever made the code must still be allowed to add runners.
+    let invite: Option<(String, String, String)> = sqlx::query_as(
+        "UPDATE runner_invites SET consumed_at = ?1 \
+         WHERE code_hash = ?2 AND consumed_at IS NULL AND expires_at >= ?1 \
+         RETURNING id, created_by, COALESCE((SELECT role FROM users \
+            WHERE users.id = created_by AND status = 'active'), '')",
+    )
+    .bind(now)
+    .bind(hash_token(req.code.trim()))
+    .fetch_optional(&mut *transaction)
+    .await
+    .map_err(map_store_error(FAILED))?;
+    let spent = || {
+        unauthorized(
+            "invalid_join_code",
+            "This join code is wrong, has expired or was already used. Make a new one under Settings > Runners",
+        )
+    };
+    let (invite_id, created_by, role) = invite.ok_or_else(spent)?;
+    if check_permission(&state.enforcer, &role, "runners", "write")
+        .await
+        .is_err()
+    {
+        return Err(spent());
+    }
+    let answer = insert_runner(&mut transaction, new, &created_by).await?;
+    sqlx::query("UPDATE runner_invites SET runner_id = ?1 WHERE id = ?2")
+        .bind(&answer.runner.id)
+        .bind(&invite_id)
+        .execute(&mut *transaction)
+        .await
+        .map_err(map_store_error(FAILED))?;
+    transaction
+        .commit()
+        .await
+        .map_err(map_store_error(FAILED))?;
+    audit_registered(&state.db, &answer.runner, &created_by, Some(&invite_id)).await;
+    Ok(Json(answer))
 }
 
 /// `POST /v1/runners/{runner_id}/heartbeat` — runner reports status.
@@ -1187,6 +1338,7 @@ pub async fn update_job_status(
         build,
         events,
         retryable_steps: Vec::new(),
+        destinations: Vec::new(),
         queue: None,
         retention: None,
         release_notes: None,
@@ -1783,6 +1935,57 @@ mod tests {
             .await
             .unwrap()
             .map(|row| row.get("id"))
+    }
+
+    #[tokio::test]
+    async fn a_join_code_adds_one_runner_for_whoever_made_it() {
+        use oore_contract::SetupState;
+        let daemon = crate::store::test_db::TestDaemon::start_with_setup(
+            &[
+                "INSERT INTO users (id, email, oidc_subject, role, created_at, updated_at) \
+               VALUES ('u1', 'owner@example.com', 'sub', 'owner', 0, 0)",
+            ],
+            Some(Some(SetupState::Ready)),
+        )
+        .await;
+        let session = daemon.session("u1").await;
+        let invite = async || {
+            let (status, answer) = daemon
+                .request("POST", Some(&session), "/v1/runners/invites", None)
+                .await;
+            assert_eq!(status, 200, "{answer}");
+            answer["code"].as_str().unwrap().to_string()
+        };
+        let join = async |code: &str| {
+            let body = serde_json::json!({
+                "code": code, "name": "Builder", "capabilities": { "os": "linux" },
+            });
+            daemon
+                .request("POST", None, "/v1/runners/join", Some(body))
+                .await
+        };
+
+        let code = invite().await;
+        assert!(code.starts_with(RUNNER_JOIN_CODE_PREFIX));
+        let (status, joined) = join(&code).await;
+        assert_eq!(status, 200, "{joined}");
+        assert_eq!(joined["runner"]["registered_by"], "u1");
+        assert_eq!(joined["runner"]["labels"], serde_json::json!(["linux"]));
+        assert_eq!(join(&code).await.0, 401, "a code works once");
+
+        let late = create_invite(&daemon.pool, "u1", -1).await.unwrap().code;
+        assert_eq!(join(&late).await.0, 401);
+
+        let demoted = invite().await;
+        sqlx::query("UPDATE users SET role = 'developer' WHERE id = 'u1'")
+            .execute(&daemon.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            join(&demoted).await.0,
+            401,
+            "who made it may no longer add runners"
+        );
     }
 
     #[tokio::test]

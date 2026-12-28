@@ -9,7 +9,7 @@ if [[ -n "$(find "$dist" -type l -print -quit)" ]]; then
   echo 'Website assets must not include symlinks.' >&2
   exit 1
 fi
-for path in install uninstall install.html uninstall.html _worker.js _headers _redirects _routes.json; do
+for path in install uninstall google-key compose.yaml install.html uninstall.html google-key.html _worker.js _headers _redirects _routes.json; do
   if [[ -e "$dist/$path" ]]; then
     echo "Reserved website path: $path" >&2
     exit 1

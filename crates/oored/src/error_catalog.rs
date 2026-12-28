@@ -331,6 +331,16 @@ pub(crate) const CATALOG: &[CodeAdvice] = &[
         "This step cannot be retried on its own. Run the whole build again.",
     ),
     advice(
+        "invalid_join_code",
+        false,
+        "Make a new join code under Settings > Runners. Each one adds one runner, within an hour.",
+    ),
+    advice(
+        "cannot_send",
+        false,
+        "Read the message: the build may have no file for that store, no key, or may already be there.",
+    ),
+    advice(
         "active_builds",
         false,
         "Wait for the running builds to finish, or cancel them first.",

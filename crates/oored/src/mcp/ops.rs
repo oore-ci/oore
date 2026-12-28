@@ -168,6 +168,7 @@ mod tests {
         "run_build",
         "rerun_build",
         "retry_step",
+        "send_build",
         "share_build_with_testers",
         "halt_release",
         "resume_release",
@@ -273,6 +274,7 @@ mod tests {
                 "promote_build" => json!({"build_id": "b1", "track": "production"}),
                 "get_approval_request" => json!({"approval_request_id": "ap1"}),
                 "retry_step" => json!({"build_id": "b1", "step": "publish-play"}),
+                "send_build" => json!({"build_id": "b1", "track": "internal"}),
                 tool => panic!("add arguments for {tool} here"),
             };
             check(entry, arguments, None).await;

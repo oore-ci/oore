@@ -8804,6 +8804,20 @@ fn runner_artifact_upload_url(daemon_url: &str, upload_url: &str) -> String {
     }
 }
 
+/// Which app an App Bundle is, so that Oore can ask Google Play about it.
+fn app_bundle_metadata(path: &Path) -> serde_json::Value {
+    let Ok(manifest) = oore_google_play::read_aab_manifest(path) else {
+        return serde_json::json!({});
+    };
+    serde_json::json!({
+        "android_app": {
+            "package_name": manifest.package_name,
+            "version_name": manifest.version_name,
+            "version_code": manifest.version_code.to_string(),
+        }
+    })
+}
+
 async fn scan_and_upload_artifacts(
     workspace: &std::path::Path,
     rjob: RunnerJob<'_>,
@@ -8889,8 +8903,9 @@ async fn scan_and_upload_artifacts(
             path,
             artifact_type,
             name,
-            match ios_metadata {
-                Some(value) if artifact_type == "ipa" => value.clone(),
+            match (artifact_type.as_str(), ios_metadata) {
+                ("ipa", Some(value)) => value.clone(),
+                ("aab", _) => app_bundle_metadata(path),
                 _ => serde_json::json!({}),
             },
         )

@@ -326,14 +326,22 @@ pub(crate) async fn parse_provisioning_profile(
             "temporary provisioning profile",
         )?;
 
-        let cms_output = Command::new("security")
-            .args(["cms", "-D", "-i"])
+        // `security` is only on a Mac. OpenSSL reads the same signed message;
+        // neither checks who signed it.
+        let (tool, arguments): (&str, &[&str]) = if cfg!(target_os = "macos") {
+            ("security", &["cms", "-D", "-i"])
+        } else {
+            let verify = &["cms", "-verify", "-noverify", "-inform", "DER", "-in"];
+            ("openssl", verify)
+        };
+        let cms_output = Command::new(tool)
+            .args(arguments)
             .arg(&temp_path)
             .output()
-            .map_err(|e| anyhow::anyhow!("failed to execute security cms: {e}"))?;
+            .map_err(|e| anyhow::anyhow!("failed to execute {tool} cms: {e}"))?;
         if !cms_output.status.success() {
             let stderr = String::from_utf8_lossy(&cms_output.stderr);
-            anyhow::bail!("failed to decode provisioning profile (security cms): {stderr}");
+            anyhow::bail!("failed to decode provisioning profile ({tool} cms): {stderr}");
         }
 
         ParsedProvisioningProfile::from_plist(&cms_output.stdout)
@@ -630,11 +638,40 @@ fn import_p12_into_scratch_keychain(
 
 #[cfg(not(target_os = "macos"))]
 fn import_p12_into_scratch_keychain(
-    _keychain_path: &FsPath,
-    _p12_bytes: &[u8],
-    _p12_password: &str,
+    keychain_path: &FsPath,
+    p12_bytes: &[u8],
+    p12_password: &str,
 ) -> anyhow::Result<()> {
-    anyhow::bail!("macOS keychain validation is only available on macOS")
+    // Without a keychain to try, the encoding decides: a Mac imports
+    // SHA1/3DES bundles and refuses what OpenSSL 3 writes by default.
+    let directory = keychain_path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("the scratch keychain has no directory"))?;
+    let p12_path = directory.join("import-check.p12");
+    let pass_path = directory.join("import-check-pass.txt");
+    for (path, contents) in [
+        (&p12_path, p12_bytes),
+        (&pass_path, p12_password.as_bytes()),
+    ] {
+        fs::write(path, contents)?;
+        set_strict_permissions(path);
+    }
+    let passin = format!("file:{}", pass_path.display());
+    let info = run_openssl_pkcs12(&[
+        "-in",
+        p12_path.to_string_lossy().as_ref(),
+        "-info",
+        "-noout",
+        "-passin",
+        &passin,
+    ])?;
+    let says = String::from_utf8_lossy(&info.stderr).to_ascii_lowercase();
+    anyhow::ensure!(info.status.success(), "failed to open the p12: {says}");
+    anyhow::ensure!(
+        says.contains("mac: sha1") && !says.contains("pbes2"),
+        "the p12 is encoded in a way a Mac does not import"
+    );
+    Ok(())
 }
 
 /// Re-export a p12 bundle using legacy 3DES+SHA1 encoding that macOS `security import` supports.
@@ -2095,6 +2132,43 @@ mod tests {
             "pass:secret",
         ]);
         (fs::read(p12).unwrap(), "secret".to_string())
+    }
+
+    /// Oore on Linux stores a certificate a Mac builder has to import later.
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test]
+    async fn linux_accepts_only_a_p12_a_mac_imports_and_can_make_one() {
+        let scratch = SigningScratch::new().unwrap();
+        let path = |name: &str| scratch.path(name).to_string_lossy().into_owned();
+        let (key, cert, modern) = (path("key"), path("cert"), path("modern.p12"));
+        for args in [
+            vec![
+                "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=Test", "-keyout",
+                &key, "-out", &cert,
+            ],
+            vec![
+                "pkcs12",
+                "-export",
+                "-inkey",
+                &key,
+                "-in",
+                &cert,
+                "-out",
+                &modern,
+                "-passout",
+                "pass:secret",
+            ],
+        ] {
+            run_openssl_ok(&args, "openssl", "openssl").unwrap();
+        }
+        let modern = fs::read(&modern).unwrap();
+        let verify = verify_p12_keychain_import_compatibility;
+        let password = || "secret".to_string();
+        assert!(verify(modern.clone(), password()).await.is_err());
+
+        let (legacy, new_password) = reexport_p12_legacy(modern, password()).await.unwrap();
+        verify(legacy.clone(), new_password).await.unwrap();
+        assert!(verify(legacy, "wrong".to_string()).await.is_err());
     }
 
     #[test]

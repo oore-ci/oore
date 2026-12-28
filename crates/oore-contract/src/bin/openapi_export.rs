@@ -1073,6 +1073,10 @@ define_api! {
             post rerun_build "/v1/builds/{build_id}/rerun" => "Re-run build" | "Creates a new build cloning the original build's config_snapshot, branch, and commit_sha.",
                 params = [idempotency, p("build_id", "Source build ID to re-run")],
                 res = [(201, RerunBuildResponse, "Re-run build queued"), err(404, "Source build not found"), err(409, "Source build is not in a terminal state")];
+            post send_build "/v1/builds/{build_id}/send" => "Send a build to a store" | "Queues an upload of the files a finished build already stored to Google Play or App Store Connect, with the app's own store key. Nothing is built again and the workflow file needs no publish step. An environment on the same track decides the rollout and whether someone must approve first.",
+                params = [idempotency, p("build_id", "Build to send")],
+                body = SendBuildRequest,
+                res = [(201, RerunBuildResponse, "Upload queued"), err(400, "The store has no such track or rollout"), e403, e404_build, err(409, "The build has no file for that store, no key, or is already there")];
             post retry_build_step "/v1/builds/{build_id}/retry-step" => "Retry a build step" | "Queues a new build that runs one store upload of a finished build again,\nplus any later upload that has not succeeded, with the artifacts the\nbuild already stored. Only steps listed in the build's\n`retryable_steps` can be retried; other steps need a full re-run.",
                 params = [idempotency, p("build_id", "Build whose step to retry")],
                 body = RetryBuildStepRequest,
@@ -1188,6 +1192,11 @@ define_api! {
             post register_runner "/v1/runners/register" => "Register runner" | "Registers a new build runner and returns a runner authentication token.",
                 body = RegisterRunnerRequest,
                 res = [(200, RegisterRunnerResponse, "Runner registered")];
+            post create_runner_invite "/v1/runners/invites" => "Create runner join code" | "Makes a code that registers one runner, once, within an hour. It gives no other access. Pass it to `oore runner register --token`.",
+                res = [(200, CreateRunnerInviteResponse, "The join code")];
+            post join_runner "/v1/runners/join" => "Join as runner" | "Registers a build runner with a join code instead of a sign-in, and returns the runner's own token.",
+                body = JoinRunnerRequest,
+                res = [(200, RegisterRunnerResponse, "Runner registered"), err(401, "The code is wrong, expired or used")];
             get list_runners "/v1/runners" => "List runners",
                 params = [q("q", Option<String>, "Search runners"), sort_dir, paging],
                 res = [(200, ListRunnersResponse, "Runner list")];

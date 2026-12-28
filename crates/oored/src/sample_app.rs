@@ -118,6 +118,12 @@ pub async fn create_sample_project(
     auth: AuthUser,
 ) -> ApiResult<(StatusCode, Json<CreateProjectResponse>)> {
     auth.require_admin_or_above()?;
+    if crate::util::in_container() {
+        return Err(forbidden(
+            "mode_restricted",
+            "Oore runs in a container, where builders cannot reach the sample app's folder. Connect GitHub or GitLab instead",
+        ));
+    }
     let mode = crate::instance_settings::load_runtime_mode(&state.db)
         .await
         .map_err(map_store_error("Failed to determine runtime mode"))?;

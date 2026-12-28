@@ -131,17 +131,39 @@ Show public setup status and authenticated runtime details.
 | `--token <TOKEN>` | API or session token for authenticated status details. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the saved login. Env `OORE_TOKEN`. |
 | `--json` |  |
 
+## `oore runner join`
+
+Make this machine a runner: register it, then install and start it as a boot-time service. Settings > Runners shows the whole command.
+
+| Flag | What it does |
+| --- | --- |
+| `<SERVER>` | Address of the Oore server. Required. |
+| `<CODE>` | Join code from Settings > Runners or `oore runner invite`. Required. |
+| `--name <NAME>` | Runner name (defaults to hostname). |
+| `--json` | Print the result as JSON on stdout; progress goes to stderr. |
+
 ## `oore runner register`
 
-Register this host as a build runner.
+Register this host as a build runner, without the service.
 
 | Flag | What it does |
 | --- | --- |
 | `--daemon-url <DAEMON_URL>` | Daemon URL to register with. Default `http://127.0.0.1:8787`. Env `OORE_DAEMON_URL`. |
 | `--name <NAME>` | Runner name (defaults to hostname). |
 | `--label <LABELS>` | Extra label for pipelines to select with `runs_on`, added to the detected labels such as `macos-15` and `xcode-16`. Repeatable. |
-| `--token <TOKEN>` | Auth session token for registration. Required. Env `OORE_SESSION_TOKEN`. |
+| `--token <TOKEN>` | Join code from Settings > Runners, or an Owner's or Admin's API token. Required. Env `OORE_SESSION_TOKEN`. |
 | `--json` | Print the result as JSON on stdout; progress goes to stderr. |
+
+## `oore runner invite`
+
+Make a join code that registers one runner. Run it on the host that runs oored.
+
+| Flag | What it does |
+| --- | --- |
+| `--daemon-url <DAEMON_URL>` | Env `OORE_DAEMON_URL`. |
+| `--ttl <TTL>` | How long the code works. Default `1h`. |
+| `--state-file <STATE_FILE>` | Path to the setup database file used to locate the management socket. Env `OORE_SETUP_STATE_FILE`. |
+| `--json` | Print the result as JSON on stdout. |
 
 ## `oore runner start`
 
@@ -461,6 +483,22 @@ Run one step of a finished build again, such as a store upload.
 | --- | --- |
 | `<BUILD>` | The build whose step to run again: its ID, number (12 or Kite#12) or latest. Required. |
 | `--step <STEP>` | Step to run again, such as publish-play or publish-app-store. Required. |
+| `--idempotency-key <KEY>` | Send the same key when retrying, so it runs once. |
+| `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
+| `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
+| `--json` | Print the answer as JSON. |
+
+## `oore build send`
+
+Send a finished build to Google Play, TestFlight or the App Store.
+
+| Flag | What it does |
+| --- | --- |
+| `<BUILD>` | The finished build to send: its ID, number (12 or Kite#12) or latest. Required. |
+| `--to <TRACK>` | Where it goes. Google Play: internal, closed, open, production or a custom track. Apple: testflight or app_store. Required. |
+| `--group <NAME>` | TestFlight group that gets the build. Repeat for more. |
+| `--rollout <PERCENT>` | Google Play: the percent of users who get it first, on production and open testing. |
+| `--draft` | Google Play: leave the release as a draft for someone to start. |
 | `--idempotency-key <KEY>` | Send the same key when retrying, so it runs once. |
 | `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
 | `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |

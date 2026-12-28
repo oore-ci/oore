@@ -384,6 +384,13 @@ pub(crate) async fn publishing_enabled(
         }))
 }
 
+/// Whether the pipeline's uploads have an App Store Connect key.
+pub(crate) async fn has_upload_key(pool: &SqlitePool, pipeline_id: &str) -> anyhow::Result<bool> {
+    Ok(load_signing_key_row(pool, pipeline_id)
+        .await?
+        .is_some_and(|row| row.api_private_key_encrypted.is_some()))
+}
+
 /// App identity of the build's IPA, read from the metadata the runner
 /// attached when it signed the archive.
 #[derive(Debug, Clone, PartialEq, Eq)]

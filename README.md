@@ -86,6 +86,16 @@ The download script verifies a signed release manifest and installs only the `oo
 
 Interactive installation continues to `oore setup`. SSH sessions use terminal setup. Local Complete installations use browser setup by default.
 
+Or run Oore and an Android builder in Docker, on Linux or anywhere else, and add a Mac later for iOS:
+
+```bash
+curl -fsSLO https://oore.build/compose.yaml
+docker compose up -d
+docker compose exec oore link
+```
+
+See [Run Oore in Docker](https://docs.oore.build/start/docker).
+
 Then follow the docs for your first app:
 
 - [Install Oore on one Mac](https://docs.oore.build/start)

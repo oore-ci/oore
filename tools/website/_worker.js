@@ -21,6 +21,14 @@ function appendVary(headers, value) {
   headers.set('vary', [...values].join(', '))
 }
 
+/** Read by a terminal, so always the newest and never a download. */
+const SCRIPTS = new Set([
+  '/install',
+  '/uninstall',
+  '/google-key',
+  '/compose.yaml',
+])
+
 const SECURITY_HEADERS = {
   'content-security-policy':
     "base-uri 'self'; object-src 'none'; frame-ancestors 'none'",
@@ -35,7 +43,7 @@ function withSiteHeaders(response, url) {
   for (const [name, value] of Object.entries(SECURITY_HEADERS)) {
     headers.set(name, value)
   }
-  if (url.pathname === '/install' || url.pathname === '/uninstall') {
+  if (SCRIPTS.has(url.pathname)) {
     headers.set('cache-control', 'no-store')
     headers.set('content-type', 'text/plain; charset=utf-8')
   } else if (url.pathname === '/' || url.pathname === '/index.html') {

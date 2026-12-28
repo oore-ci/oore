@@ -258,6 +258,20 @@ clean-dev-state:
 dev-fresh-setup:
 	OORED_DEV_DATA_DIR=$(OORED_DEV_DATA_DIR) OORE_DEV_SETUP_STATE_FILE=$(OORE_DEV_SETUP_STATE_FILE) OORED_DEV_LISTEN_ADDR=$(OORED_DEV_LISTEN_ADDR) OORE_DEV_DAEMON_URL=$(OORED_DEV_DAEMON_URL) OORE_DEV_ENABLE_TUNNEL=$(OORE_DEV_ENABLE_TUNNEL) OORE_DEV_SETUP_MODE=$(OORE_DEV_SETUP_MODE) bash tools/dev-fresh-setup.sh
 
+# What the Docker images copy. DOCKER_BINARIES names, for each architecture,
+# the directory that holds its Linux oored, oore and oore-web.
+DOCKER_WEB_DIST ?= $(WEB_DIST)
+DOCKER_BINARIES ?=
+.PHONY: docker-context docker-images
+docker-context:
+	rm -rf dist/docker
+	bash tools/docker-context.sh dist/docker "$(DOCKER_WEB_DIST)" $(DOCKER_BINARIES)
+
+# For this computer's own architecture. Then: OORE_VERSION=dev docker compose -f docker/compose.yaml up
+docker-images: docker-context
+	docker build dist/docker --file docker/Dockerfile --target server --tag ghcr.io/oore-ci/oore:dev
+	docker build dist/docker --file docker/Dockerfile --target runner --tag ghcr.io/oore-ci/oore-android:dev
+
 install-local:
 	bash tools/sync-install-scripts.sh dist/website
 	bash dist/website/install

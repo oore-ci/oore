@@ -114,8 +114,8 @@ if [[ "$os" == linux ]]; then
     < /dev/null > "$work/runner-refusal.log" 2>&1; then
     fail 'oore install --profile runner succeeded on Linux'
   fi
-  grep -q 'oore runner register' "$work/runner-refusal.log" \
-    || fail 'the Linux runner profile refusal does not point to oore runner register'
+  grep -q 'oore runner join' "$work/runner-refusal.log" \
+    || fail 'the Linux runner profile refusal does not point to oore runner join'
 fi
 
 log 'Reinstalling over the existing installation...'

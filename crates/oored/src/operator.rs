@@ -31,6 +31,9 @@ pub async fn handle_local(
         OperatorRequest::CreateFrontendInvite { ttl_secs } => {
             create_frontend_invite(pool, ttl_secs).await
         }
+        OperatorRequest::CreateRunnerInvite { ttl_secs } => {
+            create_runner_invite(pool, ttl_secs).await
+        }
         OperatorRequest::EnsureManagedRunner {
             operation_id,
             name,
@@ -135,6 +138,33 @@ async fn mint_bootstrap_token(
         token,
         expires_at,
         state,
+        instance_id,
+    })
+}
+
+async fn create_runner_invite(
+    pool: &SqlitePool,
+    ttl_secs: u64,
+) -> anyhow::Result<OperatorResponse> {
+    anyhow::ensure!(
+        (1..=60 * 60).contains(&ttl_secs),
+        "runner join code ttl must be between 1 second and 1 hour"
+    );
+    let owner: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM users WHERE role = 'owner' AND status = 'active' \
+         ORDER BY created_at LIMIT 1",
+    )
+    .fetch_optional(pool)
+    .await?;
+    let owner = owner.context("setup must be complete before a runner can join")?;
+    let instance_id: String =
+        sqlx::query_scalar("SELECT instance_id FROM setup_state WHERE id = 1")
+            .fetch_one(pool)
+            .await?;
+    let invite = crate::runners::create_invite(pool, &owner, i64::try_from(ttl_secs)?).await?;
+    Ok(OperatorResponse::RunnerInvite {
+        code: invite.code,
+        expires_at: invite.expires_at,
         instance_id,
     })
 }

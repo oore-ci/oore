@@ -184,7 +184,12 @@ fn open_token<T: serde::de::DeserializeOwned>(
     Ok(state)
 }
 
+/// GitHub and GitLab are for an Oore that others reach, and for one in a
+/// container, which has no folder of the computer to build from.
 pub(crate) async fn require_remote_mode(pool: &sqlx::SqlitePool) -> Result<(), ApiFailure> {
+    if crate::util::in_container() {
+        return Ok(());
+    }
     let mode = crate::instance_settings::load_runtime_mode(pool)
         .await
         .map_err(map_store_error("Failed to determine runtime mode"))?;

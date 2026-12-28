@@ -157,11 +157,13 @@ pub(crate) fn explain_crashlytics(
         ))
     };
     let found = match error {
-        CrashlyticsError::ApiOff { .. } => StoreProblem {
-            fix_url: console("apis/library/firebasecrashlytics.googleapis.com"),
+        CrashlyticsError::ApiOff { project } => StoreProblem {
+            fix_url: Some(format!(
+                "https://console.cloud.google.com/apis/library/firebasecrashlytics.googleapis.com?project={project}"
+            )),
             ..problem(
                 Code::ApiOff,
-                "The Crashlytics API is off in this Firebase project",
+                "The Crashlytics API is off in this account's Google Cloud project",
             )
         },
         CrashlyticsError::NotAllowed(_) => StoreProblem {
