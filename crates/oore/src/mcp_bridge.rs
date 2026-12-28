@@ -24,7 +24,7 @@ use tokio::time::Instant;
 
 use crate::build_commands::{Api, ApiConnectionArgs};
 
-const MCP_OFF: &str = "MCP is turned off on this Oore instance. An owner turns it on in Settings > General > MCP, then agents can connect.";
+const MCP_OFF: &str = "MCP is turned off on this Oore instance. An owner turns it on in Settings > AI and agents, then agents can connect.";
 
 /// How long answers already on their way may take once standard input ends.
 /// Debug builds wait less, for the tests in `tests/mcp_bridge.rs`.
