@@ -56,6 +56,8 @@ mod build_logs;
 mod cli_contract;
 mod command_tree;
 mod device_login;
+mod find_command;
+mod help;
 mod here;
 mod init_command;
 mod install_lock;
@@ -135,8 +137,7 @@ struct DoctorReport {
 
 #[derive(Debug, Parser)]
 #[command(name = "oore")]
-#[command(about = "oore operator CLI")]
-#[command(after_long_help = cli_contract::EXIT_CODES_HELP)]
+#[command(about = "Build, test and ship mobile apps with Oore")]
 struct Cli {
     /// Control color in human-readable output.
     #[arg(long, global = true, value_enum, default_value_t = CliColorMode::Auto)]
@@ -208,6 +209,10 @@ enum Commands {
     Artifact(build_commands::ArtifactArgs),
     /// Call any Oore API operation, by method and path or by operation ID
     Api(api_command::ApiArgs),
+    /// Find the command, API operation or guide for what you want to do
+    Find(find_command::FindArgs),
+    /// Read a short guide, such as how to sign an app or send it to a store
+    Docs(find_command::DocsArgs),
     /// Print every command and flag, for scripts and agents
     #[command(name = "commands")]
     CommandTree(command_tree::CommandsArgs),
@@ -11422,10 +11427,29 @@ fn handle_bootstrap_guard(args: BootstrapGuardArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `oore ... | head` closes the pipe early, which is no failure. Rust
+/// ignores the signal other programs end on, so printing panics instead.
+fn end_quietly_on_a_closed_pipe() {
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic| {
+        let closed = panic.payload_as_str().is_some_and(|said| {
+            said.starts_with("failed printing to std") && said.contains("os error 32")
+        });
+        if closed {
+            std::process::exit(cli_contract::exit::OK.into());
+        }
+        report(panic);
+    }));
+}
+
 fn main() -> std::process::ExitCode {
+    end_quietly_on_a_closed_pipe();
     let args: Vec<_> = std::env::args_os().collect();
     let json = cli_contract::json_requested(&args);
-    let cli = match Cli::try_parse_from(&args) {
+    let cli = match help::command()
+        .try_get_matches_from(&args)
+        .and_then(|matches| <Cli as clap::FromArgMatches>::from_arg_matches(&matches))
+    {
         Ok(cli) => cli,
         Err(error) => {
             return std::process::ExitCode::from(report_usage_error(&error, &args, json));
@@ -11469,7 +11493,7 @@ fn usage_failure(error: &clap::Error, args: &[std::ffi::OsString]) -> cli_contra
         .next()
         .unwrap_or_default()
         .trim_start_matches("error: ");
-    let mut cli = <Cli as clap::CommandFactory>::command();
+    let mut cli = help::command();
     cli.build();
     let command = command_tree::named_in(&cli, args.iter().skip(1));
     let usage = command.clone().render_usage().to_string();
@@ -11618,11 +11642,11 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             }
         },
         Commands::Api(args) => block_on(api_command::handle_api(args)),
-        Commands::CommandTree(args) => {
-            command_tree::handle_commands(args, <Cli as clap::CommandFactory>::command())
-        }
+        Commands::Find(args) => find_command::handle_find(args),
+        Commands::Docs(args) => find_command::handle_docs(args),
+        Commands::CommandTree(args) => command_tree::handle_commands(args, help::command()),
         Commands::Completions(args) => {
-            command_tree::handle_completions(args, <Cli as clap::CommandFactory>::command());
+            command_tree::handle_completions(args, help::command());
             Ok(())
         }
         Commands::Version(flag) => {

@@ -210,19 +210,24 @@ pub static REGISTRY: &[Entry] = &[
 /// Fills in the names of operations in a hint: `name` turns the operation
 /// that `[list_apps]` stands for into what the reader calls it.
 pub fn name_operations(hint: &str, name: impl Fn(&Meta) -> String) -> String {
+    fill_names(hint, |tool| find(tool).map(|entry| name(&entry.meta)))
+}
+
+/// Replaces each `[name]` that `fill` knows and leaves other brackets alone.
+pub(crate) fn fill_names(text: &str, fill: impl Fn(&str) -> Option<String>) -> String {
     let mut out = String::new();
-    let mut rest = hint;
+    let mut rest = text;
     while let Some((before, after)) = rest.split_once('[') {
         out.push_str(before);
         match after
             .split_once(']')
-            .map(|(tool, after)| (find(tool), after))
+            .and_then(|(name, after)| Some((fill(name)?, after)))
         {
-            Some((Some(entry), after)) => {
-                out.push_str(&name(&entry.meta));
+            Some((name, after)) => {
+                out.push_str(&name);
                 rest = after;
             }
-            _ => {
+            None => {
                 out.push('[');
                 rest = after;
             }
