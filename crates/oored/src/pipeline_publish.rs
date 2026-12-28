@@ -241,6 +241,11 @@ async fn job_google_play(
     job_id: &str,
     pipeline_id: &str,
 ) -> anyhow::Result<Option<GooglePlayPublishConfig>> {
+    if let Some(send) = crate::build_send::google_play_of(pool, job_id).await? {
+        let mut config = google_play_settings(pool, pipeline_id).await?;
+        send.apply(&mut config);
+        return Ok(Some(config).filter(|config| !config.service_account_secret.trim().is_empty()));
+    }
     if let Some((config, _)) = load_google_play(pool, pipeline_id)
         .await?
         .filter(|(config, _)| config.enabled && !config.service_account_secret.trim().is_empty())
@@ -369,7 +374,15 @@ pub async fn get_job_publish_plan(
             }
         }
         Some(None) => app_store = None,
-        None => {}
+        None => {
+            if let Some(plan) = app_store.as_mut()
+                && let Some(send) = crate::build_send::app_store_of(&state.db, &job_id)
+                    .await
+                    .map_err(|e| store_error("Failed to load publish settings", e))?
+            {
+                send.apply(&mut plan.config);
+            }
+        }
     }
     // The runner gets a decided pre-flight level, not `auto`, and the name it
     // finds the account under.

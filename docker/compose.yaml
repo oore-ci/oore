@@ -1,0 +1,63 @@
+# Oore with an Android builder.
+#
+#   curl -fsSLO https://oore.build/compose.yaml
+#   docker compose up -d
+#   docker compose exec oore link      the link to set up Oore, later to sign in
+#
+# To reach it from other computers, and to add a Mac for iOS, give it a domain
+# that points here:
+#
+#   OORE_DOMAIN=ci.example.com docker compose --profile https up -d
+#
+# Update: docker compose pull && docker compose up -d
+name: oore
+
+services:
+  oore:
+    image: ghcr.io/oore-ci/oore:${OORE_VERSION:-latest}
+    restart: unless-stopped
+    environment:
+      OORE_PUBLIC_URL: ${OORE_PUBLIC_URL:-${OORE_DOMAIN:+https://}${OORE_DOMAIN:-http://localhost:4173}}
+    ports:
+      # This computer only. Other computers come in over HTTPS.
+      - 127.0.0.1:4173:4173
+    volumes:
+      # The database, its encryption key and build files. Back this up.
+      - data:/data
+      - join:/join
+
+  android:
+    image: ghcr.io/oore-ci/oore-android:${OORE_VERSION:-latest}
+    # Google makes no Android build tools for Linux on Arm.
+    platform: linux/amd64
+    restart: unless-stopped
+    depends_on:
+      oore:
+        condition: service_healthy
+    # Reaches the server as if on the same computer.
+    network_mode: service:oore
+    environment:
+      # https://developer.android.com/studio/terms
+      ACCEPT_ANDROID_SDK_LICENSES: 'yes'
+      FLUTTER_VERSION: ${FLUTTER_VERSION:-stable}
+    volumes:
+      # Flutter, the Android SDK and caches, fetched on the first start.
+      - android:/home/oore
+      - join:/join
+
+  https:
+    image: caddy:2
+    profiles: [https]
+    restart: unless-stopped
+    command: caddy reverse-proxy --from ${OORE_DOMAIN:-localhost} --to oore:4173
+    ports:
+      - 80:80
+      - 443:443
+    volumes:
+      - certificates:/data
+
+volumes:
+  data:
+  join:
+  android:
+  certificates:

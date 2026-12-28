@@ -23,6 +23,7 @@ pub mod build_history;
 pub mod build_insights;
 #[cfg(test)]
 mod build_list_tests;
+pub mod build_send;
 pub mod build_trends;
 pub mod builds;
 pub mod commit_checks;
@@ -737,12 +738,15 @@ async fn setup_status(State(state): State<Arc<AppState>>) -> ApiResult<SetupStat
 
     let (runtime_mode, remote_auth_mode) = load_setup_modes(&state).await?;
 
-    Ok(Json(SetupStatus::from_state(
-        sf.instance_id,
-        sf.setup_state,
-        runtime_mode,
-        remote_auth_mode,
-    )))
+    Ok(Json(SetupStatus {
+        container: util::in_container(),
+        ..SetupStatus::from_state(
+            sf.instance_id,
+            sf.setup_state,
+            runtime_mode,
+            remote_auth_mode,
+        )
+    }))
 }
 
 async fn verify_bootstrap_token(
@@ -1554,6 +1558,7 @@ async fn complete_setup(
     )
     .await;
     info!(email = %owner.email, "owner user created in users table");
+    let owner_email = owner.email.clone();
     let instance_id = sf.instance_id.clone();
 
     sf.setup_state = SetupState::Ready;
@@ -1562,9 +1567,27 @@ async fn complete_setup(
 
     save_setup_state(&store, &sf).await?;
 
+    // The setup token already proved who this is, so the new owner need not go
+    // back to the terminal for a link to sign in with.
+    let sign_in_capability = if runtime_mode == RuntimeMode::Local && util::in_container() {
+        state
+            .recovery_capabilities
+            .mint(
+                owner_user_id,
+                owner_email,
+                oore_contract::LOCAL_RECOVERY_MAX_TTL_SECS,
+            )
+            .await
+            .ok()
+            .map(|(capability, _, _)| capability)
+    } else {
+        None
+    };
+
     Ok(Json(SetupCompleteResponse {
         state: SetupState::Ready,
         instance_id,
+        sign_in_capability,
     }))
 }
 
@@ -2337,6 +2360,7 @@ pub async fn build_router_with_recovery(
         .route("/v1/builds/{build_id}", get(builds::get_build))
         .route("/v1/builds/{build_id}/cancel", post(builds::cancel_build))
         .route("/v1/builds/{build_id}/approve", post(builds::approve_build))
+        .route("/v1/builds/{build_id}/send", post(build_send::send_build))
         .route("/v1/builds/{build_id}/reject", post(builds::reject_build))
         .route(
             "/v1/builds/{build_id}/rerun",
@@ -2467,6 +2491,8 @@ pub async fn build_router_with_recovery(
         )
         // Runner endpoints
         .route("/v1/runners/register", post(runners::register_runner))
+        .route("/v1/runners/invites", post(runners::create_runner_invite))
+        .route("/v1/runners/join", post(runners::join_runner))
         .route(
             "/v1/runners/{runner_id}",
             get(runners::get_runner)

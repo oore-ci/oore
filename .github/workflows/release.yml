@@ -201,6 +201,8 @@ jobs:
             tools/website/
             scripts/install.sh
             scripts/uninstall.sh
+            scripts/google-key.sh
+            docker/compose.yaml
           sparse-checkout-cone-mode: false
           path: trusted
 
@@ -431,7 +433,11 @@ jobs:
         run: |
           set -euo pipefail
           # One run builds both: each build has long stretches on one core.
-          cargo zigbuild --release -p oore --locked \
+          packages=(-p oore)
+          # The daemon runs on Linux in the Docker image, which older tags
+          # do not have.
+          [[ ! -f docker/Dockerfile ]] || packages+=(-p oored)
+          cargo zigbuild --release "${packages[@]}" --locked \
             --target aarch64-unknown-linux-musl --target x86_64-unknown-linux-musl
           for pair in arm64:aarch64-unknown-linux-musl x86_64:x86_64-unknown-linux-musl; do
             arch="${pair%%:*}"
@@ -444,6 +450,9 @@ jobs:
             }
             mkdir -p "dist/rust-linux/$arch"
             cp "$binary" "dist/rust-linux/$arch/oore"
+            # Kept apart from the CLI, whose archive takes no other files.
+            mkdir -p "dist/daemon-linux/$arch"
+            [[ ! -f docker/Dockerfile ]] || cp "target/$target/release/oored" "dist/daemon-linux/$arch/oored"
           done
           # The runner is x86_64, so only that build can run here.
           dist/rust-linux/x86_64/oore --help > /dev/null
@@ -459,6 +468,12 @@ jobs:
           name: rust-linux-x86_64-${{ needs.source.outputs.commit }}
           path: dist/rust-linux/x86_64
           if-no-files-found: error
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: daemon-linux-${{ needs.source.outputs.commit }}
+          path: dist/daemon-linux
+          if-no-files-found: ignore
 
   # Compiling and signing the macOS launchers needs a Mac. Packaging does not.
   web-launchers:
@@ -944,6 +959,95 @@ jobs:
               --notes-file "$notes"
           fi
           require_published_release_is_immutable
+
+  # Last, so that a registry that refuses cannot hold up the release itself.
+  docker-images:
+    name: Publish Docker images
+    needs: [source, rust-linux, web, web-launchers, publish-release]
+    # Next to the artifact storage, see the release job.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ needs.source.outputs.commit }}
+
+      - name: Check that this tag has Docker images
+        id: docker
+        run: "[[ ! -f docker/Dockerfile ]] || echo build=true >> \"$GITHUB_OUTPUT\""
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: steps.docker.outputs.build
+        with:
+          name: rust-linux-x86_64-${{ needs.source.outputs.commit }}
+          path: dist/linux/amd64
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: steps.docker.outputs.build
+        with:
+          name: rust-linux-arm64-${{ needs.source.outputs.commit }}
+          path: dist/linux/arm64
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: steps.docker.outputs.build
+        with:
+          name: daemon-linux-${{ needs.source.outputs.commit }}
+          path: dist/daemon
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: steps.docker.outputs.build
+        with:
+          name: web-launchers-${{ needs.source.outputs.commit }}
+          path: dist/web
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: steps.docker.outputs.build
+        with:
+          name: release-web-dist-${{ needs.source.outputs.commit }}
+          path: dist/web-dist
+
+      - name: Lay out the files of each architecture
+        if: steps.docker.outputs.build
+        run: |
+          set -euo pipefail
+          for pair in amd64:x86_64 arm64:arm64; do
+            cp "dist/daemon/${pair#*:}/oored" "dist/linux/${pair%%:*}/oored"
+            cp "dist/web/oore-web-linux-${pair#*:}" "dist/linux/${pair%%:*}/oore-web"
+          done
+          make docker-context DOCKER_WEB_DIST=dist/web-dist \
+            DOCKER_BINARIES='amd64=dist/linux/amd64 arm64=dist/linux/arm64'
+
+      - name: Build and push
+        if: steps.docker.outputs.build
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # Runs the package installs of the arm64 image.
+          sudo apt-get update -qq && sudo apt-get install -y -qq qemu-user-static
+          docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<< "$GITHUB_TOKEN"
+          docker buildx create --use
+          case "$RELEASE_TAG" in
+            *-alpha.*) channel=alpha ;;
+            *-beta.*) channel=beta ;;
+            *) channel=latest ;;
+          esac
+          push() {
+            local target="$1" name="ghcr.io/${GITHUB_REPOSITORY_OWNER}/$2" platforms="$3"
+            docker buildx build dist/docker --file docker/Dockerfile \
+              --target "$target" --platform "$platforms" --push \
+              --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+              --label "org.opencontainers.image.version=${RELEASE_TAG#v}" \
+              --tag "$name:${RELEASE_TAG#v}" --tag "$name:$channel"
+          }
+          push server oore linux/amd64,linux/arm64
+          # Google makes no Android build tools for Linux on Arm.
+          push runner oore-android linux/amd64
 
   release-index:
     name: Build release index

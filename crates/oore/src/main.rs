@@ -541,19 +541,27 @@ fn verify_existing_profile(
 
 async fn continue_to_device_setup(
     install_lock: install_lock::InstallLock,
+    setup: Option<SetupArgs>,
     terminal: Terminal,
 ) -> anyhow::Result<()> {
-    if !terminal.is_interactive() {
+    if setup.is_none() && !terminal.is_interactive() {
         terminal.outro("Component files are ready. Next: run `oore setup --help`.")?;
         return Ok(());
     }
 
     terminal.outro("Component files are ready. Continuing to device setup.")?;
     drop(install_lock);
-    setup_journey::handle(SetupArgs::guided_defaults(), terminal).await
+    let setup = setup.unwrap_or_else(SetupArgs::guided_defaults);
+    setup_journey::handle(setup, terminal).await
 }
 
-async fn handle_install(args: InstallArgs, terminal: Terminal) -> anyhow::Result<()> {
+/// `setup` answers the questions of the device setup that follows. Without
+/// it, a person answers them.
+async fn handle_install(
+    args: InstallArgs,
+    setup: Option<SetupArgs>,
+    terminal: Terminal,
+) -> anyhow::Result<()> {
     terminal.intro("Install")?;
     let profile = match args.profile {
         Some(profile) => profile,
@@ -569,7 +577,7 @@ async fn handle_install(args: InstallArgs, terminal: Terminal) -> anyhow::Result
     };
     if !cfg!(target_os = "macos") && profile == InstallProfile::Runner {
         anyhow::bail!(
-            "the runner profile is the managed macOS runner. On {os}, keep the CLI-only install and add a {os} runner with `oore runner register`, then `oore runner install-service` (see https://docs.oore.build/operate/runners/linux)",
+            "the runner profile is the managed macOS runner. On {os}, keep the CLI-only install and add a {os} runner with the command under Settings > Runners (see https://docs.oore.build/operate/runners/linux)",
             os = std::env::consts::OS
         );
     }
@@ -611,7 +619,7 @@ async fn handle_install(args: InstallArgs, terminal: Terminal) -> anyhow::Result
             .as_ref()
             .context("the existing installation manifest disappeared")?;
         verify_existing_profile(&install_root, profile, &previous.release.version, terminal)?;
-        return continue_to_device_setup(install_lock, terminal).await;
+        return continue_to_device_setup(install_lock, setup, terminal).await;
     }
 
     let payload = missing_install_payload(profile, previous_manifest.as_ref());
@@ -664,7 +672,7 @@ async fn handle_install(args: InstallArgs, terminal: Terminal) -> anyhow::Result
         if previous.profile == profile {
             operation.done("Release archive verified");
             verify_existing_profile(&install_root, profile, &previous.release.version, terminal)?;
-            return continue_to_device_setup(install_lock, terminal).await;
+            return continue_to_device_setup(install_lock, setup, terminal).await;
         }
     }
     operation.update("Installing components");
@@ -704,7 +712,7 @@ async fn handle_install(args: InstallArgs, terminal: Terminal) -> anyhow::Result
         "Installed",
         format_install_outcome(profile, &release.version),
     )?;
-    continue_to_device_setup(install_lock, terminal).await
+    continue_to_device_setup(install_lock, setup, terminal).await
 }
 
 #[derive(Debug, Args)]
@@ -1469,8 +1477,14 @@ struct RunnerArgs {
 
 #[derive(Debug, Subcommand)]
 enum RunnerSubcommand {
-    /// Register this host as a build runner
+    /// Make this machine a runner: register it, then install and start it as
+    /// a boot-time service. Settings > Runners shows the whole command
+    Join(RunnerJoinArgs),
+    /// Register this host as a build runner, without the service
     Register(RunnerRegisterArgs),
+    /// Make a join code that registers one runner. Run it on the host that
+    /// runs oored
+    Invite(RunnerInviteArgs),
     /// Start the runner daemon (poll for jobs, execute builds)
     Start(RunnerStartArgs),
     /// Install and start the runner as a boot-time service (launchd on
@@ -1524,11 +1538,40 @@ struct RunnerRegisterArgs {
     /// detected labels such as `macos-15` and `xcode-16`. Repeatable.
     #[arg(long = "label")]
     labels: Vec<String>,
-    /// Auth session token for registration
+    /// Join code from Settings > Runners, or an Owner's or Admin's API token
     #[arg(long, env = "OORE_SESSION_TOKEN")]
     token: String,
 
     /// Print the result as JSON on stdout; progress goes to stderr.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct RunnerJoinArgs {
+    /// Address of the Oore server
+    server: String,
+    /// Join code from Settings > Runners or `oore runner invite`
+    code: String,
+    /// Runner name (defaults to hostname)
+    #[arg(long)]
+    name: Option<String>,
+    /// Print the result as JSON on stdout; progress goes to stderr.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct RunnerInviteArgs {
+    #[arg(long, env = "OORE_DAEMON_URL")]
+    daemon_url: Option<String>,
+    /// How long the code works
+    #[arg(long, default_value = "1h")]
+    ttl: String,
+    /// Path to the setup database file used to locate the management socket
+    #[arg(long, env = "OORE_SETUP_STATE_FILE")]
+    state_file: Option<String>,
+    /// Print the result as JSON on stdout.
     #[arg(long)]
     json: bool,
 }
@@ -1726,6 +1769,7 @@ fn operator_response_instance_id(response: &OperatorResponse) -> Option<&str> {
     match response {
         OperatorResponse::BootstrapToken { instance_id, .. }
         | OperatorResponse::FrontendInvite { instance_id, .. }
+        | OperatorResponse::RunnerInvite { instance_id, .. }
         | OperatorResponse::ManagedRunner { instance_id, .. }
         | OperatorResponse::ManagedRunnerRestored { instance_id, .. }
         | OperatorResponse::RegistrationMatch { instance_id, .. }
@@ -2681,6 +2725,11 @@ async fn handle_setup_token(args: SetupTokenArgs, daemon_url: &str) -> anyhow::R
         });
         cli_contract::print_json(&output)?;
     } else {
+        if let Some(link) = setup_link(&plaintext_token)? {
+            println!("Open this link to set up Oore:");
+            println!("  {link}");
+            return Ok(());
+        }
         let ttl_display = humantime::format_duration(ttl);
         println!("Bootstrap token generated.");
         println!();
@@ -2702,6 +2751,41 @@ async fn handle_setup_token(args: SetupTokenArgs, daemon_url: &str) -> anyhow::R
         println!("      backend via a tunnel (e.g. cloudflared).");
     }
 
+    Ok(())
+}
+
+/// The setup page of the web app that `OORE_WEB_URL` names, with the token
+/// where a browser never sends it to a server.
+fn setup_link(token: &str) -> anyhow::Result<Option<String>> {
+    let Some(web_url) = read_env_trimmed("OORE_WEB_URL") else {
+        return Ok(None);
+    };
+    let mut link = url::Url::parse(&web_url).context("OORE_WEB_URL must be an absolute URL")?;
+    link.set_path("/setup");
+    link.set_query(None);
+    link.set_fragment(Some(&format!("bootstrap_token={token}")));
+    Ok(Some(link.into()))
+}
+
+async fn handle_runner_invite(args: RunnerInviteArgs) -> anyhow::Result<()> {
+    let daemon_url = resolve_daemon_url(args.daemon_url.as_deref())?;
+    let request = OperatorRequest::CreateRunnerInvite {
+        ttl_secs: parse_ttl(&args.ttl)?.as_secs(),
+    };
+    let response = call_operator(&daemon_url, args.state_file.as_deref(), request).await?;
+    let OperatorResponse::RunnerInvite {
+        code, expires_at, ..
+    } = response
+    else {
+        anyhow::bail!("oored returned an unexpected join code response");
+    };
+    if args.json {
+        return cli_contract::print_json(
+            &serde_json::json!({ "code": code, "expires_at": expires_at }),
+        );
+    }
+    println!("{code}");
+    eprintln!("Adds one runner, until {}.", format_epoch_local(expires_at));
     Ok(())
 }
 
@@ -4044,6 +4128,45 @@ impl RunnerRegistrationConfigSnapshot {
     }
 }
 
+async fn handle_runner_join(args: RunnerJoinArgs, terminal: Terminal) -> anyhow::Result<()> {
+    oore_runner::require_safe_daemon_url(&args.server)?;
+    if cfg!(target_os = "macos") {
+        let install = InstallArgs {
+            profile: Some(InstallProfile::Runner),
+            plan: false,
+            staged_archive: None,
+            json: false,
+        };
+        let setup = SetupArgs {
+            backend_url: Some(args.server),
+            runner_token: Some(args.code),
+            runner_name: Some(args.name.unwrap_or_else(oore_runner::get_hostname)),
+            ..SetupArgs::guided_defaults()
+        };
+        return handle_install(install, Some(setup), terminal).await;
+    }
+    handle_runner_register(
+        RunnerRegisterArgs {
+            daemon_url: args.server,
+            name: args.name,
+            labels: Vec::new(),
+            token: args.code,
+            json: false,
+        },
+        true,
+    )
+    .await?;
+    handle_runner_install_service_direct(RunnerServiceArgs {
+        json: false,
+        config: None,
+        managed_local: false,
+        daemon_url: None,
+        state_file: None,
+        name: None,
+    })
+    .await
+}
+
 async fn handle_runner_register(args: RunnerRegisterArgs, quiet: bool) -> anyhow::Result<()> {
     let install_root = resolve_install_root()?;
     let _lifecycle_lock = install_lock::InstallLock::acquire(&install_root)?;
@@ -4073,16 +4196,21 @@ async fn handle_runner_register_with_lifecycle_lock(
         .timeout(Duration::from_secs(15))
         .build()
         .context("failed to create the runner registration client")?;
-    let resp = client
-        .post(format!("{}/v1/runners/register", args.daemon_url))
-        .bearer_auth(&args.token)
-        .json(&serde_json::json!({
-            "name": name,
-            "capabilities": capabilities,
-            "labels": args.labels,
-        }))
-        .send()
-        .await?;
+    let mut body = serde_json::json!({
+        "name": name,
+        "capabilities": capabilities,
+        "labels": args.labels,
+    });
+    let token = args.token.trim();
+    let request = if token.starts_with(oore_contract::RUNNER_JOIN_CODE_PREFIX) {
+        body["code"] = serde_json::json!(token);
+        client.post(format!("{}/v1/runners/join", args.daemon_url))
+    } else {
+        client
+            .post(format!("{}/v1/runners/register", args.daemon_url))
+            .bearer_auth(token)
+    };
+    let resp = request.json(&body).send().await?;
 
     if !resp.status().is_success() {
         return Err(refused("runner registration", resp).await.into());
@@ -4151,6 +4279,13 @@ async fn rollback_registered_runner(
     auth_token: &str,
     runner_id: &str,
 ) -> anyhow::Result<()> {
+    // A join code only adds a runner; it cannot take one away again.
+    anyhow::ensure!(
+        !auth_token
+            .trim()
+            .starts_with(oore_contract::RUNNER_JOIN_CODE_PREFIX),
+        "the runner was added; remove it under Settings > Runners and use a new join code"
+    );
     let response = client
         .delete(format!("{daemon_url}/v1/runners/{runner_id}"))
         .bearer_auth(auth_token)
@@ -11540,7 +11675,9 @@ fn run(cli: Cli) -> anyhow::Result<()> {
     match cli.command {
         Commands::Install(args) => {
             let json = args.json;
-            prose_command(json, "install", || block_on(handle_install(args, terminal)))
+            prose_command(json, "install", || {
+                block_on(handle_install(args, None, terminal))
+            })
         }
         Commands::BootstrapGuard(args) => handle_bootstrap_guard(args),
         Commands::Uninstall(command) => prose_command(command.json, "uninstall", || {
@@ -11562,9 +11699,13 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Commands::Recovery(args) => block_on(handle_recovery(args)),
         Commands::Status(args) => block_on(handle_status(args)),
         Commands::Runner(runner) => match runner.command {
+            RunnerSubcommand::Join(args) => prose_command(args.json, "runner join", || {
+                block_on(handle_runner_join(args, terminal))
+            }),
             RunnerSubcommand::Register(args) => prose_command(args.json, "runner register", || {
                 block_on(handle_runner_register(args, false))
             }),
+            RunnerSubcommand::Invite(args) => block_on(handle_runner_invite(args)),
             RunnerSubcommand::Start(args) => {
                 // Before the runtime starts any thread: settings become
                 // environment variables for the runner to read.

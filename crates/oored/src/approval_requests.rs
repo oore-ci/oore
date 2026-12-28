@@ -363,6 +363,7 @@ pub(crate) fn summarize(method: &str, path: &str, body: &[u8]) -> String {
         ("POST", ["v1", "builds", _, "cancel"]) => Some("Cancel a build".to_string()),
         ("POST", ["v1", "builds", _, "rerun"]) => Some("Re-run a build".to_string()),
         ("POST", ["v1", "builds", _, "retry-step"]) => Some("Retry a build step".to_string()),
+        ("POST", ["v1", "builds", _, "send"]) => Some("Send a build to a store".to_string()),
         ("POST", ["v1", "builds", _, "approve"]) => Some("Approve a waiting build".to_string()),
         ("POST", ["v1", "builds", _, "shares"]) => Some("Send a build to testers".to_string()),
         ("POST", ["v1", "projects", _, "builds"] | ["v1", "pipelines", _, "builds"]) => {

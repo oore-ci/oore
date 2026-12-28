@@ -21,7 +21,7 @@ const BY_DAY: (&str, &str) = ("granularity", "TIME_GRANULARITY_DAY");
 /// Why Crashlytics did not answer, so whoever connects it knows what to do.
 #[derive(Debug)]
 pub enum CrashlyticsError {
-    /// The API is not switched on in the app's Google Cloud project.
+    /// The API is not switched on in this Google Cloud project.
     ApiOff { project: String },
     /// The service account may not read the app.
     NotAllowed(String),
@@ -49,7 +49,7 @@ impl std::fmt::Display for CrashlyticsError {
         match self {
             Self::ApiOff { project } => write!(
                 f,
-                "The Firebase Crashlytics API is off in this Firebase project. Turn it on at \
+                "The Firebase Crashlytics API is off in Google Cloud project {project}. Turn it on at \
                  https://console.cloud.google.com/apis/library/firebasecrashlytics.googleapis.com?project={project} \
                  and try again a few minutes later"
             ),
@@ -165,12 +165,19 @@ fn text(value: &Value) -> String {
     value.as_str().unwrap_or_default().to_string()
 }
 
+/// The project Google says the API is off in. It is the service account's, not
+/// the app's: that is where an account's requests are counted.
+fn off_in(reason: &str) -> Option<&str> {
+    let (_, rest) = reason.split_once(" in project ")?;
+    rest.split_whitespace().next().filter(|id| !id.is_empty())
+}
+
 fn refusal(status: reqwest::StatusCode, body: &str, project: &str) -> CrashlyticsError {
     let reason = google_error_message(body);
     let api_off = body.contains("SERVICE_DISABLED") || reason.contains("has not been used");
     match status.as_u16() {
         403 if api_off => CrashlyticsError::ApiOff {
-            project: project.to_string(),
+            project: off_in(&reason).unwrap_or(project).to_string(),
         },
         401 | 403 => CrashlyticsError::NotAllowed(reason),
         404 => CrashlyticsError::NoSuchApp,

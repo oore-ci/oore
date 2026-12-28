@@ -4355,6 +4355,106 @@
         ]
       }
     },
+    "/v1/builds/{build_id}/send": {
+      "post": {
+        "tags": [
+          "Builds"
+        ],
+        "summary": "Send a build to a store",
+        "description": "Queues an upload of the files a finished build already stored to Google Play or App Store Connect, with the app's own store key. Nothing is built again and the workflow file needs no publish step. An environment on the same track decides the rollout and whether someone must approve first.",
+        "operationId": "send_build",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "description": "Send the same key when you retry: a request with a key already used in the last 24 hours, with the same body, answers with the first response and the header `Idempotent-Replayed: true` instead of acting again. The same key with another body answers 409 `idempotency_key_reused`.",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "build_id",
+            "in": "path",
+            "description": "Build to send",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SendBuildRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Upload queued",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RerunBuildResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The store has no such track or rollout",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Permission denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Build not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The build has no file for that store, no key, or is already there",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
     "/v1/builds/{build_id}/shares": {
       "get": {
         "tags": [
@@ -14411,6 +14511,80 @@
         ]
       }
     },
+    "/v1/runners/invites": {
+      "post": {
+        "tags": [
+          "Runners"
+        ],
+        "summary": "Create runner join code",
+        "description": "Makes a code that registers one runner, once, within an hour. It gives no other access. Pass it to `oore runner register --token`.",
+        "operationId": "create_runner_invite",
+        "responses": {
+          "200": {
+            "description": "The join code",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreateRunnerInviteResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/runners/join": {
+      "post": {
+        "tags": [
+          "Runners"
+        ],
+        "summary": "Join as runner",
+        "description": "Registers a build runner with a join code instead of a sign-in, and returns the runner's own token.",
+        "operationId": "join_runner",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/JoinRunnerRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Runner registered",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RegisterRunnerResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "The code is wrong, expired or used",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
     "/v1/runners/register": {
       "post": {
         "tags": [
@@ -21992,6 +22166,47 @@
           }
         }
       },
+      "BuildDestination": {
+        "type": "object",
+        "description": "A store a finished build can go to.",
+        "required": [
+          "store",
+          "state"
+        ],
+        "properties": {
+          "app_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The package name or bundle ID the file has."
+          },
+          "build_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The build that uploads, or uploaded, the file when it is a later one."
+          },
+          "state": {
+            "$ref": "#/components/schemas/BuildDestinationState"
+          },
+          "store": {
+            "$ref": "#/components/schemas/ReleaseStore"
+          }
+        }
+      },
+      "BuildDestinationState": {
+        "type": "string",
+        "description": "How a finished build stands with one store.",
+        "enum": [
+          "ready",
+          "not_connected",
+          "no_file",
+          "sending",
+          "sent"
+        ]
+      },
       "BuildDetailResponse": {
         "type": "object",
         "required": [
@@ -22001,6 +22216,13 @@
         "properties": {
           "build": {
             "$ref": "#/components/schemas/Build"
+          },
+          "destinations": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BuildDestination"
+            },
+            "description": "The stores this finished build's files belong in, and what stands in\nthe way. `POST /v1/builds/{build_id}/send` sends it to one."
           },
           "events": {
             "type": "array",
@@ -24142,6 +24364,23 @@
               "string",
               "null"
             ]
+          }
+        }
+      },
+      "CreateRunnerInviteResponse": {
+        "type": "object",
+        "required": [
+          "code",
+          "expires_at"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "Registers one runner, once. It gives no other access."
+          },
+          "expires_at": {
+            "type": "integer",
+            "format": "int64"
           }
         }
       },
@@ -26624,6 +26863,24 @@
             "type": "string"
           }
         }
+      },
+      "JoinRunnerRequest": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/RegisterRunnerRequest"
+          },
+          {
+            "type": "object",
+            "required": [
+              "code"
+            ],
+            "properties": {
+              "code": {
+                "type": "string"
+              }
+            }
+          }
+        ]
       },
       "KeyStorageMode": {
         "type": "string",
@@ -32368,6 +32625,41 @@
           }
         }
       },
+      "SendBuildRequest": {
+        "type": "object",
+        "required": [
+          "store",
+          "track"
+        ],
+        "properties": {
+          "draft": {
+            "type": "boolean",
+            "description": "Google Play: leave the release as a draft. Play asks for this until an\napp has had its first release."
+          },
+          "rollout_percent": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Google Play production and open testing: the share of users, in\npercent, that gets it first. Omitted means everyone."
+          },
+          "store": {
+            "$ref": "#/components/schemas/ReleaseStore"
+          },
+          "testflight_groups": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "TestFlight groups that get the build. Without any, it waits in\nTestFlight until someone adds a group."
+          },
+          "track": {
+            "type": "string",
+            "description": "Google Play: `internal`, `closed`, `open`, `production` or a custom\ntrack. App Store: `testflight` or `app_store`."
+          }
+        }
+      },
       "SendBuildToGroupRequest": {
         "type": "object",
         "required": [
@@ -32413,6 +32705,13 @@
         "properties": {
           "instance_id": {
             "type": "string"
+          },
+          "sign_in_capability": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Signs the new owner in once, in a container without an identity\nprovider. Send it as `recovery_capability` to the local login."
           },
           "state": {
             "$ref": "#/components/schemas/SetupState"
@@ -32583,6 +32882,10 @@
           "is_configured"
         ],
         "properties": {
+          "container": {
+            "type": "boolean",
+            "description": "Oore runs in a container: it reads no folders of its host, and a person\nsigns in through a link from the terminal instead of over loopback."
+          },
           "instance_id": {
             "type": "string"
           },

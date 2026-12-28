@@ -13,6 +13,7 @@ dist/web-production/
 dist/web-demo/
 dist/docs/
 dist/website/
+dist/docker/
 target/
 
 # local env

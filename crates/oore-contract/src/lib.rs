@@ -152,6 +152,10 @@ pub struct SetupStatus {
     pub remote_auth_mode: RemoteAuthMode,
     pub setup_mode: bool,
     pub is_configured: bool,
+    /// Oore runs in a container: it reads no folders of its host, and a person
+    /// signs in through a link from the terminal instead of over loopback.
+    #[serde(default)]
+    pub container: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -184,6 +188,7 @@ impl SetupStatus {
             remote_auth_mode,
             setup_mode,
             is_configured,
+            container: false,
         }
     }
 }
@@ -210,6 +215,9 @@ pub enum OperatorRequest {
         ttl_secs: u64,
     },
     CreateFrontendInvite {
+        ttl_secs: u64,
+    },
+    CreateRunnerInvite {
         ttl_secs: u64,
     },
     EnsureManagedRunner {
@@ -303,6 +311,11 @@ pub enum OperatorResponse {
         instance_id: String,
     },
     FrontendInvite {
+        code: String,
+        expires_at: i64,
+        instance_id: String,
+    },
+    RunnerInvite {
         code: String,
         expires_at: i64,
         instance_id: String,
@@ -463,6 +476,10 @@ pub struct SetupTrustedProxyClaimOwnerResponse {
 pub struct SetupCompleteResponse {
     pub state: SetupState,
     pub instance_id: String,
+    /// Signs the new owner in once, in a container without an identity
+    /// provider. Send it as `recovery_capability` to the local login.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_in_capability: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -2127,6 +2144,10 @@ pub struct BuildDetailResponse {
     /// can run again without rebuilding.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub retryable_steps: Vec<String>,
+    /// The stores this finished build's files belong in, and what stands in
+    /// the way. `POST /v1/builds/{build_id}/send` sends it to one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub destinations: Vec<BuildDestination>,
     /// Where a queued build stands: builds ahead of it and a rough wait.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue: Option<BuildQueueEstimate>,
@@ -2737,6 +2758,60 @@ pub struct RetryBuildStepRequest {
     pub step: String,
 }
 
+/// How a finished build stands with one store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum BuildDestinationState {
+    /// Its file can be sent now.
+    Ready,
+    /// Its file fits, but the app has no key for the store yet.
+    NotConnected,
+    /// It was built for this store's platform, but made no file the store
+    /// takes: Google Play takes an App Bundle, the App Store an IPA signed
+    /// for the App Store.
+    NoFile,
+    /// An upload is queued or running.
+    Sending,
+    /// The store has it.
+    Sent,
+}
+
+/// A store a finished build can go to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct BuildDestination {
+    pub store: ReleaseStore,
+    pub state: BuildDestinationState,
+    /// The build that uploads, or uploaded, the file when it is a later one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_id: Option<String>,
+    /// The package name or bundle ID the file has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct SendBuildRequest {
+    pub store: ReleaseStore,
+    /// Google Play: `internal`, `closed`, `open`, `production` or a custom
+    /// track. App Store: `testflight` or `app_store`.
+    pub track: String,
+    /// TestFlight groups that get the build. Without any, it waits in
+    /// TestFlight until someone adds a group.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub testflight_groups: Vec<String>,
+    /// Google Play: leave the release as a draft. Play asks for this until an
+    /// app has had its first release.
+    #[serde(default)]
+    pub draft: bool,
+    /// Google Play production and open testing: the share of users, in
+    /// percent, that gets it first. Omitted means everyone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollout_percent: Option<f64>,
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(rename_all = "snake_case")]
@@ -3058,6 +3133,25 @@ pub struct RegisterRunnerRequest {
     /// Operator labels for the new runner, added to the detected labels.
     #[serde(default)]
     pub labels: Vec<String>,
+}
+
+/// Every runner join code starts with this, which tells it from an API token.
+pub const RUNNER_JOIN_CODE_PREFIX: &str = "oore_join_";
+
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct CreateRunnerInviteResponse {
+    /// Registers one runner, once. It gives no other access.
+    pub code: String,
+    pub expires_at: i64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct JoinRunnerRequest {
+    pub code: String,
+    #[serde(flatten)]
+    pub runner: RegisterRunnerRequest,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -5929,7 +6023,7 @@ impl GooglePlayPublishConfig {
 }
 
 /// `internal`, `closed`, `open`, `production` or a custom track name.
-pub(crate) fn is_valid_play_track(track: &str) -> bool {
+pub fn is_valid_play_track(track: &str) -> bool {
     !track.is_empty()
         && track.len() <= 128
         && track

@@ -887,7 +887,10 @@ pub async fn local_login(
     let mode = crate::instance_settings::load_runtime_mode(&state.db)
         .await
         .map_err(map_store_error("Failed to determine runtime mode"))?;
-    if mode == RuntimeMode::Local && !effective_ip.is_loopback() {
+    // Without an identity provider, a container asks for a link made in its own
+    // terminal, where a Mac trusts whoever sits at it.
+    let needs_link = mode == RuntimeMode::Remote || crate::util::in_container();
+    if !needs_link && !effective_ip.is_loopback() {
         warn!(
             peer_ip = %peer_addr.ip(),
             source_ip = %effective_ip,
@@ -898,17 +901,17 @@ pub async fn local_login(
             "Local login is only available from loopback clients",
         ));
     }
-    if mode == RuntimeMode::Local && !crate::mcp::origin_allowed(&state, &headers).await {
+    if !needs_link && !crate::mcp::origin_allowed(&state, &headers).await {
         return Err(forbidden(
             "local_login_loopback_required",
             "Local login is not available to pages from another site",
         ));
     }
     if sf.setup_state != SetupState::Ready {
-        if mode != RuntimeMode::Local {
+        if needs_link {
             return Err(forbidden(
                 "mode_restricted",
-                "Local login during setup is only available in Local Only mode",
+                "Finish setup first, with the link Oore printed when it started",
             ));
         }
         auto_complete_local_setup_if_needed(&store, &state.db, &mut sf).await?;
@@ -918,7 +921,7 @@ pub async fn local_login(
     drop(store);
 
     let mut recovery_id = None;
-    let bound_user_id = if mode == RuntimeMode::Remote {
+    let bound_user_id = if needs_link {
         let raw = match recovery_capability.as_deref() {
             Some(raw) => raw,
             None => {
@@ -931,7 +934,7 @@ pub async fn local_login(
                 .await;
                 return Err(forbidden(
                     "local_recovery_capability_required",
-                    "External Access local recovery requires a capability minted by oore recovery",
+                    "This Oore signs in with a link. Run oore recovery where it is installed",
                 ));
             }
         };

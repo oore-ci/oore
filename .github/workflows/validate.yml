@@ -132,6 +132,8 @@ jobs:
               - 'tools/release-signing-key.pub'
               - 'scripts/install.sh'
               - 'scripts/uninstall.sh'
+              - 'scripts/google-key.sh'
+              - 'docker/compose.yaml'
               - '.github/workflows/website.yml'
               - '.github/workflows/release.yml'
             linux_cli:

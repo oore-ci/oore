@@ -475,6 +475,33 @@ fn create_config_snapshot(
     })
 }
 
+/// A build that asked for no machine waits for a Mac, which never comes where
+/// every builder runs Linux. There it goes to Linux when it can build there.
+async fn settle_for_linux(
+    pool: &sqlx::SqlitePool,
+    snapshot: &mut serde_json::Value,
+    config: &PipelineExecutionConfig,
+) -> sqlx::Result<()> {
+    let only_android = config.platforms == [BuildPlatform::Android];
+    if !config.runs_on.is_empty()
+        || !only_android
+        || oore_contract::needs_macos_host(&[], config.isolation)
+    {
+        return Ok(());
+    }
+    let (macs, linux): (i64, i64) = sqlx::query_as(
+        "SELECT COALESCE(SUM(EXISTS (SELECT 1 FROM json_each(labels) WHERE value = 'macos')), 0), \
+                COALESCE(SUM(EXISTS (SELECT 1 FROM json_each(labels) WHERE value = 'linux')), 0) \
+         FROM runners",
+    )
+    .fetch_one(pool)
+    .await?;
+    if macs == 0 && linux > 0 {
+        snapshot["runs_on"] = serde_json::json!(["linux"]);
+    }
+    Ok(())
+}
+
 /// Record the pipeline's v2 workflow, which the runner plans. Pipelines
 /// without one keep the snapshot they always had.
 fn set_snapshot_workflow_name(snapshot: &mut serde_json::Value, workflow: Option<&str>) {
@@ -591,6 +618,11 @@ async fn snapshot_for_unattended_build(
     );
     set_snapshot_workflow_name(&mut config_snapshot, workflow);
     binding.write_to(&mut config_snapshot);
+    if let Err(error) =
+        settle_for_linux(pool, &mut config_snapshot, &pipeline.execution_config).await
+    {
+        warn!(%error, "failed to look for Linux runners");
+    }
     if let Some(message) = &binding_error {
         config_snapshot["signing_error"] = serde_json::json!(message);
     }
@@ -1787,6 +1819,9 @@ pub async fn create_build(
     }
     set_snapshot_workflow_name(&mut config_snapshot, workflow.as_deref());
     binding.write_to(&mut config_snapshot);
+    settle_for_linux(&pool, &mut config_snapshot, &pipeline.execution_config)
+        .await
+        .map_err(map_store_error("Failed to look for runners"))?;
     if rehearsal {
         config_snapshot["rehearsal"] = serde_json::json!(true);
     }
@@ -2217,6 +2252,13 @@ pub async fn get_build(
             Vec::new()
         });
 
+    let destinations = crate::build_send::destinations(pool, &build)
+        .await
+        .unwrap_or_else(|e| {
+            warn!(build_id = %build_id, error = %e, "failed to check where the build can go");
+            Vec::new()
+        });
+
     let queue = crate::queue_estimate::estimate(pool, &build_id, now_unix())
         .await
         .unwrap_or_else(|e| {
@@ -2247,6 +2289,7 @@ pub async fn get_build(
         build,
         events,
         retryable_steps,
+        destinations,
         queue,
         retention,
         release_notes,
@@ -2610,7 +2653,7 @@ pub async fn rerun_build(
     auth: AuthUser,
     Path(build_id): Path<String>,
 ) -> Result<(StatusCode, Json<RerunBuildResponse>), ApiFailure> {
-    let build = queue_rerun(&state, &auth, build_id, None).await?;
+    let build = queue_rerun(&state, &auth, build_id, None, None).await?;
     Ok((StatusCode::CREATED, Json(RerunBuildResponse { build })))
 }
 
@@ -2621,6 +2664,7 @@ pub(crate) async fn queue_rerun(
     auth: &AuthUser,
     build_id: String,
     retry_steps: Option<Vec<String>>,
+    send: Option<&crate::build_send::Sending>,
 ) -> Result<Build, ApiFailure> {
     let pool = &state.db;
 
@@ -2724,6 +2768,9 @@ pub(crate) async fn queue_rerun(
             );
         }
     }
+    if let Some(send) = send {
+        send.write_to(&mut config_snapshot);
+    }
     // A rerun follows the pipeline's current timeout and approval policy. A
     // build that was gated stays gated, whatever event started it.
     let pipeline_row =
@@ -2757,8 +2804,11 @@ pub(crate) async fn queue_rerun(
         crate::step_retry::set_retry_snapshot(
             snapshot,
             retry_steps.as_deref(),
-            step_results.as_deref(),
+            step_results.as_deref().filter(|_| send.is_none()),
         );
+        if retry_steps.is_none() {
+            snapshot.remove(crate::build_send::SNAPSHOT_KEY);
+        }
     }
     let event_type = if retry_steps.is_some() {
         "retry"
@@ -2824,6 +2874,9 @@ pub(crate) async fn queue_rerun(
         runner_policy_block_reason_for_project(pool, &project_id).await?;
 
     let base_reason = match &retry_steps {
+        Some(_) if let Some(send) = send => {
+            format!("{} from build #{source_build_number}", send.says())
+        }
         Some(steps) => format!(
             "retry of {} from build #{}",
             steps.join(", "),

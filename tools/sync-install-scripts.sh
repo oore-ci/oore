@@ -53,3 +53,6 @@ sync_installer() {
 
 sync_installer
 sync_one "$ROOT_DIR/scripts/uninstall.sh" "$PUBLIC_DIR/uninstall"
+sync_one "$ROOT_DIR/scripts/google-key.sh" "$PUBLIC_DIR/google-key"
+sync_one "$ROOT_DIR/docker/compose.yaml" "$PUBLIC_DIR/compose.yaml"
+chmod 0644 "$PUBLIC_DIR/compose.yaml"

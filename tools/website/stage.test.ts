@@ -12,6 +12,8 @@ test('website staging reserves routing and pins the installer to the core key', 
     for (const name of [
       'install',
       'uninstall',
+      'google-key',
+      'compose.yaml',
       '_worker.js',
       '_redirects',
       '_routes.json',
@@ -30,6 +32,12 @@ test('website staging reserves routing and pins the installer to the core key', 
     )
     expect(read('install')).not.toContain('@OORE_RELEASE_SIGNING_PUBLIC_KEY@')
     expect(read('uninstall')).toBe(readFileSync('scripts/uninstall.sh', 'utf8'))
+    expect(read('google-key')).toBe(
+      readFileSync('scripts/google-key.sh', 'utf8'),
+    )
+    expect(read('compose.yaml')).toBe(
+      readFileSync('docker/compose.yaml', 'utf8'),
+    )
     for (const name of ['_worker.js', '_headers']) {
       expect(read(name)).toBe(readFileSync(join('tools/website', name), 'utf8'))
     }

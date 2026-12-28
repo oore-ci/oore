@@ -233,10 +233,18 @@ pub async fn load_effective_external_access_network_settings(
             with_local_defaults(parse_allowed_origins_raw(&raw)),
             ExternalAccessNetworkSource::Environment,
         ),
-        None => (
-            default_allowed_origins(),
-            ExternalAccessNetworkSource::Default,
-        ),
+        // The web app is served from the public URL, so its own origin is one
+        // people sign in from.
+        None => match env_public_url.as_deref().and_then(normalize_origin_value) {
+            Some(origin) => (
+                with_local_defaults(vec![origin]),
+                ExternalAccessNetworkSource::Environment,
+            ),
+            None => (
+                default_allowed_origins(),
+                ExternalAccessNetworkSource::Default,
+            ),
+        },
     };
 
     Ok(ExternalAccessNetworkSettings {
@@ -770,7 +778,10 @@ async fn require_owner_loopback_if_local(
         .await
         .map_err(map_store_error("Failed to determine runtime mode"))?;
     let effective_ip = crate::effective_client_ip(peer_addr, headers);
-    if runtime_mode == RuntimeMode::Local && !effective_ip.is_loopback() {
+    if runtime_mode == RuntimeMode::Local
+        && !effective_ip.is_loopback()
+        && !crate::util::in_container()
+    {
         return Err(forbidden("external_access_loopback_required", loopback_msg));
     }
     Ok(runtime_mode)

@@ -39,6 +39,22 @@ pub type RuntimeUpdateState = Arc<RwLock<RuntimeUpdateStatus>>;
 static PREFLIGHT_CACHE: Mutex<Option<(Instant, RuntimeUpdatePreflight)>> = Mutex::const_new(None);
 
 fn run_preflight_blocking() -> RuntimeUpdatePreflight {
+    if crate::util::in_container() {
+        return RuntimeUpdatePreflight {
+            ready: false,
+            checked_at: crate::util::now_unix(),
+            checks: vec![RuntimeUpdateCheck {
+                id: "container".to_string(),
+                label: "Oore runs in Docker".to_string(),
+                status: RuntimeUpdateCheckStatus::Fail,
+                detail: Some("A container is replaced, not updated.".to_string()),
+                fix: Some(
+                    "Run `docker compose pull && docker compose up -d` beside the compose file."
+                        .to_string(),
+                ),
+            }],
+        };
+    }
     match install_root_from_current_exe() {
         Ok(install_root) => preflight::run(&install_root),
         Err(error) => RuntimeUpdatePreflight {

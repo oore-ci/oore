@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# `flutter` and `dart` for builds: the version the app's .fvmrc asks for, or
+# FLUTTER_VERSION, fetched the first time something needs it.
+set -euo pipefail
+
+wanted() {
+  local directory="$PWD"
+  while [[ "$directory" != / ]]; do
+    if [[ -f "$directory/.fvmrc" ]]; then
+      jq -r '.flutter? // empty' "$directory/.fvmrc" 2>/dev/null | sed 's/@.*//; s/^v//'
+      return
+    fi
+    directory="$(dirname "$directory")"
+  done
+}
+version="$(wanted)"
+version="${version:-${FLUTTER_VERSION:-stable}}"
+[[ "$version" =~ ^[0-9A-Za-z.+-]+$ && "$version" != *..* ]] || {
+  echo "Not a Flutter version: $version" >&2
+  exit 1
+}
+
+root="$HOME/tools/flutter/$version"
+if [[ ! -x "$root/bin/flutter" ]]; then
+  mkdir -p "$HOME/tools/flutter"
+  exec 9>"$HOME/tools/flutter/.lock"
+  flock 9
+  if [[ ! -x "$root/bin/flutter" ]]; then
+    releases=https://storage.googleapis.com/flutter_infra_release/releases
+    # A channel names its newest release.
+    found="$(curl -fsSL "$releases/releases_linux.json" | jq -r --arg v "$version" '
+      (.current_release[$v] // "") as $hash
+      | first(.releases[] | select(.hash == $hash or .version == $v)) | "\(.archive) \(.sha256) \(.version)"')"
+    [[ -n "$found" ]] || {
+      echo "Flutter $version is not a release for Linux" >&2
+      exit 1
+    }
+    read -r archive sha256 release <<<"$found"
+    echo "Getting Flutter $release (first use only)" >&2
+    work="$(mktemp -d "$HOME/tools/flutter/.new.XXXXXX")"
+    trap 'rm -rf "$work"' EXIT
+    curl -fsSL -o "$work/flutter.tar.xz" "$releases/$archive"
+    echo "$sha256  $work/flutter.tar.xz" | sha256sum --check --status
+    tar -xJf "$work/flutter.tar.xz" -C "$work"
+    mv "$work/flutter" "$root"
+    rm -rf "$work"
+    trap - EXIT
+  fi
+  exec 9>&-
+fi
+exec "$root/bin/$(basename "$0")" "$@"
