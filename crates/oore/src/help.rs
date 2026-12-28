@@ -98,7 +98,7 @@ const EXAMPLES: &[(&str, &[&str])] = &[
     ),
     (
         "build retry-step",
-        &["oore build retry-step 12 --step publish-google-play"],
+        &["oore build retry-step 12 --step publish-play"],
     ),
     (
         "build send",

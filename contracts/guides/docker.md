@@ -11,6 +11,7 @@ One command starts the server and an Android builder on Linux, or anywhere Docke
    ```
 
    The last line prints the link to set up Oore. Later it prints a link to sign in.
+
 2. Choose who signs in. **Only me, on this computer** is ready at once. For a team, give the server a domain first (step 4).
 3. Add the first app: see the add-app guide. The Android builder joins by itself. Its first build takes longer, since it fetches Flutter and the Android SDK.
 4. Reach it from other computers: point a domain at the machine, put `OORE_DOMAIN=ci.example.com` and `COMPOSE_PROFILES=https` in a file named `.env` beside `compose.yaml`, then `docker compose up -d`. The certificate comes by itself.
