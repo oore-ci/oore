@@ -577,7 +577,7 @@ async fn handle_install(
     };
     if !cfg!(target_os = "macos") && profile == InstallProfile::Runner {
         anyhow::bail!(
-            "the runner profile is the managed macOS runner. On {os}, keep the CLI-only install and add a {os} runner with the command under Settings > Runners (see https://docs.oore.build/operate/runners/linux)",
+            "the runner profile is the managed macOS runner. On {os}, keep the CLI-only install and add a {os} runner with `oore runner join`; Settings > Runners shows the whole command (see https://docs.oore.build/operate/runners/linux)",
             os = std::env::consts::OS
         );
     }
