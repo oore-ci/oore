@@ -1124,3 +1124,108 @@ async fn the_instance_tells_its_version_to_those_signed_in() {
     gitlab.block(eve);
     assert_eq!(get(&gitlab, &eves, "/user").await.status(), 403);
 }
+
+/// Runs the real `git` with no setting of the developer's and no prompt for
+/// a password. Returns whether it succeeded, and its output and errors.
+async fn git(dir: &std::path::Path, args: &[&str]) -> (bool, String) {
+    let mut command = std::process::Command::new("git");
+    command
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("NO_PROXY", "127.0.0.1")
+        .env("no_proxy", "127.0.0.1");
+    let output = tokio::task::spawn_blocking(move || command.output().expect("run git"))
+        .await
+        .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    (output.status.success(), text.trim().to_string())
+}
+
+/// The project's `.git` address with the token as the password.
+fn git_url(gitlab: &GitLab, user: &str, token: &str, full_path: &str) -> String {
+    let host = gitlab.url().trim_start_matches("http://");
+    format!("http://{user}:{token}@{host}/{full_path}.git")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn git_fetches_a_commit_by_its_sha_with_a_token_as_the_password() {
+    let s = setup().await;
+    let second = s
+        .gitlab
+        .push(
+            s.app,
+            "main",
+            Commit::new("Add the app").put("lib/src/app.dart", "void main() {}\n"),
+        )
+        .sha;
+    s.gitlab.tag(s.app, "v1", "main");
+    let scratch = std::env::temp_dir().join(format!("gitlab-git-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+    std::fs::create_dir_all(&scratch).unwrap();
+
+    // What a CI runner does: one commit, by SHA, without history.
+    let url = git_url(&s.gitlab, "oauth2", &s.token, "ada/app");
+    let (ok, said) = git(&scratch, &["init", "--quiet", "work"]).await;
+    assert!(ok, "{said}");
+    let work = scratch.join("work");
+    let (ok, said) = git(&work, &["fetch", "--depth", "1", "--", &url, &second]).await;
+    assert!(ok, "{said}");
+    let (_, head) = git(&work, &["rev-parse", "FETCH_HEAD"]).await;
+    assert_eq!(head, second, "the API and Git name the commit alike");
+    let (ok, said) = git(&work, &["checkout", "--quiet", "FETCH_HEAD"]).await;
+    assert!(ok, "{said}");
+    assert_eq!(
+        std::fs::read_to_string(work.join("lib/src/app.dart")).unwrap(),
+        "void main() {}\n"
+    );
+
+    // A whole clone has the history, the branch and the tag, and Git finds
+    // nothing wrong with the objects.
+    let (ok, said) = git(&scratch, &["clone", "--quiet", &url, "clone"]).await;
+    assert!(ok, "{said}");
+    let clone = scratch.join("clone");
+    let (_, log) = git(&clone, &["log", "--format=%H %an <%ae> %s"]).await;
+    assert_eq!(
+        log,
+        format!(
+            "{second} Ada <ada@example.com> Add the app\n{} Ada <ada@example.com> Start",
+            s.first
+        )
+    );
+    let (_, tagged) = git(&clone, &["rev-parse", "v1"]).await;
+    assert_eq!(tagged, second);
+    let (ok, said) = git(&clone, &["fsck", "--strict"]).await;
+    assert!(ok, "{said}");
+
+    // No password, a token that reads only the API, a Guest, a revoked token.
+    let (ok, said) = git(
+        &scratch,
+        &["ls-remote", &format!("{}/ada/app.git", s.gitlab.url())],
+    )
+    .await;
+    assert!(!ok && said.contains("could not read Username"), "{said}");
+    let api_only = s.gitlab.personal_token(s.ada, &["read_api"], None);
+    let url = git_url(&s.gitlab, "ada", &api_only, "ada/app");
+    let (ok, said) = git(&scratch, &["ls-remote", &url]).await;
+    assert!(!ok && said.contains("Authentication failed"), "{said}");
+    let guest = s.gitlab.user("guest");
+    s.gitlab.add_member(s.app, guest, Role::Guest);
+    let guest_token = s.gitlab.personal_token(guest, &["read_repository"], None);
+    let url = git_url(&s.gitlab, "guest", &guest_token, "ada/app");
+    let (ok, said) = git(&scratch, &["ls-remote", &url]).await;
+    assert!(!ok && said.contains("403"), "{said}");
+    s.gitlab.revoke(&s.token);
+    let url = git_url(&s.gitlab, "oauth2", &s.token, "ada/app");
+    let (ok, said) = git(&scratch, &["ls-remote", &url]).await;
+    assert!(!ok && said.contains("Authentication failed"), "{said}");
+
+    let _ = std::fs::remove_dir_all(&scratch);
+}

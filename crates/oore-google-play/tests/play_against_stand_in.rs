@@ -350,7 +350,6 @@ fn plays_refusals_come_back_as_its_status_and_message() {
 }
 
 #[test]
-#[ignore = "Oore reads the versionCode dimension as stringValue, Google sends an int64 in int64Value, so no rate is ever found: https://developers.google.com/play/developer/reporting/reference/rest/v1beta1/vitals.crashrate"]
 fn the_crash_rate_of_a_version_is_its_latest_day() {
     run(async {
         let desk = Desk::new("crash_rate");

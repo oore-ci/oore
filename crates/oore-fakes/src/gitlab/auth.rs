@@ -410,6 +410,7 @@ pub(crate) fn issue(
     now: i64,
 ) -> Value {
     let id = state.next_id();
+    let life = state.oauth_token_life;
     let token = Token {
         id,
         secret: format!("stand-in-oauth-access-{id}"),
@@ -423,14 +424,14 @@ pub(crate) fn issue(
         scopes,
         created_at: now,
         expires_on: None,
-        expires_at: Some(now + OAUTH_TOKEN_LIFE_SECS),
+        expires_at: Some(now + life),
         revoked: false,
         last_used_at: None,
     };
     let body = json!({
         "access_token": token.secret,
         "token_type": "bearer",
-        "expires_in": OAUTH_TOKEN_LIFE_SECS,
+        "expires_in": life,
         "refresh_token": format!("stand-in-oauth-refresh-{id}"),
         "scope": token.scopes.join(" "),
         "created_at": now,

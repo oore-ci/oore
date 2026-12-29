@@ -737,11 +737,38 @@ pub async fn github_complete(
 #[derive(Debug, Deserialize)]
 struct GitHubInstallation {
     id: i64,
-    account: GitHubOwner,
+    #[serde(default)]
+    account: Option<GitHubInstallationAccount>,
     target_type: Option<String>,
     /// Set while the account keeps the app but blocks its access.
     #[serde(default)]
     suspended_at: Option<String>,
+}
+
+/// What an installation is on. GitHub sends a user or an organization, which
+/// have a `login`, or an enterprise, which has a `slug` and a `name` instead.
+#[derive(Debug, Deserialize)]
+struct GitHubInstallationAccount {
+    login: Option<String>,
+    slug: Option<String>,
+    name: Option<String>,
+}
+
+impl GitHubInstallation {
+    /// The name Oore shows for the installation. GitHub may send no account
+    /// at all, and the installation still has to sync.
+    fn account_name(&self) -> String {
+        self.account
+            .as_ref()
+            .and_then(|account| {
+                [&account.login, &account.slug, &account.name]
+                    .into_iter()
+                    .flatten()
+                    .find(|name| !name.trim().is_empty())
+                    .cloned()
+            })
+            .unwrap_or_else(|| format!("installation {}", self.id))
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1282,6 +1309,15 @@ pub(crate) async fn changed_files(
     ))
 }
 
+/// Commits GitHub lists per page of a comparison, at most.
+const COMPARE_PAGE_SIZE: usize = 100;
+/// Pages read of one comparison. Its readers show the first changes and count
+/// the rest, so more pages would only make that count exact.
+const COMPARE_MAX_PAGES: usize = 10;
+
+/// The commits `head` has and `base` lacks, oldest first. GitHub lists 250 of
+/// them unless asked page by page, so this asks page by page, for up to
+/// `COMPARE_MAX_PAGES` pages.
 pub(crate) async fn compare_commits(
     pool: &sqlx::SqlitePool,
     encryption_key: &[u8],
@@ -1293,21 +1329,33 @@ pub(crate) async fn compare_commits(
 ) -> Result<Vec<super::CommitSummary>, ApiFailure> {
     #[derive(Deserialize)]
     struct CompareResponse {
+        #[serde(default)]
+        total_commits: Option<usize>,
+        #[serde(default)]
         commits: Vec<CompareCommit>,
     }
     #[derive(Deserialize)]
     struct CompareCommit {
-        author: Option<GitHubOwner>,
+        /// Null, or an object without a login, when the author's address
+        /// belongs to no GitHub account.
+        #[serde(default)]
+        author: Option<CommitUser>,
         commit: GitCommit,
     }
     #[derive(Deserialize)]
+    struct CommitUser {
+        login: Option<String>,
+    }
+    #[derive(Deserialize)]
     struct GitCommit {
-        author: GitAuthor,
+        #[serde(default)]
+        author: Option<GitAuthor>,
+        #[serde(default)]
         message: String,
     }
     #[derive(Deserialize)]
     struct GitAuthor {
-        name: String,
+        name: Option<String>,
     }
 
     let url = format!(
@@ -1316,53 +1364,79 @@ pub(crate) async fn compare_commits(
         urlencoding::encode(base),
         urlencoding::encode(head)
     );
-    let response = send_as_installation(
-        pool,
-        encryption_key,
-        integration_id,
-        installation_id,
-        |client, token| github_request(client.get(&url), Some(&format!("Bearer {token}"))),
-    )
-    .await?
-    .map_err(log_bad_gateway(
-        "github_api_error",
-        "Failed to compare repository revisions",
-    ))?;
-    if !response.status().is_success() {
-        return Err(bad_gateway(
-            "github_api_error",
-            format!(
-                "GitHub returned {} while comparing revisions",
-                response.status()
-            ),
-        ));
-    }
-    response
-        .json::<CompareResponse>()
-        .await
-        .map(|response| {
-            response
-                .commits
-                .into_iter()
-                .map(|commit| super::CommitSummary {
-                    title: commit
-                        .commit
-                        .message
-                        .lines()
-                        .next()
-                        .unwrap_or_default()
-                        .to_string(),
-                    author: commit
-                        .author
-                        .map(|author| author.login)
-                        .unwrap_or(commit.commit.author.name),
-                })
-                .collect()
-        })
+    let per_page = COMPARE_PAGE_SIZE.to_string();
+    let mut commits = Vec::new();
+    for page in 1..=COMPARE_MAX_PAGES {
+        let page_number = page.to_string();
+        let response = send_as_installation(
+            pool,
+            encryption_key,
+            integration_id,
+            installation_id,
+            |client, token| {
+                github_request(
+                    client
+                        .get(&url)
+                        .query(&[("per_page", &per_page), ("page", &page_number)]),
+                    Some(&format!("Bearer {token}")),
+                )
+            },
+        )
+        .await?
         .map_err(log_bad_gateway(
-            "github_parse_error",
-            "Failed to read repository comparison",
-        ))
+            "github_api_error",
+            "Failed to compare repository revisions",
+        ))?;
+        if !response.status().is_success() {
+            return Err(bad_gateway(
+                "github_api_error",
+                format!(
+                    "GitHub returned {} while comparing revisions",
+                    response.status()
+                ),
+            ));
+        }
+        let response = response
+            .json::<CompareResponse>()
+            .await
+            .map_err(log_bad_gateway(
+                "github_parse_error",
+                "Failed to read repository comparison",
+            ))?;
+        let listed = response.commits.len();
+        commits.extend(response.commits.into_iter().map(|commit| {
+            super::CommitSummary {
+                title: commit
+                    .commit
+                    .message
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .to_string(),
+                author: commit
+                    .author
+                    .and_then(|author| author.login)
+                    .or(commit.commit.author.and_then(|author| author.name))
+                    .unwrap_or_else(|| "unknown".to_string()),
+            }
+        }));
+        if listed < COMPARE_PAGE_SIZE
+            || response
+                .total_commits
+                .is_some_and(|total| commits.len() >= total)
+        {
+            break;
+        }
+        if page == COMPARE_MAX_PAGES {
+            warn!(
+                full_name,
+                listed = commits.len(),
+                total = ?response.total_commits,
+                "comparison has more commits than are read; the rest is left out"
+            );
+        }
+    }
+    Ok(commits)
 }
 
 /// Reads the answer to a call that reports a build: whether GitHub limits
@@ -1547,6 +1621,9 @@ async fn list_reported<T: serde::de::DeserializeOwned>(
     }
 }
 
+/// Pages read when looking for an earlier check run or comment.
+const REPORT_LOOKUP_MAX_PAGES: usize = 10;
+
 /// The id of the commit's newest check run named `name` that was made for one
 /// of `builds`.
 pub(crate) async fn find_check_run(
@@ -1568,20 +1645,35 @@ pub(crate) async fn find_check_run(
         external_id: Option<String>,
     }
 
-    let found: Option<CheckRuns> = list_reported(
-        client,
-        token,
-        format!("{api_base_url}/repos/{full_name}/commits/{commit_sha}/check-runs"),
-        &[("check_name", name), ("filter", "all"), ("per_page", "100")],
-    )
-    .await?;
-    Ok(found
-        .map_or_default(|found| found.check_runs)
-        .into_iter()
-        .filter(|run| run.external_id.is_some() && builds.contains(&run.external_id.as_deref()))
-        .map(|run| run.id)
-        .max()
-        .map(|id| id.to_string()))
+    let per_page = GITHUB_PAGE_SIZE.to_string();
+    let mut newest: Option<u64> = None;
+    for page in 1..=REPORT_LOOKUP_MAX_PAGES {
+        let page = page.to_string();
+        let found: Option<CheckRuns> = list_reported(
+            client,
+            token,
+            format!("{api_base_url}/repos/{full_name}/commits/{commit_sha}/check-runs"),
+            &[
+                ("check_name", name),
+                ("filter", "all"),
+                ("per_page", &per_page),
+                ("page", &page),
+            ],
+        )
+        .await?;
+        let runs = found.map_or_default(|found| found.check_runs);
+        let listed = runs.len();
+        newest = runs
+            .into_iter()
+            .filter(|run| run.external_id.is_some() && builds.contains(&run.external_id.as_deref()))
+            .map(|run| run.id)
+            .chain(newest)
+            .max();
+        if listed < GITHUB_PAGE_SIZE {
+            break;
+        }
+    }
+    Ok(newest.map(|id| id.to_string()))
 }
 
 /// The id of the pull request's comment that starts with `marker`, made after
@@ -1605,23 +1697,34 @@ pub(crate) async fn find_pr_comment(
     let since = chrono::DateTime::from_timestamp(asked_at - 60 * 60, 0)
         .unwrap_or_default()
         .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    let found: Option<Vec<Comment>> = list_reported(
-        client,
-        token,
-        format!("{api_base_url}/repos/{full_name}/issues/{pr_number}/comments"),
-        &[("since", &since), ("per_page", "100")],
-    )
-    .await?;
-    Ok(found
-        .unwrap_or_default()
-        .into_iter()
-        .find(|comment| {
+    let per_page = GITHUB_PAGE_SIZE.to_string();
+    // GitHub lists the oldest comments first, so the one looked for is on the
+    // last page of a busy pull request.
+    for page in 1..=REPORT_LOOKUP_MAX_PAGES {
+        let page = page.to_string();
+        let found: Option<Vec<Comment>> = list_reported(
+            client,
+            token,
+            format!("{api_base_url}/repos/{full_name}/issues/{pr_number}/comments"),
+            &[("since", &since), ("per_page", &per_page), ("page", &page)],
+        )
+        .await?;
+        let comments = found.unwrap_or_default();
+        let listed = comments.len();
+        let ours = comments.into_iter().find(|comment| {
             comment
                 .body
                 .as_ref()
                 .is_some_and(|body| body.starts_with(marker))
-        })
-        .map(|comment| comment.id.to_string()))
+        });
+        if let Some(comment) = ours {
+            return Ok(Some(comment.id.to_string()));
+        }
+        if listed < GITHUB_PAGE_SIZE {
+            break;
+        }
+    }
+    Ok(None)
 }
 
 /// Fetch every GitHub App installation page before using the result for cleanup.
@@ -1772,7 +1875,7 @@ pub(crate) async fn perform_sync(
         .bind(Uuid::new_v4().to_string())
         .bind(integration_id)
         .bind(&external_id)
-        .bind(&gh_inst.account.login)
+        .bind(gh_inst.account_name())
         .bind(&gh_inst.target_type)
         .bind(now)
         .fetch_one(pool)
@@ -1783,7 +1886,7 @@ pub(crate) async fn perform_sync(
             id: actual_id.clone(),
             integration_id: integration_id.to_string(),
             external_id,
-            account_name: gh_inst.account.login.clone(),
+            account_name: gh_inst.account_name(),
             account_type: gh_inst.target_type.clone(),
             created_at,
         });

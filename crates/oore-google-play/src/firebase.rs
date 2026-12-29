@@ -13,6 +13,9 @@ fn base() -> String {
 }
 /// The most Firebase projects looked into.
 const MAX_PROJECTS: usize = 25;
+/// The most pages read of one list. Google caps a page at 100 entries, so
+/// this is 1,000 apps of a project.
+const MAX_PAGES: usize = 10;
 
 /// An app registered in a Firebase project.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,12 +30,20 @@ pub struct FirebaseApp {
     pub project: String,
 }
 
-async fn get(http: &reqwest::Client, token: &str, path: &str) -> anyhow::Result<Value> {
-    let response = http
+async fn get(
+    http: &reqwest::Client,
+    token: &str,
+    path: &str,
+    page_token: Option<&str>,
+) -> anyhow::Result<Value> {
+    let mut request = http
         .get(format!("{}/{path}", base()))
-        .bearer_auth(token)
-        .send()
-        .await?;
+        .query(&[("pageSize", "100")])
+        .bearer_auth(token);
+    if let Some(page_token) = page_token {
+        request = request.query(&[("pageToken", page_token)]);
+    }
+    let response = request.send().await?;
     let status = response.status();
     let body = response.text().await?;
     if !status.is_success() {
@@ -45,6 +56,30 @@ async fn get(http: &reqwest::Client, token: &str, path: &str) -> anyhow::Result<
         .into());
     }
     Ok(serde_json::from_str(&body)?)
+}
+
+/// Every page of the list at `path`, following `nextPageToken` until Google
+/// sends none, `enough` says to stop, or [`MAX_PAGES`] were read.
+async fn pages(
+    http: &reqwest::Client,
+    token: &str,
+    path: &str,
+    enough: impl Fn(&[Value]) -> bool,
+) -> anyhow::Result<Vec<Value>> {
+    let mut answers = Vec::new();
+    let mut page_token: Option<String> = None;
+    while answers.len() < MAX_PAGES {
+        let answer = get(http, token, path, page_token.as_deref()).await?;
+        page_token = answer["nextPageToken"]
+            .as_str()
+            .filter(|next| !next.is_empty())
+            .map(str::to_string);
+        answers.push(answer);
+        if page_token.is_none() || enough(&answers) {
+            break;
+        }
+    }
+    Ok(answers)
 }
 
 fn apps_of(project: &str, answer: &Value) -> Vec<FirebaseApp> {
@@ -76,18 +111,27 @@ fn apps_of(project: &str, answer: &Value) -> Vec<FirebaseApp> {
 /// The Android and iOS apps of every Firebase project the account can see.
 /// A project that does not answer is left out while another does.
 pub async fn list_apps(http: &reqwest::Client, token: &str) -> anyhow::Result<Vec<FirebaseApp>> {
-    let projects = get(http, token, "projects?pageSize=100").await?;
-    let ids = projects["results"]
-        .as_array()
-        .map_or(&[][..], Vec::as_slice)
+    let listed = |pages: &[Value]| -> usize {
+        pages
+            .iter()
+            .filter_map(|page| page["results"].as_array())
+            .map(Vec::len)
+            .sum()
+    };
+    let projects = pages(http, token, "projects", |read| listed(read) >= MAX_PROJECTS).await?;
+    let ids = projects
         .iter()
+        .filter_map(|page| page["results"].as_array())
+        .flatten()
         .filter_map(|project| project["projectId"].as_str())
         .take(MAX_PROJECTS);
     let answers = join_all(ids.map(|id| async move {
-        let path = format!("projects/{id}:searchApps?pageSize=100");
-        get(http, token, &path)
-            .await
-            .map(|answer| apps_of(id, &answer))
+        let path = format!("projects/{id}:searchApps");
+        pages(http, token, &path, |_| false).await.map(|read| {
+            read.iter()
+                .flat_map(|answer| apps_of(id, answer))
+                .collect::<Vec<_>>()
+        })
     }))
     .await;
     let mut apps = Vec::new();

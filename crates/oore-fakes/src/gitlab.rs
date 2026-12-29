@@ -1,5 +1,6 @@
 //! The GitLab stand-in: REST API v4 at `<url>/api/v4`, OAuth at
-//! `<url>/oauth`, and the webhooks GitLab sends.
+//! `<url>/oauth`, the webhooks GitLab sends, and `git clone` or `git fetch`
+//! of `<url>/<group>/<project>.git` (answered by the real `git`).
 //!
 //! It is a self-managed instance with one administrator, `root`. Oore
 //! reaches GitLab at the address saved with the integration, so a test
@@ -22,6 +23,7 @@
 
 mod api;
 mod auth;
+mod git_http;
 mod hooks;
 mod http;
 mod merge_requests;
@@ -99,6 +101,12 @@ impl GitLab {
         let router = Router::new()
             .nest("/api/v4", v4)
             .merge(auth::router(ctx.clone()))
+            // `<group>/<project>.git/...`: Git over HTTPS.
+            .merge(
+                Router::new()
+                    .fallback(git_http::serve)
+                    .with_state(ctx.clone()),
+            )
             .layer(axum::middleware::from_fn_with_state(ctx, auth::limit_rate));
         Self {
             served: serve_on(listener, router, shared),
@@ -792,6 +800,16 @@ impl GitLab {
         let mut state = self.lock();
         state.rate_limit = per_minute;
         state.windows.clear();
+    }
+
+    /// Makes the OAuth access tokens issued from now on live this long.
+    ///
+    /// Not GitLab's behaviour, where they live two hours: a client that
+    /// renews by its own clock, from the `expires_in` it was given, cannot
+    /// be brought to renew by moving the stand-in's clock. A test shortens
+    /// the life instead.
+    pub fn set_oauth_token_life(&self, life: std::time::Duration) {
+        self.lock().oauth_token_life = life.as_secs() as i64;
     }
 
     /// Makes the next `times` posts of a commit status find another update

@@ -219,7 +219,7 @@ test-deployment-headers:
 # Rust
 # Static checks do not need incremental compiler state. This prevents repeated checks from growing target/debug/incremental
 # and avoids invalidating Cargo fingerprints between Clippy, OpenAPI export, and tests.
-check-rust test-rust lint-rust lint-rust-full check-openapi gen-error-codes smoke-install: export CARGO_INCREMENTAL = 0
+check-rust test-rust test-whole-release lint-rust lint-rust-full check-openapi gen-error-codes smoke-install: export CARGO_INCREMENTAL = 0
 
 gen-error-codes:
 	OORE_UPDATE_ERROR_CODES=1 cargo test -p oored --locked --lib error_catalog::tests::docs_error_code_table_is_current
@@ -237,10 +237,10 @@ test-rust:
 	OORE_BRIDGE="$(abspath $(or $(CARGO_TARGET_DIR),target))/debug/oore" cargo test --workspace --locked --lib --bins --tests mcp::tests
 
 # Whole releases on the real daemon and runner, against the stand-ins of
-# crates/oore-fakes. `test-rust` runs them too.
+# crates/oore-fakes. `test-rust` runs only the quick first set.
 test-whole-release:
 	cargo build -p oore --locked
-	cargo test -p oored --locked --test whole_release
+	cargo test -p oored --locked --features whole-release-tests --test 'whole_release*'
 
 run-daemon:
 	OORED_DATA_DIR=$(OORED_DEV_DATA_DIR) OORE_SETUP_STATE_FILE=$(OORE_DEV_SETUP_STATE_FILE) RUST_LOG=$(OORED_LOG_LEVEL) cargo run -p oored --bin oored -- run --listen $(OORED_DEV_LISTEN_ADDR)

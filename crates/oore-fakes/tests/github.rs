@@ -1469,3 +1469,37 @@ async fn a_delivery_arrives_with_githubs_headers_and_installations_tell_of_their
         received[1].0["x-github-delivery"]
     );
 }
+
+#[tokio::test]
+async fn a_pushed_commit_can_keep_gits_name_and_come_without_a_git_author() {
+    let world = World::start().await;
+    let real = "0123456789abcdef0123456789abcdef01234567";
+    let pushed = world.github.push_commits(
+        "acme/app",
+        "main",
+        vec![
+            Commit::new("From a real repository")
+                .write("a.txt", "a")
+                .sha(real),
+            Commit::new("Unreadable author")
+                .write("b.txt", "b")
+                .without_git_author(),
+        ],
+    );
+    let token = world.token().await;
+
+    let by_name = world
+        .get(&token, &format!("/repos/acme/app/commits/{real}"))
+        .await;
+    assert_eq!(
+        json_of(by_name).await["commit"]["message"],
+        "From a real repository"
+    );
+    let head = world
+        .get(&token, &format!("/repos/acme/app/commits/{}", pushed.sha))
+        .await;
+    let head = json_of(head).await;
+    assert_eq!(head["parents"][0]["sha"], real);
+    assert_eq!(head["commit"]["author"], Value::Null);
+    assert_eq!(head["commit"]["message"], "Unreadable author");
+}

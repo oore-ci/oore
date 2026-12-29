@@ -775,12 +775,15 @@ pub(crate) async fn fetch_repository_avatar(
     avatar_url: &str,
 ) -> Result<(String, Vec<u8>), ApiFailure> {
     let host_origin = normalize_gitlab_host_url(host_url)?;
-    let parsed_avatar_url = url::Url::parse(avatar_url).map_err(|_| {
-        bad_gateway(
-            "gitlab_avatar_invalid",
-            "GitLab returned an invalid repository avatar URL",
-        )
-    })?;
+    // GitLab may give a namespace's avatar as a path on its own host.
+    let parsed_avatar_url = url::Url::parse(&host_origin)
+        .and_then(|host| host.join(avatar_url))
+        .map_err(|_| {
+            bad_gateway(
+                "gitlab_avatar_invalid",
+                "GitLab returned an invalid repository avatar URL",
+            )
+        })?;
     if !matches!(parsed_avatar_url.scheme(), "http" | "https")
         || parsed_avatar_url.host_str().is_none()
         || !parsed_avatar_url.username().is_empty()
@@ -1011,6 +1014,10 @@ pub(crate) struct CommitStatus<'a> {
     pub description: &'a str,
 }
 
+/// The longest `ref` and `target_url` GitLab takes for a commit status
+/// (<https://docs.gitlab.com/api/commits/#set-commit-pipeline-status>).
+const MAX_COMMIT_STATUS_FIELD_CHARS: usize = 255;
+
 /// Set a commit status. Needs a credential with the `api` scope; GitLab
 /// refuses read-only tokens with 403.
 pub(crate) async fn set_commit_status(
@@ -1033,10 +1040,15 @@ pub(crate) async fn set_commit_status(
         "name": status.name,
         "description": status.description,
     });
-    if let Some(git_ref) = status.git_ref {
+    // GitLab refuses the whole status when either of these is too long, and
+    // neither means anything cut short. Without them the commit still gets
+    // its status: GitLab picks a ref that holds the commit, and the status
+    // has no link.
+    let fits = |value: &&str| value.chars().count() <= MAX_COMMIT_STATUS_FIELD_CHARS;
+    if let Some(git_ref) = status.git_ref.filter(fits) {
         body["ref"] = git_ref.into();
     }
-    if let Some(target_url) = status.target_url {
+    if let Some(target_url) = status.target_url.filter(fits) {
         body["target_url"] = target_url.into();
     }
     let response = with_gitlab_auth(

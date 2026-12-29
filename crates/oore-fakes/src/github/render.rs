@@ -292,11 +292,15 @@ impl State {
     ) -> Value {
         let api = self.repo_api(repo);
         let web = format!("{WEB}/{}", repo.full_name());
-        let person = json!({
-            "name": commit.author_name,
-            "email": commit.author_email,
-            "date": iso(commit.time),
-        });
+        let person = if commit.git_author {
+            json!({
+                "name": commit.author_name,
+                "email": commit.author_email,
+                "date": iso(commit.time),
+            })
+        } else {
+            Value::Null
+        };
         let user = commit
             .login
             .as_ref()

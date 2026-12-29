@@ -275,6 +275,8 @@ pub(crate) struct State {
     pub busy_statuses: u32,
     /// Who is signed in to the browser that opens `/oauth/authorize`.
     pub browser_user: Option<u64>,
+    /// How long the OAuth access tokens issued from now on live.
+    pub oauth_token_life: i64,
     pub last_id: u64,
     pub users: Vec<User>,
     pub groups: Vec<Group>,
@@ -314,6 +316,7 @@ impl State {
             windows: HashMap::new(),
             busy_statuses: 0,
             browser_user: None,
+            oauth_token_life: super::auth::OAUTH_TOKEN_LIFE_SECS,
             last_id: 0,
             users: Vec::new(),
             groups: Vec::new(),

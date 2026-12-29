@@ -75,6 +75,8 @@ pub struct Commit {
     author_name: String,
     author_email: String,
     login: Option<String>,
+    sha: Option<String>,
+    git_author: bool,
     writes: Vec<(String, Vec<u8>, &'static str)>,
     removes: Vec<String>,
 }
@@ -86,9 +88,28 @@ impl Commit {
             author_name: "Mona Lisa".to_string(),
             author_email: "mona@example.com".to_string(),
             login: None,
+            sha: None,
+            git_author: true,
             writes: Vec::new(),
             removes: Vec::new(),
         }
+    }
+
+    /// A commit whose author the REST API does not tell: `commit.author` and
+    /// `commit.committer` are null, which the schema of a commit allows
+    /// (`nullable-git-user` in the OpenAPI description).
+    // Not documented: when GitHub sends null there.
+    pub fn without_git_author(mut self) -> Self {
+        self.git_author = false;
+        self
+    }
+
+    /// The name Git gave the commit, for a test that pushes the commits of a
+    /// real repository and has them checked out by that name. Without it the
+    /// stand-in makes a name up.
+    pub fn sha(mut self, sha: &str) -> Self {
+        self.sha = Some(sha.to_ascii_lowercase());
+        self
     }
 
     /// Adds the file, or replaces it.
@@ -266,6 +287,8 @@ pub(crate) struct CommitRecord {
     message: String,
     author_name: String,
     author_email: String,
+    /// Whether the REST API tells the Git author.
+    git_author: bool,
     login: Option<String>,
     time: i64,
     tree: Arc<git::Tree>,
@@ -629,16 +652,18 @@ impl State {
             for (path, data, mode) in commit.writes {
                 tree.insert(path, git::blob(data, mode));
             }
-            let sha = git::sha1_hex(
-                format!(
-                    "commit {} {:?} {} {} {seq}",
-                    git::tree_sha(&tree, ""),
-                    parent,
-                    commit.message,
-                    commit.author_email
+            let sha = commit.sha.unwrap_or_else(|| {
+                git::sha1_hex(
+                    format!(
+                        "commit {} {:?} {} {} {seq}",
+                        git::tree_sha(&tree, ""),
+                        parent,
+                        commit.message,
+                        commit.author_email
+                    )
+                    .as_bytes(),
                 )
-                .as_bytes(),
-            );
+            });
             repo.commits.insert(
                 sha.clone(),
                 CommitRecord {
@@ -648,6 +673,7 @@ impl State {
                     message: commit.message,
                     author_name: commit.author_name,
                     author_email: commit.author_email,
+                    git_author: commit.git_author,
                     login: commit.login,
                     time: now,
                     tree: Arc::new(tree),

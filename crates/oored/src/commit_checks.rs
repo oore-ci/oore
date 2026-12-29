@@ -4,6 +4,7 @@
 //! A build is due for a report while `scm_reported_status` differs from its
 //! status, so every transition is picked up however it happened.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -1433,6 +1434,30 @@ fn rfc3339(timestamp: i64) -> Option<String> {
         .map(|time| time.to_rfc3339_opts(SecondsFormat::Secs, true))
 }
 
+/// The most GitHub takes for a check run's summary and for a comment. Above
+/// that it answers 422, however often the same report is sent.
+/// <https://docs.github.com/en/rest/checks/runs#create-a-check-run>
+const MAX_GITHUB_SUMMARY_CHARS: usize = 65_535;
+const MAX_GITHUB_COMMENT_CHARS: usize = 65_536;
+const CUT_NOTE: &str = "\n\n**This report was cut short.** It is longer than GitHub accepts. \
+     The build in Oore has all of it.\n";
+
+/// `text` when GitHub takes it whole. Otherwise the lines of it that fit in
+/// `limit` together with a note that the rest was cut. The limit is in
+/// characters and this counts bytes, which are never fewer.
+fn cut_for_github(text: &str, limit: usize) -> Cow<'_, str> {
+    if text.len() <= limit {
+        return Cow::Borrowed(text);
+    }
+    let mut end = limit.saturating_sub(CUT_NOTE.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    // Whole lines, so that no table row or link is cut in half.
+    let end = text[..end].rfind('\n').unwrap_or(end);
+    Cow::Owned(format!("{}{CUT_NOTE}", &text[..end]))
+}
+
 fn github_check_run(ctx: &BuildContext, report: &PlatformReport) -> serde_json::Value {
     let mut run = serde_json::json!({
         "name": report.name,
@@ -1440,7 +1465,7 @@ fn github_check_run(ctx: &BuildContext, report: &PlatformReport) -> serde_json::
         "external_id": ctx.build_id,
         "output": {
             "title": report.title,
-            "summary": report.summary,
+            "summary": cut_for_github(&report.summary, MAX_GITHUB_SUMMARY_CHARS),
         },
     });
     if let Some(details_url) = &report.details_url {
@@ -1725,6 +1750,7 @@ async fn report_pr_comment(
     }
     let base = frontend_base_url(pool).await;
     let body = pr_comment_body(ctx, base.as_ref(), artifacts);
+    let body = cut_for_github(&body, MAX_GITHUB_COMMENT_CHARS);
     ctx.pace.turn().await;
     let id = github::upsert_pr_comment(
         client,
@@ -1894,6 +1920,22 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
+
+    #[test]
+    fn a_report_longer_than_github_takes_is_cut_at_a_line_and_says_so() {
+        let short = "one line\n";
+        assert_eq!(cut_for_github(short, MAX_GITHUB_SUMMARY_CHARS), short);
+
+        // Two bytes a character, so a cut by characters would be too long.
+        let line = format!("- {}\n", "é".repeat(60));
+        let long = line.repeat(1_000);
+        let cut = cut_for_github(&long, MAX_GITHUB_SUMMARY_CHARS);
+        assert!(cut.len() <= MAX_GITHUB_SUMMARY_CHARS, "{}", cut.len());
+        assert!(cut.len() > MAX_GITHUB_SUMMARY_CHARS - 2 * line.len());
+        let kept = cut.strip_suffix(CUT_NOTE).expect("the note ends it");
+        assert!(kept.ends_with('é'), "no line is cut in half");
+        assert!(long.starts_with(kept));
+    }
 
     type Received = Arc<Mutex<Vec<(String, String, serde_json::Value)>>>;
 

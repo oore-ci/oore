@@ -881,8 +881,13 @@ fn latest_crash_rate(response: &serde_json::Value, version_code: i64) -> Option<
         .filter(|row| {
             row["dimensions"].as_array().is_some_and(|dimensions| {
                 dimensions.iter().any(|dimension| {
+                    // An int64 dimension, which Google sends as text in
+                    // `int64Value`. `stringValue` is read too, in case.
+                    let value = &dimension["int64Value"];
                     dimension["dimension"] == "versionCode"
-                        && dimension["stringValue"].as_str() == Some(&code)
+                        && (value.as_str() == Some(&code)
+                            || value.as_i64() == Some(version_code)
+                            || dimension["stringValue"].as_str() == Some(&code))
                 })
             })
         })

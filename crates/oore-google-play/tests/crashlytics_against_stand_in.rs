@@ -209,8 +209,9 @@ async fn the_apps_of_a_project_are_found_without_their_ids() {
     );
 }
 
+/// Google sends at most 100 apps a page and a `nextPageToken` for the rest:
+/// <https://firebase.google.com/docs/reference/firebase-management/rest/v1beta1/projects/searchApps>
 #[tokio::test]
-#[ignore = "Oore reads only the first page of searchApps and drops the rest: nextPageToken, https://firebase.google.com/docs/reference/firebase-management/rest/v1beta1/projects/searchApps"]
 async fn every_app_of_a_project_with_more_than_a_page_of_them_is_found() {
     let fixture = Fixture::start(1002, Platform::Android).await;
     for index in 0..120 {
@@ -617,11 +618,12 @@ async fn a_refusal_says_what_to_change() {
         Err(CrashlyticsError::InvalidAppId)
     ));
 
+    // A token Google does not know is no question of roles.
     let expired = Crashlytics::new(&fixture.http, "ya29.no-such-token", &fixture.app);
-    assert!(matches!(
-        expired.versions(week()).await,
-        Err(CrashlyticsError::NotAllowed(_))
-    ));
+    let error = expired.versions(week()).await.unwrap_err();
+    assert!(matches!(error, CrashlyticsError::Refused(_)), "{error}");
+    assert!(error.to_string().contains("sign-in (401)"), "{error}");
+    assert!(!error.to_string().contains("Viewer role"), "{error}");
 
     fixture
         .google

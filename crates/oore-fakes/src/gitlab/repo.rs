@@ -2,7 +2,9 @@
 //! branches and tags that point at them.
 //!
 //! This is not Git. It keeps just enough for the API to answer as a real
-//! repository would: history, trees, file contents and comparisons.
+//! repository would: history, trees, file contents and comparisons. Its
+//! commits do carry the IDs Git gives them, so that [`Repo::objects`] can
+//! hand the same history to a real `git` (see `git_http`).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -84,13 +86,108 @@ pub(crate) struct Blob {
 
 impl Blob {
     fn new(content: Vec<u8>) -> Self {
-        let mut object = format!("blob {}\0", content.len()).into_bytes();
-        object.extend_from_slice(&content);
         Self {
-            id: sha1(&object),
+            id: object_id("blob", &content),
             content: Arc::new(content),
         }
     }
+}
+
+/// The ID Git gives an object of this kind and content.
+fn object_id(kind: &str, body: &[u8]) -> String {
+    let mut object = format!("{kind} {}\0", body.len()).into_bytes();
+    object.extend_from_slice(body);
+    sha1(&object)
+}
+
+/// One Git object: a blob, a tree or a commit, as Git stores it before
+/// compression.
+pub(crate) struct Object {
+    pub id: String,
+    pub kind: &'static str,
+    pub body: Vec<u8>,
+}
+
+impl Object {
+    fn new(kind: &'static str, body: Vec<u8>) -> Self {
+        Self {
+            id: object_id(kind, &body),
+            kind,
+            body,
+        }
+    }
+}
+
+/// A folder while its tree object is built.
+#[derive(Default)]
+struct Folder<'a> {
+    folders: BTreeMap<&'a str, Folder<'a>>,
+    files: BTreeMap<&'a str, &'a Blob>,
+}
+
+impl Folder<'_> {
+    /// Adds this folder's tree object, and those of the folders in it, to
+    /// `out`. Returns its ID. Every file is a plain one (mode `100644`).
+    fn write(&self, out: &mut Vec<Object>) -> String {
+        // Git sorts a tree by name, a folder as if its name ended in `/`.
+        let mut entries: Vec<(String, &str, &str, String)> = Vec::new();
+        for (name, folder) in &self.folders {
+            entries.push((format!("{name}/"), "40000", name, folder.write(out)));
+        }
+        for (name, blob) in &self.files {
+            entries.push((name.to_string(), "100644", name, blob.id.clone()));
+        }
+        entries.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+        let mut body = Vec::new();
+        for (_, mode, name, id) in entries {
+            body.extend_from_slice(format!("{mode} {name}\0").as_bytes());
+            body.extend_from_slice(&hex::decode(id).unwrap_or_default());
+        }
+        let tree = Object::new("tree", body);
+        let id = tree.id.clone();
+        out.push(tree);
+        id
+    }
+}
+
+/// The tree objects of `files`, the root's last.
+fn trees(files: &Files) -> Vec<Object> {
+    let mut root = Folder::default();
+    for (path, blob) in files {
+        let mut folder = &mut root;
+        let mut parts = path.split('/').peekable();
+        while let Some(part) = parts.next() {
+            if parts.peek().is_some() {
+                folder = folder.folders.entry(part).or_default();
+            } else {
+                folder.files.insert(part, blob);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    root.write(&mut out);
+    out
+}
+
+/// A commit object. Author and committer are the same, in UTC.
+fn commit_object(
+    tree: &str,
+    parents: &[String],
+    message: &str,
+    (name, email): (&str, &str),
+    at: i64,
+) -> Object {
+    let mut body = format!("tree {tree}\n");
+    for parent in parents {
+        body.push_str(&format!("parent {parent}\n"));
+    }
+    body.push_str(&format!("author {name} <{email}> {at} +0000\n"));
+    body.push_str(&format!("committer {name} <{email}> {at} +0000\n\n"));
+    body.push_str(message);
+    if !message.ends_with('\n') {
+        body.push('\n');
+    }
+    Object::new("commit", body.into_bytes())
 }
 
 pub(crate) type Files = BTreeMap<String, Blob>;
@@ -258,16 +355,14 @@ impl Repo {
         (author_name, author_email): (&str, &str),
         at: i64,
     ) -> Stored {
+        let tree = trees(&files).pop().map(|root| root.id).unwrap_or_default();
+        let id = commit_object(&tree, &parents, message, (author_name, author_email), at).id;
+        // As in Git, the same files, parents, message, author and second
+        // give the same commit.
+        if let Some(known) = self.commits.get(&id) {
+            return known.clone();
+        }
         let seq = self.commits.len() as u64 + 1;
-        // Not a Git commit object, but an ID of the same shape that differs
-        // for every commit.
-        let id = sha1(
-            format!(
-                "commit {seq}\0{}\0{message}\0{author_name} <{author_email}> {at}",
-                parents.join(" "),
-            )
-            .as_bytes(),
-        );
         let stored = Stored {
             id: id.clone(),
             seq,
@@ -280,6 +375,28 @@ impl Repo {
         };
         self.commits.insert(id, stored.clone());
         stored
+    }
+
+    /// Every object of the repository, as Git would hold it: each commit
+    /// with its trees and blobs. An object may come more than once.
+    pub fn objects(&self) -> Vec<Object> {
+        let mut out = Vec::new();
+        for commit in self.commits.values() {
+            for blob in commit.files.values() {
+                out.push(Object::new("blob", (*blob.content).clone()));
+            }
+            let mut tree_objects = trees(&commit.files);
+            let tree = tree_objects.last().map(|root| root.id.clone());
+            out.append(&mut tree_objects);
+            out.push(commit_object(
+                &tree.unwrap_or_default(),
+                &commit.parents,
+                &commit.message,
+                (&commit.author_name, &commit.author_email),
+                commit.at,
+            ));
+        }
+        out
     }
 
     /// Every commit reachable from `sha`, itself included.

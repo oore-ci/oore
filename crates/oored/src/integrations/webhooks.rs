@@ -584,7 +584,15 @@ pub async fn gitlab_webhook(
         warn!("GitLab webhook missing X-Gitlab-Token");
         unauthorized("missing_token", "X-Gitlab-Token header required")
     })?;
-    let mut event_uuid = header_str(&headers, "x-gitlab-event-uuid")
+    // `webhook-id` (GitLab 19.0) and `Idempotency-Key` (17.4) stay the same
+    // when GitLab sends a delivery again. `X-Gitlab-Event-UUID` is shared by
+    // every event a recursive webhook sets off, so it only serves older
+    // versions.
+    let mut event_uuid = ["webhook-id", "idempotency-key", "x-gitlab-event-uuid"]
+        .into_iter()
+        .filter_map(|name| header_str(&headers, name))
+        .map(str::trim)
+        .find(|value| !value.is_empty())
         .unwrap_or("")
         .to_string();
     let event_type = header_str(&headers, "x-gitlab-event").unwrap_or("unknown");
