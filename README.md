@@ -168,7 +168,8 @@ shared/media/            Product screenshots used by the README
 [Oore Docs](https://github.com/oore-ci/oore-docs) hosts the Astro and
 Fumadocs source. Run `make setup-docs` and `make dev-docs` to preview it
 with the current core contracts. The release bot proposes validated docs
-updates in one rolling PR. Releases build the commit pinned in `tools/docs.commit`. See the [contributor guide](CONTRIBUTING.md#building-documentation)
+updates in one rolling PR for `tools/docs.commit`, which core CI and channel previews build. The live
+site does not wait for that pin: see [Website](#website). See the [contributor guide](CONTRIBUTING.md#building-documentation)
 for local checkouts and reference generation.
 
 ## Product UI
@@ -198,10 +199,10 @@ and every web bundle. The installed launcher in `bin/oore-web` still resolves
 ## Website
 
 The [oore.build source](https://github.com/oore-ci/oore-website) lives separately.
-To ship a website change, update `tools/website.commit` to the full reviewed
-commit SHA after site CI passes. Alpha and beta preview their own pins.
-Production uses the latest published stable tag's pin, including when a
-prerelease refreshes the installers. Older tags build their bundled site.
+Merging to its `main` puts the change live within about ten minutes, with no
+Oore release. The **Publish sites** workflow here does that for the website
+and the docs, once the commit has passed its own CI. Dispatch it to publish
+at once. To take a change back, revert it on `main`.
 Core owns the Pages worker, headers and installer endpoints.
 
 ## Releases
@@ -211,7 +212,7 @@ Releases are published via GitHub Actions.
 - A merge to `alpha` creates a `vX.Y.Z-alpha.N` prerelease.
 - A merge to `beta` creates a `vX.Y.Z-beta.N` prerelease.
 - A merge to `stable` creates a `vX.Y.Z` release.
-- A tag builds macOS artifacts, deploys the public sites, and publishes a GitHub release.
+- A tag builds macOS artifacts, deploys the hosted app, demo and installer, and publishes a GitHub release.
 
 The release workflow requires two protected secrets:
 

@@ -1,0 +1,191 @@
+name: Publish sites
+# Puts oore.build and docs.oore.build live from the main branch of their own
+# repositories, whatever the state of Oore's releases. It runs here because
+# this repository holds the Pages credentials and the installer that shares
+# oore.build with the website.
+on:
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Publish both sites even if they are already current
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-sites
+  cancel-in-progress: false
+
+env:
+  CLOUDFLARE_ACCOUNT_ID: bf288a8d0e450c22157076593bc1f6be
+
+jobs:
+  check:
+    name: Compare main with the live sites
+    if: github.repository == 'oore-ci/oore' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      website: ${{ steps.compare.outputs.website }}
+      docs: ${{ steps.compare.outputs.docs }}
+      docs-sha: ${{ steps.compare.outputs.docs-sha }}
+      contracts: ${{ steps.compare.outputs.contracts }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: compare
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ inputs.force || false }}
+        run: |
+          set -euo pipefail
+          # Empty when the site has no such file yet: it then gets published.
+          live() {
+            curl -fsSL --retry 3 --max-time 30 "https://$1/version.json?run=$GITHUB_RUN_ID" |
+              jq -r '[.commit, .contracts // empty] | join(" ")' 2>/dev/null || true
+          }
+          website="$(bash tools/site-revision.sh website)"
+          docs="$(bash tools/site-revision.sh docs)"
+          # The API, CLI and pipeline reference pages come from core.
+          contracts="$(git rev-parse HEAD:contracts)"
+          live_website="$(live oore.build)"
+          live_docs="$(live docs.oore.build)"
+          echo "website: main $website, live ${live_website:-unknown}"
+          echo "docs: main $docs $contracts, live ${live_docs:-unknown}"
+          {
+            [[ "$FORCE" == true || "$live_website" != "$website" ]] && echo website=true || echo website=false
+            [[ "$FORCE" == true || "$live_docs" != "$docs $contracts" ]] && echo docs=true || echo docs=false
+            echo "docs-sha=$docs"
+            echo "contracts=$contracts"
+          } >> "$GITHUB_OUTPUT"
+
+  build-website:
+    needs: check
+    if: needs.check.outputs.website == 'true'
+    uses: ./.github/workflows/website.yml
+
+  build-docs:
+    name: Build docs
+    needs: check
+    if: needs.check.outputs.docs == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: contracts
+          path: core
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: oore-ci/oore-docs
+          ref: ${{ needs.check.outputs.docs-sha }}
+          persist-credentials: false
+          path: docs
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.4
+
+      - name: Build docs
+        working-directory: docs
+        env:
+          DOCS_COMMIT: ${{ needs.check.outputs.docs-sha }}
+          CONTRACTS: ${{ needs.check.outputs.contracts }}
+        run: |
+          make setup build CORE_DIR=../core
+          jq -n --arg commit "$DOCS_COMMIT" --arg contracts "$CONTRACTS" \
+            '{commit: $commit, contracts: $contracts}' > dist/version.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: docs-dist
+          path: docs/dist/
+          include-hidden-files: true
+          if-no-files-found: error
+          overwrite: true
+
+  deploy-website:
+    name: Publish oore.build
+    needs: build-website
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # A release publishes a new installer to this same Pages project. Take
+    # turns with it, or this job could put the previous installer back.
+    concurrency:
+      group: release-publication
+      queue: max
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.4
+
+      - name: Install deploy dependencies
+        run: bun install --frozen-lockfile
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: website-dist
+          path: dist/website
+      - name: Stage routing and keep the live installer
+        run: bash tools/stage-website.sh dist/website --live-installer
+      - name: Deploy
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          PAGES_BRANCH: stable
+          WRANGLER: ./node_modules/.bin/wrangler
+        run: |
+          PAGES_COMMIT_HASH="$(jq -er .commit dist/website/version.json)"
+          export PAGES_COMMIT_HASH PAGES_COMMIT_MESSAGE=oore-website
+          bash tools/deploy-pages-with-retry.sh deploy-site-dist
+      - name: Check the live installer is unchanged
+        run: bash tools/verify-live-installer.sh dist/website
+
+  deploy-docs:
+    name: Publish docs.oore.build
+    needs: build-docs
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.4
+
+      - name: Install deploy dependencies
+        run: bun install --frozen-lockfile
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: docs-dist
+          path: dist/docs
+      - name: Deploy
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          PAGES_BRANCH: stable
+          DOCS_DIST: dist/docs
+          WRANGLER: ./node_modules/.bin/wrangler
+        run: |
+          PAGES_COMMIT_HASH="$(jq -er .commit dist/docs/version.json)"
+          export PAGES_COMMIT_HASH PAGES_COMMIT_MESSAGE=oore-docs
+          bash tools/deploy-pages-with-retry.sh deploy-docs-dist
