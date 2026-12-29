@@ -31,7 +31,7 @@ impl AppFramework {
             AppFramework::ReactNative => "React Native",
             AppFramework::Expo => "Expo",
             AppFramework::Capacitor => "Capacitor",
-            AppFramework::Android => "native Android",
+            AppFramework::Android => "native app",
         }
     }
 }
@@ -173,12 +173,14 @@ fn gradle_modules(settings: &str) -> Vec<String> {
     modules
 }
 
-/// Whether a module's build file makes an app and not a library.
+/// Whether a module's build file makes an app and not a library. The plugin
+/// can hide behind any alias, but only an app has an application ID.
 fn builds_an_app(build_file: &str) -> bool {
     build_file.lines().map(without_comment).any(|line| {
         let alias = line.to_lowercase().replace(['.', '-', '_'], "");
         !line.contains("apply false")
             && (line.contains("com.android.application")
+                || (line.contains("applicationId") && !line.contains("applicationIdSuffix"))
                 || (alias.contains("alias(libsplugins") && alias.contains("androidapplication")))
     })
 }
@@ -267,11 +269,14 @@ fn detect_javascript(files: &AppFiles) -> Option<DetectedApp> {
         "debug" => "assembleDebug",
         _ => "assembleRelease",
     };
+    // A generated project is a new folder in every build, so only Gradle's
+    // build cache can carry work over.
+    let cached = if has_android { "" } else { " --build-cache" };
     let starters = if has_android || framework == AppFramework::Expo {
         vec![AppStarter {
             platform: BuildPlatform::Android,
             prepare,
-            build: format!("cd android && ./gradlew app:{task}"),
+            build: format!("cd android && ./gradlew app:{task}{cached}"),
             artifacts: vec!["android/app/build/outputs/apk/**/*.apk".to_string()],
         }]
     } else {
@@ -427,7 +432,7 @@ mod tests {
         );
         found.insert(
             "androidApp/build.gradle.kts".into(),
-            "plugins {\n  alias(libs.plugins.android.application)\n}".into(),
+            "plugins { alias(libs.plugins.android) }\nandroid { defaultConfig {\n  applicationId = \"a.b\"\n} }".into(),
         );
         let app = detect(&found).unwrap();
         assert_eq!(app.framework, AppFramework::Android);

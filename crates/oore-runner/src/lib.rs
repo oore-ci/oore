@@ -4727,7 +4727,15 @@ fn resolve_execution_plan(
         fallback = select_v1_platforms(fallback, &selected).map_err(anyhow::Error::msg)?;
     }
     let fallback_flutter = fallback.flutter_version.clone();
-    let plan = plan_execution_config(&fallback, true, build_play_bundle);
+    let mut plan = plan_execution_config(&fallback, true, build_play_bundle);
+    // Settings that build another kind of app: `flutter pub get` is the only
+    // step left that Oore adds, and it would fail.
+    let own_builds = !plan
+        .steps_in(StepPhase::Build)
+        .any(|step| step.source == "default");
+    if own_builds && !workspace.join("pubspec.yaml").exists() {
+        plan.steps.retain(|step| step.source != "default");
+    }
     Ok(ResolvedExecutionPlan::from_plan(
         plan,
         fvmrc_version,
@@ -9629,6 +9637,30 @@ mod tests {
                 .iter()
                 .all(|step| step.run != "flutter build apk --flavor legacy")
         );
+    }
+
+    #[test]
+    fn settings_for_another_framework_get_no_flutter_step() {
+        let workspace = TempDir::new("oore-other-framework");
+        let snapshot = json!({ "execution_config": {
+            "platforms": ["android"],
+            "commands": { "pre_build": ["npm ci"], "build": [], "post_build": [] },
+            "platform_commands": { "android": "cd android && ./gradlew app:assembleRelease" },
+            "artifact_patterns": ["android/app/build/outputs/apk/**/*.apk"],
+        }});
+        let steps = || {
+            let plan = resolve_execution_plan(workspace.path(), &snapshot, false).unwrap();
+            plan.steps
+                .iter()
+                .map(|step| step.run.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            steps(),
+            ["npm ci", "cd android && ./gradlew app:assembleRelease"]
+        );
+        workspace.write("pubspec.yaml", "name: a\n");
+        assert_eq!(steps()[0], "flutter pub get");
     }
 
     #[test]

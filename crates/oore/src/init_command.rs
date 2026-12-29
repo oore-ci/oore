@@ -1,14 +1,15 @@
-//! `oore init`: write a starter `.oore.yaml` for the Flutter app in a folder.
+//! `oore init`: write a starter `.oore.yaml` for the app in a folder.
 //!
-//! It reads `pubspec.yaml` and the platform folders the way the web UI's
-//! "Add your app" flow does, writes a version 2 file with one target per
-//! platform, and validates it with the runner's schema before saying so.
+//! It finds the app the way the web UI's "Add pipeline" does, writes a
+//! version 2 file with one target per platform, and validates it with the
+//! runner's schema before saying so.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
 use clap::Args;
+use oore_contract::app_starter::{self, AppFiles, AppFramework, AppStarter};
 use oore_contract::{BuildPlatform, parse_repository_config};
 
 #[derive(Debug, Args)]
@@ -41,7 +42,7 @@ const AGENTS_END: &str = "<!-- oore:end -->";
 /// published at https://docs.oore.build/build/automate/agent-instructions.
 pub const AGENT_INSTRUCTIONS: &str = include_str!("agent_instructions.md");
 
-const SKILL_HEADER: &str = "---\nname: oore\ndescription: Build, test and ship this Flutter app on Oore with the oore CLI. Use when asked to build the app, check a failed build, change .oore.yaml, or share a build with testers.\n---\n\n";
+const SKILL_HEADER: &str = "---\nname: oore\ndescription: Build, test and ship this mobile app on Oore with the oore CLI. Use when asked to build the app, check a failed build, change .oore.yaml, or share a build with testers.\n---\n\n";
 
 /// `existing` with the Oore section replaced, or added at the end.
 pub fn merge_agents_section(existing: &str) -> String {
@@ -108,9 +109,9 @@ fn handle_agents(args: &InitArgs) -> anyhow::Result<()> {
 #[derive(Debug, PartialEq, Eq)]
 pub struct DetectedApp {
     pub name: Option<String>,
-    pub platforms: Vec<BuildPlatform>,
-    /// A `test/` folder exists, so the file runs the tests.
-    pub has_tests: bool,
+    pub framework: AppFramework,
+    /// One target each, in order.
+    pub starters: Vec<AppStarter>,
 }
 
 /// Files whose presence says a platform folder holds a buildable app; the
@@ -143,27 +144,66 @@ fn read_pubspec(raw: &str) -> (Option<String>, bool) {
     (name, flutter)
 }
 
-pub fn detect(dir: &Path) -> anyhow::Result<DetectedApp> {
-    let pubspec_path = dir.join("pubspec.yaml");
-    let raw = fs::read_to_string(&pubspec_path).with_context(|| {
-        format!(
-            "{} has no pubspec.yaml; run oore init in a Flutter app's folder",
-            dir.display()
-        )
-    })?;
-    let (name, flutter) = read_pubspec(&raw);
-    if !flutter {
-        bail!(
-            "{} does not depend on Flutter; oore init writes Flutter pipelines",
-            pubspec_path.display()
-        );
+/// Texts of the files the shared detection reads, from a folder.
+fn app_files(dir: &Path) -> AppFiles {
+    let mut files = AppFiles::new();
+    let read = |files: &mut AppFiles, name: &str| {
+        if let Ok(text) = fs::read_to_string(dir.join(name)) {
+            files.insert(name.to_string(), text);
+        }
+    };
+    for name in app_starter::READ_FILES {
+        read(&mut files, name);
     }
-    let platforms = PLATFORM_MARKERS
+    for name in app_starter::gradle_module_files(&files) {
+        read(&mut files, &name);
+    }
+    for name in app_starter::PRESENT_FILES {
+        if dir.join(name).is_file() {
+            files.insert(name.to_string(), String::new());
+        }
+    }
+    files
+}
+
+fn detect_flutter(dir: &Path, name: Option<String>) -> anyhow::Result<DetectedApp> {
+    let mut prepare = vec![app_starter::StarterCommand {
+        name: "Get packages".to_string(),
+        run: "flutter pub get".to_string(),
+    }];
+    if dir.join("test").is_dir() {
+        prepare.push(app_starter::StarterCommand {
+            name: "Tests".to_string(),
+            run: "flutter test".to_string(),
+        });
+    }
+    let starters = PLATFORM_MARKERS
         .into_iter()
         .filter(|(_, markers)| markers.iter().any(|marker| dir.join(marker).is_file()))
-        .map(|(platform, _)| platform)
+        .map(|(platform, _)| {
+            let (build, artifacts) = match platform {
+                BuildPlatform::Android => (
+                    "flutter build apk --debug",
+                    "build/app/outputs/flutter-apk/*.apk",
+                ),
+                BuildPlatform::Ios => (
+                    "flutter build ipa --release --export-method ad-hoc",
+                    "build/ios/ipa/*.ipa",
+                ),
+                BuildPlatform::Macos => (
+                    "flutter build macos --release",
+                    "build/macos/Build/Products/Release/*.app",
+                ),
+            };
+            AppStarter {
+                platform,
+                prepare: prepare.clone(),
+                build: build.to_string(),
+                artifacts: vec![artifacts.to_string()],
+            }
+        })
         .collect::<Vec<_>>();
-    if platforms.is_empty() {
+    if starters.is_empty() {
         bail!(
             "{} has no android/, ios/ or macos/ app folder; run flutter create --platforms=android,ios . first",
             dir.display()
@@ -171,9 +211,54 @@ pub fn detect(dir: &Path) -> anyhow::Result<DetectedApp> {
     }
     Ok(DetectedApp {
         name,
-        platforms,
-        has_tests: dir.join("test").is_dir(),
+        framework: AppFramework::Flutter,
+        starters,
     })
+}
+
+pub fn detect(dir: &Path) -> anyhow::Result<DetectedApp> {
+    if let Ok(raw) = fs::read_to_string(dir.join("pubspec.yaml")) {
+        let (name, flutter) = read_pubspec(&raw);
+        if flutter {
+            return detect_flutter(dir, name);
+        }
+    }
+    let Some(app) = app_starter::detect(&app_files(dir)) else {
+        bail!(
+            "found no Flutter, React Native, Expo, Capacitor or Android app in {}. Run oore init in the folder that has the app's pubspec.yaml, package.json or settings.gradle. For any other app, write .oore.yaml by hand: https://docs.oore.build/reference/config/oore-yaml-v2",
+            dir.display()
+        );
+    };
+    if app.starters.is_empty() {
+        bail!(
+            "{} holds a {} app without an android/ folder, so there is nothing to build yet",
+            dir.display(),
+            app.framework.title()
+        );
+    }
+    Ok(DetectedApp {
+        name: app.name,
+        framework: app.framework,
+        starters: app.starters,
+    })
+}
+
+/// What the file says about a target, above its build command.
+fn target_comment(framework: AppFramework, platform: &BuildPlatform) -> &'static str {
+    match (platform, framework) {
+        (BuildPlatform::Ios, _) => {
+            "    # An ad hoc IPA for registered iPhones. Turn on iOS signing for the\n\
+             \x20   # pipeline in Oore before the first iOS build.\n"
+        }
+        (BuildPlatform::Macos, _) => "",
+        (BuildPlatform::Android, AppFramework::ReactNative | AppFramework::Expo) => {
+            "    # A release APK, because a debug one has no JavaScript in it. Until this\n\
+             \x20   # file names a keystore under signing, it has the project's own signing.\n"
+        }
+        (BuildPlatform::Android, _) => {
+            "    # A debug APK anyone on the team can install. No signing needed.\n"
+        }
+    }
 }
 
 /// The starter file for what `detect` found.
@@ -181,40 +266,37 @@ pub fn starter_file(app: &DetectedApp) -> String {
     let mut out = String::from(SCHEMA_LINE);
     out.push_str(&format!(
         "# Oore pipeline for {}, written by oore init.\n",
-        app.name.as_deref().unwrap_or("this app")
+        app.name.as_deref().unwrap_or("this app").replace('\n', " ")
     ));
     out.push_str(
         "# Oore reads this file from the commit it builds, so changes ride with the code.\n\
          # Reference: https://docs.oore.build/reference/config/oore-yaml-v2\n\
          version: 2\n\ntargets:\n",
     );
-    for platform in &app.platforms {
-        out.push_str(match platform {
-            BuildPlatform::Android => {
-                "  android:\n\
-                 \x20   # A debug APK anyone on the team can install. No signing needed.\n\
-                 \x20   build: flutter build apk --debug\n\
-                 \x20   artifacts: [build/app/outputs/flutter-apk/*.apk]\n"
-            }
-            BuildPlatform::Ios => {
-                "  ios:\n\
-                 \x20   # An ad hoc IPA for registered iPhones. Turn on iOS signing for the\n\
-                 \x20   # pipeline in Oore before the first iOS build.\n\
-                 \x20   build: flutter build ipa --release --export-method ad-hoc\n\
-                 \x20   artifacts: [build/ios/ipa/*.ipa]\n"
-            }
-            BuildPlatform::Macos => {
-                "  macos:\n\
-                 \x20   build: flutter build macos --release\n\
-                 \x20   artifacts: [build/macos/Build/Products/Release/*.app]\n"
-            }
-        });
+    for starter in &app.starters {
+        out.push_str(&format!(
+            "  {}:\n{}    build: {}\n    artifacts: [{}]\n",
+            starter.platform.as_str(),
+            target_comment(app.framework, &starter.platform),
+            starter.build,
+            starter.artifacts.join(", ")
+        ));
     }
-    out.push_str("\nsteps:\n  - name: Get packages\n    run: flutter pub get\n");
-    if app.has_tests {
-        out.push_str("  - name: Tests\n    run: flutter test\n");
+    // Every target of an app prepares the same way.
+    let prepare = app
+        .starters
+        .first()
+        .map_or(&[][..], |starter| &starter.prepare);
+    if !prepare.is_empty() {
+        out.push_str("\nsteps:\n");
+        for command in prepare {
+            out.push_str(&format!(
+                "  - name: {}\n    run: {}\n",
+                command.name, command.run
+            ));
+        }
+        out.push_str("  - build\n");
     }
-    out.push_str("  - build\n");
     out
 }
 
@@ -235,6 +317,11 @@ pub fn handle_init(args: InitArgs) -> anyhow::Result<()> {
         return handle_agents(&args);
     }
     let app = detect(&args.dir)?;
+    let platforms = app
+        .starters
+        .iter()
+        .map(|starter| starter.platform.clone())
+        .collect::<Vec<_>>();
     let file = starter_file(&app);
     // The runner's schema has the last word, so a bad template never lands.
     parse_repository_config(&file)
@@ -254,16 +341,21 @@ pub fn handle_init(args: InitArgs) -> anyhow::Result<()> {
     }
     fs::write(&path, &file).with_context(|| format!("failed to write {}", path.display()))?;
     println!(
-        "Wrote {} for {} ({}). It is valid.",
+        "Wrote {} for {} ({}, {}). It is valid.",
         path.display(),
         app.name.as_deref().unwrap_or("the app"),
-        platform_names(&app.platforms)
+        app.framework.title(),
+        platform_names(&platforms)
     );
     println!(
         "Next: commit and push it, then add the app in Oore. Oore finds the file and builds from it."
     );
-    if app.platforms.contains(&BuildPlatform::Ios) {
+    if platforms.contains(&BuildPlatform::Ios) {
         println!("iOS builds need signing: add a certificate and profiles to the pipeline first.");
+    } else if app.framework != AppFramework::Flutter && args.dir.join("ios").is_dir() {
+        println!(
+            "It has no iOS target: oore init writes one for Flutter apps only. Add your own command under targets.ios."
+        );
     }
     Ok(())
 }
@@ -297,10 +389,7 @@ mod tests {
         let dir = app_dir(&["android/app/build.gradle.kts", "ios/Podfile", "test/a.dart"]);
         let app = detect(&dir).unwrap();
         assert_eq!(app.name.as_deref(), Some("coin"));
-        assert_eq!(
-            app.platforms,
-            vec![BuildPlatform::Android, BuildPlatform::Ios]
-        );
+        assert_eq!(app.starters.len(), 2);
         let file = starter_file(&app);
         let config = parse_repository_config(&file).unwrap();
         assert_eq!(config.version(), 2);
@@ -387,10 +476,40 @@ mod tests {
     }
 
     #[test]
-    fn a_folder_without_flutter_is_refused() {
+    fn a_folder_without_an_app_is_refused() {
         let dir = app_dir(&[]);
         fs::write(dir.join("pubspec.yaml"), "name: tool\n").unwrap();
-        assert!(detect(&dir).unwrap_err().to_string().contains("Flutter"));
+        let error = detect(&dir).unwrap_err().to_string();
+        assert!(error.contains("found no Flutter, React Native"), "{error}");
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn other_frameworks_get_a_valid_file() {
+        let expo = app_dir(&["yarn.lock"]);
+        fs::remove_file(expo.join("pubspec.yaml")).unwrap();
+        fs::write(
+            expo.join("package.json"),
+            r#"{"name":"@acme/hello","scripts":{"test":"jest"},"dependencies":{"expo":"~58.0.0"}}"#,
+        )
+        .unwrap();
+        let native = app_dir(&["app/x"]);
+        fs::remove_file(native.join("pubspec.yaml")).unwrap();
+        fs::write(native.join("settings.gradle.kts"), "include(\":app\")\n").unwrap();
+        fs::write(
+            native.join("app/build.gradle.kts"),
+            "plugins { id(\"com.android.application\") }\n",
+        )
+        .unwrap();
+        for (dir, command, steps) in [
+            (expo, "npx expo prebuild --platform android", true),
+            (native, "./gradlew :app:assembleDebug", false),
+        ] {
+            let file = starter_file(&detect(&dir).unwrap());
+            assert_eq!(parse_repository_config(&file).unwrap().version(), 2);
+            assert!(file.contains(command), "{file}");
+            assert_eq!(file.contains("steps:"), steps);
+            let _ = fs::remove_dir_all(dir);
+        }
     }
 }
