@@ -26,7 +26,6 @@ if [[ ! -d "$ANDROID_HOME/platform-tools" ]]; then
     exit 1
   }
 fi
-flutter --version
 
 until curl -fsS "$OORE_DAEMON_URL/healthz" >/dev/null 2>&1; do sleep 2; done
 

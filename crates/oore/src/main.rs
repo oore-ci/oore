@@ -198,7 +198,7 @@ enum Commands {
     Config(ConfigArgs),
     /// Check the host and selected build-platform toolchains
     Doctor(DoctorArgs),
-    /// Write a starter .oore.yaml for the Flutter app in a folder
+    /// Write a starter .oore.yaml for the app in a folder
     Init(WithJson<init_command::InitArgs>),
     /// Validate repository pipeline files and list a pipeline's workflows
     Pipeline(PipelineArgs),
@@ -5434,7 +5434,7 @@ fn run_doctor_checks(args: DoctorArgs) -> anyhow::Result<()> {
     for (name, fallback) in [
         (
             "flutter",
-            "not installed; host builds need it, VM builds use the image's",
+            "not installed; Flutter builds on the host need it, VM builds use the image's",
         ),
         (
             "tart",
