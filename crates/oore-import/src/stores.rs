@@ -148,23 +148,41 @@ pub fn finish_signing(flow: &mut Flow, left_out: &BTreeSet<Platform>, notes: &mu
     }
 }
 
-/// One thing to do per secret the scripts read.
+/// One thing to do for the secrets the scripts read.
 pub fn note_secrets(secrets: &BTreeSet<String>, groups: &BTreeSet<String>, notes: &mut Notes) {
+    if secrets.is_empty() {
+        return;
+    }
     let from = if groups.is_empty() {
         String::new()
     } else {
         format!(
-            " Its value is in Codemagic's variable group{} {}.",
+            " Their values are in Codemagic's variable group{} {}.",
             if groups.len() == 1 { "" } else { "s" },
             groups.iter().cloned().collect::<Vec<_>>().join(", ")
         )
     };
-    for secret in secrets {
-        notes.command(
-            NoteKind::Todo,
-            None,
-            format!("Save the secret {secret}, which the steps read.{from}"),
-            format!("oore secret set {secret} --app <app>"),
-        );
-    }
+    let names: Vec<&str> = secrets.iter().map(String::as_str).collect();
+    let (what, command) = match names.as_slice() {
+        [one] => (
+            format!("the secret {one}"),
+            format!("oore secret set {one} --app <app>"),
+        ),
+        many => (
+            format!(
+                "these {} secrets, once per name: {}",
+                many.len(),
+                many.join(", ")
+            ),
+            "oore secret set <NAME> --app <app>".to_string(),
+        ),
+    };
+    notes.command(
+        NoteKind::Todo,
+        None,
+        format!(
+            "Save {what}. The steps read them, and Oore keeps no values from your old CI.{from}"
+        ),
+        command,
+    );
 }

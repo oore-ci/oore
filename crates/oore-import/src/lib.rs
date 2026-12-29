@@ -8,7 +8,9 @@
 mod assemble;
 mod codemagic;
 mod emit;
+mod fastlane;
 pub mod model;
+mod ruby;
 mod shell;
 mod stores;
 mod yaml;
@@ -19,7 +21,17 @@ pub use model::{Flow, Imported, Note, NoteKind, Platform, Repo, Source};
 use model::Notes;
 
 /// The files an import reads when they exist, relative to the repository.
-pub const FILES: [&str; 1] = [codemagic::FILE];
+pub const FILES: [&str; 9] = [
+    codemagic::FILE,
+    "fastlane/Fastfile",
+    "android/fastlane/Fastfile",
+    "ios/fastlane/Fastfile",
+    "pubspec.yaml",
+    "package.json",
+    "Gemfile",
+    "android/Gemfile",
+    "ios/Gemfile",
+];
 
 /// Folders whose `.yml` and `.yaml` files an import reads.
 pub const FOLDERS: [&str; 0] = [];
@@ -29,6 +41,9 @@ pub fn detect(repo: &Repo) -> Vec<Source> {
     let mut found = Vec::new();
     if repo.has(codemagic::FILE) {
         found.push(Source::Codemagic);
+    }
+    if fastlane::PLACES.iter().any(|(_, path)| repo.has(path)) {
+        found.push(Source::Fastlane);
     }
     found
 }
@@ -47,6 +62,7 @@ pub fn import(repo: &Repo, source: Option<Source>) -> Result<Imported, String> {
     let mut notes = Notes::default();
     let (flows, read) = match source {
         Source::Codemagic => codemagic::import(repo, &mut notes)?,
+        Source::Fastlane => fastlane::import(repo, &mut notes)?,
         other => return Err(format!("{} is not read yet", other.title())),
     };
     if flows.iter().all(|flow| flow.targets.is_empty()) {

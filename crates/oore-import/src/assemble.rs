@@ -16,6 +16,9 @@ pub struct RawStep {
     pub test_report: Option<String>,
     /// The folder it ran in, when not the repository root.
     pub dir: Option<String>,
+    /// The platforms it builds, when the script does not show it: a lane
+    /// of fastlane, a step of another CI.
+    pub builds: Vec<Platform>,
 }
 
 /// How one CI names things in its scripts.
@@ -363,7 +366,11 @@ pub fn add_steps(flow: &mut Flow, raw: Vec<RawStep>, dialect: &Dialect, notes: &
         }
         look_at_tools(&name, &script, &flow_name, &mut seen, notes);
 
-        let platforms = shell::build_platforms(&script);
+        let platforms = if step.builds.is_empty() {
+            shell::build_platforms(&script)
+        } else {
+            step.builds.clone()
+        };
         if platforms.is_empty() {
             let step = Step {
                 name,
@@ -381,7 +388,7 @@ pub fn add_steps(flow: &mut Flow, raw: Vec<RawStep>, dialect: &Dialect, notes: &
         let parts = if platforms.len() == 1 {
             vec![(platforms[0], script)]
         } else {
-            split_by_platform(&script).unwrap_or_else(|| {
+            split_by_platform(&script).filter(|_| step.builds.is_empty()).unwrap_or_else(|| {
                 notes.add(
                     NoteKind::Check,
                     Some(&flow_name),

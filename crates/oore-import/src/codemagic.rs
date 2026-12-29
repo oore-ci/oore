@@ -58,6 +58,7 @@ fn raw_steps(workflow: &Value) -> Vec<RawStep> {
             ignore_failure: bool_at(script, "ignore_failure").unwrap_or(false),
             test_report: report,
             dir: text_at(script, "working_directory").or_else(|| dir.clone()),
+            builds: Vec::new(),
         });
     }
     out
@@ -402,6 +403,7 @@ pub fn import(repo: &Repo, notes: &mut Notes) -> Result<(Vec<Flow>, Vec<String>)
     let mut own_tools = std::collections::BTreeSet::new();
     let mut groups = std::collections::BTreeSet::new();
     let mut secrets = std::collections::BTreeSet::new();
+    let lanes = crate::fastlane::load(repo);
     for (id, workflow) in workflows {
         let key = assemble::workflow_key(&id, &taken);
         taken.push(key.clone());
@@ -415,12 +417,16 @@ pub fn import(repo: &Repo, notes: &mut Notes) -> Result<(Vec<Flow>, Vec<String>)
         }
         groups.extend(environment(workflow, &mut flow, notes));
         triggers(workflow, &mut flow, notes);
-        let seen = assemble::add_steps(&mut flow, raw_steps(workflow), &DIALECT, notes);
+        let mut effects = crate::fastlane::Effects::default();
+        let steps = crate::fastlane::expand(raw_steps(workflow), &lanes, &mut effects);
+        let mut seen = assemble::add_steps(&mut flow, steps, &DIALECT, notes);
         tools.extend(seen.tools.iter().copied());
         own_tools.extend(seen.codemagic_tools.iter().copied());
         assemble::add_artifacts(&mut flow, &texts_at(workflow, "artifacts"), notes);
         assemble::default_artifacts(&mut flow);
         publishing(workflow, &mut flow, notes);
+        seen.signing.extend(effects.apply(&mut flow, notes));
+        secrets.extend(effects.env.iter().cloned());
         stores::finish_signing(&mut flow, &seen.signing, notes);
         secrets.extend(assemble::add_secrets(&mut flow, &DIALECT, &seen));
         if flow.targets.is_empty() && flow.steps().next().is_none() {
@@ -439,5 +445,7 @@ pub fn import(repo: &Repo, notes: &mut Notes) -> Result<(Vec<Flow>, Vec<String>)
     stores::note_secrets(&secrets, &groups, notes);
     assemble::note_codemagic_tools(&own_tools, notes);
     assemble::note_tools(&tools, notes);
-    Ok((flows, vec![FILE.to_string()]))
+    let mut read = vec![FILE.to_string()];
+    read.extend(lanes.into_iter().map(|file| file.path));
+    Ok((flows, read))
 }
