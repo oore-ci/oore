@@ -5,7 +5,7 @@
 FROM debian:bookworm-slim AS base
 RUN apt-get update \
   && apt-get install -y --no-install-recommends \
-    ca-certificates curl git jq openssl tini \
+    ca-certificates curl git jq openssh-client openssl tini \
   && rm -rf /var/lib/apt/lists/* \
   && useradd --create-home --uid 1000 oore \
   && install -d -o oore -g oore /data /join
@@ -22,6 +22,14 @@ ENV PATH=/opt/oore/bin:$PATH \
   OORE_DAEMON_URL=http://127.0.0.1:8787 \
   OORE_PUBLIC_URL=http://localhost:4173
 USER oore
+# Which release this is, for the Updates page.
+ARG RELEASE=
+ARG CHANNEL=
+RUN if [ -n "$RELEASE" ]; then \
+    mkdir ~/.oore && cd ~/.oore \
+    && echo "$RELEASE" > VERSION && echo "$CHANNEL" > CHANNEL \
+    && echo oore-ci/oore.build > GITHUB_REPO; \
+  fi
 VOLUME /data
 EXPOSE 4173
 HEALTHCHECK --interval=10s --timeout=5s --start-period=30s \

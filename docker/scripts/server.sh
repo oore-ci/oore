@@ -6,7 +6,7 @@ export OORE_WEB_URL="${OORE_WEB_URL:-$OORE_PUBLIC_URL}"
 
 oored run --listen 127.0.0.1:8787 &
 # The port is published to this computer only, or sits behind HTTPS.
-oore-web --listen 0.0.0.0:4173 --backend-url http://127.0.0.1:8787 \
+OORE_INSTALL_ROOT="$HOME/.oore" oore-web --listen 0.0.0.0:4173 --backend-url http://127.0.0.1:8787 \
   --browser-transport-protected &
 
 ready() {

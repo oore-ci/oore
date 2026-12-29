@@ -8,8 +8,9 @@ use base64::Engine as _;
 use clap::{Args, Subcommand, ValueEnum};
 use oore_contract::{
     AppStoreConnectKeyResponse, CreateProjectResponse, Credential, CredentialKind,
-    ListCredentialsResponse, ListPipelinesResponse, ListSourceRepositoriesResponse,
-    RepositoryConfigFilesResponse, SecretScope, StoreReadStatus,
+    ListCredentialsResponse, ListPipelinesResponse, ListProjectsResponse,
+    ListSourceRepositoriesResponse, Project, RepositoryConfigFilesResponse, SecretScope,
+    StoreReadStatus,
 };
 use serde_json::{Value, json};
 
@@ -267,6 +268,15 @@ async fn find_source(api: &Api, source: Option<&str>) -> anyhow::Result<Source> 
     }
 }
 
+/// The app of a repository, when it has just one.
+async fn app_of(api: &Api, repository_id: &str) -> anyhow::Result<Option<Project>> {
+    let url = api_url(api, &["projects"])?;
+    let list = get_all(api, url, "projects", "app list").await?;
+    let mut apps = decode::<ListProjectsResponse>(&list, "app list")?.projects;
+    apps.retain(|app| app.repository_id.as_deref() == Some(repository_id));
+    Ok((apps.len() == 1).then(|| apps.remove(0)))
+}
+
 pub(crate) async fn handle_app_add(args: AppAddArgs) -> anyhow::Result<()> {
     let api = Api::connect(&args.connection)?;
     let source = find_source(&api, args.source.as_deref()).await?;
@@ -283,9 +293,21 @@ pub(crate) async fn handle_app_add(args: AppAddArgs) -> anyhow::Result<()> {
     if let Some(branch) = &args.branch {
         body["default_branch"] = json!(branch);
     }
-    let url = api_url(&api, &["projects"])?;
-    let created = call(&api, reqwest::Method::POST, url, Some(&body), "app").await?;
-    let app = decode::<CreateProjectResponse>(&created, "app")?.project;
+    // Adding it again, such as after pushing its first Oore file, reads the
+    // repository again. Another name adds a second app of one repository.
+    let known = match &source {
+        Source::Repository { id, .. } if args.name.is_none() => app_of(&api, id).await?,
+        _ => None,
+    };
+    let is_new = known.is_none();
+    let app = match known {
+        Some(app) => app,
+        None => {
+            let url = api_url(&api, &["projects"])?;
+            let created = call(&api, reqwest::Method::POST, url, Some(&body), "app").await?;
+            decode::<CreateProjectResponse>(&created, "app")?.project
+        }
+    };
 
     // Reads the files now, so the pipelines can be named below.
     let refresh = ["projects", &app.id, "repository-config-files", "refresh"];
@@ -308,12 +330,15 @@ pub(crate) async fn handle_app_add(args: AppAddArgs) -> anyhow::Result<()> {
     let pipelines = get(&api, url, "pipeline list").await?;
     if args.json {
         return print_json(&json!({
-            "app": created["project"],
+            "app": app,
             "pipelines": pipelines["pipelines"],
             "problem": problem,
         }));
     }
-    println!("Added {} from {from}.", app.name);
+    match is_new {
+        true => println!("Added {} from {from}.", app.name),
+        false => println!("{} is in Oore already. Read {from} again.", app.name),
+    }
     if let Some(problem) = &problem {
         println!("It has no pipeline yet: {problem}");
     }
@@ -322,7 +347,9 @@ pub(crate) async fn handle_app_add(args: AppAddArgs) -> anyhow::Result<()> {
         println!("  {}/{}  {}", app.name, pipeline.name, pipeline.config_path);
     }
     if pipelines.pipelines.is_empty() && problem.is_none() {
-        println!("It has no Oore file yet. Run `oore init` in the repository, commit and push.");
+        println!(
+            "It has no Oore file yet. Run `oore init` in the repository, commit and push, then `oore app add {from}` again."
+        );
     }
     println!("Next: `oore next --app {}`", quoted(&app.name));
     Ok(())

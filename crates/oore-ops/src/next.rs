@@ -120,7 +120,7 @@ impl Op for NextSteps {
         steps.push(step(
             "It has a pipeline",
             detail.pipeline_count > 0,
-            "Run `oore init` in the repository, then commit and push the file.",
+            "Run `oore init` in the repository, commit and push the file, then `oore app add` to read it.",
             &["pipeline-file"],
         ));
 
