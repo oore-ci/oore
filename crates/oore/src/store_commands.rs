@@ -268,13 +268,21 @@ async fn find_source(api: &Api, source: Option<&str>) -> anyhow::Result<Source> 
     }
 }
 
-/// The app of a repository, when it has just one.
+/// The app that a repository already has.
 async fn app_of(api: &Api, repository_id: &str) -> anyhow::Result<Option<Project>> {
     let url = api_url(api, &["projects"])?;
     let list = get_all(api, url, "projects", "app list").await?;
     let mut apps = decode::<ListProjectsResponse>(&list, "app list")?.projects;
     apps.retain(|app| app.repository_id.as_deref() == Some(repository_id));
-    Ok((apps.len() == 1).then(|| apps.remove(0)))
+    if apps.len() > 1 {
+        let names: String = apps.iter().map(|app| format!("\n  {}", app.name)).collect();
+        return Err(
+            CliError::usage(format!("Oore has several apps of this repository:{names}"))
+                .with_hint("Pass --name to add another one.")
+                .into(),
+        );
+    }
+    Ok(apps.pop())
 }
 
 pub(crate) async fn handle_app_add(args: AppAddArgs) -> anyhow::Result<()> {

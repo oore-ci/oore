@@ -94,7 +94,7 @@ docker compose up -d
 docker compose exec oore link
 ```
 
-See [Run Oore in Docker](https://docs.oore.build/start/docker).
+The images start with v0.1.54. For an alpha, first put `OORE_VERSION=alpha` in a file named `.env` beside `compose.yaml`. See [Run Oore in Docker](https://docs.oore.build/start/docker).
 
 Then follow the docs for your first app:
 
