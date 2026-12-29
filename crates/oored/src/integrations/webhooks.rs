@@ -1030,6 +1030,29 @@ async fn process_claimed_webhook(
     let provider: String = row.get("provider");
     let payload: serde_json::Value = serde_json::from_str(&row.get::<String, _>("payload"))?;
 
+    // GitHub says the app was installed, removed or suspended, or was given
+    // other repositories. What is true now is read from GitHub, as "Sync"
+    // does: the payload decides nothing. A failed read is tried again with
+    // the webhook.
+    if provider == "github" && event_type.starts_with("installation") {
+        super::github::perform_sync(pool, encryption_key, &integration_id)
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!("failed to sync after a GitHub {event_type} event: {error}")
+            })?;
+    }
+
+    if provider == "github" && event_type == "check_run" && payload["action"] == "rerequested" {
+        return rerun_from_github_check(
+            pool,
+            encryption_key,
+            webhook_id,
+            &integration_id,
+            &payload,
+        )
+        .await;
+    }
+
     let event = match provider.as_str() {
         "github" => normalize_github_event(&event_type, &delivery_id, &integration_id, &payload),
         "gitlab" => {
@@ -1056,6 +1079,88 @@ async fn process_claimed_webhook(
     };
 
     process_webhook_event(pool, encryption_key, webhook_id, &event).await
+}
+
+/// Someone pressed "Re-run" on one of Oore's checks on GitHub. The build
+/// that owns the check runs again, publishing nothing.
+/// <https://docs.github.com/en/webhooks/webhook-events-and-payloads#check_run>
+async fn rerun_from_github_check(
+    pool: &sqlx::SqlitePool,
+    encryption_key: &[u8],
+    webhook_id: &str,
+    integration_id: &str,
+    payload: &serde_json::Value,
+) -> anyhow::Result<()> {
+    let check_run_id = json_id(payload.pointer("/check_run/id"));
+    let repository_id = json_id(payload.pointer("/repository/id"));
+    // Only a check Oore made, on a repository of this GitHub app.
+    let build_id: Option<String> = sqlx::query_scalar(
+        "SELECT c.build_id FROM scm_check_runs c \
+         JOIN pipelines p ON p.id = c.pipeline_id \
+         JOIN projects pr ON pr.id = p.project_id \
+         JOIN integration_repositories r ON r.id = pr.repository_id \
+         JOIN integration_installations i ON i.id = r.installation_id \
+         WHERE i.integration_id = ?1 AND r.external_id = ?2 AND c.external_id = ?3 \
+           AND c.build_id IS NOT NULL",
+    )
+    .bind(integration_id)
+    .bind(repository_id)
+    .bind(check_run_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some(build_id) = build_id else {
+        finish_webhook(
+            pool,
+            webhook_id,
+            "ignored",
+            Some("not a check of a build here"),
+        )
+        .await?;
+        return Ok(());
+    };
+    // "Re-run all" asks once per check, and a build has one check for each
+    // platform: the commit is built again once.
+    let running: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM builds WHERE source_build_id = ?1 \
+         AND status NOT IN ('succeeded', 'failed', 'canceled', 'timed_out', 'expired') LIMIT 1",
+    )
+    .bind(&build_id)
+    .fetch_optional(pool)
+    .await?;
+    if running.is_some() {
+        finish_webhook(pool, webhook_id, "ignored", Some("already running again")).await?;
+        return Ok(());
+    }
+
+    let actor = json_str(payload.pointer("/sender/login"));
+    match crate::builds::queue_rerun_by(
+        pool,
+        encryption_key,
+        crate::builds::RerunBy::CommitCheck {
+            actor: actor.as_deref(),
+            webhook_id,
+        },
+        build_id,
+        None,
+        None,
+    )
+    .await
+    {
+        Ok(build) => {
+            info!(webhook_id = %webhook_id, build_id = %build.id, "check re-run started a build");
+            finish_webhook(pool, webhook_id, "processed", None).await?;
+        }
+        // Usually contention. Trying again is safe: a delivery starts a
+        // build at most once.
+        Err((status, body)) if status.is_server_error() => {
+            anyhow::bail!("failed to re-run from a check: {}", body.0.error);
+        }
+        // The build still runs, or its source is no longer the app's.
+        Err((_, body)) => {
+            finish_webhook(pool, webhook_id, "ignored", Some(&body.0.error)).await?;
+        }
+    }
+    Ok(())
 }
 
 async fn record_webhook_processing_error(

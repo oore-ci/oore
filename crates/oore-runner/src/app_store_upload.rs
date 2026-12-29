@@ -294,6 +294,15 @@ fn is_duplicate_upload(output: &str) -> bool {
         || output.contains("already uploaded a build with build number")
 }
 
+/// Apple wants a higher build number: it has this one, or a higher one.
+/// The second wording is what current App Store Connect answers, with the
+/// number it has (<https://developer.apple.com/forums/thread/723790>). It
+/// does not say the same build is there, so it is no [`is_duplicate_upload`].
+fn is_build_number_refused(output: &str) -> bool {
+    is_duplicate_upload(output)
+        || output.contains("must be higher than the previously uploaded version")
+}
+
 /// Kills a process group when dropped, so altool cannot outlive its upload
 /// when the step is canceled or times out.
 struct ProcessGroupGuard(Option<libc::pid_t>);
@@ -475,7 +484,7 @@ async fn run_altool_with_retry(
         }
         match action {
             AltoolAction::Upload => {
-                let hint = if is_duplicate_upload(&combined) {
+                let hint = if is_build_number_refused(&combined) {
                     DUPLICATE_BUILD_HINT
                 } else {
                     ""
@@ -1154,6 +1163,31 @@ exit 1"#,
         .unwrap_err()
         .to_string();
         assert!(error.contains("Redundant Binary Upload"), "{error}");
+        assert!(error.contains("pubspec.yaml"), "{error}");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_build_number_apple_wants_higher_says_how_to_raise_it() {
+        let dir = test_dir("higher");
+        let program = fake_xcrun(
+            &dir,
+            r#"echo '{"product-errors":[{"message":"Validation failed","userInfo":{"NSLocalizedFailureReason":"The bundle version must be higher than the previously uploaded version: ‘41’."}}]}'
+exit 1"#,
+        );
+        let error = run_altool_with_retry(
+            AltoolAction::Upload,
+            &program,
+            Path::new("/tmp/Runner.ipa"),
+            &credentials(),
+            &dir.join("keys"),
+            Duration::from_secs(10),
+            Duration::ZERO,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("previously uploaded version"), "{error}");
         assert!(error.contains("pubspec.yaml"), "{error}");
         let _ = fs::remove_dir_all(dir);
     }

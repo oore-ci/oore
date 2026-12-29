@@ -51,7 +51,8 @@ pub trait GitLabCalls {
     async fn builds(&self, app: &App) -> Vec<Value>;
     /// Makes a webhook secret for the repository and returns it.
     async fn webhook_secret(&self, repository_id: &str) -> String;
-    /// The open problems Oore shows an operator.
+    /// The open problems with sources that Oore shows an operator. A
+    /// runner on a full disk is a problem of the machine the tests run on.
     async fn incidents(&self) -> Vec<Value>;
 }
 
@@ -158,7 +159,9 @@ impl GitLabCalls for Api {
     }
 
     async fn incidents(&self) -> Vec<Value> {
-        list(&self.get("/v1/operator-incidents").await, "incidents")
+        let mut all = list(&self.get("/v1/operator-incidents").await, "incidents");
+        all.retain(|incident| incident["resource_kind"] == "source");
+        all
     }
 }
 

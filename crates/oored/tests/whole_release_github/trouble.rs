@@ -6,7 +6,6 @@ use std::time::Duration;
 
 use oore_fakes::Fault;
 use oore_fakes::github::{GitHub, PullRequest};
-use reqwest::StatusCode;
 use serde_json::Value;
 
 use crate::harness::wait_for;
@@ -274,22 +273,21 @@ async fn an_installation_without_the_checks_permission_costs_the_check_and_not_t
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_uninstalled_app_leaves_its_apps_without_a_source_after_a_sync() {
+async fn an_uninstalled_app_leaves_its_apps_without_a_source() {
     let github = GitHub::start().await;
     let mirror = Mirror::new();
     let demo = Demo::start(&github, &mirror, ON).await;
 
     let gone = github.uninstall(demo.installed.id);
     demo.deliver(&gone).await;
-    let (status, synced) = demo.owner.sync(&demo.connected.integration_id).await;
 
-    assert_eq!(status, StatusCode::OK, "{synced}");
-    assert!(
-        demo.owner
-            .installations(&demo.connected.integration_id)
-            .await
-            .is_empty()
-    );
+    // GitHub's webhook is enough: nobody presses "Sync".
+    wait_for("Oore to forget the installation", || async {
+        let integration = &demo.connected.integration_id;
+        let installations = demo.owner.installations(integration).await;
+        installations.is_empty().then_some(())
+    })
+    .await;
     let project = demo.owner.app(&demo.app).await;
     assert!(project["repository_id"].is_null(), "{project}");
     let (status, refused) = demo

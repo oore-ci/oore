@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use oore_fakes::github::{Commit, GitHub, Repos};
+use oore_fakes::github::{Commit, GitHub, Repos, Webhook};
 use reqwest::StatusCode;
 use serde_json::json;
 
@@ -345,4 +345,134 @@ async fn a_sync_follows_what_changed_on_github() {
     assert_eq!(owner.installations(integration).await.len(), 1);
     let project = owner.app(&app).await;
     assert!(project["repository_id"].is_null(), "{project}");
+}
+
+/// GitHub tells an app when it is installed, suspended or removed, and when
+/// its repositories change
+/// (<https://docs.github.com/en/webhooks/webhook-events-and-payloads#installation>,
+/// `#installation_repositories`). Oore then reads from GitHub what is true,
+/// as "Sync" does, and nobody has to press it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn webhooks_about_the_installation_are_followed_without_a_sync() {
+    let github = GitHub::start().await;
+    github.create_repo("acme/app", true);
+    github.create_repo("acme/website", true);
+    github.push(
+        "acme/app",
+        "main",
+        Commit::new("first commit").write("README.md", "hi"),
+    );
+    github.user("mona");
+    github.create_repo("mona/notes", true);
+    let (oore, owner) = world::start(&github, &[]).await;
+    let (connected, installed) = world::connect(&oore, &owner, &github).await;
+    let integration = &connected.integration_id;
+    let repository_id = owner.repository_id(integration, "acme/app").await.unwrap();
+    let app = owner
+        .create_app_from_repository("Demo", &repository_id)
+        .await;
+    let hook = format!("{}/v1/webhooks/github", oore.url);
+    let deliver = async |webhooks: Vec<Webhook>| {
+        for webhook in &webhooks {
+            let answer = github.deliver(&hook, webhook).await.unwrap();
+            assert_eq!(
+                answer.status(),
+                StatusCode::OK,
+                "a {} webhook",
+                webhook.event
+            );
+        }
+    };
+    let repositories = async || names(&owner.repositories(integration).await, "full_name");
+    let accounts = async || names(&owner.installations(integration).await, "account_name");
+    let syncs = || {
+        github
+            .served
+            .shared
+            .requests
+            .count("GET", "/app/installations")
+    };
+
+    // One repository is taken away from the app.
+    deliver(github.remove_repos(installed.id, &["acme/website"])).await;
+    wait_for("Oore to stop listing the repository", || async {
+        (repositories().await == ["acme/app"]).then_some(())
+    })
+    .await;
+
+    // A suspended installation keeps what Oore knew of it.
+    let before = syncs();
+    deliver(github.suspend(installed.id)).await;
+    wait_for("Oore to ask GitHub after the suspension", || async {
+        (syncs() > before).then_some(())
+    })
+    .await;
+    assert_eq!(accounts().await, ["acme"]);
+    assert_eq!(repositories().await, ["acme/app"]);
+    deliver(github.unsuspend(installed.id)).await;
+
+    // An account this Oore has not heard of installs the app.
+    let on_mona = github.install(connected.app.id, "mona", Repos::All);
+    deliver(on_mona.webhooks).await;
+    wait_for("Oore to list the new installation", || async {
+        (accounts().await == ["acme", "mona"]).then_some(())
+    })
+    .await;
+    assert_eq!(repositories().await, ["acme/app", "mona/notes"]);
+
+    // The first account uninstalls the app: its installation and its
+    // repositories go, and the app made from one has no source any more.
+    deliver(github.uninstall(installed.id)).await;
+    wait_for("Oore to forget the installation", || async {
+        (accounts().await == ["mona"]).then_some(())
+    })
+    .await;
+    assert_eq!(repositories().await, ["mona/notes"]);
+    let project = owner.app(&app).await;
+    assert!(project["repository_id"].is_null(), "{project}");
+}
+
+/// Only GitHub's signature starts that sync, and the payload is not what
+/// Oore believes: a signed event about an installation that is not there
+/// changes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_installation_webhook_is_believed_only_as_far_as_github_confirms_it() {
+    let github = GitHub::start().await;
+    github.create_repo("acme/app", true);
+    let (oore, owner) = world::start(&github, &[]).await;
+    let (connected, installed) = world::connect(&oore, &owner, &github).await;
+    let integration = &connected.integration_id;
+    let hook = format!("{}/v1/webhooks/github", oore.url);
+    let syncs = || {
+        github
+            .served
+            .shared
+            .requests
+            .count("GET", "/app/installations")
+    };
+    let before = syncs();
+
+    // Signed with another secret: refused, and GitHub is not asked.
+    let payload = json!({
+        "action": "deleted",
+        "installation": { "id": installed.id, "app_id": connected.app.id },
+    });
+    let forged = github.webhook("installation", payload.clone(), "not-the-secret");
+    let answer = forged.send(&hook).await.unwrap();
+    assert_eq!(answer.status(), StatusCode::UNAUTHORIZED);
+
+    // Signed by the app, and not true: the installation is still there on
+    // GitHub, and so it is in Oore.
+    let secret = connected.app.webhook_secret.clone().unwrap_or_default();
+    let untrue = github.webhook("installation", payload, &secret);
+    let answer = untrue.send(&hook).await.unwrap();
+    assert_eq!(answer.status(), StatusCode::OK);
+    wait_for("Oore to ask GitHub", || async {
+        (syncs() > before).then_some(())
+    })
+    .await;
+    assert_eq!(syncs(), before + 1, "the refused webhook asked nothing");
+    assert_eq!(owner.installations(integration).await.len(), 1);
+    let repositories = owner.repositories(integration).await;
+    assert_eq!(names(&repositories, "full_name"), ["acme/app"]);
 }

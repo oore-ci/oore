@@ -18,5 +18,6 @@ mod harness;
 mod common;
 mod connect;
 mod crashlytics;
+mod queue;
 mod rollout;
 mod vitals;

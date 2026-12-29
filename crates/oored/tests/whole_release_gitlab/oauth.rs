@@ -351,3 +351,65 @@ async fn a_renewal_whose_answer_is_lost_ends_in_a_request_to_reconnect() {
     let (status, answer) = owner.sync(&source).await;
     assert_eq!(status, 200, "{answer}");
 }
+
+/// Oore renews by its own clock. When GitLab ends an access token sooner,
+/// its 401 is checked with `GET /user`
+/// (<https://docs.gitlab.com/api/rest/troubleshooting/#status-code-401>) and
+/// answered with one renewal, not with a broken source.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_access_token_gitlab_ended_early_is_renewed_once_and_the_source_stays() {
+    let (gitlab, _oore, owner, source, _, _, _) = connected().await;
+    let requests = &gitlab.served.shared.requests;
+    let renewals = || {
+        let asked = requests.matching("POST", "/oauth/token");
+        let renewals = asked
+            .into_iter()
+            .filter(|asked| asked.body.contains("grant_type=refresh_token"));
+        renewals.map(|asked| asked.status).collect::<Vec<_>>()
+    };
+    // Three hours pass at GitLab only: its two-hour token is over, and
+    // Oore's clock says it is not.
+    gitlab
+        .served
+        .shared
+        .clock
+        .advance(Duration::from_secs(3 * 3600));
+
+    // The request that meets the 401 fails, and says GitLab's answer.
+    let (status, answer) = owner.sync(&source).await;
+    assert_eq!(status, 502, "{answer}");
+    assert_eq!(renewals(), [200], "one renewal");
+    assert_eq!(owner.source(&source).await["status"], "active");
+    assert!(owner.incidents().await.is_empty());
+
+    // The next one works with the new token, and renews nothing.
+    let (status, answer) = owner.sync(&source).await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(renewals(), [200]);
+}
+
+/// The user revoked Oore's access on GitLab: the access token and the
+/// refresh token are both refused, and the source asks to be reconnected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn access_revoked_on_gitlab_breaks_the_source_after_one_try_to_renew() {
+    let (gitlab, _oore, owner, source, _, _, _) = connected().await;
+    let requests = &gitlab.served.shared.requests;
+    let listing = requests.matching("GET", "/api/v4/projects");
+    let authorization = listing[0].authorization.clone().unwrap_or_default();
+    gitlab.revoke(authorization.trim_start_matches("Bearer "));
+
+    let (status, answer) = owner.sync(&source).await;
+
+    assert_eq!(status, 502, "{answer}");
+    let broken = owner.source(&source).await;
+    assert_eq!(broken["status"], "error");
+    assert_eq!(broken["status_reason"], "rejected");
+    let incidents = owner.incidents().await;
+    assert_eq!(incidents.len(), 1, "{incidents:?}");
+    assert_eq!(incidents[0]["repair_action"], "Reconnect GitLab");
+    let renewals = requests.matching("POST", "/oauth/token");
+    let renewals = renewals
+        .iter()
+        .filter(|asked| asked.body.contains("grant_type=refresh_token"));
+    assert_eq!(renewals.count(), 1);
+}

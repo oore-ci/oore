@@ -1,11 +1,10 @@
-//! The test as a Mac runner, for the one thing a real runner cannot do here.
+//! The test as a Mac runner, for tests about the daemon alone.
 //!
-//! A real runner uploads to App Store Connect only an IPA it signed itself,
-//! and it signs only on a Mac with Xcode. So for an App Store build the test
-//! speaks the runner's protocol to the daemon: it registers a runner, claims
-//! the build, stores an IPA with the facts a signing runner attaches to it,
-//! plays `altool` against the stand-in, and reports the upload. The daemon
-//! cannot tell the difference, and the daemon is what is under test.
+//! The test speaks the runner's protocol to the daemon: it registers a
+//! runner, claims the build, stores an IPA with the facts a signing runner
+//! attaches to it, plays `altool` against the stand-in, and reports the
+//! upload. The daemon cannot tell the difference. The real runner's upload
+//! is in `real_upload`.
 //!
 //! Every request here is one the real runner makes
 //! (`crates/oored/src/runners.rs`, `artifacts.rs`, `pipeline_publish.rs`).

@@ -2686,6 +2686,20 @@ pub async fn rerun_build(
     Ok((StatusCode::CREATED, Json(RerunBuildResponse { build })))
 }
 
+/// Who asked for a build to run again.
+pub(crate) enum RerunBy<'a> {
+    Person(&'a AuthUser),
+    /// Someone pressed "Re-run" on Oore's check on GitHub. Anyone who may
+    /// write to the repository can, with no account in Oore, so this build
+    /// publishes nothing: it only says again whether the commit builds.
+    CommitCheck {
+        /// The GitHub login that pressed it.
+        actor: Option<&'a str>,
+        /// The delivery, which starts a build at most once.
+        webhook_id: &'a str,
+    },
+}
+
 /// Queue a new build from a finished one. With `retry_steps`, the new build
 /// only runs those steps against the source build's stored artifacts.
 pub(crate) async fn queue_rerun(
@@ -2695,7 +2709,33 @@ pub(crate) async fn queue_rerun(
     retry_steps: Option<Vec<String>>,
     send: Option<&crate::build_send::Sending>,
 ) -> Result<Build, ApiFailure> {
-    let pool = &state.db;
+    queue_rerun_by(
+        &state.db,
+        &state.encryption_key,
+        RerunBy::Person(auth),
+        build_id,
+        retry_steps,
+        send,
+    )
+    .await
+}
+
+pub(crate) async fn queue_rerun_by(
+    pool: &sqlx::SqlitePool,
+    encryption_key: &[u8],
+    by: RerunBy<'_>,
+    build_id: String,
+    retry_steps: Option<Vec<String>>,
+    send: Option<&crate::build_send::Sending>,
+) -> Result<Build, ApiFailure> {
+    let (actor, actor_user_id, webhook_id) = match &by {
+        RerunBy::Person(auth) => (
+            Some(auth.0.email.as_str()),
+            Some(auth.0.user_id.as_str()),
+            None,
+        ),
+        RerunBy::CommitCheck { actor, webhook_id } => (*actor, None, Some(*webhook_id)),
+    };
 
     let source_row = sqlx::query(
         "SELECT id, project_id, pipeline_id, build_number, status, \
@@ -2721,13 +2761,15 @@ pub(crate) async fn queue_rerun(
     let pipeline_id: String = source_row.get("pipeline_id");
     let source_build_number: i64 = source_row.get("build_number");
 
-    crate::project_rbac::require_project_access(
-        pool,
-        &auth.0,
-        &project_id,
-        ProjectPermission::TriggerBuild,
-    )
-    .await?;
+    if let RerunBy::Person(auth) = &by {
+        crate::project_rbac::require_project_access(
+            pool,
+            &auth.0,
+            &project_id,
+            ProjectPermission::TriggerBuild,
+        )
+        .await?;
+    }
 
     // A rerun must remain bound to the exact source an Owner/Admin currently
     // trusts for this project. Legacy snapshots can be upgraded only when
@@ -2800,6 +2842,9 @@ pub(crate) async fn queue_rerun(
     if let Some(send) = send {
         send.write_to(&mut config_snapshot);
     }
+    if matches!(by, RerunBy::CommitCheck { .. }) {
+        crate::build_send::publish_nothing(&mut config_snapshot);
+    }
     // A rerun follows the pipeline's current timeout and approval policy. A
     // build that was gated stays gated, whatever event started it.
     let pipeline_row =
@@ -2862,16 +2907,20 @@ pub(crate) async fn queue_rerun(
             build_id: &new_build_id,
             project_id: &project_id,
             pipeline_id: &pipeline_id,
-            actor: Some(&auth.0.email),
+            actor,
             event_type: Some(event_type),
             trigger_ref: trigger_ref.as_deref(),
             commit_sha: commit_sha.as_deref(),
             branch: branch.as_deref(),
             changelog: changelog.as_deref(),
             config_snapshot: &config_snapshot_str,
-            webhook_id: None,
+            webhook_id,
             now,
-            trigger_type: "manual",
+            trigger_type: if webhook_id.is_some() {
+                "webhook"
+            } else {
+                "manual"
+            },
             source_build_id: Some(&build_id),
             cancel_previous: false,
             approval_required,
@@ -2911,14 +2960,17 @@ pub(crate) async fn queue_rerun(
             steps.join(", "),
             source_build_number
         ),
+        None if webhook_id.is_some() => format!(
+            "re-run of build #{source_build_number} from its check on GitHub, publishing nothing"
+        ),
         None => format!("re-run of build #{}", source_build_number),
     };
     record_initial_event_and_notify(
         pool,
-        &state.encryption_key,
+        encryption_key,
         &new_build_id,
-        Some(&auth.0.email),
-        Some(&auth.0.user_id),
+        actor,
+        actor_user_id,
         &base_reason,
         approval_required,
         now,
@@ -2929,15 +2981,15 @@ pub(crate) async fn queue_rerun(
         "project_id": project_id,
         "pipeline_id": pipeline_id,
         "build_number": build.build_number,
-        "trigger_type": "manual",
+        "trigger_type": if webhook_id.is_some() { "webhook" } else { "manual" },
         "source_build_id": build_id,
         "retry_steps": retry_steps,
-        "created_by": auth.0.email,
+        "created_by": actor,
     })
     .to_string();
     crate::store::audit_event(
         pool,
-        Some(&auth.0.user_id),
+        actor_user_id,
         if retry_steps.is_some() {
             "build_step_retry"
         } else {

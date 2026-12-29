@@ -4643,6 +4643,72 @@ fn require_runner_labels(
     Ok(())
 }
 
+/// Whether this runner is inside a whole-release test: App Store Connect is
+/// replaced by a stand-in on this machine. Only then may a build without a
+/// Mac and without signing reach the upload step, with a text file a test
+/// wrote in place of a signed IPA, so that the runner's own preflight,
+/// `xcrun altool` call and report are tested.
+///
+/// It cannot matter in production: [`Service::stand_in`] is `Some` only for a
+/// plain `http://` loopback address in the runner's environment, which no
+/// installation sets, and the file taken is text that is no IPA to Apple.
+///
+/// [`Service::stand_in`]: oore_contract::service_urls::Service::stand_in
+fn app_store_stand_in_is_set() -> bool {
+    oore_contract::service_urls::Service::AppStoreConnect
+        .stand_in()
+        .is_some()
+}
+
+/// The one collected `.ipa` a whole-release test's build wrote for the
+/// stand-in `altool`, with what a signing runner would attach to it. The file
+/// is text: a first line `stand-in IPA`, then `bundle_id=`, `version=` and
+/// `build_number=` lines. Only called when [`app_store_stand_in_is_set`].
+fn stand_in_signed_ipa(
+    workspace: &Path,
+    artifact_patterns: &[String],
+) -> Option<(PathBuf, serde_json::Value)> {
+    let mut found = walk_artifact_candidates(workspace)
+        .into_iter()
+        .filter(|path| path.extension().is_some_and(|extension| extension == "ipa"))
+        .filter(|path| {
+            path.strip_prefix(workspace)
+                .ok()
+                .and_then(Path::to_str)
+                .is_some_and(|relative| {
+                    artifact_patterns
+                        .iter()
+                        .any(|pattern| artifact_pattern_matches(pattern, relative))
+                })
+        })
+        .filter_map(|path| {
+            // A real IPA is a zip archive, far larger and not text.
+            let small = fs::metadata(&path).is_ok_and(|file| file.len() <= 4096);
+            let text = small.then(|| fs::read_to_string(&path).ok()).flatten()?;
+            let mut lines = text.lines();
+            (lines.next() == Some("stand-in IPA")).then_some(())?;
+            let field = |name: &str| {
+                text.lines()
+                    .find_map(|line| line.strip_prefix(name)?.strip_prefix('='))
+                    .map(str::to_string)
+            };
+            let metadata = serde_json::json!({
+                "ios_app": {
+                    "bundle_identifier": field("bundle_id")?,
+                    "version": field("version")?,
+                    "build_number": field("build_number")?,
+                },
+                "ios_signing": {
+                    "source": "stand_in",
+                    "effective_export_method": "app-store-connect",
+                },
+            });
+            Some((path, metadata))
+        });
+    let only = found.next()?;
+    found.next().is_none().then_some(only)
+}
+
 /// Runners on Linux build Android on the host. Stop before any command runs
 /// when the plan needs a Mac, which the scheduler prevents unless a
 /// repository file asks for more than the pipeline does.
@@ -5503,13 +5569,23 @@ async fn execute_build_steps(
     };
     let execution_plan = match resolve_execution_plan(&workspace, snapshot, build_play_bundle)
         .and_then(|plan| {
-            require_host_can_build(std::env::consts::OS, &plan.platforms, plan.isolation)?;
+            // A whole-release test builds its stand-in IPA on any host.
+            let os = if app_store_stand_in_is_set() {
+                "macos"
+            } else {
+                std::env::consts::OS
+            };
+            require_host_can_build(os, &plan.platforms, plan.isolation)?;
             Ok(plan)
         })
         .and_then(|plan| apply_secret_references(plan, &secrets))
     {
         Ok(plan) => plan,
-        Err(e) => return (steps, Err(e)),
+        Err(e) => {
+            // No step runs, so the log would end after the checkout.
+            rjob.stderr(log_seq, &format!("[oore-plan] {e:#}")).await;
+            return (steps, Err(e));
+        }
     };
     *file_size_budgets = Some(execution_plan.size_budgets.clone());
     let version_code =
@@ -6379,6 +6455,14 @@ Install the required tooling on the runner, set isolation: vm, or override build
                 "iOS signing bundle was provided, but no Flutter iOS build command was executed"
             )),
         );
+    }
+    if signed_ipa_path.is_none()
+        && app_store_stand_in_is_set()
+        && let Some((path, metadata)) =
+            stand_in_signed_ipa(&workspace, &execution_plan.artifact_patterns)
+    {
+        signed_ipa_path = Some(path);
+        ios_artifact_metadata = Some(metadata);
     }
 
     let artifacts_started = now_unix();
@@ -10169,6 +10253,42 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("isolation: vm"), "{error}");
+    }
+
+    #[test]
+    fn a_stand_in_ipa_is_taken_only_when_it_is_the_one_collected_and_says_so() {
+        let patterns = ["build/ios/ipa/*.ipa".to_string()];
+        let text = "stand-in IPA\nbundle_id=com.shop\nversion=1.2.0\nbuild_number=7\n";
+        let workspace = TempDir::new("oore-stand-in-ipa");
+        workspace.write("build/ios/ipa/Runner.ipa", text);
+        workspace.write("elsewhere/Other.ipa", text);
+        let (path, metadata) =
+            super::stand_in_signed_ipa(workspace.path(), &patterns).expect("the stand-in IPA");
+        assert_eq!(path, workspace.join("build/ios/ipa/Runner.ipa"));
+        assert_eq!(
+            metadata,
+            json!({
+                "ios_app": {
+                    "bundle_identifier": "com.shop",
+                    "version": "1.2.0",
+                    "build_number": "7",
+                },
+                "ios_signing": {
+                    "source": "stand_in",
+                    "effective_export_method": "app-store-connect",
+                },
+            })
+        );
+
+        // A second one, or a file that does not say it is a stand-in.
+        workspace.write("build/ios/ipa/Second.ipa", text);
+        assert!(super::stand_in_signed_ipa(workspace.path(), &patterns).is_none());
+        let workspace = TempDir::new("oore-real-ipa");
+        workspace.write(
+            "build/ios/ipa/Runner.ipa",
+            "PK\u{3}\u{4}bundle_id=com.shop\n",
+        );
+        assert!(super::stand_in_signed_ipa(workspace.path(), &patterns).is_none());
     }
 
     #[test]

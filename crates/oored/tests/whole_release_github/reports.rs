@@ -253,9 +253,6 @@ async fn a_pull_request_gets_one_comment_that_each_build_updates() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "Oore subscribes to check_run in its manifest but does nothing with \
-            `check_run.rerequested`, so GitHub's Re-run button on Oore's check starts no build: \
-            https://docs.github.com/en/webhooks/webhook-events-and-payloads#check_run"]
 async fn rerunning_the_check_on_github_starts_a_new_build() {
     let github = GitHub::start().await;
     let mirror = Mirror::new();
@@ -277,4 +274,15 @@ async fn rerunning_the_check_on_github_starts_a_new_build() {
         .filter(|build| build.json["commit_sha"] == pushed.sha.as_str())
         .count();
     assert_eq!(of_commit, 2, "the re-run built the commit again");
+    let again = builds
+        .iter()
+        .find(|build| build.json["source_build_id"] == first.id.as_str())
+        .expect("a build made from the first one");
+    assert_eq!(again.json["trigger_type"], "webhook", "{:#}", again.json);
+    assert_eq!(again.json["trigger_event"], "rerun");
+    assert_eq!(
+        again.json["trigger_actor"],
+        rerequested[0].payload["sender"]["login"]
+    );
+    demo.owner.wait_for_build_to_succeed(&again.id).await;
 }

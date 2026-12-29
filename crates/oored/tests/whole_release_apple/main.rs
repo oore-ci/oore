@@ -2,20 +2,12 @@
 //! public HTTP API, with the App Store Connect stand-in (`oore-fakes`) where
 //! Apple would be.
 //!
-//! The runner's upload itself (`xcrun altool`) cannot run here yet: a
-//! runner only uploads an IPA it signed, and it only signs on a Mac. So a
-//! test plays the runner for that one build, over the runner's own protocol
-//! (`runner`), and plays `altool` against the stand-in's upload route.
-//! Everything after the upload is the daemon's, and is what these tests are
-//! about.
-//!
-//! Ignored tests are of two kinds, told apart by their reason:
-//! - "slow: waits for the App Store monitor": right, and one to three
-//!   minutes long, because the daemon reads App Store Connect on a 60-second
-//!   timer that nothing in its API can hurry. They pass, side by side, with
-//!   `cargo test -p oored --test whole_release_apple monitor:: -- --ignored`.
-//! - "Oore bug, not fixed" / "Oore does not survive this": they fail until
-//!   the bug named in the reason is fixed.
+//! The upload is tested two ways. In `real_upload` the real runner builds a
+//! stand-in IPA and calls `xcrun altool`, which is a script of the test
+//! (`xcrun`). Elsewhere a test plays the runner for the build, over the
+//! runner's own protocol (`runner`), which is quicker and lets a test stop
+//! half way. Everything after the upload is the daemon's: its App Store
+//! monitor, which a new upload and every release control wake at once.
 
 #[allow(dead_code, reason = "shared with the whole_release target")]
 #[path = "../whole_release/api.rs"]
@@ -32,7 +24,6 @@ mod asc;
 mod console;
 mod keys;
 mod monitor;
-#[cfg(target_os = "linux")]
 mod real_upload;
 mod runner;
 mod stage;

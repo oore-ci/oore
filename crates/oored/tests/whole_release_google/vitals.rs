@@ -1,11 +1,10 @@
 //! Android vitals: the crash and ANR rates and the top issues Google Play
 //! reports for an app, read through Oore's health API as Home shows them.
 
-use std::time::{Duration as StdDuration, Instant};
-
 use chrono::Duration;
 use oore_fakes::Fault;
 use oore_fakes::google::Google;
+use oore_fakes::google::play::Status;
 use oore_fakes::google::reporting::{Issue, IssueKind, MetricSet};
 use serde_json::{Value, json};
 
@@ -14,7 +13,6 @@ use crate::common::{
     GoogleApi, PACKAGE, SERVICE_ACCOUNT, Setup, VERSION_CODE, google_knows_the_app, nothing,
     oore_with_a_pipeline_and_no_runner, oore_with_a_release_pipeline,
 };
-use crate::harness::wait_for;
 
 const REPORTING_PATH: &str = "/v1beta1/apps/*";
 
@@ -321,24 +319,6 @@ async fn a_quota_refusal_that_asks_for_a_long_wait_is_shown_and_google_is_left_a
     assert_eq!(app["status"]["problem"]["code"], "unavailable", "{app}");
 }
 
-/// Waits for `look` to answer, for at most `limit`.
-async fn within<T, F: Future<Output = Option<T>>>(
-    limit: StdDuration,
-    mut look: impl FnMut() -> F,
-) -> Option<T> {
-    let started = Instant::now();
-    loop {
-        if let Some(found) = look().await {
-            return Some(found);
-        }
-        if started.elapsed() >= limit {
-            return None;
-        }
-        tokio::task::yield_now().await;
-        tokio::time::sleep(StdDuration::from_millis(20)).await;
-    }
-}
-
 /// The body of the query the rollout monitor sends for one version's crash rate.
 fn asked_for_the_versions_crash_rate(google: &Google) -> bool {
     google
@@ -354,8 +334,33 @@ fn asked_for_the_versions_crash_rate(google: &Google) -> bool {
         })
 }
 
+/// A release at 10% of production whose schedule allows a 2% crash rate.
+async fn a_rollout_with_a_crash_limit(google: &Google) -> (Setup, String) {
+    let setup = oore_with_a_release_pipeline(google, "track: production, rollout: 0.1").await;
+    let (_build, release) = setup.release().await;
+    let id = release["id"].as_str().expect("a release id").to_string();
+    let policy = json!({
+        "steps": [0.1, 0.5, 1.0],
+        "interval_hours": 24.0,
+        "crash_rate_threshold": 0.02,
+    });
+    // The schedule's limit is set by taking the schedule off and on again.
+    setup.owner.act_ok(&id, "detach_schedule", nothing()).await;
+    let scheduled = setup
+        .owner
+        .act_ok(&id, "attach_schedule", json!({ "policy": policy }))
+        .await;
+    assert_eq!(scheduled["policy"]["crash_rate_threshold"], 0.02);
+    (setup, id)
+}
+
+fn production(google: &Google) -> (Status, Option<f64>) {
+    let track = google.play.track(PACKAGE, "production");
+    assert_eq!(track.len(), 1, "{track:?}");
+    (track[0].status, track[0].user_fraction)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "slow: the rollout monitor runs on a 60-second timer and no API call triggers it"]
 async fn a_rollout_whose_crash_rate_is_over_its_limit_is_halted() {
     let google = Google::start().await;
     google_knows_the_app(&google);
@@ -363,40 +368,62 @@ async fn a_rollout_whose_crash_rate_is_over_its_limit_is_halted() {
     google
         .reporting
         .set_crash_rate(PACKAGE, VERSION_CODE, &day(&google, 2), 0.05);
-    let setup = oore_with_a_release_pipeline(&google, "track: production, rollout: 0.1").await;
+    let (setup, id) = a_rollout_with_a_crash_limit(&google).await;
     let owner: &Api = &setup.owner;
-    let (_build, release) = setup.release().await;
-    let id = release["id"].as_str().expect("a release id");
-    let policy = json!({
-        "steps": [0.1, 0.5, 1.0],
-        "interval_hours": 24.0,
-        "crash_rate_threshold": 0.02,
-    });
-    // The schedule's limit is set by taking the schedule off and on again.
-    owner.act_ok(id, "detach_schedule", nothing()).await;
-    let scheduled = owner
-        .act_ok(id, "attach_schedule", json!({ "policy": policy }))
-        .await;
-    assert_eq!(scheduled["policy"]["crash_rate_threshold"], 0.02);
 
-    wait_for("the rollout monitor to ask for the crash rate", || async {
-        asked_for_the_versions_crash_rate(&google).then_some(())
-    })
-    .await;
-    let halted = within(StdDuration::from_secs(10), || async {
-        let release = owner.release(id).await;
-        (release["state"] == "halted").then_some(release)
-    })
-    .await;
+    // "Check the store again now": the rollout monitor's check, made at once.
+    let halted = owner.act_ok(&id, "retry", nothing()).await;
 
-    let release = match halted {
-        Some(release) => release,
-        None => panic!(
-            "Google reported a 5% crash rate and the rollout was not halted: {}",
-            owner.release(id).await
+    assert!(asked_for_the_versions_crash_rate(&google));
+    assert_eq!(halted["state"], "halted", "{halted}");
+    assert_eq!(halted["rollout_fraction"], 0.1);
+    assert_eq!(halted["crash_rate"], 0.05);
+    assert_eq!(production(&google), (Status::Halted, Some(0.1)));
+    let history = owner.history(&id).await;
+    assert_eq!(
+        history
+            .last()
+            .map(|(state, reason)| (state.as_str(), reason.as_str())),
+        Some(("halted", "crash rate 5.00% reached the 2.00% threshold"))
+    );
+    // Checking a halted rollout again changes nothing at Google.
+    let commits = google.play.committed_edits(PACKAGE).len();
+    let again = owner.act_ok(&id, "retry", nothing()).await;
+    assert_eq!(again["state"], "halted");
+    assert_eq!(google.play.committed_edits(PACKAGE).len(), commits);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_check_now_of_a_healthy_rollout_reads_the_crash_rate_once_and_changes_nothing() {
+    let google = Google::start().await;
+    google_knows_the_app(&google);
+    // 1% of the sessions of this version crash; the rollout allows 2%.
+    google
+        .reporting
+        .set_crash_rate(PACKAGE, VERSION_CODE, &day(&google, 2), 0.01);
+    let (setup, id) = a_rollout_with_a_crash_limit(&google).await;
+    let commits = google.play.committed_edits(PACKAGE).len();
+    google.served.shared.requests.clear();
+
+    let checked = setup.owner.act_ok(&id, "retry", nothing()).await;
+
+    assert_eq!(checked["state"], "rolling", "{checked}");
+    assert_eq!(checked["rollout_fraction"], 0.1);
+    assert_eq!(checked["crash_rate"], 0.01);
+    assert_eq!(production(&google), (Status::InProgress, Some(0.1)));
+    assert_eq!(google.play.committed_edits(PACKAGE).len(), commits);
+    // One wake is one pass: one read of the track and one of the crash rate.
+    let requests = &google.served.shared.requests;
+    assert_eq!(
+        requests.count(
+            "GET",
+            "/androidpublisher/v3/applications/*/edits/*/tracks/*"
         ),
-    };
-    assert_eq!(release["crash_rate"], 0.05);
-    let track = google.play.track(PACKAGE, "production");
-    assert_eq!(track[0].status, oore_fakes::google::play::Status::Halted);
+        1
+    );
+    assert_eq!(
+        requests.count("POST", "/v1beta1/apps/*/crashRateMetricSet:query"),
+        1
+    );
+    assert!(google.play.open_edits(PACKAGE).is_empty());
 }

@@ -1,9 +1,6 @@
 //! The release after the upload: Oore's App Store monitor reads Apple and
-//! moves the release on. The monitor runs on a 60-second timer that
-//! nothing in the API can hurry ("retry" only marks the release as due), so
-//! every test here takes one to three minutes and is ignored by default.
-//! They run side by side:
-//! `cargo test -p oored --test whole_release_apple -- --ignored`.
+//! moves the release on. A new upload and "retry" wake the monitor, so no
+//! test waits for its 60-second timer (`Stage::follow`).
 
 use oore_fakes::Fault;
 use oore_fakes::apple::{BetaReview, Processed, Review, Role};
@@ -62,7 +59,6 @@ fn only_submission(stage: &Stage) -> Value {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "slow: waits for the App Store monitor's 60-second timer"]
 async fn a_testflight_build_reaches_its_internal_group_with_what_to_test() {
     let stage = Stage::start("{ testflight: { group: QA } }").await;
     let group = stage
@@ -104,7 +100,6 @@ async fn a_testflight_build_reaches_its_internal_group_with_what_to_test() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "slow: waits for the App Store monitor's 60-second timer"]
 async fn a_build_apple_cannot_process_fails_the_release() {
     let stage = Stage::start("{ testflight: { group: QA } }").await;
     let group = stage
@@ -135,7 +130,6 @@ async fn a_build_apple_cannot_process_fails_the_release() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "slow: waits for the App Store monitor's 60-second timer"]
 async fn an_external_group_waits_for_beta_review_and_gets_the_build_once_approved() {
     let stage = Stage::start("{ testflight: { group: Friends } }").await;
     let group = stage
@@ -172,7 +166,6 @@ async fn an_external_group_waits_for_beta_review_and_gets_the_build_once_approve
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "slow: waits for the App Store monitor's 60-second timer"]
 async fn a_beta_review_rejection_is_shown_and_not_sent_again() {
     let stage = Stage::start("{ testflight: { group: Friends } }").await;
     stage
@@ -205,7 +198,6 @@ async fn a_beta_review_rejection_is_shown_and_not_sent_again() {
 /// The whole way to the store by hand: uploaded, processed, version made
 /// with "What's New" and the build, submitted, approved, held, released.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "slow: waits for the App Store monitor's 60-second timer"]
 async fn a_version_is_submitted_approved_and_released_when_the_owner_says_so() {
     let (stage, runner) = with_live_app(MANUAL).await;
     let ipa = next_ipa();
@@ -288,7 +280,6 @@ async fn a_version_is_submitted_approved_and_released_when_the_owner_says_so() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "slow: waits for the App Store monitor's 60-second timer"]
 async fn a_phased_release_starts_on_approval_and_can_be_paused_resumed_and_completed() {
     let (stage, runner) =
         with_live_app("{ app_store: { submit_for_review: true, phased_release: true } }").await;
@@ -344,7 +335,6 @@ async fn a_phased_release_starts_on_approval_and_can_be_paused_resumed_and_compl
 /// the store, says what to do, and sends nothing back by itself: the one
 /// submission stays as Apple left it until the owner resubmits.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "slow: waits for the App Store monitor's 60-second timer"]
 async fn a_rejection_is_shown_on_the_next_reading_and_only_the_owner_resubmits() {
     let (stage, runner) = with_live_app("{ app_store: { submit_for_review: true } }").await;
     let release = uploaded_and_processed(&stage, &runner, &next_ipa()).await;
@@ -422,7 +412,6 @@ async fn a_rejection_is_shown_on_the_next_reading_and_only_the_owner_resubmits()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "slow: waits for the App Store monitor's 60-second timer"]
 async fn a_submission_apple_blocks_is_shown_with_its_reasons_and_goes_through_once_they_are_gone() {
     let (stage, runner) = with_live_app(MANUAL).await;
     stage.apple.block_submission(
@@ -475,7 +464,6 @@ async fn a_submission_apple_blocks_is_shown_with_its_reasons_and_goes_through_on
 /// An app that was never on the store and whose listing nobody filled in:
 /// Apple lists everything that is missing and Oore passes the list on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "slow: waits for the App Store monitor's 60-second timer"]
 async fn a_first_version_without_a_listing_is_blocked_with_what_is_missing() {
     let stage = Stage::start(MANUAL).await;
     let runner = stage.runner().await;
@@ -507,7 +495,6 @@ async fn a_first_version_without_a_listing_is_blocked_with_what_is_missing() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "slow: waits for the App Store monitor's 60-second timer"]
 async fn a_second_version_while_one_waits_for_review_is_blocked_with_apples_reason() {
     let (stage, runner) = with_live_app(MANUAL).await;
     // Someone already has 1.1.0 waiting for review.
@@ -549,7 +536,6 @@ async fn a_second_version_while_one_waits_for_review_is_blocked_with_apples_reas
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "slow: waits for the App Store monitor's 60-second timer"]
 async fn a_key_revoked_after_the_upload_blocks_the_release_with_apples_answer() {
     let (stage, runner) = with_live_app(MANUAL).await;
     let release = stage.upload(&runner, &next_ipa(), None).await;
@@ -560,8 +546,11 @@ async fn a_key_revoked_after_the_upload_blocks_the_release_with_apples_answer() 
     let reason = detail["release"]["state_reason"]
         .as_str()
         .expect("a reason");
+    // The words the connection test uses for a key Apple turns down.
     assert!(
-        reason.contains("401") && reason.contains("NOT_AUTHORIZED"),
+        reason.starts_with("Apple did not accept this key: ")
+            && reason.contains("401")
+            && reason.contains("NOT_AUTHORIZED"),
         "{reason}"
     );
     assert!(offers(&detail["release"], "retry"));
@@ -576,7 +565,6 @@ async fn a_key_revoked_after_the_upload_blocks_the_release_with_apples_answer() 
 /// way. Oore shows the error on the release, keeps it where it is, and
 /// goes on once Apple answers again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "slow: waits for the App Store monitor's 60-second timer"]
 async fn a_rate_limit_mid_release_is_shown_and_the_release_goes_on_after_it() {
     let (stage, runner) = with_live_app(MANUAL).await;
     let release = uploaded_and_processed(&stage, &runner, &next_ipa()).await;
@@ -643,7 +631,6 @@ async fn after_a_lost_answer_to_submit() -> (Stage, Value) {
 /// Apple takes the "submit for review" and the answer is lost on the way.
 /// Oore tries the step again and Apple still has one submission.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "slow: waits for the App Store monitor's 60-second timer"]
 async fn a_lost_answer_to_submit_for_review_does_not_submit_twice() {
     let (stage, _) = after_a_lost_answer_to_submit().await;
     assert_eq!(
@@ -662,13 +649,6 @@ async fn a_lost_answer_to_submit_for_review_does_not_submit_twice() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "Oore bug, not fixed: after a lost answer to the submit, the retry starts the whole \
-            step again (app_store_publish.rs distribute_app_store) and attaches the build to a \
-            version that is now WAITING_FOR_REVIEW; Apple answers 409 and the release is shown \
-            Blocked (\"Attaching build to App Store version failed\") for good, while the version \
-            is in review. Every later pass repeats the same 409. Slow as well: needs the monitor. \
-            That a version in review cannot be changed: \
-            https://developer.apple.com/documentation/appstoreconnectapi/patch-v1-appstoreversions-_id_-relationships-build"]
 async fn after_a_lost_answer_to_submit_for_review_the_release_is_shown_in_review() {
     let (_stage, detail) = after_a_lost_answer_to_submit().await;
     assert_eq!(detail["release"]["state"], "in_review", "{detail}");
@@ -676,12 +656,6 @@ async fn after_a_lost_answer_to_submit_for_review_the_release_is_shown_in_review
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "Oore does not survive this (not fixed): asc.phased_release (app_store_connect.rs) \
-            reads GET /v1/appStoreVersions/{id}/appStoreVersionPhasedRelease and takes only \
-            200 with `data: null` for \"none\". Apple's reference lists 404 for the path; with the \
-            stand-in's `missing_to_one_is_404` the release is blocked (\"Phased release lookup \
-            failed (404 Not Found)\") before anything is submitted. Slow as well: needs the \
-            monitor. https://developer.apple.com/documentation/appstoreconnectapi/get-v1-appstoreversions-_id_-appstoreversionphasedrelease"]
 async fn a_404_for_a_version_without_a_phased_release_means_there_is_none() {
     let (stage, runner) = with_live_app(MANUAL).await;
     stage
@@ -699,7 +673,6 @@ async fn a_404_for_a_version_without_a_phased_release_means_there_is_none() {
 /// A Developer key uploads and passes the connection test; making the
 /// version is where Apple first says no, a monitor pass after processing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "slow: waits for the App Store monitor's 60-second timer"]
 async fn a_developer_key_is_refused_when_the_version_is_made() {
     let stage = Stage::start_with_role(MANUAL, Role::Developer).await;
     stage.apple.add_live_version(&stage.apple_app, "1.0.0", "1");
@@ -725,7 +698,6 @@ async fn a_developer_key_is_refused_when_the_version_is_made() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "slow: waits for the App Store monitor's 60-second timer"]
 async fn a_scheduled_release_is_sent_with_its_date_and_waits_for_it_once_approved() {
     let (stage, runner) = with_live_app(
         "{ app_store: { submit_for_review: true, release_type: scheduled, \

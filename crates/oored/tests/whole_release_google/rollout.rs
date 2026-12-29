@@ -366,59 +366,87 @@ async fn an_answer_lost_on_the_track_update_is_asked_again_and_the_change_commit
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_change_whose_commit_answer_is_lost_is_not_made_twice_and_oore_catches_up() {
+async fn a_change_whose_commit_answer_is_lost_is_shown_as_made_and_not_made_twice() {
     let google = Google::start().await;
     let (setup, id) = a_release_at_ten_percent(&google).await;
     let owner = &setup.owner;
     // Google commits the new rollout, and the answer never arrives.
+    google.served.shared.requests.clear();
     google
         .served
         .shared
         .faults
         .plant(Fault::on("POST", COMMIT_PATH).lose_reply().once());
 
-    let (status, _answer) = owner.act(&id, "raise", json!({ "fraction": 0.25 })).await;
+    let raised = owner
+        .act_ok(&id, "raise", json!({ "fraction": 0.25 }))
+        .await;
 
-    assert!(!status.is_success(), "Oore cannot say the change was made");
+    // Oore read the track, saw the change there, and says so.
+    assert_eq!(shown(&raised), ("rolling", 0.25));
     assert_eq!(production(&google), (Status::InProgress, Some(0.25)));
-    assert_eq!(commits(&google), 2, "the commit was not sent again");
-    assert_eq!(google.served.shared.requests.count("POST", COMMIT_PATH), 2);
+    assert_eq!(shown(&owner.release(&id).await), ("rolling", 0.25));
+    assert_eq!(commits(&google), 2, "the upload's commit and the change's");
+    assert_eq!(
+        google.served.shared.requests.count("POST", COMMIT_PATH),
+        1,
+        "the commit was not sent again"
+    );
+    assert!(google.play.open_edits(PACKAGE).is_empty());
+    let history = owner.history(&id).await;
+    let states: Vec<&str> = history.iter().map(|(state, _)| state.as_str()).collect();
+    assert_eq!(states, ["rolling", "rolling"], "{history:?}");
 
-    // The person presses the button again: Oore reads Play first, sees the
-    // rollout is already there, and changes nothing.
+    // Pressing the button again for the same percentage changes nothing.
     let (status, refused) = owner.act(&id, "raise", json!({ "fraction": 0.25 })).await;
 
     assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
-    assert_eq!(shown(&owner.release(&id).await), ("rolling", 0.25));
     assert_eq!(production(&google), (Status::InProgress, Some(0.25)));
     assert_eq!(commits(&google), 2);
-    assert!(google.play.open_edits(PACKAGE).is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "known gap, not fixed: after a lost commit answer Oore says \"The store did not accept the change\" (502 store_rejected) and keeps showing the old rollout until the next action or monitor pass, although Google made the change. The upload path already looks at the track in this case (runner: \"reply to the commit was lost\"); release_store.rs commit_or_discard does not. https://developers.google.com/android-publisher/api-ref/rest/v3/edits/commit"]
-async fn a_change_whose_commit_answer_is_lost_is_shown_as_made() {
+async fn a_lost_commit_answer_oore_cannot_look_into_is_an_error_and_a_check_shows_the_change() {
     let google = Google::start().await;
     let (setup, id) = a_release_at_ten_percent(&google).await;
     let owner = &setup.owner;
-    google
-        .served
-        .shared
-        .faults
-        .plant(Fault::on("POST", COMMIT_PATH).lose_reply().once());
+    // Google commits the new rollout and the answer never arrives; when
+    // Oore then reads the track (its third read: one before the change, one
+    // for it), Google refuses.
+    google.served.shared.requests.clear();
+    let faults = &google.served.shared.faults;
+    faults.plant(Fault::on("POST", COMMIT_PATH).lose_reply().once());
+    faults.plant(Fault::on("GET", TRACK_PATH).times(2));
+    faults.plant(
+        Fault::on("GET", TRACK_PATH)
+            .reply(
+                403,
+                r#"{"error":{"code":403,"message":"The caller does not have permission","status":"PERMISSION_DENIED"}}"#,
+            )
+            .once(),
+    );
 
-    let (_status, answer) = owner.act(&id, "raise", json!({ "fraction": 0.25 })).await;
+    let (status, refused) = owner.act(&id, "raise", json!({ "fraction": 0.25 })).await;
 
+    // Oore does not know, says so, and neither claims nor repeats the change.
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{refused}");
+    let message = refused["error"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("answer to the commit was lost")
+            && message.contains("check the store again"),
+        "{refused}"
+    );
+    assert_eq!(google.served.shared.requests.count("POST", COMMIT_PATH), 1);
+    assert_eq!(google.served.shared.requests.count("GET", TRACK_PATH), 3);
+    assert_eq!(shown(&owner.release(&id).await), ("rolling", 0.1));
     assert_eq!(production(&google), (Status::InProgress, Some(0.25)));
-    assert_ne!(
-        answer["code"], "store_rejected",
-        "Google did not refuse anything: {answer}"
-    );
-    assert_eq!(
-        shown(&owner.release(&id).await),
-        ("rolling", 0.25),
-        "Oore shows the rollout Google has"
-    );
+
+    // "Check the store again now" shows what Google has.
+    let checked = owner.act_ok(&id, "retry", nothing()).await;
+
+    assert_eq!(shown(&checked), ("rolling", 0.25));
+    assert_eq!(commits(&google), 2);
+    assert!(google.play.open_edits(PACKAGE).is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -478,25 +506,135 @@ async fn an_upload_play_holds_for_manual_review_is_recorded_as_blocked_until_som
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "known gap, not fixed: a rollout change committed with changesNotSentForReview=true is recorded as made (\"rolling\" at the new percentage), although Play holds it until someone sends it for review; release_store.rs commit_or_discard only logs HeldForReview. The upload path records \"blocked\" for the same answer. https://developers.google.com/android-publisher/api-ref/rest/v3/edits/commit"]
-async fn a_rollout_change_play_holds_for_manual_review_is_not_shown_as_made() {
+async fn a_rollout_change_play_holds_for_manual_review_is_blocked_until_someone_says_it_was_sent() {
     let google = Google::start().await;
     let (setup, id) = a_release_at_ten_percent(&google).await;
+    let owner = &setup.owner;
     // From now on Play cannot send this app's changes for review by itself.
     google.play.require_manual_review(PACKAGE, true);
 
-    let (_status, answer) = setup
-        .owner
-        .act(&id, "raise", json!({ "fraction": 0.25 }))
+    let held = owner
+        .act_ok(&id, "raise", json!({ "fraction": 0.25 }))
         .await;
 
     let committed = google.play.committed_edits(PACKAGE);
     assert_eq!(committed.len(), 2, "{committed:?}");
     assert!(!committed[1].sent_for_review, "Play holds the change");
-    let release = setup.owner.release(&id).await;
-    assert_ne!(
-        shown(&release),
-        ("rolling", 0.25),
-        "Oore says the rollout reached 25% of users, and nothing was sent: {answer}"
+    // Oore does not say the rollout reached 25% of users: nothing was sent.
+    assert_eq!(shown(&held), ("blocked", 0.25));
+    let reason = held["state_reason"].as_str().unwrap_or_default();
+    assert!(
+        reason.contains("Play Console holds this rollout change")
+            && reason.contains("Send for review"),
+        "{held}"
     );
+    let actions = held["allowed_actions"].as_array().expect("actions");
+    assert!(actions.contains(&json!("mark_sent_for_review")), "{held}");
+    assert!(!actions.contains(&json!("raise")), "{held}");
+    assert_eq!(shown(&owner.release(&id).await), ("blocked", 0.25));
+    // Nothing more goes to Google while the change waits.
+    let (status, refused) = owner.act(&id, "raise", json!({ "fraction": 0.5 })).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(commits(&google), 2);
+
+    // Someone presses "Send for review" in Play Console and says so in Oore.
+    let sent = owner.act_ok(&id, "mark_sent_for_review", nothing()).await;
+
+    assert_eq!(shown(&sent), ("rolling", 0.25));
+    assert_eq!(commits(&google), 2, "marking it tells Google nothing");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_halt_play_holds_for_manual_review_still_stops_oore_from_driving_the_rollout() {
+    let google = Google::start().await;
+    let (setup, id) = a_release_at_ten_percent(&google).await;
+    google.play.require_manual_review(PACKAGE, true);
+
+    let halted = setup.owner.act_ok(&id, "halt", nothing()).await;
+
+    assert_eq!(shown(&halted), ("halted", 0.1));
+    assert_eq!(production(&google), (Status::Halted, Some(0.1)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_made_in_play_console_shows_after_a_check_now_and_nothing_is_sent_to_google() {
+    let google = Google::start().await;
+    let (setup, id) = a_release_at_ten_percent(&google).await;
+    let owner = &setup.owner;
+    let release = owner.release(&id).await;
+    let actions = release["allowed_actions"].as_array().expect("actions");
+    assert!(actions.contains(&json!("retry")), "{release}");
+    // Someone raises the rollout to 50% in Play Console.
+    google
+        .play
+        .console_release(PACKAGE, "production", Release::staged(VERSION_CODE, 0.5));
+    assert_eq!(shown(&owner.release(&id).await), ("rolling", 0.1));
+
+    let checked = owner.act_ok(&id, "retry", nothing()).await;
+
+    assert_eq!(shown(&checked), ("rolling", 0.5));
+    assert_eq!(
+        owner
+            .history(&id)
+            .await
+            .last()
+            .map(|(_, reason)| reason.as_str()),
+        Some("Rollout changed in Play Console")
+    );
+    assert_eq!(commits(&google), 1, "a check commits nothing");
+    assert!(google.play.open_edits(PACKAGE).is_empty());
+
+    // Someone halts it there, then completes it; each check shows it.
+    google.play.console_release(
+        PACKAGE,
+        "production",
+        Release {
+            status: Status::Halted,
+            ..Release::staged(VERSION_CODE, 0.5)
+        },
+    );
+    let checked = owner.act_ok(&id, "retry", nothing()).await;
+    assert_eq!(shown(&checked), ("halted", 0.5));
+    google.play.console_release(
+        PACKAGE,
+        "production",
+        Release::new(Status::Completed, &[VERSION_CODE]),
+    );
+    let checked = owner.act_ok(&id, "retry", nothing()).await;
+    assert_eq!(shown(&checked), ("complete", 1.0));
+    assert_eq!(commits(&google), 1);
+    // A finished release is not checked any more.
+    let (status, refused) = owner.act(&id, "retry", nothing()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_quota_refusal_on_a_release_action_says_the_same_request_may_work_later() {
+    let google = Google::start().await;
+    let (setup, id) = a_release_at_ten_percent(&google).await;
+    google.served.shared.faults.plant(
+        Fault::on("PUT", TRACK_PATH)
+            .reply(
+                429,
+                r#"{"error":{"code":429,"message":"Quota exceeded for quota metric 'Queries'","status":"RESOURCE_EXHAUSTED"}}"#,
+            )
+            .header("Retry-After", "30")
+            .once(),
+    );
+
+    let (status, refused) = setup
+        .owner
+        .act(&id, "raise", json!({ "fraction": 0.25 }))
+        .await;
+
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{refused}");
+    assert_eq!(refused["code"], "store_rejected");
+    assert_eq!(refused["retryable"], true, "{refused}");
+    // A refusal that waiting does not cure stays as it was.
+    google.play.revoke(SERVICE_ACCOUNT, PACKAGE);
+    let (_status, refused) = setup
+        .owner
+        .act(&id, "raise", json!({ "fraction": 0.25 }))
+        .await;
+    assert_eq!(refused["retryable"], false, "{refused}");
 }

@@ -203,11 +203,6 @@ async fn a_rate_limited_sync_says_so_and_stays_away_from_apple_for_a_while() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "Oore bug, not fixed: allowed_actions (releases.rs) offers release_now for every \
-            `approved` release, also one Apple releases itself on a date (PENDING_APPLE_RELEASE). \
-            Apple documents the request for a version in Pending Developer Release only, and the \
-            stand-in answers 409 otherwise (that answer is the stand-in's reading, not a recorded \
-            one). https://developer.apple.com/documentation/appstoreconnectapi/post-v1-appstoreversionreleaserequests"]
 async fn release_now_is_only_offered_for_a_version_waiting_for_the_developer() {
     let (stage, version) =
         with_next_version(ReleaseType::Scheduled { hours_ahead: 48 }, false).await;
@@ -224,10 +219,10 @@ async fn release_now_is_only_offered_for_a_version_waiting_for_the_developer() {
     );
 }
 
-/// What happens today when the offer above is taken: Apple refuses, Oore
-/// passes the refusal on in words and changes nothing.
+/// Asking anyway (an old page, a script): Oore says no itself and sends
+/// nothing to Apple.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn release_now_on_a_scheduled_version_is_refused_with_apples_reason() {
+async fn release_now_on_a_scheduled_version_is_refused_without_asking_apple() {
     let (stage, version) =
         with_next_version(ReleaseType::Scheduled { hours_ahead: 48 }, false).await;
     let submission = stage.console().submit(&stage.apple_app, &version).await;
@@ -242,13 +237,16 @@ async fn release_now_on_a_scheduled_version_is_refused_with_apples_reason() {
         .owner
         .try_release_action(id(&release), "release_now")
         .await;
-    assert_eq!(status, 502);
-    assert_eq!(answer["code"], "store_rejected");
-    assert!(
-        answer["error"]
-            .as_str()
-            .is_some_and(|error| error.contains("PENDING_APPLE_RELEASE")),
-        "{answer}"
+    assert_eq!(status, 409);
+    assert_eq!(answer["code"], "invalid_release_state");
+    assert_eq!(
+        stage
+            .apple
+            .served
+            .shared
+            .requests
+            .count("POST", "/v1/appStoreVersionReleaseRequests"),
+        0
     );
     assert_eq!(stage.apple.version_state(&version), "PENDING_APPLE_RELEASE");
     let after = stage.owner.release(id(&release)).await;
@@ -256,10 +254,6 @@ async fn release_now_on_a_scheduled_version_is_refused_with_apples_reason() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "Oore bug, not fixed: store_sync adopts a live version as complete at 100% without \
-            reading its phased release, and a complete release is never read again, so a version \
-            on day 1 of 7 (1% of users) is shown as fully out and cannot be paused from Oore. \
-            https://developer.apple.com/documentation/appstoreconnectapi/appstoreversionphasedrelease"]
 async fn a_live_version_in_a_phased_release_is_found_as_rolling_out() {
     let (stage, version) = with_next_version(ReleaseType::AfterApproval, true).await;
     let submission = stage.console().submit(&stage.apple_app, &version).await;
@@ -278,5 +272,22 @@ async fn a_live_version_in_a_phased_release_is_found_as_rolling_out() {
             .as_f64()
             .is_some_and(|part| part < 1.0)
     );
+    assert_eq!(release["rollout_fraction"], 0.01, "day 1 of 7 is 1%");
+    assert_eq!(release["store_status"], "READY_FOR_DISTRIBUTION");
+    assert_eq!(
+        release["state_reason"],
+        "Found live on the App Store. Phased release in progress"
+    );
     assert!(offers(&release, "pause"));
+    assert!(!offers(&release, "raise"));
+
+    let paused = stage.owner.release_action(id(&release), "pause").await;
+    assert_eq!(paused["state"], "paused");
+    let phased = stage
+        .apple
+        .phased_release(&version)
+        .expect("a phased release");
+    assert_eq!(phased["attributes"]["phasedReleaseState"], "PAUSED");
+    // The next sync does not find it a second time.
+    assert_eq!(stage.owner.sync_stores(&stage.app).await["adopted"], 0);
 }

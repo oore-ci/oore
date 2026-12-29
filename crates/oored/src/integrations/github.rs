@@ -80,9 +80,14 @@ fn remote_mode_required_html() -> Response {
     )
 }
 
+/// The REST API version every request names, as GitHub asks
+/// (<https://docs.github.com/en/rest/about-the-rest-api/api-versions>).
+const GITHUB_API_VERSION: &str = "2022-11-28";
+
 fn github_request(builder: reqwest::RequestBuilder, auth: Option<&str>) -> reqwest::RequestBuilder {
     let req = builder
         .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
         .header("User-Agent", "oore-ci");
     match auth {
         Some(auth) => req.header("Authorization", auth),
@@ -1483,7 +1488,6 @@ async fn upsert_github_resource(
 
     let send = |request: reqwest::RequestBuilder, body: &serde_json::Value| {
         github_request(request, Some(&format!("Bearer {token}")))
-            .header("X-GitHub-Api-Version", "2022-11-28")
             .json(body)
             .send()
     };
@@ -1771,8 +1775,10 @@ async fn cleanup_stale_installations(
     synced_external_ids: &[String],
 ) -> Result<u64, String> {
     let synced_json = serde_json::json!(synced_external_ids).to_string();
+    // Reads first and then writes: a plain transaction that another writer
+    // overtakes is refused at once ("database is locked"), without waiting.
     let mut tx = pool
-        .begin()
+        .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(|e| format!("Failed to begin stale installation cleanup: {e}"))?;
 
@@ -1816,7 +1822,8 @@ async fn cleanup_stale_installations(
 /// Core sync logic — fetches installations and repos from GitHub, upserts them,
 /// and removes stale records that are no longer present on GitHub.
 ///
-/// Callable from both the authenticated handler and the unauthenticated install callback.
+/// Callable from the authenticated handler, the unauthenticated install
+/// callback, and a webhook about the app's installations.
 pub(crate) async fn perform_sync(
     pool: &sqlx::SqlitePool,
     encryption_key: &[u8],
@@ -2065,6 +2072,17 @@ pub(crate) mod tests {
     thread_local! {
         /// Set by a test; its runtime runs on the test's own thread.
         pub(crate) static API_BASE_URL: RefCell<Option<String>> = const { RefCell::new(None) };
+    }
+
+    #[test]
+    fn every_request_names_the_api_version() {
+        let client = reqwest::Client::new();
+        for auth in [None, Some("Bearer token")] {
+            let request = github_request(client.get("http://github.invalid/app"), auth)
+                .build()
+                .unwrap();
+            assert_eq!(request.headers()["x-github-api-version"], "2022-11-28");
+        }
     }
 
     #[test]

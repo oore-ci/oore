@@ -75,14 +75,11 @@ async fn a_token_that_expires_while_a_build_waits_fails_the_build_and_asks_for_a
     lab.wait_for_status(&next, "success").await;
 }
 
-/// Oore marks the source as broken on any 401, and a broken source takes
-/// no webhooks and gives out no code until something succeeds again. GitLab
-/// answers 401 for more than a dead token, and a proxy in front of it may
-/// too.
+/// GitLab answers 401 for more than a dead token, and a proxy in front of
+/// it may too. Oore asks `GET /user` with the same token, as GitLab says
+/// (<https://docs.gitlab.com/api/rest/troubleshooting/#status-code-401>),
+/// and only a 401 there too breaks the source.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "not fixed: one 401 from GitLab makes Oore refuse the source's webhooks \
-            (integrations/gitlab.rs classify_authenticated_gitlab_response); \
-            https://docs.gitlab.com/api/rest/troubleshooting/#status-codes"]
 async fn one_401_from_gitlab_does_not_cut_the_source_off() {
     let lab = Linked::start().await;
     let shared = &lab.gitlab.served.shared;
@@ -199,6 +196,33 @@ async fn a_token_of_a_reporter_builds_and_is_refused_the_status_once() {
     // The token itself is fine, and Oore does not say otherwise.
     assert_eq!(lab.owner.source(&lab.source).await["status"], "active");
     assert!(lab.owner.incidents().await.is_empty());
+    // The daemon's log names the role: the token has the `api` scope.
+    let log = std::fs::read_to_string(lab.oore.root().join("oored.log")).unwrap();
+    assert!(log.contains("needs at least the Developer role"), "{log}");
+}
+
+/// A read-only token is refused for its scope, and the log says that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_only_token_builds_and_the_log_says_which_scope_a_status_needs() {
+    let lab = Linked::start_with(false, &["read_api", "read_repository"]).await;
+
+    let (sha, build) = lab.build_a_push("One").await;
+
+    assert_eq!(build.status, "succeeded");
+    wait_for("the refusal of the status", || async {
+        lab.status_posts().contains(&403).then_some(())
+    })
+    .await;
+    assert!(lab.shown(&sha).is_empty());
+    let log = wait_for("the log line about the refusal", || async {
+        let log = std::fs::read_to_string(lab.oore.root().join("oored.log")).unwrap();
+        log.contains("GitLab refused the commit status")
+            .then_some(log)
+    })
+    .await;
+    assert!(log.contains("needs the api scope"), "{log}");
+    assert!(!log.contains("Developer role"), "{log}");
+    assert_eq!(lab.owner.source(&lab.source).await["status"], "active");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

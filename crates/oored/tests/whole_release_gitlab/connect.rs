@@ -2,6 +2,7 @@
 //! what it reads from a project, and what it tells the user about a token
 //! that will not do.
 
+use oore_fakes::Fault;
 use oore_fakes::gitlab::{Commit, GitLab, Namespace, Role};
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -121,25 +122,82 @@ async fn a_token_gitlab_does_not_take_is_refused_and_nothing_is_saved() {
     assert_eq!(listed["integrations"], json!([]), "{listed}");
 }
 
-/// Oore asks a new token for `read_api` and `read_repository` when a saved
-/// token is replaced (`replace_personal_token`), and for nothing when the
-/// source is first connected: the token below is saved as a healthy source
-/// that lists no project and can check nothing out.
+/// `read_user` reads `/user` and nothing of a project
+/// (<https://docs.gitlab.com/user/profile/personal_access_tokens/#personal-access-token-scopes>).
+/// Connecting asks for what replacing a token asks for.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "not fixed: connecting takes a token whose scopes cannot list projects; \
-            https://docs.gitlab.com/user/profile/personal_access_tokens/#personal-access-token-scopes"]
 async fn a_token_that_cannot_read_projects_is_refused_when_connecting() {
     let gitlab = GitLab::start().await;
     let (_oore, owner) = start_oore().await;
     let ada = gitlab.user("ada");
     gitlab.project(Namespace::User(ada), "app");
-    // `read_user` reads `/user`, which is all Oore asks before it saves.
-    let token = gitlab.personal_token(ada, &["read_user"], None);
 
-    let (status, answer) = owner.try_connect_token(gitlab.url(), &token).await;
+    for scopes in [&["read_user"][..], &["read_api"], &["read_repository"]] {
+        let token = gitlab.personal_token(ada, scopes, None);
+        let (status, answer) = owner.try_connect_token(gitlab.url(), &token).await;
+        assert_eq!(status, 400, "{scopes:?}: {answer}");
+        assert_eq!(answer["code"], "gitlab_scope_missing", "{answer}");
+        assert_eq!(
+            answer["error"],
+            "The token needs read_api and read_repository access"
+        );
+    }
 
-    assert_eq!(status, 400, "{answer}");
-    assert_eq!(answer["code"], "gitlab_scope_missing", "{answer}");
+    let listed = owner.get("/v1/integrations").await;
+    assert_eq!(listed["integrations"], json!([]), "{listed}");
+}
+
+/// A GitLab that cannot describe a token (`GET /personal_access_tokens/self`
+/// came with 15.5) still connects, as it did.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_gitlab_that_cannot_describe_a_token_still_connects() {
+    let gitlab = GitLab::start().await;
+    let (_oore, owner) = start_oore().await;
+    let ada = gitlab.user("ada");
+    gitlab.project(Namespace::User(ada), "app");
+    let token = gitlab.personal_token(ada, &["api"], None);
+    gitlab.served.shared.faults.plant(
+        Fault::on("GET", "/api/v4/personal_access_tokens/self")
+            .reply(404, r#"{"error":"404 Not Found"}"#),
+    );
+
+    let source = owner.connect_token(gitlab.url(), &token).await;
+
+    assert_eq!(owner.repositories(&source).await.len(), 1);
+}
+
+/// GitLab's API serves the avatar of a project and of a group, and nothing
+/// for a user's. A project under a user that has no avatar of its own gets
+/// none, and Oore asks GitLab for none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_project_under_a_user_has_no_avatar_and_oore_asks_for_none() {
+    let lab = Linked::start().await;
+
+    let repository = lab.owner.repository(&lab.source, "ada/app").await;
+    assert_eq!(repository["avatar_url"], Value::Null, "{repository}");
+    let app = lab.owner.app(&lab.app).await;
+    assert_eq!(app["repository_avatar_url"], Value::Null, "{app}");
+    // Oore looks for the app's picture in the background. Once it has
+    // looked, it has asked for no avatar and logged no error about one.
+    wait_for("Oore to look for the app's picture", || async {
+        let logos = lab.owner.get("/v1/project-logos").await;
+        (logos["pending"] == false).then_some(())
+    })
+    .await;
+    let requests = &lab.gitlab.served.shared.requests;
+    assert!(
+        requests
+            .matching("GET", "/api/v4/projects/*/avatar")
+            .is_empty()
+    );
+    let log = std::fs::read_to_string(lab.oore.root().join("oored.log")).unwrap();
+    assert!(!log.contains("avatar request failed"), "{log}");
+
+    // A project's own avatar is still shown.
+    lab.gitlab.set_avatar(lab.project, "image/png", PNG);
+    lab.owner.sync(&lab.source).await;
+    let repository = lab.owner.repository(&lab.source, "ada/app").await;
+    assert!(repository["avatar_url"].is_string(), "{repository}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

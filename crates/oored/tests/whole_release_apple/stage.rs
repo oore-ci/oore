@@ -49,16 +49,19 @@ impl Stage {
     }
 
     pub async fn start_with_role(publish: &str, role: Role) -> Self {
+        Self::start_with_files(&[(".oore.yaml", ios_pipeline(publish).as_bytes())], role).await
+    }
+
+    /// The same, with `files` as the repository: its `.oore.yaml` and what
+    /// that names.
+    pub async fn start_with_files(files: &[(&str, &[u8])], role: Role) -> Self {
         let apple = Apple::start().await;
         let apple_app = apple.add_app(BUNDLE_ID, "Whole Release");
         let key = apple.add_key(KEY_ID, ISSUER_ID, role);
         let oore =
             Oore::start_with(&[(Service::AppStoreConnect.env(), apple.served.url.clone())]).await;
         let owner = oore.sign_in_owner().await;
-        let repo = Repo::create(
-            oore.new_dir("repo"),
-            &[(".oore.yaml", ios_pipeline(publish).as_bytes())],
-        );
+        let repo = Repo::create(oore.new_dir("repo"), files);
         let app = owner.create_app("Demo", &repo.path).await;
         let stored_key = owner.add_app_store_key("Team key", &key).await;
         owner.connect_app_store(&app, &stored_key, BUNDLE_ID).await;

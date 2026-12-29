@@ -6,7 +6,7 @@ use serde_json::json;
 
 use crate::asc::AppStoreApi;
 use crate::runner::{Ipa, altool};
-use crate::stage::{BUNDLE_ID, Stage};
+use crate::stage::{BUNDLE_ID, ISSUER_ID, KEY_ID, Stage};
 
 const PUBLISH: &str = "{ app_store: { submit_for_review: true } }";
 
@@ -133,21 +133,23 @@ async fn an_upload_report_for_a_build_without_a_signed_ipa_is_refused() {
     assert!(stage.owner.releases(&stage.app).await.is_empty());
 }
 
-/// A pipeline set up from `.oore.yaml` alone gives the runner no App Store
-/// key: the publish plan is empty until the pipeline has iOS signing, which
-/// takes a Mac to set up. That is why these tests play the runner.
+/// The publish plan of a build whose file names an App Store upload carries
+/// the key of the app's App Store Connect connection. Here that holds without
+/// iOS signing, because Apple is a stand-in (`app_store_stand_in_is_set` in
+/// `app_store_publish.rs`); against Apple the plan is empty until the build
+/// exports for the App Store, which `signing_identities.rs`
+/// `app_store_uploads_follow_the_workflow_identity_and_the_app_key` covers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn without_ios_signing_the_runner_is_given_no_app_store_plan() {
+async fn the_upload_plan_carries_the_key_of_the_apps_connection() {
     let stage = Stage::start(PUBLISH).await;
     let runner = stage.runner().await;
     stage.owner.start_build(&stage.app, &stage.pipeline).await;
     let job = runner.claim().await;
     let plan = runner.publish_plan(&job).await;
-    assert!(plan["app_store"].is_null(), "{plan}");
-    assert!(
-        !plan.to_string().contains("PRIVATE KEY"),
-        "no key is handed out"
-    );
+    assert_eq!(plan["app_store"]["credentials"]["key_id"], KEY_ID, "{plan}");
+    assert_eq!(plan["app_store"]["credentials"]["issuer_id"], ISSUER_ID);
+    // Where the build goes is the file's to say; the runner applies it.
+    assert_eq!(plan["app_store"]["config"]["enabled"], true);
 }
 
 /// Registering a tester's device goes through the pipeline's iOS signing

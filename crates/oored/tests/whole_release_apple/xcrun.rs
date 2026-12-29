@@ -12,8 +12,7 @@
 //! The "IPA" it uploads is a text file from [`stand_in_ipa`], not a real
 //! archive: the script has no way to read an Info.plist out of a zip.
 //!
-//! Nothing uses the script but the tests below until the runner can be told
-//! to treat a test's IPA as signed for the App Store.
+//! `real_upload` runs the real runner with it.
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
