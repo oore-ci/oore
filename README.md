@@ -203,10 +203,10 @@ and every web bundle. The installed launcher in `bin/oore-web` still resolves
 ## Website
 
 The [oore.build source](https://github.com/oore-ci/oore-website) lives separately.
-Merging to its `main` puts the change live within about ten minutes, with no
-Oore release. The **Publish sites** workflow here does that for the website
-and the docs, once the commit has passed its own CI. Dispatch it to publish
-at once. To take a change back, revert it on `main`.
+Merging to its `main` puts the change live a few minutes later, with no Oore
+release. The **Publish sites** workflow here does that for the website
+and the docs. The site repository starts it once the commit has passed CI,
+with the `PUBLISH_SITES_TOKEN` secret. You can also dispatch it yourself. To take a change back, revert it on `main`.
 Core owns the Pages worker, headers and installer endpoints.
 
 ## Releases

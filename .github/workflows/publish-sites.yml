@@ -4,8 +4,10 @@ name: Publish sites
 # this repository holds the Pages credentials and the installer that shares
 # oore.build with the website.
 on:
+  # Each site repository dispatches this when its main passes Validate. The
+  # schedule only catches a missed one: GitHub starts it hours late.
   schedule:
-    - cron: '*/10 * * * *'
+    - cron: '37 * * * *'
   workflow_dispatch:
     inputs:
       force:

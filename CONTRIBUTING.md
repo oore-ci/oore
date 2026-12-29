@@ -78,8 +78,8 @@ refresh the ignored reference inputs from this checkout. Run
 
 ### Publishing
 
-**Publish sites** puts docs `main` live on docs.oore.build within about ten
-minutes, with the contracts from core `master`. It does not wait for a release
+**Publish sites** puts docs `main` live on docs.oore.build a few minutes after
+its CI passes, with the contracts from core `master`. It does not wait for a release
 or for the pin below. Say which version a feature arrives in when the docs for
 it merge before its stable release.
 
