@@ -2504,11 +2504,16 @@ pub enum AiProvider {
     #[default]
     Anthropic,
     OpenaiCompatible,
+    /// An organization's ChatGPT Business or Enterprise plan, through the
+    /// Codex CLI on the computer that runs Oore. `api_key` is an access token
+    /// of the workspace.
+    Chatgpt,
 }
 
 impl_string_enum!(AiProvider, err = "AI provider", {
     Anthropic => "anthropic",
     OpenaiCompatible => "openai_compatible",
+    Chatgpt => "chatgpt",
 });
 
 /// `GET /v1/settings/ai`: whether failed builds can be explained by a
@@ -2572,7 +2577,7 @@ pub struct AiSettingsTestResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     /// Why the call failed: `ai_auth_failed`, `ai_rate_limited`,
-    /// `ai_timeout`, `ai_refused` or `ai_provider_error`.
+    /// `ai_timeout`, `ai_refused`, `ai_codex_missing` or `ai_provider_error`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
     /// The provider's own words, when it gave some.

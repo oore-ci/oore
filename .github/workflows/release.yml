@@ -1028,9 +1028,8 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          # Runs the package installs of the arm64 image.
-          sudo apt-get update -qq && sudo apt-get install -y -qq qemu-user-static
           docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<< "$GITHUB_TOKEN"
+          # This builder brings its own emulator for the arm64 image.
           docker buildx create --use
           case "$RELEASE_TAG" in
             *-alpha.*) channel=alpha ;;
