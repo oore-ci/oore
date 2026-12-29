@@ -215,3 +215,92 @@ pub fn import(repo: &Repo, source: Option<Source>) -> Result<Imported, String> {
         yaml,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn repo(files: &[(&str, &str)]) -> Repo {
+        let mut repo = Repo::default();
+        for (path, text) in files {
+            repo.add(*path, *text);
+        }
+        repo
+    }
+
+    const CODEMAGIC: &str = "workflows:\n  release:\n    name: Release\n    environment:\n      android_signing:\n        - upload\n      vars:\n        TRACK: beta\n    triggering:\n      events: [push]\n      branch_patterns:\n        - pattern: main\n    scripts:\n      - name: Set up key.properties\n        script: echo \"storeFile=$CM_KEYSTORE_PATH\" > android/key.properties\n      - name: Test\n        script: flutter test\n      - name: Build\n        script: flutter build appbundle --release --build-number=$PROJECT_BUILD_NUMBER\n    artifacts:\n      - build/**/outputs/**/*.aab\n    publishing:\n      google_play:\n        credentials: $GCLOUD_KEY\n        track: $TRACK\n      slack:\n        channel: '#builds'\n";
+
+    #[test]
+    fn codemagic_keeps_the_build_and_leaves_signing_to_oore() {
+        let result = import(&repo(&[("codemagic.yaml", CODEMAGIC)]), None).expect("imports");
+        assert_eq!(result.source, Source::Codemagic);
+        let yaml = &result.yaml;
+        assert!(yaml.contains("signing: { android: upload }"), "{yaml}");
+        assert!(yaml.contains("flutter build appbundle --release"), "{yaml}");
+        assert!(yaml.contains("track: open"), "{yaml}");
+        assert!(yaml.contains("branches: [main]"), "{yaml}");
+        assert!(!yaml.contains("key.properties"), "{yaml}");
+        let kinds = |kind: NoteKind| result.notes.iter().filter(|note| note.kind == kind).count();
+        assert!(kinds(NoteKind::Todo) >= 2, "{:?}", result.notes);
+        assert!(
+            result
+                .notes
+                .iter()
+                .any(|note| note.kind == NoteKind::Dropped && note.text.contains("Slack"))
+        );
+    }
+
+    const GITHUB: &str = "name: Release\non:\n  push:\n    tags: ['v*']\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n      - uses: subosito/flutter-action@v2\n        with:\n          flutter-version: 3.24.0\n      - run: flutter test\n  build:\n    needs: test\n    runs-on: macos-latest\n    steps:\n      - uses: actions/checkout@v4\n      - uses: subosito/flutter-action@v2\n        with:\n          flutter-version: 3.24.0\n      - name: Build\n        run: flutter build ipa --release --dart-define=KEY=${{ secrets.API_KEY }}\n      - uses: actions/upload-artifact@v4\n        with:\n          path: build/ios/ipa/*.ipa\n";
+
+    #[test]
+    fn github_joins_needed_jobs_and_names_secrets() {
+        let result =
+            import(&repo(&[(".github/workflows/release.yml", GITHUB)]), None).expect("imports");
+        let yaml = &result.yaml;
+        assert!(yaml.contains("flutter: 3.24.0"), "{yaml}");
+        assert!(yaml.contains("flutter test"), "{yaml}");
+        assert!(yaml.contains("flutter build ipa --release"), "{yaml}");
+        assert!(yaml.contains("${{ secrets.API_KEY }}"), "{yaml}");
+        assert!(yaml.contains("'build/ios/ipa/*.ipa'"), "{yaml}");
+        assert!(yaml.contains("v*"), "{yaml}");
+        assert!(!yaml.contains("checkout"), "{yaml}");
+    }
+
+    const FASTFILE: &str = "default_platform(:android)\n\nplatform :android do\n  desc \"Ship to the beta track\"\n  lane :beta do\n    gradle(task: \"bundle\", build_type: \"Release\")\n    upload_to_play_store(track: \"beta\")\n  end\nend\n";
+
+    #[test]
+    fn fastlane_lane_of_plain_actions_becomes_commands() {
+        let result = import(&repo(&[("fastlane/Fastfile", FASTFILE)]), None).expect("imports");
+        let yaml = &result.yaml;
+        assert!(yaml.contains("gradlew"), "{yaml}");
+        assert!(yaml.contains("bundleRelease"), "{yaml}");
+        assert!(yaml.contains("track: open"), "{yaml}");
+        assert!(!yaml.contains("fastlane android beta"), "{yaml}");
+    }
+
+    #[test]
+    fn a_folder_with_two_setups_reads_the_one_asked_for() {
+        let both = repo(&[
+            ("codemagic.yaml", CODEMAGIC),
+            ("fastlane/Fastfile", FASTFILE),
+        ]);
+        assert_eq!(detect(&both), [Source::Codemagic, Source::Fastlane]);
+        let result = import(&both, Some(Source::Fastlane)).expect("imports");
+        assert_eq!(result.source, Source::Fastlane);
+        assert!(import(&both, Some(Source::Bitrise)).is_err());
+    }
+
+    #[test]
+    fn a_flutter_setup_that_only_tests_gets_a_build_started_by_hand() {
+        let tests = "on: [push]\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: flutter test\n";
+        let result = import(&repo(&[(".github/workflows/ci.yml", tests)]), None).expect("imports");
+        assert!(
+            result.yaml.contains("flutter build apk --debug"),
+            "{}",
+            result.yaml
+        );
+        let native = "on: [push]\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: npm test\n";
+        let error = import(&repo(&[(".github/workflows/ci.yml", native)]), None).unwrap_err();
+        assert!(error.contains("oore init"), "{error}");
+    }
+}

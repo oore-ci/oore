@@ -577,7 +577,7 @@ impl Reader<'_> {
             | "android-instrumented-test"
             | "android-build-for-ui-testing" => self.gradle(id, &inputs, title.as_deref()),
             "virtual-device-testing-for-android" | "virtual-device-testing-for-ios" => {
-                self.dropped("Tests on Firebase Test Lab are not carried over. A step with `device` runs tests on an emulator or simulator of the runner (oore docs device-testing).");
+                self.dropped("Tests on Firebase Test Lab are not carried over. A step with `device` runs tests on an emulator or simulator of the runner.");
             }
             "change-android-versioncode-and-versionname" => {
                 self.check("Bitrise wrote the version code into build.gradle. Oore gives every build $OORE_VERSION_CODE and $OORE_VERSION_NAME: read them in build.gradle, or pass them to Gradle in the build command.");
