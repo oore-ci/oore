@@ -2994,7 +2994,19 @@ fn normalize_stage_command_for_execution(
         && let Some(define_file) = dart_define_file
         && is_flutter_build_command(&normalized)
     {
-        normalized = with_dart_define_file(&normalized, define_file)?;
+        // The file is at the top of the workspace, where the step starts. A
+        // step that goes to the app's folder first, as in a monorepo, would
+        // look for it there.
+        let moves = normalized
+            .split(|c: char| c.is_whitespace() || "(;&|".contains(c))
+            .any(|word| matches!(word, "cd" | "pushd"));
+        normalized = if moves {
+            let from_top = format!("\"$oore_top\"/{define_file}");
+            let edited = with_dart_define_file(&normalized, &from_top)?;
+            format!("oore_top=\"$PWD\"; {edited}")
+        } else {
+            with_dart_define_file(&normalized, define_file)?
+        };
     }
     let mut ios_applied = false;
     if stage_name == "build"
@@ -10276,9 +10288,17 @@ mod tests {
                 "flutter build apk {define} && flutter build appbundle > log.txt 2>&1 {define} # both"
             )
         );
+        // A step that changes folder still finds the file at the top.
+        let from_top = "--dart-define-from-file=\"$oore_top\"/d.env";
         assert_eq!(
             run("(cd app && flutter build apk)\necho 'done; ok'\n", None),
-            format!("(cd app && flutter build apk {define})\necho 'done; ok'\n")
+            format!(
+                "oore_top=\"$PWD\"; (cd app && flutter build apk {from_top})\necho 'done; ok'\n"
+            )
+        );
+        assert_eq!(
+            run("cd apps/mobile && flutter build apk --debug", None),
+            format!("oore_top=\"$PWD\"; cd apps/mobile && flutter build apk --debug {from_top}")
         );
         // A signed iOS build keeps the commands around it.
         assert_eq!(
