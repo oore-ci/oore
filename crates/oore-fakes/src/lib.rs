@@ -34,9 +34,10 @@ pub use common::{Asked, Clock, Fault, Faults, Requests, Served, Shared};
 /// Every stand-in, started together.
 #[cfg(all(
     feature = "apple",
+    feature = "firebase",
     feature = "github",
     feature = "gitlab",
-    feature = "google"
+    feature = "play"
 ))]
 pub struct World {
     pub apple: apple::Apple,
@@ -47,9 +48,10 @@ pub struct World {
 
 #[cfg(all(
     feature = "apple",
+    feature = "firebase",
     feature = "github",
     feature = "gitlab",
-    feature = "google"
+    feature = "play"
 ))]
 impl World {
     pub async fn start() -> Self {

@@ -11,11 +11,14 @@ publish = false
 workspace = true
 
 [features]
-default = ["apple", "github", "gitlab", "google"]
+default = ["apple", "firebase", "github", "gitlab", "google", "play"]
 apple = []
 github = []
 gitlab = []
+# The token endpoint alone. `play` and `firebase` add the APIs behind it.
 google = []
+firebase = ["google"]
+play = ["google"]
 
 [dependencies]
 axum.workspace = true
