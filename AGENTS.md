@@ -38,6 +38,7 @@
 - The Astro and Fumadocs site lives in oore-ci/oore-docs. Pin its reviewed SHA in `tools/docs.commit`.
 - Keep contract files in `contracts/`. Build the pinned docs with the release revision’s contracts.
 - The website lives in oore-ci/oore-website. Keep installer and Pages routing here.
+- `publish-sites.yml` puts the main branch of oore-website and oore-docs live. Neither needs a release.
 
 ## Backend
 

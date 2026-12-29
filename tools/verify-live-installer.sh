@@ -3,12 +3,13 @@
 set -euo pipefail
 
 dist="${1:?expected staged website directory}"
+origin="${OORE_SITE_ORIGIN:-https://oore.build}"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
 verify() {
   local file="$1"
-  curl --fail --silent --show-error --max-time 15 "https://oore.build/$file" \
+  curl --fail --silent --show-error --max-time 15 "$origin/$file" \
     -o "$tmp/$file" && cmp "$dist/$file" "$tmp/$file"
 }
 
