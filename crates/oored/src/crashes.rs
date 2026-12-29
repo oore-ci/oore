@@ -1,4 +1,4 @@
-//! One crash or ANR of an app, asked from Crashlytics when somebody opens it.
+//! One crash, ANR or caught error of an app, asked from Crashlytics when somebody opens it.
 //! Oore keeps none of it: the reports can hold what the app's users did.
 
 use std::cmp::Reverse;
@@ -14,7 +14,9 @@ use oore_contract::{
     CrashSession, CrashTrace, CrashlyticsIssue, ListCrashesResponse, ReleaseStore,
 };
 use oore_google_play::crashlytics::crash::{By, Event, Issue, Of, Reach, Trace, is_id};
-use oore_google_play::crashlytics::{Crashlytics, CrashlyticsError, CrashlyticsResult, Span};
+use oore_google_play::crashlytics::{
+    Crashlytics, CrashlyticsError, CrashlyticsResult, Listed, Span,
+};
 use serde::Deserialize;
 use serde_json::Value;
 use tracing::warn;
@@ -46,6 +48,16 @@ pub struct CrashQuery {
     pub store: ReleaseStore,
     /// Name and build, such as `2.4.0 (141)`.
     pub version: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ListCrashesQuery {
+    pub store: ReleaseStore,
+    /// Name and build, such as `2.4.0 (141)`.
+    pub version: Option<String>,
+    /// The errors the app caught, in place of crashes and ANRs.
+    #[serde(default)]
+    pub non_fatal: bool,
 }
 
 /// The Firebase app of a store, ready to be asked.
@@ -206,12 +218,7 @@ fn signals(issue: &Issue) -> Vec<String> {
 fn shown_issue(issue: Issue, crash_id: &str, reach: &Reach) -> CrashlyticsIssue {
     CrashlyticsIssue {
         id: crash_id.to_string(),
-        kind: if issue.error_type == "ANR" {
-            "anr"
-        } else {
-            "crash"
-        }
-        .to_string(),
+        kind: issue.kind().as_str().to_string(),
         title: issue.title,
         subtitle: issue.subtitle,
         devices: reach.devices,
@@ -577,7 +584,7 @@ pub async fn list_crashes(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
     Path(project_id): Path<String>,
-    Query(query): Query<CrashQuery>,
+    Query(query): Query<ListCrashesQuery>,
 ) -> ApiResult<ListCrashesResponse> {
     require_project(&state, &auth, &project_id, ProjectPermission::Read).await?;
     let Some(version) = query.version.as_deref().filter(|text| !text.is_empty()) else {
@@ -588,9 +595,14 @@ pub async fn list_crashes(
     };
     let source = Source::open(&state, &project_id, query.store).await?;
     let week = last_week(Utc::now());
+    let listed = if query.non_fatal {
+        Listed::NonFatals
+    } else {
+        Listed::CrashesAndAnrs
+    };
     let mut found = source
         .crashlytics()
-        .issues(week, version, false)
+        .issues(week, version, listed, false)
         .await
         .map_err(|error| source.refused(&error))?;
     found.sort_by_key(|issue| Reverse((issue.users, issue.events)));

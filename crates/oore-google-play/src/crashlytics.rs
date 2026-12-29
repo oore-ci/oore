@@ -18,10 +18,6 @@ const BASE: &str = "https://firebasecrashlytics.googleapis.com/v1alpha";
 pub const CRASHLYTICS_SCOPE: &str = "https://www.googleapis.com/auth/cloud-platform";
 /// The most groups Crashlytics answers with at once.
 const PAGE: &str = "100";
-const CRASHES: [(&str, &str); 2] = [
-    ("filter.issue.errorTypes", "FATAL"),
-    ("filter.issue.errorTypes", "ANR"),
-];
 const BY_DAY: (&str, &str) = ("granularity", "TIME_GRANULARITY_DAY");
 
 /// Why Crashlytics did not answer, so whoever connects it knows what to do.
@@ -130,13 +126,60 @@ pub struct AppReport {
     pub crash_free_users: Option<f64>,
 }
 
-/// A crash or ANR of a version.
+/// What an issue is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Crash,
+    Anr,
+    /// An error the app caught and reported; it went on.
+    NonFatal,
+}
+
+impl Kind {
+    fn of(error_type: &str) -> Self {
+        match error_type {
+            "ANR" => Self::Anr,
+            "NON_FATAL" => Self::NonFatal,
+            _ => Self::Crash,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Crash => "crash",
+            Self::Anr => "anr",
+            Self::NonFatal => "non_fatal",
+        }
+    }
+}
+
+/// Which issues to list. An app can have far more caught errors than crashes,
+/// so a list has one or the other and none pushes the other out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Listed {
+    CrashesAndAnrs,
+    NonFatals,
+}
+
+impl Listed {
+    fn query(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Self::CrashesAndAnrs => &[
+                ("filter.issue.errorTypes", "FATAL"),
+                ("filter.issue.errorTypes", "ANR"),
+            ],
+            Self::NonFatals => &[("filter.issue.errorTypes", "NON_FATAL")],
+        }
+    }
+}
+
+/// A crash, ANR or caught error of a version.
 #[derive(Debug, Clone, PartialEq)]
 pub struct IssueReport {
     pub id: String,
     pub title: String,
     pub subtitle: String,
-    pub is_anr: bool,
+    pub kind: Kind,
     /// The version name it was first seen in.
     pub first_seen_version: Option<String>,
     pub last_seen_version: Option<String>,
@@ -338,23 +381,28 @@ impl<'a> Crashlytics<'a> {
             .collect())
     }
 
-    /// The open crashes and ANRs of every version, up to 100.
-    pub async fn top_issues(&self, span: Span) -> CrashlyticsResult<Vec<IssueReport>> {
-        let report = self.report("topIssues", span, &CRASHES).await?;
+    /// The open issues of every version, up to 100.
+    pub async fn top_issues(
+        &self,
+        span: Span,
+        listed: Listed,
+    ) -> CrashlyticsResult<Vec<IssueReport>> {
+        let report = self.report("topIssues", span, listed.query()).await?;
         Ok(parse_issues(&report))
     }
 
-    /// The crashes and ANRs of a version, such as `2.4.0 (141)`, up to 100.
+    /// The issues of a version, such as `2.4.0 (141)`, up to 100.
     /// `returned` asks only for those closed before and back, which
     /// Crashlytics does not say on the issues themselves.
     pub async fn issues(
         &self,
         span: Span,
         version: &str,
+        listed: Listed,
         returned: bool,
     ) -> CrashlyticsResult<Vec<IssueReport>> {
         let mut query = vec![("filter.version.displayNames", version)];
-        query.extend(CRASHES);
+        query.extend(listed.query());
         if returned {
             query.push(("filter.issue.signals", "SIGNAL_REGRESSED"));
         }
@@ -419,7 +467,7 @@ fn parse_issues(report: &Value) -> Vec<IssueReport> {
                 id: issue["id"].as_str()?.to_string(),
                 title: text(&issue["title"]),
                 subtitle: text(&issue["subtitle"]),
-                is_anr: issue["errorType"] == "ANR",
+                kind: Kind::of(issue["errorType"].as_str().unwrap_or_default()),
                 first_seen_version: issue["firstSeenVersion"].as_str().map(str::to_string),
                 last_seen_version: issue["lastSeenVersion"].as_str().map(str::to_string),
                 last_seen_at: issue["lastSeenTime"]
@@ -573,6 +621,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn caught_errors_are_asked_for_apart_from_crashes() {
+        let (base, asked) = answer(
+            "200 OK",
+            json!({"groups": [{"issue": {"id": "c", "errorType": "NON_FATAL"}}]}),
+        )
+        .await;
+        let http = reqwest::Client::new();
+        let issues = app(&http, &base)
+            .top_issues(span(), Listed::NonFatals)
+            .await
+            .unwrap();
+        assert_eq!(issues[0].kind, Kind::NonFatal);
+        let asked = asked.await.unwrap();
+        assert!(asked.contains("errorTypes=NON_FATAL"), "{asked}");
+        assert!(!asked.contains("errorTypes=FATAL"), "{asked}");
+    }
+
+    #[tokio::test]
     async fn an_issue_says_where_it_was_first_seen() {
         let (base, asked) = answer(
             "200 OK",
@@ -586,7 +652,7 @@ mod tests {
         .await;
         let http = reqwest::Client::new();
         let issues = app(&http, &base)
-            .issues(span(), "2.4.0 (141)", true)
+            .issues(span(), "2.4.0 (141)", Listed::CrashesAndAnrs, true)
             .await
             .unwrap();
         let found: Vec<_> = issues
@@ -594,14 +660,17 @@ mod tests {
             .map(|issue| {
                 (
                     issue.first_seen_version.as_deref(),
-                    issue.is_anr,
+                    issue.kind.as_str(),
                     issue.users,
                 )
             })
             .collect();
         assert_eq!(
             found,
-            [(Some("2.4.0"), false, Some(9)), (Some("2.1.0"), true, None),]
+            [
+                (Some("2.4.0"), "crash", Some(9)),
+                (Some("2.1.0"), "anr", None),
+            ]
         );
         assert!(asked.await.unwrap().contains("signals=SIGNAL_REGRESSED"));
     }
