@@ -572,6 +572,53 @@ fn ci_runs_tests(root: &Path) -> bool {
         .any(|text| text.contains("flutter test") || text.contains("very_good test"))
 }
 
+/// Whether the app uses build_runner and a file it generates is not in the
+/// repository: a `part 'x.g.dart'` (or `.freezed.dart` and the like) under
+/// `lib` whose file is missing.
+fn leaves_out_generated_code(app_dir: &Path) -> bool {
+    let uses_build_runner = fs::read_to_string(app_dir.join("pubspec.yaml")).is_ok_and(|text| {
+        text.lines()
+            .any(|line| line.trim_start().starts_with("build_runner:"))
+    });
+    if !uses_build_runner {
+        return false;
+    }
+    let mut folders = vec![app_dir.join("lib")];
+    let mut seen = 0;
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(&folder).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                folders.push(path);
+                continue;
+            }
+            if path.extension().is_none_or(|extension| extension != "dart") {
+                continue;
+            }
+            seen += 1;
+            if seen > MAX_DART_FILES_READ {
+                return false;
+            }
+            let Ok(text) = fs::read_to_string(&path) else {
+                continue;
+            };
+            let missing = text
+                .lines()
+                .filter_map(|line| line.trim().strip_prefix("part '")?.strip_suffix("';"))
+                // `a.g.dart`: a second extension marks a generated file.
+                .filter(|part| part.trim_end_matches(".dart").contains('.'))
+                .any(|part| !folder.join(part).exists());
+            if missing {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Enough for any app, and a bound on what `oore init` reads.
+const MAX_DART_FILES_READ: usize = 20_000;
+
 fn platform_names(platforms: &[BuildPlatform]) -> String {
     let names = platforms
         .iter()
@@ -599,6 +646,20 @@ pub fn handle_init(args: InitArgs) -> anyhow::Result<()> {
         .and_then(Path::to_str)
         .unwrap_or_default()
         .to_string();
+    // Code the repository leaves out has to be made before the app compiles.
+    let generates = app.framework == AppFramework::Flutter && leaves_out_generated_code(&app_dir);
+    if generates {
+        for starter in &mut app.starters {
+            let after_packages = starter.prepare.len().min(1);
+            starter.prepare.insert(
+                after_packages,
+                app_starter::StarterCommand {
+                    name: "Generate code".to_string(),
+                    run: "dart run build_runner build --delete-conflicting-outputs".to_string(),
+                },
+            );
+        }
+    }
     app.starters = app
         .starters
         .into_iter()
@@ -655,6 +716,11 @@ pub fn handle_init(args: InitArgs) -> anyhow::Result<()> {
         println!(
             "It builds with Flutter {}, the version {} names.",
             flutter.version, flutter.from
+        );
+    }
+    if generates {
+        println!(
+            "It runs build_runner before the build, because the repository leaves out the code it generates."
         );
     }
     if tests_off.is_some() {
@@ -872,6 +938,32 @@ mod tests {
         fs::remove_file(root.join("example/.fvmrc")).unwrap();
         assert_eq!(named(&root), None);
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn code_the_repository_leaves_out_is_a_reason_to_run_build_runner() {
+        // As harpy and lichess: `part 'x.freezed.dart'` with no such file.
+        let dir = app_dir(&["lib/model.dart", "lib/model.g.dart", "lib/src/user.dart"]);
+        fs::write(
+            dir.join("pubspec.yaml"),
+            "name: a\ndev_dependencies:\n  build_runner: ^2.4.0\n",
+        )
+        .unwrap();
+        fs::write(dir.join("lib/model.dart"), "part 'model.g.dart';\n").unwrap();
+        fs::write(dir.join("lib/src/user.dart"), "part 'user_view.dart';\n").unwrap();
+        fs::write(dir.join("lib/src/user_view.dart"), "part of 'user.dart';\n").unwrap();
+        assert!(!leaves_out_generated_code(&dir));
+
+        fs::write(
+            dir.join("lib/src/user.dart"),
+            "import 'a.dart';\n\npart 'user.freezed.dart';\n",
+        )
+        .unwrap();
+        assert!(leaves_out_generated_code(&dir));
+
+        fs::write(dir.join("pubspec.yaml"), "name: a\n").unwrap();
+        assert!(!leaves_out_generated_code(&dir));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

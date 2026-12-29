@@ -27,6 +27,9 @@ struct Pattern {
     fix: Option<&'static str>,
 }
 
+/// Lines Gradle prints above the real cause: a later known line replaces one.
+const OPENING_NEEDLES: &[&str] = &["could not resolve all"];
+
 const PATTERNS: &[Pattern] = &[
     Pattern {
         needle: "gradlew: permission denied",
@@ -129,6 +132,22 @@ const PATTERNS: &[Pattern] = &[
         ),
     },
     Pattern {
+        needle: ".g.dart': no such file or directory",
+        category: "dart",
+        cause: "The app needs code that build_runner generates, and no step generated it.",
+        fix: Some(
+            "Add a step before the build: `dart run build_runner build --delete-conflicting-outputs`.",
+        ),
+    },
+    Pattern {
+        needle: ".freezed.dart': no such file or directory",
+        category: "dart",
+        cause: "The app needs code that build_runner generates, and no step generated it.",
+        fix: Some(
+            "Add a step before the build: `dart run build_runner build --delete-conflicting-outputs`.",
+        ),
+    },
+    Pattern {
         needle: "java heap space",
         category: "gradle",
         cause: "Gradle ran out of memory.",
@@ -140,11 +159,78 @@ const PATTERNS: &[Pattern] = &[
         cause: "Gradle could not find the Android SDK.",
         fix: Some("Set ANDROID_HOME on the runner."),
     },
+    // "License for package … accepted." is printed by builds that work.
     Pattern {
-        needle: "license for package",
+        needle: "licences have not been accepted",
         category: "gradle",
         cause: "An Android SDK license has not been accepted on the runner.",
         fix: Some("Run `flutter doctor --android-licenses` on the runner."),
+    },
+    Pattern {
+        needle: "licenses have not been accepted",
+        category: "gradle",
+        cause: "An Android SDK license has not been accepted on the runner.",
+        fix: Some("Run `flutter doctor --android-licenses` on the runner."),
+    },
+    Pattern {
+        needle: ".g.dart': no such file or directory",
+        category: "dart",
+        cause: "The app needs code that build_runner generates, and no step generated it.",
+        fix: Some(
+            "Add a step before the build: `dart run build_runner build --delete-conflicting-outputs`.",
+        ),
+    },
+    Pattern {
+        needle: ".freezed.dart': no such file or directory",
+        category: "dart",
+        cause: "The app needs code that build_runner generates, and no step generated it.",
+        fix: Some(
+            "Add a step before the build: `dart run build_runner build --delete-conflicting-outputs`.",
+        ),
+    },
+    Pattern {
+        needle: "java heap space",
+        category: "gradle",
+        cause: "Gradle ran out of memory.",
+        fix: Some(
+            "Raise the limit in android/gradle.properties, for example `org.gradle.jvmargs=-Xmx4g`.",
+        ),
+    },
+    Pattern {
+        needle: "status code 429",
+        category: "network",
+        cause: "A package server refused the download: too many requests came from the runner's network.",
+        fix: Some("Run the build again in a few minutes."),
+    },
+    Pattern {
+        needle: "rustbuilder: failed to invoke",
+        category: "toolchain",
+        cause: "The app builds Rust code, and the runner has no Rust.",
+        fix: Some("Install rustup on the runner (https://rustup.rs), then run the build again."),
+    },
+    Pattern {
+        needle: "starting process 'command 'cargo''",
+        category: "toolchain",
+        cause: "The app builds Rust code, and the runner has no Rust.",
+        fix: Some("Install rustup on the runner (https://rustup.rs), then run the build again."),
+    },
+    Pattern {
+        needle: "a problem occurred starting process 'command '",
+        category: "toolchain",
+        cause: "The app's Gradle build runs a program the runner does not have.",
+        fix: Some("Install the program named above on the runner, then run the build again."),
+    },
+    Pattern {
+        needle: "rustup: command not found",
+        category: "toolchain",
+        cause: "The app builds Rust code, and the runner has no Rust.",
+        fix: Some("Install rustup on the runner (https://rustup.rs), then run the build again."),
+    },
+    Pattern {
+        needle: "cargo: command not found",
+        category: "toolchain",
+        cause: "The app builds Rust code, and the runner has no Rust.",
+        fix: Some("Install rustup on the runner (https://rustup.rs), then run the build again."),
     },
     Pattern {
         needle: "could not resolve all",
@@ -240,6 +326,7 @@ pub(crate) fn find_hint<'a>(
     let mut gradle: Option<BuildFailureHint> = None;
     let mut generic: Option<BuildFailureHint> = None;
     let mut gradle_wrong_next = false;
+    let mut known_is_opening = false;
     for (sequence, text) in lines {
         for line in text.lines() {
             if let Some(name) = step_started(line) {
@@ -265,9 +352,14 @@ pub(crate) fn find_hint<'a>(
                 gradle_wrong_next = true;
                 continue;
             }
-            if known.is_none() {
+            if known.is_none() || known_is_opening {
                 if let Some(pattern) = PATTERNS.iter().find(|p| lower.contains(p.needle)) {
-                    known = found(pattern.category, pattern.cause, pattern.fix);
+                    let opening = OPENING_NEEDLES.contains(&pattern.needle);
+                    if known.is_none() || !opening {
+                        known = found(pattern.category, pattern.cause, pattern.fix);
+                        known_is_opening = opening;
+                    }
+                } else if known.is_some() {
                 } else if is_dart_error(&lower) {
                     known = found("dart", "Dart code failed to compile.", None);
                 }
@@ -410,6 +502,80 @@ mod tests {
             hint.fix
                 .unwrap()
                 .contains("`flutter: <version>` under `app:`")
+        );
+    }
+
+    fn hint_of(log: &[&str]) -> BuildFailureHint {
+        let mut lines = vec![start("Build Android")];
+        lines.extend(log.iter().map(|line| line.to_string()));
+        find_hint(
+            lines
+                .iter()
+                .enumerate()
+                .map(|(i, l)| (i as i64, l.as_str())),
+            Some("Build Android"),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn the_cause_under_could_not_resolve_is_the_one_named() {
+        // As flutter_inappwebview's example fails: the licence line is from a
+        // check that passed.
+        let hint = hint_of(&[
+            "Checking the license for package Android SDK Build-Tools 35 in /sdk/licenses",
+            "License for package Android SDK Build-Tools 35 accepted.",
+            "* What went wrong:",
+            "Execution failed for task ':app:compileDebugJavaWithJavac'.",
+            "> Could not resolve all files for configuration ':app:debugCompileClasspath'.",
+            "   > Failed to transform arm64_v8a_debug-1.0.0.jar",
+            "         > Java heap space",
+        ]);
+        assert_eq!(hint.cause, "Gradle ran out of memory.");
+
+        let hint = hint_of(&[
+            "> Could not resolve all files for configuration ':app:debugCompileClasspath'.",
+            "   > Could not GET 'https://repo.maven.apache.org/maven2/a/b.pom'. Received status code 429 from server: Too Many Requests",
+        ]);
+        assert_eq!(hint.category, "network");
+
+        let hint = hint_of(&[
+            "> Could not resolve all files for configuration ':app:debugCompileClasspath'.",
+            "   > Could not find com.example:missing:1.0.",
+        ]);
+        assert_eq!(hint.cause, "Gradle could not download a dependency.");
+    }
+
+    #[test]
+    fn missing_generated_code_is_told_to_run_build_runner() {
+        // As harpy fails.
+        let hint = hint_of(&[
+            "License for package Android SDK Platform 29 accepted.",
+            "lib/auth.dart:6:6: Error: Error when reading 'lib/auth.freezed.dart': No such file or directory",
+        ]);
+        assert!(hint.fix.unwrap().contains("build_runner"));
+    }
+
+    #[test]
+    fn an_app_with_rust_code_is_told_the_runner_needs_rust() {
+        // As saber fails on a runner without rustup.
+        let hint = hint_of(&[
+            r#"[INFO] RustBuilder: Failed to invoke "/home/ci/.cargo/bin/rustup [show, active-toolchain]""#,
+            "ProcessException: No such file or directory",
+            "* What went wrong:",
+            "Execution failed for task ':app:compileFlutterBuildDebug'.",
+        ]);
+        assert_eq!(hint.category, "toolchain");
+
+        // As rustdesk fails.
+        let hint = hint_of(&[
+            "* What went wrong:",
+            "A problem occurred evaluating project ':app'.",
+            "> A problem occurred starting process 'command 'cargo''",
+        ]);
+        assert_eq!(
+            hint.cause,
+            "The app builds Rust code, and the runner has no Rust."
         );
     }
 
