@@ -145,7 +145,7 @@ impl Op for NextSteps {
                 .await?
                 .builds
                 .pop()
-                .map(|build| build.status.to_string()),
+                .map(|build| build.status),
             _ => None,
         };
         steps.push(step(
