@@ -23,6 +23,10 @@
 
 > **Alpha** — APIs, configuration formats, and CLI flags can change before the stable release.
 
+<p align="center">
+  <a href="https://oore.build/#tour"><img src="shared/media/product/intro-video.jpg" alt="Watch the 47-second tour of Oore: a push starts a build, a tester installs it, and it rolls out to the stores" width="800" /></a>
+</p>
+
 ## Overview
 
 Oore builds Flutter apps on Macs you control and ships them to testers, Google Play, and the App Store. Builds, signing keys, and artifacts stay on your own hardware. It runs Android, iOS, and macOS builds on a macOS host.
