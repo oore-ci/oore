@@ -581,7 +581,8 @@ async fn exchange_and_store(
         super::scm_http_client().map_err(|e| format!("failed to build HTTP client: {e}"))?;
     let resp = github_request(
         client.post(format!(
-            "{GITHUB_API_BASE_URL}/app-manifests/{code}/conversions"
+            "{}/app-manifests/{code}/conversions",
+            api_base_url()
         )),
         None,
     )
@@ -799,7 +800,9 @@ pub(crate) fn api_base_url() -> Cow<'static, str> {
     if let Some(base) = tests::API_BASE_URL.with_borrow(Clone::clone) {
         return base.into();
     }
-    GITHUB_API_BASE_URL.into()
+    oore_contract::service_urls::Service::GitHubApi
+        .origin(GITHUB_API_BASE_URL)
+        .into()
 }
 
 /// GitHub's tokens live one hour. One with less than this left is replaced,

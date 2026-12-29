@@ -5,8 +5,6 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tracing::{error, warn};
 use uuid::Uuid;
 
-const API_BASE: &str = "https://api.appstoreconnect.apple.com";
-
 #[derive(Debug, Clone)]
 pub struct AppleApiCredentials {
     pub key_id: String,
@@ -94,7 +92,9 @@ struct AppleApiError {
 }
 
 pub(crate) fn endpoint(path: &str) -> String {
-    format!("{API_BASE}{path}")
+    let origin = oore_contract::service_urls::Service::AppStoreConnect
+        .origin("https://api.appstoreconnect.apple.com");
+    format!("{origin}{path}")
 }
 
 pub(crate) fn generate_app_store_connect_jwt(

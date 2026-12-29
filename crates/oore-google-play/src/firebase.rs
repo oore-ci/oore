@@ -6,7 +6,11 @@ use serde_json::Value;
 
 use crate::PlayApiError;
 
-const BASE: &str = "https://firebase.googleapis.com/v1beta1";
+/// Where the Firebase Management API answers.
+fn base() -> String {
+    let origin = crate::google_origin("https://firebase.googleapis.com");
+    format!("{origin}/v1beta1")
+}
 /// The most Firebase projects looked into.
 const MAX_PROJECTS: usize = 25;
 
@@ -25,7 +29,7 @@ pub struct FirebaseApp {
 
 async fn get(http: &reqwest::Client, token: &str, path: &str) -> anyhow::Result<Value> {
     let response = http
-        .get(format!("{BASE}/{path}"))
+        .get(format!("{}/{path}", base()))
         .bearer_auth(token)
         .send()
         .await?;

@@ -14,7 +14,14 @@ use crate::{google_error_message, int64};
 
 pub mod crash;
 
-const BASE: &str = "https://firebasecrashlytics.googleapis.com/v1alpha";
+/// Where the Crashlytics API answers.
+fn base() -> &'static str {
+    static BASE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    BASE.get_or_init(|| {
+        let origin = crate::google_origin("https://firebasecrashlytics.googleapis.com");
+        format!("{origin}/v1alpha")
+    })
+}
 pub const CRASHLYTICS_SCOPE: &str = "https://www.googleapis.com/auth/cloud-platform";
 /// The most groups Crashlytics answers with at once.
 const PAGE: &str = "100";
@@ -269,7 +276,7 @@ impl<'a> Crashlytics<'a> {
             http,
             token,
             app_id,
-            base: BASE,
+            base: base(),
         }
     }
 

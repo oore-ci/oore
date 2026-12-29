@@ -30,7 +30,6 @@ use crate::app_store_connect::{AppStoreConnect, AscApi, AscError, AscListedVersi
 use crate::app_store_publish;
 use crate::extractors::AuthUser;
 use crate::google_tokens;
-use crate::pipeline_publish::PLAY_API_BASE;
 use crate::project_rbac::{
     ProjectPermission, check_project_permission, resolve_effective_project_role,
 };
@@ -373,7 +372,7 @@ async fn read_play(
     let tracks = play_tracks(
         &state.db,
         http,
-        PLAY_API_BASE,
+        &oore_google_play::play_api_base(),
         &service_account,
         &app.app_identifier,
     )

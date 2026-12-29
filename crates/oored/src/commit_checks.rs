@@ -111,7 +111,7 @@ impl std::error::Error for RateLimited {}
 
 pub fn start_commit_check_reporter(pool: SqlitePool, encryption_key: Vec<u8>) {
     tokio::spawn(async move {
-        let mut reporter = Reporter::new(pool, &encryption_key, github::GITHUB_API_BASE_URL);
+        let mut reporter = Reporter::new(pool, &encryption_key, &github::api_base_url());
         loop {
             // Reports still running, such as those of a source that does not
             // answer, never hold up the next look for due builds.

@@ -18,8 +18,6 @@ use crate::releases::{
 use crate::runners::{RunnerAuth, require_active_job_signing_grant};
 use crate::util::{ApiResult, internal_err, store_error};
 
-pub(crate) const PLAY_API_BASE: &str =
-    "https://androidpublisher.googleapis.com/androidpublisher/v3/applications";
 pub(crate) const PLAY_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The pipeline's Google Play settings as uploads use them: an empty service
