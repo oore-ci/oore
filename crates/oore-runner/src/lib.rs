@@ -1504,7 +1504,7 @@ fn check_host_flutter(requested: &str, found: Result<String, String>) -> Result<
             "Host build: using the runner's Flutter {found}, matching the requested {requested}"
         )),
         (true, Ok(found)) => Err(format!(
-            "Host build needs Flutter {pinned}, but the runner's flutter is {found}. Install {pinned} on the runner host (see Runner prerequisites in the docs) or set isolation: vm"
+            "Host build needs Flutter {pinned}, but the runner's flutter is {found}. Install {pinned} on the runner host (see Runner prerequisites in the docs), pin {found} in .fvmrc or under app.flutter in the pipeline file, or set isolation: vm"
         )),
         (true, Err(reason)) => Err(format!(
             "Host build needs Flutter {pinned}, but {reason}. Install {pinned} on the runner host (see Runner prerequisites in the docs) or set isolation: vm"
@@ -5644,6 +5644,14 @@ async fn execute_build_steps(
             step_env.push((key.to_string(), value.clone()));
         }
     }
+    // A runner whose `flutter` fetches versions, as the Docker image's does,
+    // reads the pinned one from here. Before pipeline env, which may differ.
+    if execution_plan.flutter_version != DEFAULT_FLUTTER_VERSION {
+        step_env.push((
+            "FLUTTER_VERSION".to_string(),
+            execution_plan.flutter_version.clone(),
+        ));
+    }
     for pair in &execution_plan.env {
         step_env.push((pair.key.clone(), pair.value.clone()));
     }
@@ -5713,6 +5721,14 @@ async fn execute_build_steps(
         Some(define_file.to_string())
     };
 
+    // The daemon left a platform out, for example iOS where no Mac is connected.
+    if let Some(note) = job
+        .config_snapshot
+        .get("platform_note")
+        .and_then(|note| note.as_str())
+    {
+        rjob.stdout(log_seq, note).await;
+    }
     let vm = match execution_plan.isolation {
         BuildIsolation::Host => {
             // A VM build reports its DerivedData once the VM restored it.
