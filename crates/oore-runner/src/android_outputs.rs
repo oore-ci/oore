@@ -37,19 +37,42 @@ pub(crate) fn builds_android(step: &PlanStep, platforms: &[BuildPlatform]) -> bo
     }
 }
 
-/// The build type `command` packages, for the key Gradle signs with.
-pub(crate) fn command_build_type(command: &str) -> AndroidSigningBuildType {
-    let debug_task = command.contains("Debug") && !command.contains("Release");
-    if command.contains("--debug") || (command.contains("gradle") && debug_task) {
-        AndroidSigningBuildType::Debug
-    } else {
-        AndroidSigningBuildType::Release
+/// The build type `command` packages, when it says so: one of Flutter's
+/// packaging commands, or Gradle tasks of one build type. Gradle's injected
+/// signing covers every variant, so a command that also makes the other type,
+/// or hides what it makes, gets no key; its files are signed after the build.
+pub(crate) fn command_build_type(command: &str) -> Option<AndroidSigningBuildType> {
+    let mut found = None;
+    for part in command.split(['\n', ';', '&', '|']) {
+        let build_type =
+            if part.contains("flutter build apk") || part.contains("flutter build appbundle") {
+                if part.split_whitespace().any(|word| word == "--debug") {
+                    AndroidSigningBuildType::Debug
+                } else {
+                    AndroidSigningBuildType::Release
+                }
+            } else if part.contains("gradle") {
+                // Not `--debug`, which is Gradle's log level.
+                match (part.contains("Debug"), part.contains("Release")) {
+                    (true, false) => AndroidSigningBuildType::Debug,
+                    (false, true) => AndroidSigningBuildType::Release,
+                    (true, true) => return None,
+                    (false, false) => continue,
+                }
+            } else {
+                continue;
+            };
+        if found.is_some_and(|earlier| earlier != build_type) {
+            return None;
+        }
+        found = Some(build_type);
     }
+    found
 }
 
-/// Gradle names the build type in the file (`app-prod-debug.apk`) and in its
-/// folder (`bundle/prodDebug`).
-fn is_debug_output(path: &Path) -> bool {
+/// Whether Gradle names `build_type` in the file (`app-prod-debug.apk`) or in
+/// its folder (`bundle/prodDebug`).
+fn names_build_type(path: &Path, build_type: &str) -> bool {
     let name = |part: Option<&std::ffi::OsStr>| {
         part.and_then(|part| part.to_str())
             .unwrap_or_default()
@@ -57,18 +80,25 @@ fn is_debug_output(path: &Path) -> bool {
     };
     name(path.file_stem())
         .split('-')
-        .any(|part| part == "debug")
-        || name(path.parent().and_then(Path::file_name)).ends_with("debug")
+        .any(|part| part == build_type)
+        || name(path.parent().and_then(Path::file_name)).ends_with(build_type)
 }
 
 /// The build type whose key signs `path`. A renamed file does not say, so a
 /// build whose every command is a debug one decides for it.
 pub(crate) fn output_build_type(path: &Path, debug_commands: bool) -> AndroidSigningBuildType {
-    if debug_commands || is_debug_output(path) {
+    if names_build_type(path, "debug") || (debug_commands && !names_build_type(path, "release")) {
         AndroidSigningBuildType::Debug
     } else {
         AndroidSigningBuildType::Release
     }
+}
+
+/// Whether `relative` is a package Gradle keeps for itself in its
+/// intermediates: an unfinished, unsigned copy.
+pub(crate) fn is_unfinished_package(relative: &str) -> bool {
+    has_extension(Path::new(relative), &["apk", "aab"])
+        && relative.split('/').any(|part| part == "intermediates")
 }
 
 fn has_extension(path: &Path, extensions: &[&str]) -> bool {
@@ -78,7 +108,6 @@ fn has_extension(path: &Path, extensions: &[&str]) -> bool {
 }
 
 /// The files with one of `extensions` that the workflow names as artifacts.
-/// Gradle's intermediates hold unfinished copies, so those never count.
 fn named_outputs(workspace: &Path, patterns: &[String], extensions: &[&str]) -> Vec<PathBuf> {
     walk_artifact_candidates(workspace)
         .into_iter()
@@ -87,7 +116,7 @@ fn named_outputs(workspace: &Path, patterns: &[String], extensions: &[&str]) -> 
             let Some(relative) = path.strip_prefix(workspace).ok().and_then(Path::to_str) else {
                 return false;
             };
-            !relative.split('/').any(|part| part == "intermediates")
+            !is_unfinished_package(relative)
                 && patterns
                     .iter()
                     .any(|pattern| artifact_pattern_matches(pattern, relative))
@@ -110,8 +139,8 @@ pub(crate) fn packages(workspace: &Path, patterns: &[String]) -> Vec<PathBuf> {
     found.into_iter().collect()
 }
 
-/// The App Bundle the store upload sends: the only one, or the only one that
-/// is not a debug build. Flutter's folder comes first, because the artifacts
+/// The App Bundle the store upload sends: the only one, or among several the
+/// only release build, or else the only one that is not a debug build. Flutter's folder comes first, because the artifacts
 /// may hold a copy of the bundle in it.
 pub(crate) fn find_bundle(workspace: &Path, patterns: &[String]) -> anyhow::Result<PathBuf> {
     let mut bundles = flutter_outputs(workspace, &["aab"]);
@@ -119,7 +148,12 @@ pub(crate) fn find_bundle(workspace: &Path, patterns: &[String]) -> anyhow::Resu
         bundles = named_outputs(workspace, patterns, &["aab"]);
     }
     if bundles.len() > 1 {
-        bundles.retain(|path| !is_debug_output(path));
+        let release = |path: &PathBuf| names_build_type(path, "release");
+        if bundles.iter().any(release) {
+            bundles.retain(release);
+        } else {
+            bundles.retain(|path| !names_build_type(path, "debug"));
+        }
     }
     bundles.sort();
     match bundles.as_slice() {
@@ -207,12 +241,27 @@ mod tests {
             assert_eq!(output_build_type(Path::new(path), false), build_type);
         }
         assert_eq!(output_build_type(Path::new("app.apk"), true), Debug);
-        assert_eq!(command_build_type("./gradlew assembleDebug"), Debug);
         assert_eq!(
-            command_build_type("./gradlew assembleDebug assembleRelease"),
+            output_build_type(Path::new("app-release.aab"), true),
             Release
         );
-        assert_eq!(command_build_type("flutter build apk --debug"), Debug);
+    }
+
+    #[test]
+    fn gradle_gets_a_key_only_for_one_known_build_type() {
+        use AndroidSigningBuildType::{Debug, Release};
+        for (command, build_type) in [
+            ("flutter build apk --debug", Some(Debug)),
+            ("cd app && fvm flutter build appbundle", Some(Release)),
+            ("./gradlew assembleDebug", Some(Debug)),
+            ("./gradlew bundleRelease --debug", Some(Release)),
+            ("./gradlew assembleDebug assembleRelease", None),
+            ("flutter build apk --debug && flutter build appbundle", None),
+            ("npm run android:debug", None),
+            ("flutter build aar", None),
+        ] {
+            assert_eq!(command_build_type(command), build_type, "{command}");
+        }
     }
 
     #[test]
@@ -234,6 +283,14 @@ mod tests {
         );
         assert_eq!(find_bundle(root.path(), &patterns).unwrap(), bundle);
         assert_eq!(mapping_for_bundle(&bundle), Some(mapping));
+    }
+
+    #[test]
+    fn the_release_bundle_wins_over_other_build_types() {
+        let root = TempDir::new("oore-android-types");
+        let bundle = root.write("build/app/outputs/bundle/release/app-release.aab", "");
+        root.write("build/app/outputs/bundle/profile/app-profile.aab", "");
+        assert_eq!(find_bundle(root.path(), &[]).unwrap(), bundle);
     }
 
     #[test]

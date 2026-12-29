@@ -1203,23 +1203,28 @@ fn scrub_managed_runner_env(command: &mut tokio::process::Command) {
     command.env_remove(RUNNER_SERVICE_ACK_PATH_ENV);
 }
 
-/// The files to sign, by the build type whose key signs them. A build with a
-/// managed key that leaves nothing to sign fails: its app would otherwise go
-/// out unsigned, or signed with a key nobody chose.
+/// The files to sign, by the build type whose key signs them. A command that
+/// packages an app and leaves nothing to sign fails the build: the app would
+/// otherwise go out unsigned, or signed with a key nobody chose.
 fn android_artifacts_for_signing(
     workspace: &Path,
     patterns: &[String],
     build_commands: &[&str],
 ) -> anyhow::Result<Vec<(AndroidSigningBuildType, Vec<PathBuf>)>> {
     let packages = android_outputs::packages(workspace, patterns);
+    let build_types = build_commands
+        .iter()
+        .map(|command| android_outputs::command_build_type(command))
+        .collect::<Vec<_>>();
     anyhow::ensure!(
-        !packages.is_empty(),
+        !packages.is_empty() || build_types.iter().all(Option::is_none),
         "This build has an Android signing key, but made no .apk or .aab file to sign. The android target's artifacts name the files Oore signs, such as app/build/outputs/bundle/release/*.aab. They are now: {}",
         patterns.join(", ")
     );
-    let debug_commands = build_commands.iter().all(|command| {
-        android_outputs::command_build_type(command) == AndroidSigningBuildType::Debug
-    });
+    let debug_commands = !build_types.is_empty()
+        && build_types
+            .iter()
+            .all(|build_type| *build_type == Some(AndroidSigningBuildType::Debug));
     let (debug, release) = packages.into_iter().partition(|path| {
         android_outputs::output_build_type(path, debug_commands) == AndroidSigningBuildType::Debug
     });
@@ -1899,6 +1904,12 @@ async fn sign_android_build(
             None => sign_android_artifacts(signing_workspace, artifacts, inputs, toolchain)?,
         };
         lines.push(report.log_line());
+    }
+    if lines.is_empty() {
+        lines.push(
+            "[oore-signing] Found no .apk or .aab to sign in the android target's artifacts"
+                .to_string(),
+        );
     }
     Ok(lines)
 }
@@ -5712,17 +5723,33 @@ async fn execute_build_steps(
                 rjob.stdout(log_seq, &line).await;
             }
             let started = now_unix();
-            let found = host_flutter_version(&workspace, &step_env).await;
-            let check = check_host_flutter(&execution_plan.flutter_version, found);
+            // Another kind of app has nothing to do with the runner's Flutter,
+            // which some runners fetch only when it is first called.
+            let uses_flutter = execution_plan
+                .flutter_version
+                .starts_with(|c: char| c.is_ascii_digit())
+                || workspace.join("pubspec.yaml").exists()
+                || execution_plan
+                    .steps
+                    .iter()
+                    .any(|step| step.run.contains("flutter"));
+            let check = if uses_flutter {
+                let found = host_flutter_version(&workspace, &step_env).await;
+                check_host_flutter(&execution_plan.flutter_version, found)
+            } else {
+                Ok(String::new())
+            };
             let message = match &check {
                 Ok(message) | Err(message) => message.clone(),
             };
-            rjob.log(
-                log_seq,
-                if check.is_ok() { "stdout" } else { "stderr" },
-                &message,
-            )
-            .await;
+            if !message.is_empty() {
+                rjob.log(
+                    log_seq,
+                    if check.is_ok() { "stdout" } else { "stderr" },
+                    &message,
+                )
+                .await;
+            }
             if check.is_err() {
                 steps.push(finished_step(
                     "flutter-version",
@@ -5910,7 +5937,8 @@ async fn execute_build_steps(
             let android_step =
                 android_outputs::builds_android(plan_step, &execution_plan.platforms);
             if android_step
-                && let Some(inputs) = android_keys.get(android_outputs::command_build_type(command))
+                && let Some(inputs) = android_outputs::command_build_type(command)
+                    .and_then(|build_type| android_keys.get(build_type))
             {
                 let applied = match &vm {
                     Some(vm) => apply_vm_gradle_signing(&vm.vm, inputs).await.map(|dir| {
@@ -8942,6 +8970,11 @@ async fn scan_and_upload_artifacts(
         if !artifact_patterns
             .iter()
             .any(|pattern| artifact_pattern_matches(pattern, &relative))
+            // Signing leaves these out too, so they would go out unsigned.
+            || (android_outputs::is_unfinished_package(&relative)
+                && !artifact_patterns
+                    .iter()
+                    .any(|pattern| pattern.contains("intermediates")))
             || !seen.insert(relative)
         {
             continue;
@@ -9642,7 +9675,7 @@ mod tests {
     #[test]
     fn settings_for_another_framework_get_no_flutter_step() {
         let workspace = TempDir::new("oore-other-framework");
-        let snapshot = json!({ "execution_config": {
+        let snapshot = json!({ "ui_execution_config": {
             "platforms": ["android"],
             "commands": { "pre_build": ["npm ci"], "build": [], "post_build": [] },
             "platform_commands": { "android": "cd android && ./gradlew app:assembleRelease" },

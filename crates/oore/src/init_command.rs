@@ -266,7 +266,10 @@ pub fn starter_file(app: &DetectedApp) -> String {
     let mut out = String::from(SCHEMA_LINE);
     out.push_str(&format!(
         "# Oore pipeline for {}, written by oore init.\n",
-        app.name.as_deref().unwrap_or("this app").replace('\n', " ")
+        app.name
+            .as_deref()
+            .unwrap_or("this app")
+            .replace(char::is_control, " ")
     ));
     out.push_str(
         "# Oore reads this file from the commit it builds, so changes ride with the code.\n\
