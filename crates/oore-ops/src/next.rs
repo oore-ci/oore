@@ -133,12 +133,30 @@ impl Op for NextSteps {
                     .query("limit", 1),
             )
             .await?;
+        // The newest build says what to do about it: wait, or see why.
+        let newest = match (succeeded.total, detail.build_count) {
+            (0, 1..) => cx
+                .api
+                .read::<ListBuildsResponse>(
+                    Request::get(&["v1", "builds"], "build list")
+                        .query("project_id", &app.id)
+                        .query("limit", 1),
+                )
+                .await?
+                .builds
+                .pop()
+                .map(|build| build.status.to_string()),
+            _ => None,
+        };
         steps.push(step(
             "A build succeeded",
             succeeded.total > 0,
-            match detail.build_count {
-                0 => "Start one with `[run_build]`.",
-                _ => "See why the last one failed with `[diagnose_build]`.",
+            match newest.as_deref() {
+                None | Some("canceled" | "expired") => "Start one with `[run_build]`.",
+                Some(status) if !crate::build::is_finished(status) => {
+                    "One is on its way. Follow it with `[wait_for_build]`."
+                }
+                Some(_) => "See why the last one failed with `[diagnose_build]`.",
             },
             &["fix-a-build"],
         ));
