@@ -11,7 +11,7 @@
 	register-runner release-smoke run-daemon run-runner setup-token setup-web setup-docs sync-docs-reference \
 	rust-target-size clean-rust-debug-dry-run clean-rust-debug \
 	check-client-openapi smoke-install \
-	test-deployment-headers test-docs test-rust test-tools test-web test-web-runtime \
+	test-deployment-headers test-docs test-rust test-tools test-whole-release test-web test-web-runtime \
 	validate validate-ci validate-docs validate-frontend validate-rust \
 	validate-shell validate-web-dist validate-web-launcher validate-workflows
 
@@ -235,6 +235,12 @@ test-rust:
 	cargo test --workspace --locked --lib --bins --tests
 	# The MCP tests again, through `oore mcp`, with what was just built.
 	OORE_BRIDGE="$(abspath $(or $(CARGO_TARGET_DIR),target))/debug/oore" cargo test --workspace --locked --lib --bins --tests mcp::tests
+
+# Whole releases on the real daemon and runner, against the stand-ins of
+# crates/oore-fakes. `test-rust` runs them too.
+test-whole-release:
+	cargo build -p oore --locked
+	cargo test -p oored --locked --test whole_release
 
 run-daemon:
 	OORED_DATA_DIR=$(OORED_DEV_DATA_DIR) OORE_SETUP_STATE_FILE=$(OORE_DEV_SETUP_STATE_FILE) RUST_LOG=$(OORED_LOG_LEVEL) cargo run -p oored --bin oored -- run --listen $(OORED_DEV_LISTEN_ADDR)

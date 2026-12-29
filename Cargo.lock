@@ -2509,13 +2509,17 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "chrono",
+ "flate2",
  "futures-util",
+ "hex",
  "jsonwebtoken",
  "oore-contract",
  "reqwest",
+ "ring",
  "serde",
  "serde_json",
  "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -2594,6 +2598,7 @@ dependencies = [
  "metrics",
  "metrics-exporter-prometheus",
  "oore-contract",
+ "oore-fakes",
  "oore-google-play",
  "oore-ops",
  "openidconnect",

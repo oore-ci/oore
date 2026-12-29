@@ -64,3 +64,7 @@ security-framework.workspace = true
 [dev-dependencies]
 sqlx = { workspace = true, features = ["sqlite-deserialize"] }
 tokio = { workspace = true, features = ["test-util"] }
+# The whole-release tests (tests/whole_release) run the real binaries against
+# the stand-ins. They name the features they use, so a stand-in they do not
+# use yet cannot break this build.
+oore-fakes = { path = "../oore-fakes", default-features = false, features = ["play"] }

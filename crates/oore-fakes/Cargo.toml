@@ -24,12 +24,17 @@ play = ["google"]
 axum.workspace = true
 base64.workspace = true
 chrono.workspace = true
+flate2.workspace = true
 futures-util.workspace = true
+hex.workspace = true
 jsonwebtoken.workspace = true
 oore-contract = { path = "../oore-contract" }
+reqwest.workspace = true
+ring.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["net", "sync"] }
+uuid.workspace = true
 
 [dev-dependencies]
 reqwest.workspace = true
