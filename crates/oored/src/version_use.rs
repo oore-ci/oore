@@ -38,7 +38,7 @@ const READ_TIMEOUT: Duration = Duration::from_secs(60);
 const HISTORY_DAYS: u64 = 90;
 /// Days a page shows.
 const SHOWN_DAYS: u64 = 14;
-const WEEK_DAYS: u64 = 7;
+pub(crate) const WEEK_DAYS: u64 = 7;
 /// The newest versions, whose crashes are looked into.
 const NEWEST: usize = 3;
 const MAX_ISSUES: usize = 10;
@@ -315,7 +315,7 @@ async fn test_days(crashlytics: &Crashlytics<'_>, span: Span) -> Vec<VersionDays
         })
 }
 
-fn kept_issue(issue: IssueReport) -> CrashlyticsIssue {
+pub(crate) fn kept_issue(issue: IssueReport) -> CrashlyticsIssue {
     CrashlyticsIssue {
         id: issue.id,
         kind: kind(issue.is_anr),

@@ -69,14 +69,34 @@ pub(crate) const CATALOG: &[CodeAdvice] = &[
         "The build stopped before any step ran. Check the runner with `oore runner list`.",
     ),
     advice(
+        "crash_without_trace",
+        false,
+        "Google keeps reports for 90 days. Open the crash in the Firebase console, or wait for a new report.",
+    ),
+    advice(
+        "crash_not_found",
+        false,
+        "`GET /v1/projects/{project_id}/version-use` lists the crashes of the last 7 days with their IDs. Check that `store` is the one the crash is from.",
+    ),
+    advice(
+        "firebase_not_connected",
+        false,
+        "Connect the app on its Health tab, or with `oore store connect firebase`.",
+    ),
+    advice(
+        "crashlytics_unavailable",
+        true,
+        "`oore store status` says whether Google answers for the app and what to fix.",
+    ),
+    advice(
         "ai_limit_reached",
         true,
-        "The instance's daily limit of model calls is reached. Try again tomorrow, or use `oore build why`.",
+        "The instance's daily limit of model calls is reached. Try again tomorrow. `oore build why` works without a model.",
     ),
     advice(
         "explanation_not_found",
         false,
-        "POST to the same path to ask for one; it needs AI explanations on and permission to run builds.",
+        "POST to the same path to ask for one; it needs AI explanations on and permission to run builds in the app.",
     ),
     advice(
         "missing_auth",

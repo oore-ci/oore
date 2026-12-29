@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod agent_api_tests;
 mod ai_codex;
+pub mod ai_crash;
 pub mod ai_explain;
 pub mod api_tokens;
 mod app_icon;
@@ -28,6 +29,7 @@ pub mod build_send;
 pub mod build_trends;
 pub mod builds;
 pub mod commit_checks;
+pub mod crashes;
 pub mod credentials;
 pub mod crypto;
 pub mod device_login;
@@ -2266,6 +2268,22 @@ pub async fn build_router_with_recovery(
         .route(
             "/v1/projects/{project_id}/version-use",
             get(version_use::get_project_version_use),
+        )
+        .route(
+            "/v1/projects/{project_id}/crashes",
+            get(crashes::list_crashes),
+        )
+        .route(
+            "/v1/projects/{project_id}/crashes/{crash_id}",
+            get(crashes::get_crash),
+        )
+        .route(
+            "/v1/projects/{project_id}/crashes/{crash_id}/events/{event_id}",
+            get(crashes::get_crash_event),
+        )
+        .route(
+            "/v1/projects/{project_id}/crashes/{crash_id}/explanation",
+            get(ai_crash::get_crash_explanation).post(ai_crash::explain_crash),
         )
         .route(
             "/v1/app-store-connect-keys",
