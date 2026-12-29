@@ -2526,6 +2526,10 @@ pub struct AiSettings {
     /// Explain each failed build as soon as it fails, instead of when
     /// someone asks. Capped per hour.
     pub auto_explain: bool,
+    /// Let people have crashes from Firebase explained too. Off until the
+    /// owner turns it on. A crash is sent only when someone asks.
+    #[serde(default)]
+    pub explain_crashes: bool,
     pub provider: AiProvider,
     /// Model ID, such as `claude-opus-5-5`.
     pub model: String,
@@ -2558,6 +2562,8 @@ pub struct UpdateAiSettingsRequest {
     pub enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_explain: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explain_crashes: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<AiProvider>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -7094,6 +7100,224 @@ pub struct CrashlyticsIssue {
     /// The issue in the Firebase console.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+}
+
+/// `GET /v1/projects/{project_id}/crashes`: the open crashes and ANRs of one
+/// version in the last 7 days, most devices first, up to 100.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct ListCrashesResponse {
+    pub crashes: Vec<CrashlyticsIssue>,
+}
+
+/// One crash or ANR of an app: what Crashlytics counts of it, over the last
+/// 7 days, and its newest reports.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct CrashReport {
+    pub issue: CrashlyticsIssue,
+    /// `open`, `closed` or `muted` in Crashlytics.
+    pub state: String,
+    /// What Crashlytics noticed: `early` (soon after the app starts),
+    /// `fresh`, `regressed` (closed before, and back) or `repetitive` (often
+    /// on the same device).
+    pub signals: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_seen_at: Option<i64>,
+    /// Each of the last 7 UTC days, oldest first. The last one is today,
+    /// which is not over.
+    pub days: Vec<CrashReach>,
+    /// The versions it happened in, whichever version was asked for. Named as
+    /// `version` takes them, such as `2.4.0 (141)`.
+    pub versions: Vec<CrashReach>,
+    pub devices: Vec<CrashReach>,
+    pub systems: Vec<CrashReach>,
+    /// The newest reports, up to 50. Of a frequent crash Google keeps a part.
+    pub events: Vec<CrashEventSummary>,
+    /// The stack trace of the newest report as text. Email addresses, long
+    /// numbers, tokens and what follows `?` in links are taken out of its
+    /// messages. An AI explanation is written from this text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stack_trace: Option<String>,
+}
+
+/// How often a crash happened on a day, in a version or on a kind of device.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct CrashReach {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub events: Option<i64>,
+    /// Devices it happened on; approximate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub devices: Option<i64>,
+}
+
+/// One report of a crash, from one device.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct CrashEventSummary {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<i64>,
+    /// Such as `2.4.0 (141)`.
+    pub version: String,
+    pub device: String,
+    /// Such as `Android (14)`.
+    pub system: String,
+}
+
+/// Everything one device reported about a crash.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct CrashEvent {
+    pub event: CrashEventSummary,
+    /// The exceptions first, then the threads that crashed or are blamed,
+    /// then the other threads.
+    pub traces: Vec<CrashTrace>,
+    /// Such as `arm64`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub architecture: Option<String>,
+    /// `foreground` or `background`, as the app said it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_state: Option<String>,
+    /// `portrait` or `landscape`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orientation: Option<String>,
+    /// The device is jailbroken or rooted.
+    #[serde(default)]
+    pub modified_system: bool,
+    /// Bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_free: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_used: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_free: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_used: Option<i64>,
+    /// What the app recorded about the person and what they did. Absent for
+    /// someone who may not run builds in the app.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<CrashSession>,
+}
+
+/// The stack of an exception, an error or a thread.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct CrashTrace {
+    /// The exception, or the thread's name.
+    pub title: String,
+    /// What the exception said.
+    pub message: String,
+    /// `exception` or `thread`.
+    pub kind: String,
+    /// The exception before this one was thrown because of it.
+    #[serde(default)]
+    pub caused_previous: bool,
+    /// Where it crashed, or where Crashlytics sees the fault.
+    #[serde(default)]
+    pub blamed: bool,
+    pub frames: Vec<CrashFrame>,
+}
+
+/// One call in a stack, the innermost first.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct CrashFrame {
+    pub symbol: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<i64>,
+    /// The library it is in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub library: Option<String>,
+    /// The app's own code, not a library's or the system's.
+    #[serde(default)]
+    pub own: bool,
+    /// The frame Crashlytics sees the fault in.
+    #[serde(default)]
+    pub blamed: bool,
+}
+
+/// What an app recorded before it crashed. It can name a person.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct CrashSession {
+    /// The ID the app gave its user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<String>,
+    /// The app's custom keys.
+    pub keys: Vec<CrashKey>,
+    /// Log lines, oldest first.
+    pub logs: Vec<CrashMoment>,
+    /// Analytics events, oldest first.
+    pub breadcrumbs: Vec<CrashMoment>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct CrashKey {
+    pub name: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct CrashMoment {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<i64>,
+    pub text: String,
+}
+
+/// `POST /v1/projects/{project_id}/crashes/{crash_id}/explanation`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct ExplainCrashRequest {
+    /// Write a new explanation even when one exists. Ignored for one written
+    /// in the last 5 minutes.
+    #[serde(default)]
+    pub refresh: bool,
+}
+
+/// A language model's explanation of a crash and how to fix it, written from
+/// its stack trace and where it happens. The text is model-written: check it
+/// before acting on it. `cause` and `fix_steps` may hold `backticks` around
+/// code.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct CrashExplanation {
+    pub crash_id: String,
+    pub status: ExplanationStatus,
+    /// One sentence: what goes wrong. Set when `ready`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    /// Why, in a few sentences. Set when `ready`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<String>,
+    /// What to do about it, in order. May be empty.
+    #[serde(default)]
+    pub fix_steps: Vec<String>,
+    /// A short example of the fix. The model has not seen the app's code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub example: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<ExplanationConfidence>,
+    /// The lines of the stack trace it rests on, exactly as sent.
+    #[serde(default)]
+    pub relevant_lines: Vec<String>,
+    pub provider: AiProvider,
+    pub model: String,
+    /// User ID of who asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_by: Option<String>,
+    pub requested_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<i64>,
+    /// Set when `failed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ExplanationError>,
 }
 
 /// An older version over the same days, so both rates mean the same.

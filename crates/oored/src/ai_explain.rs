@@ -1,4 +1,5 @@
-//! Explanations of failed builds by a language model, opt in.
+//! Explanations of failed builds by a language model, opt in. `ai_crash`
+//! explains crashes with the same settings, provider and daily limit.
 //!
 //! The owner picks a provider, model and key in Settings > AI and agents. People
 //! who can run builds in an app can then ask for an explanation of a failed
@@ -71,9 +72,9 @@ pub const DAILY_LIMIT: i64 = 200;
 /// Background explanations per hour.
 const AUTO_HOURLY_LIMIT: i64 = 20;
 /// A refresh within this many seconds of the last answer returns it.
-const REFRESH_COOLDOWN_SECS: i64 = 300;
+pub(crate) const REFRESH_COOLDOWN_SECS: i64 = 300;
 /// A pending explanation older than this was lost, say to a restart.
-const PENDING_STALE_SECS: i64 = 600;
+pub(crate) const PENDING_STALE_SECS: i64 = 600;
 /// How far back the background task looks for failed builds.
 const AUTO_WINDOW_SECS: i64 = 3600;
 const AUTO_BATCH: i64 = 3;
@@ -86,11 +87,11 @@ const LOG_TAIL_LINES: usize = 200;
 /// Lines sent from earlier in the step around the first errors.
 const MAX_EARLY_LINES: usize = 60;
 const MAX_LINE_CHARS: usize = 400;
-const MAX_FIX_STEPS: usize = 5;
+pub(crate) const MAX_FIX_STEPS: usize = 5;
 const MAX_RELEVANT_LINES: usize = 5;
 const MAX_MODEL_CHARS: usize = 100;
 const MAX_KEY_CHARS: usize = 400;
-const EXPLAIN_TIMEOUT: Duration = Duration::from_secs(240);
+pub(crate) const EXPLAIN_TIMEOUT: Duration = Duration::from_secs(240);
 const TEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 const SYSTEM_PROMPT: &str = "You explain why a build failed in Oore, a self-hosted CI for Flutter and native iOS and Android apps. Builds run on Macs, directly or in Tart macOS VMs. Android builds use Gradle, iOS builds use Xcode and CocoaPods. Oore signs apps and uploads them to Google Play and App Store Connect itself, with certificates, profiles, keystores and store keys kept in its settings.
@@ -110,11 +111,12 @@ Write for a mobile developer who wants to fix it in the next few minutes:
 Never suggest piping a downloaded script into a shell, turning off signing, code or certificate checks, or printing or sharing secrets and keys.";
 
 #[derive(Debug, Clone)]
-struct StoredSettings {
+pub(crate) struct StoredSettings {
     enabled: bool,
     auto_explain: bool,
-    provider: AiProvider,
-    model: String,
+    explain_crashes: bool,
+    pub(crate) provider: AiProvider,
+    pub(crate) model: String,
     base_url: Option<String>,
     api_key_encrypted: Option<String>,
     api_key_last4: Option<String>,
@@ -127,6 +129,7 @@ impl Default for StoredSettings {
         Self {
             enabled: false,
             auto_explain: false,
+            explain_crashes: false,
             provider: AiProvider::Anthropic,
             model: DEFAULT_MODEL.to_string(),
             base_url: None,
@@ -143,6 +146,7 @@ impl StoredSettings {
         AiSettings {
             enabled: self.enabled,
             auto_explain: self.auto_explain,
+            explain_crashes: self.explain_crashes,
             provider: self.provider,
             model: self.model.clone(),
             base_url: self.base_url.clone(),
@@ -176,11 +180,17 @@ impl StoredSettings {
     fn usable(&self) -> bool {
         self.enabled && self.check_ready().is_ok()
     }
+
+    /// Crash reports come from the phones of the app's users, so the owner
+    /// agrees to them apart from builds.
+    pub(crate) fn usable_for_crashes(&self) -> bool {
+        self.usable() && self.explain_crashes
+    }
 }
 
-async fn load_settings(pool: &SqlitePool) -> anyhow::Result<StoredSettings> {
+pub(crate) async fn load_settings(pool: &SqlitePool) -> anyhow::Result<StoredSettings> {
     let Some(row) = sqlx::query(
-        "SELECT enabled, auto_explain, provider, model, base_url, api_key_encrypted, \
+        "SELECT enabled, auto_explain, explain_crashes, provider, model, base_url, api_key_encrypted, \
          api_key_last4, auto_explain_since, updated_at FROM ai_settings WHERE id = 1",
     )
     .fetch_optional(pool)
@@ -192,6 +202,7 @@ async fn load_settings(pool: &SqlitePool) -> anyhow::Result<StoredSettings> {
     Ok(StoredSettings {
         enabled: row.flag("enabled"),
         auto_explain: row.flag("auto_explain"),
+        explain_crashes: row.flag("explain_crashes"),
         provider: provider
             .parse()
             .map_err(|_| anyhow::anyhow!("unknown AI provider {provider:?} in ai_settings"))?,
@@ -204,9 +215,11 @@ async fn load_settings(pool: &SqlitePool) -> anyhow::Result<StoredSettings> {
     })
 }
 
-/// Whether people can ask for explanations, for `/v1/meta`.
-pub(crate) async fn load_enabled(pool: &SqlitePool) -> anyhow::Result<bool> {
-    Ok(load_settings(pool).await?.usable())
+/// Whether people can ask for explanations of builds, and of crashes, for
+/// `/v1/meta`.
+pub(crate) async fn load_enabled(pool: &SqlitePool) -> anyhow::Result<(bool, bool)> {
+    let settings = load_settings(pool).await?;
+    Ok((settings.usable(), settings.usable_for_crashes()))
 }
 
 async fn calls_since(pool: &SqlitePool, since: i64, source: Option<&str>) -> anyhow::Result<i64> {
@@ -217,6 +230,46 @@ async fn calls_since(pool: &SqlitePool, since: i64, source: Option<&str>) -> any
     .bind(source)
     .fetch_one(pool)
     .await?)
+}
+
+/// Whether the day's model calls are used up. Calls still waiting on the
+/// provider count too, so a burst of requests cannot pass the limit before
+/// any of them is recorded.
+pub(crate) async fn limit_reached(pool: &SqlitePool, now: i64) -> anyhow::Result<bool> {
+    let in_flight: i64 = sqlx::query_scalar(
+        "SELECT (SELECT COUNT(*) FROM build_explanations \
+           WHERE status = 'pending' AND requested_at >= ?1) \
+         + (SELECT COUNT(*) FROM crash_explanations \
+           WHERE status = 'pending' AND requested_at >= ?1)",
+    )
+    .bind(now - PENDING_STALE_SECS)
+    .fetch_one(pool)
+    .await?;
+    Ok(calls_since(pool, now - 86_400, None).await? + in_flight >= DAILY_LIMIT)
+}
+
+fn not_enabled() -> ApiFailure {
+    conflict(
+        "ai_not_enabled",
+        "AI explanations are off. The owner can turn them on in Settings > AI and agents.",
+    )
+}
+
+pub(crate) fn limit_failure() -> ApiFailure {
+    api_err(
+        StatusCode::TOO_MANY_REQUESTS,
+        "ai_limit_reached",
+        format!("This instance has made its {DAILY_LIMIT} model calls for today"),
+    )
+}
+
+/// The request for an explanation, which may have no body.
+pub(crate) fn optional_body<T: DeserializeOwned + Default>(body: &Bytes) -> Result<T, ApiFailure> {
+    if body.iter().all(u8::is_ascii_whitespace) {
+        return Ok(T::default());
+    }
+    serde_json::from_slice(body)
+        .map_err(|e| bad_request("invalid_input", format!("Invalid request body: {e}")))
 }
 
 /// `GET /v1/settings/ai`
@@ -394,6 +447,9 @@ pub async fn update_ai_settings(
     if let Some(auto_explain) = req.auto_explain {
         settings.auto_explain = auto_explain;
     }
+    if let Some(explain_crashes) = req.explain_crashes {
+        settings.explain_crashes = explain_crashes;
+    }
     if settings.enabled {
         settings.check_ready()?;
     }
@@ -404,16 +460,18 @@ pub async fn update_ai_settings(
         settings.auto_explain_since = Some(now);
     }
     sqlx::query(
-        "INSERT INTO ai_settings (id, enabled, auto_explain, provider, model, base_url, \
-           api_key_encrypted, api_key_last4, auto_explain_since, updated_by, updated_at) \
-         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) \
+        "INSERT INTO ai_settings (id, enabled, explain_crashes, auto_explain, provider, model, base_url, \
+           api_key_encrypted, api_key_last4, auto_explain_since, updated_by, updated_at, \
+           explain_crashes) \
+         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
          ON CONFLICT(id) DO UPDATE SET enabled = excluded.enabled, \
            auto_explain = excluded.auto_explain, provider = excluded.provider, \
            model = excluded.model, base_url = excluded.base_url, \
            api_key_encrypted = excluded.api_key_encrypted, \
            api_key_last4 = excluded.api_key_last4, \
            auto_explain_since = excluded.auto_explain_since, \
-           updated_by = excluded.updated_by, updated_at = excluded.updated_at",
+           updated_by = excluded.updated_by, updated_at = excluded.updated_at, \
+           explain_crashes = excluded.explain_crashes",
     )
     .bind(settings.enabled)
     .bind(settings.auto_explain)
@@ -425,6 +483,7 @@ pub async fn update_ai_settings(
     .bind(settings.auto_explain_since)
     .bind(&auth.0.user_id)
     .bind(now)
+    .bind(settings.explain_crashes)
     .execute(&state.db)
     .await
     .map_err(store_error("Failed to save AI settings"))?;
@@ -439,6 +498,7 @@ pub async fn update_ai_settings(
         "provider": settings.provider.as_str(),
         "model": settings.model,
         "auto_explain": settings.auto_explain,
+        "explain_crashes": settings.explain_crashes,
         "api_key_changed": settings.api_key_encrypted != stored_key,
     })
     .to_string();
@@ -520,9 +580,9 @@ impl ProviderError {
         }
     }
 
-    /// What every reader of the build sees; the provider's words stay in
+    /// What every reader sees; the provider's words stay in
     /// the daemon log and the owner's Test result.
-    fn public_message(&self) -> &'static str {
+    pub(crate) fn public_message(&self) -> &'static str {
         match self.code {
             "ai_auth_failed" => {
                 "The provider rejected the key or token. The owner can check it in Settings > AI and agents."
@@ -532,7 +592,7 @@ impl ProviderError {
             "ai_codex_missing" => {
                 "Codex is not installed on the computer that runs Oore. The owner can install it."
             }
-            "ai_refused" => "The model declined to explain this build.",
+            "ai_refused" => "The model declined to answer.",
             _ => "The provider call failed. Try again, or ask the owner to check AI settings.",
         }
     }
@@ -564,7 +624,7 @@ fn http_client() -> &'static reqwest::Client {
     })
 }
 
-struct Provider {
+pub(crate) struct Provider {
     kind: AiProvider,
     model: String,
     base_url: String,
@@ -572,7 +632,10 @@ struct Provider {
 }
 
 impl Provider {
-    fn from_settings(settings: &StoredSettings, encryption_key: &[u8]) -> anyhow::Result<Self> {
+    pub(crate) fn from_settings(
+        settings: &StoredSettings,
+        encryption_key: &[u8],
+    ) -> anyhow::Result<Self> {
         let api_key = settings
             .api_key_encrypted
             .as_deref()
@@ -593,7 +656,7 @@ impl Provider {
         })
     }
 
-    async fn complete(
+    pub(crate) async fn complete(
         &self,
         system: &str,
         user: &str,
@@ -712,7 +775,7 @@ impl Provider {
         if let Some(schema) = schema {
             body["response_format"] = json!({
                 "type": "json_schema",
-                "json_schema": { "name": "build_explanation", "strict": true, "schema": schema },
+                "json_schema": { "name": "explanation", "strict": true, "schema": schema },
             });
         }
         let mut request = http_client()
@@ -790,7 +853,7 @@ async fn send(request: reqwest::RequestBuilder) -> Result<Value, ProviderError> 
     ))
 }
 
-async fn record_call(
+pub(crate) async fn record_call(
     pool: &SqlitePool,
     build_id: Option<&str>,
     source: &str,
@@ -852,7 +915,7 @@ fn unknown_category() -> FailureCategory {
 }
 
 /// The JSON object in a reply, also when a model wrapped it in a code fence.
-fn parse_answer(text: &str) -> Option<ModelAnswer> {
+pub(crate) fn parse_answer<T: DeserializeOwned>(text: &str) -> Option<T> {
     if let Ok(answer) = serde_json::from_str(text.trim()) {
         return Some(answer);
     }
@@ -863,7 +926,7 @@ fn parse_answer(text: &str) -> Option<ModelAnswer> {
 
 /// The log lines a quote stands for: a whole line, or a long enough part of
 /// one. Quotes the log does not hold are dropped.
-fn lines_in_log(quoted: Vec<String>, log: &[String]) -> Vec<String> {
+pub(crate) fn lines_in_log(quoted: Vec<String>, log: &[String]) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
     for quote in quoted {
         let quote = quote.trim();
@@ -979,7 +1042,7 @@ async fn load_context(pool: &SqlitePool, build_id: &str) -> anyhow::Result<Optio
 }
 
 /// Build data cannot close the tag it sits in.
-fn fenced(text: &str) -> String {
+pub(crate) fn fenced(text: &str) -> String {
     text.replace("</", "<\u{200b}/")
 }
 
@@ -1053,11 +1116,11 @@ fn prompt(context: &BuildContext, diagnosis: &BuildDiagnosis, earlier: &[String]
     out
 }
 
-fn parse_enum<T: DeserializeOwned>(raw: Option<String>) -> Option<T> {
+pub(crate) fn parse_enum<T: DeserializeOwned>(raw: Option<String>) -> Option<T> {
     raw.and_then(|raw| serde_json::from_value(Value::String(raw)).ok())
 }
 
-fn enum_str<T: serde::Serialize>(value: T) -> Option<String> {
+pub(crate) fn enum_str<T: serde::Serialize>(value: T) -> Option<String> {
     serde_json::to_value(value)
         .ok()
         .and_then(|v| v.as_str().map(str::to_string))
@@ -1168,15 +1231,8 @@ impl StartError {
                 "nothing_to_explain",
                 "The build stopped before any step ran, so there is no log to explain",
             ),
-            Self::NotEnabled => conflict(
-                "ai_not_enabled",
-                "AI explanations are off. The owner can turn them on in Settings > AI and agents.",
-            ),
-            Self::LimitReached => api_err(
-                StatusCode::TOO_MANY_REQUESTS,
-                "ai_limit_reached",
-                format!("This instance has made its {DAILY_LIMIT} model calls for today"),
-            ),
+            Self::NotEnabled => not_enabled(),
+            Self::LimitReached => limit_failure(),
             Self::Store(e) => crate::util::store_error("Failed to explain the build", e),
         }
     }
@@ -1239,15 +1295,7 @@ async fn start(
     if diagnosis.failed_step.is_none() && diagnosis.log_tail.is_empty() {
         return Err(StartError::NothingToExplain);
     }
-    // Calls still waiting on the provider count too, so a burst of requests
-    // cannot pass the limit before any of them is recorded.
-    let in_flight: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM build_explanations WHERE status = 'pending' AND requested_at >= ?1",
-    )
-    .bind(now - PENDING_STALE_SECS)
-    .fetch_one(pool)
-    .await?;
-    if calls_since(pool, now - 86_400, None).await? + in_flight >= DAILY_LIMIT {
+    if limit_reached(pool, now).await? {
         return Err(StartError::LimitReached);
     }
     let earlier = earlier_errors(pool, build_id, &diagnosis).await?;
@@ -1311,7 +1359,7 @@ async fn run(pool: &SqlitePool, encryption_key: &[u8], job: Job) -> Result<(), P
         )
         .await;
         let reply = reply?;
-        let answer = parse_answer(&reply.text).ok_or_else(|| {
+        let answer: ModelAnswer = parse_answer(&reply.text).ok_or_else(|| {
             ProviderError::new(
                 "ai_provider_error",
                 "The model's answer was not in the expected form",
@@ -1407,12 +1455,7 @@ pub async fn explain_build(
         ProjectPermission::TriggerBuild,
     )
     .await?;
-    let request: ExplainBuildRequest = if body.iter().all(u8::is_ascii_whitespace) {
-        ExplainBuildRequest::default()
-    } else {
-        serde_json::from_slice(&body)
-            .map_err(|e| bad_request("invalid_input", format!("Invalid request body: {e}")))?
-    };
+    let request: ExplainBuildRequest = optional_body(&body)?;
     match start(
         &state.db,
         &build_id,
@@ -1556,13 +1599,16 @@ pub fn start_auto_explain_monitor(state: Arc<AppState>) {
 }
 
 #[cfg(test)]
+pub(crate) use tests::{KEY, configure, fake_anthropic};
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use axum::Router;
     use axum::routing::post;
     use std::sync::Mutex;
 
-    const KEY: [u8; 32] = [7u8; 32];
+    pub(crate) const KEY: [u8; 32] = [7u8; 32];
 
     async fn pool() -> SqlitePool {
         crate::store::test_db::pool_with_sql(&[
@@ -1621,7 +1667,10 @@ mod tests {
     }
 
     /// A fake Messages API that records what it was sent.
-    async fn fake_anthropic(status: u16, answer: Value) -> (String, Arc<Mutex<Vec<Value>>>) {
+    pub(crate) async fn fake_anthropic(
+        status: u16,
+        answer: Value,
+    ) -> (String, Arc<Mutex<Vec<Value>>>) {
         let seen: Arc<Mutex<Vec<Value>>> = Arc::default();
         let recorded = seen.clone();
         let app = Router::new().route(
@@ -1648,11 +1697,15 @@ mod tests {
         (format!("http://127.0.0.1:{port}"), seen)
     }
 
-    async fn configure(pool: &SqlitePool, base_url: &str, auto_explain_since: Option<i64>) {
+    pub(crate) async fn configure(
+        pool: &SqlitePool,
+        base_url: &str,
+        auto_explain_since: Option<i64>,
+    ) {
         sqlx::query(
-            "INSERT INTO ai_settings (id, enabled, auto_explain, provider, model, base_url, \
+            "INSERT INTO ai_settings (id, enabled, explain_crashes, auto_explain, provider, model, base_url, \
              api_key_encrypted, api_key_last4, auto_explain_since) \
-             VALUES (1, 1, ?1, 'anthropic', 'claude-opus-5-5', ?2, ?3, 'abcd', ?4)",
+             VALUES (1, 1, 1, ?1, 'anthropic', 'claude-opus-5-5', ?2, ?3, 'abcd', ?4)",
         )
         .bind(auto_explain_since.is_some())
         .bind(base_url)
@@ -1848,7 +1901,7 @@ mod tests {
     fn reads_an_answer_wrapped_in_a_code_fence() {
         let text = format!("```json\n{}\n```", answer());
         assert_eq!(
-            parse_answer(&text).unwrap().category,
+            parse_answer::<ModelAnswer>(&text).unwrap().category,
             FailureCategory::Dependencies
         );
     }
