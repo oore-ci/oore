@@ -1,0 +1,460 @@
+//! What kind of app a repository holds, from the names and text of a few
+//! files, and the first pipeline Oore proposes for it. `oore init` reads them
+//! from a folder and the daemon from the source provider.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+#[cfg(feature = "openapi")]
+use utoipa::ToSchema;
+
+use crate::BuildPlatform;
+
+/// What an app is built with, as far as its build commands differ.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum AppFramework {
+    Flutter,
+    ReactNative,
+    Expo,
+    Capacitor,
+    /// A Gradle project at the root: a native Android app, or a Kotlin
+    /// Multiplatform one.
+    Android,
+}
+
+impl AppFramework {
+    pub fn title(self) -> &'static str {
+        match self {
+            AppFramework::Flutter => "Flutter",
+            AppFramework::ReactNative => "React Native",
+            AppFramework::Expo => "Expo",
+            AppFramework::Capacitor => "Capacitor",
+            AppFramework::Android => "native Android",
+        }
+    }
+}
+
+/// A command with the name logs and checks show.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct StarterCommand {
+    pub name: String,
+    pub run: String,
+}
+
+/// A first build that needs no signing.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct AppStarter {
+    pub platform: BuildPlatform,
+    /// Commands that run before the build, in order.
+    pub prepare: Vec<StarterCommand>,
+    /// The command that builds the app.
+    pub build: String,
+    /// The files the build leaves, as artifact patterns.
+    pub artifacts: Vec<String>,
+}
+
+/// Texts of repository files by path. A file that is there but was not read,
+/// such as a lock file, has an empty text.
+pub type AppFiles = BTreeMap<String, String>;
+
+/// Files whose text [`detect`] reads.
+pub const READ_FILES: [&str; 3] = ["package.json", "settings.gradle.kts", "settings.gradle"];
+
+/// Files whose presence is enough, for an app with a `package.json`.
+pub const PRESENT_FILES: [&str; 9] = [
+    "package-lock.json",
+    "npm-shrinkwrap.json",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+    "bun.lock",
+    "bun.lockb",
+    "android/gradlew",
+    "android/app/build.gradle",
+    "android/app/build.gradle.kts",
+];
+
+/// Modules of a Gradle build whose build file is worth reading. Real builds
+/// have hundreds; the app is almost always `app` or named after it.
+const MAX_GRADLE_MODULES: usize = 12;
+
+/// An app that is not a Flutter one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetectedApp {
+    pub framework: AppFramework,
+    pub name: Option<String>,
+    pub starters: Vec<AppStarter>,
+}
+
+/// The build files of the Gradle modules in `files`' settings, which
+/// [`detect`] needs to tell the app from its libraries.
+pub fn gradle_module_files(files: &AppFiles) -> Vec<String> {
+    let Some(settings) = gradle_settings(files) else {
+        return Vec::new();
+    };
+    let mut modules = gradle_modules(settings);
+    // The likeliest names first, so a cut list still has the app.
+    modules.sort_by_key(|module| {
+        let name = module.rsplit('/').next().unwrap_or(module).to_lowercase();
+        match name.as_str() {
+            "app" => 0,
+            "androidapp" | "android" | "composeapp" => 1,
+            name if name.contains("app") => 2,
+            _ => 3,
+        }
+    });
+    modules.truncate(MAX_GRADLE_MODULES);
+    modules
+        .iter()
+        .flat_map(|module| {
+            [
+                format!("{module}/build.gradle.kts"),
+                format!("{module}/build.gradle"),
+            ]
+        })
+        .collect()
+}
+
+fn gradle_settings(files: &AppFiles) -> Option<&str> {
+    ["settings.gradle.kts", "settings.gradle"]
+        .iter()
+        .find_map(|name| files.get(*name))
+        .map(String::as_str)
+}
+
+fn quoted(text: &str) -> impl Iterator<Item = &str> {
+    text.split(['"', '\'']).skip(1).step_by(2)
+}
+
+fn without_comment(line: &str) -> &str {
+    line.trim_start()
+        .split_once("//")
+        .filter(|(before, _)| before.is_empty() || before.ends_with(' '))
+        .map_or(line, |(before, _)| before)
+}
+
+/// The folders of the modules a settings file includes: `include(":app")`,
+/// `include ':app', ':core:ui'`, also over several lines.
+fn gradle_modules(settings: &str) -> Vec<String> {
+    let mut modules = Vec::new();
+    let mut in_include = false;
+    let mut in_brackets = false;
+    for line in settings.lines().map(without_comment) {
+        let line = line.trim();
+        let starts = line
+            .strip_prefix("include")
+            .is_some_and(|rest| rest.starts_with(['(', ' ', '"', '\'']));
+        if !starts && !in_include {
+            continue;
+        }
+        for module in quoted(line) {
+            let folder = module.trim_start_matches(':').replace(':', "/");
+            let plain = !folder.is_empty()
+                && !folder.contains("..")
+                && !folder.starts_with('/')
+                && folder
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "/_-.".contains(c));
+            if plain && !modules.contains(&folder) {
+                modules.push(folder);
+            }
+        }
+        // `include(` ends at its bracket, `include ':a',` after its commas.
+        in_brackets = line.contains('(') || (in_include && in_brackets);
+        in_include = if in_brackets {
+            !line.contains(')')
+        } else {
+            line.ends_with(',')
+        };
+    }
+    modules
+}
+
+/// Whether a module's build file makes an app and not a library.
+fn builds_an_app(build_file: &str) -> bool {
+    build_file.lines().map(without_comment).any(|line| {
+        let alias = line.to_lowercase().replace(['.', '-', '_'], "");
+        !line.contains("apply false")
+            && (line.contains("com.android.application")
+                || (alias.contains("alias(libsplugins") && alias.contains("androidapplication")))
+    })
+}
+
+/// How a JavaScript app installs its packages, with its lock file respected.
+fn install_command(files: &AppFiles, package: &serde_json::Value) -> &'static str {
+    let has = |name: &str| files.contains_key(name);
+    if has("pnpm-lock.yaml") {
+        "pnpm install --frozen-lockfile"
+    } else if has("yarn.lock") {
+        let classic = package
+            .get("packageManager")
+            .and_then(serde_json::Value::as_str)
+            .is_none_or(|manager| manager.starts_with("yarn@1."));
+        if classic {
+            "yarn install --frozen-lockfile"
+        } else {
+            "yarn install --immutable"
+        }
+    } else if has("bun.lock") || has("bun.lockb") {
+        "bun install --frozen-lockfile"
+    } else if has("package-lock.json") || has("npm-shrinkwrap.json") {
+        "npm ci"
+    } else {
+        "npm install"
+    }
+}
+
+fn command(name: &str, run: &str) -> StarterCommand {
+    StarterCommand {
+        name: name.to_string(),
+        run: run.to_string(),
+    }
+}
+
+fn detect_javascript(files: &AppFiles) -> Option<DetectedApp> {
+    let package: serde_json::Value = serde_json::from_str(files.get("package.json")?).ok()?;
+    let depends = |name: &str| {
+        ["dependencies", "devDependencies"]
+            .iter()
+            .any(|group| package.get(group).and_then(|all| all.get(name)).is_some())
+    };
+    // An Expo app and an Expo library's host both depend on React Native.
+    let framework = if depends("expo") {
+        AppFramework::Expo
+    } else if depends("react-native") {
+        AppFramework::ReactNative
+    } else if depends("@capacitor/core") {
+        AppFramework::Capacitor
+    } else {
+        return None;
+    };
+    let script = |name: &str| package.get("scripts")?.get(name)?.as_str();
+
+    let has_android = ["android/app/build.gradle", "android/app/build.gradle.kts"]
+        .iter()
+        .any(|name| files.contains_key(*name));
+    let mut prepare = vec![command(
+        "Install packages",
+        install_command(files, &package),
+    )];
+    // What `npm init` writes always fails.
+    if script("test").is_some_and(|test| !test.contains("no test specified")) {
+        prepare.push(command("Tests", "npm test"));
+    }
+    let variant = match framework {
+        AppFramework::Capacitor => {
+            if script("build").is_some() {
+                prepare.push(command("Build the web app", "npm run build"));
+            }
+            prepare.push(command("Copy it into Android", "npx cap sync android"));
+            "debug"
+        }
+        AppFramework::Expo if !has_android => {
+            prepare.push(command(
+                "Generate the Android project",
+                "npx expo prebuild --platform android --no-install",
+            ));
+            "release"
+        }
+        // A debug build of React Native has no JavaScript in it: it loads
+        // that from the developer's computer.
+        _ => "release",
+    };
+    let task = match variant {
+        "debug" => "assembleDebug",
+        _ => "assembleRelease",
+    };
+    let starters = if has_android || framework == AppFramework::Expo {
+        vec![AppStarter {
+            platform: BuildPlatform::Android,
+            prepare,
+            build: format!("cd android && ./gradlew app:{task}"),
+            artifacts: vec!["android/app/build/outputs/apk/**/*.apk".to_string()],
+        }]
+    } else {
+        Vec::new()
+    };
+    Some(DetectedApp {
+        framework,
+        name: package
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string),
+        starters,
+    })
+}
+
+fn detect_gradle(files: &AppFiles) -> Option<DetectedApp> {
+    let settings = gradle_settings(files)?;
+    let module = gradle_module_files(files)
+        .into_iter()
+        .find(|file| files.get(file).is_some_and(|text| builds_an_app(text)))?;
+    let module = module.rsplit_once('/')?.0;
+    let name = settings
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("rootProject.name"))
+        .and_then(|rest| quoted(rest).next())
+        .map(str::to_string);
+    Some(DetectedApp {
+        framework: AppFramework::Android,
+        name,
+        starters: vec![AppStarter {
+            platform: BuildPlatform::Android,
+            prepare: Vec::new(),
+            build: format!("./gradlew :{}:assembleDebug", module.replace('/', ":")),
+            artifacts: vec![format!("{module}/build/outputs/apk/**/*.apk")],
+        }],
+    })
+}
+
+/// The app in `files`, when it is a kind Oore knows besides Flutter.
+pub fn detect(files: &AppFiles) -> Option<DetectedApp> {
+    detect_javascript(files).or_else(|| detect_gradle(files))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn files(entries: &[(&str, &str)]) -> AppFiles {
+        entries
+            .iter()
+            .map(|(path, text)| (path.to_string(), text.to_string()))
+            .collect()
+    }
+
+    fn starter(app: &DetectedApp) -> &AppStarter {
+        let [starter] = app.starters.as_slice() else {
+            panic!("{app:?}")
+        };
+        starter
+    }
+
+    fn prepares(app: &DetectedApp) -> Vec<&str> {
+        starter(app)
+            .prepare
+            .iter()
+            .map(|command| command.run.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn react_native_builds_a_release_that_carries_its_javascript() {
+        let app = detect(&files(&[
+            (
+                "package.json",
+                r#"{"name":"hello","packageManager":"yarn@4.9.2","scripts":{"test":"jest"},"dependencies":{"react-native":"0.89.1"}}"#,
+            ),
+            ("yarn.lock", ""),
+            ("android/app/build.gradle", ""),
+        ]))
+        .unwrap();
+        assert_eq!(app.framework, AppFramework::ReactNative);
+        assert_eq!(app.name.as_deref(), Some("hello"));
+        assert_eq!(prepares(&app), ["yarn install --immutable", "npm test"]);
+        assert_eq!(
+            starter(&app).build,
+            "cd android && ./gradlew app:assembleRelease"
+        );
+    }
+
+    #[test]
+    fn expo_generates_android_only_when_the_repository_has_none() {
+        let package = r#"{"dependencies":{"expo":"~58.0.0","react-native":"0.88.2"}}"#;
+        let managed = detect(&files(&[
+            ("package.json", package),
+            ("package-lock.json", ""),
+        ]))
+        .unwrap();
+        assert_eq!(managed.framework, AppFramework::Expo);
+        assert_eq!(
+            prepares(&managed),
+            [
+                "npm ci",
+                "npx expo prebuild --platform android --no-install"
+            ]
+        );
+        let committed = detect(&files(&[
+            ("package.json", package),
+            ("android/app/build.gradle", ""),
+        ]))
+        .unwrap();
+        assert_eq!(prepares(&committed), ["npm install"]);
+    }
+
+    #[test]
+    fn capacitor_builds_its_web_app_first() {
+        let app = detect(&files(&[
+            (
+                "package.json",
+                r#"{"scripts":{"build":"vite build","test":"echo \"Error: no test specified\" && exit 1"},"dependencies":{"@capacitor/core":"^9"}}"#,
+            ),
+            ("pnpm-lock.yaml", ""),
+            ("android/app/build.gradle", ""),
+        ]))
+        .unwrap();
+        assert_eq!(
+            prepares(&app),
+            [
+                "pnpm install --frozen-lockfile",
+                "npm run build",
+                "npx cap sync android"
+            ]
+        );
+        assert!(starter(&app).build.ends_with("app:assembleDebug"));
+    }
+
+    #[test]
+    fn a_gradle_build_finds_the_module_that_is_an_app() {
+        let settings = "rootProject.name = \"Hello\"\n// include(\":old\")\ninclude(\":shared\")\ninclude(\n    \":core:ui\",\n    \":androidApp\",\n)\nincludeBuild(\"build-logic\")\n";
+        let mut found = files(&[("settings.gradle.kts", settings)]);
+        assert_eq!(
+            gradle_modules(settings),
+            ["shared", "core/ui", "androidApp"]
+        );
+        assert_eq!(
+            gradle_module_files(&found)[0],
+            "androidApp/build.gradle.kts"
+        );
+        // Libraries only: nothing to build.
+        assert_eq!(detect(&found), None);
+        found.insert(
+            "shared/build.gradle.kts".into(),
+            "plugins { id(\"com.android.library\") }".into(),
+        );
+        found.insert(
+            "androidApp/build.gradle.kts".into(),
+            "plugins {\n  alias(libs.plugins.android.application)\n}".into(),
+        );
+        let app = detect(&found).unwrap();
+        assert_eq!(app.framework, AppFramework::Android);
+        assert_eq!(app.name.as_deref(), Some("Hello"));
+        assert_eq!(starter(&app).build, "./gradlew :androidApp:assembleDebug");
+        assert_eq!(
+            starter(&app).artifacts,
+            ["androidApp/build/outputs/apk/**/*.apk"]
+        );
+    }
+
+    #[test]
+    fn groovy_settings_list_modules_after_commas() {
+        assert_eq!(
+            gradle_modules("include ':app', ':lib'\ninclude ':a',\n  ':b'\nproject(':c')\n"),
+            ["app", "lib", "a", "b"]
+        );
+    }
+
+    #[test]
+    fn a_web_project_is_no_app() {
+        assert_eq!(
+            detect(&files(&[(
+                "package.json",
+                r#"{"dependencies":{"react":"19"}}"#
+            )])),
+            None
+        );
+    }
+}

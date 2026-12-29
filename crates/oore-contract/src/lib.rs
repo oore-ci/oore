@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 #[cfg(feature = "openapi")]
 use utoipa::ToSchema;
 
+pub mod app_starter;
 #[cfg(feature = "storage")]
 pub mod crypto;
 pub mod data_paths;
