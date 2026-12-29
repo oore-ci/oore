@@ -377,7 +377,7 @@
                 "required": ["tests"],
                 "properties": {
                   "tests": {
-                    "description": "Path to the step's test results, such as `flutter test --machine` output.",
+                    "description": "Path to the step's test results (JUnit `.xml`, or the `.json` report of dart test, Jest or Vitest), or a pattern such as `modules/**/results/*.xml`.",
                     "type": "string"
                   }
                 }

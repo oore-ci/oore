@@ -3432,7 +3432,7 @@ fn check_steps(
                         errors.push(format!("{entry_path}.reports.tests {error}"));
                     } else if !(tests.ends_with(".json") || tests.ends_with(".xml")) {
                         errors.push(format!(
-                            "{entry_path}.reports.tests must be a .json (dart test) or .xml (JUnit) file"
+                            "{entry_path}.reports.tests must end in .json (dart test, Jest) or .xml (JUnit)"
                         ));
                     }
                 }
@@ -3874,7 +3874,7 @@ mod tests {
             "{BASE}steps:\n  - name: T\n    run: x\n    reports: {{ tests: out.txt }}\n"
         ));
         assert!(
-            error.contains(".json (dart test) or .xml (JUnit)"),
+            error.contains(".json (dart test, Jest) or .xml (JUnit)"),
             "{error}"
         );
     }
