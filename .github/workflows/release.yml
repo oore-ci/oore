@@ -148,7 +148,16 @@ jobs:
 
       - name: Run hermetic release acceptance
         if: env.SKIP_RUST_ACCEPTANCE != 'true'
-        run: make release-smoke
+        run: |
+          # The tests read the YAML examples in the pinned docs, as in Validate.
+          # Releases from before the docs moved out carry them in the source.
+          if [[ -f tools/docs.commit ]]; then
+            docs="$(mktemp -d)"
+            trap 'rm -rf "$docs"' EXIT
+            bash tools/checkout-docs.sh "$docs/site"
+            export OORE_DOCS_CONTENT="$docs/site/content/docs"
+          fi
+          make release-smoke
 
   web:
     needs: source
