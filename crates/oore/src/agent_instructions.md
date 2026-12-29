@@ -1,6 +1,6 @@
 ## Oore
 
-This app builds on [Oore](https://oore.build), a self-hosted CI for Flutter apps. The pipeline is defined in `.oore.yaml` at the repository root. Drive Oore with the `oore` CLI. Pass `--json` to any command to get JSON on standard output.
+This app builds on [Oore](https://oore.build), a self-hosted CI for mobile apps. The pipeline is defined in `.oore.yaml` at the repository root. Drive Oore with the `oore` CLI. Pass `--json` to any command to get JSON on standard output.
 
 ### Signing in
 

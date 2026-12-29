@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{Context, bail};
 use oore_contract::{
@@ -16,67 +16,8 @@ use oore_google_play::{
     access_token, is_play_rejection, play_track_name, read_aab_manifest,
 };
 
+use crate::android_outputs::{BuildFiles, find_bundle, mapping_for_bundle};
 use crate::store_version::{VersionNumbering, ensure_play_version_code, fetch_play_version_codes};
-
-const BUNDLE_OUTPUT_DIR: &str = "build/app/outputs/bundle";
-const MAPPING_OUTPUT_DIR: &str = "build/app/outputs/mapping";
-
-fn collect_files_with_extension(dir: &Path, extension: &str, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        let path = entry.path();
-        if file_type.is_dir() {
-            collect_files_with_extension(&path, extension, out);
-        } else if file_type.is_file() && path.extension().is_some_and(|ext| ext == extension) {
-            out.push(path);
-        }
-    }
-}
-
-/// Pick the bundle to upload: the only AAB, or the only release AAB.
-pub(crate) fn find_bundle(workspace: &Path) -> anyhow::Result<PathBuf> {
-    let mut bundles = Vec::new();
-    collect_files_with_extension(&workspace.join(BUNDLE_OUTPUT_DIR), "aab", &mut bundles);
-    bundles.sort();
-    if bundles.len() > 1 {
-        bundles.retain(|path| {
-            path.parent()
-                .and_then(Path::file_name)
-                .and_then(|name| name.to_str())
-                .is_some_and(|variant| variant.to_ascii_lowercase().ends_with("release"))
-        });
-    }
-    match bundles.as_slice() {
-        [bundle] => Ok(bundle.clone()),
-        [] => bail!(
-            "No release App Bundle found under {BUNDLE_OUTPUT_DIR}. Build one with `flutter build appbundle`."
-        ),
-        many => bail!(
-            "Found {} release App Bundles ({}); build a single flavor per pipeline to publish",
-            many.len(),
-            many.iter()
-                .filter_map(|path| path.strip_prefix(workspace).ok())
-                .map(|path| path.display().to_string())
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-    }
-}
-
-/// `build/app/outputs/mapping/<variant>/mapping.txt` for the bundle's variant.
-fn mapping_for_bundle(workspace: &Path, bundle: &Path) -> Option<PathBuf> {
-    let variant = bundle.parent()?.file_name()?;
-    let mapping = workspace
-        .join(MAPPING_OUTPUT_DIR)
-        .join(variant)
-        .join("mapping.txt");
-    mapping.is_file().then_some(mapping)
-}
 
 fn truncate_release_notes(text: &str) -> String {
     let text = text.trim();
@@ -302,7 +243,7 @@ async fn stage_and_commit<T>(
 /// Progress lines go to `log`; they pass through the build's secret masker.
 pub(crate) async fn publish_to_google_play(
     http: &reqwest::Client,
-    workspace: &Path,
+    files: BuildFiles<'_>,
     secrets: &BTreeMap<String, String>,
     changelog: Option<&str>,
     config: &GooglePlayPublishConfig,
@@ -312,6 +253,10 @@ pub(crate) async fn publish_to_google_play(
         impl Future<Output = anyhow::Result<()>>,
     >,
 ) -> anyhow::Result<RunnerPublishResult> {
+    let BuildFiles {
+        workspace,
+        artifact_patterns,
+    } = files;
     let service_account = secrets
         .get(&config.service_account_secret)
         .with_context(|| {
@@ -321,7 +266,7 @@ pub(crate) async fn publish_to_google_play(
             )
         })?;
 
-    let bundle = find_bundle(workspace)?;
+    let bundle = find_bundle(workspace, artifact_patterns)?;
     let manifest = read_aab_manifest(&bundle)?;
     if let Some(expected) = &config.package_name
         && expected != &manifest.package_name
@@ -340,7 +285,7 @@ pub(crate) async fn publish_to_google_play(
     };
     let mapping = config
         .upload_mapping
-        .then(|| mapping_for_bundle(workspace, &bundle))
+        .then(|| mapping_for_bundle(&bundle))
         .flatten();
     log.push(format!(
         "[oore-publish] {} versionCode {} ({}) → track {track}",
@@ -503,11 +448,15 @@ fn rehearsal_check(
 /// Stops at the first check that fails, since later ones depend on it.
 pub(crate) async fn rehearse_google_play(
     http: &reqwest::Client,
-    workspace: &Path,
+    files: BuildFiles<'_>,
     secrets: &BTreeMap<String, String>,
     changelog: Option<&str>,
     config: &GooglePlayPublishConfig,
 ) -> Vec<RehearsalCheck> {
+    let BuildFiles {
+        workspace,
+        artifact_patterns,
+    } = files;
     let mut checks = Vec::new();
     let block = |code: &str, title: &str, error: anyhow::Error| {
         rehearsal_check(
@@ -541,7 +490,7 @@ pub(crate) async fn rehearse_google_play(
         return checks;
     };
     let bundle = check_or_return!(
-        find_bundle(workspace),
+        find_bundle(workspace, artifact_patterns),
         "play_bundle",
         "No App Bundle to upload"
     );
@@ -684,6 +633,7 @@ pub(crate) async fn rehearse_google_play(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     fn config() -> GooglePlayPublishConfig {
         serde_json::from_value(serde_json::json!({
@@ -725,7 +675,7 @@ mod tests {
     #[test]
     fn picks_the_release_bundle_and_its_mapping() {
         let root = workspace("bundle");
-        assert!(find_bundle(&root).is_err());
+        assert!(find_bundle(&root, &[]).is_err());
         touch(
             &root,
             "build/app/outputs/bundle/release/app-release.aab",
@@ -733,12 +683,12 @@ mod tests {
         );
         touch(&root, "build/app/outputs/bundle/debug/app-debug.aab", "");
         touch(&root, "build/app/outputs/mapping/release/mapping.txt", "");
-        let bundle = find_bundle(&root).unwrap();
+        let bundle = find_bundle(&root, &[]).unwrap();
         assert!(bundle.ends_with("release/app-release.aab"));
-        assert!(mapping_for_bundle(&root, &bundle).is_some());
+        assert!(mapping_for_bundle(&bundle).is_some());
 
         touch(&root, "build/app/outputs/bundle/stagingRelease/app.aab", "");
-        let error = find_bundle(&root).unwrap_err().to_string();
+        let error = find_bundle(&root, &[]).unwrap_err().to_string();
         assert!(error.contains("Found 2 release App Bundles"), "{error}");
         fs::remove_dir_all(&root).ok();
     }
@@ -943,7 +893,10 @@ mod tests {
         let root = workspace("secret");
         let error = publish_to_google_play(
             &reqwest::Client::new(),
-            &root,
+            BuildFiles {
+                workspace: &root,
+                artifact_patterns: &[],
+            },
             &BTreeMap::new(),
             None,
             &config(),

@@ -22,6 +22,11 @@ version="${version:-${FLUTTER_VERSION:-stable}}"
 
 root="$HOME/tools/flutter/$version"
 if [[ ! -x "$root/bin/flutter" ]]; then
+  # The runner asks which version there is. Only a build needs an answer.
+  if [[ -z "${CI:-}" && "$*" == --version ]]; then
+    echo "Flutter $version, fetched by the first build that uses it"
+    exit
+  fi
   mkdir -p "$HOME/tools/flutter"
   exec 9>"$HOME/tools/flutter/.lock"
   flock 9

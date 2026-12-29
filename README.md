@@ -5,7 +5,7 @@
   </picture>
 </p>
 
-<p align="center">Self-hosted, Flutter-first mobile CI and internal app distribution platform.</p>
+<p align="center">Self-hosted mobile CI and internal app distribution platform.</p>
 
 <p align="center">
   <a href="https://docs.oore.build">Documentation</a>
@@ -29,7 +29,7 @@
 
 ## Overview
 
-Oore builds Flutter apps on Macs you control and ships them to testers, Google Play, and the App Store. Builds, signing keys, and artifacts stay on your own hardware. It runs Android, iOS, and macOS builds on a macOS host.
+Oore builds mobile apps on machines you control and ships them to testers, Google Play, and the App Store. Builds, signing keys, and artifacts stay on your own hardware. Flutter apps build for Android, iOS, and macOS; React Native, Expo, Capacitor, and Kotlin apps build for Android. Android builds run on Linux or a Mac, iOS and macOS builds on a Mac. Without a Mac, [run Oore in Docker](https://docs.oore.build/start/docker).
 
 Oore has three parts:
 
