@@ -1504,7 +1504,7 @@ fn check_host_flutter(requested: &str, found: Result<String, String>) -> Result<
             "Host build: using the runner's Flutter {found}, matching the requested {requested}"
         )),
         (true, Ok(found)) => Err(format!(
-            "Host build needs Flutter {pinned}, but the runner's flutter is {found}. Install {pinned} on the runner host (see Runner prerequisites in the docs) or set isolation: vm"
+            "Host build needs Flutter {pinned}, but the runner's flutter is {found}. Install {pinned} on the runner host (see Runner prerequisites in the docs), pin {found} in .fvmrc or under app.flutter in the pipeline file, or set isolation: vm"
         )),
         (true, Err(reason)) => Err(format!(
             "Host build needs Flutter {pinned}, but {reason}. Install {pinned} on the runner host (see Runner prerequisites in the docs) or set isolation: vm"
@@ -5643,6 +5643,14 @@ async fn execute_build_steps(
         if let Some(value) = value {
             step_env.push((key.to_string(), value.clone()));
         }
+    }
+    // A runner whose `flutter` fetches versions, as the Docker image's does,
+    // reads the pinned one from here. Before pipeline env, which may differ.
+    if execution_plan.flutter_version != DEFAULT_FLUTTER_VERSION {
+        step_env.push((
+            "FLUTTER_VERSION".to_string(),
+            execution_plan.flutter_version.clone(),
+        ));
     }
     for pair in &execution_plan.env {
         step_env.push((pair.key.clone(), pair.value.clone()));

@@ -326,8 +326,25 @@ fn detect_javascript(files: &AppFiles) -> Option<DetectedApp> {
     })
 }
 
+/// What the settings file of another framework's `android` folder mentions.
+/// That folder is a Gradle project too, but the app is the folder above it.
+const HOSTED_GRADLE_MARKERS: [&str; 6] = [
+    "dev.flutter",
+    "flutter.sdk",
+    "flutter_tools",
+    "react-native",
+    "expo-modules",
+    "capacitor",
+];
+
 fn detect_gradle(files: &AppFiles) -> Option<DetectedApp> {
     let settings = gradle_settings(files)?;
+    if HOSTED_GRADLE_MARKERS
+        .iter()
+        .any(|marker| settings.contains(marker))
+    {
+        return None;
+    }
     let module = gradle_module_files(files)
         .into_iter()
         .find(|file| files.get(file).is_some_and(|text| builds_an_app(text)))?;
@@ -357,6 +374,24 @@ pub fn detect(files: &AppFiles) -> Option<DetectedApp> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_android_folder_of_a_flutter_app_is_not_an_app_of_its_own() {
+        let build = "plugins { id \"com.android.application\" }";
+        let flutter = files(&[
+            (
+                "settings.gradle",
+                "pluginManagement { includeBuild(\"$flutterSdkPath/packages/flutter_tools/gradle\") }\nplugins { id \"dev.flutter.flutter-plugin-loader\" version \"1.0.0\" }\ninclude \":app\"",
+            ),
+            ("app/build.gradle", build),
+        ]);
+        assert_eq!(detect(&flutter), None);
+        let native = files(&[
+            ("settings.gradle", "include ':app'"),
+            ("app/build.gradle", build),
+        ]);
+        assert!(detect(&native).is_some());
+    }
 
     #[test]
     fn a_starter_moves_into_the_apps_folder() {

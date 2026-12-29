@@ -337,6 +337,136 @@ fn repository_root(dir: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
+/// A Flutter version the repository names, and the file that names it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct NamedFlutter {
+    pub version: String,
+    pub from: String,
+}
+
+/// `text` when it is a Flutter release such as `3.24.5`, without FVM's
+/// channel (`3.24.5@beta`) and asdf's (`3.24.5-stable`).
+fn flutter_release(text: &str) -> Option<String> {
+    let text = text
+        .trim()
+        .trim_matches(['"', '\''])
+        .trim_start_matches('v');
+    let release = text.split(['@', '-']).next()?;
+    let numbers: Vec<&str> = release.split('.').collect();
+    let is_release = numbers.len() == 3
+        && numbers
+            .iter()
+            .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()));
+    is_release.then(|| release.to_string())
+}
+
+/// The value of `key:` on a line, as CI files and pubspecs write it.
+fn line_value<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let value = line
+        .trim()
+        .strip_prefix(key)?
+        .trim_start()
+        .strip_prefix(':')?;
+    Some(value.split(" #").next().unwrap_or(value).trim())
+}
+
+/// The Flutter version the app is built with, where its repository says so:
+/// FVM's files, asdf's `.tool-versions`, the app's own CI, or an exact
+/// `environment: flutter:` in the pubspec. Few apps have the `.fvmrc` at the
+/// top of the repository that Oore reads by itself, and without a version a
+/// runner builds with its newest Flutter, which an app that is a few months
+/// old often does not build with.
+pub fn named_flutter(app_dir: &Path, root: &Path) -> Option<NamedFlutter> {
+    let shown = |path: &Path| {
+        path.strip_prefix(root)
+            .unwrap_or(path)
+            .display()
+            .to_string()
+    };
+    let named = |path: PathBuf, version: Option<String>| {
+        version.map(|version| NamedFlutter {
+            version,
+            from: shown(&path),
+        })
+    };
+    let mut folders = vec![app_dir];
+    if root != app_dir {
+        folders.push(root);
+    }
+    for folder in folders {
+        let path = folder.join(".fvmrc");
+        if let Ok(text) = fs::read_to_string(&path) {
+            // Oore reads this one by itself.
+            if folder == root {
+                return None;
+            }
+            let version = serde_json::from_str::<serde_json::Value>(&text)
+                .ok()
+                .and_then(|json| flutter_release(json.get("flutter")?.as_str()?));
+            if version.is_some() {
+                return named(path, version);
+            }
+        }
+        let path = folder.join(".fvm/fvm_config.json");
+        if let Ok(text) = fs::read_to_string(&path) {
+            let version = serde_json::from_str::<serde_json::Value>(&text)
+                .ok()
+                .and_then(|json| flutter_release(json.get("flutterSdkVersion")?.as_str()?));
+            if version.is_some() {
+                return named(path, version);
+            }
+        }
+        let path = folder.join(".tool-versions");
+        if let Ok(text) = fs::read_to_string(&path) {
+            let version = text
+                .lines()
+                .find_map(|line| flutter_release(line.trim().strip_prefix("flutter ")?));
+            if version.is_some() {
+                return named(path, version);
+            }
+        }
+    }
+    // What the app's own CI installs, as `subosito/flutter-action` takes it.
+    let mut workflows: Vec<PathBuf> = fs::read_dir(root.join(".github/workflows"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            matches!(
+                path.extension().and_then(|e| e.to_str()),
+                Some("yml" | "yaml")
+            )
+        })
+        .collect();
+    workflows.sort();
+    let newest = workflows
+        .into_iter()
+        .filter_map(|path| {
+            let text = fs::read_to_string(&path).ok()?;
+            let version = text
+                .lines()
+                .filter_map(|line| flutter_release(line_value(line, "flutter-version")?))
+                .max_by_key(|version| version_key(version))?;
+            Some((version, path))
+        })
+        .max_by_key(|(version, _)| version_key(version));
+    if let Some((version, path)) = newest {
+        return named(path, Some(version));
+    }
+    let path = app_dir.join("pubspec.yaml");
+    let pubspec: serde_yaml::Value = serde_yaml::from_str(&fs::read_to_string(&path).ok()?).ok()?;
+    let exact = pubspec.get("environment")?.get("flutter")?.as_str()?;
+    named(path, flutter_release(exact.trim().trim_start_matches("==")))
+}
+
+fn version_key(version: &str) -> Vec<u32> {
+    version
+        .split('.')
+        .map(|part| part.parse().unwrap_or(0))
+        .collect()
+}
+
 /// What the file says about a target, above its build command.
 fn target_comment(framework: AppFramework, platform: &BuildPlatform) -> &'static str {
     match (platform, framework) {
@@ -355,8 +485,13 @@ fn target_comment(framework: AppFramework, platform: &BuildPlatform) -> &'static
     }
 }
 
-/// The starter file for what `detect` found.
-pub fn starter_file(app: &DetectedApp) -> String {
+/// The starter file, with the Flutter version the repository names. A
+/// command in `tests_off` is written as a comment where the tests would run.
+pub fn starter_file_with(
+    app: &DetectedApp,
+    flutter: Option<&NamedFlutter>,
+    tests_off: Option<&str>,
+) -> String {
     let mut out = String::from(SCHEMA_LINE);
     out.push_str(&format!(
         "# Oore pipeline for {}, written by oore init.\n",
@@ -368,8 +503,15 @@ pub fn starter_file(app: &DetectedApp) -> String {
     out.push_str(
         "# Oore reads this file from the commit it builds, so changes ride with the code.\n\
          # Reference: https://docs.oore.build/reference/config/oore-yaml-v2\n\
-         version: 2\n\ntargets:\n",
+         version: 2\n\n",
     );
+    if let Some(flutter) = flutter {
+        out.push_str(&format!(
+            "app:\n  # The version {} names. Runners build with this Flutter.\n  flutter: '{}'\n\n",
+            flutter.from, flutter.version
+        ));
+    }
+    out.push_str("targets:\n");
     for starter in &app.starters {
         out.push_str(&format!(
             "  {}:\n{}    build: {}\n    artifacts: [{}]\n",
@@ -392,9 +534,42 @@ pub fn starter_file(app: &DetectedApp) -> String {
                 command.name, command.run
             ));
         }
+        if let Some(run) = tests_off {
+            out.push_str(&format!(
+                "  # The app's own CI does not run its tests, so the first build does not\n\
+                 \x20 # either. Take the # away to run them before every build.\n\
+                 \x20 # - name: Tests\n  #   run: {run}\n"
+            ));
+        }
         out.push_str("  - build\n");
     }
     out
+}
+
+/// Files in which an app's CI says what it runs.
+const CI_FILES: [&str; 5] = [
+    ".gitlab-ci.yml",
+    "codemagic.yaml",
+    "bitrise.yml",
+    ".circleci/config.yml",
+    "azure-pipelines.yml",
+];
+
+/// Whether the repository's own CI runs `flutter test`. Tests nobody runs
+/// are often the counter test `flutter create` wrote, which fails as soon as
+/// the app has a screen of its own.
+fn ci_runs_tests(root: &Path) -> bool {
+    let workflows = fs::read_dir(root.join(".github/workflows"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path());
+    CI_FILES
+        .iter()
+        .map(|file| root.join(file))
+        .chain(workflows)
+        .filter_map(|path| fs::read_to_string(path).ok())
+        .any(|text| text.contains("flutter test") || text.contains("very_good test"))
 }
 
 fn platform_names(platforms: &[BuildPlatform]) -> String {
@@ -434,7 +609,19 @@ pub fn handle_init(args: InitArgs) -> anyhow::Result<()> {
         .iter()
         .map(|starter| starter.platform.clone())
         .collect::<Vec<_>>();
-    let file = starter_file(&app);
+    let flutter = (app.framework == AppFramework::Flutter)
+        .then(|| named_flutter(&app_dir, &root))
+        .flatten();
+    // Tests the app's own CI does not run would likely fail the first build.
+    let mut tests_off = None;
+    if app.framework == AppFramework::Flutter && !ci_runs_tests(&root) {
+        for starter in &mut app.starters {
+            if let Some(at) = starter.prepare.iter().position(|c| c.name == "Tests") {
+                tests_off = Some(starter.prepare.remove(at).run);
+            }
+        }
+    }
+    let file = starter_file_with(&app, flutter.as_ref(), tests_off.as_deref());
     // The runner's schema has the last word, so a bad template never lands.
     parse_repository_config(&file)
         .map_err(|error| anyhow::anyhow!("the starter file is invalid: {error}"))?;
@@ -464,6 +651,17 @@ pub fn handle_init(args: InitArgs) -> anyhow::Result<()> {
         app.framework.title(),
         platform_names(&platforms)
     );
+    if let Some(flutter) = &flutter {
+        println!(
+            "It builds with Flutter {}, the version {} names.",
+            flutter.version, flutter.from
+        );
+    }
+    if tests_off.is_some() {
+        println!(
+            "It does not run the tests, because the app's own CI does not. The file says how to turn them on."
+        );
+    }
     if !folder.is_empty() {
         println!(
             "The file is at the top of the repository, where Oore looks for it. Its commands start with `cd {folder}`."
@@ -512,7 +710,7 @@ mod tests {
         let app = detect(&dir).unwrap();
         assert_eq!(app.name.as_deref(), Some("coin"));
         assert_eq!(app.starters.len(), 2);
-        let file = starter_file(&app);
+        let file = starter_file_with(&app, None, None);
         let config = parse_repository_config(&file).unwrap();
         assert_eq!(config.version(), 2);
         assert!(file.contains("flutter build apk --debug"));
@@ -598,6 +796,117 @@ mod tests {
     }
 
     #[test]
+    fn the_flutter_version_comes_from_where_the_repository_names_it() {
+        let write = |root: &Path, file: &str, text: &str| {
+            let path = root.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        };
+        let named = |root: &Path| {
+            named_flutter(&root.join("example"), root).map(|named| (named.version, named.from))
+        };
+        let pin = |version: &str, from: &str| Some((version.to_string(), from.to_string()));
+
+        let root = package_repository();
+        assert_eq!(named(&root), None);
+        write(
+            &root,
+            "example/pubspec.yaml",
+            "name: a\nenvironment:\n  sdk: ^3.5.0\n  flutter: 3.24.3\ndependencies:\n  flutter:\n    sdk: flutter\n",
+        );
+        assert_eq!(named(&root), pin("3.24.3", "example/pubspec.yaml"));
+        // A range is not a version.
+        write(
+            &root,
+            "example/pubspec.yaml",
+            "name: a\nenvironment:\n  flutter: '>=3.24.0'\ndependencies:\n  flutter:\n    sdk: flutter\n",
+        );
+        assert_eq!(named(&root), None);
+        write(
+            &root,
+            ".github/workflows/ci.yml",
+            "steps:\n  - uses: subosito/flutter-action@v2\n    with:\n      flutter-version: '3.22.2' # pinned\n      channel: stable\n",
+        );
+        write(
+            &root,
+            ".github/workflows/web.yaml",
+            "with:\n  flutter-version: 3.19.0\n",
+        );
+        write(
+            &root,
+            ".github/workflows/x.yml",
+            "with:\n  flutter-version: ${{ matrix.flutter }}\n",
+        );
+        assert_eq!(named(&root), pin("3.22.2", ".github/workflows/ci.yml"));
+        write(&root, ".tool-versions", "java 17\nflutter 3.27.1-stable\n");
+        assert_eq!(named(&root), pin("3.27.1", ".tool-versions"));
+        write(
+            &root,
+            ".fvm/fvm_config.json",
+            r#"{"flutterSdkVersion": "3.10.6"}"#,
+        );
+        assert_eq!(named(&root), pin("3.10.6", ".fvm/fvm_config.json"));
+        write(&root, "example/.fvmrc", r#"{"flutter": "3.29.0@beta"}"#);
+        assert_eq!(named(&root), pin("3.29.0", "example/.fvmrc"));
+
+        init(&root).unwrap();
+        let file = fs::read_to_string(root.join(".oore.yaml")).unwrap();
+        assert!(
+            file.contains("app:\n  # The version example/.fvmrc names."),
+            "{file}"
+        );
+        assert!(file.contains("  flutter: '3.29.0'\n\ntargets:"));
+        let config = parse_repository_config(&file).unwrap();
+        let plan = config
+            .plan(oore_contract::PlanRequest {
+                workflow: None,
+                selected_platforms: None,
+                build_play_bundle: false,
+            })
+            .unwrap();
+        assert_eq!(plan.flutter_version.as_deref(), Some("3.29.0"));
+
+        // Oore reads a .fvmrc at the top by itself.
+        write(&root, ".fvmrc", r#"{"flutter": "3.32.0"}"#);
+        assert_eq!(named(&root), pin("3.29.0", "example/.fvmrc"));
+        fs::remove_file(root.join("example/.fvmrc")).unwrap();
+        assert_eq!(named(&root), None);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn tests_run_in_the_first_build_only_when_the_apps_ci_runs_them() {
+        let dir = app_dir(&[
+            ".git/HEAD",
+            "android/app/build.gradle",
+            "test/widget_test.dart",
+        ]);
+        init(&dir).unwrap();
+        let file = fs::read_to_string(dir.join(".oore.yaml")).unwrap();
+        assert!(
+            file.contains("  # - name: Tests\n  #   run: flutter test\n  - build\n"),
+            "{file}"
+        );
+        assert!(!file.contains("\n  - name: Tests"));
+        parse_repository_config(&file).unwrap();
+
+        fs::create_dir_all(dir.join(".github/workflows")).unwrap();
+        fs::write(
+            dir.join(".github/workflows/ci.yml"),
+            "run: flutter test --coverage\n",
+        )
+        .unwrap();
+        fs::remove_file(dir.join(".oore.yaml")).unwrap();
+        init(&dir).unwrap();
+        let file = fs::read_to_string(dir.join(".oore.yaml")).unwrap();
+        assert!(
+            file.contains("\n  - name: Tests\n    run: flutter test\n  - build\n"),
+            "{file}"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn several_apps_are_listed_instead_of_guessed() {
         let root = package_repository();
         let second = root.join("apps/admin");
@@ -621,7 +930,7 @@ mod tests {
     #[test]
     fn the_starter_file_names_its_schema_first() {
         let dir = app_dir(&["android/app/build.gradle"]);
-        let file = starter_file(&detect(&dir).unwrap());
+        let file = starter_file_with(&detect(&dir).unwrap(), None, None);
         assert!(file.starts_with(SCHEMA_LINE));
         let _ = fs::remove_dir_all(dir);
     }
@@ -691,7 +1000,7 @@ mod tests {
             (expo, "npx expo prebuild --platform android", true),
             (native, "./gradlew :app:assembleDebug", false),
         ] {
-            let file = starter_file(&detect(&dir).unwrap());
+            let file = starter_file_with(&detect(&dir).unwrap(), None, None);
             assert_eq!(parse_repository_config(&file).unwrap().version(), 2);
             assert!(file.contains(command), "{file}");
             assert_eq!(file.contains("steps:"), steps);
