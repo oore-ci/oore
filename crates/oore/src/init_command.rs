@@ -243,6 +243,100 @@ pub fn detect(dir: &Path) -> anyhow::Result<DetectedApp> {
     })
 }
 
+/// Folders that hold what an app is built from or into, never another app.
+const NOT_APP_FOLDERS: [&str; 6] = ["node_modules", "build", "Pods", "vendor", "dist", "out"];
+
+/// How far below the given folder `oore init` looks for apps.
+const SEARCH_DEPTH: usize = 4;
+
+/// Folders with an app below `dir`, nearest first. It does not look inside an
+/// app, whose `android` folder is a Gradle project of its own.
+fn apps_below(dir: &Path) -> Vec<(PathBuf, DetectedApp)> {
+    let mut found = Vec::new();
+    let mut level = vec![dir.to_path_buf()];
+    for _ in 0..SEARCH_DEPTH {
+        let mut next = Vec::new();
+        for parent in &level {
+            let Ok(entries) = fs::read_dir(parent) else {
+                continue;
+            };
+            let mut folders: Vec<PathBuf> = entries
+                .flatten()
+                .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+                .filter(|entry| {
+                    let name = entry.file_name();
+                    let name = name.to_string_lossy();
+                    !name.starts_with('.') && !NOT_APP_FOLDERS.contains(&name.as_ref())
+                })
+                .map(|entry| entry.path())
+                .collect();
+            folders.sort();
+            for folder in folders {
+                match detect(&folder) {
+                    Ok(app) => found.push((folder, app)),
+                    Err(_) => next.push(folder),
+                }
+            }
+        }
+        level = next;
+    }
+    found
+}
+
+/// The app in `dir`, or the only one in the folders below it: a monorepo
+/// keeps its app in `mobile` or `apps/mobile`, a package in `example`.
+fn find_app(dir: &Path) -> anyhow::Result<(PathBuf, DetectedApp)> {
+    let error = match detect(dir) {
+        Ok(app) => return Ok((dir.to_path_buf(), app)),
+        Err(error) => error,
+    };
+    let mut below = apps_below(dir);
+    match below.len() {
+        // Run from inside the app, such as its `lib` folder.
+        0 => dir
+            .ancestors()
+            .skip(1)
+            .take_while(|folder| {
+                !folder.join(".git").exists()
+                    || folder.join("pubspec.yaml").exists()
+                    || folder.join("package.json").exists()
+            })
+            .find_map(|folder| Some((folder.to_path_buf(), detect(folder).ok()?)))
+            .ok_or(error),
+        1 => Ok(below.remove(0)),
+        count => {
+            const SHOWN: usize = 12;
+            let mut list: String = below
+                .iter()
+                .take(SHOWN)
+                .map(|(folder, app)| {
+                    format!(
+                        "\n  oore init {}    {} ({})",
+                        folder.display(),
+                        app.name.as_deref().unwrap_or("app"),
+                        app.framework.title()
+                    )
+                })
+                .collect();
+            if count > SHOWN {
+                list.push_str(&format!("\n  and {} more", count - SHOWN));
+            }
+            bail!(
+                "{} holds {count} apps. Name the one this pipeline builds:{list}",
+                dir.display()
+            )
+        }
+    }
+}
+
+/// The top folder of the Git repository `dir` is in, where Oore looks for
+/// `.oore.yaml`.
+fn repository_root(dir: &Path) -> Option<PathBuf> {
+    dir.ancestors()
+        .find(|folder| folder.join(".git").exists())
+        .map(Path::to_path_buf)
+}
+
 /// What the file says about a target, above its build command.
 fn target_comment(framework: AppFramework, platform: &BuildPlatform) -> &'static str {
     match (platform, framework) {
@@ -319,7 +413,22 @@ pub fn handle_init(args: InitArgs) -> anyhow::Result<()> {
     if args.agents {
         return handle_agents(&args);
     }
-    let app = detect(&args.dir)?;
+    let dir = fs::canonicalize(&args.dir).unwrap_or_else(|_| args.dir.clone());
+    let (app_dir, mut app) = find_app(&dir)?;
+    // Oore reads the file at the top of the repository and runs every step
+    // there, so an app further down gets commands that go to its folder.
+    let root = repository_root(&app_dir).unwrap_or_else(|| dir.clone());
+    let folder = app_dir
+        .strip_prefix(&root)
+        .ok()
+        .and_then(Path::to_str)
+        .unwrap_or_default()
+        .to_string();
+    app.starters = app
+        .starters
+        .into_iter()
+        .map(|starter| starter.in_folder(&folder))
+        .collect();
     let platforms = app
         .starters
         .iter()
@@ -333,8 +442,8 @@ pub fn handle_init(args: InitArgs) -> anyhow::Result<()> {
         print!("{file}");
         return Ok(());
     }
-    let path = args.dir.join(".oore.yaml");
-    for existing in [path.clone(), args.dir.join(".oore.yml")] {
+    let path = root.join(".oore.yaml");
+    for existing in [path.clone(), root.join(".oore.yml")] {
         if existing.exists() && !args.force {
             bail!(
                 "{} already exists; pass --force to replace it, or --print to compare",
@@ -343,19 +452,29 @@ pub fn handle_init(args: InitArgs) -> anyhow::Result<()> {
         }
     }
     fs::write(&path, &file).with_context(|| format!("failed to write {}", path.display()))?;
+    let place = if folder.is_empty() {
+        String::new()
+    } else {
+        format!(" in {folder}")
+    };
     println!(
-        "Wrote {} for {} ({}, {}). It is valid.",
+        "Wrote {} for {}{place} ({}, {}). It is valid.",
         path.display(),
         app.name.as_deref().unwrap_or("the app"),
         app.framework.title(),
         platform_names(&platforms)
     );
+    if !folder.is_empty() {
+        println!(
+            "The file is at the top of the repository, where Oore looks for it. Its commands start with `cd {folder}`."
+        );
+    }
     println!(
         "Next: commit and push it, then add the app in Oore. Oore finds the file and builds from it."
     );
     if platforms.contains(&BuildPlatform::Ios) {
         println!("iOS builds need signing: add a certificate and profiles to the pipeline first.");
-    } else if app.framework != AppFramework::Flutter && args.dir.join("ios").is_dir() {
+    } else if app.framework != AppFramework::Flutter && app_dir.join("ios").is_dir() {
         println!(
             "It has no iOS target: oore init writes one for Flutter apps only. Add your own command under targets.ios."
         );
@@ -433,6 +552,70 @@ mod tests {
         })
         .unwrap();
         let _ = fs::remove_dir_all(dir);
+    }
+
+    fn init(dir: &Path) -> anyhow::Result<()> {
+        handle_init(InitArgs {
+            dir: dir.to_path_buf(),
+            force: false,
+            print: false,
+            agents: false,
+        })
+    }
+
+    /// A package repository: no app at the top, one in `example`.
+    fn package_repository() -> PathBuf {
+        let root = app_dir(&[".git/HEAD", "lib/coin.dart"]);
+        for file in ["example/android/app/build.gradle", "example/lib/main.dart"] {
+            let path = root.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "").unwrap();
+        }
+        fs::write(
+            root.join("example/pubspec.yaml"),
+            "name: coin_example\ndependencies:\n  flutter:\n    sdk: flutter\n",
+        )
+        .unwrap();
+        root
+    }
+
+    #[test]
+    fn an_app_in_a_subfolder_gets_its_file_at_the_top_of_the_repository() {
+        for start in ["", "example", "example/lib"] {
+            let root = package_repository();
+            init(&root.join(start)).unwrap();
+            assert!(!root.join("example/.oore.yaml").exists());
+            let file = fs::read_to_string(root.join(".oore.yaml")).unwrap();
+            assert!(
+                file.contains("run: cd example && flutter pub get"),
+                "{file}"
+            );
+            assert!(file.contains("build: cd example && flutter build apk --debug"));
+            assert!(file.contains("artifacts: [example/build/app/outputs/flutter-apk/*.apk]"));
+            parse_repository_config(&file).unwrap();
+            let _ = fs::remove_dir_all(root);
+        }
+    }
+
+    #[test]
+    fn several_apps_are_listed_instead_of_guessed() {
+        let root = package_repository();
+        let second = root.join("apps/admin");
+        fs::create_dir_all(second.join("android/app")).unwrap();
+        fs::write(second.join("android/app/build.gradle.kts"), "").unwrap();
+        fs::copy(
+            root.join("example/pubspec.yaml"),
+            second.join("pubspec.yaml"),
+        )
+        .unwrap();
+        let error = init(&root).unwrap_err().to_string();
+        assert!(error.contains("holds 2 apps"), "{error}");
+        assert!(error.contains("apps/admin") && error.contains("example"));
+        assert!(!root.join(".oore.yaml").exists());
+        init(&second).unwrap();
+        let file = fs::read_to_string(root.join(".oore.yaml")).unwrap();
+        assert!(file.contains("cd apps/admin && flutter build apk --debug"));
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

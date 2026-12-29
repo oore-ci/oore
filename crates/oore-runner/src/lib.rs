@@ -5713,6 +5713,14 @@ async fn execute_build_steps(
         Some(define_file.to_string())
     };
 
+    // The daemon left a platform out, for example iOS where no Mac is connected.
+    if let Some(note) = job
+        .config_snapshot
+        .get("platform_note")
+        .and_then(|note| note.as_str())
+    {
+        rjob.stdout(log_seq, note).await;
+    }
     let vm = match execution_plan.isolation {
         BuildIsolation::Host => {
             // A VM build reports its DerivedData once the VM restored it.

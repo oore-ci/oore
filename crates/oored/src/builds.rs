@@ -476,15 +476,20 @@ fn create_config_snapshot(
 }
 
 /// A build that asked for no machine waits for a Mac, which never comes where
-/// every builder runs Linux. There it goes to Linux when it can build there.
+/// every builder runs Linux. There it goes to Linux with what Linux builds,
+/// Android, and the snapshot's `platform_note` says what was left out. A
+/// Flutter app with an `ios` folder builds on a Linux-only Oore this way.
 async fn settle_for_linux(
     pool: &sqlx::SqlitePool,
     snapshot: &mut serde_json::Value,
     config: &PipelineExecutionConfig,
 ) -> sqlx::Result<()> {
-    let only_android = config.platforms == [BuildPlatform::Android];
+    let selected: Option<Vec<BuildPlatform>> = snapshot
+        .get("selected_platforms")
+        .and_then(|value| serde_json::from_value(value.clone()).ok());
+    let platforms = selected.as_deref().unwrap_or(&config.platforms);
     if !config.runs_on.is_empty()
-        || !only_android
+        || !platforms.contains(&BuildPlatform::Android)
         || oore_contract::needs_macos_host(&[], config.isolation)
     {
         return Ok(());
@@ -496,10 +501,31 @@ async fn settle_for_linux(
     )
     .fetch_one(pool)
     .await?;
-    if macs == 0 && linux > 0 {
-        snapshot["runs_on"] = serde_json::json!(["linux"]);
+    if macs > 0 || linux == 0 {
+        return Ok(());
+    }
+    snapshot["runs_on"] = serde_json::json!(["linux"]);
+    let left_out: Vec<&str> = platforms
+        .iter()
+        .filter(|platform| **platform != BuildPlatform::Android)
+        .map(oore_contract::pipeline_config::platform_title)
+        .collect();
+    if !left_out.is_empty() {
+        snapshot["selected_platforms"] = serde_json::json!([BuildPlatform::Android]);
+        snapshot["platform_note"] = serde_json::json!(format!(
+            "Android only: {} needs a Mac runner, and none is connected. Add one in Settings > Runners to build it",
+            left_out.join(" and ")
+        ));
     }
     Ok(())
+}
+
+/// What `settle_for_linux` left out of a build, for its first event.
+fn with_platform_note(reason: &str, snapshot: &serde_json::Value) -> String {
+    match snapshot.get("platform_note").and_then(|note| note.as_str()) {
+        Some(note) => format!("{reason}. {note}"),
+        None => reason.to_string(),
+    }
 }
 
 /// Record the pipeline's v2 workflow, which the runner plans. Pipelines
@@ -1890,7 +1916,7 @@ pub async fn create_build(
         &build_id,
         Some(&auth.0.email),
         Some(&auth.0.user_id),
-        "build created",
+        &with_platform_note("build created", &config_snapshot),
         approval_required,
         now,
     )
@@ -3289,7 +3315,7 @@ pub async fn trigger_build_from_webhook(
                     &build_id,
                     actor,
                     None,
-                    &format!("webhook: {event_type}"),
+                    &with_platform_note(&format!("webhook: {event_type}"), &config_snapshot),
                     approval_required,
                     now,
                 )
@@ -3444,6 +3470,62 @@ pub async fn create_scheduled_build(
 mod tests {
     use super::*;
     use crate::repository_config_files::tests::{commit_files, local_pool};
+
+    #[tokio::test]
+    async fn an_oore_with_only_linux_builders_builds_android_and_says_what_it_left_out() {
+        let pool = pool("{}", "{}", 30).await;
+        let both = PipelineExecutionConfig {
+            platforms: vec![BuildPlatform::Android, BuildPlatform::Ios],
+            ..Default::default()
+        };
+        let settle = async |config: &PipelineExecutionConfig, selected: Option<&str>| {
+            let mut snapshot = serde_json::json!({ "runs_on": build_scheduling_labels(config) });
+            if let Some(selected) = selected {
+                snapshot["selected_platforms"] = serde_json::json!([selected]);
+            }
+            settle_for_linux(&pool, &mut snapshot, config)
+                .await
+                .unwrap();
+            snapshot
+        };
+
+        // A Mac is connected: the build waits for it, as before.
+        let snapshot = settle(&both, None).await;
+        assert_eq!(snapshot["runs_on"], serde_json::json!(["macos"]));
+        assert!(snapshot.get("platform_note").is_none());
+
+        exec(&pool, "UPDATE runners SET labels = '[\"linux\"]'").await;
+        let snapshot = settle(&both, None).await;
+        assert_eq!(snapshot["runs_on"], serde_json::json!(["linux"]));
+        assert_eq!(
+            snapshot["selected_platforms"],
+            serde_json::json!(["android"])
+        );
+        let note = snapshot["platform_note"].as_str().unwrap();
+        assert!(
+            note.starts_with("Android only: iOS needs a Mac runner"),
+            "{note}"
+        );
+        assert_eq!(
+            with_platform_note("build created", &snapshot),
+            format!("build created. {note}")
+        );
+
+        // Asked for Android alone: nothing was left out.
+        let snapshot = settle(&both, Some("android")).await;
+        assert_eq!(snapshot["runs_on"], serde_json::json!(["linux"]));
+        assert!(snapshot.get("platform_note").is_none());
+
+        // Nothing here builds on Linux, and a named machine is the user's choice.
+        let snapshot = settle(&both, Some("ios")).await;
+        assert_eq!(snapshot["runs_on"], serde_json::json!(["macos"]));
+        let labelled = PipelineExecutionConfig {
+            runs_on: vec!["release".to_string()],
+            ..both.clone()
+        };
+        let snapshot = settle(&labelled, None).await;
+        assert!(snapshot.get("selected_platforms").is_none());
+    }
 
     async fn exec(pool: &sqlx::SqlitePool, sql: &str) {
         sqlx::query(sqlx::AssertSqlSafe(sql.to_string()))

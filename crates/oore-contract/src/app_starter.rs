@@ -57,6 +57,40 @@ pub struct AppStarter {
     pub artifacts: Vec<String>,
 }
 
+/// `folder` as a shell word.
+fn shell_word(folder: &str) -> String {
+    let plain = folder
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "/_-.".contains(c));
+    if plain {
+        folder.to_string()
+    } else {
+        format!("'{}'", folder.replace('\'', "'\\''"))
+    }
+}
+
+impl AppStarter {
+    /// The same build for an app that lives in `folder` of its repository, as
+    /// in a monorepo or a package with an `example`: every command starts in
+    /// that folder, and the artifact patterns count from the repository root,
+    /// where Oore runs steps and collects files.
+    pub fn in_folder(mut self, folder: &str) -> Self {
+        let folder = folder.trim_matches('/');
+        if folder.is_empty() || folder == "." {
+            return self;
+        }
+        let enter = format!("cd {} && ", shell_word(folder));
+        for command in &mut self.prepare {
+            command.run.insert_str(0, &enter);
+        }
+        self.build.insert_str(0, &enter);
+        for pattern in &mut self.artifacts {
+            pattern.insert_str(0, &format!("{folder}/"));
+        }
+        self
+    }
+}
+
 /// Texts of repository files by path. A file that is there but was not read,
 /// such as a lock file, has an empty text.
 pub type AppFiles = BTreeMap<String, String>;
@@ -323,6 +357,26 @@ pub fn detect(files: &AppFiles) -> Option<DetectedApp> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_starter_moves_into_the_apps_folder() {
+        let starter = AppStarter {
+            platform: BuildPlatform::Android,
+            prepare: vec![command("Get packages", "flutter pub get")],
+            build: "flutter build apk --debug".to_string(),
+            artifacts: vec!["build/app/outputs/flutter-apk/*.apk".to_string()],
+        };
+        assert_eq!(starter.clone().in_folder("."), starter);
+        let moved = starter.clone().in_folder("apps/mobile/");
+        assert_eq!(moved.prepare[0].run, "cd apps/mobile && flutter pub get");
+        assert_eq!(moved.build, "cd apps/mobile && flutter build apk --debug");
+        assert_eq!(
+            moved.artifacts,
+            ["apps/mobile/build/app/outputs/flutter-apk/*.apk"]
+        );
+        let spaced = starter.in_folder("my app");
+        assert_eq!(spaced.build, "cd 'my app' && flutter build apk --debug");
+    }
 
     fn files(entries: &[(&str, &str)]) -> AppFiles {
         entries
