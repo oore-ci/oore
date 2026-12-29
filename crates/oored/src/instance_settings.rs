@@ -41,6 +41,9 @@ pub const DEFAULT_ALLOWED_ORIGINS: [&str; 4] = [
 pub const DEFAULT_TRUSTED_PROXY_EMAIL_HEADER: &str = "x-oore-user-email";
 pub const TRUSTED_PROXY_SHARED_SECRET_HEADER: &str = "x-oore-trusted-proxy-secret";
 pub const WARPGATE_USER_EMAIL_HEADER: &str = "x-warpgate-username";
+/// `user` when the person signed in to Warpgate, `ticket` when the request
+/// only carried a ticket.
+const WARPGATE_AUTHENTICATION_TYPE_HEADER: &str = "x-warpgate-authentication-type";
 const WARPGATE_TICKET_ENV: &str = "OORE_WARPGATE_TICKET";
 const MAX_WARPGATE_TICKET_LEN: usize = 1024;
 
@@ -512,6 +515,19 @@ pub fn extract_trusted_proxy_email(
                 "Trusted proxy email header configuration is invalid",
             )
         })?;
+
+    // A ticket opens the path to Oore; it does not say who is there.
+    if header_name == WARPGATE_USER_EMAIL_HEADER
+        && headers
+            .get_all(WARPGATE_AUTHENTICATION_TYPE_HEADER)
+            .iter()
+            .any(|value| value.as_bytes().eq_ignore_ascii_case(b"ticket"))
+    {
+        return Err(unauthorized(
+            "trusted_proxy_identity_invalid",
+            "A Warpgate ticket cannot sign in to Oore. Sign in to Warpgate as yourself.",
+        ));
+    }
 
     let raw_identity = headers
         .get(header_name)
@@ -1750,5 +1766,44 @@ mod tests {
             requested_email_header(Some("X User Email")).unwrap_err().0,
             StatusCode::BAD_REQUEST
         );
+    }
+
+    #[test]
+    fn warpgate_sign_in_needs_a_person() {
+        let settings = |header: &str| EffectiveTrustedProxySettings {
+            user_email_header: header.to_string(),
+            setup_owner_email: None,
+            trusted_proxy_cidrs: Vec::new(),
+            trusted_proxy_networks: Vec::new(),
+            has_shared_secret: false,
+            encrypted_shared_secret: None,
+            has_warpgate_ticket: false,
+            warpgate_ticket_source: None,
+            encrypted_warpgate_ticket: None,
+            configured: true,
+            updated_at: None,
+        };
+        let sign_in = |header: &'static str, kind: Option<&'static str>| {
+            let mut headers = HeaderMap::new();
+            headers.insert(header, "owner@example.com".parse().unwrap());
+            if let Some(kind) = kind {
+                headers.insert(WARPGATE_AUTHENTICATION_TYPE_HEADER, kind.parse().unwrap());
+            }
+            extract_trusted_proxy_email(&headers, &settings(header))
+        };
+        for kind in [None, Some("user")] {
+            assert_eq!(
+                sign_in(WARPGATE_USER_EMAIL_HEADER, kind).unwrap(),
+                "owner@example.com"
+            );
+        }
+        assert_eq!(
+            sign_in(WARPGATE_USER_EMAIL_HEADER, Some("ticket"))
+                .unwrap_err()
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+        // Another proxy's header has nothing to do with Warpgate.
+        assert!(sign_in(DEFAULT_TRUSTED_PROXY_EMAIL_HEADER, Some("ticket")).is_ok());
     }
 }
