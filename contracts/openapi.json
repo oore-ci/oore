@@ -8833,6 +8833,479 @@
         ]
       }
     },
+    "/v1/projects/{project_id}/crashes": {
+      "get": {
+        "tags": [
+          "App Stores"
+        ],
+        "summary": "List the crashes of a version",
+        "description": "The open crashes and ANRs Crashlytics counted in one version in the last 7 days, most devices first. Asks Crashlytics each time. Crashes of all versions are in `GET /v1/projects/{project_id}/version-use`. Requires project read access.",
+        "operationId": "list_crashes",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "App ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "store",
+            "in": "query",
+            "description": "Whose phones: `google_play` or `app_store`",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/ReleaseStore"
+            }
+          },
+          {
+            "name": "version",
+            "in": "query",
+            "description": "Version and build, such as `2.4.0 (141)`",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Crashes",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListCrashesResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "App or crash not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The app is not connected to Firebase on this store (`firebase_not_connected`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Crashlytics did not answer or refused (`crashlytics_unavailable`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/projects/{project_id}/crashes/{crash_id}": {
+      "get": {
+        "tags": [
+          "App Stores"
+        ],
+        "summary": "Get a crash",
+        "description": "One crash or ANR: how often it happened each day, in which versions, on which devices and systems, its newest reports and the stack trace of the newest one. Asks Crashlytics each time. Requires project read access.",
+        "operationId": "get_crash",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "App ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "crash_id",
+            "in": "path",
+            "description": "Crash ID, as Crashlytics names it",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "store",
+            "in": "query",
+            "description": "Whose phones: `google_play` or `app_store`",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/ReleaseStore"
+            }
+          },
+          {
+            "name": "version",
+            "in": "query",
+            "description": "Only count this version, such as `2.4.0 (141)`",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Crash",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CrashReport"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "App or crash not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The app is not connected to Firebase on this store (`firebase_not_connected`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Crashlytics did not answer or refused (`crashlytics_unavailable`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/projects/{project_id}/crashes/{crash_id}/events/{event_id}": {
+      "get": {
+        "tags": [
+          "App Stores"
+        ],
+        "summary": "Get one report of a crash",
+        "description": "Everything one device sent: the stack of every thread, memory and storage, and what the app recorded about the session (user ID, custom keys, logs, breadcrumbs). The session is left out for someone who may not run builds in the app. Google keeps reports for 90 days. Requires project read access.",
+        "operationId": "get_crash_event",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "App ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "crash_id",
+            "in": "path",
+            "description": "Crash ID, as Crashlytics names it",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "event_id",
+            "in": "path",
+            "description": "Report ID, from the crash's `events`",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "store",
+            "in": "query",
+            "description": "Whose phones: `google_play` or `app_store`",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/ReleaseStore"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Report",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CrashEvent"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "App or crash not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The app is not connected to Firebase on this store (`firebase_not_connected`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Crashlytics did not answer or refused (`crashlytics_unavailable`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/v1/projects/{project_id}/crashes/{crash_id}/explanation": {
+      "get": {
+        "tags": [
+          "App Stores"
+        ],
+        "summary": "Get a crash's AI explanation",
+        "description": "The explanation a language model wrote, or is writing, for this crash. Poll while `status` is `pending`. Stored explanations stay readable after AI explanations are turned off. Requires project read access.",
+        "operationId": "get_crash_explanation",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "App ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "crash_id",
+            "in": "path",
+            "description": "Crash ID, as Crashlytics names it",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "store",
+            "in": "query",
+            "description": "Whose phones: `google_play` or `app_store`",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/ReleaseStore"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Explanation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CrashExplanation"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "App not found, or the crash was never explained (`explanation_not_found`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "App Stores"
+        ],
+        "summary": "Explain a crash with AI",
+        "description": "Asks the language model in AI settings why the app crashes and how to fix it. Sends the app's name, the crash's title, counts, versions, devices and systems, and the `stack_trace` of `GET /v1/projects/{project_id}/crashes/{crash_id}`. Never sends user IDs, custom keys, logs or breadcrumbs. Answers 200 with the stored explanation when there is one (unless `refresh`), or 202 with a `pending` one; poll `GET` until it is `ready` or `failed`. Needs permission to run builds in the app.",
+        "operationId": "explain_crash",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "App ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "crash_id",
+            "in": "path",
+            "description": "Crash ID, as Crashlytics names it",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "store",
+            "in": "query",
+            "description": "Whose phones: `google_play` or `app_store`",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/ReleaseStore"
+            }
+          }
+        ],
+        "requestBody": {
+          "description": "Optional",
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/ExplainCrashRequest"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Stored explanation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CrashExplanation"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Being written",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CrashExplanation"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not allowed to run builds in this app",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "App or crash not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "AI explanations are off (`ai_not_enabled`), Google keeps no stack trace (`crash_without_trace`), or the app is not connected to Firebase (`firebase_not_connected`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "The instance's daily limit of model calls is reached (`ai_limit_reached`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Crashlytics did not answer or refused (`crashlytics_unavailable`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
     "/v1/projects/{project_id}/credentials": {
       "get": {
         "tags": [
@@ -18652,7 +19125,7 @@
         "tags": [
           "Releases"
         ],
-        "summary": "Get store vitals",
+        "summary": "Get crash rates and other store vitals",
         "description": "Google Play crash and ANR rates with top issues and rates per app\nversion, and App Store hang rate and launch time, for every app the caller's projects released to a\nstore. The daemon reads the stores every few hours with the projects'\npublishing credentials and serves its latest copy.",
         "operationId": "get_store_vitals",
         "responses": {
@@ -20133,6 +20606,10 @@
           "enabled": {
             "type": "boolean",
             "description": "Off until the owner turns it on. While off, nothing is sent anywhere."
+          },
+          "explain_crashes": {
+            "type": "boolean",
+            "description": "Let people have crashes from Firebase explained too. Off until the\nowner turns it on. A crash is sent only when someone asks."
           },
           "has_api_key": {
             "type": "boolean"
@@ -23595,6 +24072,477 @@
           }
         }
       },
+      "CrashEvent": {
+        "type": "object",
+        "description": "Everything one device reported about a crash.",
+        "required": [
+          "event",
+          "traces"
+        ],
+        "properties": {
+          "architecture": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Such as `arm64`."
+          },
+          "event": {
+            "$ref": "#/components/schemas/CrashEventSummary"
+          },
+          "memory_free": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Bytes."
+          },
+          "memory_used": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "modified_system": {
+            "type": "boolean",
+            "description": "The device is jailbroken or rooted."
+          },
+          "orientation": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`portrait` or `landscape`."
+          },
+          "process_state": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`foreground` or `background`, as the app said it."
+          },
+          "session": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CrashSession",
+                "description": "What the app recorded about the person and what they did. Absent for\nsomeone who may not run builds in the app."
+              }
+            ]
+          },
+          "storage_free": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "storage_used": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "traces": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CrashTrace"
+            },
+            "description": "The exceptions first, then the threads that crashed or are blamed,\nthen the other threads."
+          }
+        }
+      },
+      "CrashEventSummary": {
+        "type": "object",
+        "description": "One report of a crash, from one device.",
+        "required": [
+          "id",
+          "version",
+          "device",
+          "system"
+        ],
+        "properties": {
+          "at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "device": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "system": {
+            "type": "string",
+            "description": "Such as `Android (14)`."
+          },
+          "version": {
+            "type": "string",
+            "description": "Such as `2.4.0 (141)`."
+          }
+        }
+      },
+      "CrashExplanation": {
+        "type": "object",
+        "description": "A language model's explanation of a crash and how to fix it, written from\nits stack trace and where it happens. The text is model-written: check it\nbefore acting on it. `cause` and `fix_steps` may hold `backticks` around\ncode.",
+        "required": [
+          "crash_id",
+          "status",
+          "provider",
+          "model",
+          "requested_at"
+        ],
+        "properties": {
+          "cause": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why, in a few sentences. Set when `ready`."
+          },
+          "confidence": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ExplanationConfidence"
+              }
+            ]
+          },
+          "crash_id": {
+            "type": "string"
+          },
+          "error": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ExplanationError",
+                "description": "Set when `failed`."
+              }
+            ]
+          },
+          "example": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A short example of the fix. The model has not seen the app's code."
+          },
+          "finished_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "fix_steps": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "What to do about it, in order. May be empty."
+          },
+          "model": {
+            "type": "string"
+          },
+          "provider": {
+            "$ref": "#/components/schemas/AiProvider"
+          },
+          "relevant_lines": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The lines of the stack trace it rests on, exactly as sent."
+          },
+          "requested_at": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "requested_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "User ID of who asked."
+          },
+          "status": {
+            "$ref": "#/components/schemas/ExplanationStatus"
+          },
+          "summary": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "One sentence: what goes wrong. Set when `ready`."
+          }
+        }
+      },
+      "CrashFrame": {
+        "type": "object",
+        "description": "One call in a stack, the innermost first.",
+        "required": [
+          "symbol"
+        ],
+        "properties": {
+          "blamed": {
+            "type": "boolean",
+            "description": "The frame Crashlytics sees the fault in."
+          },
+          "file": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "library": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The library it is in."
+          },
+          "line": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "own": {
+            "type": "boolean",
+            "description": "The app's own code, not a library's or the system's."
+          },
+          "symbol": {
+            "type": "string"
+          }
+        }
+      },
+      "CrashKey": {
+        "type": "object",
+        "required": [
+          "name",
+          "value"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "value": {
+            "type": "string"
+          }
+        }
+      },
+      "CrashMoment": {
+        "type": "object",
+        "required": [
+          "text"
+        ],
+        "properties": {
+          "at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "text": {
+            "type": "string"
+          }
+        }
+      },
+      "CrashReach": {
+        "type": "object",
+        "description": "How often a crash happened on a day, in a version or on a kind of device.",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "devices": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Devices it happened on; approximate."
+          },
+          "events": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      },
+      "CrashReport": {
+        "type": "object",
+        "description": "One crash or ANR of an app: what Crashlytics counts of it, over the last\n7 days, and its newest reports.",
+        "required": [
+          "issue",
+          "state",
+          "signals",
+          "days",
+          "versions",
+          "devices",
+          "systems",
+          "events"
+        ],
+        "properties": {
+          "days": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CrashReach"
+            },
+            "description": "Each of the last 7 UTC days, oldest first. The last one is today,\nwhich is not over."
+          },
+          "devices": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CrashReach"
+            }
+          },
+          "events": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CrashEventSummary"
+            },
+            "description": "The newest reports, up to 50. Of a frequent crash Google keeps a part."
+          },
+          "first_seen_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "issue": {
+            "$ref": "#/components/schemas/CrashlyticsIssue"
+          },
+          "signals": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "What Crashlytics noticed: `early` (soon after the app starts),\n`fresh`, `regressed` (closed before, and back) or `repetitive` (often\non the same device)."
+          },
+          "stack_trace": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The stack trace of the newest report as text. Email addresses, long\nnumbers, tokens and what follows `?` in links are taken out of its\nmessages. An AI explanation is written from this text."
+          },
+          "state": {
+            "type": "string",
+            "description": "`open`, `closed` or `muted` in Crashlytics."
+          },
+          "systems": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CrashReach"
+            }
+          },
+          "versions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CrashReach"
+            },
+            "description": "The versions it happened in, whichever version was asked for. Named as\n`version` takes them, such as `2.4.0 (141)`."
+          }
+        }
+      },
+      "CrashSession": {
+        "type": "object",
+        "description": "What an app recorded before it crashed. It can name a person.",
+        "required": [
+          "keys",
+          "logs",
+          "breadcrumbs"
+        ],
+        "properties": {
+          "breadcrumbs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CrashMoment"
+            },
+            "description": "Analytics events, oldest first."
+          },
+          "keys": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CrashKey"
+            },
+            "description": "The app's custom keys."
+          },
+          "logs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CrashMoment"
+            },
+            "description": "Log lines, oldest first."
+          },
+          "user_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The ID the app gave its user."
+          }
+        }
+      },
+      "CrashTrace": {
+        "type": "object",
+        "description": "The stack of an exception, an error or a thread.",
+        "required": [
+          "title",
+          "message",
+          "kind",
+          "frames"
+        ],
+        "properties": {
+          "blamed": {
+            "type": "boolean",
+            "description": "Where it crashed, or where Crashlytics sees the fault."
+          },
+          "caused_previous": {
+            "type": "boolean",
+            "description": "The exception before this one was thrown because of it."
+          },
+          "frames": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CrashFrame"
+            }
+          },
+          "kind": {
+            "type": "string",
+            "description": "`exception` or `thread`."
+          },
+          "message": {
+            "type": "string",
+            "description": "What the exception said."
+          },
+          "title": {
+            "type": "string",
+            "description": "The exception, or the thread's name."
+          }
+        }
+      },
       "CrashlyticsCrashes": {
         "type": "object",
         "description": "How often an app crashed on one store, as Crashlytics counts it.",
@@ -25501,6 +26449,16 @@
           }
         }
       },
+      "ExplainCrashRequest": {
+        "type": "object",
+        "description": "`POST /v1/projects/{project_id}/crashes/{crash_id}/explanation`.",
+        "properties": {
+          "refresh": {
+            "type": "boolean",
+            "description": "Write a new explanation even when one exists. Ignored for one written\nin the last 5 minutes."
+          }
+        }
+      },
       "ExplanationConfidence": {
         "type": "string",
         "description": "How sure the model is of its explanation. New values may be added.",
@@ -27266,6 +28224,21 @@
           "total": {
             "type": "integer",
             "format": "int64"
+          }
+        }
+      },
+      "ListCrashesResponse": {
+        "type": "object",
+        "description": "`GET /v1/projects/{project_id}/crashes`: the open crashes and ANRs of one\nversion in the last 7 days, most devices first, up to 100.",
+        "required": [
+          "crashes"
+        ],
+        "properties": {
+          "crashes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CrashlyticsIssue"
+            }
           }
         }
       },
@@ -34788,6 +35761,12 @@
             ]
           },
           "enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "explain_crashes": {
             "type": [
               "boolean",
               "null"

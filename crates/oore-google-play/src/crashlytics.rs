@@ -12,6 +12,8 @@ use serde_json::Value;
 
 use crate::{google_error_message, int64};
 
+pub mod crash;
+
 const BASE: &str = "https://firebasecrashlytics.googleapis.com/v1alpha";
 pub const CRASHLYTICS_SCOPE: &str = "https://www.googleapis.com/auth/cloud-platform";
 /// The most groups Crashlytics answers with at once.
@@ -228,28 +230,23 @@ impl<'a> Crashlytics<'a> {
         }
     }
 
-    async fn report(
-        &self,
-        name: &str,
-        span: Span,
-        query: &[(&str, &str)],
-    ) -> CrashlyticsResult<Value> {
+    /// `projects/<number>/apps/<app ID>`.
+    fn resource(&self) -> CrashlyticsResult<String> {
+        let (project, _) = parse_app_id(self.app_id).ok_or(CrashlyticsError::InvalidAppId)?;
+        Ok(format!("projects/{project}/apps/{}", self.app_id))
+    }
+
+    fn is_apple(&self) -> bool {
+        app_platform(self.app_id) == Some("ios")
+    }
+
+    async fn get(&self, path: &str, query: &[(&str, &str)]) -> CrashlyticsResult<Value> {
         let (project, _) = parse_app_id(self.app_id).ok_or(CrashlyticsError::InvalidAppId)?;
         let unavailable =
             |error: reqwest::Error| CrashlyticsError::Unavailable(error.without_url().to_string());
-        let time = |at: DateTime<Utc>| at.to_rfc3339_opts(SecondsFormat::Secs, true);
         let response = self
             .http
-            .get(format!(
-                "{}/projects/{project}/apps/{}/reports/{name}",
-                self.base, self.app_id
-            ))
-            // Google refuses a start without an end.
-            .query(&[
-                ("pageSize", PAGE),
-                ("filter.interval.startTime", &time(span.start)),
-                ("filter.interval.endTime", &time(span.end)),
-            ])
+            .get(format!("{}/{}/{path}", self.base, self.resource()?))
             .query(query)
             .bearer_auth(self.token)
             .send()
@@ -262,6 +259,34 @@ impl<'a> Crashlytics<'a> {
         }
         serde_json::from_str(&body)
             .map_err(|error| CrashlyticsError::Refused(format!("unexpected answer: {error}")))
+    }
+
+    /// Google refuses a start without an end.
+    async fn get_over(
+        &self,
+        path: &str,
+        span: Span,
+        query: &[(&str, &str)],
+    ) -> CrashlyticsResult<Value> {
+        let time = |at: DateTime<Utc>| at.to_rfc3339_opts(SecondsFormat::Secs, true);
+        let (start, end) = (time(span.start), time(span.end));
+        let mut all = vec![
+            ("filter.interval.startTime", start.as_str()),
+            ("filter.interval.endTime", end.as_str()),
+        ];
+        all.extend(query);
+        self.get(path, &all).await
+    }
+
+    async fn report(
+        &self,
+        name: &str,
+        span: Span,
+        query: &[(&str, &str)],
+    ) -> CrashlyticsResult<Value> {
+        let mut all = vec![("pageSize", PAGE)];
+        all.extend(query);
+        self.get_over(&format!("reports/{name}"), span, &all).await
     }
 
     /// The up to 20 newest versions people use. Test builds are left out: on
@@ -415,7 +440,10 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     /// Answers one request with `body` and gives back its request line.
-    async fn answer(status: &str, body: Value) -> (String, tokio::task::JoinHandle<String>) {
+    pub(super) async fn answer(
+        status: &str,
+        body: Value,
+    ) -> (String, tokio::task::JoinHandle<String>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let reply = format!(
@@ -436,7 +464,7 @@ mod tests {
         (base, asked)
     }
 
-    fn app<'a>(http: &'a reqwest::Client, base: &'a str) -> Crashlytics<'a> {
+    pub(super) fn app<'a>(http: &'a reqwest::Client, base: &'a str) -> Crashlytics<'a> {
         Crashlytics {
             http,
             token: "token",
@@ -445,7 +473,7 @@ mod tests {
         }
     }
 
-    fn span() -> Span {
+    pub(super) fn span() -> Span {
         Span {
             start: "2026-12-22T00:00:00Z".parse().unwrap(),
             end: "2026-12-24T11:00:00Z".parse().unwrap(),
