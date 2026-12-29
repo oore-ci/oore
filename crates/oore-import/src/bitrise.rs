@@ -456,9 +456,12 @@ impl Reader<'_> {
                 .find_map(&input)
                 .map(|version| format!(" ({version})"))
                 .unwrap_or_default();
-                self.check(format!(
-                    "The step {id}{version} chose a tool version. An Oore build uses what the runner has, so install that version there."
-                ));
+                let flow = self.flow.clone();
+                self.notes.add(
+                    NoteKind::Todo,
+                    Some(&flow),
+                    format!("Install the tool version that the Bitrise step {id}{version} chose on the runner. An Oore build uses what the runner has."),
+                );
             }
             "brew-install" => {
                 if let Some(packages) = input("packages") {
