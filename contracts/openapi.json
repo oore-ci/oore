@@ -23595,6 +23595,112 @@
           }
         }
       },
+      "CrashlyticsCrashes": {
+        "type": "object",
+        "description": "How often an app crashed on one store, as Crashlytics counts it.",
+        "required": [
+          "crash_free_days",
+          "issues"
+        ],
+        "properties": {
+          "crash_free_days": {
+            "type": "array",
+            "items": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "format": "double"
+            },
+            "description": "`crash_free_users` for each of the store's `days`."
+          },
+          "crash_free_users": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "The part of its devices it never crashed on in the last 7 days, 0..1."
+          },
+          "issues": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CrashlyticsIssue"
+            },
+            "description": "Open crashes and ANRs of the last 7 days in every version, most\ndevices first, up to 25."
+          }
+        }
+      },
+      "CrashlyticsIssue": {
+        "type": "object",
+        "description": "An open crash or ANR of an app, in whichever versions it happens.",
+        "required": [
+          "id",
+          "kind",
+          "title",
+          "subtitle"
+        ],
+        "properties": {
+          "devices": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Devices it happened on in the last 7 days."
+          },
+          "events": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Times it happened in the last 7 days."
+          },
+          "first_version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The oldest and the newest version it was seen in, by name."
+          },
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "description": "`crash` or `anr`."
+          },
+          "last_seen_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "last_version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "subtitle": {
+            "type": "string",
+            "description": "Usually the error."
+          },
+          "title": {
+            "type": "string",
+            "description": "Usually the file or method it happened in."
+          },
+          "url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The issue in the Firebase console."
+          }
+        }
+      },
       "CreateApiTokenRequest": {
         "type": "object",
         "required": [
@@ -33961,6 +34067,17 @@
           "versions"
         ],
         "properties": {
+          "crashes": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CrashlyticsCrashes",
+                "description": "How often the whole app crashed, and on what. Absent until it was read."
+              }
+            ]
+          },
           "days": {
             "type": "array",
             "items": {

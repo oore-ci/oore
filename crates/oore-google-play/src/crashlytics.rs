@@ -16,6 +16,10 @@ const BASE: &str = "https://firebasecrashlytics.googleapis.com/v1alpha";
 pub const CRASHLYTICS_SCOPE: &str = "https://www.googleapis.com/auth/cloud-platform";
 /// The most groups Crashlytics answers with at once.
 const PAGE: &str = "100";
+const CRASHES: [(&str, &str); 2] = [
+    ("filter.issue.errorTypes", "FATAL"),
+    ("filter.issue.errorTypes", "ANR"),
+];
 const BY_DAY: (&str, &str) = ("granularity", "TIME_GRANULARITY_DAY");
 
 /// Why Crashlytics did not answer, so whoever connects it knows what to do.
@@ -116,6 +120,14 @@ pub struct VersionDays {
     pub users: BTreeMap<NaiveDate, i64>,
 }
 
+/// How the whole app did over some time.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct AppReport {
+    pub users: Option<i64>,
+    /// 0..1.
+    pub crash_free_users: Option<f64>,
+}
+
 /// A crash or ANR of a version.
 #[derive(Debug, Clone, PartialEq)]
 pub struct IssueReport {
@@ -125,7 +137,10 @@ pub struct IssueReport {
     pub is_anr: bool,
     /// The version name it was first seen in.
     pub first_seen_version: Option<String>,
+    pub last_seen_version: Option<String>,
+    pub last_seen_at: Option<DateTime<Utc>>,
     pub users: Option<i64>,
+    pub events: Option<i64>,
     pub url: Option<String>,
 }
 
@@ -145,7 +160,24 @@ struct Metrics {
     total_users_count: Value,
     total_sessions_count: Value,
     impacted_users_count: Value,
+    events_count: Value,
     crash_free_users_percentage: Option<f64>,
+}
+
+impl Metrics {
+    /// The day it is about. Answers by day start with an entry for the whole
+    /// time, which is no day.
+    fn day(&self) -> Option<NaiveDate> {
+        let start = self.start_time?;
+        (self.end_time? - start <= chrono::Duration::days(1)).then(|| start.date_naive())
+    }
+
+    fn app(&self) -> AppReport {
+        AppReport {
+            users: int64(&self.total_users_count),
+            crash_free_users: self.crash_free_users_percentage.map(|part| part / 100.0),
+        }
+    }
 }
 
 /// One entry for the whole time, or one for each day.
@@ -254,14 +286,37 @@ impl<'a> Crashlytics<'a> {
         Ok(parse_version_days(&report))
     }
 
-    /// The users of the whole app, a day at a time. Someone who updates
-    /// counts in both versions that day, so versions add up to more.
-    pub async fn app_days(&self, span: Span) -> CrashlyticsResult<BTreeMap<NaiveDate, i64>> {
-        let report = self.report("appSummary", span, &[BY_DAY]).await?;
+    /// The users of all versions, test builds too, a day at a time.
+    pub async fn all_version_days(&self, span: Span) -> CrashlyticsResult<Vec<VersionDays>> {
+        let report = self.report("topVersions", span, &[BY_DAY]).await?;
+        Ok(parse_version_days(&report))
+    }
+
+    /// The whole app over all of the asked time.
+    pub async fn app(&self, span: Span) -> CrashlyticsResult<AppReport> {
+        let report = self.report("appSummary", span, &[]).await?;
         Ok(groups(&report)
             .first()
-            .map(users_by_day)
+            .and_then(|group| metrics(group).first().map(Metrics::app))
             .unwrap_or_default())
+    }
+
+    /// The whole app, a day at a time. Someone who updates counts in both
+    /// versions that day, so versions add up to more users.
+    pub async fn app_days(&self, span: Span) -> CrashlyticsResult<BTreeMap<NaiveDate, AppReport>> {
+        let report = self.report("appSummary", span, &[BY_DAY]).await?;
+        Ok(groups(&report)
+            .iter()
+            .take(1)
+            .flat_map(metrics)
+            .filter_map(|of| Some((of.day()?, of.app())))
+            .collect())
+    }
+
+    /// The open crashes and ANRs of every version, up to 100.
+    pub async fn top_issues(&self, span: Span) -> CrashlyticsResult<Vec<IssueReport>> {
+        let report = self.report("topIssues", span, &CRASHES).await?;
+        Ok(parse_issues(&report))
     }
 
     /// The crashes and ANRs of a version, such as `2.4.0 (141)`, up to 100.
@@ -273,11 +328,8 @@ impl<'a> Crashlytics<'a> {
         version: &str,
         returned: bool,
     ) -> CrashlyticsResult<Vec<IssueReport>> {
-        let mut query = vec![
-            ("filter.version.displayNames", version),
-            ("filter.issue.errorTypes", "FATAL"),
-            ("filter.issue.errorTypes", "ANR"),
-        ];
+        let mut query = vec![("filter.version.displayNames", version)];
+        query.extend(CRASHES);
         if returned {
             query.push(("filter.issue.signals", "SIGNAL_REGRESSED"));
         }
@@ -311,17 +363,10 @@ fn parse_versions(report: &Value) -> Vec<VersionReport> {
         .collect()
 }
 
-/// Answers by day start with an entry for the whole time, which is no day.
 fn users_by_day(group: &Value) -> BTreeMap<NaiveDate, i64> {
     metrics(group)
         .into_iter()
-        .filter_map(|of| {
-            let start = of.start_time?;
-            if of.end_time? - start > chrono::Duration::days(1) {
-                return None;
-            }
-            Some((start.date_naive(), int64(&of.total_users_count)?))
-        })
+        .filter_map(|of| Some((of.day()?, int64(&of.total_users_count)?)))
         .collect()
 }
 
@@ -351,7 +396,12 @@ fn parse_issues(report: &Value) -> Vec<IssueReport> {
                 subtitle: text(&issue["subtitle"]),
                 is_anr: issue["errorType"] == "ANR",
                 first_seen_version: issue["firstSeenVersion"].as_str().map(str::to_string),
+                last_seen_version: issue["lastSeenVersion"].as_str().map(str::to_string),
+                last_seen_at: issue["lastSeenTime"]
+                    .as_str()
+                    .and_then(|at| at.parse().ok()),
                 users: int64(&of.impacted_users_count),
+                events: int64(&of.events_count),
                 url: issue["uri"].as_str().map(str::to_string),
             })
         })
@@ -466,6 +516,31 @@ mod tests {
         assert_eq!(
             versions[0].users,
             BTreeMap::from([(day("2026-12-22"), 300), (day("2026-12-24"), 700)])
+        );
+    }
+
+    #[tokio::test]
+    async fn the_app_has_a_crash_free_rate_each_day() {
+        let (base, _) = answer(
+            "200 OK",
+            json!({"groups": [{"metrics": [
+                {"startTime": "2026-12-22T00:00:00Z", "endTime": "2026-12-24T11:00:00Z",
+                 "totalUsersCount": "900", "crashFreeUsersPercentage": 99.0},
+                {"startTime": "2026-12-22T00:00:00Z", "endTime": "2026-12-23T00:00:00Z",
+                 "totalUsersCount": "300", "crashFreeUsersPercentage": 99.5},
+            ]}]}),
+        )
+        .await;
+        let http = reqwest::Client::new();
+        assert_eq!(
+            app(&http, &base).app_days(span()).await.unwrap(),
+            BTreeMap::from([(
+                "2026-12-22".parse().unwrap(),
+                AppReport {
+                    users: Some(300),
+                    crash_free_users: Some(0.995),
+                }
+            )])
         );
     }
 
