@@ -32,14 +32,14 @@ pub fn read_aab_manifest(path: &Path) -> anyhow::Result<AabManifest> {
         .with_context(|| format!("failed to parse the manifest in {}", path.display()))
 }
 
-fn u16_at(bytes: &[u8], offset: usize) -> anyhow::Result<u16> {
+pub(crate) fn u16_at(bytes: &[u8], offset: usize) -> anyhow::Result<u16> {
     bytes
         .get(offset..offset + 2)
         .map(|b| u16::from_le_bytes([b[0], b[1]]))
         .context("truncated zip record")
 }
 
-fn u32_at(bytes: &[u8], offset: usize) -> anyhow::Result<u32> {
+pub(crate) fn u32_at(bytes: &[u8], offset: usize) -> anyhow::Result<u32> {
     bytes
         .get(offset..offset + 4)
         .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
@@ -53,7 +53,7 @@ fn read_exact_at(file: &mut File, offset: u64, len: usize) -> anyhow::Result<Vec
     Ok(buffer)
 }
 
-fn read_zip_entry(file: &mut File, wanted: &str) -> anyhow::Result<Vec<u8>> {
+pub(crate) fn read_zip_entry(file: &mut File, wanted: &str) -> anyhow::Result<Vec<u8>> {
     let file_len = file.metadata()?.len();
     // End of central directory: 22 bytes plus a comment of at most 64 KiB.
     let tail_len = file_len.min(22 + 65_535);
@@ -113,7 +113,7 @@ fn read_zip_entry(file: &mut File, wanted: &str) -> anyhow::Result<Vec<u8>> {
             other => bail!("unsupported zip compression method {other}"),
         };
     }
-    bail!("{wanted} not found; is this an Android App Bundle?")
+    bail!("{wanted} not found; is this an Android app?")
 }
 
 enum Value<'a> {
