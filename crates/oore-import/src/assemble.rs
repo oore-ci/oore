@@ -491,6 +491,36 @@ fn pattern_platform(pattern: &str) -> Option<Platform> {
 }
 
 /// Gives the files the other CI kept to the targets that make them.
+/// A signing tool of the old CI wrote `app-release-unsigned-signed.apk`
+/// and the like. Oore signs the file the build made, under its own name.
+fn without_signing_suffix(pattern: &str) -> String {
+    let Some((stem, extension)) = pattern.rsplit_once('.') else {
+        return pattern.to_string();
+    };
+    if !matches!(extension, "apk" | "aab") {
+        return pattern.to_string();
+    }
+    let mut stem = stem.to_string();
+    let mut cut = false;
+    loop {
+        let before = stem.len();
+        for suffix in ["-signed", "-unsigned", "-aligned", "_signed", "_unsigned"] {
+            if let Some(rest) = stem.strip_suffix(suffix) {
+                stem = rest.to_string();
+            }
+        }
+        if stem.len() == before {
+            break;
+        }
+        cut = true;
+    }
+    if !cut {
+        return pattern.to_string();
+    }
+    let star = if stem.ends_with('*') { "" } else { "*" };
+    format!("{stem}{star}.{extension}")
+}
+
 pub fn add_artifacts(flow: &mut Flow, patterns: &[String], notes: &mut Notes) {
     let name = flow.name.clone();
     let mut lost = Vec::new();
@@ -500,6 +530,7 @@ pub fn add_artifacts(flow: &mut Flow, patterns: &[String], notes: &mut Notes) {
             outside.push(raw.clone());
             continue;
         };
+        let pattern = without_signing_suffix(&pattern);
         let wanted = pattern_platform(&pattern);
         let at = match wanted {
             Some(platform) => flow.targets.iter().position(|(key, _)| *key == platform),
@@ -723,4 +754,24 @@ pub fn workflow_key(name: &str, taken: &[String]) -> String {
         .map(|n| format!("{key}-{n}"))
         .find(|candidate| !taken.contains(candidate))
         .unwrap_or(key)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signing_tool_names_are_dropped_from_patterns() {
+        assert_eq!(
+            without_signing_suffix(
+                "app/build/outputs/apk/release/*-arm64-release-unsigned-signed.apk"
+            ),
+            "app/build/outputs/apk/release/*-arm64-release*.apk"
+        );
+        assert_eq!(without_signing_suffix("build/*.apk"), "build/*.apk");
+        assert_eq!(
+            without_signing_suffix("logs/*-signed.txt"),
+            "logs/*-signed.txt"
+        );
+    }
 }

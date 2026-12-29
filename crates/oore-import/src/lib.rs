@@ -24,7 +24,10 @@ pub use model::{Flow, Imported, Note, NoteKind, Platform, Repo, Source};
 use model::Notes;
 
 /// The files an import reads when they exist, relative to the repository.
-pub const FILES: [&str; 10] = [
+pub const FILES: [&str; 13] = [
+    "gradlew",
+    GRADLE_WRAPPER,
+    "android/gradle/wrapper/gradle-wrapper.properties",
     codemagic::FILE,
     bitrise::FILE,
     "fastlane/Fastfile",
@@ -88,6 +91,113 @@ pub fn read_folder(dir: &std::path::Path) -> Repo {
     repo
 }
 
+const GRADLE_WRAPPER: &str = "gradle/wrapper/gradle-wrapper.properties";
+
+/// The newest Java a Gradle version runs on, for versions that a current
+/// Java is too new for. Gradle's own compatibility table.
+fn newest_java(gradle: &str) -> Option<u32> {
+    let mut parts = gradle.split('.').map(|part| part.parse::<u32>().ok());
+    let (major, minor) = (parts.next()??, parts.next().flatten().unwrap_or(0));
+    Some(match (major, minor) {
+        (0..=4, _) => 8,
+        (5, 0..=3) => 11,
+        (5, _) => 12,
+        (6, 0..=2) => 13,
+        (6, 3..=6) => 14,
+        (6, _) => 15,
+        (7, 0..=2) => 16,
+        (7, 3..=4) => 17,
+        (7, 5) => 18,
+        (7, _) | (8, 0..=2) => 19,
+        (8, 3..=4) => 20,
+        _ => return None,
+    })
+}
+
+/// Says which Java the project's Gradle needs, when the Java of a current
+/// machine is too new for it. The old CI's machines had the old one.
+fn note_gradle_java(repo: &Repo, flows: &[Flow], notes: &mut Notes) {
+    if !flows
+        .iter()
+        .any(|flow| flow.target(Platform::Android).is_some())
+    {
+        return;
+    }
+    let version = [
+        GRADLE_WRAPPER,
+        "android/gradle/wrapper/gradle-wrapper.properties",
+    ]
+    .iter()
+    .filter_map(|path| repo.get(path))
+    .flat_map(str::lines)
+    .find_map(|line| {
+        let file = line
+            .trim()
+            .strip_prefix("distributionUrl")?
+            .rsplit('/')
+            .next()?;
+        let version = file.strip_prefix("gradle-")?.split('-').next()?;
+        Some(version.to_string())
+    });
+    let Some(version) = version else { return };
+    if let Some(java) = newest_java(&version) {
+        notes.add(
+            NoteKind::Todo,
+            None,
+            format!("This project builds with Gradle {version}, which runs on Java {java} or older. Give the runner such a Java (JAVA_HOME), or the build stops with \"Unsupported class file major version\"."),
+        );
+    }
+}
+
+/// The old CI's machines had a `gradle` of their own. A runner may not, and
+/// the repository's wrapper fetches the version the project was written for.
+fn use_gradle_wrapper(repo: &Repo, flows: &mut [Flow], notes: &mut Notes) {
+    if !repo.has("gradlew") {
+        return;
+    }
+    let fix = |script: &mut String| -> bool {
+        let mut changed = false;
+        let lines: Vec<String> = script
+            .lines()
+            .map(|line| match line.trim_start().strip_prefix("gradle ") {
+                Some(rest) => {
+                    changed = true;
+                    let indent = &line[..line.len() - line.trim_start().len()];
+                    format!("{indent}./gradlew {rest}")
+                }
+                None => line.to_string(),
+            })
+            .collect();
+        if changed {
+            *script = lines.join("\n");
+        }
+        changed
+    };
+    for flow in flows {
+        let mut changed = false;
+        // A script that moves to another folder may not sit next to the wrapper.
+        for (_, target) in &mut flow.targets {
+            if !target.build.contains("cd ") {
+                changed |= fix(&mut target.build);
+            }
+        }
+        for item in &mut flow.items {
+            if let model::Item::Run(step) = item
+                && !step.run.contains("cd ")
+            {
+                changed |= fix(&mut step.run);
+            }
+        }
+        if changed {
+            notes.add(
+                NoteKind::Check,
+                Some(&flow.name),
+                "It called `gradle`, which the old CI's machine had. It now calls the repository's `./gradlew`, which fetches the Gradle version the project names.",
+            );
+        }
+    }
+}
+
 /// The most workflows one `.oore.yaml` may hold.
 const MAX_WORKFLOWS: usize = 32;
 
@@ -131,6 +241,8 @@ pub fn import(repo: &Repo, source: Option<Source>) -> Result<Imported, String> {
         Source::Bitrise => bitrise::import(repo, &mut notes)?,
     };
     let mut flows = flows;
+    note_gradle_java(repo, &flows, &mut notes);
+    use_gradle_wrapper(repo, &mut flows, &mut notes);
     let flutter = repo
         .get("pubspec.yaml")
         .is_some_and(|pubspec| pubspec.contains("flutter:"))
@@ -302,5 +414,55 @@ mod tests {
         let native = "on: [push]\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: npm test\n";
         let error = import(&repo(&[(".github/workflows/ci.yml", native)]), None).unwrap_err();
         assert!(error.contains("oore init"), "{error}");
+    }
+
+    #[test]
+    fn an_old_gradle_names_the_java_it_needs() {
+        let fastfile = "lane :build do\n  gradle(task: \"assembleRelease\")\nend\n";
+        let wrapper =
+            "distributionUrl=https\\://services.gradle.org/distributions/gradle-7.6.2-bin.zip\n";
+        let files = [("fastlane/Fastfile", fastfile), (GRADLE_WRAPPER, wrapper)];
+        let result = import(&repo(&files), None).expect("imports");
+        assert!(
+            result
+                .notes
+                .iter()
+                .any(|note| note.kind == NoteKind::Todo && note.text.contains("Java 19 or older")),
+            "{:?}",
+            result.notes
+        );
+        let new =
+            "distributionUrl=https\\://services.gradle.org/distributions/gradle-8.13-bin.zip\n";
+        let result = import(
+            &repo(&[("fastlane/Fastfile", fastfile), (GRADLE_WRAPPER, new)]),
+            None,
+        )
+        .expect("imports");
+        assert!(
+            !result
+                .notes
+                .iter()
+                .any(|note| note.text.contains("or older"))
+        );
+    }
+
+    #[test]
+    fn github_scripts_keep_their_shell_habits() {
+        let workflow = "on: [push]\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - run: |\n          echo \"ok=1\" >> \"$GITHUB_OUTPUT\"\n          ./check.sh\n      - run: gradle assembleRelease\n      - uses: actions/upload-artifact@v4\n        with:\n          path: app/build/outputs/apk/release/*-release-unsigned-signed.apk\n  label:\n    runs-on: ubuntu-latest\n    steps:\n      - run: npm i probe-image-size\n";
+        let files = [
+            (".github/workflows/ci.yml", workflow),
+            ("gradlew", "#!/bin/sh\n"),
+        ];
+        let result = import(&repo(&files), None).expect("imports");
+        let yaml = &result.yaml;
+        // A failing line stops the step, as it did on GitHub.
+        assert!(yaml.contains("set -e\n"), "{yaml}");
+        assert!(yaml.contains(">> \"/dev/null\""), "{yaml}");
+        assert!(yaml.contains("./gradlew assembleRelease"), "{yaml}");
+        assert!(
+            yaml.contains("'app/build/outputs/apk/release/*-release*.apk'"),
+            "{yaml}"
+        );
+        assert!(!yaml.contains("probe-image-size"), "{yaml}");
     }
 }
