@@ -2505,7 +2505,7 @@ dependencies = [
 
 [[package]]
 name = "oore-fakes"
-version = "0.1.55"
+version = "0.1.56"
 dependencies = [
  "axum",
  "base64 0.22.1",
