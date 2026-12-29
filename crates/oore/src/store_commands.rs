@@ -268,12 +268,21 @@ async fn find_source(api: &Api, source: Option<&str>) -> anyhow::Result<Source> 
     }
 }
 
-/// The app that a repository already has.
-async fn app_of(api: &Api, repository_id: &str) -> anyhow::Result<Option<Project>> {
+/// The app that a repository already has: the one called `name`, or its
+/// only one when no name is given.
+async fn app_of(
+    api: &Api,
+    repository_id: &str,
+    name: Option<&str>,
+) -> anyhow::Result<Option<Project>> {
     let url = api_url(api, &["projects"])?;
     let list = get_all(api, url, "projects", "app list").await?;
     let mut apps = decode::<ListProjectsResponse>(&list, "app list")?.projects;
     apps.retain(|app| app.repository_id.as_deref() == Some(repository_id));
+    if let Some(name) = name {
+        apps.retain(|app| app.name.eq_ignore_ascii_case(name));
+        return Ok(apps.pop());
+    }
     if apps.len() > 1 {
         let names: String = apps.iter().map(|app| format!("\n  {}", app.name)).collect();
         return Err(
@@ -283,6 +292,21 @@ async fn app_of(api: &Api, repository_id: &str) -> anyhow::Result<Option<Project
         );
     }
     Ok(apps.pop())
+}
+
+/// The ID Oore gave a Git folder when an app was first added from it.
+async fn folder_repository_id(api: &Api, path: &str) -> anyhow::Result<Option<String>> {
+    let mut url = api_url(api, &["integration-repositories"])?;
+    let name = path.rsplit('/').next().unwrap_or(path);
+    url.query_pairs_mut().append_pair("q", name);
+    let list = get_all(api, url, "repositories", "repository list").await?;
+    let list: ListSourceRepositoriesResponse = decode(&list, "repository list")?;
+    Ok(list
+        .repositories
+        .into_iter()
+        .map(|source| source.repository)
+        .find(|repository| repository.external_id == path)
+        .map(|repository| repository.id))
 }
 
 pub(crate) async fn handle_app_add(args: AppAddArgs) -> anyhow::Result<()> {
@@ -301,11 +325,15 @@ pub(crate) async fn handle_app_add(args: AppAddArgs) -> anyhow::Result<()> {
     if let Some(branch) = &args.branch {
         body["default_branch"] = json!(branch);
     }
-    // Adding it again, such as after pushing its first Oore file, reads the
+    // Adding it again, such as after committing its first Oore file, reads the
     // repository again. Another name adds a second app of one repository.
-    let known = match &source {
-        Source::Repository { id, .. } if args.name.is_none() => app_of(&api, id).await?,
-        _ => None,
+    let repository_id = match &source {
+        Source::Repository { id, .. } => Some(id.clone()),
+        Source::Folder(path) => folder_repository_id(&api, path).await?,
+    };
+    let known = match &repository_id {
+        Some(id) => app_of(&api, id, args.name.as_deref().map(str::trim)).await?,
+        None => None,
     };
     let is_new = known.is_none();
     let app = match known {

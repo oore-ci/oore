@@ -653,7 +653,7 @@ impl Reader<'_> {
             | "codecov"
             | "xcparse" => {
                 self.dropped(format!(
-                    "The step {id} sent test results or coverage elsewhere. A step can name one results file with `reports.tests`; anything else needs your own command."
+                    "The step {id} sent test results or coverage elsewhere. Gradle, Jest and Flutter results show in Oore by themselves, and `reports.tests` names any other results file; coverage needs your own command."
                 ));
             }
             _ => {

@@ -1532,7 +1532,7 @@ fn check_host_flutter(requested: &str, found: Result<String, String>) -> Result<
             "Host build: using the runner's Flutter {found}, matching the requested {requested}"
         )),
         (true, Ok(found)) => Err(format!(
-            "Host build needs Flutter {pinned}, but the runner's flutter is {found}. Install {pinned} on the runner host (see Runner prerequisites in the docs) or set isolation: vm"
+            "Host build needs Flutter {pinned}, but the runner's flutter is {found}. Install {pinned} on the runner host (see Runner prerequisites in the docs), pin {found} in .fvmrc or under app.flutter in the pipeline file, or set isolation: vm"
         )),
         (true, Err(reason)) => Err(format!(
             "Host build needs Flutter {pinned}, but {reason}. Install {pinned} on the runner host (see Runner prerequisites in the docs) or set isolation: vm"
@@ -3022,7 +3022,19 @@ fn normalize_stage_command_for_execution(
         && let Some(define_file) = dart_define_file
         && is_flutter_build_command(&normalized)
     {
-        normalized = with_dart_define_file(&normalized, define_file)?;
+        // The file is at the top of the workspace, where the step starts. A
+        // step that goes to the app's folder first, as in a monorepo, would
+        // look for it there.
+        let moves = normalized
+            .split(|c: char| c.is_whitespace() || "(;&|".contains(c))
+            .any(|word| matches!(word, "cd" | "pushd"));
+        normalized = if moves {
+            let from_top = format!("\"$oore_top\"/{define_file}");
+            let edited = with_dart_define_file(&normalized, &from_top)?;
+            format!("oore_top=\"$PWD\"; {edited}")
+        } else {
+            with_dart_define_file(&normalized, define_file)?
+        };
     }
     let mut ios_applied = false;
     if stage_name == "build"
@@ -5672,6 +5684,14 @@ async fn execute_build_steps(
             step_env.push((key.to_string(), value.clone()));
         }
     }
+    // A runner whose `flutter` fetches versions, as the Docker image's does,
+    // reads the pinned one from here. Before pipeline env, which may differ.
+    if execution_plan.flutter_version != DEFAULT_FLUTTER_VERSION {
+        step_env.push((
+            "FLUTTER_VERSION".to_string(),
+            execution_plan.flutter_version.clone(),
+        ));
+    }
     for pair in &execution_plan.env {
         step_env.push((pair.key.clone(), pair.value.clone()));
     }
@@ -5741,6 +5761,14 @@ async fn execute_build_steps(
         Some(define_file.to_string())
     };
 
+    // The daemon left a platform out, for example iOS where no Mac is connected.
+    if let Some(note) = job
+        .config_snapshot
+        .get("platform_note")
+        .and_then(|note| note.as_str())
+    {
+        rjob.stdout(log_seq, note).await;
+    }
     let vm = match execution_plan.isolation {
         BuildIsolation::Host => {
             // A VM build reports its DerivedData once the VM restored it.
@@ -5901,6 +5929,7 @@ async fn execute_build_steps(
     let mut report_path_prefixes = vec![workspace.clone()];
     report_path_prefixes.extend(guest_workspace);
 
+    let mut sent_test_reports = test_reports::SentReports::default();
     let mut ios_signing_command_applied = false;
     let ios_signing_expected = ios_signing_bundle.is_some();
     let mut ios_artifact_metadata: Option<serde_json::Value> = None;
@@ -5940,6 +5969,11 @@ async fn execute_build_steps(
             };
             let normalized_command = test_reports::with_test_file_reporter(
                 &normalized_command,
+                &step_test_reports_dir.join(format!("{step_stem}.json")),
+            );
+            let normalized_command = test_reports::with_script_test_reporter(
+                &normalized_command,
+                &workspace,
                 &step_test_reports_dir.join(format!("{step_stem}.json")),
             );
             let command_preview = render_command_preview(&normalized_command, &step_env);
@@ -6053,7 +6087,7 @@ async fn execute_build_steps(
             };
             if let Some(report) = plan_step.test_report.as_deref()
                 && let Err(error) =
-                    copy_declared_test_report(&workspace, report, &test_reports_dir, &step_name)
+                    copy_declared_test_reports(&workspace, report, &test_reports_dir, &step_name)
             {
                 rjob.stderr(log_seq, &format!("[oore-tests] {error}")).await;
             }
@@ -6061,6 +6095,7 @@ async fn execute_build_steps(
                 rjob,
                 log_seq,
                 &test_reports_dir,
+                &mut sent_test_reports,
                 &report_path_prefixes,
                 &step_name,
                 plan_step
@@ -7827,13 +7862,50 @@ async fn upload_device_capture(
     rjob.stdout(log_seq, &line).await;
 }
 
-/// Copy the report a v2 step declares in `reports.tests` into the reports
-/// directory the runner reads after every step.
+/// Copy the reports a v2 step declares in `reports.tests`, a file or a
+/// pattern, into the reports directory the runner reads after every step.
+fn copy_declared_test_reports(
+    workspace: &Path,
+    report: &str,
+    reports_dir: &Path,
+    step_name: &str,
+) -> Result<(), String> {
+    let stem = format!("{}-declared", report_file_stem(step_name));
+    if !report.contains(['*', '?']) {
+        return copy_declared_test_report(workspace, report, reports_dir, step_name, &stem);
+    }
+    let files: Vec<String> = walk_artifact_candidates(workspace)
+        .iter()
+        .filter_map(|path| path.strip_prefix(workspace).ok()?.to_str())
+        .filter(|path| artifact_pattern_matches(report, path))
+        .map(str::to_string)
+        .collect();
+    if files.is_empty() {
+        return Err(format!(
+            "step '{step_name}' declares reports.tests {report}, but no file matches it"
+        ));
+    }
+    let failed: Vec<String> = files
+        .iter()
+        .enumerate()
+        .filter_map(|(index, file)| {
+            let stem = format!("{stem}-{index}");
+            copy_declared_test_report(workspace, file, reports_dir, step_name, &stem).err()
+        })
+        .collect();
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(failed.join("; "))
+    }
+}
+
 fn copy_declared_test_report(
     workspace: &Path,
     report: &str,
     reports_dir: &Path,
     step_name: &str,
+    stem: &str,
 ) -> Result<(), String> {
     let source = workspace.join(report);
     if !source.is_file() {
@@ -7865,10 +7937,7 @@ fn copy_declared_test_report(
             "could not read reports.tests {report}: the reports directory is a link"
         ));
     }
-    let target = reports_dir.join(format!(
-        "{}-declared.{extension}",
-        report_file_stem(step_name)
-    ));
+    let target = reports_dir.join(format!("{stem}.{extension}"));
     // The step may have left a link at the target. Remove it and create a new
     // file, so the copy never writes through it.
     fs::create_dir_all(reports_dir)
@@ -7894,15 +7963,25 @@ async fn report_step_tests(
     rjob: RunnerJob<'_>,
     log_seq: &mut BuildLogCursor,
     reports_dir: &Path,
+    sent: &mut test_reports::SentReports,
     workspaces: &[PathBuf],
     step_name: &str,
     device: Option<String>,
 ) {
     let masker = &log_seq.masker;
-    let (report, unreadable) =
-        test_reports::collect_test_reports(reports_dir, workspaces, step_name, |text| {
-            masker.mask(text)
-        });
+    // The first one is the workspace on this machine.
+    let gradle_reports = workspaces
+        .first()
+        .map(|workspace| test_reports::gradle_reports(workspace))
+        .unwrap_or_default();
+    let (report, unreadable) = test_reports::collect_test_reports(
+        reports_dir,
+        workspaces,
+        step_name,
+        &gradle_reports,
+        sent,
+        |text| masker.mask(text),
+    );
     for file in unreadable {
         let line = format!(
             "[oore-tests] Could not read {file}: it is not a complete JSON or JUnit report under {} MiB",
@@ -9278,7 +9357,8 @@ fn parse_head_commit_identity(raw: &str) -> oore_contract::ReportBuildIdentityRe
 }
 
 /// The version name and number the built app carries: the release App
-/// Bundle's manifest, else the signed IPA's Info.plist.
+/// Bundle's manifest, else the signed IPA's Info.plist, else the APKs, when
+/// they all carry the same one.
 fn built_app_version(
     workspace: &Path,
     artifact_patterns: &[String],
@@ -9290,7 +9370,26 @@ fn built_app_version(
     {
         return Some((manifest.version_name, manifest.version_code));
     }
-    let app = ios_artifact_metadata?.get("ios_app")?;
+    ios_artifact_metadata
+        .and_then(built_ios_version)
+        .or_else(|| built_apk_version(workspace, artifact_patterns))
+}
+
+fn built_apk_version(
+    workspace: &Path,
+    artifact_patterns: &[String],
+) -> Option<(Option<String>, i64)> {
+    let mut versions = android_outputs::packages(workspace, artifact_patterns)
+        .into_iter()
+        .filter(|path| package_extension(path) == "apk")
+        .map(|path| oore_google_play::read_apk_version(&path).ok());
+    let version = versions.next()??;
+    (version.code > 0 && versions.all(|other| other.as_ref() == Some(&version)))
+        .then_some((version.name, version.code))
+}
+
+fn built_ios_version(metadata: &serde_json::Value) -> Option<(Option<String>, i64)> {
+    let app = metadata.get("ios_app")?;
     let code = app
         .get("build_number")?
         .as_str()?
@@ -9792,7 +9891,7 @@ mod tests {
         let reports = workspace.join(super::test_reports::TEST_REPORTS_SUBDIR);
         workspace.write("build/tests.json", "{}");
 
-        super::copy_declared_test_report(
+        super::copy_declared_test_reports(
             workspace.path(),
             "build/tests.json",
             &reports,
@@ -9801,7 +9900,7 @@ mod tests {
         .unwrap();
         assert!(reports.join("Unit-tests-declared.json").is_file());
 
-        let error = super::copy_declared_test_report(
+        let error = super::copy_declared_test_reports(
             workspace.path(),
             "build/missing.xml",
             &reports,
@@ -9810,15 +9909,35 @@ mod tests {
         .unwrap_err();
         assert!(error.contains("was not written"), "{error}");
 
+        workspace.write("a/test-results/TEST-A.xml", "<testsuite/>");
+        workspace.write("b/test-results/TEST-B.xml", "<testsuite/>");
+        super::copy_declared_test_reports(
+            workspace.path(),
+            "**/test-results/*.xml",
+            &reports,
+            "All",
+        )
+        .unwrap();
+        assert!(reports.join("All-declared-0.xml").is_file());
+        assert!(reports.join("All-declared-1.xml").is_file());
+        let error =
+            super::copy_declared_test_reports(workspace.path(), "none/*.xml", &reports, "All")
+                .unwrap_err();
+        assert!(error.contains("no file matches it"), "{error}");
+
         // Oversized reports are skipped, not copied. A sparse file keeps the
         // test cheap.
         std::fs::File::create(workspace.join("build/huge.json"))
             .unwrap()
             .set_len(super::test_reports::MAX_REPORT_FILE_BYTES + 1)
             .unwrap();
-        let error =
-            super::copy_declared_test_report(workspace.path(), "build/huge.json", &reports, "Huge")
-                .unwrap_err();
+        let error = super::copy_declared_test_reports(
+            workspace.path(),
+            "build/huge.json",
+            &reports,
+            "Huge",
+        )
+        .unwrap_err();
         assert!(
             error.contains("larger than 64 MiB and is skipped"),
             "{error}"
@@ -9839,7 +9958,7 @@ mod tests {
         let outside = TempDir::new("oore-declared-report-outside");
         let victim = outside.write("victim.json", "original");
         let copy = |workspace: &TempDir| {
-            super::copy_declared_test_report(
+            super::copy_declared_test_reports(
                 workspace.path(),
                 "tests.json",
                 &workspace.join(super::test_reports::TEST_REPORTS_SUBDIR),
@@ -9873,12 +9992,14 @@ mod tests {
             symlink(outside.join(to), &link).unwrap();
             let reports = workspace.join(super::test_reports::TEST_REPORTS_SUBDIR);
             let result =
-                super::copy_declared_test_report(workspace.path(), "tests.json", &reports, "Unit");
+                super::copy_declared_test_reports(workspace.path(), "tests.json", &reports, "Unit");
             assert!(result.is_err(), "copied through {}", link.display());
             super::test_reports::collect_test_reports(
                 &reports,
                 &[workspace.path().to_path_buf()],
                 "Unit",
+                &[],
+                &mut super::test_reports::SentReports::default(),
                 str::to_string,
             );
             assert!(kept.exists(), "removed through {}", link.display());
@@ -10195,9 +10316,17 @@ mod tests {
                 "flutter build apk {define} && flutter build appbundle > log.txt 2>&1 {define} # both"
             )
         );
+        // A step that changes folder still finds the file at the top.
+        let from_top = "--dart-define-from-file=\"$oore_top\"/d.env";
         assert_eq!(
             run("(cd app && flutter build apk)\necho 'done; ok'\n", None),
-            format!("(cd app && flutter build apk {define})\necho 'done; ok'\n")
+            format!(
+                "oore_top=\"$PWD\"; (cd app && flutter build apk {from_top})\necho 'done; ok'\n"
+            )
+        );
+        assert_eq!(
+            run("cd apps/mobile && flutter build apk --debug", None),
+            format!("oore_top=\"$PWD\"; cd apps/mobile && flutter build apk --debug {from_top}")
         );
         // A signed iOS build keeps the commands around it.
         assert_eq!(
@@ -11807,5 +11936,26 @@ mod built_app_version_tests {
         assert_eq!(built_app_version(&workspace, &[], None), None);
         let unnumbered = serde_json::json!({"ios_app": {"version": "2.5.1", "build_number": "x"}});
         assert_eq!(built_app_version(&workspace, &[], Some(&unnumbered)), None);
+    }
+
+    #[test]
+    fn apks_give_the_version_when_they_agree() {
+        let workspace = crate::test_support::TempDir::new("oore-built-apk-version");
+        let apk = include_bytes!("../../oore-google-play/testdata/manifest-only.apk");
+        let patterns = ["app/build/outputs/**/*.apk".to_string()];
+        for variant in ["free", "paid"] {
+            workspace.write(format!("app/build/outputs/apk/{variant}/app.apk"), "");
+            std::fs::write(
+                workspace.join(format!("app/build/outputs/apk/{variant}/app.apk")),
+                apk,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            built_app_version(workspace.path(), &patterns, None),
+            Some((Some("4.2.0".to_string()), 4_210_007))
+        );
+        workspace.write("app/build/outputs/apk/other/app.apk", "not an app");
+        assert_eq!(built_app_version(workspace.path(), &patterns, None), None);
     }
 }
