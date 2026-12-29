@@ -161,6 +161,10 @@ impl StoredSettings {
                 "ai_api_key_required",
                 "Add an Anthropic API key first",
             )),
+            AiProvider::Chatgpt if self.api_key_encrypted.is_none() => Err(bad_request(
+                "ai_api_key_required",
+                "Add an access token from your ChatGPT workspace first",
+            )),
             AiProvider::OpenaiCompatible if self.base_url.is_none() => Err(bad_request(
                 "ai_base_url_required",
                 "Add the provider's API address first, such as https://api.openai.com/v1",
@@ -331,6 +335,14 @@ pub async fn update_ai_settings(
     if provider_changed && req.base_url.is_none() {
         settings.base_url = None;
     }
+    // A model of the last provider means nothing to this one.
+    if provider_changed && req.model.is_none() {
+        settings.model = match settings.provider {
+            AiProvider::Chatgpt => crate::ai_codex::DEFAULT_MODEL.to_string(),
+            AiProvider::Anthropic => DEFAULT_MODEL.to_string(),
+            AiProvider::OpenaiCompatible => settings.model,
+        };
+    }
     if let Some(model) = req.model.as_deref() {
         let model = model.trim();
         if model.is_empty() || model.chars().count() > MAX_MODEL_CHARS {
@@ -345,6 +357,12 @@ pub async fn update_ai_settings(
     let mut base_url_changed = false;
     if let Some(base_url) = req.base_url.as_deref() {
         let base_url = normalize_base_url(base_url)?;
+        if base_url.is_some() && settings.provider == AiProvider::Chatgpt {
+            return Err(bad_request(
+                "invalid_input",
+                "base_url does not apply to chatgpt",
+            ));
+        }
         base_url_changed = base_url != settings.base_url;
         settings.base_url = base_url;
     }
@@ -486,16 +504,16 @@ pub async fn test_ai_settings(
 }
 
 #[derive(Debug)]
-struct ProviderError {
-    /// `ai_auth_failed`, `ai_rate_limited`, `ai_timeout`, `ai_refused` or
-    /// `ai_provider_error`.
-    code: &'static str,
+pub(crate) struct ProviderError {
+    /// `ai_auth_failed`, `ai_rate_limited`, `ai_timeout`, `ai_refused`,
+    /// `ai_codex_missing` or `ai_provider_error`.
+    pub(crate) code: &'static str,
     /// The provider's own words, for the owner and the daemon log.
-    detail: String,
+    pub(crate) detail: String,
 }
 
 impl ProviderError {
-    fn new(code: &'static str, detail: impl Into<String>) -> Self {
+    pub(crate) fn new(code: &'static str, detail: impl Into<String>) -> Self {
         Self {
             code,
             detail: detail.into(),
@@ -507,10 +525,13 @@ impl ProviderError {
     fn public_message(&self) -> &'static str {
         match self.code {
             "ai_auth_failed" => {
-                "The provider rejected the API key. The owner can check it in Settings > AI and agents."
+                "The provider rejected the key or token. The owner can check it in Settings > AI and agents."
             }
             "ai_rate_limited" => "The provider is busy or rate limiting. Try again in a minute.",
             "ai_timeout" => "The provider did not answer in time. Try again.",
+            "ai_codex_missing" => {
+                "Codex is not installed on the computer that runs Oore. The owner can install it."
+            }
             "ai_refused" => "The model declined to explain this build.",
             _ => "The provider call failed. Try again, or ask the owner to check AI settings.",
         }
@@ -522,11 +543,11 @@ impl ProviderError {
     }
 }
 
-struct Reply {
-    text: String,
-    model: String,
-    input_tokens: Option<i64>,
-    output_tokens: Option<i64>,
+pub(crate) struct Reply {
+    pub(crate) text: String,
+    pub(crate) model: String,
+    pub(crate) input_tokens: Option<i64>,
+    pub(crate) output_tokens: Option<i64>,
 }
 
 /// One client for every provider call. Redirects are not followed, since
@@ -560,6 +581,8 @@ impl Provider {
         let base_url = match (&settings.base_url, settings.provider) {
             (Some(url), _) => url.clone(),
             (None, AiProvider::Anthropic) => ANTHROPIC_BASE_URL.to_string(),
+            // Codex knows its own way to ChatGPT.
+            (None, AiProvider::Chatgpt) => String::new(),
             (None, AiProvider::OpenaiCompatible) => anyhow::bail!("no base_url"),
         };
         Ok(Self {
@@ -580,6 +603,10 @@ impl Provider {
         let reply = match self.kind {
             AiProvider::Anthropic => self.anthropic(system, user, schema, timeout).await,
             AiProvider::OpenaiCompatible => self.openai(system, user, schema, timeout).await,
+            AiProvider::Chatgpt => {
+                let token = self.api_key.as_deref().unwrap_or_default();
+                crate::ai_codex::complete(token, &self.model, system, user, schema, timeout).await
+            }
         }?;
         if reply.text.trim().is_empty() {
             return Err(ProviderError::new(
@@ -1495,7 +1522,10 @@ pub(crate) async fn auto_explain_tick(
         };
         tried.push(build_id.clone());
         if let Err(e) = run(pool, encryption_key, job).await {
-            if matches!(e.code, "ai_auth_failed" | "ai_rate_limited" | "ai_timeout") {
+            if matches!(
+                e.code,
+                "ai_auth_failed" | "ai_rate_limited" | "ai_timeout" | "ai_codex_missing"
+            ) {
                 AUTO_PAUSED_UNTIL.store(now + AUTO_BACKOFF_SECS, Ordering::Relaxed);
             }
             // A busy provider is no reason to give up on the build: forget

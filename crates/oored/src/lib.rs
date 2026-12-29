@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod agent_api_tests;
+mod ai_codex;
 pub mod ai_explain;
 pub mod api_tokens;
 mod app_icon;
