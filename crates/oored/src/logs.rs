@@ -5,10 +5,11 @@ use std::time::Duration;
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
 use oore_contract::{
-    ApiError, AppendBuildLogsRequest, AppendBuildLogsResponse, BuildLogChunk, BuildLogsResponse,
+    AppendBuildLogsRequest, AppendBuildLogsResponse, BuildLogChunk, BuildLogsResponse,
     StreamTokenResponse,
 };
 use serde::Deserialize;
@@ -19,17 +20,16 @@ use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::extractors::AuthUser;
-use crate::project_rbac::{
-    ProjectPermission, require_project_permission, resolve_effective_project_role,
-};
+use crate::extractors::{AuthUser, authenticate_bearer};
+use crate::project_rbac::{ProjectPermission, require_project_access};
 use crate::runners::RunnerAuth;
 use crate::scheduler::{BuildLogEvent, BuildStateEvent};
 use crate::session::{AuthSource, SessionInfo};
 use crate::token::{generate_token, hash_token};
-use crate::util::{api_err, now_unix};
-
-type ApiResult<T> = Result<Json<T>, (StatusCode, Json<ApiError>)>;
+use crate::util::{
+    ApiFailure, ApiResult, api_err, bad_request, forbidden, internal_err, map_store_error,
+    not_found, now_unix, unauthorized,
+};
 
 /// Maximum number of log lines stored per build.
 const MAX_LOG_LINES_PER_BUILD: i64 = 10_000;
@@ -42,19 +42,6 @@ const LOG_HEAD_LINES: i64 = 1_000;
 
 /// Maximum content length per log line in bytes.
 const MAX_LINE_BYTES: usize = 4096;
-
-fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> &str {
-    if input.len() <= max_bytes {
-        return input;
-    }
-
-    let mut boundary = max_bytes.min(input.len());
-    while boundary > 0 && !input.is_char_boundary(boundary) {
-        boundary -= 1;
-    }
-
-    &input[..boundary]
-}
 
 /// Credential and project authorization revalidation cadence.
 const SSE_AUTHORIZATION_CHECK_INTERVAL: Duration = Duration::from_secs(1);
@@ -70,11 +57,13 @@ const STREAM_TOKEN_TTL_SECS: i64 = 300;
 const MAX_OUTSTANDING_STREAM_TOKENS: usize = 256;
 const MAX_OUTSTANDING_STREAM_TOKENS_PER_USER: usize = 16;
 const MAX_OUTSTANDING_STREAM_TOKENS_PER_BUILD: usize = 32;
-const MAX_ACTIVE_STREAMS_PER_USER: usize = 4;
+/// Live log streams per caller: per API token, or per person for browser
+/// and CLI sign-ins.
+pub(crate) const MAX_ACTIVE_STREAMS_PER_USER: usize = 4;
+/// Live log streams of one person across their sign-ins and tokens.
+pub(crate) const MAX_ACTIVE_STREAMS_PER_PERSON: usize = 12;
 const MAX_ACTIVE_STREAMS_PER_BUILD: usize = 16;
 const MAX_ACTIVE_STREAMS_GLOBAL: usize = 128;
-
-// ── Stream token store ─────────────────────────────────────────
 
 /// Entry for a short-lived streaming token.
 #[derive(Clone)]
@@ -95,6 +84,7 @@ struct StreamTokenEntry {
 struct StreamState {
     tokens: HashMap<String, StreamTokenEntry>,
     active_by_user: HashMap<String, usize>,
+    active_by_key: HashMap<String, usize>,
     active_by_build: HashMap<String, usize>,
     active_total: usize,
 }
@@ -183,11 +173,18 @@ impl StreamTokenStore {
             .filter(|entry| entry.authorization.expires_at > now)
     }
 
-    fn acquire(&self, user_id: &str, build_id: &str) -> Result<StreamAdmission, ()> {
+    fn acquire(
+        &self,
+        user_id: &str,
+        limit_key: &str,
+        build_id: &str,
+    ) -> Result<StreamAdmission, ()> {
         let mut state = self.lock();
         if state.active_total >= MAX_ACTIVE_STREAMS_GLOBAL
-            || state.active_by_user.get(user_id).copied().unwrap_or(0)
+            || state.active_by_key.get(limit_key).copied().unwrap_or(0)
                 >= MAX_ACTIVE_STREAMS_PER_USER
+            || state.active_by_user.get(user_id).copied().unwrap_or(0)
+                >= MAX_ACTIVE_STREAMS_PER_PERSON
             || state.active_by_build.get(build_id).copied().unwrap_or(0)
                 >= MAX_ACTIVE_STREAMS_PER_BUILD
         {
@@ -197,12 +194,17 @@ impl StreamTokenStore {
         state.active_total += 1;
         *state.active_by_user.entry(user_id.to_string()).or_default() += 1;
         *state
+            .active_by_key
+            .entry(limit_key.to_string())
+            .or_default() += 1;
+        *state
             .active_by_build
             .entry(build_id.to_string())
             .or_default() += 1;
         Ok(StreamAdmission {
             state: self.state.clone(),
             user_id: user_id.to_string(),
+            limit_key: limit_key.to_string(),
             build_id: build_id.to_string(),
         })
     }
@@ -217,6 +219,7 @@ impl StreamTokenStore {
 struct StreamAdmission {
     state: Arc<Mutex<StreamState>>,
     user_id: String,
+    limit_key: String,
     build_id: String,
 }
 
@@ -228,6 +231,7 @@ impl Drop for StreamAdmission {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.active_total -= 1;
         decrement_count(&mut state.active_by_user, &self.user_id);
+        decrement_count(&mut state.active_by_key, &self.limit_key);
         decrement_count(&mut state.active_by_build, &self.build_id);
     }
 }
@@ -247,12 +251,102 @@ impl Default for StreamTokenStore {
     }
 }
 
-// ── Query parameters ────────────────────────────────────────────
-
 #[derive(Debug, Deserialize)]
 pub struct GetBuildLogsQuery {
     pub after_sequence: Option<i64>,
     pub limit: Option<i64>,
+    /// Only lines of this step, by its name in the build.
+    pub step: Option<String>,
+    /// Only the last this many matching lines.
+    pub tail: Option<i64>,
+    /// Only lines that contain this text, ignoring case.
+    pub search: Option<String>,
+    /// With `search`, also this many lines before and after each match.
+    pub context: Option<i64>,
+}
+
+/// Largest page of log lines one request returns.
+const MAX_LOG_PAGE: i64 = 5000;
+
+/// One stored log row with the step it belongs to.
+pub(crate) struct StepLogRow {
+    pub(crate) sequence: i64,
+    pub(crate) content: String,
+    pub(crate) stream: String,
+    pub(crate) step: Option<String>,
+}
+
+/// Every log row of a build, oldest first, each tagged with the step whose
+/// start marker came last before it. Rows before the first marker, and rows
+/// whose marker was dropped from an oversized log, have no step.
+pub(crate) async fn load_step_log_rows(
+    pool: &sqlx::SqlitePool,
+    build_id: &str,
+) -> sqlx::Result<Vec<StepLogRow>> {
+    let rows: Vec<(i64, String, String)> = sqlx::query_as(
+        "SELECT sequence, content, stream FROM build_logs \
+         WHERE build_id = ?1 ORDER BY sequence ASC",
+    )
+    .bind(build_id)
+    .fetch_all(pool)
+    .await?;
+    let mut current: Option<String> = None;
+    Ok(rows
+        .into_iter()
+        .map(|(sequence, content, stream)| {
+            if let Some(name) = content
+                .lines()
+                .rev()
+                .find_map(crate::build_failure_hint::step_started)
+            {
+                current = Some(name);
+            }
+            StepLogRow {
+                sequence,
+                content,
+                stream,
+                step: current.clone(),
+            }
+        })
+        .collect())
+}
+
+/// The rows that contain `search` (ignoring case; `search` is lowercase),
+/// each with `context` rows around it, in log order. All rows without a
+/// search.
+fn filter_with_context(
+    rows: Vec<StepLogRow>,
+    search: Option<&str>,
+    context: usize,
+) -> Vec<StepLogRow> {
+    let Some(search) = search else { return rows };
+    let mut keep = vec![false; rows.len()];
+    for (index, row) in rows.iter().enumerate() {
+        if row.content.to_lowercase().contains(search) {
+            let end = (index + context).min(rows.len() - 1);
+            for slot in &mut keep[index.saturating_sub(context)..=end] {
+                *slot = true;
+            }
+        }
+    }
+    rows.into_iter()
+        .zip(keep)
+        .filter_map(|(row, keep)| keep.then_some(row))
+        .collect()
+}
+
+fn wants_plain_text(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::ACCEPT)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|accept| {
+            let accept = accept.to_ascii_lowercase();
+            accept.contains("text/plain") && !accept.contains("application/json")
+        })
+}
+
+fn invalid_log_query(message: &str) -> ApiFailure {
+    bad_request("invalid_input", message)
 }
 
 #[derive(Debug, Deserialize)]
@@ -260,40 +354,43 @@ pub struct SseTokenQuery {
     pub token: Option<String>,
 }
 
-async fn load_build_project_id(
+pub(crate) async fn load_build_project_id(
     pool: &sqlx::SqlitePool,
     build_id: &str,
-) -> Result<String, (StatusCode, Json<ApiError>)> {
+) -> Result<String, ApiFailure> {
     sqlx::query_scalar("SELECT project_id FROM builds WHERE id = ?1")
         .bind(build_id)
         .fetch_optional(pool)
         .await
-        .map_err(|e| {
-            error!(error = %e, "failed to load build project");
-            api_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "store_error",
-                "Failed to fetch build",
-            )
-        })?
-        .ok_or_else(|| api_err(StatusCode::NOT_FOUND, "not_found", "Build not found"))
+        .map_err(map_store_error("Failed to fetch build"))?
+        .ok_or_else(|| not_found("not_found", "Build not found"))
 }
 
 pub(crate) async fn require_build_log_read(
     pool: &sqlx::SqlitePool,
     session: &SessionInfo,
     build_id: &str,
-) -> Result<(), (StatusCode, Json<ApiError>)> {
+) -> Result<(), ApiFailure> {
+    require_build_permission(pool, session, build_id, ProjectPermission::Read).await
+}
+
+/// `permission` on the build's app, for the signed-in person or token.
+pub(crate) async fn require_build_permission(
+    pool: &sqlx::SqlitePool,
+    session: &SessionInfo,
+    build_id: &str,
+    permission: ProjectPermission,
+) -> Result<(), ApiFailure> {
     let project_id = load_build_project_id(pool, build_id).await?;
-    let effective = resolve_effective_project_role(
-        pool,
-        &session.user_id,
-        &session.role,
-        &project_id,
-        &session.auth_source,
-    )
-    .await?;
-    require_project_permission(&effective, ProjectPermission::Read)
+    // Log streams outlive the request scope, so apply the token's app list
+    // from the session itself.
+    if !session.allows_project(&project_id) {
+        return Err(not_found("not_found", "Build not found"));
+    }
+    require_project_access(pool, session, &project_id, permission)
+        .await
+        .map_err(crate::project_rbac::hide_build)?;
+    Ok(())
 }
 
 pub(crate) async fn load_current_stream_session(
@@ -318,6 +415,7 @@ pub(crate) async fn load_current_stream_session(
                 role: row.get("role"),
                 expires_at: row.get("expires_at"),
                 auth_source: AuthSource::Session,
+                token: None,
             }))
         }
         AuthSource::ApiToken => {
@@ -330,10 +428,9 @@ async fn require_current_stream_authorization(
     pool: &sqlx::SqlitePool,
     authorization: &StreamAuthorization,
     build_id: &str,
-) -> Result<SessionInfo, (StatusCode, Json<ApiError>)> {
+) -> Result<SessionInfo, ApiFailure> {
     if authorization.expires_at <= now_unix() {
-        return Err(api_err(
-            StatusCode::UNAUTHORIZED,
+        return Err(unauthorized(
             "stream_authorization_ended",
             "Stream authorization expired",
         ));
@@ -341,18 +438,10 @@ async fn require_current_stream_authorization(
 
     let session = load_current_stream_session(pool, authorization)
         .await
-        .map_err(|e| {
-            error!(error = %e, "failed to revalidate stream authorization");
-            api_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "store_error",
-                "Failed to validate stream authorization",
-            )
-        })?
+        .map_err(map_store_error("Failed to validate stream authorization"))?
         .filter(|session| session.user_id == authorization.user_id)
         .ok_or_else(|| {
-            api_err(
-                StatusCode::UNAUTHORIZED,
+            unauthorized(
                 "stream_authorization_ended",
                 "Stream authorization is no longer active",
             )
@@ -361,8 +450,6 @@ async fn require_current_stream_authorization(
     require_build_log_read(pool, &session, build_id).await?;
     Ok(session)
 }
-
-// ── Handlers ────────────────────────────────────────────────────
 
 async fn load_pending_log_page(
     pool: &sqlx::SqlitePool,
@@ -400,13 +487,6 @@ async fn load_build_status(
         .await
 }
 
-fn is_terminal_build_status(status: &str) -> bool {
-    matches!(
-        status,
-        "succeeded" | "failed" | "canceled" | "timed_out" | "expired"
-    )
-}
-
 enum StreamWakeup {
     AuthorizationCheck,
     Recovery,
@@ -433,40 +513,11 @@ pub async fn append_build_logs(
     runner_auth: RunnerAuth,
     Json(req): Json<AppendBuildLogsRequest>,
 ) -> ApiResult<AppendBuildLogsResponse> {
-    // Verify runner identity matches the path
-    if runner_auth.runner_id != runner_id {
-        return Err(api_err(
-            StatusCode::FORBIDDEN,
-            "runner_mismatch",
-            "Runner token does not match the requested runner ID",
-        ));
-    }
+    runner_auth.require(&runner_id)?;
 
     let pool = state.db.clone();
 
-    // Verify build exists and belongs to this runner
-    let build_row = sqlx::query("SELECT runner_id FROM builds WHERE id = ?1")
-        .bind(&job_id)
-        .fetch_optional(&pool)
-        .await
-        .map_err(|e| {
-            error!(error = %e, "failed to fetch build");
-            api_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "store_error",
-                "Failed to fetch build",
-            )
-        })?
-        .ok_or_else(|| api_err(StatusCode::NOT_FOUND, "not_found", "Build not found"))?;
-
-    let build_runner_id: Option<String> = build_row.get("runner_id");
-    if build_runner_id.as_deref() != Some(&runner_id) {
-        return Err(api_err(
-            StatusCode::FORBIDDEN,
-            "runner_mismatch",
-            "This build is not assigned to your runner",
-        ));
-    }
+    crate::runners::require_assigned_build(&pool, &runner_id, &job_id).await?;
 
     if req.chunks.is_empty() {
         return Ok(Json(AppendBuildLogsResponse { appended: 0 }));
@@ -475,14 +526,7 @@ pub async fn append_build_logs(
     let now = now_unix();
     let appended = store_log_chunks(&pool, &job_id, &req.chunks, now)
         .await
-        .map_err(|e| {
-            error!(error = %e, build_id = %job_id, "failed to store build log chunks");
-            api_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "store_error",
-                "Failed to insert log chunk",
-            )
-        })?;
+        .map_err(crate::util::map_store_error("Failed to insert log chunk"))?;
 
     info!(
         build_id = %job_id,
@@ -531,8 +575,11 @@ async fn store_log_chunks(
             "INSERT OR IGNORE INTO build_logs (id, build_id, sequence, content, stream, created_at) ",
         );
         qb.push_values(batch, |mut b, chunk| {
-            let content = truncate_utf8_bytes(&chunk.content, MAX_LINE_BYTES);
-            b.push_bind(Uuid::new_v4().to_string())
+            let content = crate::util::truncate_bytes(&chunk.content, MAX_LINE_BYTES);
+            // Time-ordered, so the lines of a batch share a few pages of the id
+            // index instead of touching a random page each. Order by
+            // `sequence`, never by id: older rows have random ids.
+            b.push_bind(Uuid::now_v7().to_string())
                 .push_bind(build_id)
                 .push_bind(chunk.sequence)
                 .push_bind(content)
@@ -588,53 +635,152 @@ async fn store_log_chunks(
 }
 
 /// `GET /v1/builds/{build_id}/logs` — fetch build logs with pagination.
+///
+/// `step`, `search` and `tail` narrow the lines; with any of them `total`
+/// counts the matching lines. `Accept: text/plain` answers with the lines
+/// alone, one per line.
 pub async fn get_build_logs(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
     Path(build_id): Path<String>,
     Query(params): Query<GetBuildLogsQuery>,
-) -> ApiResult<BuildLogsResponse> {
+    headers: HeaderMap,
+) -> Result<Response, ApiFailure> {
     let pool = state.db.clone();
     require_build_log_read(&pool, &auth.0, &build_id).await?;
 
     let after_seq = params.after_sequence.unwrap_or(-1);
-    let limit = params.limit.unwrap_or(1000).min(5000);
+    let limit = params.limit.unwrap_or(1000);
+    if limit <= 0 {
+        return Err(invalid_log_query("limit must be greater than zero"));
+    }
+    let limit = limit.min(MAX_LOG_PAGE);
+    let tail = match params.tail {
+        Some(tail) if tail <= 0 => {
+            return Err(invalid_log_query("tail must be greater than zero"));
+        }
+        Some(tail) => Some(tail.min(MAX_LOG_PAGE)),
+        None => None,
+    };
+    let step = params
+        .step
+        .as_deref()
+        .map(str::trim)
+        .filter(|step| !step.is_empty());
+    let search = params
+        .search
+        .as_deref()
+        .map(str::trim)
+        .filter(|search| !search.is_empty())
+        .map(str::to_lowercase);
+    if search
+        .as_ref()
+        .is_some_and(|search| search.chars().count() > 200)
+    {
+        return Err(invalid_log_query("search must be at most 200 characters"));
+    }
+    let context = match params.context {
+        Some(context) if !(0..=50).contains(&context) => {
+            return Err(invalid_log_query("context must be between 0 and 50"));
+        }
+        Some(context) => context as usize,
+        None => 0,
+    };
 
-    let rows = sqlx::query(
-        "SELECT sequence, content, stream FROM build_logs \
-         WHERE build_id = ?1 AND sequence > ?2 \
-         ORDER BY sequence ASC LIMIT ?3",
-    )
-    .bind(&build_id)
-    .bind(after_seq)
-    .bind(limit)
-    .fetch_all(&pool)
-    .await
-    .map_err(|e| {
+    let store_error = |e: sqlx::Error| {
         error!(error = %e, "failed to fetch build logs");
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store_error",
-            "Failed to fetch build logs",
+        internal_err("store_error", "Failed to fetch build logs")
+    };
+
+    let response = if step.is_none() && search.is_none() && tail.is_none() {
+        let rows = sqlx::query(
+            "SELECT sequence, content, stream FROM build_logs \
+             WHERE build_id = ?1 AND sequence > ?2 \
+             ORDER BY sequence ASC LIMIT ?3",
         )
-    })?;
-
-    let logs: Vec<BuildLogChunk> = rows
-        .iter()
-        .map(|r| BuildLogChunk {
-            sequence: r.get("sequence"),
-            content: r.get("content"),
-            stream: r.get("stream"),
-        })
-        .collect();
-
-    let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM build_logs WHERE build_id = ?1")
         .bind(&build_id)
-        .fetch_one(&pool)
+        .bind(after_seq)
+        .bind(limit)
+        .fetch_all(&pool)
         .await
-        .unwrap_or(0);
+        .map_err(store_error)?;
 
-    Ok(Json(BuildLogsResponse { logs, total }))
+        let logs: Vec<BuildLogChunk> = rows
+            .iter()
+            .map(|r| BuildLogChunk {
+                sequence: r.get("sequence"),
+                content: r.get("content"),
+                stream: r.get("stream"),
+            })
+            .collect();
+
+        let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM build_logs WHERE build_id = ?1")
+            .bind(&build_id)
+            .fetch_one(&pool)
+            .await
+            .map_err(store_error)?;
+        BuildLogsResponse { logs, total }
+    } else {
+        let rows = load_step_log_rows(&pool, &build_id)
+            .await
+            .map_err(store_error)?;
+        let in_scope: Vec<StepLogRow> = rows
+            .into_iter()
+            .filter(|row| row.sequence > after_seq)
+            .filter(|row| {
+                step.is_none_or(|step| {
+                    row.step
+                        .as_deref()
+                        .is_some_and(|name| name.eq_ignore_ascii_case(step.trim()))
+                })
+            })
+            .collect();
+        let matching = filter_with_context(in_scope, search.as_deref(), context);
+        let total = matching.len() as i64;
+        let page: Vec<StepLogRow> = match tail {
+            Some(tail) => {
+                let skip = matching.len().saturating_sub(tail as usize);
+                matching.into_iter().skip(skip).collect()
+            }
+            None => matching.into_iter().take(limit as usize).collect(),
+        };
+        BuildLogsResponse {
+            logs: page
+                .into_iter()
+                .map(|row| BuildLogChunk {
+                    sequence: row.sequence,
+                    content: row.content,
+                    stream: row.stream,
+                })
+                .collect(),
+            total,
+        }
+    };
+
+    if wants_plain_text(&headers) {
+        let mut body = String::new();
+        for chunk in &response.logs {
+            body.push_str(&chunk.content);
+            if !chunk.content.ends_with('\n') {
+                body.push('\n');
+            }
+        }
+        return Ok((
+            [
+                (
+                    header::CONTENT_TYPE,
+                    "text/plain; charset=utf-8".to_string(),
+                ),
+                (
+                    header::HeaderName::from_static("x-oore-log-total"),
+                    response.total.to_string(),
+                ),
+            ],
+            body,
+        )
+            .into_response());
+    }
+    Ok(Json(response).into_response())
 }
 
 /// `POST /v1/builds/{build_id}/stream-token` — exchange session for a short-lived SSE streaming token.
@@ -644,17 +790,13 @@ pub async fn create_stream_token(
     Path(build_id): Path<String>,
     headers: axum::http::HeaderMap,
 ) -> ApiResult<StreamTokenResponse> {
-    // Verify build exists
     let pool = state.db.clone();
     require_build_log_read(&pool, &auth.0, &build_id).await?;
 
-    let credential_hash = hash_token(crate::util::extract_bearer(&headers).ok_or_else(|| {
-        api_err(
-            StatusCode::UNAUTHORIZED,
-            "missing_auth",
-            "Authentication required",
-        )
-    })?);
+    let credential_hash = hash_token(
+        crate::util::extract_bearer(&headers)
+            .ok_or_else(|| unauthorized("missing_auth", "Authentication required"))?,
+    );
     let (token, expires_at) = state
         .stream_tokens
         .create(&auth.0, credential_hash, &build_id)
@@ -681,9 +823,9 @@ pub async fn stream_build_logs(
     Path(build_id): Path<String>,
     Query(sse_query): Query<SseTokenQuery>,
     headers: axum::http::HeaderMap,
-) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, (StatusCode, Json<ApiError>)> {
+) -> Result<axum::response::Response, ApiFailure> {
     // Authenticate: ?token= accepts ONLY short-lived stream tokens (never session tokens).
-    // Authorization header accepts full session tokens for non-browser clients (curl, etc.).
+    // Authorization header accepts sessions and API tokens for non-browser clients (curl, etc.).
     // This prevents long-lived session tokens from appearing in URL query strings.
     let query_token = sse_query.token.as_deref();
     let header_token = crate::util::extract_bearer(&headers);
@@ -691,50 +833,30 @@ pub async fn stream_build_logs(
     let authorization = if let Some(qt) = query_token {
         // Query param: must be a valid one-use stream token — reject if not
         let entry = state.stream_tokens.consume(qt).ok_or_else(|| {
-            api_err(
-                StatusCode::UNAUTHORIZED,
-                "invalid_stream_token",
+            unauthorized("invalid_stream_token",
                 "Invalid or expired stream token (obtain one via POST /v1/builds/{build_id}/stream-token)",
             )
         })?;
         if entry.build_id != build_id {
-            return Err(api_err(
-                StatusCode::FORBIDDEN,
+            return Err(forbidden(
                 "stream_token_build_mismatch",
                 "Stream token is not valid for this build",
             ));
         }
         entry.authorization
     } else if let Some(ht) = header_token {
-        // Authorization header: accept full session token (non-browser clients)
-        let session = state
-            .sessions
-            .validate_session(ht)
-            .await
-            .map_err(|e| {
-                error!(error = %e, "session validation failed");
-                api_err(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "session_error",
-                    "Session validation failed",
-                )
-            })?
-            .ok_or_else(|| {
-                api_err(
-                    StatusCode::UNAUTHORIZED,
-                    "invalid_session",
-                    "Invalid or expired session token",
-                )
-            })?;
+        // Authorization header: a session or an API token (non-browser clients)
+        let session = authenticate_bearer(&state, ht)
+            .await?
+            .ok_or_else(|| unauthorized("invalid_session", "Invalid or expired session token"))?;
         StreamAuthorization {
             user_id: session.user_id,
             credential_hash: hash_token(ht),
-            auth_source: AuthSource::Session,
+            auth_source: session.auth_source,
             expires_at: (now_unix() + STREAM_TOKEN_TTL_SECS).min(session.expires_at),
         }
     } else {
-        return Err(api_err(
-            StatusCode::UNAUTHORIZED,
+        return Err(unauthorized(
             "missing_auth",
             "Authentication required (pass token query param or Authorization header)",
         ));
@@ -742,16 +864,19 @@ pub async fn stream_build_logs(
 
     let pool = state.db.clone();
     let session = require_current_stream_authorization(&pool, &authorization, &build_id).await?;
-    let admission = state
-        .stream_tokens
-        .acquire(&session.user_id, &build_id)
-        .map_err(|_| {
-            api_err(
-                StatusCode::TOO_MANY_REQUESTS,
-                "stream_limit",
-                "Too many active log streams",
-            )
-        })?;
+    let Ok(admission) =
+        state
+            .stream_tokens
+            .acquire(&session.user_id, &session.limit_key(), &build_id)
+    else {
+        return Ok(crate::util::limit_reached_response(
+            "stream_limit",
+            format!(
+                "Too many live log streams: at most {MAX_ACTIVE_STREAMS_PER_USER} per API token or browser sign-in, {MAX_ACTIVE_STREAMS_PER_PERSON} per person and {MAX_ACTIVE_STREAMS_PER_BUILD} per build. Close a stream or read the logs with GET /v1/builds/{{build_id}}/logs."
+            ),
+            5,
+        ));
+    };
 
     // Check for Last-Event-ID header for reconnection support
     let last_event_id: i64 = headers
@@ -772,7 +897,9 @@ pub async fn stream_build_logs(
         build_state_events,
     );
 
-    Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))))
+    Ok(Sse::new(stream)
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+        .into_response())
 }
 
 /// Produce an event-driven SSE stream with bounded recovery polling.
@@ -863,9 +990,10 @@ fn build_log_sse_stream(
                 StreamWakeup::CheckStatus => {
                     check_status_now = false;
                     match load_build_status(&pool, &build_id).await {
-                        Ok(Some(status)) if is_terminal_build_status(&status) => {
-                            yield Ok(Event::default().event("done").data("build_finished"));
-                            break;
+                        // Lines saved since the last fetch still go out first.
+                        Ok(Some(status)) if crate::util::is_terminal_build_status(&status) => {
+                            fetch_logs_now = true;
+                            done_after_logs = Some("build_finished");
                         }
                         Ok(Some(_)) => {}
                         Ok(None) => {
@@ -883,7 +1011,7 @@ fn build_log_sse_stream(
                     fetch_logs_now = true;
                 }
                 StreamWakeup::BuildStateEvent(Ok(event))
-                    if event.build_id == build_id && is_terminal_build_status(&event.to_status) =>
+                    if event.build_id == build_id && crate::util::is_terminal_build_status(&event.to_status) =>
                 {
                     fetch_logs_now = true;
                     done_after_logs = Some("build_finished");
@@ -911,23 +1039,15 @@ mod tests {
     use super::*;
 
     async fn pool() -> sqlx::SqlitePool {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
-        for statement in [
+        crate::store::test_db::pool_with_sql(&[
             "INSERT INTO users (id, email, oidc_subject, role, created_at, updated_at) \
              VALUES ('u1', 'dev@example.com', 'sub', 'owner', 0, 0)",
             "INSERT INTO projects (id, name, created_by, created_at, updated_at) VALUES ('p1', 'App', 'u1', 0, 0)",
             "INSERT INTO pipelines (id, project_id, name, created_at, updated_at) VALUES ('pl1', 'p1', 'main', 0, 0)",
             "INSERT INTO builds (id, project_id, pipeline_id, build_number, status, trigger_type, queued_at, created_at, updated_at) \
              VALUES ('b1', 'p1', 'pl1', 1, 'running', 'manual', 0, 0, 0)",
-        ] {
-            sqlx::query(statement).execute(&pool).await.unwrap();
-        }
-        pool
+        ])
+        .await
     }
 
     fn lines(sequences: std::ops::Range<i64>) -> Vec<BuildLogChunk> {
@@ -997,5 +1117,99 @@ mod tests {
         let rows = stored(&pool).await;
         assert_eq!(rows.len() as i64, MAX_LOG_LINES_PER_BUILD);
         assert!(rows.iter().all(|(_, content)| content.starts_with("line ")));
+    }
+
+    async fn ids(pool: &sqlx::SqlitePool) -> Vec<String> {
+        sqlx::query_scalar("SELECT id FROM build_logs WHERE build_id = 'b1' ORDER BY sequence")
+            .fetch_all(pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn new_lines_get_ids_in_the_order_they_are_stored() {
+        let pool = pool().await;
+        for start in [0, 250, 251] {
+            store_log_chunks(&pool, "b1", &lines(start..start + 250), 0)
+                .await
+                .unwrap();
+        }
+
+        let ids = ids(&pool).await;
+        assert_eq!(ids.len(), 501);
+        assert!(ids.iter().all(|id| id.len() == 36));
+        assert!(ids.is_sorted_by(|a, b| a < b));
+    }
+
+    /// Rows from before the update have random ids, and a clock that was once
+    /// ahead leaves ids above the new ones. Neither may decide which lines are
+    /// read, trimmed or refused.
+    #[tokio::test]
+    async fn stored_ids_never_decide_the_order_of_lines() {
+        let old = 6_000;
+        let total = MAX_LOG_LINES_PER_BUILD + 500;
+        let future = |sequence: i64| format!("7fffffff-ffff-7000-8000-{:012x}", old - sequence);
+        let random = |_| Uuid::new_v4().to_string();
+        let lowest = |sequence: i64| format!("00000000-0000-4000-8000-{:012x}", old - sequence);
+        let kinds: [&dyn Fn(i64) -> String; 3] = [&random, &future, &lowest];
+        for old_id in kinds {
+            let pool = pool().await;
+            let mut tx = pool.begin().await.unwrap();
+            for sequence in 0..old {
+                sqlx::query(
+                    "INSERT INTO build_logs (id, build_id, sequence, content, stream, created_at) \
+                     VALUES (?1, 'b1', ?2, ?3, 'stdout', 0)",
+                )
+                .bind(old_id(sequence))
+                .bind(sequence)
+                .bind(format!("line {sequence}"))
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            }
+            tx.commit().await.unwrap();
+            let before = ids(&pool).await;
+
+            // A request the runner repeats: half of it was stored before.
+            let appended = store_log_chunks(&pool, "b1", &lines(old - 50..old + 50), 0)
+                .await
+                .unwrap();
+            assert_eq!(appended, 50);
+            assert_eq!(ids(&pool).await[..old as usize], before);
+
+            let mut next = old + 50;
+            while next < total {
+                let end = (next + 500).min(total);
+                store_log_chunks(&pool, "b1", &lines(next..end), 0)
+                    .await
+                    .unwrap();
+                next = end;
+            }
+
+            let omitted = 501;
+            let mut expected: Vec<i64> = (0..=LOG_HEAD_LINES).collect();
+            expected.extend(LOG_HEAD_LINES + omitted..total);
+            let rows = stored(&pool).await;
+            assert_eq!(rows.iter().map(|row| row.0).collect::<Vec<_>>(), expected);
+            let marker = &rows[LOG_HEAD_LINES as usize].1;
+            assert!(marker.starts_with("[oore] 501 log lines omitted."));
+
+            // Search, step and tail read all rows; a live stream reads pages.
+            let all = load_step_log_rows(&pool, "b1").await.unwrap();
+            assert_eq!(
+                all.iter().map(|row| row.sequence).collect::<Vec<_>>(),
+                expected
+            );
+            let mut streamed: Vec<i64> = Vec::new();
+            loop {
+                let after = streamed.last().copied().unwrap_or(-1);
+                let page = load_pending_log_page(&pool, "b1", after).await.unwrap();
+                if page.is_empty() {
+                    break;
+                }
+                streamed.extend(page.iter().map(|chunk| chunk.sequence));
+            }
+            assert_eq!(streamed, expected);
+        }
     }
 }

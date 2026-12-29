@@ -15,7 +15,7 @@ use crate::test_reports::{strip_prefixes, truncate, workspace_prefixes};
 
 /// The step's name in logs, checks and the build page.
 pub(crate) const ANALYZE_STEP: &str = "analyze";
-/// Pipeline env that turns analysis off: `false`, `0`, `no` or `off`.
+/// Pipeline env that turns analysis on: `true`, `1`, `yes` or `on`.
 pub(crate) const ANALYZE_ENV: &str = "OORE_ANALYZE";
 /// Diagnostics sent per build; the counts still include every diagnostic.
 pub(crate) const MAX_DIAGNOSTICS: usize = 50;

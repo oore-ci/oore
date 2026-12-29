@@ -1,19 +1,19 @@
 .PHONY: \
-	build build-demo build-docs build-release-index build-site build-web bump-version \
-	check check-docs-types check-openapi check-rust \
-	clean-dev-state compile-web-release-launchers deployment-header-smoke dev-demo dev-docs dev-fresh-setup dev-site dev-web doctor \
+	build build-demo build-docs build-release-index build-web bump-version \
+	check check-docs-dist check-docs-reference check-docs-types check-openapi check-rust \
+	clean-dev-state compile-web-release-launchers deployment-header-smoke dev-demo dev-docs dev-fresh-setup dev-web doctor \
 	deploy-demo deploy-demo-dist deploy-docs deploy-docs-dist \
-	deploy-release-index-dist deploy-site deploy-site-dist deploy-web deploy-web-dist \
+	deploy-release-index-dist deploy-site-dist deploy-web deploy-web-dist \
 	fix format format-check format-rust format-rust-check \
-	gen-openapi install-actionlint install-local \
-	lint lint-docs lint-rust lint-rust-full lint-site lint-web \
-	package-release-assets preview-docs preview-site preview-web \
-	register-runner release-smoke run-daemon run-runner setup-token \
+	gen-cli-reference gen-docs-reference gen-error-codes gen-openapi install-actionlint install-local \
+	lint lint-docs lint-rust lint-rust-full lint-web lint-web-runtime \
+	package-release-assets preview-docs preview-web \
+	register-runner release-smoke run-daemon run-runner setup-token setup-web setup-docs sync-docs-reference \
 	rust-target-size clean-rust-debug-dry-run clean-rust-debug \
 	check-client-openapi smoke-install \
-	test-deployment-headers test-rust test-site test-tools test-web \
+	test-deployment-headers test-docs test-rust test-tools test-web test-web-runtime \
 	validate validate-ci validate-docs validate-frontend validate-rust \
-	validate-shell validate-web-launcher validate-workflows
+	validate-shell validate-web-dist validate-web-launcher validate-workflows
 
 RUNNER_DAEMON_URL ?= http://127.0.0.1:8787
 CARGO_BUILD_JOBS ?= 4
@@ -44,7 +44,13 @@ PAGES_COMMIT_MESSAGE ?=
 RELEASE_INDEX_SOURCE ?= dist/github-releases.json
 RELEASE_INDEX_OUTPUT ?= dist/release-index
 RELEASE_INDEX_REPOSITORY ?= oore-ci/oore.build
-WEB_RELEASE_ENTRY ?= apps/web/tools/oore-web.js
+WEB_RELEASE_ENTRY ?= tools/web/oore-web.js
+# Local development may use a sibling checkout. Releases only consume artifacts.
+DOCS_DIR ?= ../oore-docs
+DOCS_DIST ?= $(DOCS_DIR)/dist
+WEB_DIR ?= ../oore-web
+WEB_DIST ?= $(WEB_DIR)/dist
+DEMO_DIST ?= $(WEB_DIR)/dist
 WEB_RELEASE_OUTPUT ?= dist
 RELEASE_TAG ?=
 RELEASE_OUTPUT ?= dist/releases/$(RELEASE_TAG)
@@ -57,6 +63,8 @@ RELEASE_WEB_DARWIN_ARM64_STAGE ?= dist/stage-web-darwin-arm64
 RELEASE_WEB_DARWIN_X86_64_STAGE ?= dist/stage-web-darwin-x86_64
 RELEASE_WEB_LINUX_ARM64_STAGE ?= dist/stage-web-linux-arm64
 RELEASE_WEB_LINUX_X86_64_STAGE ?= dist/stage-web-linux-x86_64
+RELEASE_CLI_LINUX_ARM64_STAGE ?= dist/stage-cli-linux-arm64
+RELEASE_CLI_LINUX_X86_64_STAGE ?= dist/stage-cli-linux-x86_64
 ACTIONLINT_VERSION ?= v1.7.12
 # If PAGES_BRANCH is set (e.g. alpha/beta), deploy to a Pages preview branch.
 # Important: avoid leaving behind extra whitespace in the shell command when unset.
@@ -65,70 +73,110 @@ PAGES_BRANCH_FLAG :=$(if $(strip $(PAGES_BRANCH)), --branch=$(PAGES_BRANCH),)
 PAGES_COMMIT_HASH_FLAG :=$(if $(strip $(PAGES_COMMIT_HASH)), --commit-hash=$(PAGES_COMMIT_HASH),)
 PAGES_COMMIT_MESSAGE_FLAG :=$(if $(strip $(PAGES_COMMIT_MESSAGE)), --commit-message=$(PAGES_COMMIT_MESSAGE),)
 
+.PHONY: setup dev web-status preview-sdk check-web-preview dev-web-preview
+
+setup: setup-web setup-docs
+	bun install --frozen-lockfile
+
+dev:
+	WEB_DIR="$(abspath $(WEB_DIR))" OORED_URL="$(OORED_DEV_DAEMON_URL)" bun tools/dev.ts
+
+web-status:
+	@echo "Release pin: $$(cat tools/web.commit)"
+	@git -C "$(WEB_DIR)" status --short --branch
+	@git -C "$(WEB_DIR)" rev-parse HEAD
+
+preview-sdk:
+	bash tools/preview-sdk.sh
+
+check-web-preview:
+	WEB_DIR="$(WEB_DIR)" bash tools/web-preview.sh check
+
+dev-web-preview:
+	WEB_DIR="$(WEB_DIR)" OORED_URL="$(OORED_DEV_DAEMON_URL)" bash tools/web-preview.sh dev
+
 # Web app
+setup-web:
+	@if [ ! -e "$(WEB_DIR)" ]; then \
+		sha="$$(cat tools/web.commit)" && \
+		printf '%s\n' "$$sha" | grep -Eq '^[0-9a-f]{40}$$' && \
+		git clone --no-checkout https://github.com/oore-ci/oore-web.git "$(WEB_DIR)" && \
+		git -C "$(WEB_DIR)" checkout --detach "$$sha"; \
+	fi
+	cd "$(WEB_DIR)" && bun install --frozen-lockfile
+
 dev-web:
-	cd apps/web && bun run dev
+	cd "$(WEB_DIR)" && OORED_URL="$${OORED_URL:-$(OORED_DEV_DAEMON_URL)}" bun run dev
 
 dev-demo:
-	cd apps/web && bun run dev:demo
+	cd "$(WEB_DIR)" && bun run dev:demo
 
 preview-web:
-	cd apps/web && bun run preview
+	cd "$(WEB_DIR)" && bun run preview
 
+# The build is checked against budget.json: allowed runtime dependencies,
+# first-paint script size, one stylesheet, and no demo code in production.
 build-web:
-	cd apps/web && bun run build
+	cd "$(WEB_DIR)" && bun run build && bun run check:build
 
 deploy-web: build-web
-	$(WRANGLER) pages deploy apps/web/dist --project-name=$(PAGES_PROJECT_WEB)$(PAGES_BRANCH_FLAG)$(PAGES_COMMIT_HASH_FLAG)$(PAGES_COMMIT_MESSAGE_FLAG) --commit-dirty=true
+	$(WRANGLER) pages deploy "$(WEB_DIR)/dist" --project-name=$(PAGES_PROJECT_WEB)$(PAGES_BRANCH_FLAG)$(PAGES_COMMIT_HASH_FLAG)$(PAGES_COMMIT_MESSAGE_FLAG) --commit-dirty=true
 
 deploy-web-dist:
-	$(WRANGLER) pages deploy apps/web/dist --project-name=$(PAGES_PROJECT_WEB)$(PAGES_BRANCH_FLAG)$(PAGES_COMMIT_HASH_FLAG)$(PAGES_COMMIT_MESSAGE_FLAG) --commit-dirty=true
+	$(WRANGLER) pages deploy "$(WEB_DIST)" --project-name=$(PAGES_PROJECT_WEB)$(PAGES_BRANCH_FLAG)$(PAGES_COMMIT_HASH_FLAG)$(PAGES_COMMIT_MESSAGE_FLAG) --commit-dirty=true
 
 build-demo:
-	cd apps/web && bun run build:demo
+	cd "$(WEB_DIR)" && bun run build:demo && bun run check:build --demo
 
 deploy-demo: build-demo
-	$(WRANGLER) pages deploy apps/web/dist --project-name=$(PAGES_PROJECT_DEMO)$(PAGES_BRANCH_FLAG)$(PAGES_COMMIT_HASH_FLAG)$(PAGES_COMMIT_MESSAGE_FLAG) --commit-dirty=true
+	$(WRANGLER) pages deploy "$(WEB_DIR)/dist" --project-name=$(PAGES_PROJECT_DEMO)$(PAGES_BRANCH_FLAG)$(PAGES_COMMIT_HASH_FLAG)$(PAGES_COMMIT_MESSAGE_FLAG) --commit-dirty=true
 
 deploy-demo-dist:
-	$(WRANGLER) pages deploy apps/web/dist --project-name=$(PAGES_PROJECT_DEMO)$(PAGES_BRANCH_FLAG)$(PAGES_COMMIT_HASH_FLAG)$(PAGES_COMMIT_MESSAGE_FLAG) --commit-dirty=true
+	$(WRANGLER) pages deploy "$(DEMO_DIST)" --project-name=$(PAGES_PROJECT_DEMO)$(PAGES_BRANCH_FLAG)$(PAGES_COMMIT_HASH_FLAG)$(PAGES_COMMIT_MESSAGE_FLAG) --commit-dirty=true
 
-lint-web:
-	cd apps/web && bun run lint
+lint-web: lint-web-runtime
+	cd "$(WEB_DIR)" && bun run lint
 
-test-web:
-	cd apps/web && bun test src
+lint-web-runtime:
+	bun run oxlint --type-aware tools/web
 
-# Documentation and public site
-dev-docs:
-	cd apps/docs && bun run dev
+test-web: test-web-runtime
+	cd "$(WEB_DIR)" && bun --conditions=browser --conditions=development test ./src ./tools
+
+test-web-runtime:
+	bun test ./tools/web/
+
+# Documentation and website publication
+setup-docs:
+	@if [ ! -e "$(DOCS_DIR)" ]; then bash tools/checkout-docs.sh "$(DOCS_DIR)"; fi
+	$(MAKE) -C "$(DOCS_DIR)" setup CORE_DIR="$(CURDIR)"
+
+sync-docs-reference:
+	$(MAKE) -C "$(DOCS_DIR)" sync-reference CORE_DIR="$(CURDIR)"
+
+dev-docs: sync-docs-reference
+	$(MAKE) -C "$(DOCS_DIR)" dev
 
 preview-docs:
-	cd apps/docs && bun run preview
+	$(MAKE) -C "$(DOCS_DIR)" preview
 
-dev-site:
-	cd apps/site && bun run dev
+build-docs: sync-docs-reference
+	$(MAKE) -C "$(DOCS_DIR)" build
+	$(MAKE) check-docs-dist
 
-preview-site:
-	cd apps/site && bun run preview
-
-build-docs:
-	cd apps/docs && bun run build
-
-build-site:
-	cd apps/site && bun run build
-
-deploy-site: build-site
-	$(WRANGLER) pages deploy apps/site/dist --project-name=$(PAGES_PROJECT_SITE)$(PAGES_BRANCH_FLAG)$(PAGES_COMMIT_HASH_FLAG)$(PAGES_COMMIT_MESSAGE_FLAG) --commit-dirty=true
+check-docs-dist:
+	cmp contracts/openapi.json "$(DOCS_DIR)/dist/openapi.json"
+	cmp contracts/schema/oore-yaml-v2.json "$(DOCS_DIR)/dist/schema/oore-yaml-v2.json"
+	cmp contracts/cli/commands.mdx "$(DOCS_DIR)/content/docs/reference/cli/commands.mdx"
 
 deploy-site-dist:
-	$(WRANGLER) pages deploy apps/site/dist --project-name=$(PAGES_PROJECT_SITE)$(PAGES_BRANCH_FLAG)$(PAGES_COMMIT_HASH_FLAG)$(PAGES_COMMIT_MESSAGE_FLAG) --commit-dirty=true
+	$(WRANGLER) pages deploy dist/website --project-name=$(PAGES_PROJECT_SITE)$(PAGES_BRANCH_FLAG)$(PAGES_COMMIT_HASH_FLAG)$(PAGES_COMMIT_MESSAGE_FLAG) --commit-dirty=true
 
 deploy-docs: build-docs
-	$(WRANGLER) pages deploy apps/docs/dist --project-name=$(PAGES_PROJECT_DOCS)$(PAGES_BRANCH_FLAG)$(PAGES_COMMIT_HASH_FLAG)$(PAGES_COMMIT_MESSAGE_FLAG) --commit-dirty=true
+	$(WRANGLER) pages deploy "$(DOCS_DIST)" --project-name=$(PAGES_PROJECT_DOCS)$(PAGES_BRANCH_FLAG)$(PAGES_COMMIT_HASH_FLAG)$(PAGES_COMMIT_MESSAGE_FLAG) --commit-dirty=true
 
 deploy-docs-dist:
-	$(WRANGLER) pages deploy apps/docs/dist --project-name=$(PAGES_PROJECT_DOCS)$(PAGES_BRANCH_FLAG)$(PAGES_COMMIT_HASH_FLAG)$(PAGES_COMMIT_MESSAGE_FLAG) --commit-dirty=true
+	$(WRANGLER) pages deploy "$(DOCS_DIST)" --project-name=$(PAGES_PROJECT_DOCS)$(PAGES_BRANCH_FLAG)$(PAGES_COMMIT_HASH_FLAG)$(PAGES_COMMIT_MESSAGE_FLAG) --commit-dirty=true
 
 # ── Release discovery index ───────────────────────────────────────
 build-release-index:
@@ -149,35 +197,44 @@ package-release-assets:
 		"$(RELEASE_WEB_DARWIN_ARM64_STAGE)" \
 		"$(RELEASE_WEB_DARWIN_X86_64_STAGE)" \
 		"$(RELEASE_WEB_LINUX_ARM64_STAGE)" \
-		"$(RELEASE_WEB_LINUX_X86_64_STAGE)"
+		"$(RELEASE_WEB_LINUX_X86_64_STAGE)" \
+		"$(RELEASE_CLI_LINUX_ARM64_STAGE)" \
+		"$(RELEASE_CLI_LINUX_X86_64_STAGE)"
 
 deploy-release-index-dist:
 	$(WRANGLER) pages deploy $(RELEASE_INDEX_OUTPUT) --project-name=$(PAGES_PROJECT_RELEASES) --branch=$(PAGES_RELEASES_BRANCH)$(PAGES_COMMIT_HASH_FLAG)$(PAGES_COMMIT_MESSAGE_FLAG) --commit-dirty=true
 
-check-docs-types:
-	cd apps/docs && bun run types:check
+check-docs-types: sync-docs-reference
+	cd "$(DOCS_DIR)" && bun run types:check
 
-lint-docs:
-	cd apps/docs && bun run lint
+lint-docs: sync-docs-reference
+	cd "$(DOCS_DIR)" && bun run lint
 
-lint-site:
-	cd apps/site && bun run lint
-
-test-site:
-	cd apps/site && bun run test
+test-docs: sync-docs-reference
+	cd "$(DOCS_DIR)" && bun run test
 
 test-deployment-headers:
 	bun test tools/check-deployment-headers.test.ts
 
 # Rust
-# Static checks do not need incremental compiler state. This prevents repeated checks from growing target/debug/incremental.
-check-rust test-rust lint-rust lint-rust-full check-openapi: export CARGO_INCREMENTAL = 0
+# Static checks do not need incremental compiler state. This prevents repeated checks from growing target/debug/incremental
+# and avoids invalidating Cargo fingerprints between Clippy, OpenAPI export, and tests.
+check-rust test-rust lint-rust lint-rust-full check-openapi gen-error-codes smoke-install: export CARGO_INCREMENTAL = 0
+
+gen-error-codes:
+	OORE_UPDATE_ERROR_CODES=1 cargo test -p oored --locked --lib error_catalog::tests::docs_error_code_table_is_current
 
 check-rust:
 	cargo check --workspace --locked
 
+# The workspace has no executable doc-tests; skip rustdoc invocation across all crates.
+ifneq ($(wildcard $(DOCS_DIR)/content/docs),)
+test-rust: export OORE_DOCS_CONTENT ?= $(abspath $(DOCS_DIR))/content/docs
+endif
 test-rust:
-	cargo test --workspace --locked
+	cargo test --workspace --locked --lib --bins --tests
+	# The MCP tests again, through `oore mcp`, with what was just built.
+	OORE_BRIDGE="$(abspath $(or $(CARGO_TARGET_DIR),target))/debug/oore" cargo test --workspace --locked --lib --bins --tests mcp::tests
 
 run-daemon:
 	OORED_DATA_DIR=$(OORED_DEV_DATA_DIR) OORE_SETUP_STATE_FILE=$(OORE_DEV_SETUP_STATE_FILE) RUST_LOG=$(OORED_LOG_LEVEL) cargo run -p oored --bin oored -- run --listen $(OORED_DEV_LISTEN_ADDR)
@@ -201,8 +258,23 @@ clean-dev-state:
 dev-fresh-setup:
 	OORED_DEV_DATA_DIR=$(OORED_DEV_DATA_DIR) OORE_DEV_SETUP_STATE_FILE=$(OORE_DEV_SETUP_STATE_FILE) OORED_DEV_LISTEN_ADDR=$(OORED_DEV_LISTEN_ADDR) OORE_DEV_DAEMON_URL=$(OORED_DEV_DAEMON_URL) OORE_DEV_ENABLE_TUNNEL=$(OORE_DEV_ENABLE_TUNNEL) OORE_DEV_SETUP_MODE=$(OORE_DEV_SETUP_MODE) bash tools/dev-fresh-setup.sh
 
+# What the Docker images copy. DOCKER_BINARIES names, for each architecture,
+# the directory that holds its Linux oored, oore and oore-web.
+DOCKER_WEB_DIST ?= $(WEB_DIST)
+DOCKER_BINARIES ?=
+.PHONY: docker-context docker-images
+docker-context:
+	rm -rf dist/docker
+	bash tools/docker-context.sh dist/docker "$(DOCKER_WEB_DIST)" $(DOCKER_BINARIES)
+
+# For this computer's own architecture. Then: OORE_VERSION=dev docker compose -f docker/compose.yaml up
+docker-images: docker-context
+	docker build dist/docker --file docker/Dockerfile --target server --tag ghcr.io/oore-ci/oore:dev
+	docker build dist/docker --file docker/Dockerfile --target runner --tag ghcr.io/oore-ci/oore-android:dev
+
 install-local:
-	bash scripts/install.sh
+	bash tools/sync-install-scripts.sh dist/website
+	bash dist/website/install
 
 format-rust:
 	cargo fmt
@@ -227,18 +299,32 @@ clean-rust-debug-dry-run:
 clean-rust-debug:
 	cargo clean --profile dev
 
-# OpenAPI
+# Core contracts and their public documentation paths
+gen-docs-reference: gen-openapi gen-cli-reference gen-error-codes
+
+gen-cli-reference:
+	@set -eu; tmp="$$(mktemp)"; trap 'rm -f "$$tmp"' EXIT; \
+		cargo run -p oore --locked -- commands --markdown > "$$tmp"; \
+		cp "$$tmp" contracts/cli/commands.mdx; \
+		cargo run -p oore --locked -- commands --json > "$$tmp"; \
+		cp "$$tmp" contracts/cli/commands.json
+
 gen-openapi:
-	cargo run -p oore-contract --bin openapi-export --locked > apps/docs/public/openapi.json
-	@echo "OpenAPI spec generated → apps/docs/public/openapi.json"
+	@set -eu; tmp="$$(mktemp)"; trap 'rm -f "$$tmp"' EXIT; \
+		cargo run -p oore-contract --features openapi --bin openapi-export --locked > "$$tmp"; \
+		cp "$$tmp" contracts/openapi.json
+
+check-docs-reference: check-openapi
+	cargo test -p oore --locked --bin oore the_reference_page_matches_the_cli
+	cargo test -p oored --locked --lib error_catalog::tests::docs_error_code_table_is_current
 
 check-openapi:
 	@set -eu; \
 		openapi_tmp="$$(mktemp)"; \
 		trap 'rm -f "$$openapi_tmp"' EXIT; \
-		cargo run -p oore-contract --bin openapi-export --locked > "$$openapi_tmp"; \
-		if ! cmp -s apps/docs/public/openapi.json "$$openapi_tmp"; then \
-			echo "apps/docs/public/openapi.json is stale; run make gen-openapi"; \
+		cargo run -p oore-contract --features openapi --bin openapi-export --locked > "$$openapi_tmp"; \
+		if ! cmp -s contracts/openapi.json "$$openapi_tmp"; then \
+			echo "contracts/openapi.json is stale; run make gen-openapi"; \
 			exit 1; \
 		fi
 
@@ -253,11 +339,11 @@ fix:
 	bun run format
 	bun run lint:fix
 
-build: build-web build-docs build-site
+build: build-web build-docs
 
 check: format-check lint check-rust
 
-lint: lint-web lint-docs lint-site lint-rust
+lint: lint-web lint-docs lint-rust
 
 install-actionlint:
 	go install github.com/rhysd/actionlint/cmd/actionlint@$(ACTIONLINT_VERSION)
@@ -269,30 +355,30 @@ validate-shell:
 	shellcheck scripts/*.sh tools/*.sh
 	@for script in scripts/*.sh tools/*.sh; do bash -n "$$script" || exit 1; done
 
-# A leading ./ makes Bun treat the argument as a path instead of a name filter
-# that would also match apps/*/tools tests.
 test-tools:
 	bun test ./tools/
 
 validate-ci: validate-workflows validate-shell test-tools
 
 # Bootstraps the CLI built from this checkout through scripts/install.sh and
-# scripts/uninstall.sh over the unsigned loopback path. macOS only.
+# scripts/uninstall.sh over the unsigned loopback path. macOS and Linux.
 smoke-install:
 	bash tools/install-smoke.sh
 
 # The web app builds against the published @oore/client; its bundled spec must
 # match the daemon's.
 check-client-openapi:
-	bun tools/check-client-openapi.ts apps/docs/public/openapi.json
+	bun tools/check-client-openapi.ts contracts/openapi.json "$(WEB_DIR)"
 
 validate-web-launcher: build-web
-	bun test apps/web/tools/oore-web.test.js
-	bash tools/validate-standalone-web.sh
+validate-web-launcher validate-web-dist:
+	WEB_DIST="$(WEB_DIST)" WEB_RELEASE_ENTRY="$(WEB_RELEASE_ENTRY)" bash tools/validate-standalone-web.sh
 
 validate-frontend: format-check lint-web test-web check-client-openapi validate-web-launcher
 
-validate-docs: format-check lint-docs lint-site test-site check-docs-types build-docs build-site
+validate-docs: sync-docs-reference
+	$(MAKE) -C "$(DOCS_DIR)" validate
+	$(MAKE) check-docs-dist
 
 validate-rust: format-rust-check lint-rust test-rust check-openapi
 

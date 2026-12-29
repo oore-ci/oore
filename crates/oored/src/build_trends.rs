@@ -1,22 +1,21 @@
 //! Trends across builds for Insights: tests that fail and then pass on the
 //! same commit, and steps that got slower.
 
+use crate::util::bad_request;
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::{Query, State};
-use axum::http::StatusCode;
-use oore_contract::{ApiError, BuildTrendsResponse, FlakyTest, SlowerStep, StepResult};
+use oore_contract::{BuildTrendsResponse, FlakyTest, SlowerStep, StepResult};
 use serde::Deserialize;
 use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool};
-use tracing::error;
 
 use crate::AppState;
 use crate::extractors::AuthUser;
-use crate::util::{api_err, now_unix};
+use crate::util::{map_store_error, now_unix};
 
-type ApiResult<T> = Result<Json<T>, (StatusCode, Json<ApiError>)>;
+use crate::util::ApiResult;
 
 const DAY: i64 = 86_400;
 const WINDOWS: [i64; 4] = [7, 14, 30, 90];
@@ -36,18 +35,6 @@ pub struct BuildTrendsQuery {
     pub days: Option<i64>,
 }
 
-/// Members see trends of their apps; owners and admins see every app.
-fn push_scope(query: &mut QueryBuilder<Sqlite>, member_user_id: Option<&str>) {
-    if let Some(user_id) = member_user_id {
-        query.push(
-            " AND EXISTS (SELECT 1 FROM project_members pm \
-             WHERE pm.project_id = b.project_id AND pm.user_id = ",
-        );
-        query.push_bind(user_id.to_string());
-        query.push(")");
-    }
-}
-
 /// `GET /v1/builds/trends`
 pub async fn get_build_trends(
     State(state): State<Arc<AppState>>,
@@ -56,25 +43,14 @@ pub async fn get_build_trends(
 ) -> ApiResult<BuildTrendsResponse> {
     let days = params.days.unwrap_or(30);
     if !WINDOWS.contains(&days) {
-        return Err(api_err(
-            StatusCode::BAD_REQUEST,
-            "invalid_input",
-            "days must be 7, 14, 30 or 90",
-        ));
+        return Err(bad_request("invalid_input", "days must be 7, 14, 30 or 90"));
     }
     let privileged = auth.0.role == "owner" || auth.0.role == "admin";
     let member = (!privileged).then_some(auth.0.user_id.as_str());
     load_build_trends(&state.db, member, days, now_unix())
         .await
         .map(Json)
-        .map_err(|e| {
-            error!(error = %e, "Failed to load build trends");
-            api_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "store_error",
-                "Failed to load build trends",
-            )
-        })
+        .map_err(map_store_error("Failed to load build trends"))
 }
 
 pub(crate) async fn load_build_trends(
@@ -91,42 +67,53 @@ pub(crate) async fn load_build_trends(
     })
 }
 
+fn flaky_tests_query(member_user_id: Option<&str>, since: i64) -> QueryBuilder<Sqlite> {
+    // A rerun is newer than the failure it follows, so the window holds both.
+    // Read it once: looking reruns up in `builds` walks the whole pipeline for
+    // every failure. The CROSS JOIN keeps SQLite from starting at the failures.
+    let mut query = QueryBuilder::<Sqlite>::new(
+        "WITH recent AS MATERIALIZED ( \
+           SELECT b.rowid AS seq, b.id, b.project_id, b.pipeline_id, b.commit_sha, \
+                  b.build_number, b.created_at \
+           FROM builds b \
+           WHERE EXISTS (SELECT 1 FROM build_test_summaries s WHERE s.build_id = b.id) \
+           AND b.commit_sha IS NOT NULL AND b.created_at >= ",
+    );
+    query.push_bind(since);
+    crate::project_rbac::push_visible_projects(&mut query, "b.project_id", member_user_id);
+    query.push(
+        ") SELECT f.test_key, f.suite, f.name, b.project_id, pr.name AS project_name, \
+         b.pipeline_id, pl.name AS pipeline_name, b.id AS failed_id, \
+         b.build_number AS failed_number, p.id AS passed_id, \
+         p.build_number AS passed_number, p.created_at AS passed_at \
+         FROM recent b \
+         CROSS JOIN build_test_failures f ON f.build_id = b.id \
+         JOIN builds p ON p.id = ( \
+           SELECT b2.id FROM recent b2 \
+           WHERE b2.pipeline_id = b.pipeline_id AND b2.commit_sha = b.commit_sha \
+           AND b2.created_at > b.created_at \
+           AND NOT EXISTS (SELECT 1 FROM build_test_failures f2 \
+                           WHERE f2.build_id = b2.id AND f2.test_key = f.test_key) \
+           ORDER BY b2.created_at, b2.seq LIMIT 1) \
+         LEFT JOIN projects pr ON pr.id = b.project_id \
+         LEFT JOIN pipelines pl ON pl.id = b.pipeline_id \
+         ORDER BY b.created_at, b.id",
+    );
+    query
+}
+
 async fn flaky_tests(
     pool: &SqlitePool,
     member_user_id: Option<&str>,
     since: i64,
 ) -> sqlx::Result<Vec<FlakyTest>> {
-    let mut query = QueryBuilder::<Sqlite>::new(
-        "SELECT f.test_key, f.suite, f.name, b.project_id, pr.name AS project_name, \
-         b.pipeline_id, pl.name AS pipeline_name, b.id AS failed_id, \
-         b.build_number AS failed_number, \
-         (SELECT b2.id FROM builds b2 JOIN build_test_summaries s ON s.build_id = b2.id \
-          WHERE b2.pipeline_id = b.pipeline_id AND b2.commit_sha = b.commit_sha \
-          AND b2.created_at > b.created_at \
-          AND NOT EXISTS (SELECT 1 FROM build_test_failures f2 \
-                          WHERE f2.build_id = b2.id AND f2.test_key = f.test_key) \
-          ORDER BY b2.created_at LIMIT 1) AS passed_id \
-         FROM build_test_failures f \
-         JOIN builds b ON b.id = f.build_id \
-         LEFT JOIN projects pr ON pr.id = b.project_id \
-         LEFT JOIN pipelines pl ON pl.id = b.pipeline_id \
-         WHERE b.commit_sha IS NOT NULL AND b.created_at >= ",
-    );
-    query.push_bind(since);
-    push_scope(&mut query, member_user_id);
-    query.push(" ORDER BY b.created_at");
-    let rows = query.build().fetch_all(pool).await?;
+    let rows = flaky_tests_query(member_user_id, since)
+        .build()
+        .fetch_all(pool)
+        .await?;
 
     let mut by_test: HashMap<(String, String), FlakyTest> = HashMap::new();
     for row in rows {
-        let Some(passed_id) = row.get::<Option<String>, _>("passed_id") else {
-            continue;
-        };
-        let (passed_number, passed_at): (i64, i64) =
-            sqlx::query_as("SELECT build_number, created_at FROM builds WHERE id = ?1")
-                .bind(&passed_id)
-                .fetch_one(pool)
-                .await?;
         let pipeline_id: String = row.get("pipeline_id");
         let key = (pipeline_id.clone(), row.get::<String, _>("test_key"));
         let entry = by_test.entry(key).or_insert_with(|| FlakyTest {
@@ -151,9 +138,9 @@ async fn flaky_tests(
         // Rows come oldest first, so the last pair is the latest.
         entry.failed_build_id = row.get("failed_id");
         entry.failed_build_number = row.get("failed_number");
-        entry.passed_build_id = passed_id;
-        entry.passed_build_number = passed_number;
-        entry.last_seen_at = passed_at;
+        entry.passed_build_id = row.get("passed_id");
+        entry.passed_build_number = row.get("passed_number");
+        entry.last_seen_at = row.get("passed_at");
     }
     let mut flaky: Vec<FlakyTest> = by_test.into_values().collect();
     flaky.sort_by(|a, b| {
@@ -184,6 +171,25 @@ struct StepTimes {
     after: Vec<i64>,
 }
 
+fn slower_steps_query(member_user_id: Option<&str>, since: i64) -> QueryBuilder<Sqlite> {
+    // `+b.status` keeps SQLite off the status indexes, which hold every build
+    // that ever succeeded, and on the one for `finished_at`.
+    let mut query = QueryBuilder::<Sqlite>::new(
+        "SELECT b.project_id, pr.name AS project_name, b.pipeline_id, pl.name AS pipeline_name, \
+         b.finished_at, b.step_results \
+         FROM builds b \
+         LEFT JOIN projects pr ON pr.id = b.project_id \
+         LEFT JOIN pipelines pl ON pl.id = b.pipeline_id \
+         WHERE +b.status = 'succeeded' AND b.step_results IS NOT NULL AND b.finished_at >= ",
+    );
+    query.push_bind(since);
+    crate::project_rbac::push_visible_projects(&mut query, "b.project_id", member_user_id);
+    // Builds that finished in the same second need a fixed order at the limit.
+    query.push(" ORDER BY b.finished_at DESC, b.started_at, b.rowid LIMIT ");
+    query.push_bind(MAX_BUILDS_SCANNED);
+    query
+}
+
 async fn slower_steps(
     pool: &SqlitePool,
     member_user_id: Option<&str>,
@@ -191,19 +197,10 @@ async fn slower_steps(
     now: i64,
 ) -> sqlx::Result<Vec<SlowerStep>> {
     let midpoint = since + (now - since) / 2;
-    let mut query = QueryBuilder::<Sqlite>::new(
-        "SELECT b.project_id, pr.name AS project_name, b.pipeline_id, pl.name AS pipeline_name, \
-         b.finished_at, b.step_results \
-         FROM builds b \
-         LEFT JOIN projects pr ON pr.id = b.project_id \
-         LEFT JOIN pipelines pl ON pl.id = b.pipeline_id \
-         WHERE b.status = 'succeeded' AND b.step_results IS NOT NULL AND b.finished_at >= ",
-    );
-    query.push_bind(since);
-    push_scope(&mut query, member_user_id);
-    query.push(" ORDER BY b.finished_at DESC LIMIT ");
-    query.push_bind(MAX_BUILDS_SCANNED);
-    let rows = query.build().fetch_all(pool).await?;
+    let rows = slower_steps_query(member_user_id, since)
+        .build()
+        .fetch_all(pool)
+        .await?;
 
     let mut times: HashMap<(String, String), StepTimes> = HashMap::new();
     for row in rows {
@@ -272,13 +269,7 @@ mod tests {
     const NOW: i64 = 1_760_000_000;
 
     async fn pool() -> SqlitePool {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
-        for statement in [
+        crate::store::test_db::pool_with_sql(&[
             "INSERT INTO users (id, email, oidc_subject, role, created_at, updated_at) \
              VALUES ('u1', 'lead@example.com', 'sub', 'owner', 0, 0)",
             "INSERT INTO users (id, email, oidc_subject, role, created_at, updated_at) \
@@ -287,10 +278,8 @@ mod tests {
              VALUES ('p1', 'Shop', 'u1', 0, 0)",
             "INSERT INTO pipelines (id, project_id, name, created_at, updated_at) \
              VALUES ('pl1', 'p1', 'android', 0, 0)",
-        ] {
-            sqlx::query(statement).execute(&pool).await.unwrap();
-        }
-        pool
+        ])
+        .await
     }
 
     async fn build(pool: &SqlitePool, number: i64, sha: &str, status: &str, ago: i64, steps: &str) {
@@ -391,5 +380,180 @@ mod tests {
             (step.before_seconds, step.after_seconds, step.builds),
             (300, 480, 8)
         );
+    }
+
+    async fn rerun_pool() -> SqlitePool {
+        let pool = pool().await;
+        for sql in [
+            "INSERT INTO projects (id, name, created_by, created_at, updated_at) \
+             VALUES ('p2', 'Bank', 'u1', 0, 0)",
+            "INSERT INTO pipelines (id, project_id, name, created_at, updated_at) \
+             VALUES ('pl2', 'p2', 'ios', 0, 0)",
+            "INSERT INTO project_members (id, project_id, user_id, role, created_by, created_at, \
+             updated_at) VALUES ('m1', 'p1', 'u2', 'developer', 'u1', 0, 0)",
+        ] {
+            sqlx::query(sql).execute(&pool).await.unwrap();
+        }
+        pool
+    }
+
+    async fn move_to_bank(pool: &SqlitePool, number: i64) {
+        sqlx::query("UPDATE builds SET project_id = 'p2', pipeline_id = 'pl2' WHERE id = ?1")
+            .bind(format!("b{number}"))
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    /// Name, occurrences, failed build and passed build, in a fixed order.
+    fn pairs(trends: &BuildTrendsResponse) -> Vec<(&str, i64, i64, i64)> {
+        let mut pairs: Vec<_> = trends
+            .flaky_tests
+            .iter()
+            .map(|t| {
+                (
+                    t.name.as_str(),
+                    t.occurrences,
+                    t.failed_build_number,
+                    t.passed_build_number,
+                )
+            })
+            .collect();
+        pairs.sort_unstable();
+        pairs
+    }
+
+    #[tokio::test]
+    async fn reruns_pair_with_the_first_later_pass() {
+        let pool = rerun_pool().await;
+        // Two failures of one commit both pair with the next pass, not a later one.
+        build(&pool, 1, "abc", "failed", 5000, "[]").await;
+        failure(&pool, 1, "login").await;
+        build(&pool, 2, "abc", "failed", 4000, "[]").await;
+        failure(&pool, 2, "login").await;
+        // Passes in the same second: the one stored first counts.
+        build(&pool, 3, "abc", "succeeded", 3000, "[]").await;
+        build(&pool, 4, "abc", "succeeded", 3000, "[]").await;
+        // A pass in the same second as the failure is not a rerun of it.
+        build(&pool, 5, "def", "failed", 2000, "[]").await;
+        failure(&pool, 5, "same second").await;
+        build(&pool, 6, "def", "succeeded", 2000, "[]").await;
+        // Neither is a build that reported no tests, nor one of another pipeline.
+        build(&pool, 7, "fed", "failed", 1500, "[]").await;
+        failure(&pool, 7, "no later tests").await;
+        build(&pool, 8, "fed", "succeeded", 1400, "[]").await;
+        sqlx::query("DELETE FROM build_test_summaries WHERE build_id = 'b8'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        build(&pool, 9, "fed", "succeeded", 1300, "[]").await;
+        move_to_bank(&pool, 9).await;
+        // A failure from before the window does not count.
+        build(&pool, 10, "old", "failed", 7 * DAY + 60, "[]").await;
+        failure(&pool, 10, "too old").await;
+        build(&pool, 11, "old", "succeeded", 7 * DAY - 60, "[]").await;
+
+        let trends = load_build_trends(&pool, None, 7, NOW).await.unwrap();
+        assert_eq!(pairs(&trends), [("login", 2, 2, 3)]);
+        assert_eq!(trends.flaky_tests[0].last_seen_at, NOW - 3000);
+        assert_eq!(trends.flaky_tests[0].passed_build_id, "b3");
+        let trends = load_build_trends(&pool, None, 14, NOW).await.unwrap();
+        assert_eq!(pairs(&trends), [("login", 2, 2, 3), ("too old", 1, 10, 11)]);
+    }
+
+    #[tokio::test]
+    async fn trends_stay_inside_the_apps_of_the_reader() {
+        let pool = rerun_pool().await;
+        for (first, bank, name) in [(1, false, "shop test"), (101, true, "bank test")] {
+            build(&pool, first, "abc", "failed", 5000, "[]").await;
+            failure(&pool, first, name).await;
+            build(&pool, first + 1, "abc", "succeeded", 4000, "[]").await;
+            for n in 0..3 {
+                let (old, new) = (first + 10 + n, first + 20 + n);
+                build(&pool, old, "s", "succeeded", 25 * DAY + n, &steps(300)).await;
+                build(&pool, new, "s", "succeeded", 2 * DAY + n, &steps(480)).await;
+            }
+            if bank {
+                for n in [0, 1, 10, 11, 12, 20, 21, 22] {
+                    move_to_bank(&pool, first + n).await;
+                }
+            }
+        }
+        let seen = |trends: BuildTrendsResponse| {
+            let mut tests: Vec<_> = trends.flaky_tests.into_iter().map(|t| t.name).collect();
+            let mut apps: Vec<_> = trends
+                .slower_steps
+                .into_iter()
+                .map(|s| s.project_name)
+                .collect();
+            tests.sort();
+            apps.sort();
+            (tests.join(","), apps.join(","))
+        };
+        let all = load_build_trends(&pool, None, 30, NOW).await.unwrap();
+        assert_eq!(
+            seen(all),
+            ("bank test,shop test".into(), "Bank,Shop".into())
+        );
+        let member = load_build_trends(&pool, Some("u2"), 30, NOW).await.unwrap();
+        assert_eq!(seen(member), ("shop test".into(), "Shop".into()));
+        // A token for Bank narrows an owner to it and leaves the member of Shop nothing.
+        let limited = |user: Option<&'static str>| {
+            let grant = crate::session::TokenGrant {
+                id: "t".into(),
+                name: "t".into(),
+                abilities: vec![],
+                project_ids: vec!["p2".into()],
+                approval_abilities: vec![],
+                abilities_chosen: true,
+                mcp_only: false,
+            };
+            let pool = pool.clone();
+            crate::session::scope_request(Some(Arc::new(grant)), Arc::default(), async move {
+                load_build_trends(&pool, user, 30, NOW).await.unwrap()
+            })
+        };
+        assert_eq!(
+            seen(limited(None).await),
+            ("bank test".into(), "Bank".into())
+        );
+        assert_eq!(
+            seen(limited(Some("u2")).await),
+            (String::new(), String::new())
+        );
+    }
+
+    #[tokio::test]
+    async fn trends_search_the_window_by_time_and_look_up_the_rest() {
+        let pool = pool().await;
+        for (query, window) in [
+            (
+                flaky_tests_query as fn(_, _) -> _,
+                "SEARCH b USING INDEX idx_builds_created_at (created_at>?)",
+            ),
+            (
+                slower_steps_query,
+                "SEARCH b USING INDEX idx_builds_finished_at (finished_at>?)",
+            ),
+        ] {
+            for member in [None, Some("u2")] {
+                let query: QueryBuilder<Sqlite> = query(member, 0);
+                let plan: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "EXPLAIN QUERY PLAN {}",
+                    query.sql().as_str()
+                )))
+                .fetch_all(&pool)
+                .await
+                .unwrap()
+                .iter()
+                .map(|row| row.get("detail"))
+                .collect();
+                assert!(plan.iter().any(|step| step == window), "{plan:#?}");
+                // The flaky query walks what it read of the window, once.
+                let scans = plan.iter().filter(|step| step.starts_with("SCAN")).count();
+                let read_once = plan.iter().any(|step| step == "MATERIALIZE recent");
+                assert_eq!(scans, usize::from(read_once), "{plan:#?}");
+            }
+        }
     }
 }

@@ -31,6 +31,9 @@ pub async fn handle_local(
         OperatorRequest::CreateFrontendInvite { ttl_secs } => {
             create_frontend_invite(pool, ttl_secs).await
         }
+        OperatorRequest::CreateRunnerInvite { ttl_secs } => {
+            create_runner_invite(pool, ttl_secs).await
+        }
         OperatorRequest::EnsureManagedRunner {
             operation_id,
             name,
@@ -139,6 +142,33 @@ async fn mint_bootstrap_token(
     })
 }
 
+async fn create_runner_invite(
+    pool: &SqlitePool,
+    ttl_secs: u64,
+) -> anyhow::Result<OperatorResponse> {
+    anyhow::ensure!(
+        (1..=60 * 60).contains(&ttl_secs),
+        "runner join code ttl must be between 1 second and 1 hour"
+    );
+    let owner: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM users WHERE role = 'owner' AND status = 'active' \
+         ORDER BY created_at LIMIT 1",
+    )
+    .fetch_optional(pool)
+    .await?;
+    let owner = owner.context("setup must be complete before a runner can join")?;
+    let instance_id: String =
+        sqlx::query_scalar("SELECT instance_id FROM setup_state WHERE id = 1")
+            .fetch_one(pool)
+            .await?;
+    let invite = crate::runners::create_invite(pool, &owner, i64::try_from(ttl_secs)?).await?;
+    Ok(OperatorResponse::RunnerInvite {
+        code: invite.code,
+        expires_at: invite.expires_at,
+        instance_id,
+    })
+}
+
 async fn create_frontend_invite(
     pool: &SqlitePool,
     ttl_secs: u64,
@@ -236,7 +266,7 @@ async fn ensure_managed_runner(
         Uuid::parse_str(&proposed_runner_id).is_ok(),
         "proposed managed runner identity is invalid"
     );
-    validate_plaintext_token(&proposed_runner_token)?;
+    validate_hex64(&proposed_runner_token, "proposed runner token")?;
     validate_runner_capabilities(&capabilities)?;
     let name = name.trim();
     anyhow::ensure!(
@@ -244,16 +274,19 @@ async fn ensure_managed_runner(
         "runner name must be between 1 and 255 characters"
     );
     let capabilities_json = serde_json::to_string(&capabilities)?;
-    let request_hash = managed_runner_request_hash(
-        &operation_id,
-        name,
-        &capabilities_json,
-        existing_id.as_deref(),
-        existing_token.as_deref(),
-        &proposed_runner_id,
-        &proposed_runner_token,
-        adopt_installed_registration,
-    )?;
+    let request_hash = hash_token(
+        &serde_json::json!({
+            "operation_id": operation_id,
+            "name": name,
+            "capabilities": capabilities_json,
+            "existing_id": existing_id,
+            "existing_token_hash": existing_token.as_deref().map(hash_token),
+            "proposed_runner_id": proposed_runner_id,
+            "proposed_runner_token_hash": hash_token(&proposed_runner_token),
+            "adopt_installed_registration": adopt_installed_registration,
+        })
+        .to_string(),
+    );
     let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
     let instance_id = load_instance_id(&mut transaction).await?;
     create_managed_runner_receipts_table(&mut transaction).await?;
@@ -421,42 +454,6 @@ async fn ensure_managed_runner(
     })
 }
 
-#[derive(serde::Serialize)]
-struct ManagedRunnerRequestFingerprint {
-    operation_id: String,
-    name: String,
-    capabilities: String,
-    existing_id: Option<String>,
-    existing_token_hash: Option<String>,
-    proposed_runner_id: String,
-    proposed_runner_token_hash: String,
-    adopt_installed_registration: bool,
-}
-
-#[allow(clippy::too_many_arguments)]
-fn managed_runner_request_hash(
-    operation_id: &str,
-    name: &str,
-    capabilities: &str,
-    existing_id: Option<&str>,
-    existing_token: Option<&str>,
-    proposed_runner_id: &str,
-    proposed_runner_token: &str,
-    adopt_installed_registration: bool,
-) -> anyhow::Result<String> {
-    let fingerprint = ManagedRunnerRequestFingerprint {
-        operation_id: operation_id.to_string(),
-        name: name.to_string(),
-        capabilities: capabilities.to_string(),
-        existing_id: existing_id.map(str::to_string),
-        existing_token_hash: existing_token.map(hash_token),
-        proposed_runner_id: proposed_runner_id.to_string(),
-        proposed_runner_token_hash: hash_token(proposed_runner_token),
-        adopt_installed_registration,
-    };
-    Ok(hash_token(&serde_json::to_string(&fingerprint)?))
-}
-
 async fn create_managed_runner_receipts_table(
     transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
 ) -> anyhow::Result<()> {
@@ -505,7 +502,7 @@ async fn load_managed_runner_receipt(
     let runner_id: String = row.get("runner_id");
     let runner_name: String = row.get("runner_name");
     let issued_token_hash: String = row.get("issued_token_hash");
-    validate_token_hash(&issued_token_hash)?;
+    validate_hex64(&issued_token_hash, "runner token hash")?;
     let response_token = existing_token
         .filter(|token| hash_token(token) == issued_token_hash)
         .or_else(|| {
@@ -523,25 +520,11 @@ async fn load_managed_runner_receipt(
 
     let rollback: Option<ManagedRunnerRollback> =
         serde_json::from_str(row.get::<String, _>("rollback_json").as_str())?;
-    if let Some(rollback) = rollback.as_ref() {
-        anyhow::ensure!(
-            rollback.runner_id == runner_id && rollback.issued_token_hash == issued_token_hash,
-            "managed runner receipt rollback proof is invalid"
-        );
-        if let Some(previous) = rollback.previous.as_ref() {
-            validate_rollback_record(previous, &runner_id)?;
-        }
-    }
-    let enrolled: i64 = row.get("enrolled");
-    anyhow::ensure!(
-        matches!(enrolled, 0 | 1),
-        "managed runner receipt is invalid"
-    );
     Ok(Some(OperatorResponse::ManagedRunner {
         runner_id,
         runner_name,
         runner_token: response_token.to_string(),
-        enrolled: enrolled == 1,
+        enrolled: row.get::<i64, _>("enrolled") == 1,
         rollback,
         instance_id: instance_id.to_string(),
     }))
@@ -578,10 +561,10 @@ async fn store_managed_runner_receipt(
     Ok(())
 }
 
-fn validate_plaintext_token(value: &str) -> anyhow::Result<()> {
+fn validate_hex64(value: &str, what: &str) -> anyhow::Result<()> {
     anyhow::ensure!(
         value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()),
-        "proposed runner token is invalid"
+        "{what} is invalid"
     );
     Ok(())
 }
@@ -653,7 +636,7 @@ async fn restore_managed_runner(
     pool: &SqlitePool,
     rollback: ManagedRunnerRollback,
 ) -> anyhow::Result<OperatorResponse> {
-    validate_token_hash(&rollback.issued_token_hash)?;
+    validate_hex64(&rollback.issued_token_hash, "runner token hash")?;
     if let Some(previous) = rollback.previous.as_ref() {
         validate_rollback_record(previous, &rollback.runner_id)?;
     }
@@ -737,19 +720,11 @@ fn validate_rollback_record(record: &ManagedRunnerRecord, runner_id: &str) -> an
         ),
         "rollback runner status is invalid"
     );
-    validate_token_hash(&record.token_hash)?;
+    validate_hex64(&record.token_hash, "runner token hash")?;
     let capabilities: serde_json::Value = serde_json::from_str(&record.capabilities)?;
     anyhow::ensure!(
         capabilities.is_object(),
         "rollback runner capabilities are invalid"
-    );
-    Ok(())
-}
-
-fn validate_token_hash(value: &str) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()),
-        "runner token hash is invalid"
     );
     Ok(())
 }
@@ -803,14 +778,7 @@ async fn acquire_barrier(pool: &SqlitePool) -> anyhow::Result<OperatorResponse> 
     .execute(&mut *transaction)
     .await?;
 
-    let build_events_exist: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master \
-         WHERE type = 'table' AND name = 'build_events')",
-    )
-    .fetch_one(&mut *transaction)
-    .await?;
-    if build_events_exist {
-        sqlx::query(
+    sqlx::query(
             "INSERT INTO build_events \
              (id, build_id, from_status, to_status, actor, reason, created_at) \
              SELECT lower(hex(randomblob(16))), id, 'scheduled', 'queued', 'system', \
@@ -820,7 +788,6 @@ async fn acquire_barrier(pool: &SqlitePool) -> anyhow::Result<OperatorResponse> 
         .bind(now)
         .execute(&mut *transaction)
         .await?;
-    }
     sqlx::query(
         "UPDATE builds SET status = 'queued', updated_at = ?1 \
          WHERE status = 'scheduled' AND runner_id IS NULL",

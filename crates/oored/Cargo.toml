@@ -12,16 +12,18 @@ workspace = true
 anyhow.workspace = true
 async-stream.workspace = true
 axum.workspace = true
-casbin.workspace = true
 clap.workspace = true
 dirs.workspace = true
+futures-util.workspace = true
 hex.workspace = true
 jsonwebtoken.workspace = true
 lettre.workspace = true
 libc.workspace = true
-oore-contract = { path = "../oore-contract" }
+oore-contract = { path = "../oore-contract", features = ["storage"] }
+oore-ops = { path = "../oore-ops" }
 oore-google-play = { path = "../oore-google-play" }
 openidconnect.workspace = true
+plist.workspace = true
 rand.workspace = true
 reqwest.workspace = true
 url.workspace = true
@@ -33,11 +35,15 @@ sha2.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "net", "process", "sync"] }
 tokio-stream.workspace = true
 tower-http.workspace = true
+tower.workspace = true
+tokio-util.workspace = true
+rmcp.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
 ring.workspace = true
 base64.workspace = true
+image.workspace = true
 sqlx = { workspace = true, features = ["macros", "migrate"] }
 zeroize.workspace = true
 aws-sdk-s3.workspace = true
@@ -50,9 +56,11 @@ opentelemetry-otlp.workspace = true
 tracing-opentelemetry.workspace = true
 metrics.workspace = true
 metrics-exporter-prometheus.workspace = true
+tempfile.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework.workspace = true
 
 [dev-dependencies]
-tempfile.workspace = true
+sqlx = { workspace = true, features = ["sqlite-deserialize"] }
+tokio = { workspace = true, features = ["test-util"] }

@@ -5,17 +5,23 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
+use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 
 pub(crate) const SCHEMA_VERSION: u32 = 1;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum InstallProfile {
+    /// Install the control plane, local web UI, and runner.
     Complete,
+    /// Install the control plane without a web UI or runner service.
     ControlPlane,
+    /// Use this device only as a build runner.
     Runner,
+    /// Install the web UI without a local control plane.
     WebNode,
+    /// Add no control plane, web UI, or runner components.
     CliOnly,
 }
 
@@ -92,7 +98,49 @@ pub(crate) struct InstallManifest {
     pub(crate) lifecycle: InstallLifecycle,
 }
 
+impl InstallComponent {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Cli => "Oore CLI",
+            Self::ControlPlane => "Control plane",
+            Self::Web => "Web UI",
+            Self::Runner => "Build runner",
+        }
+    }
+}
+
 impl InstallProfile {
+    /// The name as the command line and the manifest write it.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Complete => "complete",
+            Self::ControlPlane => "control-plane",
+            Self::Runner => "runner",
+            Self::WebNode => "web-node",
+            Self::CliOnly => "cli-only",
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Complete => "Complete",
+            Self::ControlPlane => "Control plane",
+            Self::Runner => "Runner",
+            Self::WebNode => "Web node",
+            Self::CliOnly => "CLI only",
+        }
+    }
+
+    pub(crate) fn description(self) -> &'static str {
+        match self {
+            Self::Complete => "Run Oore, its local web UI, and builds on this device.",
+            Self::ControlPlane => "Manage pipelines and runners from this device.",
+            Self::Runner => "Run builds from a control plane on another device.",
+            Self::WebNode => "Serve the web UI for a control plane on another device.",
+            Self::CliOnly => "Use the oore command without adding role-specific components.",
+        }
+    }
+
     pub(crate) const fn components(self) -> &'static [InstallComponent] {
         match self {
             Self::Complete => &[
@@ -193,15 +241,7 @@ impl InstallRelease {
         );
         validate_repository(&self.repository)?;
         validate_archive_name(&self.archive)?;
-        anyhow::ensure!(
-            self.sha256.len() == 64
-                && self
-                    .sha256
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
-            "release SHA-256 must contain 64 lowercase hexadecimal characters"
-        );
-        Ok(())
+        validate_sha256(&self.sha256)
     }
 }
 
@@ -224,7 +264,7 @@ impl InstallManifest {
     }
 
     pub(crate) fn load(path: &Path) -> anyhow::Result<Self> {
-        Self::load_for_uid(path, current_effective_uid())
+        Self::load_for_uid(path, crate::current_effective_uid())
     }
 
     pub(crate) fn validate(&self) -> anyhow::Result<()> {
@@ -280,7 +320,7 @@ impl InstallManifest {
         let parent = path
             .parent()
             .context("installation manifest path has no parent directory")?;
-        validate_parent_directory(parent)?;
+        crate::installer::require_owned_directory(parent)?;
 
         let mut contents = serde_json::to_vec_pretty(self)
             .context("failed to serialize the installation manifest")?;
@@ -313,7 +353,7 @@ impl InstallManifest {
         persisted
             .sync_all()
             .context("failed to sync the published installation manifest")?;
-        validate_manifest_metadata(&persisted.metadata()?, current_effective_uid())?;
+        validate_manifest_metadata(&persisted.metadata()?, crate::current_effective_uid())?;
         File::open(parent)
             .with_context(|| format!("failed to open manifest directory {}", parent.display()))?
             .sync_all()
@@ -405,11 +445,18 @@ impl InstallLifecycle {
     }
 }
 
-pub(crate) fn validate_repository(repository: &str) -> anyhow::Result<()> {
+pub(crate) fn validate_sha256(value: &str) -> anyhow::Result<()> {
     anyhow::ensure!(
-        repository == repository.trim(),
-        "release repository contains surrounding whitespace"
+        value.len() == 64
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+        "release SHA-256 must contain 64 lowercase hexadecimal characters"
     );
+    Ok(())
+}
+
+pub(crate) fn validate_repository(repository: &str) -> anyhow::Result<()> {
     let mut segments = repository.split('/');
     let owner = segments.next().unwrap_or_default();
     let name = segments.next().unwrap_or_default();
@@ -441,33 +488,12 @@ fn validate_archive_name(archive: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn validate_parent_directory(parent: &Path) -> anyhow::Result<()> {
-    let metadata = fs::symlink_metadata(parent)
-        .with_context(|| format!("failed to inspect manifest directory {}", parent.display()))?;
-    anyhow::ensure!(
-        metadata.file_type().is_dir(),
-        "manifest parent is not a regular directory: {}",
-        parent.display()
-    );
-    anyhow::ensure!(
-        metadata.uid() == current_effective_uid(),
-        "manifest parent has an unexpected owner: {}",
-        parent.display()
-    );
-    anyhow::ensure!(
-        metadata.permissions().mode() & 0o022 == 0,
-        "manifest parent is writable by another user: {}",
-        parent.display()
-    );
-    Ok(())
-}
-
 /// Checks that `path` is a private regular file owned by the current user,
 /// without reading or validating its contents.
 pub(crate) fn ensure_private_manifest_file(path: &Path) -> anyhow::Result<()> {
     let metadata = fs::symlink_metadata(path)
         .with_context(|| format!("failed to inspect installation manifest {}", path.display()))?;
-    validate_manifest_metadata(&metadata, current_effective_uid())
+    validate_manifest_metadata(&metadata, crate::current_effective_uid())
 }
 
 fn validate_manifest_metadata(metadata: &fs::Metadata, expected_uid: u32) -> anyhow::Result<()> {
@@ -491,11 +517,6 @@ fn all_unique(values: &[String]) -> bool {
         .iter()
         .enumerate()
         .all(|(index, value)| !values[..index].contains(value))
-}
-
-fn current_effective_uid() -> u32 {
-    // SAFETY: `geteuid` has no arguments, pointer requirements, or failure state.
-    unsafe { libc::geteuid() }
 }
 
 #[cfg(test)]
@@ -676,7 +697,8 @@ mod tests {
         assert!(
             format!(
                 "{:#}",
-                InstallManifest::load_for_uid(&path, current_effective_uid() + 1).unwrap_err()
+                InstallManifest::load_for_uid(&path, crate::current_effective_uid() + 1)
+                    .unwrap_err()
             )
             .contains("unexpected owner")
         );

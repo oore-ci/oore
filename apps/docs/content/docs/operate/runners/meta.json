@@ -1,4 +1,0 @@
-{
-  "title": "Runners",
-  "pages": ["direct", "concurrent-builds", "labels", "caches", "vm-isolation"]
-}

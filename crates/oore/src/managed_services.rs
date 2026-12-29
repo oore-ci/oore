@@ -4,23 +4,36 @@ use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
+use oore_contract::runtime_update_preflight::{SERVICE_PATH, UPDATE_SERVICE_LABEL};
 use serde_json::Value;
 use url::Url;
 
 use crate::install_manifest::InstallService;
-use crate::{launchd_xml_escape as xml_escape, paths_refer_to_same_file};
+use crate::paths_refer_to_same_file;
+use crate::sys_util::{
+    self, COMMAND_TIMEOUT, command_detail, command_output_timeout, ensure_command_success,
+    is_loopback_host, option_value, plist_arguments, sudo_checked, sudo_output,
+    url_from_socket_address, wait_until, xml_escape,
+};
 
-const COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
+const LAUNCHD_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(30);
 const HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(500);
-const SERVICE_PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
-const LEGACY_UPDATER_LABEL: &str = "build.oore.oore-updater";
 const UPDATE_REQUEST_FILE: &str = "run/runtime-update-queue/request.json";
 const RECOVERY_SUDOERS: &str = "/etc/sudoers.d/oore-update-recovery";
+
+/// Without `ProcessType`, launchd limits the CPU and disk speed of a job and
+/// of every process it starts, so a build runs slower from the runner service
+/// than from Terminal. All services that stay running get it, so that a build
+/// cannot starve a daemon that is still limited. The updater runs no builds,
+/// and earlier releases refuse one-click updates when its keys change.
+pub(crate) const PROCESS_TYPE_ENTRY: &str =
+    "    <key>ProcessType</key>\n    <string>Interactive</string>\n";
+const PLIST_END: &str = "</dict>\n</plist>\n";
 
 #[derive(Debug)]
 struct ServiceOwner {
@@ -60,12 +73,6 @@ struct ServiceSnapshot {
     legacy_web: Option<LegacyWebSnapshot>,
 }
 
-#[derive(Debug)]
-struct LegacyUpdaterSnapshot {
-    definition: DefinitionSnapshot,
-    was_loaded: bool,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PreparedPathKind {
     Directory,
@@ -76,7 +83,6 @@ enum PreparedPathKind {
 struct PreparedPathSnapshot {
     path: PathBuf,
     kind: PreparedPathKind,
-    existed: bool,
     mode: Option<u32>,
 }
 
@@ -175,55 +181,27 @@ fn install_recovery_sudoers(user: &str) -> anyhow::Result<()> {
     if read_system_definition_bytes(target).is_ok_and(|current| current == contents.as_bytes()) {
         return Ok(());
     }
-    let mut source = tempfile::NamedTempFile::new().context("failed to stage the sudoers rule")?;
-    source
-        .as_file()
-        .set_permissions(fs::Permissions::from_mode(0o600))?;
-    source.write_all(contents.as_bytes())?;
-    source.as_file_mut().sync_all()?;
     // sudo skips sudoers.d files whose names contain a dot, so the stage stays
     // inert until the final rename.
     let stage = Path::new("/etc/sudoers.d").join(format!(
         ".oore-update-recovery.{}",
         uuid::Uuid::new_v4().simple()
     ));
-    let publish = (|| -> anyhow::Result<()> {
-        privileged_checked(
-            "/usr/bin/install",
-            &[
-                OsStr::new("-o"),
-                OsStr::new("root"),
-                OsStr::new("-g"),
-                OsStr::new("wheel"),
-                OsStr::new("-m"),
-                OsStr::new("0440"),
-                source.path().as_os_str(),
-                stage.as_os_str(),
-            ],
-            "staging the sudoers rule",
-        )?;
-        privileged_checked(
-            "/usr/sbin/visudo",
-            &[OsStr::new("-c"), OsStr::new("-f"), stage.as_os_str()],
-            "validating the sudoers rule",
-        )?;
-        privileged_checked(
-            "/bin/mv",
-            &[OsStr::new("-f"), stage.as_os_str(), target.as_os_str()],
-            "publishing the sudoers rule",
-        )
-    })();
-    if publish.is_err() {
-        let _ = privileged_output("/bin/rm", &[OsStr::new("-f"), stage.as_os_str()]);
-    }
-    publish
+    sys_util::publish_root_file(
+        contents.as_bytes(),
+        &stage,
+        target,
+        "0440",
+        &["/usr/sbin/visudo", "-c", "-f"],
+        "the sudoers rule",
+    )
 }
 
 fn remove_recovery_sudoers() -> anyhow::Result<()> {
     if fs::symlink_metadata(RECOVERY_SUDOERS).is_err() {
         return Ok(());
     }
-    privileged_checked(
+    sudo_checked(
         "/bin/rm",
         &[OsStr::new("-f"), OsStr::new(RECOVERY_SUDOERS)],
         "removing the sudoers rule",
@@ -268,7 +246,7 @@ pub(crate) fn daemon_configuration(root: &Path) -> anyhow::Result<Option<(String
 
     let document = read_plist_document(&definition)?;
     if validate_owned_definition(&root, InstallService::Daemon).is_ok() {
-        let arguments = plist_arguments(&document)?;
+        let arguments = plist_arguments(&document, "service definition")?;
         let listen = option_value(&arguments, "--listen")
             .context("managed daemon service has no listen address")?;
         let state_file = option_value(&arguments, "--state-file")
@@ -279,7 +257,7 @@ pub(crate) fn daemon_configuration(root: &Path) -> anyhow::Result<Option<(String
 
     let owner = service_owner(&root)?;
     validate_legacy_daemon_definition(&root, &owner)?;
-    let arguments = plist_arguments(&document)?;
+    let arguments = plist_arguments(&document, "service definition")?;
     let state_file = owner.home.join("Library/Application Support/oore/oore.db");
     Ok(Some((arguments[3].clone(), state_file)))
 }
@@ -426,7 +404,6 @@ pub(crate) fn remove_service(root: &Path, service: InstallService) -> anyhow::Re
     }
     if service == InstallService::Updater {
         require_privileged_access()?;
-        remove_recovery_sudoers()?;
     }
     let snapshot = capture_snapshot(&root, service)?;
     if snapshot.definition.is_some() {
@@ -458,6 +435,10 @@ pub(crate) fn remove_service(root: &Path, service: InstallService) -> anyhow::Re
                 legacy.path.display()
             );
         }
+        // Last, so a failed removal puts back a service that can still restart.
+        if service == InstallService::Updater {
+            remove_recovery_sudoers()?;
+        }
         Ok(())
     })();
     if let Err(error) = removal {
@@ -487,7 +468,7 @@ fn restore_legacy_web_snapshot(
     restore_user_definition(legacy)?;
     if legacy.was_loaded {
         start_user_service(legacy.owner_uid, service, &legacy.path)?;
-        wait_for_user_service_running(legacy.owner_uid, service)?;
+        wait_for_service_running(&format!("gui/{}", legacy.owner_uid), service)?;
     }
     Ok(())
 }
@@ -568,153 +549,18 @@ pub(crate) fn launchd_job_exists(label: &str) -> anyhow::Result<bool> {
     ) {
         return Ok(true);
     }
-    let domain = format!("gui/{}", current_effective_uid());
+    let domain = format!("gui/{}", crate::current_effective_uid());
     Ok(matches!(
         launchd_job_state_for_label(&domain, label)?,
         LaunchdJobState::Loaded { .. }
     ))
 }
 
-pub(crate) fn legacy_v0141_updater_is_owned(root: &Path) -> anyhow::Result<bool> {
-    require_macos()?;
-    let root = validate_install_root(root)?;
-    let definition = legacy_updater_definition();
-    let definition_exists = definition
-        .try_exists()
-        .with_context(|| format!("failed to inspect {}", definition.display()))?;
-    let job = launchd_job_state_for_label("system", LEGACY_UPDATER_LABEL)?;
-    if !definition_exists {
-        return match job {
-            LaunchdJobState::Absent => Ok(false),
-            LaunchdJobState::Loaded { .. } => anyhow::bail!(
-                "{LEGACY_UPDATER_LABEL} is loaded without its service definition; refusing an ambiguous operation"
-            ),
-        };
-    }
-
-    let owner = service_owner(&root)?;
-    validate_legacy_updater_definition(&root, &owner)?;
-    if let LaunchdJobState::Loaded { program, .. } = job {
-        let expected = root.join("bin/oore");
-        anyhow::ensure!(
-            paths_refer_to_same_file(&program, &expected),
-            "loaded legacy updater job uses foreign executable {}",
-            program.display()
-        );
-    }
-    Ok(true)
-}
-
-pub(crate) fn remove_legacy_v0141_updater(root: &Path) -> anyhow::Result<()> {
-    require_macos()?;
-    let root = validate_install_root(root)?;
-    if !legacy_v0141_updater_is_owned(&root)? {
-        return Ok(());
-    }
-    require_privileged_access()?;
-
-    let definition_path = legacy_updater_definition();
-    let metadata = fs::symlink_metadata(&definition_path)?;
-    let snapshot = LegacyUpdaterSnapshot {
-        definition: DefinitionSnapshot {
-            contents: read_system_definition_bytes(&definition_path)?,
-            mode: metadata.permissions().mode() & 0o777,
-        },
-        was_loaded: matches!(
-            launchd_job_state_for_label("system", LEGACY_UPDATER_LABEL)?,
-            LaunchdJobState::Loaded { .. }
-        ),
-    };
-    ensure_legacy_updater_snapshot_unchanged(&root, &snapshot)?;
-
-    let removal = (|| -> anyhow::Result<()> {
-        stop_system_job(LEGACY_UPDATER_LABEL)?;
-        remove_system_definition(&definition_path)?;
-        anyhow::ensure!(
-            !definition_path.exists(),
-            "failed to remove {}",
-            definition_path.display()
-        );
-        Ok(())
-    })();
-    if let Err(error) = removal {
-        if let Err(rollback_error) = restore_legacy_updater_snapshot(&snapshot) {
-            anyhow::bail!(
-                "{error:#}; restoring the previous updater service also failed: {rollback_error:#}"
-            );
-        }
-        return Err(error);
-    }
-    Ok(())
-}
-
-fn ensure_legacy_updater_snapshot_unchanged(
-    root: &Path,
-    snapshot: &LegacyUpdaterSnapshot,
-) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        legacy_v0141_updater_is_owned(root)?,
-        "legacy updater ownership changed before removal"
-    );
-    let path = legacy_updater_definition();
-    let metadata = fs::symlink_metadata(&path)?;
-    anyhow::ensure!(
-        metadata.permissions().mode() & 0o777 == snapshot.definition.mode
-            && read_system_definition_bytes(&path)? == snapshot.definition.contents,
-        "legacy updater definition changed before removal"
-    );
-    let loaded = matches!(
-        launchd_job_state_for_label("system", LEGACY_UPDATER_LABEL)?,
-        LaunchdJobState::Loaded { .. }
-    );
-    anyhow::ensure!(
-        loaded == snapshot.was_loaded,
-        "legacy updater loaded state changed before removal"
-    );
-    Ok(())
-}
-
-fn restore_legacy_updater_snapshot(snapshot: &LegacyUpdaterSnapshot) -> anyhow::Result<()> {
-    let mut failures = Vec::new();
-    if let Err(error) = stop_system_job(LEGACY_UPDATER_LABEL) {
-        failures.push(format!("failed to stop the replacement updater: {error:#}"));
-    }
-    let path = legacy_updater_definition();
-    if let Err(error) = publish_system_definition(
-        LEGACY_UPDATER_LABEL,
-        &path,
-        &snapshot.definition.contents,
-        snapshot.definition.mode,
-    ) {
-        failures.push(format!(
-            "failed to restore the updater definition: {error:#}"
-        ));
-    }
-    if failures.is_empty()
-        && snapshot.was_loaded
-        && let Err(error) = load_system_definition(LEGACY_UPDATER_LABEL, &path)
-    {
-        failures.push(format!("failed to reload the previous updater: {error:#}"));
-    }
-    if failures.is_empty() {
-        Ok(())
-    } else {
-        anyhow::bail!(failures.join("; "))
-    }
-}
-
 pub(crate) fn service_is_owned(root: &Path, service: InstallService) -> anyhow::Result<bool> {
     require_macos()?;
     let root = validate_install_root(root)?;
     let definition = service.definition();
-    let definition_exists = match fs::symlink_metadata(&definition) {
-        Ok(_) => true,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-        Err(error) => {
-            return Err(error)
-                .with_context(|| format!("failed to inspect {}", definition.display()));
-        }
-    };
+    let definition_exists = sys_util::symlink_metadata_opt(&definition)?.is_some();
     let job = launchd_job_state(service)?;
     let owner = service_owner(&root)?;
     if service == InstallService::Daemon {
@@ -902,20 +748,14 @@ fn display_paths(paths: &[PathBuf]) -> String {
 }
 
 fn capture_snapshot(root: &Path, service: InstallService) -> anyhow::Result<ServiceSnapshot> {
-    let definition = match fs::symlink_metadata(service.definition()) {
-        Ok(metadata) => {
-            let contents = read_system_definition_bytes(&service.definition())?;
-            Some(DefinitionSnapshot {
-                contents,
+    let definition = sys_util::symlink_metadata_opt(&service.definition())?
+        .map(|metadata| {
+            anyhow::Ok(DefinitionSnapshot {
+                contents: read_system_definition_bytes(&service.definition())?,
                 mode: metadata.permissions().mode() & 0o777,
             })
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => {
-            return Err(error)
-                .with_context(|| format!("failed to preserve {}", service.definition().display()));
-        }
-    };
+        })
+        .transpose()?;
     let was_loaded = matches!(launchd_job_state(service)?, LaunchdJobState::Loaded { .. });
     let legacy_web = if service == InstallService::Web {
         let owner = service_owner(root)?;
@@ -1010,7 +850,12 @@ fn restore_snapshot(service: InstallService, snapshot: &ServiceSnapshot) -> anyh
     }
     if failures.is_empty()
         && snapshot.was_loaded
-        && let Err(error) = start_service(service).and_then(|()| wait_for_service_running(service))
+        && let Err(error) = if service == InstallService::Updater {
+            // It only runs while an update is queued.
+            load_system_definition(service.label(), &service.definition())
+        } else {
+            start_service(service).and_then(|()| wait_for_service_running("system", service))
+        }
     {
         failures.push(format!("failed to restart the previous service: {error:#}"));
     }
@@ -1018,7 +863,7 @@ fn restore_snapshot(service: InstallService, snapshot: &ServiceSnapshot) -> anyh
         && let Some(legacy) = &snapshot.legacy_web
         && legacy.was_loaded
         && let Err(error) = start_user_service(legacy.owner_uid, service, &legacy.path)
-            .and_then(|()| wait_for_user_service_running(legacy.owner_uid, service))
+            .and_then(|()| wait_for_service_running(&format!("gui/{}", legacy.owner_uid), service))
     {
         failures.push(format!(
             "failed to restart the legacy web service: {error:#}"
@@ -1044,6 +889,11 @@ fn render_launch_daemon(definition: &ServiceDefinition) -> String {
         "true"
     };
     let keep_alive = run_at_load;
+    let process_type = if definition.service == InstallService::Updater {
+        ""
+    } else {
+        PROCESS_TYPE_ENTRY
+    };
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -1078,7 +928,7 @@ fn render_launch_daemon(definition: &ServiceDefinition) -> String {
     <string>{}</string>
     <key>StandardErrorPath</key>
     <string>{}</string>
-</dict>
+{process_type}</dict>
 </plist>
 "#,
         definition.service.label(),
@@ -1091,65 +941,164 @@ fn render_launch_daemon(definition: &ServiceDefinition) -> String {
     )
 }
 
-fn validate_legacy_daemon_definition(root: &Path, owner: &ServiceOwner) -> anyhow::Result<()> {
-    let path = InstallService::Daemon.definition();
-    let metadata = fs::symlink_metadata(&path)
-        .with_context(|| format!("failed to inspect {}", path.display()))?;
+/// `None` when the definition already sets a process type or does not end the
+/// way Oore writes it.
+fn with_process_type(contents: &str) -> Option<String> {
+    if contents.contains("<key>ProcessType</key>") {
+        return None;
+    }
+    let body = contents.strip_suffix(PLIST_END)?;
+    Some(format!("{body}{PROCESS_TYPE_ENTRY}{PLIST_END}"))
+}
+
+/// Adds the process type to the definitions an earlier release wrote. It
+/// restarts nothing: launchd reads a definition when it loads the job. The
+/// daemon comes first, so a failure never leaves only the runner unlimited.
+/// A definition that is not exactly Oore's is left for `oore setup`.
+pub(crate) fn lift_launchd_limits(root: &Path) -> anyhow::Result<()> {
+    require_macos()?;
+    let root = validate_install_root(root)?;
+    // A rollback puts back this release, so it must be the one that knows the key.
+    if !paths_refer_to_same_file(&std::env::current_exe()?, &root.join("bin/oore")) {
+        return Ok(());
+    }
+    for service in [
+        InstallService::Daemon,
+        InstallService::Web,
+        InstallService::Runner,
+    ] {
+        if sys_util::symlink_metadata_opt(&service.definition())?.is_none()
+            || validate_owned_definition(&root, service).is_err()
+        {
+            continue;
+        }
+        let contents = String::from_utf8(read_system_definition_bytes(&service.definition())?)
+            .context("service definition is not UTF-8")?;
+        if let Some(updated) = with_process_type(&contents) {
+            publish_definition(service, updated.as_bytes())?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether launchd still runs the job with the limits its definition no longer
+/// asks for.
+pub(crate) fn keeps_launchd_limits(definition: &str, launchctl_print: &str) -> bool {
+    definition.contains(PROCESS_TYPE_ENTRY)
+        && launchctl_print
+            .lines()
+            .any(|line| line.trim().starts_with("spawn type = daemon"))
+}
+
+struct LegacyPlistPolicy<'a> {
+    label: &'a str,
+    context: &'a str,
+    required_keys: &'a [&'a str],
+    allowed_keys: &'a [&'a str],
+    expected_uid: u32,
+    expected_gid: Option<u32>,
+    allowed_modes: &'a [u32],
+    expected_user: Option<&'a str>,
+    expected_working_dir: Option<&'a Path>,
+    require_run_at_load_and_keep_alive: bool,
+    require_session_create: bool,
+    expected_log: PathBuf,
+}
+
+fn validate_legacy_plist_base(
+    path: &Path,
+    metadata: Option<&fs::Metadata>,
+    policy: &LegacyPlistPolicy<'_>,
+) -> anyhow::Result<(Value, Vec<String>)> {
+    let owned_meta;
+    let metadata = match metadata {
+        Some(meta) => meta,
+        None => {
+            owned_meta = fs::symlink_metadata(path)
+                .with_context(|| format!("failed to inspect {}", path.display()))?;
+            &owned_meta
+        }
+    };
+    let mode = metadata.permissions().mode() & 0o777;
     anyhow::ensure!(
         metadata.file_type().is_file()
             && !metadata.file_type().is_symlink()
-            && metadata.uid() == 0
-            && metadata.gid() == 0
-            && metadata.permissions().mode() & 0o777 == 0o600,
-        "legacy daemon definition has unexpected ownership, type, or permissions"
+            && metadata.uid() == policy.expected_uid
+            && policy.expected_gid.is_none_or(|gid| metadata.gid() == gid)
+            && policy.allowed_modes.contains(&mode),
+        "{} has unexpected ownership, type, or permissions",
+        policy.context
     );
 
-    let document = read_plist_document(&path)?;
+    let document = read_plist_document(path)?;
     validate_dictionary_keys(
         &document,
-        &[
-            "Label",
-            "UserName",
-            "ProgramArguments",
-            "WorkingDirectory",
-            "EnvironmentVariables",
-            "RunAtLoad",
-            "KeepAlive",
-            "StandardOutPath",
-            "StandardErrorPath",
-        ],
-        &[
-            "Label",
-            "UserName",
-            "ProgramArguments",
-            "WorkingDirectory",
-            "EnvironmentVariables",
-            "RunAtLoad",
-            "KeepAlive",
-            "StandardOutPath",
-            "StandardErrorPath",
-        ],
-        "legacy daemon definition",
+        policy.required_keys,
+        policy.allowed_keys,
+        policy.context,
     )?;
+    let policy_ok = document.get("Label").and_then(Value::as_str) == Some(policy.label)
+        && policy
+            .expected_user
+            .is_none_or(|u| document.get("UserName").and_then(Value::as_str) == Some(u))
+        && policy.expected_working_dir.is_none_or(|wd| {
+            document.get("WorkingDirectory").and_then(Value::as_str)
+                == Some(wd.to_string_lossy().as_ref())
+        })
+        && (!policy.require_run_at_load_and_keep_alive
+            || (document.get("RunAtLoad").and_then(Value::as_bool) == Some(true)
+                && document.get("KeepAlive").and_then(Value::as_bool) == Some(true)))
+        && (!policy.require_session_create
+            || document.get("SessionCreate").and_then(Value::as_bool) == Some(true));
     anyhow::ensure!(
-        document.get("Label").and_then(Value::as_str) == Some(InstallService::Daemon.label())
-            && document.get("UserName").and_then(Value::as_str) == Some(owner.name.as_str())
-            && document.get("WorkingDirectory").and_then(Value::as_str)
-                == Some(root.to_string_lossy().as_ref())
-            && document.get("RunAtLoad").and_then(Value::as_bool) == Some(true)
-            && document.get("KeepAlive").and_then(Value::as_bool) == Some(true),
-        "legacy daemon definition does not match the v0.1.41 launch policy"
+        policy_ok,
+        "{} does not match the v0.1.41 launch policy",
+        policy.context
     );
-    let expected_log = service_log_path(root, InstallService::Daemon);
     anyhow::ensure!(
         ["StandardOutPath", "StandardErrorPath"]
             .into_iter()
             .all(|key| document.get(key).and_then(Value::as_str)
-                == Some(expected_log.to_string_lossy().as_ref())),
-        "legacy daemon definition writes to an unexpected log path"
+                == Some(policy.expected_log.to_string_lossy().as_ref())),
+        "{} writes to an unexpected log path",
+        policy.context
     );
 
-    let arguments = plist_arguments(&document)?;
+    let arguments = plist_arguments(&document, "service definition")?;
+    Ok((document, arguments))
+}
+
+fn validate_legacy_daemon_definition(root: &Path, owner: &ServiceOwner) -> anyhow::Result<()> {
+    const KEYS: &[&str] = &[
+        "Label",
+        "UserName",
+        "ProgramArguments",
+        "WorkingDirectory",
+        "EnvironmentVariables",
+        "RunAtLoad",
+        "KeepAlive",
+        "StandardOutPath",
+        "StandardErrorPath",
+    ];
+    let (document, arguments) = validate_legacy_plist_base(
+        &InstallService::Daemon.definition(),
+        None,
+        &LegacyPlistPolicy {
+            label: InstallService::Daemon.label(),
+            context: "legacy daemon definition",
+            required_keys: KEYS,
+            allowed_keys: KEYS,
+            expected_uid: 0,
+            expected_gid: Some(0),
+            allowed_modes: &[0o600],
+            expected_user: Some(owner.name.as_str()),
+            expected_working_dir: Some(root),
+            require_run_at_load_and_keep_alive: true,
+            require_session_create: false,
+            expected_log: service_log_path(root, InstallService::Daemon),
+        },
+    )?;
+
     anyhow::ensure!(
         arguments.len() == 4
             && paths_refer_to_same_file(Path::new(&arguments[0]), &root.join("bin/oored"))
@@ -1190,61 +1139,35 @@ fn validate_legacy_daemon_definition(root: &Path, owner: &ServiceOwner) -> anyho
 }
 
 fn validate_legacy_runner_definition(root: &Path, owner: &ServiceOwner) -> anyhow::Result<()> {
-    let path = InstallService::Runner.definition();
-    let metadata = fs::symlink_metadata(&path)
-        .with_context(|| format!("failed to inspect {}", path.display()))?;
-    anyhow::ensure!(
-        metadata.file_type().is_file()
-            && !metadata.file_type().is_symlink()
-            && metadata.uid() == 0
-            && metadata.gid() == 0
-            && metadata.permissions().mode() & 0o777 == 0o644,
-        "legacy runner definition has unexpected ownership, type, or permissions"
-    );
-
-    let document = read_plist_document(&path)?;
-    validate_dictionary_keys(
-        &document,
-        &[
-            "Label",
-            "ProgramArguments",
-            "EnvironmentVariables",
-            "WorkingDirectory",
-            "RunAtLoad",
-            "KeepAlive",
-            "StandardOutPath",
-            "StandardErrorPath",
-        ],
-        &[
-            "Label",
-            "ProgramArguments",
-            "EnvironmentVariables",
-            "WorkingDirectory",
-            "RunAtLoad",
-            "KeepAlive",
-            "StandardOutPath",
-            "StandardErrorPath",
-        ],
-        "legacy runner definition",
+    const KEYS: &[&str] = &[
+        "Label",
+        "ProgramArguments",
+        "EnvironmentVariables",
+        "WorkingDirectory",
+        "RunAtLoad",
+        "KeepAlive",
+        "StandardOutPath",
+        "StandardErrorPath",
+    ];
+    let (document, arguments) = validate_legacy_plist_base(
+        &InstallService::Runner.definition(),
+        None,
+        &LegacyPlistPolicy {
+            label: InstallService::Runner.label(),
+            context: "legacy runner definition",
+            required_keys: KEYS,
+            allowed_keys: KEYS,
+            expected_uid: 0,
+            expected_gid: Some(0),
+            allowed_modes: &[0o644],
+            expected_user: None,
+            expected_working_dir: Some(root),
+            require_run_at_load_and_keep_alive: true,
+            require_session_create: false,
+            expected_log: service_log_path(root, InstallService::Runner),
+        },
     )?;
-    anyhow::ensure!(
-        document.get("Label").and_then(Value::as_str) == Some(InstallService::Runner.label())
-            && document.get("WorkingDirectory").and_then(Value::as_str)
-                == Some(root.to_string_lossy().as_ref())
-            && document.get("RunAtLoad").and_then(Value::as_bool) == Some(true)
-            && document.get("KeepAlive").and_then(Value::as_bool) == Some(true),
-        "legacy runner definition does not match the v0.1.41 launch policy"
-    );
-    let expected_log = service_log_path(root, InstallService::Runner);
-    anyhow::ensure!(
-        ["StandardOutPath", "StandardErrorPath"]
-            .into_iter()
-            .all(|key| document.get(key).and_then(Value::as_str)
-                == Some(expected_log.to_string_lossy().as_ref())),
-        "legacy runner definition writes to an unexpected log path"
-    );
 
-    let arguments = plist_arguments(&document)?;
     anyhow::ensure!(
         arguments.len() == 13
             && arguments[0] == "/bin/launchctl"
@@ -1291,66 +1214,36 @@ fn validate_legacy_runner_definition(root: &Path, owner: &ServiceOwner) -> anyho
     Ok(())
 }
 
-fn legacy_updater_definition() -> PathBuf {
-    Path::new("/Library/LaunchDaemons").join(format!("{LEGACY_UPDATER_LABEL}.plist"))
-}
-
 fn validate_legacy_updater_definition(root: &Path, owner: &ServiceOwner) -> anyhow::Result<()> {
-    let path = legacy_updater_definition();
-    let metadata = fs::symlink_metadata(&path)
-        .with_context(|| format!("failed to inspect {}", path.display()))?;
-    anyhow::ensure!(
-        metadata.file_type().is_file()
-            && !metadata.file_type().is_symlink()
-            && metadata.uid() == 0
-            && metadata.gid() == 0
-            && metadata.permissions().mode() & 0o777 == 0o600,
-        "legacy updater definition has unexpected ownership, type, or permissions"
-    );
-
-    let document = read_plist_document(&path)?;
-    validate_dictionary_keys(
-        &document,
-        &[
-            "Label",
-            "UserName",
-            "SessionCreate",
-            "ProgramArguments",
-            "EnvironmentVariables",
-            "WorkingDirectory",
-            "StandardOutPath",
-            "StandardErrorPath",
-        ],
-        &[
-            "Label",
-            "UserName",
-            "SessionCreate",
-            "ProgramArguments",
-            "EnvironmentVariables",
-            "WorkingDirectory",
-            "StandardOutPath",
-            "StandardErrorPath",
-        ],
-        "legacy updater definition",
+    const KEYS: &[&str] = &[
+        "Label",
+        "UserName",
+        "SessionCreate",
+        "ProgramArguments",
+        "EnvironmentVariables",
+        "WorkingDirectory",
+        "StandardOutPath",
+        "StandardErrorPath",
+    ];
+    let (document, arguments) = validate_legacy_plist_base(
+        &InstallService::Updater.definition(),
+        None,
+        &LegacyPlistPolicy {
+            label: UPDATE_SERVICE_LABEL,
+            context: "legacy updater definition",
+            required_keys: KEYS,
+            allowed_keys: KEYS,
+            expected_uid: 0,
+            expected_gid: Some(0),
+            allowed_modes: &[0o600],
+            expected_user: Some(owner.name.as_str()),
+            expected_working_dir: Some(root),
+            require_run_at_load_and_keep_alive: false,
+            require_session_create: true,
+            expected_log: root.join("logs/runtime-update.log"),
+        },
     )?;
-    anyhow::ensure!(
-        document.get("Label").and_then(Value::as_str) == Some(LEGACY_UPDATER_LABEL)
-            && document.get("UserName").and_then(Value::as_str) == Some(owner.name.as_str())
-            && document.get("SessionCreate").and_then(Value::as_bool) == Some(true)
-            && document.get("WorkingDirectory").and_then(Value::as_str)
-                == Some(root.to_string_lossy().as_ref()),
-        "legacy updater definition does not match the v0.1.41 launch policy"
-    );
-    let expected_log = root.join("logs/runtime-update.log");
-    anyhow::ensure!(
-        ["StandardOutPath", "StandardErrorPath"]
-            .into_iter()
-            .all(|key| document.get(key).and_then(Value::as_str)
-                == Some(expected_log.to_string_lossy().as_ref())),
-        "legacy updater definition writes to an unexpected log path"
-    );
 
-    let arguments = plist_arguments(&document)?;
     anyhow::ensure!(
         arguments.len() == 4
             && paths_refer_to_same_file(Path::new(&arguments[0]), &root.join("bin/oore"))
@@ -1384,13 +1277,7 @@ fn reject_legacy_user_daemon(owner: &ServiceOwner) -> anyhow::Result<()> {
         .home
         .join("Library/LaunchAgents")
         .join(format!("{}.plist", InstallService::Daemon.label()));
-    let definition_exists = match fs::symlink_metadata(&path) {
-        Ok(_) => true,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-        Err(error) => {
-            return Err(error).with_context(|| format!("failed to inspect {}", path.display()));
-        }
-    };
+    let definition_exists = sys_util::symlink_metadata_opt(&path)?.is_some();
     let loaded = matches!(
         user_launchd_job_state(owner.uid, InstallService::Daemon)?,
         LaunchdJobState::Loaded { .. }
@@ -1430,13 +1317,7 @@ fn capture_legacy_web_snapshot(
     let parent = path
         .parent()
         .context("legacy web definition has no parent directory")?;
-    let parent_metadata = match fs::symlink_metadata(parent) {
-        Ok(metadata) => Some(metadata),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => {
-            return Err(error).with_context(|| format!("failed to inspect {}", parent.display()));
-        }
-    };
+    let parent_metadata = sys_util::symlink_metadata_opt(parent)?;
     let job = user_launchd_job_state(owner.uid, InstallService::Web)?;
     let metadata = match fs::symlink_metadata(&path) {
         Ok(metadata) => metadata,
@@ -1492,52 +1373,40 @@ fn validate_legacy_web_definition(
     path: &Path,
     metadata: &fs::Metadata,
 ) -> anyhow::Result<()> {
-    let mode = metadata.permissions().mode() & 0o777;
-    anyhow::ensure!(
-        metadata.file_type().is_file()
-            && !metadata.file_type().is_symlink()
-            && metadata.uid() == owner.uid
-            && matches!(mode, 0o600 | 0o644),
-        "legacy web definition has unexpected ownership, type, or permissions"
-    );
-    let document = read_plist_document(path)?;
-    validate_dictionary_keys(
-        &document,
-        &[
-            "Label",
-            "ProgramArguments",
-            "RunAtLoad",
-            "KeepAlive",
-            "StandardOutPath",
-            "StandardErrorPath",
-        ],
-        &[
-            "Label",
-            "ProgramArguments",
-            "EnvironmentVariables",
-            "RunAtLoad",
-            "KeepAlive",
-            "StandardOutPath",
-            "StandardErrorPath",
-        ],
-        "legacy web definition",
+    let (document, arguments) = validate_legacy_plist_base(
+        path,
+        Some(metadata),
+        &LegacyPlistPolicy {
+            label: InstallService::Web.label(),
+            context: "legacy web definition",
+            required_keys: &[
+                "Label",
+                "ProgramArguments",
+                "RunAtLoad",
+                "KeepAlive",
+                "StandardOutPath",
+                "StandardErrorPath",
+            ],
+            allowed_keys: &[
+                "Label",
+                "ProgramArguments",
+                "EnvironmentVariables",
+                "RunAtLoad",
+                "KeepAlive",
+                "StandardOutPath",
+                "StandardErrorPath",
+            ],
+            expected_uid: owner.uid,
+            expected_gid: None,
+            allowed_modes: &[0o600, 0o644],
+            expected_user: None,
+            expected_working_dir: None,
+            require_run_at_load_and_keep_alive: true,
+            require_session_create: false,
+            expected_log: service_log_path(root, InstallService::Web),
+        },
     )?;
-    anyhow::ensure!(
-        document.get("Label").and_then(Value::as_str) == Some(InstallService::Web.label())
-            && document.get("RunAtLoad").and_then(Value::as_bool) == Some(true)
-            && document.get("KeepAlive").and_then(Value::as_bool) == Some(true),
-        "legacy web definition does not match the v0.1.41 launch policy"
-    );
-    let expected_log = service_log_path(root, InstallService::Web);
-    anyhow::ensure!(
-        ["StandardOutPath", "StandardErrorPath"]
-            .into_iter()
-            .all(|key| document.get(key).and_then(Value::as_str)
-                == Some(expected_log.to_string_lossy().as_ref())),
-        "legacy web definition writes to an unexpected log path"
-    );
 
-    let arguments = plist_arguments(&document)?;
     anyhow::ensure!(
         arguments.len() >= 7
             && paths_refer_to_same_file(Path::new(&arguments[0]), &root.join("bin/oore-web"))
@@ -1621,7 +1490,7 @@ fn validate_owned_definition(root: &Path, service: InstallService) -> anyhow::Re
     let metadata = fs::symlink_metadata(&path)
         .with_context(|| format!("failed to inspect {}", path.display()))?;
     anyhow::ensure!(
-        metadata.file_type().is_file() && !metadata.file_type().is_symlink(),
+        metadata.file_type().is_file(),
         "service definition is not a regular file: {}",
         path.display()
     );
@@ -1671,21 +1540,28 @@ fn validate_owned_document(
             "StandardErrorPath",
         ],
     };
-    validate_dictionary_keys(document, keys, keys, "service definition")?;
+    // Definitions written by earlier releases have no ProcessType.
+    let allowed = if service == InstallService::Updater {
+        keys.to_vec()
+    } else {
+        [keys, &["ProcessType"]].concat()
+    };
+    validate_dictionary_keys(document, keys, &allowed, "service definition")?;
+    anyhow::ensure!(
+        document
+            .get("ProcessType")
+            .is_none_or(|value| value.as_str() == Some("Interactive")),
+        "service definition has an unexpected process type"
+    );
     anyhow::ensure!(
         document.get("Label").and_then(Value::as_str) == Some(service.label()),
         "service definition has an unexpected label"
     );
-    match service {
-        InstallService::Runner => anyhow::ensure!(
-            document.get("UserName").is_none(),
-            "runner service must enter the managed account session through its wrapper"
-        ),
-        InstallService::Daemon | InstallService::Updater | InstallService::Web => anyhow::ensure!(
-            document.get("UserName").and_then(Value::as_str) == Some(owner.name.as_str()),
-            "service definition runs as an unexpected account"
-        ),
-    }
+    anyhow::ensure!(
+        service == InstallService::Runner
+            || document.get("UserName").and_then(Value::as_str) == Some(owner.name.as_str()),
+        "service definition runs as an unexpected account"
+    );
     anyhow::ensure!(
         document.get("WorkingDirectory").and_then(Value::as_str)
             == Some(root.to_string_lossy().as_ref()),
@@ -1767,18 +1643,7 @@ fn validate_definition_arguments(
     owner: &ServiceOwner,
     document: &Value,
 ) -> anyhow::Result<()> {
-    let arguments = document
-        .get("ProgramArguments")
-        .and_then(Value::as_array)
-        .context("service definition has no ProgramArguments")?
-        .iter()
-        .map(|value| {
-            value
-                .as_str()
-                .map(str::to_string)
-                .context("service ProgramArguments must contain only strings")
-        })
-        .collect::<anyhow::Result<Vec<_>>>()?;
+    let arguments = plist_arguments(document, "service definition")?;
     match service {
         InstallService::Daemon => {
             let expected = expected_executable(root, service);
@@ -1974,7 +1839,6 @@ fn verify_private_user_file(path: &Path, uid: u32) -> anyhow::Result<()> {
         .with_context(|| format!("failed to inspect {}", path.display()))?;
     anyhow::ensure!(
         metadata.file_type().is_file()
-            && !metadata.file_type().is_symlink()
             && metadata.uid() == uid
             && metadata.permissions().mode() & 0o777 == 0o600,
         "protected file has unsafe ownership or permissions: {}",
@@ -2003,7 +1867,7 @@ async fn verify_daemon_endpoint(
     root: &Path,
     document: &Value,
 ) -> anyhow::Result<()> {
-    let arguments = plist_arguments(document)?;
+    let arguments = plist_arguments(document, "service definition")?;
     let listen =
         option_value(&arguments, "--listen").context("daemon service has no listen address")?;
     let base = local_daemon_service_url(listen)?;
@@ -2032,10 +1896,10 @@ async fn verify_web_endpoint(
     root: &Path,
     document: &Value,
 ) -> anyhow::Result<()> {
-    let arguments = plist_arguments(document)?;
+    let arguments = plist_arguments(document, "service definition")?;
     let listen =
         option_value(&arguments, "--listen").context("web service has no listen address")?;
-    let base = local_service_url(listen)?;
+    let base = Url::parse(&url_from_socket_address(parse_listen_address(listen)?))?;
     let health = get_json(client, base.join("__oore_web_healthz")?).await?;
     anyhow::ensure!(
         health.get("ok").and_then(Value::as_bool) == Some(true),
@@ -2054,7 +1918,7 @@ async fn verify_web_endpoint(
 
 fn verify_runner_endpoint(root: &Path, document: &Value, pid: Option<u32>) -> anyhow::Result<()> {
     let service_pid = pid.context("managed runner has no process id")?;
-    let arguments = plist_arguments(document)?;
+    let arguments = plist_arguments(document, "service definition")?;
     let config_path =
         option_value(&arguments, "--config").context("runner service has no config path")?;
     let config: oore_runner::RunnerConfig = serde_json::from_slice(
@@ -2092,28 +1956,6 @@ fn verify_runner_endpoint(root: &Path, document: &Value, pid: Option<u32>) -> an
     .map(|_| ())
 }
 
-fn plist_arguments(document: &Value) -> anyhow::Result<Vec<String>> {
-    document
-        .get("ProgramArguments")
-        .and_then(Value::as_array)
-        .context("service definition has no ProgramArguments")?
-        .iter()
-        .map(|value| {
-            value
-                .as_str()
-                .map(str::to_string)
-                .context("service argument is not a string")
-        })
-        .collect()
-}
-
-fn option_value<'a>(arguments: &'a [String], option: &str) -> Option<&'a str> {
-    arguments
-        .windows(2)
-        .find(|pair| pair[0] == option)
-        .map(|pair| pair[1].as_str())
-}
-
 async fn get_json(client: &reqwest::Client, url: Url) -> anyhow::Result<Value> {
     let response = client
         .get(url.clone())
@@ -2148,71 +1990,29 @@ fn publish_definition_with_mode(
     contents: &[u8],
     mode: u32,
 ) -> anyhow::Result<()> {
-    publish_system_definition(service.label(), &service.definition(), contents, mode)
-}
-
-fn publish_system_definition(
-    label: &str,
-    target: &Path,
-    contents: &[u8],
-    mode: u32,
-) -> anyhow::Result<()> {
     let mode_argument = match mode {
         0o600 => "0600",
         0o644 => "0644",
         _ => anyhow::bail!("refusing to publish an unsupported service definition mode {mode:o}"),
     };
-    let mut source =
-        tempfile::NamedTempFile::new().context("failed to stage service definition")?;
-    source
-        .as_file()
-        .set_permissions(fs::Permissions::from_mode(0o600))?;
-    source.write_all(contents)?;
-    source.as_file_mut().sync_all()?;
-    let protected_stage = Path::new("/Library/LaunchDaemons").join(format!(
+    let target = &service.definition();
+    let stage = Path::new("/Library/LaunchDaemons").join(format!(
         ".{}.{}.plist",
-        label,
+        service.label(),
         uuid::Uuid::new_v4()
     ));
-    let publish = (|| -> anyhow::Result<()> {
-        privileged_checked(
-            "/usr/bin/install",
-            &[
-                OsStr::new("-o"),
-                OsStr::new("root"),
-                OsStr::new("-g"),
-                OsStr::new("wheel"),
-                OsStr::new("-m"),
-                OsStr::new(mode_argument),
-                source.path().as_os_str(),
-                protected_stage.as_os_str(),
-            ],
-            "staging the launchd service definition",
-        )?;
-        privileged_checked(
-            "/usr/bin/plutil",
-            &[OsStr::new("-lint"), protected_stage.as_os_str()],
-            "validating the launchd service definition",
-        )?;
-        privileged_checked(
-            "/bin/mv",
-            &[
-                OsStr::new("-f"),
-                protected_stage.as_os_str(),
-                target.as_os_str(),
-            ],
-            "publishing the launchd service definition",
-        )
-    })();
-    if publish.is_err() {
-        let _ = privileged_output("/bin/rm", &[OsStr::new("-f"), protected_stage.as_os_str()]);
-    }
-    publish?;
+    sys_util::publish_root_file(
+        contents,
+        &stage,
+        target,
+        mode_argument,
+        &["/usr/bin/plutil", "-lint"],
+        "the launchd service definition",
+    )?;
     let metadata = fs::symlink_metadata(target)
         .with_context(|| format!("failed to inspect {}", target.display()))?;
     anyhow::ensure!(
         metadata.file_type().is_file()
-            && !metadata.file_type().is_symlink()
             && metadata.uid() == 0
             && metadata.gid() == 0
             && metadata.permissions().mode() & 0o777 == mode,
@@ -2229,7 +2029,7 @@ fn read_system_definition_bytes(path: &Path) -> anyhow::Result<Vec<u8>> {
     match fs::read(path) {
         Ok(contents) => Ok(contents),
         Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-            let output = privileged_output("/bin/cat", &[path.as_os_str()])?;
+            let output = sudo_output("/bin/cat", &[path.as_os_str()])?;
             ensure_command_success(&output, "reading the protected service definition")?;
             Ok(output.stdout)
         }
@@ -2238,14 +2038,9 @@ fn read_system_definition_bytes(path: &Path) -> anyhow::Result<Vec<u8>> {
 }
 
 fn remove_definition(service: InstallService) -> anyhow::Result<()> {
-    let target = service.definition();
-    remove_system_definition(&target)
-}
-
-fn remove_system_definition(target: &Path) -> anyhow::Result<()> {
-    privileged_checked(
+    sudo_checked(
         "/bin/rm",
-        &[OsStr::new("-f"), target.as_os_str()],
+        &[OsStr::new("-f"), service.definition().as_os_str()],
         "removing the launchd service definition",
     )
 }
@@ -2253,7 +2048,7 @@ fn remove_system_definition(target: &Path) -> anyhow::Result<()> {
 fn start_service(service: InstallService) -> anyhow::Result<()> {
     let target = service.definition();
     load_system_definition(service.label(), &target)?;
-    privileged_checked(
+    sudo_checked(
         "/bin/launchctl",
         &[
             OsStr::new("kickstart"),
@@ -2265,7 +2060,7 @@ fn start_service(service: InstallService) -> anyhow::Result<()> {
 }
 
 fn load_system_definition(label: &str, target: &Path) -> anyhow::Result<()> {
-    let first = privileged_output(
+    let first = sudo_output(
         "/bin/launchctl",
         &[
             OsStr::new("bootstrap"),
@@ -2275,7 +2070,7 @@ fn load_system_definition(label: &str, target: &Path) -> anyhow::Result<()> {
     )?;
     if !first.status.success() {
         std::thread::sleep(Duration::from_millis(250));
-        privileged_checked(
+        sudo_checked(
             "/bin/launchctl",
             &[
                 OsStr::new("bootstrap"),
@@ -2295,14 +2090,14 @@ fn load_system_definition(label: &str, target: &Path) -> anyhow::Result<()> {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    anyhow::bail!("{label} did not reload after rollback")
+    anyhow::bail!(
+        "launchd did not list {label} within {} seconds of loading it",
+        COMMAND_TIMEOUT.as_secs()
+    )
 }
 
 fn stop_service(service: InstallService) -> anyhow::Result<()> {
-    stop_system_job(service.label())
-}
-
-fn stop_system_job(label: &str) -> anyhow::Result<()> {
+    let label = service.label();
     if matches!(
         launchd_job_state_for_label("system", label)?,
         LaunchdJobState::Absent
@@ -2310,40 +2105,35 @@ fn stop_system_job(label: &str) -> anyhow::Result<()> {
         return Ok(());
     }
     let name = format!("system/{label}");
-    let output = privileged_output(
+    let output = sudo_output(
         "/bin/launchctl",
         &[OsStr::new("bootout"), OsStr::new(&name)],
     )?;
-    let deadline = Instant::now() + COMMAND_TIMEOUT;
-    while Instant::now() < deadline {
-        if matches!(
+    if wait_until(COMMAND_TIMEOUT, LAUNCHD_POLL_INTERVAL, || {
+        Ok(matches!(
             launchd_job_state_for_label("system", label)?,
             LaunchdJobState::Absent
-        ) {
-            return Ok(());
-        }
-        std::thread::sleep(Duration::from_millis(100));
+        ))
+    })? {
+        return Ok(());
     }
     let detail = command_detail(&output);
     anyhow::bail!("failed to stop {name}: {detail}")
 }
 
-fn wait_for_service_running(service: InstallService) -> anyhow::Result<()> {
-    let deadline = Instant::now() + COMMAND_TIMEOUT;
-    while Instant::now() < deadline {
-        if matches!(
-            launchd_job_state(service)?,
+fn wait_for_service_running(domain: &str, service: InstallService) -> anyhow::Result<()> {
+    let running = wait_until(COMMAND_TIMEOUT, LAUNCHD_POLL_INTERVAL, || {
+        Ok(matches!(
+            launchd_job_state_for_label(domain, service.label())?,
             LaunchdJobState::Loaded {
                 running: true,
                 pid: Some(_),
                 ..
             }
-        ) {
-            return Ok(());
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    anyhow::bail!("{} did not resume after rollback", service.label())
+        ))
+    })?;
+    anyhow::ensure!(running, "{} did not resume after rollback", service.label());
+    Ok(())
 }
 
 fn remove_legacy_web_definition(snapshot: &LegacyWebSnapshot) -> anyhow::Result<()> {
@@ -2404,7 +2194,11 @@ fn restore_user_definition(snapshot: &LegacyWebSnapshot) -> anyhow::Result<()> {
         file.sync_all()?;
         let mut lint = Command::new("/usr/bin/plutil");
         lint.args(["-lint"]).arg(&stage);
-        let output = command_output(lint, "validating the restored legacy web definition")?;
+        let output = command_output_timeout(
+            lint,
+            "validating the restored legacy web definition",
+            COMMAND_TIMEOUT,
+        )?;
         ensure_command_success(&output, "validating the restored legacy web definition")?;
         fs::rename(&stage, &snapshot.path).with_context(|| {
             format!(
@@ -2439,17 +2233,26 @@ fn start_user_service(uid: u32, service: InstallService, plist: &Path) -> anyhow
     let domain = format!("gui/{uid}");
     let mut bootstrap = Command::new("/bin/launchctl");
     bootstrap.arg("bootstrap").arg(&domain).arg(plist);
-    let first = command_output(bootstrap, "restoring the legacy user service")?;
+    let first = command_output_timeout(
+        bootstrap,
+        "restoring the legacy user service",
+        COMMAND_TIMEOUT,
+    )?;
     if !first.status.success() {
         let mut load = Command::new("/bin/launchctl");
         load.args(["load", "-w"]).arg(plist);
-        let output = command_output(load, "restoring the legacy user service")?;
+        let output =
+            command_output_timeout(load, "restoring the legacy user service", COMMAND_TIMEOUT)?;
         ensure_command_success(&output, "restoring the legacy user service")?;
     }
     let name = format!("{domain}/{}", service.label());
     let mut kickstart = Command::new("/bin/launchctl");
     kickstart.args(["kickstart", "-k", &name]);
-    let output = command_output(kickstart, "restarting the legacy user service")?;
+    let output = command_output_timeout(
+        kickstart,
+        "restarting the legacy user service",
+        COMMAND_TIMEOUT,
+    )?;
     ensure_command_success(&output, "restarting the legacy user service")
 }
 
@@ -2463,58 +2266,33 @@ fn stop_user_service(uid: u32, service: InstallService) -> anyhow::Result<()> {
     let name = format!("gui/{uid}/{}", service.label());
     let mut bootout = Command::new("/bin/launchctl");
     bootout.args(["bootout", &name]);
-    let output = command_output(bootout, "stopping the legacy user service")?;
-    let deadline = Instant::now() + COMMAND_TIMEOUT;
-    while Instant::now() < deadline {
-        if matches!(
+    let output =
+        command_output_timeout(bootout, "stopping the legacy user service", COMMAND_TIMEOUT)?;
+    if wait_until(COMMAND_TIMEOUT, LAUNCHD_POLL_INTERVAL, || {
+        Ok(matches!(
             user_launchd_job_state(uid, service)?,
             LaunchdJobState::Absent
-        ) {
-            return Ok(());
-        }
-        std::thread::sleep(Duration::from_millis(100));
+        ))
+    })? {
+        return Ok(());
     }
     anyhow::bail!("failed to stop {name}: {}", command_detail(&output))
 }
 
-fn wait_for_user_service_running(uid: u32, service: InstallService) -> anyhow::Result<()> {
-    let deadline = Instant::now() + COMMAND_TIMEOUT;
-    while Instant::now() < deadline {
-        if matches!(
-            user_launchd_job_state(uid, service)?,
-            LaunchdJobState::Loaded {
-                running: true,
-                pid: Some(_),
-                ..
-            }
-        ) {
-            return Ok(());
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    anyhow::bail!("{} did not resume after rollback", service.label())
-}
-
 fn launchd_job_state(service: InstallService) -> anyhow::Result<LaunchdJobState> {
-    launchd_job_state_in_domain("system", service)
+    launchd_job_state_for_label("system", service.label())
 }
 
 fn user_launchd_job_state(uid: u32, service: InstallService) -> anyhow::Result<LaunchdJobState> {
-    launchd_job_state_in_domain(&format!("gui/{uid}"), service)
-}
-
-fn launchd_job_state_in_domain(
-    domain: &str,
-    service: InstallService,
-) -> anyhow::Result<LaunchdJobState> {
-    launchd_job_state_for_label(domain, service.label())
+    launchd_job_state_for_label(&format!("gui/{uid}"), service.label())
 }
 
 fn launchd_job_state_for_label(domain: &str, label: &str) -> anyhow::Result<LaunchdJobState> {
     let name = format!("{domain}/{label}");
     let mut command = Command::new("/bin/launchctl");
     command.args(["print", &name]);
-    let output = command_output(command, "inspecting the launchd service")?;
+    let output =
+        command_output_timeout(command, "inspecting the launchd service", COMMAND_TIMEOUT)?;
     if !output.status.success() {
         let detail = command_detail(&output).to_ascii_lowercase();
         if detail.contains("could not find service")
@@ -2553,14 +2331,15 @@ fn launchd_job_state_for_label(domain: &str, label: &str) -> anyhow::Result<Laun
 fn read_plist_document(path: &Path) -> anyhow::Result<Value> {
     let mut command = Command::new("/usr/bin/plutil");
     command.args(["-convert", "json", "-o", "-"]).arg(path);
-    let direct = command_output(command, "reading the launchd service definition")?;
-    let output = if direct.status.success() {
+    let direct = command_output_timeout(
+        command,
+        "reading the launchd service definition",
+        COMMAND_TIMEOUT,
+    )?;
+    let output = if direct.status.success() || fs::File::open(path).is_ok() {
         direct
-    } else if OpenOptions::new().read(true).open(path).is_ok() {
-        ensure_command_success(&direct, "reading the launchd service definition")?;
-        unreachable!("a failed plist read cannot pass success validation")
     } else {
-        privileged_output(
+        sudo_output(
             "/usr/bin/plutil",
             &[
                 OsStr::new("-convert"),
@@ -2576,7 +2355,7 @@ fn read_plist_document(path: &Path) -> anyhow::Result<Value> {
 }
 
 fn require_privileged_access() -> anyhow::Result<()> {
-    let output = privileged_output("/usr/bin/true", &[])?;
+    let output = sudo_output("/usr/bin/true", &[])?;
     anyhow::ensure!(
         output.status.success(),
         "administrator access is not active; run `sudo -v` in this terminal, then retry"
@@ -2584,71 +2363,11 @@ fn require_privileged_access() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn privileged_checked(tool: &str, args: &[&OsStr], action: &str) -> anyhow::Result<()> {
-    let output = privileged_output(tool, args)?;
-    ensure_command_success(&output, action)
-}
-
-fn privileged_output(tool: &str, args: &[&OsStr]) -> anyhow::Result<Output> {
-    let mut command = Command::new("/usr/bin/sudo");
-    command.arg("-n").arg(tool).args(args);
-    command_output(command, &format!("running privileged {tool}"))
-}
-
-fn command_output(mut command: Command, action: &str) -> anyhow::Result<Output> {
-    command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = command
-        .spawn()
-        .with_context(|| format!("failed while {action}"))?;
-    let deadline = Instant::now() + COMMAND_TIMEOUT;
-    loop {
-        if child
-            .try_wait()
-            .with_context(|| format!("failed while {action}"))?
-            .is_some()
-        {
-            return child
-                .wait_with_output()
-                .with_context(|| format!("failed while {action}"));
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            anyhow::bail!("timed out while {action}");
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-}
-
-fn ensure_command_success(output: &Output, action: &str) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        output.status.success(),
-        "{action} failed: {}",
-        command_detail(output)
-    );
-    Ok(())
-}
-
-fn command_detail(output: &Output) -> String {
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let detail = if stderr.trim().is_empty() {
-        stdout.trim()
-    } else {
-        stderr.trim()
-    };
-    if detail.is_empty() {
-        format!("exit status {}", output.status)
-    } else {
-        detail.to_string()
-    }
-}
-
 fn validate_install_root(root: &Path) -> anyhow::Result<PathBuf> {
     let metadata = fs::symlink_metadata(root)
         .with_context(|| format!("failed to inspect install root {}", root.display()))?;
     anyhow::ensure!(
-        metadata.file_type().is_dir() && !metadata.file_type().is_symlink(),
+        metadata.file_type().is_dir(),
         "install root is not a regular directory: {}",
         root.display()
     );
@@ -2661,7 +2380,7 @@ fn validate_install_root(root: &Path) -> anyhow::Result<PathBuf> {
         "install root is writable by another account"
     );
     anyhow::ensure!(
-        metadata.uid() == current_effective_uid(),
+        metadata.uid() == crate::current_effective_uid(),
         "run Oore as the account that owns {} without sudo",
         root.display()
     );
@@ -2673,7 +2392,7 @@ fn service_owner(root: &Path) -> anyhow::Result<ServiceOwner> {
     let uid = fs::symlink_metadata(root)?.uid();
     let mut command = Command::new("/usr/bin/id");
     command.args(["-nu", &uid.to_string()]);
-    let output = command_output(command, "resolving the service account")?;
+    let output = command_output_timeout(command, "resolving the service account", COMMAND_TIMEOUT)?;
     ensure_command_success(&output, "resolving the service account")?;
     let name = String::from_utf8(output.stdout)
         .context("service account name was not valid UTF-8")?
@@ -2688,9 +2407,7 @@ fn service_owner(root: &Path) -> anyhow::Result<ServiceOwner> {
     let home_metadata = fs::symlink_metadata(&home)
         .with_context(|| format!("failed to inspect service account home {}", home.display()))?;
     anyhow::ensure!(
-        home_metadata.file_type().is_dir()
-            && !home_metadata.file_type().is_symlink()
-            && home_metadata.uid() == uid,
+        home_metadata.file_type().is_dir() && home_metadata.uid() == uid,
         "service account home has an unexpected owner or type"
     );
     Ok(ServiceOwner { uid, name, home })
@@ -2702,7 +2419,6 @@ fn validate_installed_executable(root: &Path, uid: u32, name: &str) -> anyhow::R
         .with_context(|| format!("failed to inspect installed executable {}", path.display()))?;
     anyhow::ensure!(
         metadata.file_type().is_file()
-            && !metadata.file_type().is_symlink()
             && metadata.uid() == uid
             && metadata.permissions().mode() & 0o111 != 0
             && metadata.permissions().mode() & 0o022 == 0,
@@ -2751,7 +2467,7 @@ impl ServicePathSnapshot {
             match fs::symlink_metadata(&snapshot.path) {
                 Ok(metadata) => {
                     anyhow::ensure!(
-                        snapshot.existed
+                        snapshot.mode.is_some()
                             && metadata.uid() == uid
                             && metadata.permissions().mode() & 0o777 == snapshot.mode.unwrap_or(0)
                             && prepared_path_kind(&metadata) == Some(snapshot.kind),
@@ -2761,7 +2477,7 @@ impl ServicePathSnapshot {
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                     anyhow::ensure!(
-                        !snapshot.existed,
+                        snapshot.mode.is_none(),
                         "service path disappeared before activation: {}",
                         snapshot.path.display()
                     );
@@ -2780,7 +2496,7 @@ impl ServicePathSnapshot {
         let mut failures = Vec::new();
         let mut preserved = Vec::new();
 
-        for snapshot in self.paths.iter().filter(|snapshot| snapshot.existed) {
+        for snapshot in self.paths.iter().filter(|snapshot| snapshot.mode.is_some()) {
             let result = fs::symlink_metadata(&snapshot.path)
                 .with_context(|| format!("failed to inspect {}", snapshot.path.display()))
                 .and_then(|metadata| {
@@ -2809,7 +2525,7 @@ impl ServicePathSnapshot {
         for snapshot in self
             .paths
             .iter()
-            .filter(|snapshot| !snapshot.existed && snapshot.kind == PreparedPathKind::File)
+            .filter(|snapshot| snapshot.mode.is_none() && snapshot.kind == PreparedPathKind::File)
         {
             let result = match fs::symlink_metadata(&snapshot.path) {
                 Ok(metadata) => {
@@ -2836,7 +2552,9 @@ impl ServicePathSnapshot {
         let mut created_directories = self
             .paths
             .iter()
-            .filter(|snapshot| !snapshot.existed && snapshot.kind == PreparedPathKind::Directory)
+            .filter(|snapshot| {
+                snapshot.mode.is_none() && snapshot.kind == PreparedPathKind::Directory
+            })
             .collect::<Vec<_>>();
         created_directories
             .sort_by_key(|snapshot| std::cmp::Reverse(snapshot.path.components().count()));
@@ -2893,31 +2611,30 @@ fn capture_prepared_path(
     if snapshots.iter().any(|snapshot| snapshot.path == path) {
         return Ok(());
     }
-    let (existed, mode) = match fs::symlink_metadata(path) {
+    let mode = match fs::symlink_metadata(path) {
         Ok(metadata) => {
             anyhow::ensure!(
                 prepared_path_kind(&metadata) == Some(kind),
                 "service path has an unexpected type: {}",
                 path.display()
             );
-            (true, Some(metadata.permissions().mode() & 0o777))
+            Some(metadata.permissions().mode() & 0o777)
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (false, None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(error.into()),
     };
     snapshots.push(PreparedPathSnapshot {
         path: path.to_path_buf(),
         kind,
-        existed,
         mode,
     });
     Ok(())
 }
 
 fn prepared_path_kind(metadata: &fs::Metadata) -> Option<PreparedPathKind> {
-    if metadata.file_type().is_dir() && !metadata.file_type().is_symlink() {
+    if metadata.file_type().is_dir() {
         Some(PreparedPathKind::Directory)
-    } else if metadata.file_type().is_file() && !metadata.file_type().is_symlink() {
+    } else if metadata.file_type().is_file() {
         Some(PreparedPathKind::File)
     } else {
         None
@@ -2934,9 +2651,7 @@ fn validate_user_directory_preflight(
         match fs::symlink_metadata(current) {
             Ok(metadata) => {
                 anyhow::ensure!(
-                    metadata.file_type().is_dir()
-                        && !metadata.file_type().is_symlink()
-                        && metadata.uid() == uid,
+                    metadata.file_type().is_dir() && metadata.uid() == uid,
                     "directory has an unexpected owner or type: {}",
                     current.display()
                 );
@@ -2976,9 +2691,7 @@ fn validate_log_path_preflight(
     let path = service_log_path(root, service);
     match fs::symlink_metadata(&path) {
         Ok(metadata) => anyhow::ensure!(
-            metadata.file_type().is_file()
-                && !metadata.file_type().is_symlink()
-                && metadata.uid() == uid,
+            metadata.file_type().is_file() && metadata.uid() == uid,
             "service log has an unexpected owner or type: {}",
             path.display()
         ),
@@ -2997,9 +2710,7 @@ fn ensure_user_directory(path: &Path, uid: u32, secure_existing: bool) -> anyhow
     let metadata = fs::symlink_metadata(path)
         .with_context(|| format!("failed to inspect directory {}", path.display()))?;
     anyhow::ensure!(
-        metadata.file_type().is_dir()
-            && !metadata.file_type().is_symlink()
-            && metadata.uid() == uid,
+        metadata.file_type().is_dir() && metadata.uid() == uid,
         "directory has an unexpected owner or type: {}",
         path.display()
     );
@@ -3050,7 +2761,7 @@ fn service_log_path(root: &Path, service: InstallService) -> PathBuf {
 fn verify_daemon_candidate(executable: &Path) -> anyhow::Result<()> {
     let mut command = Command::new(executable);
     command.arg("package-version");
-    let output = command_output(command, "checking the installed daemon")?;
+    let output = command_output_timeout(command, "checking the installed daemon", COMMAND_TIMEOUT)?;
     ensure_command_success(&output, "checking the installed daemon")?;
     anyhow::ensure!(
         String::from_utf8_lossy(&output.stdout).trim() == env!("CARGO_PKG_VERSION"),
@@ -3073,7 +2784,11 @@ fn verify_web_candidate(
         .env("OORE_INSTALL_ROOT", root)
         .arg("validate-config")
         .args(&arguments[2..]);
-    let output = command_output(command, "validating the web service configuration")?;
+    let output = command_output_timeout(
+        command,
+        "validating the web service configuration",
+        COMMAND_TIMEOUT,
+    )?;
     ensure_command_success(&output, "validating the web service configuration")
 }
 
@@ -3081,20 +2796,6 @@ fn parse_listen_address(listen: &str) -> anyhow::Result<SocketAddr> {
     listen
         .parse::<SocketAddr>()
         .with_context(|| format!("invalid service listen address: {listen}"))
-}
-
-fn local_service_url(listen: &str) -> anyhow::Result<Url> {
-    let address = parse_listen_address(listen)?;
-    let health_ip = match address.ip() {
-        IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
-        IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
-        ip => ip,
-    };
-    Url::parse(&format!(
-        "http://{}/",
-        SocketAddr::new(health_ip, address.port())
-    ))
-    .context("failed to build local service health URL")
 }
 
 pub(super) fn local_daemon_service_url(listen: &str) -> anyhow::Result<Url> {
@@ -3148,19 +2849,6 @@ fn validate_web_transport(
         "non-loopback HTTP backend requires protected backend transport"
     );
     Ok(())
-}
-
-fn is_loopback_host(host: &str) -> bool {
-    host.eq_ignore_ascii_case("localhost")
-        || host
-            .trim_matches(['[', ']'])
-            .parse::<IpAddr>()
-            .is_ok_and(|address| address.is_loopback())
-}
-
-fn current_effective_uid() -> u32 {
-    // SAFETY: `geteuid` has no pointer arguments or failure state.
-    unsafe { libc::geteuid() }
 }
 
 fn require_macos() -> anyhow::Result<()> {
@@ -3251,5 +2939,197 @@ mod tests {
         assert!(plist.contains("<string>build.oore.oore-updater</string>"));
         assert!(plist.contains("<key>RunAtLoad</key>\n    <false/>"));
         assert!(plist.contains("<key>KeepAlive</key>\n    <false/>"));
+    }
+
+    /// Reads the plists Oore renders, which hold one element on each line.
+    fn plist_document(contents: &str) -> Value {
+        fn read<'a>(lines: &mut impl Iterator<Item = &'a str>, line: &str) -> Value {
+            let text = |tag: &str| {
+                line.strip_prefix(&format!("<{tag}>"))
+                    .and_then(|rest| rest.strip_suffix(&format!("</{tag}>")))
+            };
+            match line {
+                "<true/>" => true.into(),
+                "<false/>" => false.into(),
+                "<array>" => {
+                    let mut values = Vec::new();
+                    while let Some(line) = lines.next().filter(|line| *line != "</array>") {
+                        values.push(read(lines, line));
+                    }
+                    values.into()
+                }
+                "<dict>" => {
+                    let mut values = serde_json::Map::new();
+                    while let Some(line) = lines.next().filter(|line| *line != "</dict>") {
+                        let key = line
+                            .strip_prefix("<key>")
+                            .and_then(|rest| rest.strip_suffix("</key>"))
+                            .expect("a key");
+                        let line = lines.next().expect("a value");
+                        values.insert(key.to_string(), read(lines, line));
+                    }
+                    values.into()
+                }
+                _ => match text("integer") {
+                    Some(number) => number.parse::<u64>().expect("a number").into(),
+                    None => text("string").expect("a string").into(),
+                },
+            }
+        }
+        let mut lines = contents.lines().map(str::trim).skip(3);
+        let line = lines.next().expect("a dictionary");
+        read(&mut lines, line)
+    }
+
+    struct ManagedPlists {
+        _directory: tempfile::TempDir,
+        root: PathBuf,
+        owner: ServiceOwner,
+        rendered: Vec<(InstallService, String)>,
+    }
+
+    /// The exact bytes this release writes for every service.
+    fn managed_plists() -> ManagedPlists {
+        let directory = tempfile::tempdir().expect("install root");
+        let root = fs::canonicalize(directory.path()).expect("install root");
+        let owner = || ServiceOwner {
+            uid: crate::current_effective_uid(),
+            name: "appbuilder".to_string(),
+            home: root.clone(),
+        };
+        let config = root.join("managed-runner.json");
+        crate::write_private_contents(&config, b"{}").expect("runner config");
+        let arguments = |service, tail: &[&str]| {
+            std::iter::once(expected_executable(&root, service).display().to_string())
+                .chain(tail.iter().map(|argument| argument.to_string()))
+                .collect::<Vec<_>>()
+        };
+        let web_dist = root.join("web-dist").display().to_string();
+        let definition = |service, arguments| {
+            render_launch_daemon(&ServiceDefinition {
+                service,
+                root: root.clone(),
+                owner: owner(),
+                arguments,
+                log_path: service_log_path(&root, service),
+                state_parent: None,
+            })
+        };
+        let rendered = vec![
+            (
+                InstallService::Daemon,
+                definition(
+                    InstallService::Daemon,
+                    arguments(
+                        InstallService::Daemon,
+                        &[
+                            "run",
+                            "--listen",
+                            "127.0.0.1:8787",
+                            "--state-file",
+                            "/data/oore.db",
+                        ],
+                    ),
+                ),
+            ),
+            (
+                InstallService::Web,
+                definition(
+                    InstallService::Web,
+                    arguments(
+                        InstallService::Web,
+                        &[
+                            "serve",
+                            "--listen",
+                            "127.0.0.1:4173",
+                            "--backend-url",
+                            "http://127.0.0.1:8787",
+                            "--dist-dir",
+                            &web_dist,
+                        ],
+                    ),
+                ),
+            ),
+            (
+                InstallService::Runner,
+                crate::render_runner_launch_daemon(
+                    &root.join("bin/oore"),
+                    &config,
+                    &root.join("run").join(oore_runner::RUNNER_SERVICE_ACK_FILE),
+                    &root,
+                    &root,
+                    &service_log_path(&root, InstallService::Runner),
+                    SERVICE_PATH,
+                    "appbuilder",
+                    &owner().uid.to_string(),
+                ),
+            ),
+            (
+                InstallService::Updater,
+                render_launch_daemon(&update_supervisor_definition(root.clone(), owner())),
+            ),
+        ];
+        ManagedPlists {
+            owner: owner(),
+            _directory: directory,
+            root,
+            rendered,
+        }
+    }
+
+    #[test]
+    fn services_run_without_launchd_limits_and_earlier_definitions_stay_owned() {
+        let plists = managed_plists();
+        let owned = |service, contents: &str| {
+            validate_owned_document(
+                &plists.root,
+                service,
+                &plists.owner,
+                &plist_document(contents),
+            )
+        };
+        for (service, current) in &plists.rendered {
+            owned(*service, current).expect("the rendered definition is owned");
+            if *service == InstallService::Updater {
+                assert!(!current.contains("ProcessType"));
+                let changed = with_process_type(current).expect("Oore's own layout");
+                assert!(owned(*service, &changed).is_err());
+                continue;
+            }
+
+            // What every release before this one wrote.
+            let earlier = current.replace(PROCESS_TYPE_ENTRY, "");
+            assert_ne!(&earlier, current);
+            owned(*service, &earlier).expect("an earlier definition is still owned");
+            assert_eq!(with_process_type(&earlier).as_ref(), Some(current));
+            assert_eq!(with_process_type(current), None);
+
+            for value in ["Background", "Standard", "Adaptive", "interactive", ""] {
+                let foreign = current.replace("Interactive", value);
+                assert!(owned(*service, &foreign).is_err(), "{value}");
+                assert_eq!(with_process_type(&foreign), None);
+            }
+            let wrong_type = current.replace("<string>Interactive</string>", "<true/>");
+            assert!(owned(*service, &wrong_type).is_err());
+            let unknown = current.replace("<key>ProcessType</key>", "<key>LowPriorityIO</key>");
+            assert!(owned(*service, &unknown).is_err());
+        }
+    }
+
+    #[test]
+    fn process_type_is_not_added_to_an_unknown_layout() {
+        assert_eq!(with_process_type(""), None);
+        assert_eq!(with_process_type("<plist><dict/></plist>\n"), None);
+        assert_eq!(with_process_type("</dict>\n</plist>\ntrailing"), None);
+    }
+
+    #[test]
+    fn only_a_limited_job_with_a_lifted_definition_is_reported() {
+        let limited = "system/build.oore.oore-runner = {\n\tspawn type = daemon (3)\n}";
+        let lifted = "system/build.oore.oore-runner = {\n\tspawn type = interactive (4)\n}";
+        assert!(keeps_launchd_limits(PROCESS_TYPE_ENTRY, limited));
+        assert!(!keeps_launchd_limits(PROCESS_TYPE_ENTRY, lifted));
+        assert!(!keeps_launchd_limits(PROCESS_TYPE_ENTRY, ""));
+        assert!(!keeps_launchd_limits("", limited));
     }
 }

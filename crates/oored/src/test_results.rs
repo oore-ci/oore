@@ -5,21 +5,17 @@ use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
 use oore_contract::{
-    ApiError, BuildTestFailure, BuildTestResultsResponse, BuildTestSummary, OkResponse,
+    BuildTestFailure, BuildTestResultsResponse, BuildTestStepResult, BuildTestSummary, OkResponse,
     RunnerTestReport, TestRunOutcome,
 };
 use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool};
-use tracing::error;
 
 use crate::AppState;
 use crate::extractors::AuthUser;
 use crate::logs::require_build_log_read;
 use crate::runners::RunnerAuth;
-use crate::util::{api_err, now_unix};
-
-type ApiResult<T> = Result<Json<T>, (StatusCode, Json<ApiError>)>;
+use crate::util::{ApiResult, conflict, now_unix, store_error, truncate_bytes};
 
 /// Failed tests kept per build. Totals still count every failure.
 const MAX_FAILURES_PER_BUILD: i64 = 500;
@@ -28,25 +24,16 @@ pub const HISTORY_WINDOW: i64 = 20;
 const MAX_NAME_BYTES: usize = 1024;
 const MAX_MESSAGE_BYTES: usize = 4096;
 const MAX_STACK_TRACE_BYTES: usize = 8192;
+const MAX_DEVICE_BYTES: usize = 200;
 
-fn store_error(message: &'static str, error: sqlx::Error) -> (StatusCode, Json<ApiError>) {
-    error!(error = %error, "{message}");
-    api_err(StatusCode::INTERNAL_SERVER_ERROR, "store_error", message)
-}
-
-fn truncate(value: &str, max_bytes: usize) -> String {
-    if value.len() <= max_bytes {
-        return value.to_string();
+/// Identifies a test across builds. A test on a simulator or emulator is a
+/// different test per device, so a failure on both iOS and Android keeps
+/// both rows and each device has its own history.
+fn test_key(suite: &str, name: &str, device: Option<&str>) -> String {
+    match device {
+        Some(device) => format!("{suite}\u{1f}{name}\u{1f}{device}"),
+        None => format!("{suite}\u{1f}{name}"),
     }
-    let mut end = max_bytes;
-    while !value.is_char_boundary(end) {
-        end -= 1;
-    }
-    value[..end].to_string()
-}
-
-fn test_key(suite: &str, name: &str) -> String {
-    format!("{suite}\u{1f}{name}")
 }
 
 /// A test is flaky when it failed, then passed, then failed again: at least
@@ -70,37 +57,15 @@ pub async fn report_job_test_results(
     runner_auth: RunnerAuth,
     Json(report): Json<RunnerTestReport>,
 ) -> ApiResult<OkResponse> {
-    if runner_auth.runner_id != runner_id {
-        return Err(api_err(
-            StatusCode::FORBIDDEN,
-            "runner_mismatch",
-            "Runner token does not match the requested runner ID",
-        ));
-    }
-    let row = sqlx::query("SELECT runner_id, status, pipeline_id FROM builds WHERE id = ?1")
-        .bind(&job_id)
-        .fetch_optional(&state.db)
-        .await
-        .map_err(|e| store_error("Failed to fetch build", e))?
-        .ok_or_else(|| api_err(StatusCode::NOT_FOUND, "not_found", "Build not found"))?;
-    let build_runner_id: Option<String> = row.get("runner_id");
-    if build_runner_id.as_deref() != Some(runner_id.as_str()) {
-        return Err(api_err(
-            StatusCode::FORBIDDEN,
-            "runner_mismatch",
-            "This build is not assigned to your runner",
-        ));
-    }
-    let status: String = row.get("status");
-    if status != "running" {
-        return Err(api_err(
-            StatusCode::CONFLICT,
+    runner_auth.require(&runner_id)?;
+    let build = crate::runners::require_assigned_build(&state.db, &runner_id, &job_id).await?;
+    if build.status != "running" {
+        return Err(conflict(
             "job_not_active",
             "Test results can only be reported while the build is running",
         ));
     }
-    let pipeline_id: String = row.get("pipeline_id");
-    record_report(&state.db, &job_id, &pipeline_id, &report)
+    record_report(&state.db, &job_id, &build.pipeline_id, &report)
         .await
         .map_err(|e| store_error("Failed to record test results", e))?;
     Ok(Json(OkResponse { ok: true }))
@@ -113,17 +78,24 @@ async fn record_report(
     report: &RunnerTestReport,
 ) -> Result<(), sqlx::Error> {
     let now = now_unix();
-    let step = truncate(&report.step, MAX_NAME_BYTES);
+    let step = truncate_bytes(&report.step, MAX_NAME_BYTES).to_string();
+    let device = report
+        .device
+        .as_deref()
+        .map(str::trim)
+        .filter(|device| !device.is_empty())
+        .map(|device| truncate_bytes(device, MAX_DEVICE_BYTES).to_string());
     let mut tx = pool.begin().await?;
     // A step's latest report replaces its earlier one, so a report sent
     // twice is counted once.
     sqlx::query(
         "INSERT INTO build_test_step_summaries \
-         (build_id, step, total, passed, failed, skipped, duration_ms) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+         (build_id, step, total, passed, failed, skipped, duration_ms, device) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
          ON CONFLICT(build_id, step) DO UPDATE SET \
          total = excluded.total, passed = excluded.passed, failed = excluded.failed, \
-         skipped = excluded.skipped, duration_ms = excluded.duration_ms",
+         skipped = excluded.skipped, duration_ms = excluded.duration_ms, \
+         device = excluded.device",
     )
     .bind(build_id)
     .bind(&step)
@@ -132,6 +104,7 @@ async fn record_report(
     .bind(report.failed.max(0))
     .bind(report.skipped.max(0))
     .bind(report.duration_ms.max(0))
+    .bind(&device)
     .execute(&mut *tx)
     .await?;
     sqlx::query(
@@ -161,15 +134,15 @@ async fn record_report(
             .await?;
     let room = (MAX_FAILURES_PER_BUILD - stored).max(0) as usize;
     for failure in report.failures.iter().take(room) {
-        let suite = truncate(&failure.suite, MAX_NAME_BYTES);
-        let name = truncate(&failure.name, MAX_NAME_BYTES);
+        let suite = truncate_bytes(&failure.suite, MAX_NAME_BYTES).to_string();
+        let name = truncate_bytes(&failure.name, MAX_NAME_BYTES).to_string();
         sqlx::query(
             "INSERT OR IGNORE INTO build_test_failures \
              (build_id, test_key, suite, name, step, message, stack_trace, duration_ms) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         )
         .bind(build_id)
-        .bind(test_key(&suite, &name))
+        .bind(test_key(&suite, &name, device.as_deref()))
         .bind(&suite)
         .bind(&name)
         .bind(&step)
@@ -177,13 +150,13 @@ async fn record_report(
             failure
                 .message
                 .as_deref()
-                .map(|m| truncate(m, MAX_MESSAGE_BYTES)),
+                .map(|m| truncate_bytes(m, MAX_MESSAGE_BYTES).to_string()),
         )
         .bind(
             failure
                 .stack_trace
                 .as_deref()
-                .map(|s| truncate(s, MAX_STACK_TRACE_BYTES)),
+                .map(|s| truncate_bytes(s, MAX_STACK_TRACE_BYTES).to_string()),
         )
         .bind(failure.duration_ms)
         .execute(&mut *tx)
@@ -219,6 +192,7 @@ async fn load_build_test_results(
     else {
         return Ok(BuildTestResultsResponse {
             summary: None,
+            steps: Vec::new(),
             failures: Vec::new(),
             history_window: HISTORY_WINDOW,
         });
@@ -233,9 +207,28 @@ async fn load_build_test_results(
     let pipeline_id: String = row.get("pipeline_id");
     let build_number: i64 = row.get("build_number");
 
+    let steps = sqlx::query(
+        "SELECT step, device, total, passed, failed, skipped, duration_ms \
+         FROM build_test_step_summaries WHERE build_id = ?1 ORDER BY rowid",
+    )
+    .bind(build_id)
+    .fetch_all(pool)
+    .await?
+    .iter()
+    .map(|row| BuildTestStepResult {
+        step: row.get("step"),
+        device: row.get("device"),
+        total: row.get("total"),
+        passed: row.get("passed"),
+        failed: row.get("failed"),
+        skipped: row.get("skipped"),
+        duration_ms: row.get("duration_ms"),
+    })
+    .collect();
+
     let failure_rows = sqlx::query(
         "SELECT test_key, suite, name, step, message, stack_trace, duration_ms \
-         FROM build_test_failures WHERE build_id = ?1 ORDER BY suite, name",
+         FROM build_test_failures WHERE build_id = ?1 ORDER BY suite, name, step",
     )
     .bind(build_id)
     .fetch_all(pool)
@@ -311,6 +304,7 @@ async fn load_build_test_results(
 
     Ok(BuildTestResultsResponse {
         summary: Some(summary),
+        steps,
         failures,
         history_window: HISTORY_WINDOW,
     })
@@ -331,6 +325,7 @@ mod tests {
             "CREATE TABLE builds (id TEXT PRIMARY KEY, pipeline_id TEXT, build_number INTEGER)",
             include_str!("../migrations/053_build_test_results.sql"),
             include_str!("../migrations/062_build_test_step_summaries.sql"),
+            include_str!("../migrations/116_build_test_step_device.sql"),
         ] {
             sqlx::raw_sql(statement).execute(&pool).await.unwrap();
         }
@@ -354,6 +349,7 @@ mod tests {
                     ..Default::default()
                 })
                 .collect(),
+            device: None,
         }
     }
 
@@ -404,6 +400,36 @@ mod tests {
         assert_eq!(names, ["a", "b"]);
         assert_eq!(results.failures[1].step, "build-2");
         assert_eq!(results.failures[0].message.as_deref(), Some("a broke"));
+    }
+
+    #[tokio::test]
+    async fn steps_keep_their_device() {
+        let pool = pool().await;
+        build(&pool, 1, "pl", Some(&[])).await;
+        let mut ios = report("UI tests (iOS)", 4, &["login"]);
+        ios.device = Some("iPhone 16 (iOS 18.2)".to_string());
+        record_report(&pool, "b1", "pl", &ios).await.unwrap();
+        let results = load_build_test_results(&pool, "b1").await.unwrap();
+        let steps: Vec<_> = results
+            .steps
+            .iter()
+            .map(|step| (step.step.as_str(), step.device.as_deref(), step.failed))
+            .collect();
+        assert_eq!(
+            steps,
+            [
+                ("build-1", None, 0),
+                ("UI tests (iOS)", Some("iPhone 16 (iOS 18.2)"), 1)
+            ]
+        );
+
+        // The same test failing on a second device is its own failure.
+        let mut android = report("UI tests (Android)", 4, &["login"]);
+        android.device = Some("pixel_7 (API 36)".to_string());
+        record_report(&pool, "b1", "pl", &android).await.unwrap();
+        let results = load_build_test_results(&pool, "b1").await.unwrap();
+        let failed: Vec<_> = results.failures.iter().map(|f| f.step.as_str()).collect();
+        assert_eq!(failed, ["UI tests (Android)", "UI tests (iOS)"]);
     }
 
     #[tokio::test]

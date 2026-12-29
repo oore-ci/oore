@@ -11,29 +11,24 @@ use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
 use oore_contract::{
-    ApiError, AppStoreConnectionTestResponse, GooglePlayCredentialsTestResponse,
-    ProjectAppStoreConnection, ProjectGooglePlayConnection, ProjectStoreOverride,
-    ProjectStoresResponse, PublishStore, UpdateProjectAppStoreConnectionRequest,
-    UpdateProjectGooglePlayConnectionRequest,
+    AppStoreConnectionTestResponse, GooglePlayCredentialsTestResponse, ProjectAppStoreConnection,
+    ProjectGooglePlayConnection, ProjectStoreOverride, ProjectStoreUpload, ProjectStoresResponse,
+    PublishStore, StoreProblem, StoreProblemCode, StoreReadStatus,
+    UpdateProjectAppStoreConnectionRequest, UpdateProjectGooglePlayConnectionRequest,
 };
 use sqlx::{FromRow, SqlitePool};
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::app_store_connect::AppStoreConnect;
+use crate::app_store_connect::{AppStoreConnect, AscApi};
 use crate::extractors::AuthUser;
-use crate::project_rbac::{
-    ProjectPermission, require_project_permission, resolve_effective_project_role,
+use crate::project_rbac::{ProjectPermission, require_project_permission};
+use crate::secrets::{
+    resolve_secret_value, secret_name, visible_secret_id, visible_secret_version,
 };
-use crate::secrets::{resolve_secret_value, secret_name_visible, visible_secret_version};
-use crate::store::write_audit_log;
-use crate::util::{api_err, now_unix};
-
-type ApiFailure = (StatusCode, Json<ApiError>);
-type ApiResult<T> = Result<Json<T>, ApiFailure>;
+use crate::util::{ApiFailure, ApiResult, bad_request, not_found, now_unix, store_error};
 
 const GOOGLE_PLAY: &str = "google_play";
 const APP_STORE: &str = "app_store";
@@ -71,21 +66,6 @@ async fn load_row(
     .await
 }
 
-/// The app's Google Play connection.
-pub(crate) async fn google_play_connection(
-    pool: &SqlitePool,
-    project_id: &str,
-) -> sqlx::Result<Option<GooglePlayConnection>> {
-    Ok(load_row(pool, project_id, GOOGLE_PLAY)
-        .await?
-        .and_then(|row| {
-            Some(GooglePlayConnection {
-                service_account_secret: row.service_account_secret?,
-                package_name: row.app_identifier,
-            })
-        }))
-}
-
 /// The Google Play connection of the pipeline's app.
 pub(crate) async fn pipeline_google_play_connection(
     pool: &SqlitePool,
@@ -107,37 +87,26 @@ pub(crate) async fn pipeline_google_play_connection(
     ))
 }
 
-fn store_error(context: &'static str, e: impl std::fmt::Display) -> ApiFailure {
-    error!(error = %e, "{context}");
-    api_err(StatusCode::INTERNAL_SERVER_ERROR, "store_error", context)
-}
-
-fn invalid(code: &'static str, message: impl Into<String>) -> ApiFailure {
-    api_err(StatusCode::BAD_REQUEST, code, message)
-}
-
-async fn require_project(
+pub(crate) async fn require_project(
     state: &AppState,
     auth: &AuthUser,
     project_id: &str,
     permission: ProjectPermission,
 ) -> Result<(), ApiFailure> {
-    let role = resolve_effective_project_role(
+    let role = crate::project_rbac::require_project_access(
         &state.db,
-        &auth.0.user_id,
-        &auth.0.role,
+        &auth.0,
         project_id,
-        &auth.0.auth_source,
+        ProjectPermission::Read,
     )
     .await?;
-    require_project_permission(&role, ProjectPermission::Read)?;
     let exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM projects WHERE id = ?1")
         .bind(project_id)
         .fetch_optional(&state.db)
         .await
         .map_err(|e| store_error("Failed to load the app", e))?;
     if exists.is_none() {
-        return Err(api_err(StatusCode::NOT_FOUND, "not_found", "App not found"));
+        return Err(not_found("not_found", "App not found"));
     }
     require_project_permission(&role, permission)
 }
@@ -162,13 +131,6 @@ fn valid_bundle_id(bundle_id: &str) -> bool {
         && bundle_id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
-}
-
-fn optional_trimmed(value: Option<&str>) -> Option<String> {
-    value
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
 }
 
 /// The fingerprint a Google Play check is pinned to: the version of the
@@ -246,13 +208,14 @@ async fn overrides(
 }
 
 async fn stores_response(
-    pool: &SqlitePool,
+    state: &AppState,
     project_id: &str,
 ) -> anyhow::Result<ProjectStoresResponse> {
+    let pool = &state.db;
     let google_play = match load_row(pool, project_id, GOOGLE_PLAY).await? {
         Some(row) => {
             let secret = row.service_account_secret.clone().unwrap_or_default();
-            let present = secret_name_visible(pool, project_id, None, &secret).await?;
+            let account = describe_account(state, project_id, &secret).await?;
             let fingerprint = play_fingerprint(pool, project_id, &secret).await?;
             let last_check = row
                 .last_check
@@ -261,9 +224,23 @@ async fn stores_response(
                 .and_then(|raw| {
                     serde_json::from_str::<GooglePlayCredentialsTestResponse>(raw).ok()
                 });
+            let tested = last_check
+                .as_ref()
+                .map(|check| (check.checked_at, check.problem.clone()));
             Some(ProjectGooglePlayConnection {
-                service_account_secret: secret,
-                service_account_secret_present: present,
+                service_account_secret: account.name,
+                service_account_secret_present: account.credential_id.is_some(),
+                credential_id: account.credential_id,
+                account: account.email,
+                shared: account.shared,
+                status: read_status(
+                    pool,
+                    project_id,
+                    GOOGLE_PLAY,
+                    tested,
+                    row.app_identifier.is_some(),
+                )
+                .await?,
                 package_name: row.app_identifier,
                 last_check,
                 updated_at: row.updated_at,
@@ -284,8 +261,19 @@ async fn stores_response(
                         .and_then(|raw| {
                             serde_json::from_str::<AppStoreConnectionTestResponse>(raw).ok()
                         });
+                    let tested = last_check
+                        .as_ref()
+                        .map(|check| (check.checked_at, check.problem.clone()));
                     Some(ProjectAppStoreConnection {
                         key,
+                        status: read_status(
+                            pool,
+                            project_id,
+                            APP_STORE,
+                            tested,
+                            row.app_identifier.is_some(),
+                        )
+                        .await?,
                         bundle_id: row.app_identifier,
                         last_check,
                         updated_at: row.updated_at,
@@ -301,7 +289,9 @@ async fn stores_response(
         project_id,
         google_play
             .as_ref()
-            .map(|connection| connection.service_account_secret.as_str()),
+            .map(|connection: &ProjectGooglePlayConnection| {
+                connection.service_account_secret.as_str()
+            }),
         app_store.is_some(),
     )
     .await?;
@@ -310,11 +300,12 @@ async fn stores_response(
         google_play,
         app_store,
         overrides,
+        uploads: uploads(pool, project_id).await?,
     })
 }
 
 async fn respond(state: &AppState, project_id: &str) -> ApiResult<ProjectStoresResponse> {
-    stores_response(&state.db, project_id)
+    stores_response(state, project_id)
         .await
         .map(Json)
         .map_err(|e| store_error("Failed to load the app's stores", e))
@@ -328,7 +319,7 @@ async fn audit(
     details: serde_json::Value,
 ) {
     let details = details.to_string();
-    let _ = write_audit_log(
+    crate::store::audit_event(
         &state.db,
         Some(&auth.0.user_id),
         action,
@@ -416,6 +407,166 @@ async fn remember_check(
     }
 }
 
+/// The stored secret a request means, by its id. A name with nothing stored
+/// under it yet stays a name.
+pub(crate) async fn account_reference(
+    pool: &SqlitePool,
+    project_id: &str,
+    credential_id: Option<&str>,
+    name: Option<&str>,
+) -> Result<String, ApiFailure> {
+    let id = credential_id.map(str::trim).filter(|id| !id.is_empty());
+    let name = name.map(str::trim).unwrap_or_default();
+    if id.is_none()
+        && let Err(error) = oore_contract::validate_secret_name(name)
+    {
+        return Err(bad_request(
+            "invalid_secret_name",
+            format!("service_account_secret {error}"),
+        ));
+    }
+    let found = visible_secret_id(pool, project_id, id.unwrap_or(name))
+        .await
+        .map_err(|e| store_error("Failed to find the service account", e))?;
+    match (found, id) {
+        (Some(found), _) => Ok(found),
+        (None, None) => Ok(name.to_string()),
+        (None, Some(_)) => Err(bad_request(
+            "invalid_credential",
+            "This app cannot use that credential, or it is no longer stored",
+        )),
+    }
+}
+
+/// Who a connection's account is, for people.
+pub(crate) struct Account {
+    pub name: String,
+    pub credential_id: Option<String>,
+    pub email: Option<String>,
+    pub shared: bool,
+}
+
+pub(crate) async fn describe_account(
+    state: &AppState,
+    project_id: &str,
+    reference: &str,
+) -> anyhow::Result<Account> {
+    let stored: Option<(String, String, String)> =
+        match visible_secret_id(&state.db, project_id, reference).await? {
+            Some(id) => {
+                sqlx::query_as("SELECT id, name, scope FROM secrets WHERE id = ?1")
+                    .bind(id)
+                    .fetch_optional(&state.db)
+                    .await?
+            }
+            None => None,
+        };
+    let Some((id, name, scope)) = stored else {
+        return Ok(Account {
+            name: reference.to_string(),
+            credential_id: None,
+            email: None,
+            shared: false,
+        });
+    };
+    // A key that does not decrypt is still named, so it can be replaced.
+    let email = resolve_secret_value(&state.db, &state.encryption_key, project_id, None, &id)
+        .await
+        .ok()
+        .flatten()
+        .map(zeroize::Zeroizing::new)
+        .and_then(|value| oore_google_play::service_account_email(&value).ok());
+    Ok(Account {
+        name,
+        credential_id: Some(id),
+        email,
+        shared: scope == "instance",
+    })
+}
+
+/// Pipelines whose saved Google Play settings name no account of their own.
+async fn uploads(pool: &SqlitePool, project_id: &str) -> sqlx::Result<Vec<ProjectStoreUpload>> {
+    let rows: Vec<(String, String, bool)> = sqlx::query_as(
+        "SELECT p.id, p.name, t.enabled \
+         FROM pipeline_publish_targets t JOIN pipelines p ON p.id = t.pipeline_id \
+         WHERE p.project_id = ?1 AND t.store = 'google_play' AND json_valid(t.config) \
+           AND trim(COALESCE(json_extract(t.config, '$.service_account_secret'), '')) = '' \
+         ORDER BY p.name, p.id",
+    )
+    .bind(project_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(pipeline_id, pipeline_name, enabled)| ProjectStoreUpload {
+            pipeline_id,
+            pipeline_name,
+            store: PublishStore::GooglePlay,
+            enabled,
+        })
+        .collect())
+}
+
+async fn turn_on_uploads(pool: &SqlitePool, project_id: &str) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE pipeline_publish_targets \
+         SET enabled = 1, config = json_set(config, '$.enabled', json('true')), updated_at = ?2 \
+         WHERE store = 'google_play' AND enabled = 0 AND json_valid(config) \
+           AND trim(COALESCE(json_extract(config, '$.service_account_secret'), '')) = '' \
+           AND pipeline_id IN (SELECT id FROM pipelines WHERE project_id = ?1)",
+    )
+    .bind(project_id)
+    .bind(now_unix())
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// What Oore last heard from the store: the newer of the connection's own
+/// test and the reads of the app's numbers and releases.
+async fn read_status(
+    pool: &SqlitePool,
+    project_id: &str,
+    store: &str,
+    tested: Option<(i64, Option<StoreProblem>)>,
+    app_known: bool,
+) -> sqlx::Result<StoreReadStatus> {
+    let mut status = crate::store_vitals::store_status(pool, project_id, store).await?;
+    if let Some((tested_at, problem)) = tested
+        && status.checked_at.is_none_or(|read_at| read_at <= tested_at)
+    {
+        status.checked_at = Some(tested_at);
+        // A key that works for uploads may still not read the numbers.
+        if !status.reading && problem.is_some() {
+            status.problem = problem;
+        }
+    }
+    // Neither the connection nor any pipeline says which app to read.
+    if !app_known && !status.reading && status.checked_at.is_none() && status.problem.is_none() {
+        let name = if store == APP_STORE {
+            "bundle ID"
+        } else {
+            "package name"
+        };
+        status.problem = Some(StoreProblem {
+            code: StoreProblemCode::AppUnknown,
+            message: format!("The app's {name} is missing"),
+            detail: None,
+            account: None,
+            fix_url: None,
+        });
+    }
+    Ok(status)
+}
+
+/// The account changed: what a store said about the old one is void, and
+/// both stores are read again at once.
+async fn account_changed(state: &AppState, project_id: &str) {
+    if let Err(error) = crate::store_vitals::account_changed(state, Some(project_id)).await {
+        warn!(%error, project_id, "failed to read the stores again after a change");
+    }
+}
+
 /// `GET /v1/projects/{project_id}/stores`
 pub async fn get_project_stores(
     State(state): State<Arc<AppState>>,
@@ -440,19 +591,19 @@ pub async fn update_project_google_play_connection(
         ProjectPermission::ManagePipelines,
     )
     .await?;
-    let secret = request.service_account_secret.trim();
-    if let Err(error) = oore_contract::validate_secret_name(secret) {
-        return Err(invalid(
-            "invalid_secret_name",
-            format!("service_account_secret {error}"),
-        ));
-    }
-    let package = optional_trimmed(request.package_name.as_deref());
+    let secret = &account_reference(
+        &state.db,
+        &project_id,
+        request.credential_id.as_deref(),
+        request.service_account_secret.as_deref(),
+    )
+    .await?;
+    let package = crate::util::trim_opt(request.package_name.clone());
     if package
         .as_deref()
         .is_some_and(|package| !valid_package(package))
     {
-        return Err(invalid(
+        return Err(bad_request(
             "invalid_package_name",
             "package_name must be an Android application id such as com.example.app",
         ));
@@ -468,6 +619,15 @@ pub async fn update_project_google_play_connection(
     )
     .await
     .map_err(|e| store_error("Failed to save the Google Play connection", e))?;
+    if request.turn_on_uploads == Some(true) {
+        turn_on_uploads(&state.db, &project_id)
+            .await
+            .map_err(|e| store_error("Failed to turn uploads on", e))?;
+    }
+    account_changed(&state, &project_id).await;
+    let name = secret_name(&state.db, secret)
+        .await
+        .map_err(|e| store_error("Failed to load the service account", e))?;
     audit(
         &state,
         &auth,
@@ -475,7 +635,7 @@ pub async fn update_project_google_play_connection(
         &project_id,
         serde_json::json!({
             "store": GOOGLE_PLAY,
-            "service_account_secret": secret,
+            "service_account_secret": name,
             "package_name": package,
             "updated_by": &auth.0.email,
         }),
@@ -498,33 +658,13 @@ pub async fn delete_project_google_play_connection(
         ProjectPermission::ManagePipelines,
     )
     .await?;
-    let dependents: Vec<String> = sqlx::query_scalar(
-        "SELECT p.name FROM pipeline_publish_targets t JOIN pipelines p ON p.id = t.pipeline_id \
-         WHERE p.project_id = ?1 AND t.store = 'google_play' AND t.enabled = 1 \
-           AND json_valid(t.config) \
-           AND trim(COALESCE(json_extract(t.config, '$.service_account_secret'), '')) = '' \
-         ORDER BY p.name",
-    )
-    .bind(&project_id)
-    .fetch_all(&state.db)
-    .await
-    .map_err(|e| store_error("Failed to disconnect Google Play", e))?;
-    if !dependents.is_empty() {
-        return Err(api_err(
-            StatusCode::CONFLICT,
-            "store_connection_in_use",
-            format!(
-                "{} upload to Google Play with this connection. Turn their uploads off first.",
-                dependents.join(", ")
-            ),
-        ));
-    }
     sqlx::query("DELETE FROM project_store_connections WHERE project_id = ?1 AND store = ?2")
         .bind(&project_id)
         .bind(GOOGLE_PLAY)
         .execute(&state.db)
         .await
         .map_err(|e| store_error("Failed to disconnect Google Play", e))?;
+    account_changed(&state, &project_id).await;
     audit(
         &state,
         &auth,
@@ -550,14 +690,14 @@ pub async fn test_project_google_play_connection(
         ProjectPermission::ManagePipelines,
     )
     .await?;
-    let secret = request.service_account_secret.trim();
-    if let Err(error) = oore_contract::validate_secret_name(secret) {
-        return Err(invalid(
-            "invalid_secret_name",
-            format!("service_account_secret {error}"),
-        ));
-    }
-    let requested_package = optional_trimmed(request.package_name.as_deref());
+    let secret = &account_reference(
+        &state.db,
+        &project_id,
+        request.credential_id.as_deref(),
+        request.service_account_secret.as_deref(),
+    )
+    .await?;
+    let requested_package = crate::util::trim_opt(request.package_name.clone());
     let package_name = match requested_package.clone() {
         Some(package) => Some(package),
         None => sqlx::query_scalar(
@@ -578,6 +718,9 @@ pub async fn test_project_google_play_connection(
             .await
             .map_err(|e| store_error("Failed to read the service account secret", e))?
             .map(zeroize::Zeroizing::new);
+    let name = secret_name(&state.db, secret)
+        .await
+        .map_err(|e| store_error("Failed to load the service account", e))?;
     let http = reqwest::Client::builder()
         .timeout(crate::pipeline_publish::PLAY_CHECK_TIMEOUT)
         .build()
@@ -585,14 +728,15 @@ pub async fn test_project_google_play_connection(
     let outcome = crate::pipeline_publish::check_play_credentials(
         &http,
         crate::pipeline_publish::PLAY_API_BASE,
-        secret,
+        &name,
         service_account.as_ref().map(|value| value.as_str()),
         package_name.as_deref(),
     )
     .await;
     let response = GooglePlayCredentialsTestResponse {
         ok: outcome.ok,
-        service_account_secret: secret.to_string(),
+        service_account_secret: name.clone(),
+        problem: outcome.problem,
         message: outcome.message,
         package_name,
         service_account_email: outcome.service_account_email,
@@ -617,7 +761,7 @@ pub async fn test_project_google_play_connection(
         &project_id,
         serde_json::json!({
             "store": GOOGLE_PLAY,
-            "service_account_secret": secret,
+            "service_account_secret": name,
             "package_name": &response.package_name,
             "ok": response.ok,
             "checked_by": &auth.0.email,
@@ -627,15 +771,14 @@ pub async fn test_project_google_play_connection(
     Ok(Json(response))
 }
 
-async fn require_key(state: &AppState, key_id: &str) -> Result<(), ApiFailure> {
-    let exists = crate::app_store_connect_keys::load_summary(&state.db, key_id)
+async fn require_key(state: &AppState, project_id: &str, key_id: &str) -> Result<(), ApiFailure> {
+    let usable = crate::app_store_connect_keys::usable_in_project(&state.db, key_id, project_id)
         .await
-        .map_err(|e| store_error("Failed to load the App Store Connect key", e))?
-        .is_some();
-    if exists {
+        .map_err(|e| store_error("Failed to load the App Store Connect key", e))?;
+    if usable {
         Ok(())
     } else {
-        Err(invalid(
+        Err(bad_request(
             "invalid_api_key",
             "The selected App Store Connect key no longer exists",
         ))
@@ -647,17 +790,17 @@ fn normalize_app_store_request(
 ) -> Result<(String, Option<String>), ApiFailure> {
     let key_id = request.app_store_connect_key_id.trim().to_string();
     if key_id.is_empty() {
-        return Err(invalid(
+        return Err(bad_request(
             "invalid_api_key",
             "app_store_connect_key_id is required",
         ));
     }
-    let bundle_id = optional_trimmed(request.bundle_id.as_deref());
+    let bundle_id = crate::util::trim_opt(request.bundle_id.clone());
     if bundle_id
         .as_deref()
         .is_some_and(|bundle| !valid_bundle_id(bundle))
     {
-        return Err(invalid(
+        return Err(bad_request(
             "invalid_bundle_id",
             "bundle_id must be a bundle ID such as com.example.app",
         ));
@@ -680,7 +823,7 @@ pub async fn update_project_app_store_connection(
     )
     .await?;
     let (key_id, bundle_id) = normalize_app_store_request(&request)?;
-    require_key(&state, &key_id).await?;
+    require_key(&state, &project_id, &key_id).await?;
     save_connection(
         &state.db,
         &project_id,
@@ -692,6 +835,7 @@ pub async fn update_project_app_store_connection(
     )
     .await
     .map_err(|e| store_error("Failed to save the App Store Connect connection", e))?;
+    account_changed(&state, &project_id).await;
     audit(
         &state,
         &auth,
@@ -728,6 +872,7 @@ pub async fn delete_project_app_store_connection(
         .execute(&state.db)
         .await
         .map_err(|e| store_error("Failed to disconnect App Store Connect", e))?;
+    account_changed(&state, &project_id).await;
     audit(
         &state,
         &auth,
@@ -754,19 +899,32 @@ pub async fn test_project_app_store_connection(
     )
     .await?;
     let (key_id, bundle_id) = normalize_app_store_request(&request)?;
+    require_key(&state, &project_id, &key_id).await?;
     let credentials =
         crate::app_store_connect_keys::load_credentials(&state.db, &state.encryption_key, &key_id)
             .await
             .map_err(|e| store_error("Failed to load the App Store Connect key", e))?
             .ok_or_else(|| {
-                invalid(
+                bad_request(
                     "invalid_api_key",
                     "The selected App Store Connect key no longer exists",
                 )
             })?;
-    let message_and_ok = match bundle_id.as_deref() {
-        None => (
-            false,
+    let account = Some(credentials.key_id.clone());
+    let refused = |code, short: &str, message: String| {
+        let problem = StoreProblem {
+            code,
+            message: short.to_string(),
+            detail: Some(message.clone()),
+            account: account.clone(),
+            fix_url: None,
+        };
+        (false, message, Some(problem))
+    };
+    let (ok, message, problem) = match bundle_id.as_deref() {
+        None => refused(
+            StoreProblemCode::AppUnknown,
+            "The app's bundle ID is missing",
             "Oore does not know which app to check yet. Set the bundle ID, then test again."
                 .to_string(),
         ),
@@ -782,21 +940,32 @@ pub async fn test_project_app_store_connection(
                         "Key {} can reach {bundle} in App Store Connect.",
                         credentials.key_id
                     ),
+                    None,
                 ),
-                Ok(None) => (
-                    false,
+                Ok(None) => refused(
+                    StoreProblemCode::AppNotFound,
+                    "App Store Connect has no app with this bundle ID for this key",
                     format!(
                         "App Store Connect has no app with the bundle ID {bundle} for key {}. Create the app record or check the bundle ID.",
                         credentials.key_id
                     ),
                 ),
-                Err(error) => (false, error.to_string()),
+                Err(error) => {
+                    let message = error.to_string();
+                    let problem = crate::store_problem::explain(
+                        "App Store Connect",
+                        account.clone(),
+                        &error.into(),
+                    );
+                    (false, message, Some(problem))
+                }
             }
         }
     };
     let response = AppStoreConnectionTestResponse {
-        ok: message_and_ok.0,
-        message: message_and_ok.1,
+        ok,
+        message,
+        problem,
         bundle_id: bundle_id.clone(),
         checked_at: now_unix(),
     };

@@ -6,7 +6,7 @@ pub mod webhooks;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
-/// One connection-pooled client for GitHub and GitLab API and smart-HTTP traffic.
+/// One connection-pooled client for GitHub and GitLab API traffic.
 /// Notification delivery deliberately uses its own per-destination clients so
 /// its DNS validation remains part of the SSRF boundary.
 static SCM_HTTP_CLIENT: LazyLock<Result<reqwest::Client, String>> = LazyLock::new(|| {
@@ -24,32 +24,37 @@ pub(crate) fn scm_http_client() -> Result<&'static reqwest::Client, &'static str
     }
 }
 
-const FAVICON_DATA_URI: &str = "data:image/svg+xml;base64,PHN2ZwogIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyIKICB2aWV3Qm94PSIxMDAgMTAwIDMyMCAzMjAiCiAgcm9sZT0iaW1nIgogIGFyaWEtbGFiZWxsZWRieT0idGl0bGUgZGVzY3JpcHRpb24iCj4KICA8dGl0bGUgaWQ9InRpdGxlIj5Pb3JlPC90aXRsZT4KICA8ZGVzYyBpZD0iZGVzY3JpcHRpb24iPgogICAgQSBjaXJjdWxhciBidWlsZCBzd2VlcCBjb25uZWN0aW5nIGEgc291cmNlIGNvbW1pdCB0byBhbiBhcnRpZmFjdC4KICA8L2Rlc2M+CiAgPGRlZnM+CiAgICA8bWFzawogICAgICBpZD0iY3V0b3V0cyIKICAgICAgeD0iMCIKICAgICAgeT0iMCIKICAgICAgd2lkdGg9IjUxMiIKICAgICAgaGVpZ2h0PSI1MTIiCiAgICAgIG1hc2tVbml0cz0idXNlclNwYWNlT25Vc2UiCiAgICA+CiAgICAgIDxyZWN0IHdpZHRoPSI1MTIiIGhlaWdodD0iNTEyIiBmaWxsPSJ3aGl0ZSIgLz4KICAgICAgPGNpcmNsZSBjeD0iMTczIiBjeT0iMzQ5IiByPSIxNiIgZmlsbD0iYmxhY2siIC8+CiAgICAgIDxyZWN0IHg9IjMyOSIgeT0iMTk3IiB3aWR0aD0iNjYiIGhlaWdodD0iMTEiIGZpbGw9ImJsYWNrIiAvPgogICAgPC9tYXNrPgogIDwvZGVmcz4KICA8ZyBmaWxsPSIjYmI0ZDAwIiBtYXNrPSJ1cmwoI2N1dG91dHMpIj4KICAgIDxjaXJjbGUKICAgICAgY3g9IjI1NCIKICAgICAgY3k9IjI2MCIKICAgICAgcj0iMTE5IgogICAgICBmaWxsPSJub25lIgogICAgICBzdHJva2U9IiNiYjRkMDAiCiAgICAgIHN0cm9rZS13aWR0aD0iMjIiCiAgICAvPgogICAgPGNpcmNsZSBjeD0iMTczIiBjeT0iMzQ5IiByPSIzNSIgLz4KICAgIDxyZWN0IHg9IjMxNSIgeT0iMTcwIiB3aWR0aD0iNzkiIGhlaWdodD0iOTAiIHJ4PSIxNSIgLz4KICA8L2c+Cjwvc3ZnPgo=";
+/// How long GitLab may be silent during a Git transfer. Git reports progress
+/// or sends a keepalive every five seconds while the server packs, so this only
+/// ends a transfer that is stuck.
+const SCM_TRANSFER_SILENCE: Duration = Duration::from_secs(120);
 
-// ── Shared HTML helpers ──────────────────────────────────────────
+/// For Git transfers, which take as long as the repository is big. The API
+/// client's limit includes the body, so it would cut them. Callers set the
+/// longest time for the whole transfer on the request.
+static SCM_TRANSFER_CLIENT: LazyLock<Result<reqwest::Client, String>> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(SCM_TRANSFER_SILENCE)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|error| error.to_string())
+});
 
-/// Escape HTML special characters in a string.
-pub(crate) fn html_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
+pub(crate) fn scm_transfer_client() -> Result<&'static reqwest::Client, &'static str> {
+    SCM_TRANSFER_CLIENT.as_ref().map_err(String::as_str)
 }
 
-pub(crate) fn favicon_data_uri() -> &'static str {
-    FAVICON_DATA_URI
-}
+const FAVICON_DATA_URI: &str = "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyMTQgMjE0IiByb2xlPSJpbWciIGFyaWEtbGFiZWxsZWRieT0idGl0bGUgZGVzY3JpcHRpb24iPgogIDx0aXRsZSBpZD0idGl0bGUiPk9vcmU8L3RpdGxlPgogIDxkZXNjIGlkPSJkZXNjcmlwdGlvbiI+VHdvIGNpcmNsZXM6IGFuIG9wZW4gcmluZyBmb3IgdGhlIHNvdXJjZSBhbmQgYSBzb2xpZCBkaXNjIGZvciB0aGUgYnVpbGQuPC9kZXNjPgogIDxzdHlsZT5jaXJjbGV7Y29sb3I6IzE3MTcxN31AbWVkaWEgKHByZWZlcnMtY29sb3Itc2NoZW1lOmRhcmspe2NpcmNsZXtjb2xvcjojZjJmMmYyfX08L3N0eWxlPgogIDxjaXJjbGUgY3g9IjUwIiBjeT0iMTA3IiByPSIzOCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSJjdXJyZW50Q29sb3IiIHN0cm9rZS13aWR0aD0iMjQiIC8+PGNpcmNsZSBjeD0iMTY0IiBjeT0iMTA3IiByPSI1MCIgZmlsbD0iY3VycmVudENvbG9yIiAvPgo8L3N2Zz4K";
 
-/// Render a simple error HTML page.
-pub(crate) fn error_page(title: &str, message: &str) -> String {
+fn render_redirect_page(title: &str, extra_head: &str, extra_css: &str, body: &str) -> String {
     format!(
         r##"<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <link rel="icon" href="{favicon}">
+{extra_head}  <link rel="icon" href="{favicon}">
   <link rel="apple-touch-icon" href="{favicon}">
   <meta name="theme-color" content="#2457c5">
   <title>{title}</title>
@@ -59,21 +64,39 @@ pub(crate) fn error_page(title: &str, message: &str) -> String {
       display: flex; align-items: center; justify-content: center;
       min-height: 100vh; margin: 0; background: #0a0a0a; color: #fafafa;
     }}
-    .container {{ text-align: center; max-width: 400px; padding: 24px; }}
-    h1 {{ font-size: 1.25rem; margin-bottom: 8px; }}
-    p {{ color: #a1a1a1; font-size: 0.875rem; }}
-  </style>
+    .container {{ text-align: center; }}
+    .spinner {{
+      width: 32px; height: 32px; border: 3px solid #333;
+      border-top-color: #fafafa; border-radius: 50%;
+      animation: spin 0.8s linear infinite; margin: 0 auto 16px;
+    }}
+    @keyframes spin {{ to {{ transform: rotate(360deg); }} }}
+{extra_css}  </style>
 </head>
 <body>
-  <div class="container">
-    <h1>{title}</h1>
-    <p>{message}</p>
-  </div>
+{body}
 </body>
 </html>"##,
-        favicon = favicon_data_uri(),
-        title = html_escape(title),
-        message = html_escape(message),
+        favicon = FAVICON_DATA_URI,
+    )
+}
+
+pub(crate) fn error_page(title: &str, message: &str) -> String {
+    let title = html_escape(title);
+    render_redirect_page(
+        &title,
+        "",
+        "    .container { max-width: 400px; padding: 24px; }
+    h1 { font-size: 1.25rem; margin-bottom: 8px; }
+    p { color: #a1a1a1; font-size: 0.875rem; }
+",
+        &format!(
+            r##"  <div class="container">
+    <h1>{title}</h1>
+    <p>{message}</p>
+  </div>"##,
+            message = html_escape(message),
+        ),
     )
 }
 
@@ -83,45 +106,96 @@ use axum::extract::{Path, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::Response;
 use oore_contract::{
-    ApiError, Integration, IntegrationDetailResponse, IntegrationInstallation,
-    IntegrationRepository, ListInstallationsResponse, ListIntegrationsResponse,
-    ListRepositoriesResponse, ListSourceRepositoriesResponse, OkResponse, RuntimeMode, ScmProvider,
-    SourceRepository, SyncInstallationsRequest, SyncInstallationsResponse,
+    Integration, IntegrationDetailResponse, IntegrationInstallation, IntegrationRepository,
+    ListInstallationsResponse, ListIntegrationsResponse, ListRepositoriesResponse,
+    ListSourceRepositoriesResponse, OkResponse, RuntimeMode, ScmProvider, SourceRepository,
+    SyncInstallationsRequest, SyncInstallationsResponse,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sqlx::{QueryBuilder, Row, Sqlite};
 use tracing::{error, info, warn};
 
 use crate::AppState;
+use crate::crypto;
 use crate::extractors::AuthUser;
 use crate::rbac::check_permission;
-use crate::store::write_audit_log;
-use crate::util::api_err;
-
-type ApiResult<T> = Result<Json<T>, (StatusCode, Json<ApiError>)>;
+use crate::token::hash_token;
+use crate::util::{
+    ApiFailure, ApiResult, bad_gateway, bad_request, conflict, forbidden, html_escape,
+    log_internal_err, map_store_error, not_found, now_unix,
+};
 
 pub(crate) struct CommitSummary {
     pub title: String,
     pub author: String,
 }
 
-pub(crate) async fn require_remote_mode(
+/// The commit a branch points at, with its subject line when the source
+/// reports one.
+#[derive(Debug, Clone)]
+pub(crate) struct BranchHead {
+    pub sha: String,
+    pub title: Option<String>,
+}
+
+fn callback_state_hash(token: &str) -> String {
+    hash_token(urlencoding::decode(token).as_deref().unwrap_or(token))
+}
+
+/// The email of a user who may still change integrations, for a callback that
+/// arrives after the request that started it.
+async fn current_integration_writer(
+    state: &AppState,
     pool: &sqlx::SqlitePool,
-) -> Result<(), (StatusCode, Json<ApiError>)> {
+    user_id: &str,
+) -> Option<String> {
+    let row = sqlx::query("SELECT email, role FROM users WHERE id = ?1 AND status = 'active'")
+        .bind(user_id)
+        .fetch_optional(pool)
+        .await
+        .ok()??;
+    let role: String = row.get("role");
+    check_permission(&state.enforcer, &role, "integrations", "write")
+        .await
+        .ok()?;
+    Some(row.get("email"))
+}
+
+fn seal_token<T: Serialize>(value: &T, key: &[u8]) -> Result<String, anyhow::Error> {
+    let encrypted = crypto::encrypt(&serde_json::to_string(value)?, key)?;
+    // base64 is not URL-safe — use percent-encoding
+    Ok(urlencoding::encode(&encrypted).into_owned())
+}
+
+/// Decrypt and validate an expiring state token.
+fn open_token<T: serde::de::DeserializeOwned>(
+    token: &str,
+    key: &[u8],
+    max_age_secs: i64,
+    created_at: impl FnOnce(&T) -> i64,
+    expired_msg: &'static str,
+) -> Result<T, String> {
+    let decoded = urlencoding::decode(token).map_err(|e| format!("url decode: {e}"))?;
+    let json = crypto::decrypt(&decoded, key).map_err(|e| format!("decrypt: {e}"))?;
+    let state: T = serde_json::from_str(&json).map_err(|e| format!("parse: {e}"))?;
+    if now_unix() - created_at(&state) > max_age_secs {
+        return Err(expired_msg.into());
+    }
+    Ok(state)
+}
+
+/// GitHub and GitLab are for an Oore that others reach, and for one in a
+/// container, which has no folder of the computer to build from.
+pub(crate) async fn require_remote_mode(pool: &sqlx::SqlitePool) -> Result<(), ApiFailure> {
+    if crate::util::in_container() {
+        return Ok(());
+    }
     let mode = crate::instance_settings::load_runtime_mode(pool)
         .await
-        .map_err(|e| {
-            error!(error = %e, "failed to load runtime mode");
-            api_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "store_error",
-                "Failed to determine runtime mode",
-            )
-        })?;
+        .map_err(map_store_error("Failed to determine runtime mode"))?;
 
     if mode != RuntimeMode::Remote {
-        return Err(api_err(
-            StatusCode::FORBIDDEN,
+        return Err(forbidden(
             "mode_restricted",
             "Remote mode is required for GitHub/GitLab integrations",
         ));
@@ -130,13 +204,53 @@ pub(crate) async fn require_remote_mode(
     Ok(())
 }
 
+/// Validate that a redirect URL belongs to configured trusted frontend origins.
+pub(crate) fn validate_redirect_origin(
+    url: &str,
+    allowed_origins: &[String],
+) -> Result<(), ApiFailure> {
+    let parsed = url::Url::parse(url)
+        .map_err(|_| bad_request("invalid_redirect_url", "redirect_url is not a valid URL"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(bad_request(
+            "invalid_redirect_url",
+            "redirect_url must not contain credentials",
+        ));
+    }
+
+    let matches_allowed = allowed_origins.iter().any(|candidate| {
+        let Ok(candidate_url) = url::Url::parse(candidate) else {
+            return false;
+        };
+        parsed.scheme() == candidate_url.scheme()
+            && parsed.host_str() == candidate_url.host_str()
+            && parsed.port_or_known_default() == candidate_url.port_or_known_default()
+    });
+    if !matches_allowed {
+        return Err(bad_request(
+            "invalid_redirect_url",
+            "redirect_url must match a configured redirect origin",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) async fn resolve_branch_commit(
     pool: &sqlx::SqlitePool,
     encryption_key: &[u8],
     repository_id: &str,
     branch: &str,
-) -> Result<String, (StatusCode, Json<ApiError>)> {
-    let row = sqlx::query(
+) -> Result<String, ApiFailure> {
+    resolve_branch_head(pool, encryption_key, repository_id, branch)
+        .await
+        .map(|head| head.sha)
+}
+
+async fn load_linked_repository(
+    pool: &sqlx::SqlitePool,
+    repository_id: &str,
+) -> Result<sqlx::sqlite::SqliteRow, ApiFailure> {
+    sqlx::query(
         "SELECT i.id AS integration_id, i.provider, i.host_url, i.auth_mode, \
                 inst.external_id AS installation_external_id, r.external_id AS repository_external_id, \
                 r.full_name, r.html_url \
@@ -148,21 +262,22 @@ pub(crate) async fn resolve_branch_commit(
     .bind(repository_id)
     .fetch_optional(pool)
     .await
-    .map_err(|e| {
-        error!(error = %e, repository_id = %repository_id, "failed to load source revision target");
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store_error",
-            "Failed to load the linked repository",
-        )
-    })?
+    .map_err(crate::util::map_store_error("Failed to load the linked repository"))?
     .ok_or_else(|| {
-        api_err(
-            StatusCode::CONFLICT,
-            "source_unresolvable",
+        conflict("source_unresolvable",
             "The linked source is unavailable; reconnect it before triggering a build",
         )
-    })?;
+    })
+}
+
+/// The commit `branch` points at in the linked repository, with its subject.
+pub(crate) async fn resolve_branch_head(
+    pool: &sqlx::SqlitePool,
+    encryption_key: &[u8],
+    repository_id: &str,
+    branch: &str,
+) -> Result<BranchHead, ApiFailure> {
+    let row = load_linked_repository(pool, repository_id).await?;
 
     let provider: String = row.get("provider");
     let integration_id: String = row.get("integration_id");
@@ -171,8 +286,7 @@ pub(crate) async fn resolve_branch_commit(
             let path: Option<String> = row.get("html_url");
             local_git::resolve_branch_commit(
                 path.as_deref().ok_or_else(|| {
-                    api_err(
-                        StatusCode::CONFLICT,
+                    conflict(
                         "source_unresolvable",
                         "The linked local repository path is missing",
                     )
@@ -209,8 +323,7 @@ pub(crate) async fn resolve_branch_commit(
             )
             .await
         }
-        _ => Err(api_err(
-            StatusCode::CONFLICT,
+        _ => Err(conflict(
             "unsupported_provider",
             "The linked source provider cannot resolve branch revisions",
         )),
@@ -223,34 +336,8 @@ pub(crate) async fn compare_commits(
     repository_id: &str,
     base: &str,
     head: &str,
-) -> Result<Vec<CommitSummary>, (StatusCode, Json<ApiError>)> {
-    let row = sqlx::query(
-        "SELECT i.id AS integration_id, i.provider, i.host_url, i.auth_mode, \
-                inst.external_id AS installation_external_id, r.external_id AS repository_external_id, \
-                r.full_name, r.html_url \
-         FROM integration_repositories r \
-         JOIN integration_installations inst ON inst.id = r.installation_id \
-         JOIN integrations i ON i.id = inst.integration_id \
-         WHERE r.id = ?1 AND i.status = 'active'",
-    )
-    .bind(repository_id)
-    .fetch_optional(pool)
-    .await
-    .map_err(|e| {
-        error!(error = %e, repository_id = %repository_id, "failed to load source comparison target");
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store_error",
-            "Failed to load the linked repository",
-        )
-    })?
-    .ok_or_else(|| {
-        api_err(
-            StatusCode::CONFLICT,
-            "source_unresolvable",
-            "The linked source is unavailable; reconnect it before triggering a build",
-        )
-    })?;
+) -> Result<Vec<CommitSummary>, ApiFailure> {
+    let row = load_linked_repository(pool, repository_id).await?;
 
     let provider: String = row.get("provider");
     let integration_id: String = row.get("integration_id");
@@ -259,8 +346,7 @@ pub(crate) async fn compare_commits(
             let path: Option<String> = row.get("html_url");
             local_git::compare_commits(
                 path.as_deref().ok_or_else(|| {
-                    api_err(
-                        StatusCode::CONFLICT,
+                    conflict(
                         "source_unresolvable",
                         "The linked local repository path is missing",
                     )
@@ -297,8 +383,7 @@ pub(crate) async fn compare_commits(
             )
             .await
         }
-        _ => Err(api_err(
-            StatusCode::CONFLICT,
+        _ => Err(conflict(
             "unsupported_provider",
             "The linked source provider cannot compare revisions",
         )),
@@ -315,21 +400,7 @@ pub(crate) async fn changed_files(
     base: &str,
     head: &str,
 ) -> Option<Vec<String>> {
-    let row = sqlx::query(
-        "SELECT i.id AS integration_id, i.provider, i.host_url, i.auth_mode, \
-                inst.external_id AS installation_external_id, r.external_id AS repository_external_id, \
-                r.full_name \
-         FROM integration_repositories r \
-         JOIN integration_installations inst ON inst.id = r.installation_id \
-         JOIN integrations i ON i.id = inst.integration_id \
-         WHERE r.id = ?1 AND i.status = 'active'",
-    )
-    .bind(repository_id)
-    .fetch_optional(pool)
-    .await
-    .inspect_err(|error| warn!(%error, repository_id, "failed to load repository for path filters"))
-    .ok()
-    .flatten()?;
+    let row = load_linked_repository(pool, repository_id).await.ok()?;
 
     let integration_id: String = row.get("integration_id");
     let result = match row.get::<String, _>("provider").as_str() {
@@ -370,7 +441,18 @@ pub(crate) async fn changed_files(
         .flatten()
 }
 
-// ── Row conversion helpers ──────────────────────────────────────
+async fn require_integration(pool: &sqlx::SqlitePool, id: &str) -> Result<(), ApiFailure> {
+    let exists: bool = sqlx::query_scalar("SELECT COUNT(*) > 0 FROM integrations WHERE id = ?1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .map_err(map_store_error("Failed to fetch integration"))?;
+
+    if !exists {
+        return Err(not_found("not_found", "Integration not found"));
+    }
+    Ok(())
+}
 
 pub fn row_to_integration(row: &sqlx::sqlite::SqliteRow) -> Integration {
     Integration {
@@ -415,8 +497,6 @@ pub fn row_to_repository(row: &sqlx::sqlite::SqliteRow) -> IntegrationRepository
     }
 }
 
-// ── Query params ────────────────────────────────────────────────
-
 #[derive(Debug, Deserialize)]
 pub struct ListIntegrationsQuery {
     pub provider: Option<String>,
@@ -433,8 +513,6 @@ pub struct ListReposQuery {
     pub limit: Option<i64>,
     pub offset: Option<i64>,
 }
-
-// ── Common CRUD handlers ────────────────────────────────────────
 
 /// `GET /v1/integrations` — list all integrations (paginated, filterable).
 pub async fn list_integrations(
@@ -461,49 +539,31 @@ pub async fn list_integrations(
         "DESC"
     };
 
-    let mut count = QueryBuilder::<Sqlite>::new("SELECT COUNT(*) FROM integrations WHERE 1 = 1");
-    if let Some(provider) = &params.provider {
-        count.push(" AND provider = ").push_bind(provider);
-    }
-    if let Some(search) = search {
-        count
+    let push_filters = |query: &mut QueryBuilder<Sqlite>| {
+        if let Some(provider) = &params.provider {
+            query.push(" AND provider = ").push_bind(provider);
+        }
+        if let Some(search) = search {
+            query
             .push(" AND lower(COALESCE(display_name, '') || ' ' || provider || ' ' || host_url || ' ' || auth_mode || ' ' || status) LIKE ")
-            .push_bind(format!("%{}%", search.to_lowercase()));
-    }
+            .push_bind(crate::util::like_contains(&search.to_lowercase())).push(" ESCAPE '\\'");
+        }
+    };
+    let mut count = QueryBuilder::<Sqlite>::new("SELECT COUNT(*) FROM integrations WHERE 1 = 1");
+    push_filters(&mut count);
     let total: i64 = count
         .build_query_scalar()
         .fetch_one(pool)
         .await
-        .map_err(|e| {
-            error!(error = %e, "failed to count integrations");
-            api_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "store_error",
-                "Failed to list integrations",
-            )
-        })?;
+        .map_err(map_store_error("Failed to list integrations"))?;
     let active_total: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM integrations WHERE status = 'active'")
             .fetch_one(pool)
             .await
-            .map_err(|e| {
-                error!(error = %e, "failed to count active integrations");
-                api_err(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "store_error",
-                    "Failed to list integrations",
-                )
-            })?;
+            .map_err(map_store_error("Failed to list integrations"))?;
 
     let mut query = QueryBuilder::<Sqlite>::new("SELECT * FROM integrations WHERE 1 = 1");
-    if let Some(provider) = &params.provider {
-        query.push(" AND provider = ").push_bind(provider);
-    }
-    if let Some(search) = search {
-        query
-            .push(" AND lower(COALESCE(display_name, '') || ' ' || provider || ' ' || host_url || ' ' || auth_mode || ' ' || status) LIKE ")
-            .push_bind(format!("%{}%", search.to_lowercase()));
-    }
+    push_filters(&mut query);
     query
         .push(" ORDER BY ")
         .push(order)
@@ -513,14 +573,11 @@ pub async fn list_integrations(
         .push_bind(limit)
         .push(" OFFSET ")
         .push_bind(offset);
-    let rows = query.build().fetch_all(pool).await.map_err(|e| {
-        error!(error = %e, "failed to list integrations");
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store_error",
-            "Failed to list integrations",
-        )
-    })?;
+    let rows = query
+        .build()
+        .fetch_all(pool)
+        .await
+        .map_err(map_store_error("Failed to list integrations"))?;
 
     let integrations = rows.iter().map(row_to_integration).collect();
 
@@ -545,15 +602,8 @@ pub async fn get_integration(
         .bind(&id)
         .fetch_optional(pool)
         .await
-        .map_err(|e| {
-            error!(error = %e, "failed to fetch integration");
-            api_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "store_error",
-                "Failed to fetch integration",
-            )
-        })?
-        .ok_or_else(|| api_err(StatusCode::NOT_FOUND, "not_found", "Integration not found"))?;
+        .map_err(map_store_error("Failed to fetch integration"))?
+        .ok_or_else(|| not_found("not_found", "Integration not found"))?;
 
     let integration = row_to_integration(&row);
 
@@ -563,7 +613,7 @@ pub async fn get_integration(
     .bind(&id)
     .fetch_one(pool)
     .await
-    .unwrap_or(0);
+    .map_err(map_store_error("Failed to fetch integration"))?;
 
     let repository_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM integration_repositories r \
@@ -573,7 +623,7 @@ pub async fn get_integration(
     .bind(&id)
     .fetch_one(pool)
     .await
-    .unwrap_or(0);
+    .map_err(map_store_error("Failed to fetch integration"))?;
 
     let last_webhook_at: Option<i64> = sqlx::query_scalar(
         "SELECT MAX(received_at) FROM integration_webhooks WHERE integration_id = ?1",
@@ -581,7 +631,7 @@ pub async fn get_integration(
     .bind(&id)
     .fetch_one(pool)
     .await
-    .unwrap_or(None);
+    .map_err(map_store_error("Failed to fetch integration"))?;
 
     Ok(Json(IntegrationDetailResponse {
         integration,
@@ -589,6 +639,40 @@ pub async fn get_integration(
         repository_count,
         last_webhook_at,
     }))
+}
+
+/// Cancels the unassigned builds of `repository_ids`, unlinks their apps and
+/// deletes them, except those a running build still uses.
+async fn cleanup_removed_repositories(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    repository_ids: &[String],
+) -> Result<u64, sqlx::Error> {
+    if repository_ids.is_empty() {
+        return Ok(0);
+    }
+    cancel_unassigned_builds_for_removed_repositories(tx, repository_ids).await?;
+    let ids_json = serde_json::json!(repository_ids).to_string();
+    sqlx::query(
+        "UPDATE projects SET repository_id = NULL \
+         WHERE repository_id IN (SELECT value FROM json_each(?1))",
+    )
+    .bind(&ids_json)
+    .execute(&mut **tx)
+    .await?;
+
+    let deleted = sqlx::query(
+        "DELETE FROM integration_repositories \
+         WHERE id IN (SELECT value FROM json_each(?1)) \
+           AND NOT EXISTS (\
+             SELECT 1 FROM builds b \
+             WHERE b.status IN ('assigned', 'running') \
+               AND json_extract(b.config_snapshot, '$.repository_id') = integration_repositories.id\
+           )",
+    )
+    .bind(&ids_json)
+    .execute(&mut **tx)
+    .await?;
+    Ok(deleted.rows_affected())
 }
 
 pub(crate) async fn delete_integration_records(
@@ -616,6 +700,14 @@ pub(crate) async fn delete_integration_records(
     .bind(id)
     .execute(&mut *tx)
     .await?;
+    // Its webhooks go with it; the builds they started stay.
+    sqlx::query(
+        "UPDATE builds SET webhook_id = NULL WHERE webhook_id IN \
+           (SELECT id FROM integration_webhooks WHERE integration_id = ?1)",
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
     let deleted = sqlx::query("DELETE FROM integrations WHERE id = ?1")
         .bind(id)
         .execute(&mut *tx)
@@ -624,11 +716,12 @@ pub(crate) async fn delete_integration_records(
     Ok(deleted.rows_affected() > 0)
 }
 
-async fn count_active_builds_for_integration(
+/// A source cannot go while a build that needs it is on a runner.
+async fn refuse_with_active_builds(
     pool: &sqlx::SqlitePool,
     integration_id: &str,
-) -> Result<i64, sqlx::Error> {
-    sqlx::query_scalar(
+) -> Result<(), ApiFailure> {
+    let active_builds: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM builds b \
          JOIN integration_repositories r \
            ON r.id = json_extract(b.config_snapshot, '$.repository_id') \
@@ -639,6 +732,16 @@ async fn count_active_builds_for_integration(
     .bind(integration_id)
     .fetch_one(pool)
     .await
+    .map_err(map_store_error(
+        "Failed to check whether the source is in use",
+    ))?;
+    if active_builds > 0 {
+        return Err(conflict(
+            "integration_has_active_builds",
+            "This source has assigned or running builds. Let them finish, then disconnect it.",
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) async fn cancel_unassigned_builds_for_removed_repositories(
@@ -691,51 +794,23 @@ pub async fn delete_integration(
 
     let pool = &state.db;
 
-    // Verify it exists
     let row = sqlx::query("SELECT provider, display_name FROM integrations WHERE id = ?1")
         .bind(&id)
         .fetch_optional(pool)
         .await
-        .map_err(|e| {
-            error!(error = %e, "failed to fetch integration");
-            api_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "store_error",
-                "Failed to fetch integration",
-            )
-        })?
-        .ok_or_else(|| api_err(StatusCode::NOT_FOUND, "not_found", "Integration not found"))?;
+        .map_err(map_store_error("Failed to fetch integration"))?
+        .ok_or_else(|| not_found("not_found", "Integration not found"))?;
 
     let provider: String = row.get("provider");
     let display_name: Option<String> = row.get("display_name");
 
-    let active_builds = count_active_builds_for_integration(pool, &id)
-        .await
-        .map_err(|e| {
-            error!(error = %e, integration_id = %id, "failed to inspect active builds before deleting integration");
-            api_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "store_error",
-                "Failed to check whether the source is in use",
-            )
-        })?;
-    if active_builds > 0 {
-        return Err(api_err(
-            StatusCode::CONFLICT,
-            "integration_has_active_builds",
-            "This source has assigned or running builds. Let them finish, then disconnect it.",
-        ));
-    }
+    refuse_with_active_builds(pool, &id).await?;
 
     // Credentials, installations, repositories, and webhooks cascade from the integration.
-    delete_integration_records(pool, &id).await.map_err(|e| {
-        error!(error = %e, "failed to delete integration");
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store_error",
-            "Failed to delete integration",
-        )
-    })?;
+    delete_integration_records(pool, &id)
+        .await
+        .map_err(map_store_error("Failed to delete integration"))?;
+    github::forget_installation_tokens(&id);
 
     let details = serde_json::json!({
         "provider": provider,
@@ -743,7 +818,7 @@ pub async fn delete_integration(
         "deleted_by": auth.0.email,
     })
     .to_string();
-    let _ = write_audit_log(
+    crate::store::audit_event(
         pool,
         Some(&auth.0.user_id),
         "integration_deleted",
@@ -769,20 +844,7 @@ pub async fn list_repositories(
 
     let pool = &state.db;
 
-    // Verify integration exists
-    let exists: bool = sqlx::query_scalar("SELECT COUNT(*) > 0 FROM integrations WHERE id = ?1")
-        .bind(&id)
-        .fetch_one(pool)
-        .await
-        .unwrap_or(false);
-
-    if !exists {
-        return Err(api_err(
-            StatusCode::NOT_FOUND,
-            "not_found",
-            "Integration not found",
-        ));
-    }
+    require_integration(pool, &id).await?;
 
     let limit = params.limit.unwrap_or(20).clamp(1, 100);
     let offset = params.offset.unwrap_or(0).max(0);
@@ -795,20 +857,13 @@ pub async fn list_repositories(
     if let Some(search) = search {
         count
             .push(" AND lower(r.full_name || ' ' || COALESCE(r.default_branch, '') || ' ' || CASE WHEN r.is_private THEN 'private' ELSE 'public' END) LIKE ")
-            .push_bind(format!("%{}%", search.to_lowercase()));
+            .push_bind(crate::util::like_contains(&search.to_lowercase())).push(" ESCAPE '\\'");
     }
     let total: i64 = count
         .build_query_scalar()
         .fetch_one(pool)
         .await
-        .map_err(|e| {
-            error!(error = %e, "failed to count repositories");
-            api_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "store_error",
-                "Failed to list repositories",
-            )
-        })?;
+        .map_err(map_store_error("Failed to list repositories"))?;
 
     let mut query = QueryBuilder::<Sqlite>::new(
         "SELECT r.* FROM integration_repositories r JOIN integration_installations i ON i.id = r.installation_id WHERE i.integration_id = ",
@@ -817,21 +872,18 @@ pub async fn list_repositories(
     if let Some(search) = search {
         query
             .push(" AND lower(r.full_name || ' ' || COALESCE(r.default_branch, '') || ' ' || CASE WHEN r.is_private THEN 'private' ELSE 'public' END) LIKE ")
-            .push_bind(format!("%{}%", search.to_lowercase()));
+            .push_bind(crate::util::like_contains(&search.to_lowercase())).push(" ESCAPE '\\'");
     }
     query
         .push(" ORDER BY r.full_name ASC LIMIT ")
         .push_bind(limit)
         .push(" OFFSET ")
         .push_bind(offset);
-    let rows = query.build().fetch_all(pool).await.map_err(|e| {
-        error!(error = %e, "failed to list repositories");
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store_error",
-            "Failed to list repositories",
-        )
-    })?;
+    let rows = query
+        .build()
+        .fetch_all(pool)
+        .await
+        .map_err(map_store_error("Failed to list repositories"))?;
 
     let repositories = rows.iter().map(row_to_repository).collect();
 
@@ -863,20 +915,14 @@ pub async fn list_source_repositories(
             .push(" WHERE ")
             .push(search_sql)
             .push(" LIKE ")
-            .push_bind(format!("%{}%", search.to_lowercase()));
+            .push_bind(crate::util::like_contains(&search.to_lowercase()))
+            .push(" ESCAPE '\\'");
     }
     let total: i64 = count
         .build_query_scalar()
         .fetch_one(pool)
         .await
-        .map_err(|e| {
-            error!(error = %e, "failed to count source repositories");
-            api_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "store_error",
-                "Failed to list repositories",
-            )
-        })?;
+        .map_err(map_store_error("Failed to list repositories"))?;
 
     let mut query = QueryBuilder::<Sqlite>::new(
         "SELECT r.*, i.id AS source_integration_id, i.provider AS source_provider, i.host_url AS source_host_url FROM integration_repositories r JOIN integration_installations x ON x.id = r.installation_id JOIN integrations i ON i.id = x.integration_id",
@@ -886,21 +932,19 @@ pub async fn list_source_repositories(
             .push(" WHERE ")
             .push(search_sql)
             .push(" LIKE ")
-            .push_bind(format!("%{}%", search.to_lowercase()));
+            .push_bind(crate::util::like_contains(&search.to_lowercase()))
+            .push(" ESCAPE '\\'");
     }
     query
         .push(" ORDER BY r.full_name ASC, r.id ASC LIMIT ")
         .push_bind(limit)
         .push(" OFFSET ")
         .push_bind(offset);
-    let rows = query.build().fetch_all(pool).await.map_err(|e| {
-        error!(error = %e, "failed to list source repositories");
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store_error",
-            "Failed to list repositories",
-        )
-    })?;
+    let rows = query
+        .build()
+        .fetch_all(pool)
+        .await
+        .map_err(map_store_error("Failed to list repositories"))?;
 
     let repositories = rows
         .iter()
@@ -908,14 +952,7 @@ pub async fn list_source_repositories(
             let provider = row
                 .get::<String, _>("source_provider")
                 .parse::<ScmProvider>()
-                .map_err(|provider| {
-                    error!(provider, "stored integration has an invalid provider");
-                    api_err(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "store_error",
-                        "Failed to list repositories",
-                    )
-                })?;
+                .map_err(crate::util::map_store_error("Failed to list repositories"))?;
 
             Ok(SourceRepository {
                 repository: row_to_repository(row),
@@ -937,7 +974,7 @@ pub async fn repository_avatar(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
     Path(id): Path<String>,
-) -> Result<Response, (StatusCode, Json<ApiError>)> {
+) -> Result<Response, ApiFailure> {
     check_permission(&state.enforcer, &auth.0.role, "integrations", "read").await?;
 
     let pool = state.db.clone();
@@ -951,32 +988,15 @@ pub async fn repository_avatar(
     .bind(&id)
     .fetch_optional(&pool)
     .await
-    .map_err(|e| {
-        error!(error = %e, repository_id = %id, "failed to load GitLab repository avatar");
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store_error",
-            "Failed to load the repository avatar",
-        )
-    })?
-    .ok_or_else(|| {
-        api_err(
-            StatusCode::NOT_FOUND,
-            "not_found",
-            "GitLab repository avatar not found",
-        )
-    })?;
+    .map_err(crate::util::map_store_error(
+        "Failed to load the repository avatar",
+    ))?
+    .ok_or_else(|| not_found("not_found", "GitLab repository avatar not found"))?;
 
     let avatar_url: Option<String> = row.get("avatar_url");
     let avatar_url = avatar_url
         .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| {
-            api_err(
-                StatusCode::NOT_FOUND,
-                "not_found",
-                "GitLab repository avatar not found",
-            )
-        })?;
+        .ok_or_else(|| not_found("not_found", "GitLab repository avatar not found"))?;
     let (content_type, body) = gitlab::fetch_repository_avatar(
         &pool,
         &state.encryption_key,
@@ -993,14 +1013,10 @@ pub async fn repository_avatar(
         .header(header::CONTENT_TYPE, content_type)
         .header(header::CACHE_CONTROL, "private, max-age=3600")
         .body(Body::from(body))
-        .map_err(|e| {
-            error!(error = %e, "failed to build repository avatar response");
-            api_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "response_error",
-                "Failed to return the repository avatar",
-            )
-        })
+        .map_err(log_internal_err(
+            "response_error",
+            "Failed to return the repository avatar",
+        ))
 }
 
 /// `GET /v1/integrations/{id}/installations` — list installations for an integration.
@@ -1013,20 +1029,7 @@ pub async fn list_installations(
 
     let pool = &state.db;
 
-    // Verify integration exists
-    let exists: bool = sqlx::query_scalar("SELECT COUNT(*) > 0 FROM integrations WHERE id = ?1")
-        .bind(&id)
-        .fetch_one(pool)
-        .await
-        .unwrap_or(false);
-
-    if !exists {
-        return Err(api_err(
-            StatusCode::NOT_FOUND,
-            "not_found",
-            "Integration not found",
-        ));
-    }
+    require_integration(pool, &id).await?;
 
     let rows = sqlx::query(
         "SELECT * FROM integration_installations WHERE integration_id = ?1 ORDER BY created_at DESC",
@@ -1034,10 +1037,7 @@ pub async fn list_installations(
     .bind(&id)
     .fetch_all(pool)
     .await
-    .map_err(|e| {
-        error!(error = %e, "failed to list installations");
-        api_err(StatusCode::INTERNAL_SERVER_ERROR, "store_error", "Failed to list installations")
-    })?;
+    .map_err(map_store_error("Failed to list installations"))?;
 
     let installations = rows.iter().map(row_to_installation).collect();
 
@@ -1064,29 +1064,20 @@ pub async fn sync_installations(
             .bind(&id)
             .fetch_optional(&pool)
             .await
-            .map_err(|e| {
-                error!(error = %e, "failed to fetch integration provider");
-                api_err(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "store_error",
-                    "Failed to fetch integration",
-                )
-            })?;
+            .map_err(map_store_error("Failed to fetch integration"))?;
 
-    let provider = provider
-        .ok_or_else(|| api_err(StatusCode::NOT_FOUND, "not_found", "Integration not found"))?;
+    let provider = provider.ok_or_else(|| not_found("not_found", "Integration not found"))?;
 
     let installations = match provider.as_str() {
         "github" => github::perform_sync(&pool, &state.encryption_key, &id)
             .await
             .map_err(|msg| {
                 error!(error = %msg, "sync failed");
-                api_err(StatusCode::BAD_GATEWAY, "sync_failed", msg)
+                bad_gateway("sync_failed", msg)
             })?,
         "gitlab" => gitlab::perform_sync_installations(&pool, &state.encryption_key, &id).await?,
         other => {
-            return Err(api_err(
-                StatusCode::BAD_REQUEST,
+            return Err(bad_request(
                 "invalid_provider",
                 format!("Unsupported integration provider: {other}"),
             ));

@@ -1,5 +1,0 @@
-{
-  "title": "OIDC",
-  "pagesIndex": "index",
-  "pages": ["index", "google", "entra", "okta", "auth0", "keycloak"]
-}

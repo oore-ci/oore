@@ -6,17 +6,13 @@ use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
-use oore_contract::{ApiError, BuildFailureHint, BuildFailureHintResponse, StepResult};
+use oore_contract::{BuildFailureHint, BuildFailureHintResponse, StepResult};
 use sqlx::{Row, SqlitePool};
-use tracing::error;
 
 use crate::AppState;
 use crate::extractors::AuthUser;
 use crate::logs::require_build_log_read;
-use crate::util::api_err;
-
-type ApiResult<T> = Result<Json<T>, (StatusCode, Json<ApiError>)>;
+use crate::util::{ApiResult, map_store_error};
 
 /// Log rows read from the end of a build; the failure is near the end.
 const MAX_LOG_ROWS: i64 = 20_000;
@@ -51,28 +47,28 @@ const PATTERNS: &[Pattern] = &[
         category: "signing",
         cause: "Xcode found no certificate to sign with.",
         fix: Some(
-            "Check the pipeline's iOS signing: the certificate must match the profile's team and type.",
+            "Check the signing files on the app's Settings tab: the certificate must match the profile's team and type.",
         ),
     },
     Pattern {
         needle: "provisioning profile",
         category: "signing",
         cause: "The provisioning profile does not fit this app or certificate.",
-        fix: Some(
-            "Check the bundle ID, team and expiry of the profile in the pipeline's iOS signing.",
-        ),
+        fix: Some("Check the bundle ID, team and expiry of the profile on the app's Settings tab."),
     },
     Pattern {
         needle: "code signing is required",
         category: "signing",
         cause: "Xcode needs signing for this build and none was set up.",
-        fix: Some("Add iOS signing to the pipeline, or build with --no-codesign."),
+        fix: Some(
+            "Add iOS signing files on the app's Settings tab and name them under `signing` in `.oore.yaml`, or build with --no-codesign.",
+        ),
     },
     Pattern {
         needle: "keystore was tampered with",
         category: "signing",
         cause: "The Android keystore password is wrong.",
-        fix: Some("Re-enter the keystore and key passwords in the pipeline's Android signing."),
+        fix: Some("Add the keystore again with the right passwords on the app's Settings tab."),
     },
     Pattern {
         needle: "cocoapods could not find compatible versions",
@@ -172,14 +168,6 @@ const PATTERNS: &[Pattern] = &[
     },
 ];
 
-fn trimmed(line: &str) -> String {
-    let line = line.trim();
-    if line.chars().count() <= MAX_LINE_CHARS {
-        return line.to_string();
-    }
-    line.chars().take(MAX_LINE_CHARS).collect::<String>() + "…"
-}
-
 fn hint(
     step: Option<&str>,
     line: &str,
@@ -190,7 +178,7 @@ fn hint(
 ) -> BuildFailureHint {
     BuildFailureHint {
         step: step.map(str::to_string),
-        line: trimmed(line),
+        line: crate::util::shortened(line.trim(), MAX_LINE_CHARS),
         sequence,
         category: category.to_string(),
         cause: cause.to_string(),
@@ -198,11 +186,16 @@ fn hint(
     }
 }
 
-fn step_started(line: &str) -> Option<String> {
+pub(crate) fn step_started(line: &str) -> Option<String> {
+    step_marker(line).and_then(|(started, name)| started.then_some(name))
+}
+
+/// The step that starts (true) or ends (false) with this log line.
+pub(crate) fn step_marker(line: &str) -> Option<(bool, String)> {
     let json = line.trim().strip_prefix(STEP_MARKER)?;
     let value: serde_json::Value = serde_json::from_str(json).ok()?;
-    (value.get("event")?.as_str()? == "start")
-        .then(|| value.get("name")?.as_str().map(str::to_string))?
+    let name = value.get("name")?.as_str()?.to_string();
+    Some((value.get("event")?.as_str()? == "start", name))
 }
 
 /// A Dart compile error: `lib/main.dart:12:5: Error: ...`.
@@ -220,6 +213,7 @@ pub(crate) fn find_hint<'a>(
 ) -> Option<BuildFailureHint> {
     let mut current: Option<String> = None;
     let mut known: Option<BuildFailureHint> = None;
+    let mut gradle: Option<BuildFailureHint> = None;
     let mut generic: Option<BuildFailureHint> = None;
     let mut gradle_wrong_next = false;
     for (sequence, text) in lines {
@@ -237,30 +231,11 @@ pub(crate) fn find_hint<'a>(
             if lower.is_empty() {
                 continue;
             }
-            if gradle_wrong_next {
-                gradle_wrong_next = false;
-                if known.is_none() {
-                    if let Some(pattern) = PATTERNS.iter().find(|p| lower.contains(p.needle)) {
-                        known = Some(hint(
-                            step,
-                            line,
-                            sequence,
-                            pattern.category,
-                            pattern.cause,
-                            pattern.fix,
-                        ));
-                    } else {
-                        known = Some(hint(
-                            step,
-                            line,
-                            sequence,
-                            "gradle",
-                            "A Gradle task failed.",
-                            None,
-                        ));
-                    }
-                }
-                continue;
+            let found =
+                |category, cause, fix| Some(hint(step, line, sequence, category, cause, fix));
+            // Gradle often names only the task here and the cause further down.
+            if std::mem::take(&mut gradle_wrong_next) && gradle.is_none() {
+                gradle = found("gradle", "A Gradle task failed.", None);
             }
             if lower == "* what went wrong:" {
                 gradle_wrong_next = true;
@@ -268,23 +243,9 @@ pub(crate) fn find_hint<'a>(
             }
             if known.is_none() {
                 if let Some(pattern) = PATTERNS.iter().find(|p| lower.contains(p.needle)) {
-                    known = Some(hint(
-                        step,
-                        line,
-                        sequence,
-                        pattern.category,
-                        pattern.cause,
-                        pattern.fix,
-                    ));
+                    known = found(pattern.category, pattern.cause, pattern.fix);
                 } else if is_dart_error(&lower) {
-                    known = Some(hint(
-                        step,
-                        line,
-                        sequence,
-                        "dart",
-                        "Dart code failed to compile.",
-                        None,
-                    ));
+                    known = found("dart", "Dart code failed to compile.", None);
                 }
             }
             if generic.is_none()
@@ -292,18 +253,11 @@ pub(crate) fn find_hint<'a>(
                     || lower.contains(" error:")
                     || lower.starts_with("failure:"))
             {
-                generic = Some(hint(
-                    step,
-                    line,
-                    sequence,
-                    "other",
-                    "The step stopped at this error.",
-                    None,
-                ));
+                generic = found("other", "The step stopped at this error.", None);
             }
         }
     }
-    known.or(generic)
+    known.or(gradle).or(generic)
 }
 
 /// `GET /v1/builds/{build_id}/failure-hint`
@@ -316,14 +270,7 @@ pub async fn get_build_failure_hint(
     load_failure_hint(&state.db, &build_id)
         .await
         .map(|hint| Json(BuildFailureHintResponse { hint }))
-        .map_err(|e| {
-            error!(error = %e, "Failed to read the build log");
-            api_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "store_error",
-                "Failed to read the build log",
-            )
-        })
+        .map_err(map_store_error("Failed to read the build log"))
 }
 
 pub(crate) async fn load_failure_hint(
@@ -401,6 +348,22 @@ mod tests {
         assert_eq!(hint.category, "gradle");
         assert_eq!(hint.sequence, 3);
         assert_eq!(hint.step.as_deref(), Some("Build Android"));
+    }
+
+    #[test]
+    fn a_cause_gradle_names_further_down_beats_the_task() {
+        let log = [
+            start("Build Android"),
+            "* What went wrong:".to_string(),
+            "Execution failed for task ':app:mergeReleaseResources'.".to_string(),
+            "> java.io.IOException: No space left on device".to_string(),
+        ];
+        let hint = find_hint(
+            log.iter().enumerate().map(|(i, l)| (i as i64, l.as_str())),
+            Some("Build Android"),
+        )
+        .unwrap();
+        assert_eq!((hint.category.as_str(), hint.sequence), ("disk", 3));
     }
 
     #[test]

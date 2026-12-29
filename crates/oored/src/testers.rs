@@ -7,14 +7,14 @@ use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use oore_contract::{
-    ApiError, ArtifactInstall, ArtifactInstallPlatform, BuildPlatform, BuildShare,
-    BuildShareRecipient, CreateLatestInstallLinkRequest, LatestInstallLink,
-    ListArtifactInstallsResponse, ListBuildSharesResponse, ListLatestInstallLinksResponse,
-    ListRecentFeedbackResponse, ListTesterGroupsResponse, RecentFeedback, SendBuildToGroupRequest,
-    TesterGroup, TesterGroupMember, TesterGroupRequest,
+    ArtifactInstall, ArtifactInstallPlatform, BuildPlatform, BuildShare, BuildShareRecipient,
+    CreateLatestInstallLinkRequest, LatestInstallLink, ListArtifactInstallsResponse,
+    ListBuildSharesResponse, ListLatestInstallLinksResponse, ListRecentFeedbackResponse,
+    ListTesterGroupsResponse, RecentFeedback, SendBuildToGroupRequest, TesterGroup,
+    TesterGroupMember, TesterGroupRequest,
 };
 use serde::Deserialize;
 use sqlx::{Row, SqlitePool};
@@ -22,30 +22,24 @@ use tracing::{error, warn};
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::artifact_tokens::ValidatedDownloadToken;
-use crate::extractors::AuthUser;
-use crate::personal::{html_escape, queue_email, visible_projects};
-use crate::project_rbac::{
-    ProjectPermission, require_pipeline_project_permission, require_project_permission,
-    resolve_effective_project_role,
+use crate::artifact_tokens::{
+    ValidatedDownloadToken, claim_single_use_token, download_via_scoped_token,
+    validate_download_token,
 };
-use crate::store::write_audit_log;
+use crate::extractors::AuthUser;
+use crate::personal::{queue_email, visible_projects};
+use crate::project_rbac::{ProjectPermission, require_pipeline_project_permission};
 use crate::token::{generate_token, hash_token};
-use crate::util::{api_err, now_unix};
-
-type ApiResult<T> = Result<Json<T>, (StatusCode, Json<ApiError>)>;
-type ApiErr = (StatusCode, Json<ApiError>);
+use crate::util::{
+    ApiFailure, ApiResult, SqliteRowExt, bad_request, conflict, forbidden, html_escape,
+    internal_err, map_store_error, not_found, now_unix,
+};
 
 const MAX_GROUP_NAME: usize = 80;
 const MAX_SHARE_MESSAGE: usize = 1000;
 const MAX_BRANCH: usize = 255;
 
-fn store_error(message: &'static str) -> impl FnOnce(sqlx::Error) -> ApiErr {
-    move |e| {
-        error!(error = %e, "{message}");
-        api_err(StatusCode::INTERNAL_SERVER_ERROR, "store_error", message)
-    }
-}
+use map_store_error as store_error;
 
 fn is_admin(role: &str) -> bool {
     role == "owner" || role == "admin"
@@ -56,26 +50,13 @@ async fn require_build_permission(
     auth: &AuthUser,
     build_id: &str,
     permission: ProjectPermission,
-) -> Result<String, ApiErr> {
-    let project_id: String = sqlx::query_scalar("SELECT project_id FROM builds WHERE id = ?1")
-        .bind(build_id)
-        .fetch_optional(&state.db)
+) -> Result<String, ApiFailure> {
+    let project_id = crate::logs::load_build_project_id(&state.db, build_id).await?;
+    crate::project_rbac::require_project_access(&state.db, &auth.0, &project_id, permission)
         .await
-        .map_err(store_error("Failed to load the build"))?
-        .ok_or_else(|| api_err(StatusCode::NOT_FOUND, "not_found", "Build not found"))?;
-    let effective = resolve_effective_project_role(
-        &state.db,
-        &auth.0.user_id,
-        &auth.0.role,
-        &project_id,
-        &auth.0.auth_source,
-    )
-    .await?;
-    require_project_permission(&effective, permission)?;
+        .map_err(crate::project_rbac::hide_build)?;
     Ok(project_id)
 }
-
-// ── Installs ────────────────────────────────────────────────────
 
 /// Record an install through a download token, once per token. Install page
 /// tokens belong to the person installing; a share or latest link could be
@@ -129,14 +110,11 @@ pub async fn list_build_installs(
     }))
 }
 
-// ── Latest links ────────────────────────────────────────────────
-
-fn platform_str(platform: BuildPlatform) -> Result<&'static str, ApiErr> {
+fn platform_str(platform: BuildPlatform) -> Result<&'static str, ApiFailure> {
     match platform {
         BuildPlatform::Android => Ok("android"),
         BuildPlatform::Ios => Ok("ios"),
-        BuildPlatform::Macos => Err(api_err(
-            StatusCode::BAD_REQUEST,
+        BuildPlatform::Macos => Err(bad_request(
             "invalid_input",
             "Latest links install on a phone: choose Android or iOS",
         )),
@@ -151,15 +129,17 @@ fn parse_platform(value: &str) -> BuildPlatform {
     }
 }
 
-async fn public_base(pool: &SqlitePool) -> String {
+/// The address people open install and download links at.
+pub(crate) async fn public_base(pool: &SqlitePool) -> Result<String, ApiFailure> {
     let settings = crate::instance_settings::load_effective_external_access_network_settings(pool)
         .await
-        .ok();
-    settings
-        .and_then(|settings| settings.artifact_delivery_url.or(settings.public_url))
+        .map_err(store_error("Failed to load the public address"))?;
+    Ok(settings
+        .artifact_delivery_url
+        .or(settings.public_url)
         .unwrap_or_else(|| "http://127.0.0.1:8787".to_string())
         .trim_end_matches('/')
-        .to_string()
+        .to_string())
 }
 
 fn link_from_row(row: &sqlx::sqlite::SqliteRow, url: Option<String>) -> LatestInstallLink {
@@ -189,9 +169,7 @@ pub async fn list_latest_links(
 ) -> ApiResult<ListLatestInstallLinksResponse> {
     require_pipeline_project_permission(
         &state.db,
-        &auth.0.user_id,
-        &auth.0.role,
-        &auth.0.auth_source,
+        &auth.0,
         &pipeline_id,
         ProjectPermission::ReadArtifacts,
     )
@@ -219,28 +197,23 @@ pub async fn create_latest_link(
 ) -> ApiResult<LatestInstallLink> {
     let project_id = require_pipeline_project_permission(
         &state.db,
-        &auth.0.user_id,
-        &auth.0.role,
-        &auth.0.auth_source,
+        &auth.0,
         &pipeline_id,
         ProjectPermission::WriteArtifacts,
     )
     .await?;
     let platform = platform_str(req.platform)?;
-    let branch = req
-        .branch
-        .map(|branch| branch.trim().to_string())
-        .filter(|branch| !branch.is_empty());
+    let branch = crate::util::trim_opt(req.branch);
     if branch
         .as_ref()
         .is_some_and(|branch| branch.len() > MAX_BRANCH)
     {
-        return Err(api_err(
-            StatusCode::BAD_REQUEST,
+        return Err(bad_request(
             "invalid_input",
             "branch must be at most 255 characters",
         ));
     }
+    let base = public_base(&state.db).await?;
     let id = Uuid::new_v4().to_string();
     let token = generate_token();
     let now = now_unix();
@@ -261,7 +234,7 @@ pub async fn create_latest_link(
     .execute(&state.db)
     .await
     .map_err(store_error("Failed to create the latest link"))?;
-    let _ = write_audit_log(
+    crate::store::audit_event(
         &state.db,
         Some(&auth.0.user_id),
         "latest_install_link_created",
@@ -273,7 +246,7 @@ pub async fn create_latest_link(
         ),
     )
     .await;
-    let url = format!("{}/install/latest/{token}", public_base(&state.db).await);
+    let url = format!("{base}/install/latest/{token}");
     let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {LINK_COLUMNS} FROM latest_install_links l \
          LEFT JOIN users u ON u.id = l.created_by WHERE l.id = ?1"
@@ -290,19 +263,17 @@ pub async fn delete_latest_link(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
     Path(link_id): Path<String>,
-) -> Result<StatusCode, ApiErr> {
+) -> Result<StatusCode, ApiFailure> {
     let pipeline_id: String =
         sqlx::query_scalar("SELECT pipeline_id FROM latest_install_links WHERE id = ?1")
             .bind(&link_id)
             .fetch_optional(&state.db)
             .await
             .map_err(store_error("Failed to load the latest link"))?
-            .ok_or_else(|| api_err(StatusCode::NOT_FOUND, "not_found", "Link not found"))?;
+            .ok_or_else(|| not_found("not_found", "Link not found"))?;
     require_pipeline_project_permission(
         &state.db,
-        &auth.0.user_id,
-        &auth.0.role,
-        &auth.0.auth_source,
+        &auth.0,
         &pipeline_id,
         ProjectPermission::WriteArtifacts,
     )
@@ -312,7 +283,7 @@ pub async fn delete_latest_link(
         .execute(&state.db)
         .await
         .map_err(store_error("Failed to delete the latest link"))?;
-    let _ = write_audit_log(
+    crate::store::audit_event(
         &state.db,
         Some(&auth.0.user_id),
         "latest_install_link_deleted",
@@ -358,7 +329,7 @@ async fn newest_artifact(
     }))
 }
 
-fn install_page(title: &str, detail: &str, button: Option<(&str, &str)>) -> Response {
+pub(crate) fn install_page(title: &str, detail: &str, button: Option<(&str, &str)>) -> Response {
     let button = button.map_or_default(|(href, label)| {
         format!(
             "<a href=\"{}\" style=\"display:inline-block;margin-top:20px;padding:12px 22px;\
@@ -472,7 +443,91 @@ pub async fn open_latest_link(
     install_page(&title, &detail, Some((&link.install_url, label)))
 }
 
-// ── Tester groups ───────────────────────────────────────────────
+/// The browser a person opens a link with on an iPhone or iPad.
+#[derive(Debug, PartialEq, Eq)]
+enum IphoneBrowser {
+    /// Safari, Chrome and other full browsers, which hand installs to iOS.
+    Full,
+    /// A browser inside another app, which may swallow the install prompt.
+    Embedded,
+}
+
+/// Tells browsers apart the way the web app does. The system's own installer
+/// and command line tools ask for the file, not for a page, and get `None`.
+fn iphone_browser(headers: &HeaderMap) -> Option<IphoneBrowser> {
+    let text = |name| headers.get(name).and_then(|value| value.to_str().ok());
+    let agent = text(header::USER_AGENT)?;
+    let person = text(header::ACCEPT)?.contains("text/html")
+        && agent.contains("Mozilla/")
+        && ["iPhone", "iPad", "iPod"]
+            .iter()
+            .any(|it| agent.contains(it));
+    if !person {
+        return None;
+    }
+    const APPS: [&str; 8] = [
+        "FBAN",
+        "FBAV",
+        "FB_IAB",
+        "Instagram",
+        "GSA",
+        "Line",
+        "MicroMessenger",
+        "Snapchat",
+    ];
+    // Full browsers carry a Safari token; a bare embedded one drops it.
+    let embedded = !agent.contains("Safari/")
+        || agent
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .any(|word| APPS.contains(&word));
+    Some(if embedded {
+        IphoneBrowser::Embedded
+    } else {
+        IphoneBrowser::Full
+    })
+}
+
+/// `GET /install/artifact/{token}` — the file behind a download token. An
+/// iPhone cannot install an IPA it downloads, so a share link to an ad hoc IPA
+/// opens a page with an install button there. Everything else gets the file.
+pub async fn open_artifact_link(
+    State(state): State<Arc<AppState>>,
+    Path(token): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiFailure> {
+    if let Some(browser) = iphone_browser(&headers)
+        && let Ok(Some(share)) = validate_download_token(&state.db, &token).await
+        && share.purpose == "share_link"
+        && share.artifact_type == "ipa"
+        && let Ok(link) = crate::artifact_install::install_link_for_share(&state, &share).await
+    {
+        let embedded = browser == IphoneBrowser::Embedded;
+        if share.single_use && embedded {
+            // Its one use must not be lost to a browser that cannot install.
+            return Ok(install_page(
+                &share.artifact_name,
+                "This link works once. Open it in Safari or Chrome to install the app.",
+                None,
+            ));
+        }
+        // A one-time link that someone else just used is refused below.
+        if !share.single_use || claim_single_use_token(&state.db, &share.token_hash).await? {
+            let detail = if share.single_use {
+                "This link works once. Install the app on a registered iPhone before you close this page."
+            } else if embedded {
+                "If the iOS install prompt does not appear, open this link in Safari or Chrome."
+            } else {
+                "Use a registered iPhone, then confirm the iOS install prompt."
+            };
+            return Ok(install_page(
+                &share.artifact_name,
+                detail,
+                Some((&link.install_url, "Install")),
+            ));
+        }
+    }
+    download_via_scoped_token(State(state), Path(token)).await
+}
 
 async fn load_groups(
     pool: &SqlitePool,
@@ -519,10 +574,9 @@ async fn load_groups(
         .collect())
 }
 
-fn require_not_tester(auth: &AuthUser) -> Result<(), ApiErr> {
+fn require_not_tester(auth: &AuthUser) -> Result<(), ApiFailure> {
     if auth.0.role == "qa_viewer" {
-        return Err(api_err(
-            StatusCode::FORBIDDEN,
+        return Err(forbidden(
             "insufficient_role",
             "You do not have permission to perform this action",
         ));
@@ -543,11 +597,10 @@ pub async fn list_tester_groups(
     }))
 }
 
-fn validate_group(req: &TesterGroupRequest) -> Result<String, ApiErr> {
+fn validate_group(req: &TesterGroupRequest) -> Result<String, ApiFailure> {
     let name = req.name.trim().to_string();
     if name.is_empty() || name.chars().count() > MAX_GROUP_NAME {
-        return Err(api_err(
-            StatusCode::BAD_REQUEST,
+        return Err(bad_request(
             "invalid_input",
             "name must be 1 to 80 characters",
         ));
@@ -562,7 +615,7 @@ async fn save_group(
     name: &str,
     member_user_ids: &[String],
     create: bool,
-) -> Result<(), ApiErr> {
+) -> Result<(), ApiFailure> {
     let now = now_unix();
     let mut tx = state
         .db
@@ -590,16 +643,11 @@ async fn save_group(
     };
     match saved {
         Ok(result) if result.rows_affected() == 0 => {
-            return Err(api_err(
-                StatusCode::NOT_FOUND,
-                "not_found",
-                "Tester group not found",
-            ));
+            return Err(not_found("not_found", "Tester group not found"));
         }
         Ok(_) => {}
         Err(sqlx::Error::Database(e)) if e.is_unique_violation() => {
-            return Err(api_err(
-                StatusCode::CONFLICT,
+            return Err(conflict(
                 "name_taken",
                 "A tester group with this name already exists",
             ));
@@ -625,7 +673,7 @@ async fn save_group(
     tx.commit()
         .await
         .map_err(store_error("Failed to save the tester group"))?;
-    let _ = write_audit_log(
+    crate::store::audit_event(
         &state.db,
         Some(&auth.0.user_id),
         if create {
@@ -648,7 +696,7 @@ async fn one_group(pool: &SqlitePool, group_id: &str) -> ApiResult<TesterGroup> 
         .into_iter()
         .next()
         .map(Json)
-        .ok_or_else(|| api_err(StatusCode::NOT_FOUND, "not_found", "Tester group not found"))
+        .ok_or_else(|| not_found("not_found", "Tester group not found"))
 }
 
 /// `POST /v1/tester-groups` — owners and admins.
@@ -682,7 +730,7 @@ pub async fn delete_tester_group(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
     Path(group_id): Path<String>,
-) -> Result<StatusCode, ApiErr> {
+) -> Result<StatusCode, ApiFailure> {
     auth.require_role(&["owner", "admin"])?;
     let result = sqlx::query("DELETE FROM tester_groups WHERE id = ?1")
         .bind(&group_id)
@@ -690,13 +738,9 @@ pub async fn delete_tester_group(
         .await
         .map_err(store_error("Failed to delete the tester group"))?;
     if result.rows_affected() == 0 {
-        return Err(api_err(
-            StatusCode::NOT_FOUND,
-            "not_found",
-            "Tester group not found",
-        ));
+        return Err(not_found("not_found", "Tester group not found"));
     }
-    let _ = write_audit_log(
+    crate::store::audit_event(
         &state.db,
         Some(&auth.0.user_id),
         "tester_group_deleted",
@@ -707,8 +751,6 @@ pub async fn delete_tester_group(
     .await;
     Ok(StatusCode::NO_CONTENT)
 }
-
-// ── Sending a build to a group ──────────────────────────────────
 
 async fn load_shares(pool: &SqlitePool, build_id: &str) -> Result<Vec<BuildShare>, sqlx::Error> {
     let shares = sqlx::query(
@@ -750,7 +792,7 @@ async fn load_shares(pool: &SqlitePool, build_id: &str) -> Result<Vec<BuildShare
                     email: row.get("email"),
                     name: row.get("display_name"),
                     installed_at: row.get("installed_at"),
-                    no_access: row.get::<i64, _>("no_access") != 0,
+                    no_access: row.flag("no_access"),
                 })
                 .collect(),
         });
@@ -834,16 +876,12 @@ pub async fn send_build_to_group(
     let project_id =
         require_build_permission(&state, &auth, &build_id, ProjectPermission::WriteArtifacts)
             .await?;
-    let message = req
-        .message
-        .map(|message| message.trim().to_string())
-        .filter(|message| !message.is_empty());
+    let message = crate::util::trim_opt(req.message);
     if message
         .as_ref()
         .is_some_and(|message| message.chars().count() > MAX_SHARE_MESSAGE)
     {
-        return Err(api_err(
-            StatusCode::BAD_REQUEST,
+        return Err(bad_request(
             "invalid_input",
             "message must be at most 1000 characters",
         ));
@@ -858,8 +896,7 @@ pub async fn send_build_to_group(
     .await
     .map_err(store_error("Failed to load the build"))?;
     if build.get::<String, _>("status") != "succeeded" {
-        return Err(api_err(
-            StatusCode::CONFLICT,
+        return Err(conflict(
             "build_not_succeeded",
             "Only a succeeded build can be sent to testers",
         ));
@@ -879,11 +916,7 @@ pub async fn send_build_to_group(
             .await
             .map_err(store_error("Failed to load the tester group"))?;
     if !group_exists {
-        return Err(api_err(
-            StatusCode::NOT_FOUND,
-            "not_found",
-            "Tester group not found",
-        ));
+        return Err(not_found("not_found", "Tester group not found"));
     }
 
     let build_number: i64 = build.get("build_number");
@@ -969,7 +1002,7 @@ pub async fn send_build_to_group(
             url: format!("/builds/{build_id}"),
         },
     );
-    let _ = write_audit_log(
+    crate::store::audit_event(
         pool,
         Some(&auth.0.user_id),
         "build_sent_to_testers",
@@ -987,21 +1020,20 @@ pub async fn send_build_to_group(
         .into_iter()
         .find(|share| share.id == share_id)
         .map(Json)
-        .ok_or_else(|| {
-            api_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "store_error",
-                "Failed to load the share",
-            )
-        })
+        .ok_or_else(|| internal_err("store_error", "Failed to load the share"))
 }
-
-// ── Recent feedback ─────────────────────────────────────────────
 
 #[derive(Debug, Deserialize)]
 pub struct RecentFeedbackQuery {
     pub days: Option<i64>,
 }
+
+/// Notes since ?1 on builds of the apps ?2, newest first. `CROSS JOIN` starts
+/// at the notes: there are few, and an instance can have many builds.
+const RECENT_FEEDBACK_SQL: &str = "SELECT f.id, b.project_id, b.build_number \
+     FROM build_feedback f CROSS JOIN builds b ON b.id = f.build_id \
+     WHERE f.created_at >= ?1 AND b.project_id IN (SELECT value FROM json_each(?2)) \
+     ORDER BY f.created_at DESC LIMIT 100";
 
 /// `GET /v1/feedback/recent` — tester feedback from the last `days` (1 to
 /// 30, default 7) on apps the caller can see, newest first.
@@ -1019,15 +1051,13 @@ pub async fn list_recent_feedback(
             .map_err(store_error("Failed to load apps"))?
             .into_iter()
             .collect();
-    let rows = sqlx::query(
-        "SELECT f.id, b.project_id, b.build_number FROM build_feedback f \
-         JOIN builds b ON b.id = f.build_id WHERE f.created_at >= ?1 \
-         ORDER BY f.created_at DESC LIMIT 100",
-    )
-    .bind(since)
-    .fetch_all(&state.db)
-    .await
-    .map_err(store_error("Failed to load feedback"))?;
+    let project_ids: Vec<&String> = projects.keys().collect();
+    let rows = sqlx::query(RECENT_FEEDBACK_SQL)
+        .bind(since)
+        .bind(serde_json::json!(project_ids).to_string())
+        .fetch_all(&state.db)
+        .await
+        .map_err(store_error("Failed to load feedback"))?;
     let mut feedback = Vec::new();
     for row in rows {
         let project_id: String = row.get("project_id");
@@ -1050,14 +1080,12 @@ pub async fn list_recent_feedback(
     Ok(Json(ListRecentFeedbackResponse { feedback }))
 }
 
-// ── Keeping a build ─────────────────────────────────────────────
-
 /// `PUT /v1/builds/{build_id}/keep` — retention never removes this build.
 pub async fn keep_build(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
     Path(build_id): Path<String>,
-) -> Result<StatusCode, ApiErr> {
+) -> Result<StatusCode, ApiFailure> {
     set_kept(&state, &auth, &build_id, true).await
 }
 
@@ -1066,7 +1094,7 @@ pub async fn unkeep_build(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
     Path(build_id): Path<String>,
-) -> Result<StatusCode, ApiErr> {
+) -> Result<StatusCode, ApiFailure> {
     set_kept(&state, &auth, &build_id, false).await
 }
 
@@ -1075,7 +1103,7 @@ async fn set_kept(
     auth: &AuthUser,
     build_id: &str,
     keep: bool,
-) -> Result<StatusCode, ApiErr> {
+) -> Result<StatusCode, ApiFailure> {
     require_build_permission(state, auth, build_id, ProjectPermission::WriteArtifacts).await?;
     let now = now_unix();
     sqlx::query(
@@ -1089,7 +1117,7 @@ async fn set_kept(
     .execute(&state.db)
     .await
     .map_err(store_error("Failed to update the build"))?;
-    let _ = write_audit_log(
+    crate::store::audit_event(
         &state.db,
         Some(&auth.0.user_id),
         if keep { "build_kept" } else { "build_unkept" },
@@ -1102,7 +1130,7 @@ async fn set_kept(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1127,5 +1155,234 @@ mod tests {
     fn latest_links_are_for_phones() {
         assert_eq!(platform_str(BuildPlatform::Ios).unwrap(), "ios");
         assert!(platform_str(BuildPlatform::Macos).is_err());
+    }
+
+    #[tokio::test]
+    async fn recent_feedback_starts_at_the_notes() {
+        let pool = crate::store::test_db::pool().await;
+        let plan: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN QUERY PLAN {RECENT_FEEDBACK_SQL}"
+        )))
+        .bind(0)
+        .bind("[]")
+        .fetch_all(&pool)
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.get("detail"))
+        .collect();
+        assert!(plan[0].starts_with("SCAN f"), "{plan:#?}");
+        assert!(
+            plan[1].starts_with("SEARCH b USING INDEX sqlite_autoindex_builds_1 (id=?)"),
+            "{plan:#?}"
+        );
+    }
+
+    /// The daemon with one ad hoc IPA (`ipa`), one App Store IPA
+    /// (`store-ipa`) and one APK (`apk`), reached over HTTPS from outside.
+    pub(crate) async fn daemon_with_files() -> (String, SqlitePool, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::store::SetupStore::connect(dir.path().join("data/oore.db"))
+            .await
+            .unwrap();
+        let pool = store.pool().clone();
+        let metadata = |method: &str| {
+            serde_json::json!({
+                "ios_signing": {
+                    "effective_export_method": method,
+                    "bundle_ids": ["com.example.kite"],
+                },
+                "ios_app": {
+                    "bundle_identifier": "com.example.kite",
+                    "display_name": "Kite <QA>",
+                    "version": "2.4.0",
+                    "build_number": "118",
+                },
+            })
+            .to_string()
+        };
+        for statement in [
+            "INSERT INTO users (id, email, oidc_subject, role, created_at, updated_at) \
+             VALUES ('dev', 'dev@example.com', 'dev', 'developer', 0, 0)",
+            "INSERT INTO projects (id, name, created_by, created_at, updated_at) \
+             VALUES ('p1', 'Kite', 'dev', 0, 0)",
+            "INSERT INTO pipelines (id, project_id, name, created_at, updated_at) \
+             VALUES ('pl1', 'p1', 'iOS ad hoc', 0, 0)",
+            "INSERT INTO builds (id, project_id, pipeline_id, build_number, status, trigger_type, \
+               queued_at, created_at, updated_at, notified_status) \
+             VALUES ('b1', 'p1', 'pl1', 12, 'succeeded', 'manual', 0, 0, 0, 'succeeded')",
+            "INSERT INTO external_access_network_settings (id, public_url, created_at, updated_at) \
+             VALUES (1, 'https://oore.example.com', 0, 0)",
+        ] {
+            sqlx::query(statement).execute(&pool).await.unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO artifact_storage_settings (id, provider, local_base_dir, created_at, updated_at) \
+             VALUES (1, 'local', ?1, 0, 0)",
+        )
+        .bind(dir.path().join("artifacts").to_string_lossy().to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+        for (id, artifact_type, metadata) in [
+            ("ipa", "ipa", metadata("ad-hoc")),
+            ("store-ipa", "ipa", metadata("app-store-connect")),
+            ("apk", "apk", "{}".to_string()),
+        ] {
+            sqlx::query(
+                "INSERT INTO artifacts (id, build_id, name, file_path, artifact_type, metadata, created_at) \
+                 VALUES (?1, 'b1', ?1, 'x/' || ?1, ?2, ?3, 0)",
+            )
+            .bind(id)
+            .bind(artifact_type)
+            .bind(metadata)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let base = crate::store::test_db::spawn_router(store, vec![7u8; 32]).await;
+        (base, pool, dir)
+    }
+
+    const IPHONE: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) \
+         AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Mobile/15E148 Safari/604.1";
+    const EMBEDDED: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) \
+         AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148";
+    const PAGE: &str = "text/html,application/xhtml+xml,*/*;q=0.8";
+
+    /// Opens a link without following redirects.
+    async fn open(url: &str, agent: &str, accept: &str) -> reqwest::Response {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap()
+            .get(url)
+            .header("accept", accept)
+            .header("user-agent", agent)
+            .send()
+            .await
+            .unwrap()
+    }
+
+    fn is_file(response: &reqwest::Response) -> bool {
+        response.status() == 307
+            && response.headers()["location"]
+                .to_str()
+                .unwrap()
+                .contains("/install/download/")
+    }
+
+    async fn token(pool: &SqlitePool, artifact: &str, ttl: i64, once: bool, for_: &str) -> String {
+        crate::artifact_tokens::create_download_token(pool, artifact, "dev", ttl, once, for_)
+            .await
+            .unwrap()
+            .1
+    }
+
+    #[tokio::test]
+    async fn an_iphone_installs_an_ad_hoc_ipa_from_a_share_link() {
+        let (base, pool, _dir) = daemon_with_files().await;
+        let share = token(&pool, "ipa", 600, false, "share_link").await;
+        let page = open(&format!("{base}/install/artifact/{share}"), IPHONE, PAGE).await;
+        assert_eq!(page.status(), 200);
+        let html = page.text().await.unwrap();
+        let manifest = html
+            .split("itms-services://?action=download-manifest&amp;url=")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .unwrap();
+        let manifest = urlencoding::decode(manifest).unwrap();
+        let manifest = manifest.strip_prefix("https://oore.example.com").unwrap();
+
+        // The page is not an install, and its token ends with the share link.
+        let installs = || sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM artifact_installs");
+        assert_eq!(installs().fetch_one(&pool).await.unwrap(), 0);
+        let latest: i64 =
+            sqlx::query_scalar("SELECT MAX(expires_at) FROM artifact_download_tokens")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(latest <= now_unix() + 600);
+
+        // What the system does after a person confirms.
+        let installer = "com.apple.appstored/1.0 iOS/26.0";
+        let plist = open(&format!("{base}{manifest}"), installer, "*/*").await;
+        assert_eq!(plist.status(), 200);
+        let plist = plist.text().await.unwrap();
+        let file = plist
+            .split("<string>https://oore.example.com")
+            .nth(1)
+            .and_then(|rest| rest.split('<').next())
+            .unwrap();
+        assert!(is_file(
+            &open(&format!("{base}{file}"), installer, "*/*").await
+        ));
+        assert_eq!(installs().fetch_one(&pool).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_one_time_share_link_opens_one_install_page() {
+        let (base, pool, _dir) = daemon_with_files().await;
+        let share = token(&pool, "ipa", 600, true, "share_link").await;
+        let url = format!("{base}/install/artifact/{share}");
+        assert_eq!(open(&url, IPHONE, PAGE).await.status(), 200);
+        assert_eq!(open(&url, IPHONE, PAGE).await.status(), 401);
+        assert_eq!(open(&url, "curl/8", "*/*").await.status(), 401);
+    }
+
+    #[tokio::test]
+    async fn a_browser_inside_another_app_points_to_safari() {
+        let (base, pool, _dir) = daemon_with_files().await;
+        let share = token(&pool, "ipa", 600, false, "share_link").await;
+        let url = format!("{base}/install/artifact/{share}");
+        for agent in [EMBEDDED.to_string(), format!("{IPHONE} GSA/350.0")] {
+            let html = open(&url, &agent, PAGE).await.text().await.unwrap();
+            assert!(html.contains("open this link in Safari") && html.contains("itms-services"));
+        }
+        let html = open(&url, IPHONE, PAGE).await.text().await.unwrap();
+        assert!(!html.contains("Safari"));
+
+        // There it does not use up a one-time link.
+        let once = token(&pool, "ipa", 600, true, "share_link").await;
+        let url = format!("{base}/install/artifact/{once}");
+        let html = open(&url, EMBEDDED, PAGE).await.text().await.unwrap();
+        assert!(html.contains("Open it in Safari") && !html.contains("itms-services"));
+        assert_eq!(open(&url, IPHONE, PAGE).await.status(), 200);
+    }
+
+    #[tokio::test]
+    async fn every_other_download_still_gets_the_file() {
+        let (base, pool, _dir) = daemon_with_files().await;
+        let android = "Mozilla/5.0 (Linux; Android 16; Pixel 9)";
+        let mac = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)";
+        for (artifact, purpose, agent, accept) in [
+            ("ipa", "share_link", mac, PAGE),
+            ("ipa", "share_link", "curl/8", "*/*"),
+            ("ipa", "share_link", IPHONE, "*/*"),
+            ("ipa", "install_page", IPHONE, PAGE),
+            ("ipa", "latest_link", IPHONE, PAGE),
+            ("store-ipa", "share_link", IPHONE, PAGE),
+            ("apk", "share_link", android, PAGE),
+            ("apk", "install_page", android, PAGE),
+            ("apk", "latest_link", android, PAGE),
+            ("apk", "share_link", IPHONE, PAGE),
+        ] {
+            let token = token(&pool, artifact, 600, false, purpose).await;
+            let response = open(&format!("{base}/install/artifact/{token}"), agent, accept).await;
+            assert!(is_file(&response), "{artifact} {purpose} {agent}");
+        }
+        // The versioned API route never answers with a page.
+        let share = token(&pool, "ipa", 600, false, "share_link").await;
+        let api = open(&format!("{base}/v1/artifacts/dl/{share}"), IPHONE, PAGE).await;
+        assert!(is_file(&api));
+        // Without HTTPS an iPhone cannot install, so the link stays a download.
+        sqlx::query("UPDATE external_access_network_settings SET public_url = 'http://oore.local'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let plain = open(&format!("{base}/install/artifact/{share}"), IPHONE, PAGE).await;
+        assert!(is_file(&plain));
+        let bad = open(&format!("{base}/install/artifact/nope"), IPHONE, PAGE).await;
+        assert_eq!(bad.status(), 401);
     }
 }

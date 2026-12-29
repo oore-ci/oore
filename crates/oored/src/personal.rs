@@ -14,7 +14,7 @@ use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use oore_contract::{
-    ApiError, BuildPlatform, DigestApp, DigestExpiry, DigestPipeline, DigestRelease, InboxItem,
+    BuildPlatform, DigestApp, DigestExpiry, DigestPipeline, DigestRelease, InboxItem,
     InboxItemKind, InboxResponse, NotificationPreferences, NotificationPreferencesResponse,
     PersonalBuildEvents, PipelineExecutionConfig, Project, SmtpConfig, WeeklyDigest,
 };
@@ -24,12 +24,11 @@ use tracing::{error, warn};
 use crate::AppState;
 use crate::crypto;
 use crate::extractors::AuthUser;
-use crate::project_rbac::{
-    ProjectPermission, require_project_permission, resolve_effective_project_role,
+use crate::project_rbac::{ProjectPermission, require_project_access};
+use crate::util::{
+    ApiFailure, ApiResult, SqliteRowExt, bad_request, conflict, html_escape, map_store_error,
+    median_upper as median, now_unix,
 };
-use crate::util::{api_err, now_unix};
-
-type ApiResult<T> = Result<Json<T>, (StatusCode, Json<ApiError>)>;
 
 const DAY: i64 = 86_400;
 const INBOX_WINDOW: i64 = 7 * DAY;
@@ -40,12 +39,7 @@ const EMAIL_MAX_ATTEMPTS: i64 = 5;
 /// The digest goes out on Monday from this hour (UTC).
 const DIGEST_HOUR_UTC: i64 = 8;
 
-fn store_error(message: &'static str) -> impl FnOnce(sqlx::Error) -> (StatusCode, Json<ApiError>) {
-    move |e| {
-        error!(error = %e, "{message}");
-        api_err(StatusCode::INTERNAL_SERVER_ERROR, "store_error", message)
-    }
-}
+use map_store_error as store_error;
 
 fn is_admin(role: &str) -> bool {
     role == "owner" || role == "admin"
@@ -74,7 +68,9 @@ pub(crate) async fn visible_projects(
     };
     Ok(rows
         .iter()
-        .map(|row| (row.get("id"), row.get("name")))
+        .map(|row| (row.get::<String, _>("id"), row.get::<String, _>("name")))
+        // An API token limited to chosen apps sees only those.
+        .filter(|(id, _)| crate::session::current_allows_project(id))
         .collect())
 }
 
@@ -104,8 +100,6 @@ async fn approvable_projects(
     .collect())
 }
 
-// ── Pinned apps and list decoration ─────────────────────────────
-
 /// Fills the per-person and activity fields of listed apps.
 pub async fn decorate_projects(
     pool: &SqlitePool,
@@ -115,8 +109,7 @@ pub async fn decorate_projects(
     if projects.is_empty() {
         return Ok(());
     }
-    let ids: Vec<&str> = projects.iter().map(|p| p.id.as_str()).collect();
-    let placeholders = vec!["?"; ids.len()].join(", ");
+    let ids = serde_json::json!(projects.iter().map(|p| &p.id).collect::<Vec<_>>()).to_string();
 
     let favorites: HashSet<String> =
         sqlx::query_scalar("SELECT project_id FROM user_favorite_projects WHERE user_id = ?1")
@@ -126,28 +119,49 @@ pub async fn decorate_projects(
             .into_iter()
             .collect();
 
-    let sql = format!(
-        "SELECT project_id, MAX(created_at) AS last FROM builds \
-         WHERE project_id IN ({placeholders}) GROUP BY project_id"
-    );
-    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
-    for id in &ids {
-        query = query.bind(*id);
-    }
-    let last_builds: HashMap<String, i64> = query
+    // `created_at >= 0` always holds and lets SQLite read
+    // `idx_builds_project_page`, one step per app.
+    let query = sqlx::query(
+        "SELECT p.id, (SELECT MAX(b.created_at) FROM builds b \
+                        WHERE b.project_id = p.id AND b.created_at >= 0) AS last \
+         FROM projects p WHERE p.id IN (SELECT value FROM json_each(?1))",
+    )
+    .bind(&ids);
+    let last_builds: HashMap<String, Option<i64>> = query
         .fetch_all(pool)
         .await?
         .iter()
-        .map(|row| (row.get("project_id"), row.get("last")))
+        .map(|row| (row.get("id"), row.get("last")))
         .collect();
 
-    let sql = format!(
-        "SELECT project_id, execution_config FROM pipelines WHERE project_id IN ({placeholders})"
-    );
-    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
-    for id in &ids {
-        query = query.bind(*id);
-    }
+    // Walks each project's build numbers down to the first finished build, so
+    // a long history costs nothing.
+    let query = sqlx::query(
+        "SELECT b.project_id, b.finished_at, COALESCE(b.expired_from, b.status) AS status \
+         FROM projects p JOIN builds b ON b.id = ( \
+           SELECT f.id FROM builds f \
+           WHERE f.project_id = p.id AND f.finished_at IS NOT NULL \
+             AND f.status IN ('succeeded', 'failed', 'timed_out', 'canceled', 'expired') \
+           ORDER BY f.build_number DESC LIMIT 1) \
+         WHERE p.id IN (SELECT value FROM json_each(?1))",
+    )
+    .bind(&ids);
+    let mut last_finished: HashMap<String, (String, i64)> = query
+        .fetch_all(pool)
+        .await?
+        .iter()
+        .map(|row| {
+            (
+                row.get("project_id"),
+                (row.get("status"), row.get("finished_at")),
+            )
+        })
+        .collect();
+
+    let query = sqlx::query(
+        "SELECT project_id, execution_config FROM pipelines WHERE project_id IN (SELECT value FROM json_each(?1))",
+    )
+    .bind(&ids);
     let mut platforms: HashMap<String, Vec<BuildPlatform>> = HashMap::new();
     for row in query.fetch_all(pool).await? {
         let project_id: String = row.get("project_id");
@@ -161,16 +175,13 @@ pub async fn decorate_projects(
         }
     }
 
-    let sql = format!(
+    let query = sqlx::query(
         "SELECT project_id, version_name FROM releases \
-         WHERE project_id IN ({placeholders}) AND state IN ('rolling', 'complete') \
+         WHERE project_id IN (SELECT value FROM json_each(?1)) AND state IN ('rolling', 'complete') \
            AND version_name IS NOT NULL \
-         ORDER BY updated_at DESC"
-    );
-    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
-    for id in &ids {
-        query = query.bind(*id);
-    }
+         ORDER BY updated_at DESC",
+    )
+    .bind(&ids);
     let mut live: HashMap<String, String> = HashMap::new();
     for row in query.fetch_all(pool).await? {
         live.entry(row.get("project_id"))
@@ -179,7 +190,9 @@ pub async fn decorate_projects(
 
     for project in projects.iter_mut() {
         project.is_favorite = favorites.contains(&project.id);
-        project.last_build_at = last_builds.get(&project.id).copied();
+        project.last_build_at = last_builds.get(&project.id).copied().flatten();
+        (project.last_build_status, project.last_build_finished_at) =
+            last_finished.remove(&project.id).unzip();
         let mut found = platforms.remove(&project.id).unwrap_or_default();
         found.sort_by_key(|p| match p {
             BuildPlatform::Android => 0,
@@ -196,16 +209,9 @@ async fn require_readable(
     state: &AppState,
     auth: &AuthUser,
     project_id: &str,
-) -> Result<(), (StatusCode, Json<ApiError>)> {
-    let effective = resolve_effective_project_role(
-        &state.db,
-        &auth.0.user_id,
-        &auth.0.role,
-        project_id,
-        &auth.0.auth_source,
-    )
-    .await?;
-    require_project_permission(&effective, ProjectPermission::Read)
+) -> Result<(), ApiFailure> {
+    require_project_access(&state.db, &auth.0, project_id, ProjectPermission::Read).await?;
+    Ok(())
 }
 
 /// `PUT /v1/projects/{project_id}/favorite` — pin an app for yourself.
@@ -213,7 +219,7 @@ pub async fn add_favorite(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
     Path(project_id): Path<String>,
-) -> Result<StatusCode, (StatusCode, Json<ApiError>)> {
+) -> Result<StatusCode, ApiFailure> {
     require_readable(&state, &auth, &project_id).await?;
     sqlx::query(
         "INSERT INTO user_favorite_projects (user_id, project_id, created_at) VALUES (?1, ?2, ?3) \
@@ -233,7 +239,7 @@ pub async fn remove_favorite(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
     Path(project_id): Path<String>,
-) -> Result<StatusCode, (StatusCode, Json<ApiError>)> {
+) -> Result<StatusCode, ApiFailure> {
     sqlx::query("DELETE FROM user_favorite_projects WHERE user_id = ?1 AND project_id = ?2")
         .bind(&auth.0.user_id)
         .bind(&project_id)
@@ -242,8 +248,6 @@ pub async fn remove_favorite(
         .map_err(store_error("Failed to unpin the app"))?;
     Ok(StatusCode::NO_CONTENT)
 }
-
-// ── Preferences ─────────────────────────────────────────────────
 
 pub async fn load_preferences(
     pool: &SqlitePool,
@@ -311,16 +315,14 @@ pub async fn update_preferences(
     auth: AuthUser,
     Json(preferences): Json<NotificationPreferences>,
 ) -> ApiResult<NotificationPreferencesResponse> {
-    let json = serde_json::to_string(&preferences).map_err(|_| {
-        api_err(
-            StatusCode::BAD_REQUEST,
-            "invalid_input",
-            "Invalid notification preferences",
-        )
-    })?;
+    let json = serde_json::to_string(&preferences)
+        .map_err(|_| bad_request("invalid_input", "Invalid notification preferences"))?;
     sqlx::query(
-        "INSERT INTO user_notification_preferences (user_id, preferences_json, updated_at) \
-         VALUES (?1, ?2, ?3) \
+        // A first save counts as this week's digest, so the next one comes on
+        // Monday and not right away.
+        "INSERT INTO user_notification_preferences \
+           (user_id, preferences_json, updated_at, last_digest_at) \
+         VALUES (?1, ?2, ?3, ?3) \
          ON CONFLICT (user_id) DO UPDATE SET preferences_json = ?2, updated_at = ?3",
     )
     .bind(&auth.0.user_id)
@@ -336,13 +338,15 @@ pub async fn update_preferences(
     }))
 }
 
-// ── Inbox ───────────────────────────────────────────────────────
+/// The most waiting builds one inbox lists.
+const MAX_INBOX_APPROVALS: usize = 100;
 
 /// "Google Play · production", "TestFlight" or "App Store".
 fn release_place(store: &str, track: &str) -> String {
     match (store, track) {
-        ("app_store", "testflight") => "TestFlight".to_string(),
-        ("app_store", _) => "App Store".to_string(),
+        ("app_store", "app_store") => "App Store".to_string(),
+        // The track holds the names of the TestFlight groups.
+        ("app_store", _) => "TestFlight".to_string(),
         _ => format!("{} · {track}", store_words(store)),
     }
 }
@@ -386,27 +390,68 @@ pub async fn inbox_for(
     let mut items = Vec::new();
 
     let approvable = approvable_projects(pool, user_id, role).await?;
-    if !approvable.is_empty() {
+    if !names.is_empty() {
         let rows = sqlx::query(
             "SELECT b.id, b.project_id, b.build_number, b.branch, b.approval_requested_at, \
-                    b.created_at, pl.name AS pipeline_name \
+                    b.created_at, pl.name AS pipeline_name, \
+                    (SELECT group_concat(e.id) FROM json_each(b.config_snapshot, '$.publish_environments') j \
+                     JOIN project_environments e ON e.id = j.value AND e.project_id = b.project_id \
+                     WHERE e.approval_required = 1 AND json_valid(b.config_snapshot)) AS approval_environments \
              FROM builds b LEFT JOIN pipelines pl ON pl.id = b.pipeline_id \
              WHERE b.status = 'queued' AND b.approval_state = 'pending' \
-             ORDER BY b.created_at DESC LIMIT 100",
+               AND b.project_id IN (SELECT value FROM json_each(?1)) \
+             ORDER BY b.created_at DESC",
         )
+        .bind(serde_json::json!(names.keys().collect::<Vec<_>>()).to_string())
         .fetch_all(pool)
         .await?;
+        // Builds held for the same tracks share one answer.
+        let mut decided: HashMap<(String, String), bool> = HashMap::new();
         for row in rows {
-            let project_id: String = row.get("project_id");
-            if !approvable.contains(&project_id) {
-                continue;
+            if items.len() == MAX_INBOX_APPROVALS {
+                break;
             }
+            let project_id: String = row.get("project_id");
             let Some(project_name) = names.get(&project_id) else {
                 continue;
             };
+            let build_id: String = row.get("id");
+            // A build that publishes to a track with an approval rule waits
+            // for that track's approvers, not for the app's maintainers.
+            let environments: Option<String> = row.opt("approval_environments");
+            let can_decide = match environments.filter(|ids| !ids.is_empty()) {
+                None => approvable.contains(&project_id),
+                Some(ids) => {
+                    let key = (project_id.clone(), ids);
+                    match decided.get(&key) {
+                        Some(can) => *can,
+                        None => {
+                            let environment_ids: Vec<String> =
+                                key.1.split(',').map(str::to_string).collect();
+                            let can = crate::builds::person_may_approve_for_environments(
+                                pool,
+                                &project_id,
+                                user_id,
+                                role,
+                                &environment_ids,
+                            )
+                            .await
+                            .unwrap_or_else(|error| {
+                                warn!(%error, build_id, "could not check the track's approvers");
+                                false
+                            });
+                            decided.insert(key, can);
+                            can
+                        }
+                    }
+                }
+            };
+            if !can_decide {
+                continue;
+            }
             let number: i64 = row.try_get("build_number").unwrap_or_default();
             let pipeline: Option<String> = row.get("pipeline_name");
-            let branch: Option<String> = row.try_get("branch").ok().flatten();
+            let branch: Option<String> = row.opt("branch");
             items.push(InboxItem {
                 id: format!("approval:{}", row.get::<String, _>("id")),
                 kind: InboxItemKind::Approval,
@@ -418,7 +463,7 @@ pub async fn inbox_for(
                     .join(" · "),
                 project_id,
                 project_name: project_name.clone(),
-                build_id: Some(row.get("id")),
+                build_id: Some(build_id),
                 release_id: None,
                 at: row
                     .get::<Option<i64>, _>("approval_requested_at")
@@ -447,7 +492,7 @@ pub async fn inbox_for(
         let number: i64 = row.try_get("build_number").unwrap_or_default();
         let status: String = row.get("status");
         let pipeline: Option<String> = row.get("pipeline_name");
-        let branch: Option<String> = row.try_get("branch").ok().flatten();
+        let branch: Option<String> = row.opt("branch");
         items.push(InboxItem {
             id: format!("failed:{}", row.get::<String, _>("id")),
             kind: InboxItemKind::FailedBuild,
@@ -531,16 +576,6 @@ pub async fn get_inbox(
     .await
     .map_err(store_error("Failed to load the inbox"))?;
     Ok(Json(InboxResponse { items }))
-}
-
-// ── Weekly digest ───────────────────────────────────────────────
-
-fn median(values: &mut [i64]) -> Option<i64> {
-    if values.is_empty() {
-        return None;
-    }
-    values.sort_unstable();
-    Some(values[values.len() / 2])
 }
 
 /// The last 7 days of the apps this person pinned, or every app they can
@@ -646,7 +681,9 @@ pub async fn digest_for(
         .map(|(id, name)| (id.as_str(), name.as_str()))
         .collect();
     for expiry in crate::signing_expiry::expiring(pool, now, now + EXPIRY_WINDOW).await? {
-        if let Some(name) = names.get(expiry.project_id.as_str()) {
+        if expiry.in_use
+            && let Some(name) = names.get(expiry.project_id.as_str())
+        {
             expiring.push(DigestExpiry {
                 name: format!("{} in {}", expiry.what, expiry.holder),
                 project_name: name.to_string(),
@@ -662,14 +699,6 @@ pub async fn digest_for(
         apps,
         expiring,
     })
-}
-
-pub(crate) fn html_escape(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
 }
 
 fn minutes(seconds: i64) -> String {
@@ -711,8 +740,9 @@ pub fn digest_email(digest: &WeeklyDigest) -> (String, String) {
     body.push_str("<h2 style=\"font-size:18px;margin:0 0 4px\">Your week in Oore</h2>");
     if builds > 0 {
         body.push_str(&format!(
-            "<p style=\"margin:0 0 16px;color:#555\">{builds} builds finished, {}% succeeded.</p>",
-            succeeded * 100 / builds.max(1)
+            "<p style=\"margin:0 0 16px;color:#555\">{builds} build{} finished, {}% succeeded.</p>",
+            if builds == 1 { "" } else { "s" },
+            succeeded * 100 / builds
         ));
     } else {
         body.push_str(
@@ -726,8 +756,11 @@ pub fn digest_email(digest: &WeeklyDigest) -> (String, String) {
         ));
         if app.builds > 0 {
             body.push_str(&format!(
-                "<li>{} builds, {} succeeded, {} failed</li>",
-                app.builds, app.succeeded, app.failed
+                "<li>{} build{}, {} succeeded, {} failed</li>",
+                app.builds,
+                if app.builds == 1 { "" } else { "s" },
+                app.succeeded,
+                app.failed
             ));
         }
         if let Some(pipeline) = &app.slowest_pipeline {
@@ -782,10 +815,9 @@ pub async fn get_digest(
 pub async fn send_digest_now(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
-) -> Result<StatusCode, (StatusCode, Json<ApiError>)> {
+) -> Result<StatusCode, ApiFailure> {
     if !email_available(&state.db).await {
-        return Err(api_err(
-            StatusCode::CONFLICT,
+        return Err(conflict(
             "email_unavailable",
             "Add an email channel under Settings > Notifications first; personal email uses its server",
         ));
@@ -804,8 +836,6 @@ pub async fn send_digest_now(
         .map_err(store_error("Failed to queue the digest"))?;
     Ok(StatusCode::ACCEPTED)
 }
-
-// ── Personal email ──────────────────────────────────────────────
 
 pub async fn queue_email(
     conn: &mut SqliteConnection,
@@ -834,6 +864,8 @@ pub enum Audience<'a> {
     BuildOwner { email: &'a str, status: &'a str },
     /// Everyone who can approve builds in the app.
     Approvers { project_id: &'a str },
+    /// The people who may decide one build, such as a track's approvers.
+    BuildApprovers { user_ids: &'a [String] },
     /// Everyone who pinned the app.
     Followers { project_id: &'a str },
 }
@@ -848,7 +880,7 @@ fn wants(preferences: &NotificationPreferences, audience: &Audience<'_>) -> bool
             PersonalBuildEvents::Failed => matches!(*status, "failed" | "timed_out"),
             PersonalBuildEvents::All => true,
         },
-        Audience::Approvers { .. } => preferences.approvals,
+        Audience::Approvers { .. } | Audience::BuildApprovers { .. } => preferences.approvals,
         Audience::Followers { .. } => preferences.followed_releases,
     }
 }
@@ -863,7 +895,7 @@ pub async fn queue_for_audience(
     let rows = sqlx::query(
         "SELECT u.id, u.email, u.role, p.preferences_json \
          FROM user_notification_preferences p JOIN users u ON u.id = p.user_id \
-         WHERE u.status = 'active'",
+         WHERE u.status = 'active' AND u.kind = 'person'",
     )
     .fetch_all(&mut *conn)
     .await?;
@@ -891,13 +923,17 @@ pub async fn queue_for_audience(
                         .await?
                             > 0)
             }
+            Audience::BuildApprovers { user_ids } => user_ids.contains(&user_id),
             Audience::Followers { project_id } => {
                 sqlx::query_scalar::<_, i64>(
-                    "SELECT COUNT(*) FROM user_favorite_projects \
-                     WHERE user_id = ?1 AND project_id = ?2",
+                    "SELECT COUNT(*) FROM user_favorite_projects f \
+                     WHERE f.user_id = ?1 AND f.project_id = ?2 \
+                     AND (?3 OR EXISTS (SELECT 1 FROM project_members m \
+                         WHERE m.user_id = f.user_id AND m.project_id = f.project_id))",
                 )
                 .bind(&user_id)
                 .bind(*project_id)
+                .bind(is_admin(&role))
                 .fetch_one(&mut *conn)
                 .await?
                     > 0
@@ -934,7 +970,7 @@ async fn send_due_emails(pool: &SqlitePool, encryption_key: &[u8]) -> anyhow::Re
     for row in rows {
         let id: String = row.get("id");
         mailer.recipients = vec![row.get("email")];
-        let sent = crate::notification_dispatch::send_email(
+        let sent = crate::notification_dispatch::send_email_notification(
             &mailer,
             &row.get::<String, _>("subject"),
             &row.get::<String, _>("html_body"),
@@ -988,7 +1024,7 @@ async fn queue_due_digests(pool: &SqlitePool) -> anyhow::Result<()> {
     let rows = sqlx::query(
         "SELECT u.id, u.role, p.preferences_json, p.last_digest_at \
          FROM user_notification_preferences p JOIN users u ON u.id = p.user_id \
-         WHERE u.status = 'active' AND (p.last_digest_at IS NULL OR p.last_digest_at < ?1)",
+         WHERE u.status = 'active' AND u.kind = 'person' AND (p.last_digest_at IS NULL OR p.last_digest_at < ?1)",
     )
     .bind(due_since)
     .fetch_all(pool)
@@ -1094,14 +1130,8 @@ mod tests {
         assert!(html.contains("about 9 min"));
     }
 
-    async fn seeded() -> SqlitePool {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
-        let now = now_unix();
+    async fn seeded(now: i64) -> SqlitePool {
+        let pool = crate::store::test_db::pool().await;
         for statement in [
             "INSERT INTO users (id, email, oidc_subject, role, created_at, updated_at) \
              VALUES ('u1', 'lead@example.com', 'sub', 'owner', 0, 0)".to_string(),
@@ -1144,10 +1174,21 @@ mod tests {
         pool
     }
 
+    #[test]
+    fn app_store_releases_name_their_place() {
+        assert_eq!(release_place("app_store", "app_store"), "App Store");
+        // A TestFlight release's track lists its groups.
+        assert_eq!(release_place("app_store", "QA, Beta"), "TestFlight");
+        assert_eq!(
+            release_place("google_play", "production"),
+            "Google Play · production"
+        );
+    }
+
     #[tokio::test]
     async fn the_inbox_digest_and_list_fields_come_from_the_database() {
-        let pool = seeded().await;
         let now = now_unix();
+        let pool = seeded(now).await;
 
         // The developer sees their failure but cannot approve.
         let inbox = inbox_for(&pool, "u2", "dev@example.com", "developer", now)
@@ -1201,12 +1242,18 @@ mod tests {
             auto_add_pipelines: false,
             is_favorite: false,
             last_build_at: None,
+            last_build_status: None,
+            last_build_finished_at: None,
             platforms: vec![],
             live_version: None,
         }];
         decorate_projects(&pool, "u1", &mut projects).await.unwrap();
         assert!(projects[0].is_favorite);
         assert_eq!(projects[0].live_version.as_deref(), Some("2.1.0"));
+        // b5 is newer, but only finished builds have an outcome.
+        assert_eq!(projects[0].last_build_at, Some(now - 20));
+        assert_eq!(projects[0].last_build_status.as_deref(), Some("succeeded"));
+        assert_eq!(projects[0].last_build_finished_at, Some(now - 200));
         assert_eq!(
             projects[0].platforms,
             vec![BuildPlatform::Android, BuildPlatform::Ios]
@@ -1266,5 +1313,33 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(queued, 1);
+
+        // Someone who follows an app hears of its releases until they are
+        // removed from it.
+        sqlx::query("INSERT OR IGNORE INTO user_favorite_projects (user_id, project_id, created_at) VALUES ('u2', 'p1', 0)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        for expected in [2, 2] {
+            let mut conn = pool.acquire().await.unwrap();
+            queue_for_audience(
+                &mut conn,
+                Audience::Followers { project_id: "p1" },
+                "s",
+                "h",
+            )
+            .await
+            .unwrap();
+            drop(conn);
+            let queued: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM personal_emails")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(queued, expected);
+            sqlx::query("DELETE FROM project_members WHERE user_id = 'u2'")
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
     }
 }

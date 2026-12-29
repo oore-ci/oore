@@ -11,12 +11,12 @@ use oore_cli_ui::{PromptResult, Terminal};
 use oore_contract::{RuntimeUpdatePhase, RuntimeUpdateStatus};
 
 use crate::install_lock::InstallLock;
-use crate::install_manifest::{InstallComponent, InstallManifest, InstallProfile, InstallService};
-use crate::install_path_exists as path_exists;
-use crate::managed_services::{
-    legacy_v0141_service_is_owned, legacy_v0141_updater_is_owned, remove_legacy_v0141_updater,
-    remove_service, service_is_owned,
+use crate::install_manifest::{
+    InstallComponent, InstallManifest, InstallProfile, InstallService, validate_repository,
+    validate_sha256,
 };
+use crate::managed_services::{legacy_v0141_service_is_owned, remove_service, service_is_owned};
+use crate::sys_util::{self, path_exists};
 
 const PATH_BLOCK_START: &str = "# >>> oore PATH >>>";
 const PATH_BLOCK_END: &str = "# <<< oore PATH <<<";
@@ -59,7 +59,6 @@ struct RemovalPlan {
     path_edits: Vec<PathEdit>,
     component_targets: Vec<OwnedTarget>,
     purge_roots: Vec<PathBuf>,
-    legacy_updater: bool,
     updater_preserved: bool,
 }
 
@@ -86,7 +85,6 @@ struct BootstrapInstall {
 struct LegacyInstall {
     mode: LegacyInstallMode,
     services: Vec<InstallService>,
-    updater: bool,
     shell_path_files: Vec<String>,
     targets: Vec<OwnedTarget>,
 }
@@ -128,7 +126,7 @@ pub(crate) fn handle(args: UninstallArgs, terminal: Terminal) -> anyhow::Result<
     refuse_update_state(&install_root)?;
     let manifest_path = install_root.join("install-manifest.json");
     let mut sudo_keepalive = None;
-    let (installation, recorded_services, shell_path_files, component_targets, legacy_updater) =
+    let (installation, recorded_services, shell_path_files, component_targets) =
         match fs::symlink_metadata(&manifest_path) {
             Ok(_) => {
                 anyhow::ensure!(
@@ -156,7 +154,6 @@ pub(crate) fn handle(args: UninstallArgs, terminal: Terminal) -> anyhow::Result<
                             services,
                             manifest.shell_path_files,
                             targets,
-                            false,
                         )
                     }
                     Err(error) if args.ignore_invalid_manifest => {
@@ -175,7 +172,6 @@ pub(crate) fn handle(args: UninstallArgs, terminal: Terminal) -> anyhow::Result<
                             ALL_SERVICES.to_vec(),
                             SHELL_PATH_FILES.map(String::from).to_vec(),
                             targets,
-                            false,
                         )
                     }
                     Err(error) => return Err(error),
@@ -203,16 +199,14 @@ pub(crate) fn handle(args: UninstallArgs, terminal: Terminal) -> anyhow::Result<
                         legacy.services,
                         legacy.shell_path_files,
                         legacy.targets,
-                        legacy.updater,
                     )
                 } else {
-                    let bootstrap = preflight_bootstrap_only(&install_root)?;
+                    let bootstrap = preflight_bootstrap_files(&install_root)?;
                     (
                         InstallationKind::BootstrapOnly,
                         Vec::new(),
                         bootstrap.shell_path_files,
                         bootstrap.targets,
-                        false,
                     )
                 }
             }
@@ -227,14 +221,16 @@ pub(crate) fn handle(args: UninstallArgs, terminal: Terminal) -> anyhow::Result<
     } else {
         preflight_path_edits(&install_root, &shell_path_files)?
     };
-    let updater_preserved = updater_service_present()?
-        && !legacy_updater
-        && !services.contains(&InstallService::Updater);
+    let updater_preserved =
+        updater_service_present()? && !services.contains(&InstallService::Updater);
     let purge_roots = if args.purge {
         preflight_purge_roots(&install_root)?
     } else {
         Vec::new()
     };
+
+    // The lifecycle lock is held, so no update still uses these.
+    let interrupted_updates = crate::update_supervisor::abandoned_transactions(&install_root)?;
 
     let mut plan = RemovalPlan {
         install_root,
@@ -243,7 +239,6 @@ pub(crate) fn handle(args: UninstallArgs, terminal: Terminal) -> anyhow::Result<
         path_edits,
         component_targets,
         purge_roots,
-        legacy_updater,
         updater_preserved,
     };
     terminal.note("Removal plan", format_plan(&plan, args.purge))?;
@@ -251,43 +246,15 @@ pub(crate) fn handle(args: UninstallArgs, terminal: Terminal) -> anyhow::Result<
         terminal.outro("No changes were made.")?;
         return Ok(());
     }
-    if (!plan.services.is_empty() || plan.legacy_updater) && !args.legacy_v0_1_41 {
+    if !plan.services.is_empty() && !args.legacy_v0_1_41 {
         sudo_keepalive = Some(crate::authorize_system_service_restart()?);
     }
     let _sudo_keepalive = sudo_keepalive;
 
     apply_path_edits(&mut plan.path_edits)?;
-    if plan.legacy_updater
-        && let Err(error) = remove_legacy_updater(&plan.install_root, terminal)
-    {
-        return match rollback_path_edits(&mut plan.path_edits) {
-            Ok(()) => Err(error.context("installed component files remain")),
-            Err(rollback_error) => Err(error.context(format!(
-                "updater removal failed, and restoring the shell PATH also failed: {rollback_error:#}"
-            ))),
-        };
-    }
-    if plan.legacy_updater
-        && let Err(error) = verify_legacy_updater_absent(&plan.install_root)
-    {
-        return match rollback_path_edits(&mut plan.path_edits) {
-            Ok(()) => Err(error.context(
-                "legacy updater removal could not be verified; installed component files remain",
-            )),
-            Err(rollback_error) => Err(error.context(format!(
-                "legacy updater removal could not be verified, and restoring the shell PATH also failed: {rollback_error:#}"
-            ))),
-        };
-    }
     if let Err(error) = remove_services(&plan.install_root, &plan.services, terminal) {
         return match rollback_path_edits(&mut plan.path_edits) {
-            Ok(()) if plan.legacy_updater => Err(error.context(
-                "the legacy updater was already removed; installed component files remain",
-            )),
             Ok(()) => Err(error),
-            Err(rollback_error) if plan.legacy_updater => Err(error.context(format!(
-                "the legacy updater was already removed, and restoring the shell PATH also failed: {rollback_error:#}"
-            ))),
             Err(rollback_error) => Err(error.context(format!(
                 "restoring the shell PATH also failed: {rollback_error:#}"
             ))),
@@ -295,15 +262,9 @@ pub(crate) fn handle(args: UninstallArgs, terminal: Terminal) -> anyhow::Result<
     }
     if let Err(error) = verify_services_absent(&plan.install_root, &plan.services) {
         return match rollback_path_edits(&mut plan.path_edits) {
-            Ok(()) if plan.legacy_updater => Err(error.context(
-                "service removal could not be verified; the legacy updater was already removed, and installed component files remain",
-            )),
             Ok(()) => Err(error.context(
                 "service removal could not be verified; installed component files remain",
             )),
-            Err(rollback_error) if plan.legacy_updater => Err(error.context(format!(
-                "service removal could not be verified; the legacy updater was already removed, and restoring the shell PATH also failed: {rollback_error:#}"
-            ))),
             Err(rollback_error) => Err(error.context(format!(
                 "service removal could not be verified, and restoring the shell PATH also failed: {rollback_error:#}"
             ))),
@@ -331,6 +292,10 @@ pub(crate) fn handle(args: UninstallArgs, terminal: Terminal) -> anyhow::Result<
     if args.purge {
         verify_paths_absent(&plan.purge_roots)?;
     } else {
+        for transaction in &interrupted_updates {
+            fs::remove_dir_all(transaction)
+                .with_context(|| format!("failed to remove {}", transaction.display()))?;
+        }
         verify_targets_absent(&plan.install_root, &plan.component_targets)?;
         prune_empty_component_directories(&plan.install_root)?;
     }
@@ -437,25 +402,17 @@ fn validate_install_root(root: &Path, require_installed_cli: bool) -> anyhow::Re
 }
 
 fn refuse_update_state(root: &Path) -> anyhow::Result<()> {
-    for path in [
-        root.join("run/runtime-update-queue/request.json"),
-        root.join(".runtime-update-status.json"),
-    ] {
-        if path
-            .file_name()
-            .is_some_and(|name| name == ".runtime-update-status.json")
-        {
-            inspect_runtime_update_status(&path)?;
-        } else if path_exists(&path)? {
-            anyhow::bail!(
-                "runtime update state exists at {}; finish or recover the update before uninstalling",
-                path.display()
-            );
-        }
+    let request = root.join("run/runtime-update-queue/request.json");
+    if path_exists(&request)? {
+        anyhow::bail!(
+            "runtime update state exists at {}; finish or recover the update before uninstalling",
+            request.display()
+        );
     }
+    inspect_runtime_update_status(&root.join(".runtime-update-status.json"))?;
 
     for (directory, prefixes) in [
-        (root.to_path_buf(), &[".update-", ".supervised-update-"][..]),
+        (root.to_path_buf(), &[".update-"][..]),
         (root.join("run"), &["runtime-update-active-"][..]),
     ] {
         let entries = match fs::read_dir(&directory) {
@@ -484,12 +441,8 @@ fn refuse_update_state(root: &Path) -> anyhow::Result<()> {
 }
 
 fn inspect_runtime_update_status(path: &Path) -> anyhow::Result<()> {
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => {
-            return Err(error).with_context(|| format!("failed to inspect {}", path.display()));
-        }
+    let Some(metadata) = sys_util::symlink_metadata_opt(path)? else {
+        return Ok(());
     };
     validate_owned_regular_metadata(path, &metadata, "runtime update status")?;
     let file = open_owned_file(path, &metadata, "runtime update status")?;
@@ -524,6 +477,20 @@ fn preflight_services(
 ) -> anyhow::Result<Vec<InstallService>> {
     let mut present = Vec::new();
 
+    // Oore registers launchd services on macOS only. On Linux it has at most
+    // the runner's systemd unit, which `oore runner uninstall-service` removes.
+    if !cfg!(target_os = "macos") {
+        anyhow::ensure!(
+            recorded.is_empty(),
+            "the installation manifest records services, which Oore runs on macOS only; no services or files were removed"
+        );
+        anyhow::ensure!(
+            !crate::linux_runner_service::runs(&root.join("bin/oore"))?,
+            "the runner service still runs this CLI; run `oore runner uninstall-service` first, then uninstall again. No files were removed"
+        );
+        return Ok(present);
+    }
+
     for service in ALL_SERVICES {
         let owned = service_is_owned(root, service).with_context(|| {
             format!(
@@ -546,26 +513,22 @@ fn preflight_services(
     Ok(present)
 }
 
-fn preflight_path_edits(root: &Path, shell_path_files: &[String]) -> anyhow::Result<Vec<PathEdit>> {
+fn preflight_path_edits_for_files<I, S>(
+    names: I,
+    expected_export: &str,
+    remover: fn(&str, &str, &Path) -> anyhow::Result<Option<String>>,
+) -> anyhow::Result<Vec<PathEdit>>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
     let home = dirs::home_dir().context("could not determine the home directory")?;
-    let expected_export = format!(
-        "export PATH=\"{}:$PATH\"",
-        escape_double_quoted(&root.join("bin").to_string_lossy())
-    );
     let mut edits = Vec::new();
 
-    for name in shell_path_files {
-        anyhow::ensure!(
-            matches!(name.as_str(), ".zshrc" | ".bashrc" | ".bash_profile"),
-            "unsupported shell PATH file {name}"
-        );
-        let path = home.join(name);
-        let metadata = match fs::symlink_metadata(&path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => {
-                return Err(error).with_context(|| format!("failed to inspect {}", path.display()));
-            }
+    for name in names {
+        let path = home.join(name.as_ref());
+        let Some(metadata) = sys_util::symlink_metadata_opt(&path)? else {
+            continue;
         };
         validate_owned_regular_metadata(&path, &metadata, "shell configuration")?;
         anyhow::ensure!(
@@ -585,7 +548,7 @@ fn preflight_path_edits(root: &Path, shell_path_files: &[String]) -> anyhow::Res
             .with_context(|| format!("failed to read {}", path.display()))?;
         let contents = std::str::from_utf8(&original)
             .with_context(|| format!("shell configuration is not UTF-8: {}", path.display()))?;
-        let Some(updated) = remove_exact_path_block(contents, &expected_export, &path)? else {
+        let Some(updated) = remover(contents, expected_export, &path)? else {
             continue;
         };
         edits.push(PathEdit {
@@ -600,52 +563,31 @@ fn preflight_path_edits(root: &Path, shell_path_files: &[String]) -> anyhow::Res
     Ok(edits)
 }
 
-fn preflight_legacy_path_edits(root: &Path) -> anyhow::Result<Vec<PathEdit>> {
-    let home = dirs::home_dir().context("could not determine the home directory")?;
-    let expected_export = format!("export PATH=\"{}:$PATH\"", root.join("bin").display());
-    let mut edits = Vec::new();
-
-    for name in [".zshrc", ".bashrc", ".bash_profile", ".profile"] {
-        let path = home.join(name);
-        let metadata = match fs::symlink_metadata(&path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => {
-                return Err(error).with_context(|| format!("failed to inspect {}", path.display()));
-            }
-        };
-        validate_owned_regular_metadata(&path, &metadata, "shell configuration")?;
+fn preflight_path_edits(root: &Path, shell_path_files: &[String]) -> anyhow::Result<Vec<PathEdit>> {
+    let expected_export = format!(
+        "export PATH=\"{}:$PATH\"",
+        escape_double_quoted(&root.join("bin").to_string_lossy())
+    );
+    for name in shell_path_files {
         anyhow::ensure!(
-            metadata.permissions().mode() & 0o022 == 0,
-            "shell configuration is writable by another user: {}",
-            path.display()
+            matches!(name.as_str(), ".zshrc" | ".bashrc" | ".bash_profile"),
+            "unsupported shell PATH file {name}"
         );
-        anyhow::ensure!(
-            metadata.len() <= MAX_SHELL_CONFIG_BYTES,
-            "shell configuration is too large to edit safely: {}",
-            path.display()
-        );
-        validate_writable_parent(&path)?;
-        let mut file = open_owned_file(&path, &metadata, "shell configuration")?;
-        let mut original = Vec::with_capacity(metadata.len() as usize);
-        file.read_to_end(&mut original)
-            .with_context(|| format!("failed to read {}", path.display()))?;
-        let contents = std::str::from_utf8(&original)
-            .with_context(|| format!("shell configuration is not UTF-8: {}", path.display()))?;
-        let Some(updated) = remove_exact_legacy_path_block(contents, &expected_export, &path)?
-        else {
-            continue;
-        };
-        edits.push(PathEdit {
-            path,
-            original,
-            updated: updated.into_bytes(),
-            mode: metadata.permissions().mode(),
-            identity: identity(&metadata),
-            published_identity: None,
-        });
     }
-    Ok(edits)
+    preflight_path_edits_for_files(shell_path_files, &expected_export, remove_exact_path_block)
+}
+
+fn preflight_legacy_path_edits(root: &Path) -> anyhow::Result<Vec<PathEdit>> {
+    let expected_export = format!("export PATH=\"{}:$PATH\"", root.join("bin").display());
+    preflight_path_edits_for_files(
+        [".zshrc", ".bashrc", ".bash_profile", ".profile"],
+        &expected_export,
+        remove_exact_legacy_path_block,
+    )
+}
+
+fn line_text(line: &str) -> &str {
+    line.trim_suffix('\n')
 }
 
 fn remove_exact_legacy_path_block(
@@ -654,10 +596,6 @@ fn remove_exact_legacy_path_block(
     path: &Path,
 ) -> anyhow::Result<Option<String>> {
     const LEGACY_PATH_MARKER: &str = "# Oore CI";
-
-    fn line_text(line: &str) -> &str {
-        line.trim_suffix('\n')
-    }
 
     let lines = contents.split_inclusive('\n').collect::<Vec<_>>();
     let markers = lines
@@ -682,15 +620,9 @@ fn remove_exact_legacy_path_block(
         path.display()
     );
 
-    let start_byte = lines[..marker].iter().map(|line| line.len()).sum::<usize>();
-    let end_byte = lines[..=marker + 1]
-        .iter()
-        .map(|line| line.len())
-        .sum::<usize>();
-    let mut updated = String::with_capacity(contents.len() - (end_byte - start_byte));
-    updated.push_str(&contents[..start_byte]);
-    updated.push_str(&contents[end_byte..]);
-    Ok(Some(updated))
+    Ok(Some(
+        lines[..marker].concat() + &lines[marker + 2..].concat(),
+    ))
 }
 
 fn remove_exact_path_block(
@@ -708,10 +640,6 @@ fn remove_exact_path_block(
         "the managed Oore PATH block in {} is ambiguous",
         path.display()
     );
-
-    fn line_text(line: &str) -> &str {
-        line.trim_suffix('\n')
-    }
 
     let lines = contents.split_inclusive('\n').collect::<Vec<_>>();
     let start = lines
@@ -741,12 +669,7 @@ fn remove_exact_path_block(
         path.display()
     );
 
-    let start_byte = lines[..start].iter().map(|line| line.len()).sum::<usize>();
-    let end_byte = lines[..=end].iter().map(|line| line.len()).sum::<usize>();
-    let mut updated = String::with_capacity(contents.len() - (end_byte - start_byte));
-    updated.push_str(&contents[..start_byte]);
-    updated.push_str(&contents[end_byte..]);
-    Ok(Some(updated))
+    Ok(Some(lines[..start].concat() + &lines[end + 1..].concat()))
 }
 
 fn escape_double_quoted(value: &str) -> String {
@@ -764,7 +687,6 @@ fn preflight_component_targets(
     root: &Path,
     components: &[InstallComponent],
 ) -> anyhow::Result<Vec<OwnedTarget>> {
-    let root_dev = fs::symlink_metadata(root)?.dev();
     let mut paths = BTreeSet::from([
         "bin/oore",
         "VERSION",
@@ -800,67 +722,20 @@ fn preflight_component_targets(
 
     let mut targets = Vec::new();
     for relative in paths {
-        let relative = PathBuf::from(relative);
-        validate_relative_path(&relative)?;
-        validate_existing_ancestors(root, &relative)?;
-        let path = root.join(&relative);
-        let metadata = match fs::symlink_metadata(&path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => {
-                return Err(error).with_context(|| format!("failed to inspect {}", path.display()));
-            }
-        };
-        anyhow::ensure!(
-            metadata.dev() == root_dev,
-            "component path crosses a filesystem boundary: {}",
-            path.display()
-        );
-        let directory = if metadata.file_type().is_dir() {
-            validate_owned_tree(&path, root_dev)?;
-            true
-        } else {
-            validate_owned_regular_metadata(&path, &metadata, "installed component")?;
-            false
-        };
-        targets.push(OwnedTarget {
-            relative,
-            identity: identity(&metadata),
-            directory,
-            mutable_runtime_state: false,
-        });
+        targets.extend(preflight_owned_target(root, Path::new(relative))?);
     }
-    if runner {
-        let relative = PathBuf::from("run/runner-service-ack.json");
-        validate_relative_path(&relative)?;
-        validate_existing_ancestors(root, &relative)?;
-        let path = root.join(&relative);
-        match fs::symlink_metadata(&path) {
-            Ok(metadata) => {
-                anyhow::ensure!(
-                    metadata.dev() == root_dev,
-                    "component path crosses a filesystem boundary: {}",
-                    path.display()
-                );
-                validate_owned_regular_metadata(&path, &metadata, "runner acknowledgement")?;
-                targets.push(OwnedTarget {
-                    relative,
-                    identity: identity(&metadata),
-                    directory: false,
-                    mutable_runtime_state: true,
-                });
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(error).with_context(|| format!("failed to inspect {}", path.display()));
-            }
-        }
+    if runner
+        && let Some(mut target) =
+            preflight_owned_target(root, Path::new("run/runner-service-ack.json"))?
+    {
+        anyhow::ensure!(
+            !target.directory,
+            "runner acknowledgement is not a regular file"
+        );
+        target.mutable_runtime_state = true;
+        targets.push(target);
     }
     Ok(targets)
-}
-
-fn preflight_bootstrap_only(root: &Path) -> anyhow::Result<BootstrapInstall> {
-    preflight_bootstrap_files(root)
 }
 
 fn preflight_bootstrap_files(root: &Path) -> anyhow::Result<BootstrapInstall> {
@@ -882,36 +757,29 @@ fn preflight_bootstrap_files(root: &Path) -> anyhow::Result<BootstrapInstall> {
         "bootstrap CHANNEL must be stable, beta, or alpha"
     );
     let repository = read_bootstrap_metadata(root, "GITHUB_REPO")?;
-    validate_bootstrap_repository(&repository)?;
+    validate_repository(&repository)?;
     let archive = read_bootstrap_metadata(root, "BOOTSTRAP_ARCHIVE")?;
     let arch = match std::env::consts::ARCH {
         "aarch64" => "arm64",
         "x86_64" => "x86_64",
         other => anyhow::bail!("unsupported bootstrap architecture {other}"),
     };
-    let cli_archive = format!("oore-cli_{version}_darwin_{arch}.tar.gz");
+    let os = match std::env::consts::OS {
+        "macos" => "darwin",
+        "linux" => "linux",
+        other => anyhow::bail!("unsupported bootstrap operating system {other}"),
+    };
+    let cli_archive = format!("oore-cli_{version}_{os}_{arch}.tar.gz");
     let full_archive = format!("oore_{version}_darwin_{arch}.tar.gz");
     anyhow::ensure!(
         archive == cli_archive || archive == full_archive,
         "bootstrap archive does not match VERSION and architecture"
     );
     let sha256 = read_bootstrap_metadata(root, "BOOTSTRAP_SHA256")?;
-    anyhow::ensure!(
-        sha256.len() == 64
-            && sha256
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
-        "bootstrap SHA-256 must contain 64 lowercase hexadecimal characters"
-    );
-    if path_exists(&root.join("BOOTSTRAP_MANIFEST_SHA256"))? {
-        let manifest_sha256 = read_bootstrap_metadata(root, "BOOTSTRAP_MANIFEST_SHA256")?;
-        anyhow::ensure!(
-            manifest_sha256.len() == 64
-                && manifest_sha256
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
-            "bootstrap release manifest SHA-256 must contain 64 lowercase hexadecimal characters"
-        );
+    validate_sha256(&sha256)?;
+    let has_manifest_sha256 = path_exists(&root.join("BOOTSTRAP_MANIFEST_SHA256"))?;
+    if has_manifest_sha256 {
+        validate_sha256(&read_bootstrap_metadata(root, "BOOTSTRAP_MANIFEST_SHA256")?)?;
     }
 
     let cli = root.join("bin/oore");
@@ -929,38 +797,15 @@ fn preflight_bootstrap_files(root: &Path) -> anyhow::Result<BootstrapInstall> {
         cli.display()
     );
 
-    let shell_path_files = if path_exists(&root.join("SHELL_PATH_FILE"))? {
-        let name = read_bootstrap_metadata(root, "SHELL_PATH_FILE")?;
-        anyhow::ensure!(
-            matches!(name.as_str(), ".zshrc" | ".bashrc" | ".bash_profile"),
-            "unsupported bootstrap shell PATH file {name}"
-        );
-        vec![name]
-    } else {
-        Vec::new()
-    };
+    let shell_path_files = crate::installer::shell_path_files(root)?;
 
-    let root_dev = fs::symlink_metadata(root)?.dev();
     let mut targets = Vec::new();
     for relative in required
         .into_iter()
         .chain((!shell_path_files.is_empty()).then_some("SHELL_PATH_FILE"))
+        .chain(has_manifest_sha256.then_some("BOOTSTRAP_MANIFEST_SHA256"))
     {
-        let relative = PathBuf::from(relative);
-        validate_existing_ancestors(root, &relative)?;
-        let path = root.join(&relative);
-        let metadata = owned_regular_file_metadata(&path, "bootstrap file")?;
-        anyhow::ensure!(
-            metadata.dev() == root_dev,
-            "bootstrap file crosses a filesystem boundary: {}",
-            path.display()
-        );
-        targets.push(OwnedTarget {
-            relative,
-            identity: identity(&metadata),
-            directory: false,
-            mutable_runtime_state: false,
-        });
+        targets.push(required_owned_target(root, relative)?);
     }
     Ok(BootstrapInstall {
         shell_path_files,
@@ -977,15 +822,22 @@ fn preflight_legacy_v0141(root: &Path) -> anyhow::Result<LegacyInstall> {
 
     let expected_services = match mode {
         LegacyInstallMode::All => &[
+            InstallService::Updater,
             InstallService::Web,
             InstallService::Runner,
             InstallService::Daemon,
         ][..],
-        LegacyInstallMode::Backend => &[InstallService::Runner, InstallService::Daemon][..],
+        LegacyInstallMode::Backend => &[
+            InstallService::Updater,
+            InstallService::Runner,
+            InstallService::Daemon,
+        ][..],
         LegacyInstallMode::Frontend => &[InstallService::Web][..],
     };
     let mut services = Vec::new();
+    // The updater goes first, so that it cannot act on a half-removed install.
     for service in [
+        InstallService::Updater,
         InstallService::Web,
         InstallService::Runner,
         InstallService::Daemon,
@@ -1014,21 +866,6 @@ fn preflight_legacy_v0141(root: &Path) -> anyhow::Result<LegacyInstall> {
         }
     }
 
-    let updater = legacy_v0141_updater_is_owned(root)
-        .context("cannot prove exact v0.1.41 ownership of the updater service")?;
-    if has_control_plane {
-        anyhow::ensure!(
-            updater,
-            "the service-managed v0.1.41 {} installation requires the exact {UPDATER_SERVICE_LABEL} definition",
-            legacy_mode_label(mode)
-        );
-    } else {
-        anyhow::ensure!(
-            !updater,
-            "the v0.1.41 frontend installation does not own an updater service"
-        );
-    }
-
     let mut paths = BTreeSet::from(["INSTALL_MODE"]);
     if path_exists(&root.join("LICENSE"))? {
         paths.insert("LICENSE");
@@ -1047,13 +884,12 @@ fn preflight_legacy_v0141(root: &Path) -> anyhow::Result<LegacyInstall> {
     }
     let mut targets = Vec::new();
     for relative in paths {
-        targets.push(preflight_owned_target(root, Path::new(relative))?);
+        targets.push(required_owned_target(root, relative)?);
     }
 
     Ok(LegacyInstall {
         mode,
         services,
-        updater,
         shell_path_files: Vec::new(),
         targets,
     })
@@ -1159,7 +995,7 @@ fn verify_legacy_daemon_payload(root: &Path) -> anyhow::Result<()> {
         matches!(channel.as_str(), "stable" | "beta" | "alpha"),
         "the v0.1.41 CHANNEL must be stable, beta, or alpha"
     );
-    validate_bootstrap_repository(&read_bootstrap_metadata(root, "GITHUB_REPO")?)?;
+    validate_repository(&read_bootstrap_metadata(root, "GITHUB_REPO")?)?;
 
     let cli = root.join("bin/oore");
     let cli_metadata = owned_regular_file_metadata(&cli, "v0.1.41 Oore CLI")?;
@@ -1241,7 +1077,7 @@ fn verify_legacy_web_payload(root: &Path, compare_control_plane: bool) -> anyhow
         "the v0.1.41 WEB_CHANNEL must be stable, beta, or alpha"
     );
     let repository = read_bootstrap_metadata(root, "WEB_GITHUB_REPO")?;
-    validate_bootstrap_repository(&repository)?;
+    validate_repository(&repository)?;
     if compare_control_plane {
         anyhow::ensure!(
             channel == read_bootstrap_metadata(root, "CHANNEL")?,
@@ -1255,20 +1091,21 @@ fn verify_legacy_web_payload(root: &Path, compare_control_plane: bool) -> anyhow
     Ok(())
 }
 
-fn preflight_owned_target(root: &Path, relative: &Path) -> anyhow::Result<OwnedTarget> {
-    validate_relative_path(relative)?;
+fn required_owned_target(root: &Path, relative: &str) -> anyhow::Result<OwnedTarget> {
+    preflight_owned_target(root, Path::new(relative))?.with_context(|| {
+        format!(
+            "required payload is missing: {}",
+            root.join(relative).display()
+        )
+    })
+}
+
+/// The file or directory tree at `relative`, or `None` when it is not there.
+fn preflight_owned_target(root: &Path, relative: &Path) -> anyhow::Result<Option<OwnedTarget>> {
     validate_existing_ancestors(root, relative)?;
     let path = root.join(relative);
-    let metadata = match fs::symlink_metadata(&path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Err(error).with_context(|| {
-                format!("required legacy payload is missing: {}", path.display())
-            });
-        }
-        Err(error) => {
-            return Err(error).with_context(|| format!("failed to inspect {}", path.display()));
-        }
+    let Some(metadata) = sys_util::symlink_metadata_opt(&path)? else {
+        return Ok(None);
     };
     let root_dev = fs::symlink_metadata(root)?.dev();
     anyhow::ensure!(
@@ -1283,15 +1120,15 @@ fn preflight_owned_target(root: &Path, relative: &Path) -> anyhow::Result<OwnedT
         validate_owned_regular_metadata(&path, &metadata, "installed component")?;
         false
     };
-    Ok(OwnedTarget {
+    Ok(Some(OwnedTarget {
         relative: relative.to_path_buf(),
         identity: identity(&metadata),
         directory,
         mutable_runtime_state: false,
-    })
+    }))
 }
 
-fn read_bootstrap_metadata(root: &Path, name: &str) -> anyhow::Result<String> {
+pub(crate) fn read_bootstrap_metadata(root: &Path, name: &str) -> anyhow::Result<String> {
     let path = root.join(name);
     let metadata = owned_regular_file_metadata(&path, "bootstrap metadata")?;
     anyhow::ensure!(
@@ -1310,23 +1147,6 @@ fn read_bootstrap_metadata(root: &Path, name: &str) -> anyhow::Result<String> {
         path.display()
     );
     Ok(value.to_string())
-}
-
-fn validate_bootstrap_repository(repository: &str) -> anyhow::Result<()> {
-    let mut segments = repository.split('/');
-    let owner = segments.next().unwrap_or_default();
-    let name = segments.next().unwrap_or_default();
-    anyhow::ensure!(
-        !owner.is_empty() && !name.is_empty() && segments.next().is_none(),
-        "bootstrap repository must use owner/name format"
-    );
-    anyhow::ensure!(
-        [owner, name].into_iter().all(|segment| segment
-            .bytes()
-            .all(|byte| { byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.') })),
-        "bootstrap repository contains unsupported characters"
-    );
-    Ok(())
 }
 
 fn preflight_purge_roots(install_root: &Path) -> anyhow::Result<Vec<PathBuf>> {
@@ -1376,11 +1196,7 @@ fn validate_purge_root(path: &Path) -> anyhow::Result<()> {
 
 fn format_plan(plan: &RemovalPlan, purge: bool) -> String {
     let profile = match plan.installation {
-        InstallationKind::Profile(InstallProfile::Complete) => "complete",
-        InstallationKind::Profile(InstallProfile::ControlPlane) => "control-plane",
-        InstallationKind::Profile(InstallProfile::Runner) => "runner",
-        InstallationKind::Profile(InstallProfile::WebNode) => "web-node",
-        InstallationKind::Profile(InstallProfile::CliOnly) => "cli-only",
+        InstallationKind::Profile(profile) => profile.name(),
         InstallationKind::InvalidManifest => "unknown (invalid installation manifest)",
         InstallationKind::BootstrapOnly => "bootstrap-only",
         InstallationKind::LegacyV0141(LegacyInstallMode::All) => "v0.1.41 all",
@@ -1396,10 +1212,7 @@ fn format_plan(plan: &RemovalPlan, purge: bool) -> String {
             "  {} installed component path(s)",
             plan.component_targets.len()
         ),
-        format!(
-            "  {} managed service(s)",
-            plan.services.len() + usize::from(plan.legacy_updater)
-        ),
+        format!("  {} managed service(s)", plan.services.len()),
         format!("  {} verified shell PATH block(s)", plan.path_edits.len()),
     ];
     if purge {
@@ -1593,20 +1406,6 @@ fn remove_services(
     Ok(())
 }
 
-fn remove_legacy_updater(root: &Path, terminal: Terminal) -> anyhow::Result<()> {
-    let operation = terminal.operation(format!("Removing service {UPDATER_SERVICE_LABEL}"));
-    match remove_legacy_v0141_updater(root) {
-        Ok(()) => {
-            operation.done(format!("Removed service {UPDATER_SERVICE_LABEL}"));
-            Ok(())
-        }
-        Err(error) => {
-            operation.failed(format!("Could not remove service {UPDATER_SERVICE_LABEL}"));
-            Err(error).context("legacy updater removal stopped")
-        }
-    }
-}
-
 fn remove_component_targets(
     plan: &RemovalPlan,
     terminal: Terminal,
@@ -1676,24 +1475,6 @@ fn stage_component_targets(
         fs::rename(&source, &destination)
             .with_context(|| format!("failed to stage component path {}", source.display()))?;
         moved.push(target.relative.clone());
-        if target.mutable_runtime_state {
-            let metadata = fs::symlink_metadata(&destination).with_context(|| {
-                format!(
-                    "failed to inspect staged runner acknowledgement {}",
-                    destination.display()
-                )
-            })?;
-            anyhow::ensure!(
-                metadata.dev() == fs::symlink_metadata(&plan.install_root)?.dev(),
-                "staged runner acknowledgement crosses a filesystem boundary: {}",
-                destination.display()
-            );
-            validate_owned_regular_metadata(
-                &destination,
-                &metadata,
-                "staged runner acknowledgement",
-            )?;
-        }
     }
     Ok(())
 }
@@ -1754,29 +1535,12 @@ fn verify_services_absent(root: &Path, services: &[InstallService]) -> anyhow::R
     Ok(())
 }
 
-fn verify_legacy_updater_absent(root: &Path) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        !legacy_v0141_updater_is_owned(root)
-            .context("could not verify removal of the legacy updater")?,
-        "legacy updater still exists after removal"
-    );
-    Ok(())
-}
-
 fn verify_path_edits(edits: &[PathEdit]) -> anyhow::Result<()> {
     for edit in edits {
         let expected = edit
             .published_identity
             .context("shell PATH edit was not published")?;
-        let metadata = require_identity(&edit.path, expected, "shell configuration")?;
-        let mut file = open_owned_file(&edit.path, &metadata, "shell configuration")?;
-        let mut contents = Vec::new();
-        file.read_to_end(&mut contents)?;
-        anyhow::ensure!(
-            contents == edit.updated,
-            "shell configuration changed before uninstall verification: {}",
-            edit.path.display()
-        );
+        require_file_contents(&edit.path, expected, &edit.updated, "shell configuration")?;
     }
     Ok(())
 }
@@ -1807,15 +1571,11 @@ fn verify_targets_absent(root: &Path, targets: &[OwnedTarget]) -> anyhow::Result
 fn prune_empty_component_directories(root: &Path) -> anyhow::Result<()> {
     for relative in ["run", "libexec", "bin"] {
         let path = root.join(relative);
-        let metadata = match fs::symlink_metadata(&path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => {
-                return Err(error).with_context(|| format!("failed to inspect {}", path.display()));
-            }
+        let Some(metadata) = sys_util::symlink_metadata_opt(&path)? else {
+            continue;
         };
         anyhow::ensure!(
-            metadata.file_type().is_dir() && metadata.uid() == current_effective_uid(),
+            metadata.file_type().is_dir() && metadata.uid() == crate::current_effective_uid(),
             "refusing to prune unsafe component directory {}",
             path.display()
         );
@@ -1854,12 +1614,8 @@ fn revalidate_target(root: &Path, target: &OwnedTarget) -> anyhow::Result<bool> 
     validate_existing_ancestors(root, &target.relative)?;
     let path = root.join(&target.relative);
     if target.mutable_runtime_state {
-        let metadata = match fs::symlink_metadata(&path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => {
-                return Err(error).with_context(|| format!("failed to inspect {}", path.display()));
-            }
+        let Some(metadata) = sys_util::symlink_metadata_opt(&path)? else {
+            return Ok(false);
         };
         anyhow::ensure!(
             metadata.dev() == fs::symlink_metadata(root)?.dev(),
@@ -1883,18 +1639,6 @@ fn revalidate_target(root: &Path, target: &OwnedTarget) -> anyhow::Result<bool> 
     Ok(true)
 }
 
-fn validate_relative_path(path: &Path) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        !path.is_empty()
-            && path
-                .components()
-                .all(|component| matches!(component, Component::Normal(_))),
-        "invalid installed component path {}",
-        path.display()
-    );
-    Ok(())
-}
-
 fn validate_existing_ancestors(root: &Path, relative: &Path) -> anyhow::Result<()> {
     let mut current = root.to_path_buf();
     let count = relative.components().count();
@@ -1906,7 +1650,8 @@ fn validate_existing_ancestors(root: &Path, relative: &Path) -> anyhow::Result<(
         match fs::symlink_metadata(&current) {
             Ok(metadata) => {
                 anyhow::ensure!(
-                    metadata.file_type().is_dir() && metadata.uid() == current_effective_uid(),
+                    metadata.file_type().is_dir()
+                        && metadata.uid() == crate::current_effective_uid(),
                     "component parent is not an owned directory: {}",
                     current.display()
                 );
@@ -1927,7 +1672,7 @@ fn validate_owned_tree(root: &Path, expected_dev: u64) -> anyhow::Result<()> {
         let metadata = fs::symlink_metadata(&path)
             .with_context(|| format!("failed to inspect {}", path.display()))?;
         anyhow::ensure!(
-            metadata.uid() == current_effective_uid(),
+            metadata.uid() == crate::current_effective_uid(),
             "purge or component tree contains a path owned by another user: {}",
             path.display()
         );
@@ -1974,7 +1719,7 @@ fn owned_directory_metadata(path: &Path, description: &str) -> anyhow::Result<fs
         path.display()
     );
     anyhow::ensure!(
-        metadata.uid() == current_effective_uid(),
+        metadata.uid() == crate::current_effective_uid(),
         "{description} is owned by another user: {}",
         path.display()
     );
@@ -1999,7 +1744,7 @@ fn validate_owned_regular_metadata(
         path.display()
     );
     anyhow::ensure!(
-        metadata.uid() == current_effective_uid(),
+        metadata.uid() == crate::current_effective_uid(),
         "{description} is owned by another user: {}",
         path.display()
     );
@@ -2094,22 +1839,13 @@ fn updater_service_present() -> anyhow::Result<bool> {
     }
     launchd_job_loaded(&format!(
         "gui/{}/{}",
-        current_effective_uid(),
+        crate::current_effective_uid(),
         UPDATER_SERVICE_LABEL
     ))
 }
 
 fn launchd_job_loaded(service: &str) -> anyhow::Result<bool> {
-    let output = Command::new("/bin/launchctl")
-        .args(["print", service])
-        .output()
-        .with_context(|| format!("failed to inspect launchd service {service}"))?;
-    Ok(output.status.success())
-}
-
-fn current_effective_uid() -> u32 {
-    // SAFETY: `geteuid` has no arguments, pointer requirements, or failure state.
-    unsafe { libc::geteuid() }
+    Ok(crate::launchd_service_output(service)?.status.success())
 }
 
 #[cfg(test)]
@@ -2208,7 +1944,6 @@ mod tests {
 
         for transaction in [
             root.join(".update-1234"),
-            root.join(".supervised-update-1234"),
             root.join("run/runtime-update-active-1234"),
         ] {
             fs::create_dir(&transaction).unwrap();

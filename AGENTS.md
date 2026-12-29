@@ -32,18 +32,12 @@
 ## Frontend
 
 - Use Bun for frontend package and tool commands.
-- Use TanStack Router file-based routing in `apps/web`.
-- Use TanStack Query for server state.
-- Use Zustand for shared client state.
-- Use shadcn with Base UI primitives.
-- Keep `apps/web/components.json` and `apps/docs/components.json` identical.
-- Use Hugeicons for authored icons.
-- Use the tokens from `apps/web/src/styles.css` for colors.
-- Support light, dark, and system appearance.
-- Read `DESIGN.md` before frontend interface work.
+- The product UI lives in oore-ci/oore-web. Pin a reviewed full commit in `tools/web.commit`.
+- Keep the standalone server and updater in `tools/web`. Keep demo output out of release bundles.
 - Never commit PR screenshots to the repository. Attach them to the pull request instead.
-- Keep `apps/docs` as an Astro and Fumadocs static site.
-- Keep `apps/site` as a static Vite site.
+- The Astro and Fumadocs site lives in oore-ci/oore-docs. Pin its reviewed SHA in `tools/docs.commit`.
+- Keep contract files in `contracts/`. Build the pinned docs with the release revision’s contracts.
+- The website lives in oore-ci/oore-website. Keep installer and Pages routing here.
 
 ## Backend
 

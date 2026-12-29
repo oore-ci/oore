@@ -2,6 +2,7 @@
 //! hand it to TestFlight or an App Store version, submit it for review and
 //! drive Apple's phased release. Provisioning calls live in `apple_api`.
 
+use oore_contract::TestflightUsage;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -28,6 +29,11 @@ impl AscError {
     pub fn is_refusal(&self) -> bool {
         self.1
     }
+
+    /// Whether App Store Connect turned the call down with a 429.
+    pub fn is_rate_limited(&self) -> bool {
+        self.0.contains(" failed (429 ")
+    }
 }
 
 impl std::fmt::Display for AscError {
@@ -35,6 +41,8 @@ impl std::fmt::Display for AscError {
         f.write_str(&self.0)
     }
 }
+
+impl std::error::Error for AscError {}
 
 pub(crate) type AscResult<T> = Result<T, AscError>;
 
@@ -148,6 +156,30 @@ fn submission_item_versions(items: &Value) -> Vec<Option<String>> {
     })
 }
 
+/// Whether a review submission's items would stop Oore from submitting
+/// `version_id`: anything besides that version. With no version to compare
+/// (none is editable), a version in the submission is taken as Oore's own:
+/// Apple allows one version in progress, and once it is in the draft its state
+/// is READY_FOR_REVIEW, which is not editable.
+fn has_other_items(items: &Value, version_id: Option<&str>) -> bool {
+    submission_item_versions(items)
+        .iter()
+        .any(|item| match (item.as_deref(), version_id) {
+            (Some(item), Some(own)) => item != own,
+            (Some(_), None) => false,
+            (None, _) => true,
+        })
+}
+
+/// What `submit_for_review` fails with after it canceled another submission
+/// and before it submitted this version.
+pub(crate) const CANCELED_PREVIOUS_SUBMISSION: &str =
+    "Canceled the previous review submission in App Store Connect; submitting this version next";
+
+/// Review submissions Oore adds its version to: the open draft, or a rejected
+/// one that is submitted again.
+const OPEN_SUBMISSION_STATES: &str = "READY_FOR_REVIEW,UNRESOLVED_ISSUES";
+
 /// An App Store version as the version list shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AscListedVersion {
@@ -199,6 +231,31 @@ fn listed_versions(document: &Value) -> Vec<AscListedVersion> {
         .collect()
 }
 
+/// The counts of a `betaBuildUsages` document, added up over its periods.
+fn beta_usage(document: &Value, now: i64) -> Option<TestflightUsage> {
+    let periods: Vec<&Value> = document["data"]
+        .as_array()?
+        .iter()
+        .filter_map(|metric| metric["dataPoints"].as_array())
+        .flatten()
+        .map(|point| &point["values"])
+        .collect();
+    let total = |name: &str| {
+        periods
+            .iter()
+            .filter_map(|values| values[name].as_i64())
+            .sum()
+    };
+    (!periods.is_empty()).then(|| TestflightUsage {
+        installs: total("installCount"),
+        invites: total("inviteCount"),
+        sessions: total("sessionCount"),
+        crashes: total("crashCount"),
+        feedback: total("feedbackCount"),
+        read_at: now,
+    })
+}
+
 /// Age rating questions with no answer, in words. Overrides, the Korea
 /// rating and the info URL are optional, so they never count.
 fn unanswered_age_rating_questions(attributes: &Value) -> Vec<String> {
@@ -236,7 +293,7 @@ fn words_of(key: &str) -> String {
     words
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AscPhasedRelease {
     pub id: String,
     pub state: String,
@@ -353,51 +410,31 @@ impl<'a> AppStoreConnect<'a> {
         .map(|_| ())
     }
 
-    pub async fn find_app_id(&self, bundle_id: &str) -> AscResult<Option<String>> {
-        let apps: ListEnvelope = self
-            .get(
-                "App lookup",
-                "/v1/apps",
-                &[
-                    ("filter[bundleId]", bundle_id),
-                    ("fields[apps]", "bundleId"),
-                    ("limit", "5"),
-                ],
-            )
-            .await?;
-        Ok(apps
-            .data
-            .into_iter()
-            .find(|app| attr_str(app, "bundleId").as_deref() == Some(bundle_id))
-            .map(|app| app.id))
+    async fn patch_attributes(
+        &self,
+        scope: &str,
+        kind: &str,
+        id: &str,
+        attributes: Value,
+    ) -> AscResult<()> {
+        let body = json!({ "data": { "type": kind, "id": id, "attributes": attributes } });
+        self.patch(scope, &format!("/v1/{kind}/{id}"), body).await
     }
 
-    /// Hang and launch metrics for the app's recent versions, in Apple's
-    /// Xcode metrics format.
-    pub async fn perf_power_metrics(&self, app_id: &str) -> AscResult<Value> {
-        let body = self
-            .send(
-                "Power and performance metrics",
-                self.client
-                    .get(apple_api::endpoint(&format!(
-                        "/v1/apps/{app_id}/perfPowerMetrics"
-                    )))
-                    .query(&[
-                        ("filter[metricType]", "HANG,LAUNCH"),
-                        ("filter[platform]", "IOS"),
-                    ])
-                    .header(
-                        reqwest::header::ACCEPT,
-                        "application/vnd.apple.xcode-metrics+json",
-                    ),
+    /// What TestFlight counts for a build, or `None` while it has nothing.
+    pub async fn beta_build_usage(
+        &self,
+        build_id: &str,
+        now: i64,
+    ) -> AscResult<Option<TestflightUsage>> {
+        let document: Value = self
+            .get(
+                "TestFlight usage",
+                &format!("/v1/builds/{build_id}/metrics/betaBuildUsages"),
+                &[],
             )
-            .await?
-            .unwrap_or_default();
-        serde_json::from_str(if body.is_empty() { "{}" } else { &body }).map_err(|error| {
-            AscError::new(format!(
-                "Power and performance metrics returned an invalid response: {error}"
-            ))
-        })
+            .await?;
+        Ok(beta_usage(&document, now))
     }
 
     /// Finds the build uploaded for `version` (CFBundleShortVersionString) and
@@ -464,311 +501,13 @@ impl<'a> AppStoreConnect<'a> {
         build_id: &str,
         uses_non_exempt_encryption: bool,
     ) -> AscResult<()> {
-        self.patch(
+        self.patch_attributes(
             "Export compliance update",
-            &format!("/v1/builds/{build_id}"),
-            json!({
-                "data": {
-                    "type": "builds",
-                    "id": build_id,
-                    "attributes": { "usesNonExemptEncryption": uses_non_exempt_encryption }
-                }
-            }),
+            "builds",
+            build_id,
+            json!({ "usesNonExemptEncryption": uses_non_exempt_encryption }),
         )
         .await
-    }
-
-    pub async fn list_beta_groups(&self, app_id: &str) -> AscResult<Vec<AscBetaGroup>> {
-        let groups: ListEnvelope = self
-            .get(
-                "TestFlight group lookup",
-                "/v1/betaGroups",
-                &[
-                    ("filter[app]", app_id),
-                    (
-                        "fields[betaGroups]",
-                        "name,isInternalGroup,hasAccessToAllBuilds",
-                    ),
-                    ("limit", "200"),
-                ],
-            )
-            .await?;
-        Ok(groups
-            .data
-            .into_iter()
-            .map(|group| AscBetaGroup {
-                name: attr_str(&group, "name").unwrap_or_default(),
-                is_internal: attr_bool(&group, "isInternalGroup").unwrap_or(false),
-                has_access_to_all_builds: attr_bool(&group, "hasAccessToAllBuilds")
-                    .unwrap_or(false),
-                id: group.id,
-            })
-            .collect())
-    }
-
-    pub async fn add_build_to_groups(&self, build_id: &str, group_ids: &[String]) -> AscResult<()> {
-        if group_ids.is_empty() {
-            return Ok(());
-        }
-        let data: Vec<Value> = group_ids
-            .iter()
-            .map(|id| json!({ "type": "betaGroups", "id": id }))
-            .collect();
-        self.post(
-            "Adding build to TestFlight groups",
-            &format!("/v1/builds/{build_id}/relationships/betaGroups"),
-            json!({ "data": data }),
-        )
-        .await
-        .map(|_| ())
-    }
-
-    pub async fn submit_for_beta_review(&self, build_id: &str) -> AscResult<()> {
-        self.post(
-            "TestFlight beta review submission",
-            "/v1/betaAppReviewSubmissions",
-            json!({
-                "data": {
-                    "type": "betaAppReviewSubmissions",
-                    "relationships": {
-                        "build": { "data": { "type": "builds", "id": build_id } }
-                    }
-                }
-            }),
-        )
-        .await
-        .map(|_| ())
-    }
-
-    pub async fn beta_detail(&self, build_id: &str) -> AscResult<AscBetaDetail> {
-        let detail: OptionalEnvelope = self
-            .get(
-                "TestFlight state lookup",
-                &format!("/v1/builds/{build_id}/buildBetaDetail"),
-                &[(
-                    "fields[buildBetaDetails]",
-                    "internalBuildState,externalBuildState",
-                )],
-            )
-            .await?;
-        Ok(detail.data.map_or_default(|detail| AscBetaDetail {
-            internal: attr_str(&detail, "internalBuildState"),
-            external: attr_str(&detail, "externalBuildState"),
-        }))
-    }
-
-    pub async fn set_beta_whats_new(
-        &self,
-        build_id: &str,
-        locale: &str,
-        whats_new: &str,
-    ) -> AscResult<()> {
-        let existing: ListEnvelope = self
-            .get(
-                "TestFlight notes lookup",
-                &format!("/v1/builds/{build_id}/betaBuildLocalizations"),
-                &[
-                    ("fields[betaBuildLocalizations]", "locale"),
-                    ("limit", "50"),
-                ],
-            )
-            .await?;
-        if let Some(localization) = existing
-            .data
-            .into_iter()
-            .find(|item| attr_str(item, "locale").as_deref() == Some(locale))
-        {
-            return self
-                .patch(
-                    "TestFlight notes update",
-                    &format!("/v1/betaBuildLocalizations/{}", localization.id),
-                    json!({
-                        "data": {
-                            "type": "betaBuildLocalizations",
-                            "id": localization.id,
-                            "attributes": { "whatsNew": whats_new }
-                        }
-                    }),
-                )
-                .await;
-        }
-        self.post(
-            "TestFlight notes creation",
-            "/v1/betaBuildLocalizations",
-            json!({
-                "data": {
-                    "type": "betaBuildLocalizations",
-                    "attributes": { "locale": locale, "whatsNew": whats_new },
-                    "relationships": {
-                        "build": { "data": { "type": "builds", "id": build_id } }
-                    }
-                }
-            }),
-        )
-        .await
-        .map(|_| ())
-    }
-
-    /// Returns the App Store version for `version`. Like fastlane's
-    /// `ensure_version!`, an editable version with another version string is
-    /// renamed rather than a second one created, which Apple would refuse.
-    pub async fn find_or_create_version(&self, app_id: &str, version: &str) -> AscResult<String> {
-        let versions: ListEnvelope = self
-            .get(
-                "App Store version lookup",
-                &format!("/v1/apps/{app_id}/appStoreVersions"),
-                &[
-                    ("filter[versionString]", version),
-                    ("filter[platform]", "IOS"),
-                    ("fields[appStoreVersions]", "versionString"),
-                    ("limit", "1"),
-                ],
-            )
-            .await?;
-        if let Some(existing) = versions.data.into_iter().next() {
-            return Ok(existing.id);
-        }
-        let editable: ListEnvelope = self
-            .get(
-                "Editable App Store version lookup",
-                &format!("/v1/apps/{app_id}/appStoreVersions"),
-                &[
-                    ("filter[appVersionState]", EDITABLE_VERSION_STATES),
-                    ("filter[platform]", "IOS"),
-                    ("fields[appStoreVersions]", "versionString"),
-                    ("limit", "1"),
-                ],
-            )
-            .await?;
-        if let Some(existing) = editable.data.into_iter().next() {
-            self.patch(
-                "App Store version rename",
-                &format!("/v1/appStoreVersions/{}", existing.id),
-                json!({
-                    "data": {
-                        "type": "appStoreVersions",
-                        "id": existing.id,
-                        "attributes": { "versionString": version }
-                    }
-                }),
-            )
-            .await?;
-            return Ok(existing.id);
-        }
-        let created = self
-            .post(
-                "App Store version creation",
-                "/v1/appStoreVersions",
-                json!({
-                    "data": {
-                        "type": "appStoreVersions",
-                        "attributes": { "platform": "IOS", "versionString": version },
-                        "relationships": {
-                            "app": { "data": { "type": "apps", "id": app_id } }
-                        }
-                    }
-                }),
-            )
-            .await?;
-        created.map(|version| version.id).ok_or_else(|| {
-            AscError::new("App Store version creation returned no version".to_string())
-        })
-    }
-
-    /// The app's App Store version with this version string, in any state,
-    /// with its state. Promotion only; upload distribution keeps
-    /// `find_or_create_version`.
-    pub async fn find_version(&self, app_id: &str, version: &str) -> AscResult<Option<AscVersion>> {
-        let versions: ListEnvelope = self
-            .get(
-                "App Store version lookup",
-                &format!("/v1/apps/{app_id}/appStoreVersions"),
-                &[
-                    ("filter[versionString]", version),
-                    ("filter[platform]", "IOS"),
-                    (
-                        "fields[appStoreVersions]",
-                        "versionString,appVersionState,appStoreState",
-                    ),
-                    ("limit", "1"),
-                ],
-            )
-            .await?;
-        Ok(versions
-            .data
-            .into_iter()
-            .next()
-            .map(AscVersion::from_resource))
-    }
-
-    /// The app's version that Apple still lets the developer edit, if any,
-    /// with its version string and state. Promotion only.
-    pub async fn find_editable_version(&self, app_id: &str) -> AscResult<Option<AscVersion>> {
-        let editable: ListEnvelope = self
-            .get(
-                "Editable App Store version lookup",
-                &format!("/v1/apps/{app_id}/appStoreVersions"),
-                &[
-                    ("filter[appVersionState]", EDITABLE_VERSION_STATES),
-                    ("filter[platform]", "IOS"),
-                    (
-                        "fields[appStoreVersions]",
-                        "versionString,appVersionState,appStoreState",
-                    ),
-                    ("limit", "1"),
-                ],
-            )
-            .await?;
-        Ok(editable
-            .data
-            .into_iter()
-            .next()
-            .map(AscVersion::from_resource))
-    }
-
-    pub async fn attach_build_to_version(&self, version_id: &str, build_id: &str) -> AscResult<()> {
-        self.patch(
-            "Attaching build to App Store version",
-            &format!("/v1/appStoreVersions/{version_id}/relationships/build"),
-            json!({ "data": { "type": "builds", "id": build_id } }),
-        )
-        .await
-    }
-
-    pub async fn set_version_whats_new(
-        &self,
-        version_id: &str,
-        locale: &str,
-        whats_new: &str,
-    ) -> AscResult<()> {
-        self.upsert_version_localization(version_id, locale, json!({ "whatsNew": whats_new }))
-            .await
-    }
-
-    /// The store listing of one language of a version; fields the listing
-    /// leaves out stay as they are.
-    pub async fn set_version_listing(
-        &self,
-        version_id: &str,
-        listing: &oore_contract::AppStoreListing,
-    ) -> AscResult<()> {
-        let mut attributes = serde_json::Map::new();
-        for (key, value) in [
-            ("description", &listing.description),
-            ("keywords", &listing.keywords),
-            ("promotionalText", &listing.promotional_text),
-            ("marketingUrl", &listing.marketing_url),
-            ("supportUrl", &listing.support_url),
-        ] {
-            if let Some(value) = value {
-                attributes.insert(key.to_string(), json!(value));
-            }
-        }
-        if attributes.is_empty() {
-            return Ok(());
-        }
-        self.upsert_version_localization(version_id, &listing.locale, Value::Object(attributes))
-            .await
     }
 
     async fn upsert_version_localization(
@@ -777,14 +516,31 @@ impl<'a> AppStoreConnect<'a> {
         locale: &str,
         attributes: Value,
     ) -> AscResult<()> {
+        self.upsert_localization(
+            "App Store localization",
+            "appStoreVersionLocalizations",
+            ("appStoreVersion", "appStoreVersions", version_id),
+            locale,
+            attributes,
+        )
+        .await
+    }
+
+    /// Updates the `kind` localization of `parent` (its relationship name,
+    /// type and id) for `locale`, or creates it.
+    async fn upsert_localization(
+        &self,
+        scope: &str,
+        kind: &str,
+        (relationship, parent_type, parent_id): (&str, &str, &str),
+        locale: &str,
+        mut attributes: Value,
+    ) -> AscResult<()> {
         let existing: ListEnvelope = self
             .get(
-                "App Store localization lookup",
-                &format!("/v1/appStoreVersions/{version_id}/appStoreVersionLocalizations"),
-                &[
-                    ("fields[appStoreVersionLocalizations]", "locale"),
-                    ("limit", "50"),
-                ],
+                &format!("{scope} lookup"),
+                &format!("/v1/{parent_type}/{parent_id}/{kind}"),
+                &[(&format!("fields[{kind}]"), "locale"), ("limit", "50")],
             )
             .await?;
         if let Some(localization) = existing
@@ -793,262 +549,26 @@ impl<'a> AppStoreConnect<'a> {
             .find(|item| attr_str(item, "locale").as_deref() == Some(locale))
         {
             return self
-                .patch(
-                    "App Store localization update",
-                    &format!("/v1/appStoreVersionLocalizations/{}", localization.id),
-                    json!({
-                        "data": {
-                            "type": "appStoreVersionLocalizations",
-                            "id": localization.id,
-                            "attributes": attributes
-                        }
-                    }),
+                .patch_attributes(
+                    &format!("{scope} update"),
+                    kind,
+                    &localization.id,
+                    attributes,
                 )
                 .await;
         }
-        let mut attributes = attributes;
-        if let Value::Object(map) = &mut attributes {
-            map.insert("locale".to_string(), json!(locale));
-        }
+        attributes["locale"] = json!(locale);
+        let relationships =
+            json!({ relationship: { "data": { "type": parent_type, "id": parent_id } } });
         self.post(
-            "App Store localization creation",
-            "/v1/appStoreVersionLocalizations",
+            &format!("{scope} creation"),
+            &format!("/v1/{kind}"),
             json!({
-                "data": {
-                    "type": "appStoreVersionLocalizations",
-                    "attributes": attributes,
-                    "relationships": {
-                        "appStoreVersion": {
-                            "data": { "type": "appStoreVersions", "id": version_id }
-                        }
-                    }
-                }
+                "data": { "type": kind, "attributes": attributes, "relationships": relationships }
             }),
         )
         .await
         .map(|_| ())
-    }
-
-    pub async fn phased_release(&self, version_id: &str) -> AscResult<Option<AscPhasedRelease>> {
-        let phased: OptionalEnvelope = self
-            .get(
-                "Phased release lookup",
-                &format!("/v1/appStoreVersions/{version_id}/appStoreVersionPhasedRelease"),
-                &[],
-            )
-            .await?;
-        Ok(phased.data.map(|phased| AscPhasedRelease {
-            state: attr_str(&phased, "phasedReleaseState").unwrap_or_default(),
-            current_day_number: phased
-                .attributes
-                .get("currentDayNumber")
-                .and_then(Value::as_i64),
-            id: phased.id,
-        }))
-    }
-
-    pub async fn enable_phased_release(&self, version_id: &str) -> AscResult<()> {
-        if self.phased_release(version_id).await?.is_some() {
-            return Ok(());
-        }
-        self.post(
-            "Phased release setup",
-            "/v1/appStoreVersionPhasedReleases",
-            json!({
-                "data": {
-                    "type": "appStoreVersionPhasedReleases",
-                    "attributes": { "phasedReleaseState": "INACTIVE" },
-                    "relationships": {
-                        "appStoreVersion": {
-                            "data": { "type": "appStoreVersions", "id": version_id }
-                        }
-                    }
-                }
-            }),
-        )
-        .await
-        .map(|_| ())
-    }
-
-    /// Removes a phased release that has not started, so the version releases
-    /// to everyone at once.
-    pub async fn disable_phased_release(&self, version_id: &str) -> AscResult<()> {
-        match self.phased_release(version_id).await? {
-            Some(phased) if phased.state == "INACTIVE" => {
-                self.delete(
-                    "Phased release removal",
-                    &format!("/v1/appStoreVersionPhasedReleases/{}", phased.id),
-                )
-                .await
-            }
-            _ => Ok(()),
-        }
-    }
-
-    /// Sets the phased release to `ACTIVE`, `PAUSED` or `COMPLETE`.
-    pub async fn set_phased_release_state(&self, phased_id: &str, state: &str) -> AscResult<()> {
-        self.patch(
-            "Phased release update",
-            &format!("/v1/appStoreVersionPhasedReleases/{phased_id}"),
-            json!({
-                "data": {
-                    "type": "appStoreVersionPhasedReleases",
-                    "id": phased_id,
-                    "attributes": { "phasedReleaseState": state }
-                }
-            }),
-        )
-        .await
-    }
-
-    /// Submits the version for App Review through a review submission. Safe
-    /// to call again after a partial failure: a version already submitted or
-    /// already in the open submission is not added twice. Like fastlane's
-    /// deliver, it stops when the open submission holds items it did not add.
-    pub async fn submit_for_review(
-        &self,
-        app_id: &str,
-        version_id: &str,
-        cancel_previous: bool,
-    ) -> AscResult<()> {
-        if version_is_submitted(&self.version_state(version_id).await?) {
-            return Ok(());
-        }
-        // A rejected version waits in a submission with unresolved issues;
-        // submitting that one again is a resubmission.
-        let open: ListEnvelope = self
-            .get(
-                "Review submission lookup",
-                "/v1/reviewSubmissions",
-                &[
-                    ("filter[app]", app_id),
-                    ("filter[platform]", "IOS"),
-                    ("filter[state]", "READY_FOR_REVIEW,UNRESOLVED_ISSUES"),
-                    ("limit", "1"),
-                ],
-            )
-            .await?;
-        let submission_id = match open.data.into_iter().next() {
-            Some(existing) => existing.id,
-            None => self
-                .post(
-                    "Review submission creation",
-                    "/v1/reviewSubmissions",
-                    json!({
-                        "data": {
-                            "type": "reviewSubmissions",
-                            "attributes": { "platform": "IOS" },
-                            "relationships": {
-                                "app": { "data": { "type": "apps", "id": app_id } }
-                            }
-                        }
-                    }),
-                )
-                .await?
-                .map(|submission| submission.id)
-                .ok_or_else(|| {
-                    AscError::new("Review submission creation returned no submission".to_string())
-                })?,
-        };
-        let items: Value = self
-            .get(
-                "Review submission items lookup",
-                &format!("/v1/reviewSubmissions/{submission_id}/items"),
-                &[
-                    ("fields[reviewSubmissionItems]", "appStoreVersion"),
-                    ("include", "appStoreVersion"),
-                    ("fields[appStoreVersions]", "versionString"),
-                    ("limit", "50"),
-                ],
-            )
-            .await?;
-        let item_versions = submission_item_versions(&items);
-        if item_versions
-            .iter()
-            .any(|item| item.as_deref() != Some(version_id))
-        {
-            if !cancel_previous {
-                return Err(AscError::refused(
-                    "App Store Connect already has a draft review submission with other items; submit or remove it in App Store Connect, then Oore retries".to_string(),
-                ));
-            }
-            // Like Codemagic's --cancel-previous-submissions: cancel the
-            // other submission, and the next poll starts a new one.
-            self.patch(
-                "Canceling the previous review submission",
-                &format!("/v1/reviewSubmissions/{submission_id}"),
-                json!({
-                    "data": {
-                        "type": "reviewSubmissions",
-                        "id": submission_id,
-                        "attributes": { "canceled": true }
-                    }
-                }),
-            )
-            .await?;
-            return Err(AscError::new(
-                "Canceled the previous review submission in App Store Connect; submitting this version next",
-            ));
-        }
-        if item_versions.is_empty() {
-            self.post(
-                "Adding version to review submission",
-                "/v1/reviewSubmissionItems",
-                json!({
-                    "data": {
-                        "type": "reviewSubmissionItems",
-                        "relationships": {
-                            "reviewSubmission": {
-                                "data": { "type": "reviewSubmissions", "id": submission_id }
-                            },
-                            "appStoreVersion": {
-                                "data": { "type": "appStoreVersions", "id": version_id }
-                            }
-                        }
-                    }
-                }),
-            )
-            .await?;
-        }
-        self.patch(
-            "Review submission",
-            &format!("/v1/reviewSubmissions/{submission_id}"),
-            json!({
-                "data": {
-                    "type": "reviewSubmissions",
-                    "id": submission_id,
-                    "attributes": { "submitted": true }
-                }
-            }),
-        )
-        .await
-    }
-
-    /// Sets when Apple releases the version once App Review approves it.
-    pub async fn set_release_type(
-        &self,
-        version_id: &str,
-        release_type: &str,
-        earliest_release_date: Option<&str>,
-    ) -> AscResult<()> {
-        let mut attributes = json!({ "releaseType": release_type });
-        if release_type == "SCHEDULED"
-            && let Some(date) = earliest_release_date
-        {
-            attributes["earliestReleaseDate"] = json!(date);
-        }
-        self.patch(
-            "App Store release type update",
-            &format!("/v1/appStoreVersions/{version_id}"),
-            json!({
-                "data": {
-                    "type": "appStoreVersions",
-                    "id": version_id,
-                    "attributes": attributes
-                }
-            }),
-        )
-        .await
     }
 
     /// The id of the build attached to the version, if any.
@@ -1084,6 +604,20 @@ impl<'a> AppStoreConnect<'a> {
         .map(|_| ())
     }
 
+    async fn submission_items(&self, submission_id: &str) -> AscResult<Value> {
+        self.get(
+            "Review submission items lookup",
+            &format!("/v1/reviewSubmissions/{submission_id}/items"),
+            &[
+                ("fields[reviewSubmissionItems]", "appStoreVersion"),
+                ("include", "appStoreVersion"),
+                ("fields[appStoreVersions]", "versionString"),
+                ("limit", "50"),
+            ],
+        )
+        .await
+    }
+
     /// Takes the version out of App Review by canceling the review
     /// submission that holds it (a developer reject).
     pub async fn cancel_review(&self, app_id: &str, version_id: &str) -> AscResult<()> {
@@ -1103,33 +637,17 @@ impl<'a> AppStoreConnect<'a> {
             )
             .await?;
         for submission in submissions.data {
-            let items: Value = self
-                .get(
-                    "Review submission items lookup",
-                    &format!("/v1/reviewSubmissions/{}/items", submission.id),
-                    &[
-                        ("fields[reviewSubmissionItems]", "appStoreVersion"),
-                        ("include", "appStoreVersion"),
-                        ("fields[appStoreVersions]", "versionString"),
-                        ("limit", "50"),
-                    ],
-                )
-                .await?;
+            let items = self.submission_items(&submission.id).await?;
             if submission_item_versions(&items)
                 .iter()
                 .any(|item| item.as_deref() == Some(version_id))
             {
                 return self
-                    .patch(
+                    .patch_attributes(
                         "Review submission cancellation",
-                        &format!("/v1/reviewSubmissions/{}", submission.id),
-                        json!({
-                            "data": {
-                                "type": "reviewSubmissions",
-                                "id": submission.id,
-                                "attributes": { "canceled": true }
-                            }
-                        }),
+                        "reviewSubmissions",
+                        &submission.id,
+                        json!({ "canceled": true }),
                     )
                     .await;
             }
@@ -1228,9 +746,14 @@ impl<'a> AppStoreConnect<'a> {
         .collect())
     }
 
-    /// Whether an open review submission holds items other than App Store
-    /// versions, which would stop Oore's submission.
-    pub async fn open_submission_has_other_items(&self, app_id: &str) -> AscResult<bool> {
+    /// Whether an open review submission holds items other than `version_id`,
+    /// the version Oore would submit, which would stop the submission. `None`
+    /// when the app has no editable version.
+    pub async fn open_submission_has_other_items(
+        &self,
+        app_id: &str,
+        version_id: Option<&str>,
+    ) -> AscResult<bool> {
         let open: ListEnvelope = self
             .get(
                 "Review submission lookup",
@@ -1238,7 +761,7 @@ impl<'a> AppStoreConnect<'a> {
                 &[
                     ("filter[app]", app_id),
                     ("filter[platform]", "IOS"),
-                    ("filter[state]", "READY_FOR_REVIEW"),
+                    ("filter[state]", OPEN_SUBMISSION_STATES),
                     ("limit", "1"),
                 ],
             )
@@ -1246,17 +769,8 @@ impl<'a> AppStoreConnect<'a> {
         let Some(submission) = open.data.into_iter().next() else {
             return Ok(false);
         };
-        let items: Value = self
-            .get(
-                "Review submission items lookup",
-                &format!("/v1/reviewSubmissions/{}/items", submission.id),
-                &[
-                    ("fields[reviewSubmissionItems]", "appStoreVersion"),
-                    ("limit", "50"),
-                ],
-            )
-            .await?;
-        Ok(submission_item_versions(&items).iter().any(Option::is_none))
+        let items = self.submission_items(&submission.id).await?;
+        Ok(has_other_items(&items, version_id))
     }
 
     /// The version's App Store state, preferring `appVersionState` and falling
@@ -1319,81 +833,496 @@ pub(crate) trait AscApi {
         release_type: &str,
         earliest_release_date: Option<&str>,
     ) -> AscResult<()>;
+    async fn version_state(&self, version_id: &str) -> AscResult<String>;
+    async fn version_build_id(&self, version_id: &str) -> AscResult<Option<String>>;
+    async fn phased_release(&self, version_id: &str) -> AscResult<Option<AscPhasedRelease>>;
+    /// Sets the phased release to `ACTIVE`, `PAUSED` or `COMPLETE`.
+    async fn set_phased_release_state(&self, phased_id: &str, state: &str) -> AscResult<()>;
+    /// The version's string and state.
+    async fn version_by_id(&self, version_id: &str) -> AscResult<AscVersion>;
+    /// Hang and launch metrics for the app's recent versions, in Apple's
+    /// Xcode metrics format.
+    async fn perf_power_metrics(&self, app_id: &str) -> AscResult<Value>;
 }
 
 impl AscApi for AppStoreConnect<'_> {
+    async fn version_state(&self, version_id: &str) -> AscResult<String> {
+        AppStoreConnect::version_state(self, version_id).await
+    }
+
+    async fn version_build_id(&self, version_id: &str) -> AscResult<Option<String>> {
+        AppStoreConnect::version_build_id(self, version_id).await
+    }
+
+    async fn perf_power_metrics(&self, app_id: &str) -> AscResult<Value> {
+        let body = self
+            .send(
+                "Power and performance metrics",
+                self.client
+                    .get(apple_api::endpoint(&format!(
+                        "/v1/apps/{app_id}/perfPowerMetrics"
+                    )))
+                    .query(&[
+                        ("filter[metricType]", "HANG,LAUNCH"),
+                        ("filter[platform]", "IOS"),
+                    ])
+                    .header(
+                        reqwest::header::ACCEPT,
+                        "application/vnd.apple.xcode-metrics+json",
+                    ),
+            )
+            .await?
+            .unwrap_or_default();
+        serde_json::from_str(if body.is_empty() { "{}" } else { &body }).map_err(|error| {
+            AscError::new(format!(
+                "Power and performance metrics returned an invalid response: {error}"
+            ))
+        })
+    }
+
+    async fn phased_release(&self, version_id: &str) -> AscResult<Option<AscPhasedRelease>> {
+        let phased: OptionalEnvelope = self
+            .get(
+                "Phased release lookup",
+                &format!("/v1/appStoreVersions/{version_id}/appStoreVersionPhasedRelease"),
+                &[],
+            )
+            .await?;
+        Ok(phased.data.map(|phased| AscPhasedRelease {
+            state: attr_str(&phased, "phasedReleaseState").unwrap_or_default(),
+            current_day_number: phased
+                .attributes
+                .get("currentDayNumber")
+                .and_then(Value::as_i64),
+            id: phased.id,
+        }))
+    }
+
+    async fn set_phased_release_state(&self, phased_id: &str, state: &str) -> AscResult<()> {
+        self.patch_attributes(
+            "Phased release update",
+            "appStoreVersionPhasedReleases",
+            phased_id,
+            json!({ "phasedReleaseState": state }),
+        )
+        .await
+    }
+
+    async fn version_by_id(&self, version_id: &str) -> AscResult<AscVersion> {
+        let version: OneEnvelope = self
+            .get(
+                "App Store version lookup",
+                &format!("/v1/appStoreVersions/{version_id}"),
+                &[(
+                    "fields[appStoreVersions]",
+                    "versionString,appStoreState,appVersionState",
+                )],
+            )
+            .await?;
+        Ok(AscVersion::from_resource(version.data))
+    }
+
     async fn find_app_id(&self, bundle_id: &str) -> AscResult<Option<String>> {
-        AppStoreConnect::find_app_id(self, bundle_id).await
+        let apps: ListEnvelope = self
+            .get(
+                "App lookup",
+                "/v1/apps",
+                &[
+                    ("filter[bundleId]", bundle_id),
+                    ("fields[apps]", "bundleId"),
+                    ("limit", "5"),
+                ],
+            )
+            .await?;
+        Ok(apps
+            .data
+            .into_iter()
+            .find(|app| attr_str(app, "bundleId").as_deref() == Some(bundle_id))
+            .map(|app| app.id))
     }
+
     async fn beta_detail(&self, build_id: &str) -> AscResult<AscBetaDetail> {
-        AppStoreConnect::beta_detail(self, build_id).await
+        let detail: OptionalEnvelope = self
+            .get(
+                "TestFlight state lookup",
+                &format!("/v1/builds/{build_id}/buildBetaDetail"),
+                &[(
+                    "fields[buildBetaDetails]",
+                    "internalBuildState,externalBuildState",
+                )],
+            )
+            .await?;
+        Ok(detail.data.map_or_default(|detail| AscBetaDetail {
+            internal: attr_str(&detail, "internalBuildState"),
+            external: attr_str(&detail, "externalBuildState"),
+        }))
     }
+
     async fn set_beta_whats_new(
         &self,
         build_id: &str,
         locale: &str,
         whats_new: &str,
     ) -> AscResult<()> {
-        AppStoreConnect::set_beta_whats_new(self, build_id, locale, whats_new).await
+        self.upsert_localization(
+            "TestFlight notes",
+            "betaBuildLocalizations",
+            ("build", "builds", build_id),
+            locale,
+            json!({ "whatsNew": whats_new }),
+        )
+        .await
     }
+
     async fn list_beta_groups(&self, app_id: &str) -> AscResult<Vec<AscBetaGroup>> {
-        AppStoreConnect::list_beta_groups(self, app_id).await
+        let groups: ListEnvelope = self
+            .get(
+                "TestFlight group lookup",
+                "/v1/betaGroups",
+                &[
+                    ("filter[app]", app_id),
+                    (
+                        "fields[betaGroups]",
+                        "name,isInternalGroup,hasAccessToAllBuilds",
+                    ),
+                    ("limit", "200"),
+                ],
+            )
+            .await?;
+        Ok(groups
+            .data
+            .into_iter()
+            .map(|group| AscBetaGroup {
+                name: attr_str(&group, "name").unwrap_or_default(),
+                is_internal: attr_bool(&group, "isInternalGroup").unwrap_or(false),
+                has_access_to_all_builds: attr_bool(&group, "hasAccessToAllBuilds")
+                    .unwrap_or(false),
+                id: group.id,
+            })
+            .collect())
     }
+
     async fn add_build_to_groups(&self, build_id: &str, group_ids: &[String]) -> AscResult<()> {
-        AppStoreConnect::add_build_to_groups(self, build_id, group_ids).await
+        if group_ids.is_empty() {
+            return Ok(());
+        }
+        let data: Vec<Value> = group_ids
+            .iter()
+            .map(|id| json!({ "type": "betaGroups", "id": id }))
+            .collect();
+        self.post(
+            "Adding build to TestFlight groups",
+            &format!("/v1/builds/{build_id}/relationships/betaGroups"),
+            json!({ "data": data }),
+        )
+        .await
+        .map(|_| ())
     }
+
     async fn submit_for_beta_review(&self, build_id: &str) -> AscResult<()> {
-        AppStoreConnect::submit_for_beta_review(self, build_id).await
+        self.post(
+            "TestFlight beta review submission",
+            "/v1/betaAppReviewSubmissions",
+            json!({
+                "data": {
+                    "type": "betaAppReviewSubmissions",
+                    "relationships": {
+                        "build": { "data": { "type": "builds", "id": build_id } }
+                    }
+                }
+            }),
+        )
+        .await
+        .map(|_| ())
     }
+
+    /// Returns the App Store version for `version`. Like fastlane's
+    /// `ensure_version!`, an editable version with another version string is
+    /// renamed rather than a second one created, which Apple would refuse.
     async fn find_or_create_version(&self, app_id: &str, version: &str) -> AscResult<String> {
-        AppStoreConnect::find_or_create_version(self, app_id, version).await
+        if let Some(existing) = self.find_version(app_id, version).await? {
+            return Ok(existing.id);
+        }
+        if let Some(existing) = self.find_editable_version(app_id).await? {
+            self.patch_attributes(
+                "App Store version rename",
+                "appStoreVersions",
+                &existing.id,
+                json!({ "versionString": version }),
+            )
+            .await?;
+            return Ok(existing.id);
+        }
+        let created = self
+            .post(
+                "App Store version creation",
+                "/v1/appStoreVersions",
+                json!({
+                    "data": {
+                        "type": "appStoreVersions",
+                        "attributes": { "platform": "IOS", "versionString": version },
+                        "relationships": {
+                            "app": { "data": { "type": "apps", "id": app_id } }
+                        }
+                    }
+                }),
+            )
+            .await?;
+        created.map(|version| version.id).ok_or_else(|| {
+            AscError::new("App Store version creation returned no version".to_string())
+        })
     }
+
+    /// The app's App Store version with this version string, in any state,
+    /// with its state.
     async fn find_version(&self, app_id: &str, version: &str) -> AscResult<Option<AscVersion>> {
-        AppStoreConnect::find_version(self, app_id, version).await
+        let versions: ListEnvelope = self
+            .get(
+                "App Store version lookup",
+                &format!("/v1/apps/{app_id}/appStoreVersions"),
+                &[
+                    ("filter[versionString]", version),
+                    ("filter[platform]", "IOS"),
+                    (
+                        "fields[appStoreVersions]",
+                        "versionString,appVersionState,appStoreState",
+                    ),
+                    ("limit", "1"),
+                ],
+            )
+            .await?;
+        Ok(versions
+            .data
+            .into_iter()
+            .next()
+            .map(AscVersion::from_resource))
     }
+
+    /// The app's version that Apple still lets the developer edit, if any,
+    /// with its version string and state.
     async fn find_editable_version(&self, app_id: &str) -> AscResult<Option<AscVersion>> {
-        AppStoreConnect::find_editable_version(self, app_id).await
+        let editable: ListEnvelope = self
+            .get(
+                "Editable App Store version lookup",
+                &format!("/v1/apps/{app_id}/appStoreVersions"),
+                &[
+                    ("filter[appVersionState]", EDITABLE_VERSION_STATES),
+                    ("filter[platform]", "IOS"),
+                    (
+                        "fields[appStoreVersions]",
+                        "versionString,appVersionState,appStoreState",
+                    ),
+                    ("limit", "1"),
+                ],
+            )
+            .await?;
+        Ok(editable
+            .data
+            .into_iter()
+            .next()
+            .map(AscVersion::from_resource))
     }
+
     async fn attach_build_to_version(&self, version_id: &str, build_id: &str) -> AscResult<()> {
-        AppStoreConnect::attach_build_to_version(self, version_id, build_id).await
+        self.patch(
+            "Attaching build to App Store version",
+            &format!("/v1/appStoreVersions/{version_id}/relationships/build"),
+            json!({ "data": { "type": "builds", "id": build_id } }),
+        )
+        .await
     }
+
     async fn set_version_whats_new(
         &self,
         version_id: &str,
         locale: &str,
         whats_new: &str,
     ) -> AscResult<()> {
-        AppStoreConnect::set_version_whats_new(self, version_id, locale, whats_new).await
+        self.upsert_version_localization(version_id, locale, json!({ "whatsNew": whats_new }))
+            .await
     }
+
+    /// The store listing of one language of a version; fields the listing
+    /// leaves out stay as they are.
     async fn set_version_listing(
         &self,
         version_id: &str,
         listing: &oore_contract::AppStoreListing,
     ) -> AscResult<()> {
-        AppStoreConnect::set_version_listing(self, version_id, listing).await
+        let mut attributes = serde_json::Map::new();
+        for (key, value) in [
+            ("description", &listing.description),
+            ("keywords", &listing.keywords),
+            ("promotionalText", &listing.promotional_text),
+            ("marketingUrl", &listing.marketing_url),
+            ("supportUrl", &listing.support_url),
+        ] {
+            if let Some(value) = value {
+                attributes.insert(key.to_string(), json!(value));
+            }
+        }
+        if attributes.is_empty() {
+            return Ok(());
+        }
+        self.upsert_version_localization(version_id, &listing.locale, Value::Object(attributes))
+            .await
     }
+
     async fn enable_phased_release(&self, version_id: &str) -> AscResult<()> {
-        AppStoreConnect::enable_phased_release(self, version_id).await
+        if self.phased_release(version_id).await?.is_some() {
+            return Ok(());
+        }
+        self.post(
+            "Phased release setup",
+            "/v1/appStoreVersionPhasedReleases",
+            json!({
+                "data": {
+                    "type": "appStoreVersionPhasedReleases",
+                    "attributes": { "phasedReleaseState": "INACTIVE" },
+                    "relationships": {
+                        "appStoreVersion": {
+                            "data": { "type": "appStoreVersions", "id": version_id }
+                        }
+                    }
+                }
+            }),
+        )
+        .await
+        .map(|_| ())
     }
+
+    /// Removes a phased release that has not started, so the version releases
+    /// to everyone at once.
     async fn disable_phased_release(&self, version_id: &str) -> AscResult<()> {
-        AppStoreConnect::disable_phased_release(self, version_id).await
+        match self.phased_release(version_id).await? {
+            Some(phased) if phased.state == "INACTIVE" => {
+                self.delete(
+                    "Phased release removal",
+                    &format!("/v1/appStoreVersionPhasedReleases/{}", phased.id),
+                )
+                .await
+            }
+            _ => Ok(()),
+        }
     }
+
+    /// Submits the version for App Review through a review submission. Safe
+    /// to call again after a partial failure: a version already submitted or
+    /// already in the open submission is not added twice. Like fastlane's
+    /// deliver, it stops when the open submission holds items it did not add.
     async fn submit_for_review(
         &self,
         app_id: &str,
         version_id: &str,
         cancel_previous: bool,
     ) -> AscResult<()> {
-        AppStoreConnect::submit_for_review(self, app_id, version_id, cancel_previous).await
+        if version_is_submitted(&self.version_state(version_id).await?) {
+            return Ok(());
+        }
+        // A rejected version waits in a submission with unresolved issues;
+        // submitting that one again is a resubmission.
+        let open: ListEnvelope = self
+            .get(
+                "Review submission lookup",
+                "/v1/reviewSubmissions",
+                &[
+                    ("filter[app]", app_id),
+                    ("filter[platform]", "IOS"),
+                    ("filter[state]", OPEN_SUBMISSION_STATES),
+                    ("limit", "1"),
+                ],
+            )
+            .await?;
+        let submission_id = match open.data.into_iter().next() {
+            Some(existing) => existing.id,
+            None => self
+                .post(
+                    "Review submission creation",
+                    "/v1/reviewSubmissions",
+                    json!({
+                        "data": {
+                            "type": "reviewSubmissions",
+                            "attributes": { "platform": "IOS" },
+                            "relationships": {
+                                "app": { "data": { "type": "apps", "id": app_id } }
+                            }
+                        }
+                    }),
+                )
+                .await?
+                .map(|submission| submission.id)
+                .ok_or_else(|| {
+                    AscError::new("Review submission creation returned no submission".to_string())
+                })?,
+        };
+        let items = self.submission_items(&submission_id).await?;
+        let item_versions = submission_item_versions(&items);
+        if has_other_items(&items, Some(version_id)) {
+            if !cancel_previous {
+                return Err(AscError::refused(
+                    "App Store Connect already has a draft review submission with other items; submit or remove it in App Store Connect, then Oore retries".to_string(),
+                ));
+            }
+            // Like Codemagic's --cancel-previous-submissions: cancel the
+            // other submission, and the next poll starts a new one.
+            self.patch_attributes(
+                "Canceling the previous review submission",
+                "reviewSubmissions",
+                &submission_id,
+                json!({ "canceled": true }),
+            )
+            .await?;
+            return Err(AscError::new(CANCELED_PREVIOUS_SUBMISSION));
+        }
+        if item_versions.is_empty() {
+            self.post(
+                "Adding version to review submission",
+                "/v1/reviewSubmissionItems",
+                json!({
+                    "data": {
+                        "type": "reviewSubmissionItems",
+                        "relationships": {
+                            "reviewSubmission": {
+                                "data": { "type": "reviewSubmissions", "id": submission_id }
+                            },
+                            "appStoreVersion": {
+                                "data": { "type": "appStoreVersions", "id": version_id }
+                            }
+                        }
+                    }
+                }),
+            )
+            .await?;
+        }
+        self.patch_attributes(
+            "Review submission",
+            "reviewSubmissions",
+            &submission_id,
+            json!({ "submitted": true }),
+        )
+        .await
     }
+
+    /// Sets when Apple releases the version once App Review approves it.
     async fn set_release_type(
         &self,
         version_id: &str,
         release_type: &str,
         earliest_release_date: Option<&str>,
     ) -> AscResult<()> {
-        AppStoreConnect::set_release_type(self, version_id, release_type, earliest_release_date)
-            .await
+        let mut attributes = json!({ "releaseType": release_type });
+        if release_type == "SCHEDULED"
+            && let Some(date) = earliest_release_date
+        {
+            attributes["earliestReleaseDate"] = json!(date);
+        }
+        self.patch_attributes(
+            "App Store release type update",
+            "appStoreVersions",
+            version_id,
+            attributes,
+        )
+        .await
     }
 }
 
@@ -1427,6 +1356,31 @@ mod tests {
     }
 
     #[test]
+    fn beta_usage_adds_up_periods_and_is_absent_without_any() {
+        let point = |installs: i64, crashes: i64| {
+            json!({"start": "2026-10-05", "end": "2026-12-05", "values": {
+                "installCount": installs, "crashCount": crashes, "sessionCount": 10,
+                "inviteCount": 4, "feedbackCount": 1
+            }})
+        };
+        let document =
+            |points: Value| json!({"data": [{"type": "betaBuildUsages", "dataPoints": points}]});
+        assert_eq!(
+            beta_usage(&document(json!([point(2, 0), point(3, 1)])), 7),
+            Some(TestflightUsage {
+                installs: 5,
+                invites: 8,
+                sessions: 20,
+                crashes: 1,
+                feedback: 2,
+                read_at: 7,
+            })
+        );
+        assert_eq!(beta_usage(&document(json!([])), 7), None);
+        assert_eq!(beta_usage(&json!({"data": []}), 7), None);
+    }
+
+    #[test]
     fn submission_items_name_their_versions() {
         let items = json!({
             "data": [
@@ -1441,6 +1395,13 @@ mod tests {
             vec![Some("v1".to_string()), None]
         );
         assert!(submission_item_versions(&json!({"data": []})).is_empty());
+        assert!(has_other_items(&items, Some("v1")));
+        let own = json!({"data": [items["data"][0]]});
+        assert!(!has_other_items(&own, Some("v1")));
+        assert!(has_other_items(&own, Some("v2")));
+        assert!(!has_other_items(&own, None));
+        assert!(has_other_items(&items, None));
+        assert!(!has_other_items(&json!({"data": []}), None));
         assert!(version_is_editable("PREPARE_FOR_SUBMISSION"));
         assert!(version_is_editable("DEVELOPER_REJECTED"));
         assert!(!version_is_editable("READY_FOR_SALE"));

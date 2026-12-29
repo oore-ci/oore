@@ -1,8 +1,15 @@
+#[cfg(test)]
+mod agent_api_tests;
+mod ai_codex;
+pub mod ai_crash;
+pub mod ai_explain;
 pub mod api_tokens;
+mod app_icon;
 pub mod app_store_connect;
 pub mod app_store_connect_keys;
 pub mod app_store_publish;
 pub mod apple_api;
+pub mod approval_requests;
 pub mod artifact_install;
 pub mod artifact_sizes;
 pub mod artifact_tokens;
@@ -11,35 +18,51 @@ pub mod audit_logs;
 pub mod auth;
 pub mod background;
 pub mod build_analysis;
+pub mod build_diagnosis;
 pub mod build_failure_hint;
 pub mod build_feedback;
+pub mod build_history;
 pub mod build_insights;
+#[cfg(test)]
+mod build_list_tests;
+pub mod build_send;
 pub mod build_trends;
 pub mod builds;
 pub mod commit_checks;
+pub mod crashes;
+pub mod credentials;
 pub mod crypto;
+pub mod device_login;
 pub mod device_registration;
 pub mod environments;
+pub mod error_catalog;
 pub mod events;
 pub mod extractors;
+pub mod firebase;
 pub mod frontend_pairing;
+mod google_tokens;
+pub mod idempotency;
 pub mod incidents;
 pub mod instance_settings;
 pub mod integrations;
 pub mod key_check;
 pub mod local_recovery;
 pub mod logs;
+pub mod mcp;
+pub mod meta;
 pub mod notification_channels;
 pub mod notification_dispatch;
 pub mod observability;
 pub mod oidc;
 pub mod operator;
 pub mod personal;
+pub mod phased_release;
 pub mod pipeline_ios_signing;
 pub mod pipeline_publish;
 pub mod pipeline_schedules;
 pub mod pipeline_signing;
 pub mod pipelines;
+pub mod project_logos;
 pub mod project_members;
 pub mod project_rbac;
 pub mod projects;
@@ -52,6 +75,8 @@ pub mod releases;
 pub mod repository_config_files;
 pub mod repository_workflows;
 pub mod retention;
+#[cfg(test)]
+mod route_spec_parity;
 pub mod runners;
 pub mod runtime_updates;
 pub mod sample_app;
@@ -65,15 +90,19 @@ pub mod step_retry;
 pub mod storage;
 pub mod store;
 pub mod store_connections;
+pub(crate) mod store_problem;
 pub mod store_readiness;
 pub mod store_sync;
 pub mod store_vitals;
+pub mod submission_schedule;
 pub mod test_results;
 pub mod testers;
+pub mod testflight_usage;
 pub mod token;
 pub mod users;
 pub mod util;
 pub mod version_notes;
+pub mod version_use;
 pub mod web_push;
 
 use std::net::{IpAddr, SocketAddr};
@@ -87,38 +116,32 @@ use axum::routing::{get, patch, post, put};
 use axum::{Json, Router};
 use metrics_exporter_prometheus::PrometheusHandle;
 use oore_contract::{
-    ApiError, BootstrapTokenVerifyRequest, BootstrapTokenVerifyResponse, HealthResponse,
-    OidcConfigRecord, OidcConfigureRequest, OidcConfigureResponse, OidcSecretRecord, OwnerRecord,
-    RemoteAuthMode, RuntimeMode, SetupCompleteResponse, SetupLocalOwnerCreateRequest,
+    BootstrapTokenVerifyRequest, BootstrapTokenVerifyResponse, HealthResponse, OidcConfigRecord,
+    OidcConfigureRequest, OidcConfigureResponse, OidcSecretRecord, OwnerRecord, RemoteAuthMode,
+    RuntimeMode, SetupCompleteResponse, SetupLocalOwnerCreateRequest,
     SetupLocalOwnerCreateResponse, SetupOidcStartRequest, SetupOidcStartResponse,
     SetupOidcVerifyRequest, SetupOidcVerifyResponse, SetupPreferencesRequest,
     SetupPreferencesResponse, SetupSessionRecord, SetupState, SetupStateFile, SetupStatus,
     SetupSummaryResponse, SetupTrustedProxyClaimOwnerResponse, SetupTrustedProxyConfigureRequest,
-    SetupTrustedProxyConfigureResponse,
+    SetupTrustedProxyConfigureResponse, local_subject_for_email, trusted_proxy_subject_for_email,
 };
 use serde_json::json;
 use sqlx::{Row, SqlitePool};
 use tokio::sync::{Mutex, RwLock};
 use tower_http::cors::{AllowOrigin, CorsLayer};
+use tracing::{info, warn};
 use zeroize::Zeroizing;
 
-use openidconnect::core::CoreProviderMetadata;
-use openidconnect::{
-    AuthenticationFlow, AuthorizationCode, ClientId, ClientSecret, CsrfToken, EndUserEmail,
-    IssuerUrl, Nonce, PkceCodeChallenge, RedirectUrl, Scope, TokenResponse,
-};
-use tracing::{error, info, warn};
-
 use crate::auth::{
-    OidcConfig, PendingAuth, PendingAuthStore, SetupOidcAuthorization, build_http_client,
-    oidc_config_from_state_file,
+    OidcConfig, PendingAuth, PendingAuthStore, SetupOidcAuthorization, oidc_config_from_state_file,
 };
 use crate::session::SessionStore;
-use crate::store::{SetupStore, write_audit_log};
-use crate::token::{generate_session_token, hash_token};
-use crate::util::{api_err, extract_bearer, now_unix};
-
-// ── Shared application state ─────────────────────────────────────
+use crate::store::SetupStore;
+use crate::token::{generate_token, hash_token};
+use crate::util::{
+    ApiFailure, ApiResult, api_err, bad_request, conflict, extract_bearer, forbidden, internal_err,
+    log_bad_request, map_store_error, now_unix, unauthorized,
+};
 
 pub struct AppState {
     pub store: Mutex<SetupStore>,
@@ -144,6 +167,8 @@ pub struct AppState {
     pub stream_tokens: logs::StreamTokenStore,
     /// Live build, runner and release events for `GET /v1/events`.
     pub events: Arc<events::EventHub>,
+    /// Recent builds in memory, for the numbers every open page asks for.
+    pub build_history: build_history::BuildHistory,
     /// Origins allowed for redirect URIs and CORS.
     pub allowed_origins: Arc<RwLock<Vec<String>>>,
     /// Effective public base URL for externally reachable callbacks/download links.
@@ -154,26 +179,20 @@ pub struct AppState {
     pub recovery_capabilities: local_recovery::RecoveryCapabilityStore,
     /// Outbound store client for release rollout changes and health.
     pub release_store: Arc<dyn releases::ReleaseStoreClient>,
+    /// Rate limits on sign-in from another device.
+    pub device_login: device_login::DeviceLoginLimiter,
+    /// The finished API router, for running an approved call through every
+    /// layer (`approval_requests`). Set once the router is built.
+    pub api_router: std::sync::OnceLock<Router>,
+    /// Rate limits and client metadata cache for MCP sign-in with OAuth.
+    pub mcp_oauth: mcp::oauth::OAuthState,
 }
-
-// ── Constants ────────────────────────────────────────────────────
-
-/// Convenience type alias
-type ApiResult<T> = Result<Json<T>, (StatusCode, Json<ApiError>)>;
 
 const SETUP_SESSION_TTL_SECS: i64 = 30 * 60;
 
-fn local_subject_for_email(email: &str) -> String {
-    format!("local::{}", email.trim().to_lowercase())
-}
-
-fn trusted_proxy_subject_for_email(email: &str) -> String {
-    format!("trusted-proxy::{}", email.trim().to_lowercase())
-}
-
 fn normalize_optional_setup_owner_email(
     value: Option<String>,
-) -> Result<Option<String>, (StatusCode, Json<ApiError>)> {
+) -> Result<Option<String>, ApiFailure> {
     let Some(raw) = value else {
         return Ok(None);
     };
@@ -182,11 +201,10 @@ fn normalize_optional_setup_owner_email(
         return Ok(None);
     }
 
-    crate::instance_settings::normalize_email_value(trimmed)
+    oore_contract::normalize_email(trimmed)
         .map(Some)
         .ok_or_else(|| {
-            api_err(
-                StatusCode::BAD_REQUEST,
+            bad_request(
                 "invalid_input",
                 "setup_owner_email must be a valid email address",
             )
@@ -203,6 +221,14 @@ pub struct BootstrapFailureBudget {
 }
 
 impl BootstrapFailureBudget {
+    fn count(&self, active_token_hash: &str) -> u32 {
+        if self.active_token_hash.as_deref() == Some(active_token_hash) {
+            self.failures
+        } else {
+            0
+        }
+    }
+
     fn record_failure(&mut self, active_token_hash: &str) -> u32 {
         if self.active_token_hash.as_deref() != Some(active_token_hash) {
             self.active_token_hash = Some(active_token_hash.to_string());
@@ -218,18 +244,8 @@ impl BootstrapFailureBudget {
     }
 }
 
-// ── Helpers ──────────────────────────────────────────────────────
-
-/// Validate a redirect_uri against the allowed origins list.
-///
-/// Rules:
-/// 1. Must be a valid URL with no embedded credentials.
-/// 2. Local-network callback hosts (localhost, .local, private/link-local IPs)
-///    may use `http` or `https`.
-/// 3. Public callback hosts must use `https` scheme.
-/// 4. Path must be exactly `/auth/callback` (the single unified callback route).
-/// 5. Public callback origins must appear in `allowed_origins`.
 pub fn is_loopback_host(host: &str) -> bool {
+    let host = without_brackets(host);
     if host.eq_ignore_ascii_case("localhost") {
         return true;
     }
@@ -240,8 +256,11 @@ pub fn is_loopback_host(host: &str) -> bool {
     }
 }
 
-pub fn is_loopback_client(peer_addr: SocketAddr) -> bool {
-    peer_addr.ip().is_loopback()
+/// `Url::host_str` keeps the brackets around an IPv6 address.
+fn without_brackets(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host)
 }
 
 /// The loopback address that reaches a daemon listening on `listen`.
@@ -302,52 +321,6 @@ fn parse_ip_token(raw: &str) -> Option<IpAddr> {
     None
 }
 
-fn parse_x_forwarded_for(headers: &HeaderMap) -> Option<IpAddr> {
-    let raw = headers.get("x-forwarded-for")?.to_str().ok()?;
-    // X-Forwarded-For: client, proxy1, proxy2. When a same-host proxy appends
-    // to a client-provided header, the first element can be attacker-controlled.
-    // For loopback-only enforcement, return a non-loopback IP if any is present.
-    let mut first: Option<IpAddr> = None;
-    for token in raw.split(',') {
-        let Some(ip) = parse_ip_token(token) else {
-            continue;
-        };
-        if first.is_none() {
-            first = Some(ip);
-        }
-        if !ip.is_loopback() {
-            return Some(ip);
-        }
-    }
-    first
-}
-
-fn parse_forwarded_for(headers: &HeaderMap) -> Option<IpAddr> {
-    let raw = headers.get("forwarded")?.to_str().ok()?;
-    // RFC 7239: Forwarded: for=<client-ip>;proto=https;by=<proxy-ip>
-    // Multiple values are comma-separated. The left-most entry can be
-    // attacker-controlled if an upstream proxy appends to an existing header.
-    let mut first: Option<IpAddr> = None;
-    for entry in raw.split(',') {
-        for part in entry.split(';') {
-            let part = part.trim();
-            let Some(rest) = part.strip_prefix("for=") else {
-                continue;
-            };
-            let Some(ip) = parse_ip_token(rest) else {
-                continue;
-            };
-            if first.is_none() {
-                first = Some(ip);
-            }
-            if !ip.is_loopback() {
-                return Some(ip);
-            }
-        }
-    }
-    first
-}
-
 /// Determine the effective client IP address for a request.
 ///
 /// For loopback peers, this optionally consults common forwarded headers that
@@ -364,28 +337,27 @@ pub fn effective_client_ip(peer_addr: SocketAddr, headers: &HeaderMap) -> IpAddr
         return peer_ip;
     }
 
-    // Collect candidates from trusted-by-loopback forwarded headers.
-    let mut candidates = Vec::new();
-
+    // Several values are comma-separated, client first. When a same-host proxy
+    // appends to a client-provided header, the left-most one can be
+    // attacker-controlled.
+    let list = |name| {
+        let value = headers.get(name).and_then(|value| value.to_str().ok());
+        value.unwrap_or_default().split(',')
+    };
     // Cloudflare: the true client IP (when set by a same-host tunnel/proxy).
-    if let Some(ip) = parse_ip_from_header(headers, "cf-connecting-ip") {
-        candidates.push(ip);
-    }
-
-    // RFC 7239
-    if let Some(ip) = parse_forwarded_for(headers) {
-        candidates.push(ip);
-    }
-
-    // De-facto standard
-    if let Some(ip) = parse_x_forwarded_for(headers) {
-        candidates.push(ip);
-    }
-
-    // Common nginx header
-    if let Some(ip) = parse_ip_from_header(headers, "x-real-ip") {
-        candidates.push(ip);
-    }
+    let candidates: Vec<IpAddr> = parse_ip_from_header(headers, "cf-connecting-ip")
+        .into_iter()
+        // RFC 7239: Forwarded: for=<client-ip>;proto=https;by=<proxy-ip>
+        .chain(
+            list("forwarded")
+                .flat_map(|entry| entry.split(';'))
+                .filter_map(|part| parse_ip_token(part.trim().strip_prefix("for=")?)),
+        )
+        // De-facto standard: client, proxy1, proxy2
+        .chain(list("x-forwarded-for").filter_map(parse_ip_token))
+        // Common nginx header
+        .chain(parse_ip_from_header(headers, "x-real-ip"))
+        .collect();
 
     // Prefer any non-loopback claim to prevent spoofed loopback prefixes from
     // bypassing loopback-only endpoints when a proxy appends the real client IP.
@@ -397,6 +369,7 @@ pub fn effective_client_ip(peer_addr: SocketAddr, headers: &HeaderMap) -> IpAddr
 }
 
 fn is_local_network_host(host: &str) -> bool {
+    let host = without_brackets(host);
     if is_loopback_host(host) {
         return true;
     }
@@ -413,22 +386,22 @@ fn is_local_network_host(host: &str) -> bool {
     }
 }
 
-pub fn validate_redirect_uri(
-    uri: &str,
-    allowed_origins: &[String],
-) -> Result<(), (StatusCode, Json<ApiError>)> {
-    let parsed = url::Url::parse(uri).map_err(|_| {
-        api_err(
-            StatusCode::BAD_REQUEST,
-            "invalid_redirect_uri",
-            "redirect_uri is not a valid URL",
-        )
-    })?;
+/// Validate a redirect_uri against the allowed origins list.
+///
+/// Rules:
+/// 1. Must be a valid URL with no embedded credentials.
+/// 2. Local-network callback hosts (localhost, .local, private/link-local IPs)
+///    may use `http` or `https`.
+/// 3. Public callback hosts must use `https` scheme.
+/// 4. Path must be exactly `/auth/callback` (the single unified callback route).
+/// 5. Public callback origins must appear in `allowed_origins`.
+pub fn validate_redirect_uri(uri: &str, allowed_origins: &[String]) -> Result<(), ApiFailure> {
+    let parsed = url::Url::parse(uri)
+        .map_err(|_| bad_request("invalid_redirect_uri", "redirect_uri is not a valid URL"))?;
 
     // Reject URLs with embedded credentials
     if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(api_err(
-            StatusCode::BAD_REQUEST,
+        return Err(bad_request(
             "invalid_redirect_uri",
             "redirect_uri must not contain credentials",
         ));
@@ -436,8 +409,7 @@ pub fn validate_redirect_uri(
 
     // Validate path
     if parsed.path() != "/auth/callback" {
-        return Err(api_err(
-            StatusCode::BAD_REQUEST,
+        return Err(bad_request(
             "invalid_redirect_uri",
             "redirect_uri path must be /auth/callback",
         ));
@@ -446,8 +418,7 @@ pub fn validate_redirect_uri(
     let host = parsed.host_str().unwrap_or("");
     if is_local_network_host(host) {
         if parsed.scheme() != "http" && parsed.scheme() != "https" {
-            return Err(api_err(
-                StatusCode::BAD_REQUEST,
+            return Err(bad_request(
                 "invalid_redirect_uri",
                 "local-network redirect_uri must use http or https scheme",
             ));
@@ -457,8 +428,7 @@ pub fn validate_redirect_uri(
 
     // Public host: require https
     if parsed.scheme() != "https" {
-        return Err(api_err(
-            StatusCode::BAD_REQUEST,
+        return Err(bad_request(
             "invalid_redirect_uri",
             "public redirect_uri must use https scheme",
         ));
@@ -467,8 +437,7 @@ pub fn validate_redirect_uri(
     // Public callback origins must be explicitly allowlisted.
     let origin = parsed.origin().ascii_serialization();
     if !allowed_origins.iter().any(|o| o == &origin) {
-        return Err(api_err(
-            StatusCode::BAD_REQUEST,
+        return Err(bad_request(
             "invalid_redirect_uri",
             "redirect_uri origin is not in the allowed origins list",
         ));
@@ -486,14 +455,9 @@ pub fn validate_redirect_uri(
 fn validate_session(
     state_file: &mut SetupStateFile,
     headers: &HeaderMap,
-) -> Result<(), (StatusCode, Json<ApiError>)> {
-    let token = extract_bearer(headers).ok_or_else(|| {
-        api_err(
-            StatusCode::UNAUTHORIZED,
-            "missing_auth",
-            "Authorization header required",
-        )
-    })?;
+) -> Result<(), ApiFailure> {
+    let token = extract_bearer(headers)
+        .ok_or_else(|| unauthorized("missing_auth", "Authorization header required"))?;
 
     validate_session_hash(state_file, &hash_token(token))
 }
@@ -501,45 +465,68 @@ fn validate_session(
 fn validate_session_hash(
     state_file: &mut SetupStateFile,
     expected_hash: &str,
-) -> Result<(), (StatusCode, Json<ApiError>)> {
-    let session = state_file.setup_session.as_ref().ok_or_else(|| {
-        api_err(
-            StatusCode::UNAUTHORIZED,
-            "no_session",
-            "No active setup session",
-        )
-    })?;
+) -> Result<(), ApiFailure> {
+    let session = state_file
+        .setup_session
+        .as_mut()
+        .ok_or_else(|| unauthorized("no_session", "No active setup session"))?;
 
     if expected_hash != session.hash {
-        return Err(api_err(
-            StatusCode::UNAUTHORIZED,
-            "invalid_session",
-            "Invalid session token",
-        ));
+        return Err(unauthorized("invalid_session", "Invalid session token"));
     }
 
     if now_unix() > session.expires_at {
-        return Err(api_err(
-            StatusCode::UNAUTHORIZED,
-            "session_expired",
-            "Setup session has expired",
-        ));
+        return Err(unauthorized("session_expired", "Setup session has expired"));
     }
 
     // Sliding window: bump session expiry on each successful validation
-    if let Some(ref mut session) = state_file.setup_session {
-        session.expires_at = now_unix() + SETUP_SESSION_TTL_SECS;
-    }
+    session.expires_at = now_unix() + SETUP_SESSION_TTL_SECS;
 
     Ok(())
 }
 
-fn stale_setup_oidc_error() -> (StatusCode, Json<ApiError>) {
-    api_err(
-        StatusCode::CONFLICT,
+fn stale_setup_oidc_error() -> ApiFailure {
+    conflict(
         "stale_oidc_setup",
         "Setup or OIDC settings changed after sign-in started. Start sign-in again.",
     )
+}
+
+async fn load_setup_state(store: &SetupStore) -> Result<SetupStateFile, ApiFailure> {
+    store
+        .load()
+        .await
+        .map_err(map_store_error("Failed to load setup state"))
+}
+
+async fn save_setup_state(store: &SetupStore, sf: &SetupStateFile) -> Result<(), ApiFailure> {
+    store
+        .save(sf)
+        .await
+        .map_err(map_store_error("Failed to save setup state"))
+}
+
+fn require_oidc_configurable(sf: &SetupStateFile) -> Result<(), ApiFailure> {
+    if !matches!(
+        sf.setup_state,
+        SetupState::BootstrapPending | SetupState::IdpConfigured
+    ) {
+        return Err(conflict(
+            "invalid_state",
+            format!(
+                "OIDC can only be configured in bootstrap_pending or idp_configured state, current: {}",
+                sf.setup_state
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn require_setup_not_ready(sf: &SetupStateFile) -> Result<(), ApiFailure> {
+    if sf.setup_state == SetupState::Ready {
+        return Err(conflict("already_configured", "Setup is already complete"));
+    }
+    Ok(())
 }
 
 fn validate_setup_oidc_authorization(
@@ -549,18 +536,11 @@ fn validate_setup_oidc_authorization(
     runtime_mode: RuntimeMode,
     remote_auth_mode: RemoteAuthMode,
     redirect_uri: &str,
-) -> Result<(), (StatusCode, Json<ApiError>)> {
-    if state_file.setup_state == SetupState::Ready {
-        return Err(api_err(
-            StatusCode::CONFLICT,
-            "already_configured",
-            "Setup is already complete",
-        ));
-    }
+) -> Result<(), ApiFailure> {
+    require_setup_not_ready(state_file)?;
 
     if state_file.setup_state != SetupState::IdpConfigured || state_file.owner.is_some() {
-        return Err(api_err(
-            StatusCode::CONFLICT,
+        return Err(conflict(
             "invalid_state",
             format!(
                 "Owner OIDC requires idp_configured state without an owner, current: {}",
@@ -584,59 +564,31 @@ fn validate_setup_oidc_authorization(
     Ok(())
 }
 
-async fn load_setup_oidc_modes(
-    state: &AppState,
-) -> Result<(RuntimeMode, RemoteAuthMode), (StatusCode, Json<ApiError>)> {
+async fn load_setup_modes(state: &AppState) -> Result<(RuntimeMode, RemoteAuthMode), ApiFailure> {
     let runtime_mode = crate::instance_settings::load_runtime_mode(&state.db)
         .await
-        .map_err(|e| {
-            error!(error = %e, "failed to load runtime mode for setup OIDC");
-            api_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "store_error",
-                "Failed to determine runtime mode",
-            )
-        })?;
+        .map_err(map_store_error("Failed to determine runtime mode"))?;
     let remote_auth_mode = crate::instance_settings::load_remote_auth_mode(&state.db)
         .await
-        .map_err(|e| {
-            error!(error = %e, "failed to load remote auth mode for setup OIDC");
-            api_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "store_error",
-                "Failed to determine remote auth mode",
-            )
-        })?;
+        .map_err(map_store_error("Failed to determine remote auth mode"))?;
 
     Ok((runtime_mode, remote_auth_mode))
 }
 
-async fn commit_setup_oidc_pending(
-    state: &Arc<AppState>,
-    state_value: String,
-    pending_auth: PendingAuth,
-) -> Result<(), (StatusCode, Json<ApiError>)> {
-    let authorization = pending_auth.setup.as_ref().ok_or_else(|| {
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "invalid_setup_authorization",
-            "Failed to bind the OIDC request to setup",
-        )
-    })?;
-
+/// The setup state, once it still matches the sign-in that `authorization`
+/// started. `store` is locked by the caller, so the state cannot change
+/// before the caller saves it.
+async fn recheck_setup_oidc(
+    state: &AppState,
+    store: &SetupStore,
+    authorization: &SetupOidcAuthorization,
+    redirect_uri: &str,
+) -> Result<SetupStateFile, ApiFailure> {
     let allowed_origins = state.allowed_origins.read().await.clone();
-    validate_redirect_uri(&pending_auth.redirect_uri, &allowed_origins)?;
+    validate_redirect_uri(redirect_uri, &allowed_origins)?;
 
-    let store = state.store.lock().await;
-    let mut sf = store.load().await.map_err(|e| {
-        error!(error = %e, "failed to reload setup state before saving OIDC request");
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store_error",
-            "Failed to load setup state",
-        )
-    })?;
-    let (runtime_mode, remote_auth_mode) = load_setup_oidc_modes(state).await?;
+    let mut sf = load_setup_state(store).await?;
+    let (runtime_mode, remote_auth_mode) = load_setup_modes(state).await?;
     let generation = state
         .pending_auth
         .lock()
@@ -649,17 +601,26 @@ async fn commit_setup_oidc_pending(
         &generation,
         runtime_mode,
         remote_auth_mode,
-        &pending_auth.redirect_uri,
+        redirect_uri,
     )?;
+    Ok(sf)
+}
 
-    store.save(&sf).await.map_err(|e| {
-        error!(error = %e, "failed to save setup session before OIDC redirect");
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store_error",
-            "Failed to save setup state",
+async fn commit_setup_oidc_pending(
+    state: &Arc<AppState>,
+    state_value: String,
+    pending_auth: PendingAuth,
+) -> Result<(), ApiFailure> {
+    let authorization = pending_auth.setup.as_ref().ok_or_else(|| {
+        internal_err(
+            "invalid_setup_authorization",
+            "Failed to bind the OIDC request to setup",
         )
     })?;
+
+    let store = state.store.lock().await;
+    let sf = recheck_setup_oidc(state, &store, authorization, &pending_auth.redirect_uri).await?;
+    save_setup_state(&store, &sf).await?;
 
     let now = pending_auth.created_at;
     state
@@ -680,44 +641,12 @@ async fn validate_setup_oidc_callback(
     state: &Arc<AppState>,
     authorization: &SetupOidcAuthorization,
     redirect_uri: &str,
-) -> Result<OidcConfig, (StatusCode, Json<ApiError>)> {
-    let allowed_origins = state.allowed_origins.read().await.clone();
-    validate_redirect_uri(redirect_uri, &allowed_origins)?;
-
+) -> Result<OidcConfig, ApiFailure> {
     let store = state.store.lock().await;
-    let mut sf = store.load().await.map_err(|e| {
-        error!(error = %e, "failed to load setup state during OIDC callback");
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store_error",
-            "Failed to load setup state",
-        )
-    })?;
-    let (runtime_mode, remote_auth_mode) = load_setup_oidc_modes(state).await?;
-    let generation = state
-        .pending_auth
-        .lock()
-        .await
-        .setup_generation()
-        .to_string();
-    validate_setup_oidc_authorization(
-        &mut sf,
-        authorization,
-        &generation,
-        runtime_mode,
-        remote_auth_mode,
-        redirect_uri,
-    )?;
+    let sf = recheck_setup_oidc(state, &store, authorization, redirect_uri).await?;
     let oidc_config = oidc_config_from_state_file(&sf, &state.encryption_key)?;
 
-    store.save(&sf).await.map_err(|e| {
-        error!(error = %e, "failed to save setup session during OIDC callback");
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store_error",
-            "Failed to save setup state",
-        )
-    })?;
+    save_setup_state(&store, &sf).await?;
 
     Ok(oidc_config)
 }
@@ -728,34 +657,9 @@ async fn commit_setup_oidc_owner(
     redirect_uri: &str,
     email: &str,
     subject: &str,
-) -> Result<Option<i64>, (StatusCode, Json<ApiError>)> {
-    let allowed_origins = state.allowed_origins.read().await.clone();
-    validate_redirect_uri(redirect_uri, &allowed_origins)?;
-
+) -> Result<Option<i64>, ApiFailure> {
     let store = state.store.lock().await;
-    let mut sf = store.load().await.map_err(|e| {
-        error!(error = %e, "failed to reload setup state before owner creation");
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store_error",
-            "Failed to load setup state",
-        )
-    })?;
-    let (runtime_mode, remote_auth_mode) = load_setup_oidc_modes(state).await?;
-    let generation = state
-        .pending_auth
-        .lock()
-        .await
-        .setup_generation()
-        .to_string();
-    validate_setup_oidc_authorization(
-        &mut sf,
-        authorization,
-        &generation,
-        runtime_mode,
-        remote_auth_mode,
-        redirect_uri,
-    )?;
+    let mut sf = recheck_setup_oidc(state, &store, authorization, redirect_uri).await?;
 
     let now = now_unix();
     sf.owner = Some(OwnerRecord {
@@ -766,24 +670,16 @@ async fn commit_setup_oidc_owner(
     sf.setup_state = SetupState::OwnerCreated;
     sf.updated_at = now;
 
-    store.save(&sf).await.map_err(|e| {
-        error!(error = %e, "failed to save setup owner");
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store_error",
-            "Failed to save setup state",
-        )
-    })?;
+    save_setup_state(&store, &sf).await?;
     state.pending_auth.lock().await.invalidate_setup();
 
     Ok(sf.setup_session.as_ref().map(|session| session.expires_at))
 }
 
-// ── Handlers ─────────────────────────────────────────────────────
-
-fn installed_runtime_metadata() -> HealthResponse {
+pub(crate) fn installed_runtime_metadata() -> HealthResponse {
     let install_root = std::env::var_os("OORE_INSTALL_ROOT")
         .map(PathBuf::from)
+        .or_else(oore_contract::install_root::install_root_for_current_executable)
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".oore")));
 
     let read_trimmed = |name: &str| -> Option<String> {
@@ -840,43 +736,20 @@ async fn readyz(State(state): State<Arc<AppState>>) -> (StatusCode, Json<serde_j
 async fn setup_status(State(state): State<Arc<AppState>>) -> ApiResult<SetupStatus> {
     let sf = {
         let store = state.store.lock().await;
-        store.load().await.map_err(|e| {
-            error!(error = %e, "failed to load setup state");
-            api_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "store_error",
-                "Failed to load setup state",
-            )
-        })?
+        load_setup_state(&store).await?
     };
 
-    let runtime_mode = crate::instance_settings::load_runtime_mode(&state.db)
-        .await
-        .map_err(|e| {
-            error!(error = %e, "failed to load runtime mode");
-            api_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "store_error",
-                "Failed to load runtime mode",
-            )
-        })?;
-    let remote_auth_mode = crate::instance_settings::load_remote_auth_mode(&state.db)
-        .await
-        .map_err(|e| {
-            error!(error = %e, "failed to load remote auth mode");
-            api_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "store_error",
-                "Failed to load remote auth mode",
-            )
-        })?;
+    let (runtime_mode, remote_auth_mode) = load_setup_modes(&state).await?;
 
-    Ok(Json(SetupStatus::from_state(
-        sf.instance_id,
-        sf.setup_state,
-        runtime_mode,
-        remote_auth_mode,
-    )))
+    Ok(Json(SetupStatus {
+        container: util::in_container(),
+        ..SetupStatus::from_state(
+            sf.instance_id,
+            sf.setup_state,
+            runtime_mode,
+            remote_auth_mode,
+        )
+    }))
 }
 
 async fn verify_bootstrap_token(
@@ -884,34 +757,17 @@ async fn verify_bootstrap_token(
     Json(req): Json<BootstrapTokenVerifyRequest>,
 ) -> ApiResult<BootstrapTokenVerifyResponse> {
     let store = state.store.lock().await;
-    let mut sf = store.load().await.map_err(|e| {
-        error!(error = %e, "failed to load setup state");
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store_error",
-            "Failed to load setup state",
-        )
-    })?;
+    let mut sf = load_setup_state(&store).await?;
 
-    // Setup must not be complete — all setup endpoints are disabled after ready
-    if sf.setup_state == SetupState::Ready {
-        return Err(api_err(
-            StatusCode::CONFLICT,
-            "already_configured",
-            "Setup is already complete",
-        ));
-    }
+    require_setup_not_ready(&sf)?;
 
-    // Bootstrap token record must exist
-    let bt = sf.bootstrap_token.as_ref().ok_or_else(|| {
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
+    let bt = sf.bootstrap_token.as_mut().ok_or_else(|| {
+        internal_err(
             "no_bootstrap_token",
             "No bootstrap token has been generated",
         )
     })?;
 
-    // Must not already be consumed
     if bt.consumed_at.is_some() {
         return Err(api_err(
             StatusCode::GONE,
@@ -920,7 +776,6 @@ async fn verify_bootstrap_token(
         ));
     }
 
-    // Must not be expired
     if now_unix() > bt.expires_at {
         return Err(api_err(
             StatusCode::GONE,
@@ -929,36 +784,28 @@ async fn verify_bootstrap_token(
         ));
     }
 
-    // Hash must match
-    let request_hash = hash_token(&req.token);
-    if request_hash != bt.hash {
-        let mut failures = state.bootstrap_failures.lock().await;
+    // Hash must match, and not after too many wrong tries.
+    let mut failures = state.bootstrap_failures.lock().await;
+    let locked = failures.count(&bt.hash) >= MAX_BOOTSTRAP_FAILURES;
+    if locked || hash_token(&req.token) != bt.hash {
         let attempts = failures.record_failure(&bt.hash);
         warn!(attempts, "invalid bootstrap token attempt");
-        if attempts > MAX_BOOTSTRAP_FAILURES {
+        if locked {
             return Err(api_err(
                 StatusCode::TOO_MANY_REQUESTS,
                 "too_many_attempts",
                 "Too many failed verification attempts. Generate a new bootstrap token.",
             ));
         }
-        return Err(api_err(
-            StatusCode::UNAUTHORIZED,
-            "invalid_token",
-            "Bootstrap token is invalid",
-        ));
+        return Err(unauthorized("invalid_token", "Bootstrap token is invalid"));
     }
+    failures.clear();
+    drop(failures);
 
-    state.bootstrap_failures.lock().await.clear();
-
-    // Mark token as consumed
     let now = now_unix();
-    if let Some(ref mut bt_mut) = sf.bootstrap_token {
-        bt_mut.consumed_at = Some(now);
-    }
+    bt.consumed_at = Some(now);
 
-    // Generate session token and store its hash with sliding TTL
-    let session_token = generate_session_token();
+    let session_token = generate_token();
     let session_expires_at = now + SETUP_SESSION_TTL_SECS;
     sf.setup_session = Some(SetupSessionRecord {
         hash: hash_token(&session_token),
@@ -967,14 +814,7 @@ async fn verify_bootstrap_token(
 
     sf.updated_at = now;
 
-    store.save(&sf).await.map_err(|e| {
-        error!(error = %e, "failed to save setup state");
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store_error",
-            "Failed to save setup state",
-        )
-    })?;
+    save_setup_state(&store, &sf).await?;
 
     Ok(Json(BootstrapTokenVerifyResponse {
         session_token,
@@ -987,26 +827,22 @@ async fn configure_oidc(
     headers: HeaderMap,
     Json(req): Json<OidcConfigureRequest>,
 ) -> ApiResult<OidcConfigureResponse> {
-    // M7: Validate input
     if req.issuer_url.is_empty() || req.issuer_url.len() > 2048 {
-        return Err(api_err(
-            StatusCode::BAD_REQUEST,
+        return Err(bad_request(
             "invalid_input",
             "issuer_url must be between 1 and 2048 characters",
         ));
     }
 
     if url::Url::parse(&req.issuer_url).is_err() {
-        return Err(api_err(
-            StatusCode::BAD_REQUEST,
+        return Err(bad_request(
             "invalid_input",
             "issuer_url is not a valid URL",
         ));
     }
 
     if req.client_id.is_empty() || req.client_id.len() > 256 {
-        return Err(api_err(
-            StatusCode::BAD_REQUEST,
+        return Err(bad_request(
             "invalid_input",
             "client_id must be between 1 and 256 characters",
         ));
@@ -1015,53 +851,26 @@ async fn configure_oidc(
     if let Some(ref secret) = req.client_secret
         && (secret.is_empty() || secret.len() > 1024)
     {
-        return Err(api_err(
-            StatusCode::BAD_REQUEST,
+        return Err(bad_request(
             "invalid_input",
             "client_secret must be between 1 and 1024 characters",
         ));
     }
 
     if req.client_secret.is_some() && req.clear_client_secret {
-        return Err(api_err(
-            StatusCode::BAD_REQUEST,
+        return Err(bad_request(
             "invalid_input",
             "client_secret and clear_client_secret cannot be used together",
         ));
     }
 
     let store = state.store.lock().await;
-    let mut sf = store.load().await.map_err(|e| {
-        error!(error = %e, "failed to load setup state");
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store_error",
-            "Failed to load setup state",
-        )
-    })?;
+    let mut sf = load_setup_state(&store).await?;
 
     // State gates first — deterministic 409 regardless of session state
-    if sf.setup_state == SetupState::Ready {
-        return Err(api_err(
-            StatusCode::CONFLICT,
-            "already_configured",
-            "Setup is already complete",
-        ));
-    }
+    require_setup_not_ready(&sf)?;
 
-    if !matches!(
-        sf.setup_state,
-        SetupState::BootstrapPending | SetupState::IdpConfigured
-    ) {
-        return Err(api_err(
-            StatusCode::CONFLICT,
-            "invalid_state",
-            format!(
-                "OIDC can only be configured in bootstrap_pending or idp_configured state, current: {}",
-                sf.setup_state
-            ),
-        ));
-    }
+    require_oidc_configurable(&sf)?;
 
     validate_session(&mut sf, &headers)?;
     drop(store);
@@ -1070,14 +879,10 @@ async fn configure_oidc(
 
     let discovered = oidc::discover_provider(&req.issuer_url)
         .await
-        .map_err(|e| {
-            error!(error = %e, "OIDC discovery failed");
-            api_err(
-                StatusCode::BAD_REQUEST,
-                "oidc_discovery_failed",
-                "Failed to discover OIDC provider",
-            )
-        })?;
+        .map_err(log_bad_request(
+            "oidc_discovery_failed",
+            "Failed to discover OIDC provider",
+        ))?;
     let (issuer, authorization_endpoint, token_endpoint, userinfo_endpoint, jwks_uri) = (
         discovered.issuer,
         discovered.authorization_endpoint,
@@ -1089,32 +894,10 @@ async fn configure_oidc(
     // Discovery is network-bound. Re-read and revalidate after it completes so
     // concurrent setup transitions cannot be overwritten by this request.
     let store = state.store.lock().await;
-    let mut sf = store.load().await.map_err(|e| {
-        error!(error = %e, "failed to reload setup state");
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store_error",
-            "Failed to load setup state",
-        )
-    })?;
-    if sf.setup_state == SetupState::Ready {
-        return Err(api_err(
-            StatusCode::CONFLICT,
-            "already_configured",
-            "Setup is already complete",
-        ));
-    }
+    let mut sf = load_setup_state(&store).await?;
+    require_setup_not_ready(&sf)?;
     let is_reconfigure = sf.setup_state == SetupState::IdpConfigured;
-    if sf.setup_state != SetupState::BootstrapPending && !is_reconfigure {
-        return Err(api_err(
-            StatusCode::CONFLICT,
-            "invalid_state",
-            format!(
-                "OIDC can only be configured in bootstrap_pending or idp_configured state, current: {}",
-                sf.setup_state
-            ),
-        ));
-    }
+    require_oidc_configurable(&sf)?;
     validate_session(&mut sf, &headers)?;
 
     let credential_identity_changed = sf
@@ -1126,8 +909,7 @@ async fn configure_oidc(
         && !req.clear_client_secret
         && sf.oidc_secret.is_some()
     {
-        return Err(api_err(
-            StatusCode::BAD_REQUEST,
+        return Err(bad_request(
             "oidc_secret_reentry_required",
             "Re-enter the OIDC client secret or explicitly remove it when changing issuer or client ID",
         ));
@@ -1136,16 +918,11 @@ async fn configure_oidc(
     if req.clear_client_secret {
         sf.oidc_secret = None;
     } else if let Some(secret) = req.client_secret {
-        // C2: secret will be dropped (and zeroized if using Zeroizing wrapper)
-        // at end of scope naturally. The encryption key is already Zeroizing.
-        let encrypted = crypto::encrypt(&secret, &state.encryption_key).map_err(|e| {
-            error!(error = %e, "failed to encrypt client secret");
-            api_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "encryption_error",
-                "Failed to encrypt client secret",
-            )
-        })?;
+        let encrypted = crypto::encrypt_api(
+            &secret,
+            &state.encryption_key,
+            "Failed to encrypt client secret",
+        )?;
         sf.oidc_secret = Some(OidcSecretRecord {
             encrypted_client_secret: encrypted,
             stored_at: now,
@@ -1169,14 +946,7 @@ async fn configure_oidc(
     sf.setup_state = SetupState::IdpConfigured;
     sf.updated_at = now;
 
-    store.save(&sf).await.map_err(|e| {
-        error!(error = %e, "failed to save setup state");
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store_error",
-            "Failed to save setup state",
-        )
-    })?;
+    save_setup_state(&store, &sf).await?;
     state.pending_auth.lock().await.invalidate_setup();
     if is_reconfigure {
         info!("cleared pending OIDC auth requests after OIDC reconfiguration");
@@ -1200,26 +970,12 @@ async fn setup_preferences(
     Json(req): Json<SetupPreferencesRequest>,
 ) -> ApiResult<SetupPreferencesResponse> {
     let store = state.store.lock().await;
-    let mut sf = store.load().await.map_err(|e| {
-        error!(error = %e, "failed to load setup state");
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store_error",
-            "Failed to load setup state",
-        )
-    })?;
+    let mut sf = load_setup_state(&store).await?;
 
-    if sf.setup_state == SetupState::Ready {
-        return Err(api_err(
-            StatusCode::CONFLICT,
-            "already_configured",
-            "Setup is already complete",
-        ));
-    }
+    require_setup_not_ready(&sf)?;
 
     if sf.setup_state == SetupState::OwnerCreated {
-        return Err(api_err(
-            StatusCode::CONFLICT,
+        return Err(conflict(
             "invalid_state",
             "Setup preferences cannot be changed after owner creation",
         ));
@@ -1234,26 +990,18 @@ async fn setup_preferences(
         req.remote_auth_mode.unwrap_or(RemoteAuthMode::Oidc)
     };
     let now = now_unix();
-    let mut transaction = state.db.begin_with("BEGIN IMMEDIATE").await.map_err(|e| {
-        error!(error = %e, "failed to begin setup preference transaction");
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store_error",
-            "Failed to save setup preferences",
-        )
-    })?;
+    let mut transaction = state
+        .db
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(map_store_error("Failed to save setup preferences"))?;
     let previous =
         sqlx::query("SELECT runtime_mode, remote_auth_mode FROM instance_preferences WHERE id = 1")
             .fetch_optional(&mut *transaction)
             .await
-            .map_err(|e| {
-                error!(error = %e, "failed to load setup preferences");
-                api_err(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "store_error",
-                    "Failed to determine the current access method",
-                )
-            })?;
+            .map_err(map_store_error(
+                "Failed to determine the current access method",
+            ))?;
     let previous_runtime_mode = previous
         .as_ref()
         .and_then(|row| row.try_get::<String, _>("runtime_mode").ok())
@@ -1282,14 +1030,7 @@ async fn setup_preferences(
     .bind(now)
     .execute(&mut *transaction)
     .await
-    .map_err(|e| {
-        error!(error = %e, "failed to persist setup preferences");
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store_error",
-            "Failed to save setup preferences",
-        )
-    })?;
+    .map_err(map_store_error("Failed to save setup preferences"))?;
 
     sf.updated_at = now;
     if leaves_unfinished_oidc {
@@ -1317,14 +1058,9 @@ async fn setup_preferences(
         .bind(now)
         .execute(&mut *transaction)
         .await
-        .map_err(|e| {
-            error!(error = %e, "failed to clear unfinished OIDC settings");
-            api_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "store_error",
-                "Failed to replace the unfinished access method",
-            )
-        })?;
+        .map_err(map_store_error(
+            "Failed to replace the unfinished access method",
+        ))?;
     } else {
         sqlx::query(
             "UPDATE setup_state SET session_hash = ?1, session_expires_at = ?2, updated_at = ?3 WHERE id = 1",
@@ -1334,23 +1070,12 @@ async fn setup_preferences(
         .bind(now)
         .execute(&mut *transaction)
         .await
-        .map_err(|e| {
-            error!(error = %e, "failed to save setup session");
-            api_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "store_error",
-                "Failed to save setup preferences",
-            )
-        })?;
+        .map_err(map_store_error("Failed to save setup preferences"))?;
     }
-    transaction.commit().await.map_err(|e| {
-        error!(error = %e, "failed to commit setup preferences");
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store_error",
-            "Failed to save setup preferences",
-        )
-    })?;
+    transaction
+        .commit()
+        .await
+        .map_err(map_store_error("Failed to save setup preferences"))?;
     if leaves_unfinished_oidc
         || previous_runtime_mode != runtime_mode
         || previous_remote_auth_mode != remote_auth_mode
@@ -1375,26 +1100,12 @@ async fn setup_trusted_proxy_configure(
     Json(req): Json<SetupTrustedProxyConfigureRequest>,
 ) -> ApiResult<SetupTrustedProxyConfigureResponse> {
     let store = state.store.lock().await;
-    let mut sf = store.load().await.map_err(|e| {
-        error!(error = %e, "failed to load setup state");
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store_error",
-            "Failed to load setup state",
-        )
-    })?;
+    let mut sf = load_setup_state(&store).await?;
 
-    if sf.setup_state == SetupState::Ready {
-        return Err(api_err(
-            StatusCode::CONFLICT,
-            "already_configured",
-            "Setup is already complete",
-        ));
-    }
+    require_setup_not_ready(&sf)?;
 
     if sf.setup_state == SetupState::OwnerCreated {
-        return Err(api_err(
-            StatusCode::CONFLICT,
+        return Err(conflict(
             "invalid_state",
             "Trusted proxy settings cannot be changed after owner creation",
         ));
@@ -1402,79 +1113,30 @@ async fn setup_trusted_proxy_configure(
 
     validate_session(&mut sf, &headers)?;
 
-    let runtime_mode = crate::instance_settings::load_runtime_mode(&state.db)
-        .await
-        .map_err(|e| {
-            error!(error = %e, "failed to load runtime mode");
-            api_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "store_error",
-                "Failed to determine runtime mode",
-            )
-        })?;
-    let remote_auth_mode = crate::instance_settings::load_remote_auth_mode(&state.db)
-        .await
-        .map_err(|e| {
-            error!(error = %e, "failed to load remote auth mode");
-            api_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "store_error",
-                "Failed to determine remote auth mode",
-            )
-        })?;
+    let (runtime_mode, remote_auth_mode) = load_setup_modes(&state).await?;
     if runtime_mode != RuntimeMode::Remote || remote_auth_mode != RemoteAuthMode::TrustedProxy {
-        return Err(api_err(
-            StatusCode::FORBIDDEN,
+        return Err(forbidden(
             "mode_restricted",
             "Trusted proxy setup requires remote runtime with trusted_proxy auth mode",
         ));
     }
 
-    let user_email_header = req
-        .user_email_header
-        .as_deref()
-        .and_then(crate::instance_settings::normalize_header_name)
-        .unwrap_or_else(|| {
-            crate::instance_settings::DEFAULT_TRUSTED_PROXY_EMAIL_HEADER.to_string()
-        });
+    let user_email_header =
+        crate::instance_settings::requested_email_header(req.user_email_header.as_deref())?;
     let setup_owner_email = normalize_optional_setup_owner_email(req.setup_owner_email)?;
     let trusted_proxy_cidrs =
         crate::instance_settings::normalize_requested_trusted_proxy_cidrs(req.trusted_proxy_cidrs)?;
-    let trusted_proxy_cidrs_json = serde_json::to_string(&trusted_proxy_cidrs).map_err(|e| {
-        error!(error = %e, "failed to serialize trusted proxy cidrs");
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store_error",
-            "Failed to save trusted proxy settings",
-        )
-    })?;
+    let trusted_proxy_cidrs_json = serde_json::to_string(&trusted_proxy_cidrs)
+        .map_err(map_store_error("Failed to save trusted proxy settings"))?;
 
-    let encrypted_shared_secret = if let Some(secret) = req.shared_secret {
-        let trimmed = secret.trim();
-        if trimmed.is_empty() {
-            None
-        } else {
-            if trimmed.len() > 1024 {
-                return Err(api_err(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_input",
-                    "shared_secret must be 1024 characters or fewer",
-                ));
-            }
-            Some(
-                crypto::encrypt(trimmed, &state.encryption_key).map_err(|e| {
-                    error!(error = %e, "failed to encrypt trusted proxy shared secret");
-                    api_err(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "encryption_error",
-                        "Failed to save trusted proxy shared secret",
-                    )
-                })?,
-            )
-        }
-    } else {
-        None
-    };
+    let encrypted_shared_secret = crate::instance_settings::update_optional_secret(
+        req.shared_secret,
+        None,
+        1024,
+        "shared_secret",
+        &state.encryption_key,
+        "Failed to save trusted proxy shared secret",
+    )?;
 
     let now = now_unix();
     sqlx::query(
@@ -1494,25 +1156,11 @@ async fn setup_trusted_proxy_configure(
     .bind(now)
     .execute(&state.db)
     .await
-    .map_err(|e| {
-        error!(error = %e, "failed to persist trusted proxy setup settings");
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store_error",
-            "Failed to save trusted proxy settings",
-        )
-    })?;
+    .map_err(map_store_error("Failed to save trusted proxy settings"))?;
 
     sf.setup_state = SetupState::IdpConfigured;
     sf.updated_at = now;
-    store.save(&sf).await.map_err(|e| {
-        error!(error = %e, "failed to save setup state");
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store_error",
-            "Failed to save setup state",
-        )
-    })?;
+    save_setup_state(&store, &sf).await?;
     state.pending_auth.lock().await.invalidate_setup();
 
     Ok(Json(SetupTrustedProxyConfigureResponse {
@@ -1533,26 +1181,12 @@ async fn setup_owner_claim_trusted_proxy(
     headers: HeaderMap,
 ) -> ApiResult<SetupTrustedProxyClaimOwnerResponse> {
     let store = state.store.lock().await;
-    let mut sf = store.load().await.map_err(|e| {
-        error!(error = %e, "failed to load setup state");
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store_error",
-            "Failed to load setup state",
-        )
-    })?;
+    let mut sf = load_setup_state(&store).await?;
 
-    if sf.setup_state == SetupState::Ready {
-        return Err(api_err(
-            StatusCode::CONFLICT,
-            "already_configured",
-            "Setup is already complete",
-        ));
-    }
+    require_setup_not_ready(&sf)?;
 
     if sf.setup_state != SetupState::IdpConfigured {
-        return Err(api_err(
-            StatusCode::CONFLICT,
+        return Err(conflict(
             "invalid_state",
             format!(
                 "Trusted proxy owner claim requires idp_configured state, current: {}",
@@ -1563,29 +1197,9 @@ async fn setup_owner_claim_trusted_proxy(
 
     validate_session(&mut sf, &headers)?;
 
-    let runtime_mode = crate::instance_settings::load_runtime_mode(&state.db)
-        .await
-        .map_err(|e| {
-            error!(error = %e, "failed to load runtime mode");
-            api_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "store_error",
-                "Failed to determine runtime mode",
-            )
-        })?;
-    let remote_auth_mode = crate::instance_settings::load_remote_auth_mode(&state.db)
-        .await
-        .map_err(|e| {
-            error!(error = %e, "failed to load remote auth mode");
-            api_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "store_error",
-                "Failed to determine remote auth mode",
-            )
-        })?;
+    let (runtime_mode, remote_auth_mode) = load_setup_modes(&state).await?;
     if runtime_mode != RuntimeMode::Remote || remote_auth_mode != RemoteAuthMode::TrustedProxy {
-        return Err(api_err(
-            StatusCode::FORBIDDEN,
+        return Err(forbidden(
             "mode_restricted",
             "Trusted proxy owner claim is only available in remote trusted proxy mode",
         ));
@@ -1594,24 +1208,15 @@ async fn setup_owner_claim_trusted_proxy(
     let trusted_proxy_settings =
         crate::instance_settings::load_effective_trusted_proxy_settings(&state.db)
             .await
-            .map_err(|e| {
-                error!(error = %e, "failed to load trusted proxy settings");
-                api_err(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "store_error",
-                    "Failed to load trusted proxy settings",
-                )
-            })?;
+            .map_err(map_store_error("Failed to load trusted proxy settings"))?;
     if !trusted_proxy_settings.configured {
-        return Err(api_err(
-            StatusCode::CONFLICT,
+        return Err(conflict(
             "trusted_proxy_not_configured",
             "Configure trusted proxy settings before claiming owner identity",
         ));
     }
     if !crate::instance_settings::is_trusted_proxy_peer(peer_addr.ip(), &trusted_proxy_settings) {
-        return Err(api_err(
-            StatusCode::FORBIDDEN,
+        return Err(forbidden(
             "trusted_proxy_peer_not_allowed",
             "Trusted proxy owner claim must come from an allowlisted proxy peer",
         ));
@@ -1626,8 +1231,7 @@ async fn setup_owner_claim_trusted_proxy(
     if let Some(expected_owner_email) = trusted_proxy_settings.setup_owner_email.as_deref()
         && email != expected_owner_email
     {
-        return Err(api_err(
-            StatusCode::FORBIDDEN,
+        return Err(forbidden(
             "trusted_proxy_owner_email_mismatch",
             "Trusted proxy identity does not match the configured setup owner email",
         ));
@@ -1642,14 +1246,7 @@ async fn setup_owner_claim_trusted_proxy(
     sf.setup_state = SetupState::OwnerCreated;
     sf.updated_at = now;
 
-    store.save(&sf).await.map_err(|e| {
-        error!(error = %e, "failed to save setup state");
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store_error",
-            "Failed to save setup state",
-        )
-    })?;
+    save_setup_state(&store, &sf).await?;
 
     Ok(Json(SetupTrustedProxyClaimOwnerResponse {
         state: sf.setup_state,
@@ -1670,7 +1267,6 @@ async fn setup_oidc_start(
     headers: HeaderMap,
     Json(req): Json<SetupOidcStartRequest>,
 ) -> ApiResult<SetupOidcStartResponse> {
-    // H5: Validate redirect_uri
     let allowed_origins = state.allowed_origins.read().await.clone();
     validate_redirect_uri(&req.redirect_uri, &allowed_origins)?;
 
@@ -1678,26 +1274,12 @@ async fn setup_oidc_start(
     // configuration before any network work begins.
     let (setup_authorization, oidc_config) = {
         let store = state.store.lock().await;
-        let mut sf = store.load().await.map_err(|e| {
-            error!(error = %e, "failed to load setup state");
-            api_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "store_error",
-                "Failed to load setup state",
-            )
-        })?;
+        let mut sf = load_setup_state(&store).await?;
 
-        if sf.setup_state == SetupState::Ready {
-            return Err(api_err(
-                StatusCode::CONFLICT,
-                "already_configured",
-                "Setup is already complete",
-            ));
-        }
+        require_setup_not_ready(&sf)?;
 
         if sf.setup_state != SetupState::IdpConfigured {
-            return Err(api_err(
-                StatusCode::CONFLICT,
+            return Err(conflict(
                 "invalid_state",
                 format!(
                     "Owner OIDC can only be started in idp_configured state, current: {}",
@@ -1711,18 +1293,11 @@ async fn setup_oidc_start(
             .setup_session
             .as_ref()
             .map(|session| session.hash.clone())
-            .ok_or_else(|| {
-                api_err(
-                    StatusCode::UNAUTHORIZED,
-                    "no_session",
-                    "No active setup session",
-                )
-            })?;
+            .ok_or_else(|| unauthorized("no_session", "No active setup session"))?;
 
-        let (runtime_mode, remote_auth_mode) = load_setup_oidc_modes(&state).await?;
+        let (runtime_mode, remote_auth_mode) = load_setup_modes(&state).await?;
         if runtime_mode != RuntimeMode::Remote || remote_auth_mode != RemoteAuthMode::Oidc {
-            return Err(api_err(
-                StatusCode::FORBIDDEN,
+            return Err(forbidden(
                 "mode_restricted",
                 "OIDC owner setup requires remote runtime with oidc auth mode",
             ));
@@ -1741,93 +1316,25 @@ async fn setup_oidc_start(
             session_hash,
             req.redirect_uri.clone(),
         )
-        .ok_or_else(|| {
-            api_err(
-                StatusCode::CONFLICT,
-                "oidc_not_configured",
-                "OIDC configuration is missing",
-            )
-        })?;
+        .ok_or_else(|| conflict("oidc_not_configured", "OIDC configuration is missing"))?;
 
         // Persist the bumped session expiry
-        store.save(&sf).await.map_err(|e| {
-            error!(error = %e, "failed to save setup state");
-            api_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "store_error",
-                "Failed to save setup state",
-            )
-        })?;
+        save_setup_state(&store, &sf).await?;
         (setup_authorization, oidc_config)
     };
 
-    let issuer = IssuerUrl::new(oidc_config.issuer_url).map_err(|e| {
-        error!(error = %e, "invalid issuer URL");
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "oidc_config_error",
-            "Invalid OIDC issuer URL",
-        )
-    })?;
-
-    let http_client = build_http_client()?;
-    let provider_metadata = CoreProviderMetadata::discover_async(issuer, &http_client)
-        .await
-        .map_err(|e| {
-            error!(error = %e, "OIDC discovery failed");
-            api_err(
-                StatusCode::BAD_GATEWAY,
-                "oidc_discovery_error",
-                "Failed to discover OIDC provider",
-            )
-        })?;
-
-    let oidc_client_id = ClientId::new(oidc_config.client_id);
-    let oidc_client_secret = oidc_config.client_secret.map(ClientSecret::new);
-
-    let client = openidconnect::core::CoreClient::from_provider_metadata(
-        provider_metadata,
-        oidc_client_id,
-        oidc_client_secret,
-    )
-    .set_redirect_uri(RedirectUrl::new(req.redirect_uri.clone()).map_err(|e| {
-        error!(error = %e, "invalid redirect URI");
-        api_err(
-            StatusCode::BAD_REQUEST,
-            "invalid_redirect_uri",
-            "Invalid redirect URI",
-        )
-    })?);
-
-    let (pkce_challenge, pkce_verifier) = PkceCodeChallenge::new_random_sha256();
-
-    let (auth_url, csrf_state, nonce) = client
-        .authorize_url(
-            AuthenticationFlow::<openidconnect::core::CoreResponseType>::AuthorizationCode,
-            CsrfToken::new_random,
-            Nonce::new_random,
-        )
-        .add_scope(Scope::new("email".to_string()))
-        .set_pkce_challenge(pkce_challenge)
-        .url();
-
-    let state_value = csrf_state.secret().clone();
-
-    commit_setup_oidc_pending(
-        &state,
-        state_value.clone(),
-        PendingAuth {
-            pkce_verifier,
-            nonce,
-            redirect_uri: req.redirect_uri,
-            created_at: now_unix(),
-            setup: Some(setup_authorization),
-        },
+    let (authorization_url, state_value, pending_auth) = auth::begin_oidc_authorization(
+        oidc_config,
+        req.redirect_uri,
+        StatusCode::BAD_REQUEST,
+        Some(setup_authorization),
     )
     .await?;
 
+    commit_setup_oidc_pending(&state, state_value.clone(), pending_auth).await?;
+
     Ok(Json(SetupOidcStartResponse {
-        authorization_url: auth_url.to_string(),
+        authorization_url,
         state: state_value,
     }))
 }
@@ -1849,45 +1356,26 @@ async fn setup_oidc_verify(
     // instance becomes ready while this request is in flight.
     {
         let store = state.store.lock().await;
-        let sf = store.load().await.map_err(|e| {
-            error!(error = %e, "failed to load setup state");
-            api_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "store_error",
-                "Failed to load setup state",
-            )
-        })?;
-        if sf.setup_state == SetupState::Ready {
-            return Err(api_err(
-                StatusCode::CONFLICT,
-                "already_configured",
-                "Setup is already complete",
-            ));
-        }
+        let sf = load_setup_state(&store).await?;
+        require_setup_not_ready(&sf)?;
     }
 
     let pending = {
         let mut pending_map = state.pending_auth.lock().await;
         pending_map.remove(&req.state).ok_or_else(|| {
-            api_err(
-                StatusCode::BAD_REQUEST,
-                "invalid_state",
-                "Unknown or expired OIDC state parameter",
-            )
+            bad_request("invalid_state", "Unknown or expired OIDC state parameter")
         })?
     };
 
     if now_unix() - pending.created_at >= 600 {
-        return Err(api_err(
-            StatusCode::BAD_REQUEST,
+        return Err(bad_request(
             "auth_expired",
             "OIDC authorization request has expired",
         ));
     }
 
     let setup_authorization = pending.setup.clone().ok_or_else(|| {
-        api_err(
-            StatusCode::BAD_REQUEST,
+        bad_request(
             "invalid_state",
             "OIDC state does not belong to a setup flow",
         )
@@ -1896,116 +1384,14 @@ async fn setup_oidc_verify(
     let oidc_config =
         validate_setup_oidc_callback(&state, &setup_authorization, &redirect_uri).await?;
 
-    info!("verify-oidc: session validated");
-
-    info!("verify-oidc: pending auth found, starting token exchange");
-
-    let (email, subject) = {
-        let issuer = IssuerUrl::new(oidc_config.issuer_url.clone()).map_err(|e| {
-            error!(error = %e, "invalid issuer URL");
-            api_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "oidc_config_error",
-                "Invalid OIDC issuer URL",
-            )
-        })?;
-
-        info!(issuer = %oidc_config.issuer_url, "verify-oidc: starting OIDC discovery");
-
-        let http_client = build_http_client()?;
-        let provider_metadata = CoreProviderMetadata::discover_async(issuer, &http_client)
-            .await
-            .map_err(|e| {
-                error!(error = %e, "OIDC discovery failed");
-                api_err(
-                    StatusCode::BAD_GATEWAY,
-                    "oidc_discovery_error",
-                    "Failed to discover OIDC provider",
-                )
-            })?;
-
-        info!("verify-oidc: discovery complete, exchanging code for tokens");
-
-        let oidc_client_id = ClientId::new(oidc_config.client_id);
-        let oidc_client_secret = oidc_config.client_secret.map(ClientSecret::new);
-
-        let client = openidconnect::core::CoreClient::from_provider_metadata(
-            provider_metadata,
-            oidc_client_id,
-            oidc_client_secret,
-        )
-        .set_redirect_uri(RedirectUrl::new(redirect_uri.clone()).map_err(|e| {
-            error!(error = %e, "invalid redirect URI");
-            api_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "oidc_config_error",
-                "Invalid redirect URI",
-            )
-        })?);
-
-        let code_request = client
-            .exchange_code(AuthorizationCode::new(req.code))
-            .map_err(|e| {
-                error!(error = %e, "OIDC token endpoint not configured");
-                api_err(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "oidc_config_error",
-                    "Token endpoint not available",
-                )
-            })?;
-
-        let token_response = code_request
-            .set_pkce_verifier(pending.pkce_verifier)
-            .request_async(&http_client)
-            .await
-            .map_err(|e| {
-                error!(error = %e, "OIDC token exchange failed");
-                api_err(
-                    StatusCode::BAD_GATEWAY,
-                    "token_exchange_error",
-                    "Failed to exchange authorization code",
-                )
-            })?;
-
-        info!("verify-oidc: token exchange complete, verifying ID token");
-
-        let id_token = token_response.id_token().ok_or_else(|| {
-            error!("no ID token in OIDC token response");
-            api_err(
-                StatusCode::BAD_GATEWAY,
-                "missing_id_token",
-                "Identity provider did not return an ID token",
-            )
-        })?;
-
-        let id_token_verifier = client.id_token_verifier();
-        let claims = id_token
-            .claims(&id_token_verifier, &pending.nonce)
-            .map_err(|e| {
-                error!(error = %e, "ID token verification failed");
-                api_err(
-                    StatusCode::BAD_GATEWAY,
-                    "id_token_verification_error",
-                    "Failed to verify ID token",
-                )
-            })?;
-
-        let subject = claims.subject().to_string();
-        let email = claims
-            .email()
-            .map(|addr: &EndUserEmail| addr.to_string())
-            .ok_or_else(|| {
-                api_err(
-                    StatusCode::BAD_GATEWAY,
-                    "missing_email",
-                    "ID token missing email claim",
-                )
-            })?;
-
-        info!(email = %email, subject = %subject, "verify-oidc: ID token verified");
-
-        (email, subject)
-    };
+    let (email, subject, _, _) = auth::exchange_oidc_code(
+        oidc_config,
+        &redirect_uri,
+        req.code,
+        pending.pkce_verifier,
+        pending.nonce,
+    )
+    .await?;
 
     let session_expires_at = commit_setup_oidc_owner(
         &state,
@@ -2036,36 +1422,15 @@ async fn setup_local_owner_create(
     Json(req): Json<SetupLocalOwnerCreateRequest>,
 ) -> ApiResult<SetupLocalOwnerCreateResponse> {
     let store = state.store.lock().await;
-    let mut sf = store.load().await.map_err(|e| {
-        error!(error = %e, "failed to load setup state");
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store_error",
-            "Failed to load setup state",
-        )
-    })?;
+    let mut sf = load_setup_state(&store).await?;
 
-    if sf.setup_state == SetupState::Ready {
-        return Err(api_err(
-            StatusCode::CONFLICT,
-            "already_configured",
-            "Setup is already complete",
-        ));
-    }
+    require_setup_not_ready(&sf)?;
 
     let runtime_mode = crate::instance_settings::load_runtime_mode(&state.db)
         .await
-        .map_err(|e| {
-            error!(error = %e, "failed to load runtime mode");
-            api_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "store_error",
-                "Failed to determine runtime mode",
-            )
-        })?;
+        .map_err(map_store_error("Failed to determine runtime mode"))?;
     if runtime_mode != RuntimeMode::Local {
-        return Err(api_err(
-            StatusCode::FORBIDDEN,
+        return Err(forbidden(
             "mode_restricted",
             "Local owner setup is only available in local mode",
         ));
@@ -2075,8 +1440,7 @@ async fn setup_local_owner_create(
         sf.setup_state,
         SetupState::BootstrapPending | SetupState::IdpConfigured
     ) {
-        return Err(api_err(
-            StatusCode::CONFLICT,
+        return Err(conflict(
             "invalid_state",
             format!(
                 "Local owner creation requires bootstrap_pending or idp_configured state, current: {}",
@@ -2089,8 +1453,7 @@ async fn setup_local_owner_create(
 
     let email = req.email.trim().to_lowercase();
     if email.is_empty() || !email.contains('@') {
-        return Err(api_err(
-            StatusCode::BAD_REQUEST,
+        return Err(bad_request(
             "invalid_input",
             "A valid owner email is required",
         ));
@@ -2105,14 +1468,7 @@ async fn setup_local_owner_create(
     sf.setup_state = SetupState::OwnerCreated;
     sf.updated_at = now;
 
-    store.save(&sf).await.map_err(|e| {
-        error!(error = %e, "failed to save setup state");
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store_error",
-            "Failed to save setup state",
-        )
-    })?;
+    save_setup_state(&store, &sf).await?;
 
     Ok(Json(SetupLocalOwnerCreateResponse {
         state: SetupState::OwnerCreated,
@@ -2126,27 +1482,13 @@ async fn complete_setup(
     headers: HeaderMap,
 ) -> ApiResult<SetupCompleteResponse> {
     let store = state.store.lock().await;
-    let mut sf = store.load().await.map_err(|e| {
-        error!(error = %e, "failed to load setup state");
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store_error",
-            "Failed to load setup state",
-        )
-    })?;
+    let mut sf = load_setup_state(&store).await?;
 
     // State gates first — deterministic 409 regardless of session state
-    if sf.setup_state == SetupState::Ready {
-        return Err(api_err(
-            StatusCode::CONFLICT,
-            "already_configured",
-            "Setup is already complete",
-        ));
-    }
+    require_setup_not_ready(&sf)?;
 
     if sf.setup_state != SetupState::OwnerCreated {
-        return Err(api_err(
-            StatusCode::CONFLICT,
+        return Err(conflict(
             "invalid_state",
             format!(
                 "Setup can only be completed in owner_created state, current: {}",
@@ -2157,33 +1499,13 @@ async fn complete_setup(
 
     validate_session(&mut sf, &headers)?;
 
-    let runtime_mode = crate::instance_settings::load_runtime_mode(&state.db)
-        .await
-        .map_err(|e| {
-            error!(error = %e, "failed to load runtime mode for setup completion");
-            api_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "store_error",
-                "Failed to determine runtime mode",
-            )
-        })?;
-    let remote_auth_mode = crate::instance_settings::load_remote_auth_mode(&state.db)
-        .await
-        .map_err(|e| {
-            error!(error = %e, "failed to load remote auth mode for setup completion");
-            api_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "store_error",
-                "Failed to determine remote auth mode",
-            )
-        })?;
+    let (runtime_mode, remote_auth_mode) = load_setup_modes(&state).await?;
 
     if runtime_mode == RuntimeMode::Remote {
         match remote_auth_mode {
             RemoteAuthMode::Oidc => {
                 if sf.oidc_config.is_none() {
-                    return Err(api_err(
-                        StatusCode::CONFLICT,
+                    return Err(conflict(
                         "remote_auth_not_configured",
                         "Remote OIDC authentication is not configured",
                     ));
@@ -2195,17 +1517,9 @@ async fn complete_setup(
                 )
                 .fetch_optional(&state.db)
                 .await
-                .map_err(|e| {
-                    error!(error = %e, "failed to load trusted proxy settings for setup completion");
-                    api_err(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "store_error",
-                        "Failed to load trusted proxy settings",
-                    )
-                })?;
+                .map_err(map_store_error("Failed to load trusted proxy settings"))?;
                 let Some(row) = row else {
-                    return Err(api_err(
-                        StatusCode::CONFLICT,
+                    return Err(conflict(
                         "remote_auth_not_configured",
                         "Trusted proxy authentication is not configured",
                     ));
@@ -2213,9 +1527,8 @@ async fn complete_setup(
                 let header_value: String = row.try_get("user_email_header").unwrap_or_else(|_| {
                     crate::instance_settings::DEFAULT_TRUSTED_PROXY_EMAIL_HEADER.to_string()
                 });
-                if crate::instance_settings::normalize_header_name(&header_value).is_none() {
-                    return Err(api_err(
-                        StatusCode::CONFLICT,
+                if oore_contract::normalize_header_name(&header_value).is_none() {
+                    return Err(conflict(
                         "trusted_proxy_config_invalid",
                         "Trusted proxy email header configuration is invalid",
                     ));
@@ -2225,88 +1538,59 @@ async fn complete_setup(
     }
 
     let now = now_unix();
-    if let Some(owner) = sf.owner.as_mut()
-        && owner.oidc_subject.is_none()
-    {
-        owner.oidc_subject = Some(local_subject_for_email(&owner.email));
-    }
-    let instance_id = sf.instance_id.clone();
+    let owner = sf
+        .owner
+        .as_mut()
+        .ok_or_else(|| internal_err("data_error", "Setup has no owner to complete with"))?;
+    let oidc_subject = owner
+        .oidc_subject
+        .get_or_insert_with(|| local_subject_for_email(&owner.email));
 
     // Insert owner into users table before marking setup ready. That prevents
     // a half-ready instance with no usable owner if user creation fails.
-    if let Some(ref owner) = sf.owner {
-        let oidc_subject = owner
-            .oidc_subject
-            .clone()
-            .unwrap_or_else(|| local_subject_for_email(&owner.email));
-        let user_id = uuid::Uuid::new_v4().to_string();
-        let pool = &state.db;
-
-        sqlx::query(
-            "INSERT INTO users (id, email, oidc_subject, display_name, role, status, created_at, updated_at) \
-             VALUES (?1, ?2, ?3, ?4, 'owner', 'active', ?5, ?5) \
-             ON CONFLICT(email) DO UPDATE SET \
-                oidc_subject = excluded.oidc_subject, \
-                display_name = excluded.display_name, \
-                role = 'owner', \
-                status = 'active', \
-                updated_at = excluded.updated_at",
-        )
-        .bind(&user_id)
-        .bind(&owner.email)
-        .bind(&oidc_subject)
-        .bind(&owner.email)
-        .bind(now)
-        .execute(pool)
+    let owner_user_id = crate::store::upsert_owner(&state.db, &owner.email, oidc_subject, now)
         .await
-        .map_err(|e| {
-            error!(error = %e, "failed to insert owner user");
-            api_err(StatusCode::INTERNAL_SERVER_ERROR, "store_error", "Failed to create owner user")
-        })?;
-
-        let owner_user_id: String =
-            sqlx::query_scalar("SELECT id FROM users WHERE lower(email) = lower(?1) LIMIT 1")
-                .bind(&owner.email)
-                .fetch_one(pool)
-                .await
-                .map_err(|e| {
-                    error!(error = %e, "failed to resolve owner user id");
-                    api_err(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "store_error",
-                        "Failed to load owner user",
-                    )
-                })?;
-
-        let _ = write_audit_log(
-            pool,
-            Some(&owner_user_id),
-            "owner_created",
-            "user",
-            Some(&owner_user_id),
-            None,
-        )
-        .await;
-
-        info!(email = %owner.email, "owner user created in users table");
-    }
+        .map_err(map_store_error("Failed to create owner user"))?;
+    crate::store::audit_event(
+        &state.db,
+        Some(&owner_user_id),
+        "owner_created",
+        "user",
+        Some(&owner_user_id),
+        None,
+    )
+    .await;
+    info!(email = %owner.email, "owner user created in users table");
+    let owner_email = owner.email.clone();
+    let instance_id = sf.instance_id.clone();
 
     sf.setup_state = SetupState::Ready;
     sf.setup_session = None; // Clear session on completion
     sf.updated_at = now;
 
-    store.save(&sf).await.map_err(|e| {
-        error!(error = %e, "failed to save setup state");
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store_error",
-            "Failed to save setup state",
-        )
-    })?;
+    save_setup_state(&store, &sf).await?;
+
+    // The setup token already proved who this is, so the new owner need not go
+    // back to the terminal for a link to sign in with.
+    let sign_in_capability = if runtime_mode == RuntimeMode::Local && util::in_container() {
+        state
+            .recovery_capabilities
+            .mint(
+                owner_user_id,
+                owner_email,
+                oore_contract::LOCAL_RECOVERY_MAX_TTL_SECS,
+            )
+            .await
+            .ok()
+            .map(|(capability, _, _)| capability)
+    } else {
+        None
+    };
 
     Ok(Json(SetupCompleteResponse {
         state: SetupState::Ready,
         instance_id,
+        sign_in_capability,
     }))
 }
 
@@ -2319,26 +1603,12 @@ async fn setup_summary(
     headers: HeaderMap,
 ) -> ApiResult<SetupSummaryResponse> {
     let store = state.store.lock().await;
-    let mut sf = store.load().await.map_err(|e| {
-        error!(error = %e, "failed to load setup state");
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store_error",
-            "Failed to load setup state",
-        )
-    })?;
+    let mut sf = load_setup_state(&store).await?;
 
     validate_session(&mut sf, &headers)?;
 
     // Persist the bumped session expiry
-    store.save(&sf).await.map_err(|e| {
-        error!(error = %e, "failed to save setup state");
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store_error",
-            "Failed to save setup state",
-        )
-    })?;
+    save_setup_state(&store, &sf).await?;
 
     let has_client_secret = sf.oidc_secret.is_some();
     Ok(Json(SetupSummaryResponse {
@@ -2351,24 +1621,8 @@ async fn setup_summary(
     }))
 }
 
-// ── Router builder ──────────────────────────────────────────────
-
 /// Build the Axum router with all setup and auth endpoints, given a `SetupStore`,
 /// the AES-256 encryption key for secrets at rest, and a Prometheus metrics handle.
-pub async fn build_router(
-    store: SetupStore,
-    encryption_key: Vec<u8>,
-    metrics_handle: PrometheusHandle,
-) -> anyhow::Result<Router> {
-    build_router_with_recovery(
-        store,
-        encryption_key,
-        metrics_handle,
-        local_recovery::RecoveryCapabilityStore::default(),
-    )
-    .await
-}
-
 pub async fn build_router_with_recovery(
     store: SetupStore,
     encryption_key: Vec<u8>,
@@ -2379,12 +1633,8 @@ pub async fn build_router_with_recovery(
     let enforcer = rbac::init_enforcer().await?;
     let sched = scheduler::Scheduler::new(1000);
 
-    // Reload pending builds from DB into scheduler queue
     {
         let pool = store.pool();
-        if let Err(e) = sched.reload_pending(pool).await {
-            tracing::error!(error = %e, "failed to reload pending builds into scheduler");
-        }
         match environments::fail_interrupted_promotions(pool).await {
             Ok(0) => {}
             Ok(count) => {
@@ -2415,13 +1665,15 @@ pub async fn build_router_with_recovery(
         }
     }
 
+    repository_config_files::spawn_note_credentials(store.pool().clone(), encryption_key.clone());
+
     let external_access_network =
         match instance_settings::load_effective_external_access_network_settings(store.pool()).await
         {
             Ok(settings) => settings,
             Err(error) => {
                 warn!(error = %error, "failed to load external access network settings; falling back to defaults");
-                instance_settings::EffectiveExternalAccessNetworkSettings {
+                oore_contract::ExternalAccessNetworkSettings {
                     public_url: None,
                     artifact_delivery_url: None,
                     allowed_origins: instance_settings::default_allowed_origins(),
@@ -2435,7 +1687,6 @@ pub async fn build_router_with_recovery(
         Arc::new(RwLock::new(external_access_network.allowed_origins.clone()));
     let public_url_state = Arc::new(RwLock::new(external_access_network.public_url.clone()));
 
-    // Initialize artifact storage backend from DB settings.
     let storage_backend = storage::load_backend(
         store.pool(),
         &encryption_key,
@@ -2477,6 +1728,7 @@ pub async fn build_router_with_recovery(
         storage: Arc::new(RwLock::new(storage_backend)),
         stream_tokens: logs::StreamTokenStore::new(),
         events: Arc::new(events::EventHub::new()),
+        build_history: build_history::BuildHistory::default(),
         allowed_origins: allowed_origins_state.clone(),
         public_url: public_url_state,
         runtime_update: runtime_updates::new_state(),
@@ -2488,6 +1740,9 @@ pub async fn build_router_with_recovery(
             ),
             Arc::new(release_store),
         )),
+        device_login: device_login::DeviceLoginLimiter::default(),
+        api_router: std::sync::OnceLock::new(),
+        mcp_oauth: mcp::oauth::OAuthState::default(),
     });
 
     // Start background tasks (lease timeout, build timeout, heartbeat monitor)
@@ -2498,13 +1753,18 @@ pub async fn build_router_with_recovery(
             sched.clone(),
             shared_state.storage.clone(),
         );
+        build_history::start_warming(shared_state.clone());
         events::start_change_watcher(pool.clone(), sched.clone(), shared_state.events.clone());
         commit_checks::start_commit_check_reporter(
             pool.clone(),
             shared_state.encryption_key.to_vec(),
         );
         personal::start_personal_mailer(pool.clone(), shared_state.encryption_key.to_vec());
-        web_push::start_web_push_notifier(pool.clone(), shared_state.encryption_key.to_vec());
+        web_push::start_web_push_notifier(
+            pool.clone(),
+            &sched,
+            shared_state.encryption_key.to_vec(),
+        );
         notification_dispatch::start_notification_dispatcher(
             pool,
             sched,
@@ -2513,9 +1773,13 @@ pub async fn build_router_with_recovery(
         integrations::gitlab::start_credential_health_monitor(shared_state.clone());
         app_store_publish::start_release_monitor(shared_state.clone());
         background::start_release_rollout_monitor(shared_state.clone());
+        submission_schedule::start_submission_monitor(shared_state.clone());
         store_vitals::start_store_vitals_monitor(shared_state.clone());
+        version_use::start_version_use_monitor(shared_state.clone());
         store_sync::start_store_sync(shared_state.clone());
         pipeline_schedules::start_schedule_monitor(shared_state.clone());
+        ai_explain::start_auto_explain_monitor(shared_state.clone());
+        project_logos::start_logo_monitor(shared_state.clone());
     }
 
     let allowed_origins_for_cors = allowed_origins_state.clone();
@@ -2538,7 +1802,13 @@ pub async fn build_router_with_recovery(
             Method::DELETE,
             Method::OPTIONS,
         ])
-        .allow_headers([header::CONTENT_TYPE, header::AUTHORIZATION]);
+        .allow_headers([
+            header::CONTENT_TYPE,
+            header::AUTHORIZATION,
+            idempotency::IDEMPOTENCY_KEY,
+            axum::http::HeaderName::from_static("last-event-id"),
+        ])
+        .expose_headers([idempotency::IDEMPOTENT_REPLAYED]);
 
     // Webhook routes are mounted OUTSIDE the CORS layer since they're called by providers
     let webhook_routes = Router::new()
@@ -2577,10 +1847,15 @@ pub async fn build_router_with_recovery(
         )
         .with_state(shared_state.clone());
 
+    // Requests that start something take an Idempotency-Key.
+    let idem = || axum_mw::from_fn_with_state(shared_state.clone(), idempotency::idempotent);
+
     let router = Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .route("/v1/public/setup-status", get(setup_status))
+        .route("/v1/openapi.json", get(meta::get_openapi))
+        .route("/v1/meta", get(meta::get_meta))
         .route("/v1/frontend/pair", post(frontend_pairing::pair))
         .route(
             "/v1/setup/bootstrap-token/verify",
@@ -2613,6 +1888,32 @@ pub async fn build_router_with_recovery(
             post(auth::trusted_proxy_login),
         )
         .route("/v1/auth/logout", post(auth::logout))
+        .route("/v1/auth/device/start", post(device_login::start))
+        .route("/v1/auth/device/token", post(device_login::poll))
+        .route(
+            "/v1/auth/device/requests/{user_code}",
+            get(device_login::get_request),
+        )
+        .route(
+            "/v1/auth/device/requests/{user_code}/approve",
+            post(device_login::approve),
+        )
+        .route(
+            "/v1/auth/device/requests/{user_code}/deny",
+            post(device_login::deny),
+        )
+        .route(
+            "/v1/mcp/oauth/requests/{request}",
+            get(mcp::oauth::get_request),
+        )
+        .route(
+            "/v1/mcp/oauth/requests/{request}/approve",
+            post(mcp::oauth::approve),
+        )
+        .route(
+            "/v1/mcp/oauth/requests/{request}/deny",
+            post(mcp::oauth::deny),
+        )
         // User management endpoints
         .route("/v1/users/me", get(users::get_me))
         .route(
@@ -2626,7 +1927,7 @@ pub async fn build_router_with_recovery(
         )
         .route(
             "/v1/builds/{build_id}/shares",
-            get(testers::list_build_shares).post(testers::send_build_to_group),
+            get(testers::list_build_shares).merge(post(testers::send_build_to_group).layer(idem())),
         )
         .route(
             "/v1/builds/{build_id}/keep",
@@ -2677,6 +1978,7 @@ pub async fn build_router_with_recovery(
         )
         .route("/v1/users", get(users::list_users))
         .route("/v1/users/invite", post(users::invite_user))
+        .route("/v1/service-accounts", post(users::create_service_account))
         .route(
             "/v1/users/{user_id}/role",
             axum::routing::patch(users::update_user_role),
@@ -2684,6 +1986,10 @@ pub async fn build_router_with_recovery(
         .route(
             "/v1/users/{user_id}",
             axum::routing::delete(users::delete_user),
+        )
+        .route(
+            "/v1/users/{user_id}/projects",
+            get(users::list_user_projects),
         )
         .route("/v1/users/{user_id}/enable", post(users::re_enable_user))
         // Instance settings endpoints
@@ -2697,6 +2003,11 @@ pub async fn build_router_with_recovery(
             get(instance_settings::get_instance_preferences)
                 .put(instance_settings::update_instance_preferences),
         )
+        .route(
+            "/v1/settings/ai",
+            get(ai_explain::get_ai_settings).put(ai_explain::update_ai_settings),
+        )
+        .route("/v1/settings/ai/test", post(ai_explain::test_ai_settings))
         .route(
             "/v1/settings/external-access/network",
             get(instance_settings::get_external_access_network_settings)
@@ -2824,6 +2135,17 @@ pub async fn build_router_with_recovery(
                 .patch(projects::update_project)
                 .delete(projects::delete_project),
         )
+        .route("/v1/project-logos", get(project_logos::list_project_logos))
+        .route(
+            "/v1/public/project-logos/{key}",
+            get(project_logos::get_project_logo_image),
+        )
+        .route(
+            "/v1/projects/{project_id}/logo",
+            axum::routing::put(project_logos::set_project_logo)
+                .delete(project_logos::remove_project_logo)
+                .layer(DefaultBodyLimit::max(project_logos::MAX_LOGO_REQUEST_BYTES)),
+        )
         .route(
             "/v1/projects/{project_id}/repository-workflows",
             get(repository_workflows::discover_repository_workflows),
@@ -2866,6 +2188,10 @@ pub async fn build_router_with_recovery(
                 .delete(pipelines::delete_pipeline),
         )
         .route(
+            "/v1/pipelines/{pipeline_id}/plan",
+            get(pipelines::plan_pipeline_ref),
+        )
+        .route(
             "/v1/pipelines/{pipeline_id}/workflows",
             get(pipelines::list_pipeline_workflows),
         )
@@ -2878,6 +2204,10 @@ pub async fn build_router_with_recovery(
             put(signing_identities::update_pipeline_workflow_settings),
         )
         .route(
+            "/v1/signing/expiring",
+            get(signing_expiry::list_expiring_signing),
+        )
+        .route(
             "/v1/projects/{project_id}/signing-identities",
             get(signing_identities::list_signing_identities)
                 .post(signing_identities::create_signing_identity),
@@ -2887,6 +2217,7 @@ pub async fn build_router_with_recovery(
             patch(signing_identities::update_signing_identity)
                 .delete(signing_identities::delete_signing_identity),
         )
+        .route("/v1/pipelines", get(pipelines::list_all_pipelines))
         .route("/v1/pipelines/validate", post(pipelines::validate_pipeline))
         .route("/v1/pipelines/plan", post(pipelines::plan_pipeline))
         .route(
@@ -2898,49 +2229,8 @@ pub async fn build_router_with_recovery(
             post(pipelines::import_pipeline_yaml),
         )
         .route(
-            "/v1/pipelines/{pipeline_id}/android-signing",
-            get(pipeline_signing::get_pipeline_android_signing)
-                .put(pipeline_signing::update_pipeline_android_signing),
-        )
-        .route(
-            "/v1/pipelines/{pipeline_id}/ios-signing",
-            get(pipeline_ios_signing::get_pipeline_ios_signing)
-                .put(pipeline_ios_signing::update_pipeline_ios_signing)
-                .layer(DefaultBodyLimit::max(
-                    pipeline_ios_signing::MAX_IOS_SIGNING_REQUEST_BYTES,
-                )),
-        )
-        .route(
-            "/v1/pipelines/{pipeline_id}/publish/app-store",
-            get(app_store_publish::get_pipeline_app_store_publish)
-                .put(app_store_publish::update_pipeline_app_store_publish),
-        )
-        .route(
-            "/v1/pipelines/{pipeline_id}/ios-signing/sync",
-            post(pipeline_ios_signing::sync_pipeline_ios_signing).layer(DefaultBodyLimit::max(
-                pipeline_ios_signing::MAX_IOS_SIGNING_REQUEST_BYTES,
-            )),
-        )
-        .route(
-            "/v1/pipelines/{pipeline_id}/ios-signing/devices",
-            get(pipeline_ios_signing::list_pipeline_ios_devices),
-        )
-        .route(
-            "/v1/pipelines/{pipeline_id}/ios-signing/devices/register",
-            post(pipeline_ios_signing::register_pipeline_ios_device),
-        )
-        .route(
-            "/v1/pipelines/{pipeline_id}/publish/google-play",
-            get(pipeline_publish::get_pipeline_google_play_publish)
-                .put(pipeline_publish::update_pipeline_google_play_publish),
-        )
-        .route(
             "/v1/pipelines/{pipeline_id}/publish/readiness",
             get(store_readiness::get_pipeline_publish_readiness),
-        )
-        .route(
-            "/v1/pipelines/{pipeline_id}/publish/google-play/test-credentials",
-            post(pipeline_publish::test_pipeline_google_play_credentials),
         )
         // Shared App Store Connect API keys (private keys are never returned)
         .route(
@@ -2966,6 +2256,36 @@ pub async fn build_router_with_recovery(
             post(store_connections::test_project_app_store_connection),
         )
         .route(
+            "/v1/projects/{project_id}/firebase/apps",
+            get(firebase::list_project_firebase_apps),
+        )
+        .route(
+            "/v1/projects/{project_id}/firebase",
+            get(firebase::get_project_firebase)
+                .put(firebase::update_project_firebase)
+                .delete(firebase::delete_project_firebase),
+        )
+        .route(
+            "/v1/projects/{project_id}/version-use",
+            get(version_use::get_project_version_use),
+        )
+        .route(
+            "/v1/projects/{project_id}/crashes",
+            get(crashes::list_crashes),
+        )
+        .route(
+            "/v1/projects/{project_id}/crashes/{crash_id}",
+            get(crashes::get_crash),
+        )
+        .route(
+            "/v1/projects/{project_id}/crashes/{crash_id}/events/{event_id}",
+            get(crashes::get_crash_event),
+        )
+        .route(
+            "/v1/projects/{project_id}/crashes/{crash_id}/explanation",
+            get(ai_crash::get_crash_explanation).post(ai_crash::explain_crash),
+        )
+        .route(
             "/v1/app-store-connect-keys",
             get(app_store_connect_keys::list_app_store_connect_keys)
                 .post(app_store_connect_keys::create_app_store_connect_key),
@@ -2974,6 +2294,22 @@ pub async fn build_router_with_recovery(
             "/v1/app-store-connect-keys/{id}",
             axum::routing::put(app_store_connect_keys::update_app_store_connect_key)
                 .delete(app_store_connect_keys::delete_app_store_connect_key),
+        )
+        .route(
+            "/v1/credentials",
+            get(credentials::list_instance_credentials),
+        )
+        .route(
+            "/v1/credentials/{id}",
+            patch(credentials::update_credential).delete(credentials::delete_credential),
+        )
+        .route(
+            "/v1/credentials/{id}/detach",
+            post(credentials::detach_credential),
+        )
+        .route(
+            "/v1/projects/{project_id}/credentials",
+            get(credentials::list_project_credentials),
         )
         // Secret endpoints (write-only; values are never returned)
         .route(
@@ -3006,11 +2342,27 @@ pub async fn build_router_with_recovery(
         // Build endpoints
         .route(
             "/v1/projects/{project_id}/builds",
-            post(builds::create_build),
+            post(builds::create_build).layer(idem()),
         )
         .route(
             "/v1/projects/{project_id}/builds/changelog-preview",
             get(builds::preview_build_changelog),
+        )
+        .route(
+            "/v1/approval-requests",
+            get(approval_requests::list_approval_requests),
+        )
+        .route(
+            "/v1/approval-requests/{approval_request_id}",
+            get(approval_requests::get_approval_request),
+        )
+        .route(
+            "/v1/approval-requests/{approval_request_id}/approve",
+            post(approval_requests::approve_approval_request),
+        )
+        .route(
+            "/v1/approval-requests/{approval_request_id}/deny",
+            post(approval_requests::deny_approval_request),
         )
         .route("/v1/builds", get(builds::list_builds))
         .route("/v1/builds/actors", get(builds::list_build_actors))
@@ -3027,11 +2379,23 @@ pub async fn build_router_with_recovery(
         .route("/v1/builds/{build_id}", get(builds::get_build))
         .route("/v1/builds/{build_id}/cancel", post(builds::cancel_build))
         .route("/v1/builds/{build_id}/approve", post(builds::approve_build))
+        .route("/v1/builds/{build_id}/send", post(build_send::send_build))
         .route("/v1/builds/{build_id}/reject", post(builds::reject_build))
-        .route("/v1/builds/{build_id}/rerun", post(builds::rerun_build))
+        .route(
+            "/v1/builds/{build_id}/rerun",
+            post(builds::rerun_build).layer(idem()),
+        )
         .route(
             "/v1/builds/{build_id}/rehearsal",
             get(rehearsals::get_build_rehearsal),
+        )
+        .route(
+            "/v1/builds/{build_id}/diagnosis",
+            get(build_diagnosis::get_build_diagnosis),
+        )
+        .route(
+            "/v1/builds/{build_id}/explanation",
+            get(ai_explain::get_build_explanation).post(ai_explain::explain_build),
         )
         .route(
             "/v1/builds/{build_id}/failure-hint",
@@ -3039,7 +2403,7 @@ pub async fn build_router_with_recovery(
         )
         .route(
             "/v1/builds/{build_id}/retry-step",
-            post(step_retry::retry_build_step),
+            post(step_retry::retry_build_step).layer(idem()),
         )
         .route(
             "/v1/builds/{build_id}/tests",
@@ -3071,7 +2435,8 @@ pub async fn build_router_with_recovery(
         )
         .route(
             "/v1/releases",
-            get(releases::list_releases).post(releases::create_release_handler),
+            get(releases::list_releases)
+                .merge(post(releases::create_release_handler).layer(idem())),
         )
         .route(
             "/v1/releases/store-sync",
@@ -3080,7 +2445,16 @@ pub async fn build_router_with_recovery(
         .route("/v1/releases/{release_id}", get(releases::get_release))
         .route(
             "/v1/releases/{release_id}/{action}",
-            post(releases::release_action),
+            post(releases::release_action).layer(idem()),
+        )
+        .route(
+            "/v1/releases/{release_id}/submission-schedule",
+            axum::routing::put(submission_schedule::schedule_submission)
+                .delete(submission_schedule::cancel_submission),
+        )
+        .route(
+            "/v1/release-calendar",
+            get(submission_schedule::get_release_calendar),
         )
         .route("/v1/release-events", get(releases::list_release_activity))
         .route(
@@ -3115,7 +2489,7 @@ pub async fn build_router_with_recovery(
         )
         .route(
             "/v1/projects/{project_id}/promotions",
-            post(environments::promote_build),
+            post(environments::promote_build).layer(idem()),
         )
         .route(
             "/v1/projects/{project_id}/promotions/{promotion_id}/approve",
@@ -3136,6 +2510,8 @@ pub async fn build_router_with_recovery(
         )
         // Runner endpoints
         .route("/v1/runners/register", post(runners::register_runner))
+        .route("/v1/runners/invites", post(runners::create_runner_invite))
+        .route("/v1/runners/join", post(runners::join_runner))
         .route(
             "/v1/runners/{runner_id}",
             get(runners::get_runner)
@@ -3274,7 +2650,6 @@ pub async fn build_router_with_recovery(
             "/v1/artifacts/local-download/{token}",
             get(artifacts::download_local_artifact),
         )
-        // ── Scoped download tokens (OOR-140) ──────────────────
         .route(
             "/v1/artifacts/{artifact_id}/scoped-token",
             post(artifact_tokens::create_scoped_token_handler),
@@ -3297,7 +2672,7 @@ pub async fn build_router_with_recovery(
         )
         .route(
             "/install/artifact/{token}",
-            get(artifact_tokens::download_via_scoped_token),
+            get(testers::open_artifact_link),
         )
         .route(
             "/install/ios/{token}/manifest.plist",
@@ -3322,7 +2697,6 @@ pub async fn build_router_with_recovery(
             "/install/download/{token}",
             get(artifacts::download_local_artifact),
         )
-        // ── Retention policy ────────────────────────────────────
         .route(
             "/v1/settings/retention",
             get(retention::get_retention_policy).put(retention::update_retention_policy),
@@ -3337,8 +2711,17 @@ pub async fn build_router_with_recovery(
                 .put(retention::update_project_retention)
                 .delete(retention::delete_project_retention),
         )
+        // Inside the auth scope: hold calls that wait for a person.
+        .layer(axum_mw::from_fn_with_state(
+            shared_state.clone(),
+            approval_requests::hold_gated_calls,
+        ))
+        .layer(axum_mw::from_fn_with_state(
+            shared_state.clone(),
+            extractors::scope_request_auth,
+        ))
         .layer(cors)
-        .with_state(shared_state)
+        .with_state(shared_state.clone())
         // Merge webhook routes (outside CORS)
         .merge(webhook_routes)
         // Merge GitHub App manifest flow routes (outside CORS — browser-navigated HTML pages)
@@ -3347,9 +2730,75 @@ pub async fn build_router_with_recovery(
         .merge(gitlab_flow_routes)
         // Merge the Prometheus /metrics endpoint (uses its own state)
         .merge(observability::metrics_router(metrics_handle))
-        .layer(axum_mw::from_fn(util::normalize_extractor_rejection))
+        .layer(axum_mw::from_fn(
+            error_catalog::normalize_extractor_rejection,
+        ))
+        .layer(axum_mw::from_fn(error_catalog::enrich_api_errors))
         // Request metrics middleware wraps all routes (including /metrics)
         .layer(axum_mw::from_fn(observability::track_http_metrics));
 
-    Ok(router)
+    // An approved call runs through every layer above, like an MCP tool.
+    let _ = shared_state.api_router.set(router.clone());
+    // MCP goes last: its tools call the API through every layer above.
+    Ok(mcp::mount(router, shared_state))
+}
+
+#[cfg(test)]
+mod client_ip_tests {
+    use super::*;
+
+    #[test]
+    fn a_proxy_on_this_host_cannot_pass_a_remote_client_off_as_loopback() {
+        let client = |peer: &str, headers: &[(&'static str, &str)]| {
+            let headers = headers
+                .iter()
+                .map(|(name, value)| ((*name).try_into().unwrap(), value.parse().unwrap()))
+                .collect::<HeaderMap>();
+            effective_client_ip(SocketAddr::new(peer.parse().unwrap(), 1), &headers).to_string()
+        };
+        // A remote peer cannot choose its own address.
+        assert_eq!(
+            client("203.0.113.9", &[("x-forwarded-for", "127.0.0.1")]),
+            "203.0.113.9"
+        );
+        assert_eq!(client("127.0.0.1", &[]), "127.0.0.1");
+        for (headers, expected) in [
+            (
+                &[("x-forwarded-for", "127.0.0.1, 203.0.113.9, 10.0.0.1")][..],
+                "203.0.113.9",
+            ),
+            (
+                &[(
+                    "forwarded",
+                    "for=127.0.0.1;proto=https, for=\"[2001:db8::1]:44\"",
+                )],
+                "2001:db8::1",
+            ),
+            (
+                &[
+                    ("cf-connecting-ip", "127.0.0.1"),
+                    ("x-real-ip", "203.0.113.9"),
+                ],
+                "203.0.113.9",
+            ),
+            (
+                &[
+                    ("forwarded", "for=198.51.100.7"),
+                    ("x-forwarded-for", "203.0.113.9"),
+                ],
+                "198.51.100.7",
+            ),
+            // Only loopback claims: the first header in the fixed order wins.
+            (
+                &[
+                    ("x-real-ip", "127.0.0.4"),
+                    ("x-forwarded-for", "bad, 127.0.0.3, 127.0.0.2"),
+                ],
+                "127.0.0.3",
+            ),
+            (&[("x-forwarded-for", "unknown")], "127.0.0.1"),
+        ] {
+            assert_eq!(client("127.0.0.1", headers), expected, "{headers:?}");
+        }
+    }
 }

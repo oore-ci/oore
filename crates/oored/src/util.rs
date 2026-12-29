@@ -3,11 +3,22 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
 use axum::Json;
-use axum::extract::Request;
 use axum::http::{HeaderMap, StatusCode, header};
-use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use oore_contract::ApiError;
+
+/// The longest start of `text` that fits in `max_bytes`.
+pub fn truncate_bytes(text: &str, max_bytes: usize) -> &str {
+    &text[..text.floor_char_boundary(max_bytes)]
+}
+
+/// `text` cut to `max` characters, with an ellipsis when something was cut.
+pub fn shortened(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    text.chars().take(max).collect::<String>() + "…"
+}
 
 /// Current UNIX timestamp in seconds.
 pub fn now_unix() -> i64 {
@@ -28,7 +39,14 @@ pub fn resolve_oored_data_dir() -> anyhow::Result<PathBuf> {
         .context("could not determine platform data directory (dirs::data_dir)")
 }
 
-/// Extract a Bearer token from the Authorization header.
+/// Whether Oore runs in a container, which its image says.
+///
+/// There a request over loopback proves nothing: a published port reaches the
+/// daemon through the web server beside it, whoever sent it.
+pub fn in_container() -> bool {
+    std::env::var_os("OORE_CONTAINER").is_some_and(|value| value == "1")
+}
+
 pub fn extract_bearer(headers: &HeaderMap) -> Option<&str> {
     headers
         .get("authorization")
@@ -36,13 +54,222 @@ pub fn extract_bearer(headers: &HeaderMap) -> Option<&str> {
         .and_then(|v| v.strip_prefix("Bearer "))
 }
 
-/// Convenience error constructor for API error responses.
-pub fn api_err(
-    status: StatusCode,
+/// A 429 answer for a stream or rate limit: the error body names the limit
+/// and how to recover, and `Retry-After` says when to try again.
+pub fn limit_reached_response(
     code: &str,
     message: impl Into<String>,
-) -> (StatusCode, Json<ApiError>) {
+    retry_after_secs: u64,
+) -> Response {
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        [(header::RETRY_AFTER, retry_after_secs.to_string())],
+        Json(ApiError::new(code, message)),
+    )
+        .into_response()
+}
+
+pub type ApiFailure = (StatusCode, Json<ApiError>);
+
+pub type ApiResult<T> = Result<Json<T>, ApiFailure>;
+
+pub fn api_err(status: StatusCode, code: &str, message: impl Into<String>) -> ApiFailure {
     (status, Json(ApiError::new(code, message)))
+}
+
+pub fn bad_request(code: &str, message: impl Into<String>) -> ApiFailure {
+    api_err(StatusCode::BAD_REQUEST, code, message)
+}
+
+pub fn unauthorized(code: &str, message: impl Into<String>) -> ApiFailure {
+    api_err(StatusCode::UNAUTHORIZED, code, message)
+}
+
+pub fn forbidden(code: &str, message: impl Into<String>) -> ApiFailure {
+    api_err(StatusCode::FORBIDDEN, code, message)
+}
+
+pub fn not_found(code: &str, message: impl Into<String>) -> ApiFailure {
+    api_err(StatusCode::NOT_FOUND, code, message)
+}
+
+pub fn conflict(code: &str, message: impl Into<String>) -> ApiFailure {
+    api_err(StatusCode::CONFLICT, code, message)
+}
+
+pub fn bad_gateway(code: &str, message: impl Into<String>) -> ApiFailure {
+    api_err(StatusCode::BAD_GATEWAY, code, message)
+}
+
+pub fn internal_err(code: &str, message: impl Into<String>) -> ApiFailure {
+    api_err(StatusCode::INTERNAL_SERVER_ERROR, code, message)
+}
+
+/// Convenience extension methods for reading optional/boolean/parsed columns from `SqliteRow`.
+pub trait SqliteRowExt {
+    fn opt<'r, T>(&'r self, col: &str) -> Option<T>
+    where
+        Option<T>: sqlx::Decode<'r, sqlx::Sqlite> + sqlx::Type<sqlx::Sqlite>;
+
+    fn opt_parsed<T: std::str::FromStr>(&self, col: &str) -> Option<T>;
+
+    fn flag(&self, col: &str) -> bool;
+}
+
+impl SqliteRowExt for sqlx::sqlite::SqliteRow {
+    fn opt<'r, T>(&'r self, col: &str) -> Option<T>
+    where
+        Option<T>: sqlx::Decode<'r, sqlx::Sqlite> + sqlx::Type<sqlx::Sqlite>,
+    {
+        use sqlx::Row;
+        self.try_get::<Option<T>, _>(col).ok().flatten()
+    }
+
+    fn opt_parsed<T: std::str::FromStr>(&self, col: &str) -> Option<T> {
+        self.opt::<String>(col).and_then(|raw| raw.parse().ok())
+    }
+
+    fn flag(&self, col: &str) -> bool {
+        use sqlx::Row;
+        self.get::<i64, _>(col) != 0
+    }
+}
+
+/// The SQL direction for a list's `direction` parameter. Newest first by default.
+pub fn sort_direction(direction: Option<&str>) -> Result<&'static str, ApiFailure> {
+    match direction.unwrap_or("desc") {
+        "asc" => Ok("ASC"),
+        "desc" => Ok("DESC"),
+        _ => Err(bad_request(
+            "invalid_input",
+            "direction must be asc or desc",
+        )),
+    }
+}
+
+/// Whether a stored build status is final. An unknown one is not.
+pub fn is_terminal_build_status(status: &str) -> bool {
+    status
+        .parse::<oore_contract::BuildStatus>()
+        .is_ok_and(|status| status.is_terminal())
+}
+
+/// Decodes a standard base64 payload, returning a 400 API failure on invalid input.
+pub fn decode_b64(encoded: &str, code: &str, message: &str) -> Result<Vec<u8>, ApiFailure> {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .map_err(|_| api_err(StatusCode::BAD_REQUEST, code, message))
+}
+
+/// Logs a storage error and returns a 500 `store_error` API failure.
+pub fn store_error(context: &str, error: impl std::fmt::Display) -> ApiFailure {
+    tracing::error!(error = %error, "{context}");
+    api_err(StatusCode::INTERNAL_SERVER_ERROR, "store_error", context)
+}
+
+/// Logs an error and returns an [`ApiFailure`] with the given status, code, and static message.
+pub fn log_api_err<E: std::fmt::Display>(
+    status: StatusCode,
+    code: &'static str,
+    message: &'static str,
+) -> impl FnOnce(E) -> ApiFailure {
+    move |error| {
+        tracing::error!(error = %error, "{message}");
+        api_err(status, code, message)
+    }
+}
+
+pub fn log_bad_request<E: std::fmt::Display>(
+    code: &'static str,
+    message: &'static str,
+) -> impl FnOnce(E) -> ApiFailure {
+    log_api_err(StatusCode::BAD_REQUEST, code, message)
+}
+
+pub fn log_bad_gateway<E: std::fmt::Display>(
+    code: &'static str,
+    message: &'static str,
+) -> impl FnOnce(E) -> ApiFailure {
+    log_api_err(StatusCode::BAD_GATEWAY, code, message)
+}
+
+pub fn log_internal_err<E: std::fmt::Display>(
+    code: &'static str,
+    message: &'static str,
+) -> impl FnOnce(E) -> ApiFailure {
+    log_api_err(StatusCode::INTERNAL_SERVER_ERROR, code, message)
+}
+
+/// A `LIKE` pattern that finds `text` anywhere, with `\` as the escape:
+/// follow the bind with `ESCAPE '\'`.
+pub fn like_contains(text: &str) -> String {
+    let mut pattern = String::with_capacity(text.len() + 2);
+    pattern.push('%');
+    for character in text.chars() {
+        if matches!(character, '%' | '_' | '\\') {
+            pattern.push('\\');
+        }
+        pattern.push(character);
+    }
+    pattern.push('%');
+    pattern
+}
+
+/// Closure form of [`store_error`] for `.map_err(map_store_error("..."))`.
+pub fn map_store_error<E: std::fmt::Display>(
+    message: &'static str,
+) -> impl FnOnce(E) -> ApiFailure {
+    move |error| store_error(message, error)
+}
+
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter()
+        .zip(b.iter())
+        .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+        == 0
+}
+
+/// Trims an optional string and turns empty/whitespace-only values into `None`.
+pub fn trim_opt(value: Option<String>) -> Option<String> {
+    value.and_then(|raw| {
+        let trimmed = raw.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    })
+}
+
+/// Escapes HTML special characters (`&`, `<`, `>`, `"`, `'`).
+pub fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+/// Collapses control characters/whitespace and truncates to `max` Unicode scalar values.
+pub fn clean_text(raw: &str, max: usize) -> String {
+    raw.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(max)
+        .collect()
+}
+
+/// Upper-median of an integer slice (used by queue and digest summaries).
+pub fn median_upper(values: &mut [i64]) -> Option<i64> {
+    if values.is_empty() {
+        return None;
+    }
+    values.sort_unstable();
+    Some(values[values.len() / 2])
 }
 
 /// Whether a write failed on a UNIQUE constraint, as when a concurrent request
@@ -60,36 +287,12 @@ pub fn is_foreign_key_violation(error: &sqlx::Error) -> bool {
         if db.is_foreign_key_violation() || db.message().contains("FOREIGN KEY constraint failed"))
 }
 
-/// Convert Axum's plain-text extractor rejections into the API error envelope.
-pub async fn normalize_extractor_rejection(request: Request, next: Next) -> Response {
-    let response = next.run(request).await;
-    let status = response.status();
-    let is_plain_text = response
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.starts_with("text/plain"));
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    if !is_plain_text
-        || !matches!(
-            status,
-            StatusCode::BAD_REQUEST
-                | StatusCode::UNSUPPORTED_MEDIA_TYPE
-                | StatusCode::UNPROCESSABLE_ENTITY
-                | StatusCode::PAYLOAD_TOO_LARGE
-        )
-    {
-        return response;
+    #[test]
+    fn like_contains_escapes_wildcards() {
+        assert_eq!(like_contains(r"a_b%\c"), r"%a\_b\%\\c%");
     }
-
-    if status == StatusCode::PAYLOAD_TOO_LARGE {
-        return api_err(status, "payload_too_large", "Request body is too large").into_response();
-    }
-
-    api_err(
-        StatusCode::BAD_REQUEST,
-        "invalid_request",
-        "Request parameters or body are invalid",
-    )
-    .into_response()
 }

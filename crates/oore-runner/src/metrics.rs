@@ -30,6 +30,11 @@ fn cpu_percent() -> Option<f64> {
     Some((load[0] / cpus * 100.0).clamp(0.0, 100.0))
 }
 
+/// Whether less than 20 GB is free, which one build can use up.
+pub(crate) fn disk_is_low(path: &Path) -> bool {
+    disk_space(path).is_some_and(|(free, _)| free < 20 * 1024 * 1024 * 1024)
+}
+
 fn disk_space(path: &Path) -> Option<(u64, u64)> {
     use std::os::unix::ffi::OsStrExt;
 

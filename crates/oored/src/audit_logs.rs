@@ -6,21 +6,19 @@ use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::{Query, State};
-use axum::http::StatusCode;
 use oore_contract::{
-    ApiError, AuditLogActivityDay, AuditLogActivityResponse, AuditLogCategory, AuditLogEntry,
+    AuditLogActivityDay, AuditLogActivityResponse, AuditLogCategory, AuditLogEntry,
     ListAuditLogsResponse,
 };
 use serde::Deserialize;
 use sqlx::{Row, SqlitePool};
-use tracing::error;
 
 use crate::AppState;
 use crate::extractors::AuthUser;
 use crate::rbac::check_permission;
-use crate::util::{api_err, now_unix};
-
-type ApiResult<T> = Result<Json<T>, (StatusCode, Json<ApiError>)>;
+use crate::util::{
+    ApiFailure, ApiResult, SqliteRowExt, bad_request, forbidden, map_store_error, now_unix,
+};
 
 const SECONDS_PER_DAY: i64 = 86_400;
 const DEFAULT_ACTIVITY_DAYS: i64 = 14;
@@ -114,6 +112,8 @@ pub struct ListAuditLogsQuery {
     pub limit: Option<i64>,
     pub offset: Option<i64>,
     pub actor_id: Option<String>,
+    /// Entries made through this API token.
+    pub token_id: Option<String>,
     pub action: Option<String>,
     pub q: Option<String>,
     pub category: Option<AuditLogCategory>,
@@ -127,47 +127,22 @@ pub struct ListAuditLogsQuery {
 fn audit_log_order_clause(
     sort: Option<&str>,
     direction: Option<&str>,
-) -> Result<String, (StatusCode, Json<ApiError>)> {
+) -> Result<String, ApiFailure> {
     let column = match sort.unwrap_or("created_at") {
         "created_at" => "a.created_at",
         "actor_email" => "u.email COLLATE NOCASE",
         "action" => "a.action COLLATE NOCASE",
         "resource_type" => "a.resource_type COLLATE NOCASE",
         _ => {
-            return Err(api_err(
-                StatusCode::BAD_REQUEST,
+            return Err(bad_request(
                 "invalid_input",
                 "sort must be created_at, actor_email, action, or resource_type",
             ));
         }
     };
-    let direction = match direction.unwrap_or("desc") {
-        "asc" => "ASC",
-        "desc" => "DESC",
-        _ => {
-            return Err(api_err(
-                StatusCode::BAD_REQUEST,
-                "invalid_input",
-                "direction must be asc or desc",
-            ));
-        }
-    };
+    let direction = crate::util::sort_direction(direction)?;
 
     Ok(format!("{column} {direction}, a.id {direction}"))
-}
-
-/// A `LIKE` pattern that finds `text` anywhere, with `\` as the escape.
-fn contains_pattern(text: &str) -> String {
-    let mut pattern = String::with_capacity(text.len() + 2);
-    pattern.push('%');
-    for character in text.chars() {
-        if matches!(character, '%' | '_' | '\\') {
-            pattern.push('\\');
-        }
-        pattern.push(character);
-    }
-    pattern.push('%');
-    pattern
 }
 
 /// The `WHERE` clause for a query and the values it binds, in order.
@@ -183,6 +158,9 @@ fn audit_log_filters(params: &ListAuditLogsQuery) -> (String, Vec<String>) {
         Some("system") => conditions.push("a.actor_id IS NULL".to_string()),
         Some(actor_id) => conditions.push(format!("a.actor_id = ?{}", bind(actor_id.to_string()))),
         None => {}
+    }
+    if let Some(token_id) = params.token_id.as_deref().filter(|id| !id.is_empty()) {
+        conditions.push(format!("a.token_id = ?{}", bind(token_id.to_string())));
     }
     if let Some(action) = &params.action {
         conditions.push(format!("a.action = ?{}", bind(action.clone())));
@@ -214,8 +192,10 @@ fn audit_log_filters(params: &ListAuditLogsQuery) -> (String, Vec<String>) {
     }
     if let Some(query) = params.q.as_deref().map(str::trim).filter(|q| !q.is_empty()) {
         // Actions are stored as `snake_case`, so "role changed" finds `role_changed`.
-        let action = bind(contains_pattern(&query.to_lowercase().replace(' ', "_")));
-        let text = bind(contains_pattern(query));
+        let action = bind(crate::util::like_contains(
+            &query.to_lowercase().replace(' ', "_"),
+        ));
+        let text = bind(crate::util::like_contains(query));
         conditions.push(format!(
             "(a.action LIKE ?{action} ESCAPE '\\' \
               OR u.email LIKE ?{text} ESCAPE '\\' \
@@ -259,7 +239,7 @@ async fn query_audit_logs(
     let total = count.fetch_one(pool).await?;
 
     let list_query = format!(
-        "SELECT a.*, u.email AS actor_email, NULLIF(u.display_name, '') AS actor_name \
+        "SELECT a.*, u.email AS actor_email, NULLIF(u.display_name, '') AS actor_name, u.kind AS actor_kind \
          {from} {where_clause} ORDER BY {order_by} LIMIT ?{} OFFSET ?{}",
         binds.len() + 1,
         binds.len() + 2
@@ -282,21 +262,17 @@ pub async fn list_audit_logs(
     Query(params): Query<ListAuditLogsQuery>,
 ) -> ApiResult<ListAuditLogsResponse> {
     check_permission(&state.enforcer, &auth.0.role, "audit_logs", "read").await?;
+    refuse_app_limited_token(&auth)?;
 
     let requested_limit = params.limit.unwrap_or(50);
     if requested_limit <= 0 {
-        return Err(api_err(
-            StatusCode::BAD_REQUEST,
+        return Err(bad_request(
             "invalid_input",
             "limit must be greater than zero",
         ));
     }
     if params.offset.is_some_and(|offset| offset < 0) {
-        return Err(api_err(
-            StatusCode::BAD_REQUEST,
-            "invalid_input",
-            "offset must not be negative",
-        ));
+        return Err(bad_request("invalid_input", "offset must not be negative"));
     }
     let limit = requested_limit.min(200);
     let offset = params.offset.unwrap_or(0);
@@ -305,14 +281,19 @@ pub async fn list_audit_logs(
     query_audit_logs(&state.db, &params, &order_by, limit, offset)
         .await
         .map(Json)
-        .map_err(|e| {
-            error!(error = %e, "failed to list audit logs");
-            api_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "store_error",
-                "Failed to list audit logs",
-            )
-        })
+        .map_err(map_store_error("Failed to list audit logs"))
+}
+
+/// The audit log spans every app, so a token limited to chosen apps may not
+/// read it.
+fn refuse_app_limited_token(auth: &AuthUser) -> Result<(), ApiFailure> {
+    match auth.0.token.as_deref() {
+        Some(grant) if !grant.project_ids.is_empty() => Err(forbidden(
+            "token_limited_to_apps",
+            "This token is limited to chosen apps, so it cannot read the audit log of the whole instance",
+        )),
+        _ => Ok(()),
+    }
 }
 
 fn row_to_audit_log_entry(row: &sqlx::sqlite::SqliteRow) -> AuditLogEntry {
@@ -323,6 +304,11 @@ fn row_to_audit_log_entry(row: &sqlx::sqlite::SqliteRow) -> AuditLogEntry {
         actor_id: row.get("actor_id"),
         actor_email: row.get("actor_email"),
         actor_name: row.get("actor_name"),
+        actor_kind: row
+            .get::<Option<String>, _>("actor_kind")
+            .map(|kind| oore_contract::UserKind::from_db(&kind)),
+        token_id: row.opt("token_id"),
+        token_name: row.opt("token_name"),
         category: audit_category(&action, &resource_type),
         action,
         resource_type,
@@ -591,19 +577,18 @@ pub async fn get_audit_log_activity(
     Query(params): Query<AuditLogActivityQuery>,
 ) -> ApiResult<AuditLogActivityResponse> {
     check_permission(&state.enforcer, &auth.0.role, "audit_logs", "read").await?;
+    refuse_app_limited_token(&auth)?;
 
     let days = params.days.unwrap_or(DEFAULT_ACTIVITY_DAYS);
     if !(1..=MAX_ACTIVITY_DAYS).contains(&days) {
-        return Err(api_err(
-            StatusCode::BAD_REQUEST,
+        return Err(bad_request(
             "invalid_input",
             "days must be between 1 and 90",
         ));
     }
     let offset_minutes = params.utc_offset_minutes.unwrap_or(0);
     if !(-720..=840).contains(&offset_minutes) {
-        return Err(api_err(
-            StatusCode::BAD_REQUEST,
+        return Err(bad_request(
             "invalid_input",
             "utc_offset_minutes must be between -720 and 840",
         ));
@@ -612,14 +597,7 @@ pub async fn get_audit_log_activity(
     audit_log_activity(&state.db, now_unix(), days, offset_minutes)
         .await
         .map(Json)
-        .map_err(|e| {
-            error!(error = %e, "failed to summarize audit activity");
-            api_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "store_error",
-                "Failed to summarize audit activity",
-            )
-        })
+        .map_err(map_store_error("Failed to summarize audit activity"))
 }
 
 #[cfg(test)]
@@ -629,13 +607,7 @@ mod tests {
     const DAY: i64 = SECONDS_PER_DAY;
 
     async fn pool() -> SqlitePool {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
-        for statement in [
+        crate::store::test_db::pool_with_sql(&[
             "INSERT INTO users (id, email, oidc_subject, display_name, role, created_at, updated_at) \
              VALUES ('u1', 'alex@example.com', 's1', 'Alex Chen', 'owner', 0, 0), \
                     ('u2', 'sam@example.com', 's2', NULL, 'developer', 0, 0)",
@@ -651,10 +623,8 @@ mod tests {
             "INSERT INTO artifact_download_tokens (id, artifact_id, token_hash, prefix, created_by, \
                                                    expires_at, created_at) \
              VALUES ('t1', 'a1', 'hash', 'bbd83621', 'u1', 0, 0)",
-        ] {
-            sqlx::query(statement).execute(&pool).await.unwrap();
-        }
-        pool
+        ])
+        .await
     }
 
     async fn record(

@@ -1,0 +1,298 @@
+//! The example payloads on the "Outbound webhooks" docs page
+//! (`contracts/reference/webhooks.mdx`) must have the same
+//! fields as the payloads this module sends, so the docs cannot drift.
+//!
+//! Each `json` block on the page with an `event` field is compared, key by
+//! key and at every depth, with a payload built by the real code for the
+//! same event. Values may differ; the set of keys may not.
+
+use super::*;
+use serde_json::Value;
+
+fn docs_examples() -> Vec<Value> {
+    let page = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../contracts/reference/webhooks.mdx");
+    let text = std::fs::read_to_string(&page).unwrap();
+    let mut examples = Vec::new();
+    let mut lines = text.lines();
+    while let Some(line) = lines.next() {
+        if line.trim() == "```json" {
+            let block: Vec<&str> = lines
+                .by_ref()
+                .take_while(|line| line.trim() != "```")
+                .collect();
+            let value: Value = serde_json::from_str(&block.join("\n")).unwrap_or_else(|error| {
+                panic!("a json block on {} is invalid: {error}", page.display())
+            });
+            if value.get("event").is_some() {
+                examples.push(value);
+            }
+        }
+    }
+    examples
+}
+
+/// Differences in keys between `docs` and `code`, with their paths. A key
+/// that is `null` on one side may be an object on the other.
+fn key_differences(docs: &Value, code: &Value, at: &str, out: &mut Vec<String>) {
+    let (Some(docs), Some(code)) = (docs.as_object(), code.as_object()) else {
+        return;
+    };
+    for key in docs.keys() {
+        if !code.contains_key(key) {
+            out.push(format!("{at}.{key} is in the docs but not sent"));
+        }
+    }
+    for (key, value) in code {
+        match docs.get(key) {
+            None => out.push(format!("{at}.{key} is sent but not in the docs")),
+            Some(documented) => key_differences(documented, value, &format!("{at}.{key}"), out),
+        }
+    }
+}
+
+async fn build_payload(event_type: &str, to_status: &str) -> Value {
+    let pool = crate::store::test_db::pool_with_sql(&[
+        "INSERT INTO users (id, email, oidc_subject, created_at, updated_at) \
+         VALUES ('u1', 'dev@example.com', 'sub', 0, 0)",
+        "INSERT INTO projects (id, name, created_by, created_at, updated_at) \
+         VALUES ('p1', 'FlutterShop', 'u1', 0, 0)",
+        "INSERT INTO pipelines (id, project_id, name, created_at, updated_at) \
+         VALUES ('pl1', 'p1', 'Release', 0, 0)",
+    ])
+    .await;
+    sqlx::query(
+        "INSERT INTO builds (id, project_id, pipeline_id, build_number, status, trigger_type, \
+             trigger_actor, branch, commit_sha, config_snapshot, queued_at, created_at, updated_at) \
+         VALUES ('b1', 'p1', 'pl1', 142, ?1, 'webhook', 'octocat', 'main', 'abc', '{}', 0, 0, 0)",
+    )
+    .bind(to_status)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let event = BuildStateEvent {
+        build_id: "b1".to_string(),
+        to_status: to_status.to_string(),
+        timestamp: 0,
+    };
+    build_notification(&pool, &event, event_type)
+        .await
+        .unwrap()
+        .expect("build notification")
+        .payload
+}
+
+async fn code_payload(event: &str) -> Value {
+    if event == "build.qa_feedback" {
+        let mut payload = build_payload(QA_FEEDBACK_EVENT, "succeeded").await;
+        payload["event"] = serde_json::json!("build.qa_feedback");
+        payload["feedback"] = feedback_payload(&oore_contract::BuildFeedback {
+            id: "f1".to_string(),
+            build_id: "b1".to_string(),
+            author_email: "tester@example.com".to_string(),
+            author_name: None,
+            message: "note".to_string(),
+            device: None,
+            os_version: None,
+            app_version: None,
+            artifact_id: None,
+            has_screenshot: false,
+            created_at: 0,
+        });
+        return payload;
+    }
+    if let Some(status) = event.strip_prefix("build.") {
+        return build_payload(status, status).await;
+    }
+    if let Some(event_type) = event.strip_prefix("release.") {
+        let release = ReleaseEvent {
+            kind: ReleaseEventKind::RolloutHalted,
+            project_id: "p1".to_string(),
+            release_id: "r1".to_string(),
+            build_id: None,
+            version_name: None,
+            version_code: None,
+            track: None,
+            rollout_percent: None,
+            actor: None,
+            reason: None,
+            state: None,
+            store_status: None,
+            console_url: None,
+            timestamp: 0,
+        };
+        return release_notification_payload(&release, event_type, Some("FlutterShop"));
+    }
+    if event == "signing.expiring" {
+        let expiry = crate::signing_expiry::Expiry {
+            key: "pipeline-profile:1".to_string(),
+            project_id: "p1".to_string(),
+            project_name: "FlutterShop".to_string(),
+            what: "Provisioning profile".to_string(),
+            holder: "Release".to_string(),
+            expires_at: 1_000,
+            path: "/projects/p1".to_string(),
+            bundle_id: None,
+            source: crate::signing_expiry::Source::Pipeline("pl1".to_string()),
+            in_use: true,
+        };
+        return signing_notification_payload(&expiry, crate::signing_expiry::Band::Week, 0);
+    }
+    if event == "approval.requested" {
+        let approval = oore_contract::ApprovalRequest {
+            id: "a1".to_string(),
+            status: oore_contract::ApprovalRequestStatus::Pending,
+            ability: oore_contract::TokenAbility::ReleaseManage,
+            method: "POST".to_string(),
+            path: "/v1/releases/r1/raise".to_string(),
+            summary: "Raise a store release".to_string(),
+            request_body: None,
+            token_id: "t1".to_string(),
+            token_name: "ci-agent".to_string(),
+            requested_by_email: "dev@example.com".to_string(),
+            project_id: Some("p1".to_string()),
+            project_name: Some("FlutterShop".to_string()),
+            url: None,
+            created_at: 0,
+            expires_at: 86_400,
+            decided_by_email: None,
+            decided_at: None,
+            result: None,
+            can_decide: false,
+        };
+        return approval_notification_payload(&approval);
+    }
+    if event == "promotion.requested" {
+        return promotion_payload(PromotionEvent::Requested);
+    }
+    if let Some(status) = event.strip_prefix("runner.") {
+        return runner_notification_payload(&RunnerStateEvent {
+            runner_id: "r1".to_string(),
+            runner_name: "mac".to_string(),
+            from_status: "online".to_string(),
+            to_status: status.to_string(),
+            timestamp: 0,
+        });
+    }
+    panic!("the docs show an event the test cannot build: {event}");
+}
+
+fn promotion_payload(event: PromotionEvent) -> Value {
+    let promotion = serde_json::from_value(serde_json::json!({
+        "id": "pr1", "project_id": "p1", "build_id": "b1", "environment_id": "e1",
+        "environment_name": "Production", "source_release_id": "r1", "source_track": "internal",
+        "version_name": "2.4.0", "version_code": 142, "state": "pending", "reason": "QA *signed* off",
+        "requested_by_email": "dev@example.com", "decided_by_email": "lead@example.com",
+        "decision_reason": "Not on a Friday", "can_decide": false, "created_at": 1, "updated_at": 1,
+    }))
+    .unwrap();
+    let environment = serde_json::from_value(serde_json::json!({
+        "id": "e1", "project_id": "p1", "key": "production", "name": "Production", "position": 0,
+        "store": "google_play", "track": "production", "approval_required": true,
+        "approvers": { "users": [] }, "rollout_policy": {}, "promotable": true,
+        "created_at": 0, "updated_at": 0,
+    }))
+    .unwrap();
+    promotion_notification_payload(event, &promotion, &environment, Some("FlutterShop"))
+}
+
+#[test]
+fn promotion_messages_say_who_decided_and_link_to_the_app() {
+    let link = "https://ci.example.com/apps/p1?tab=releases";
+    let requested = promotion_payload(PromotionEvent::Requested);
+    let slack = slack_message(PROMOTION_CATEGORY, &requested, Some(link), Some("<@U1>"));
+    assert_eq!(
+        slack["blocks"][0]["text"]["text"],
+        ":raising_hand: *FlutterShop 2.4.0 (142)* is *waiting for approval* to go to Production, \
+         requested by dev@example.com\nRequested by <@U1>"
+    );
+    assert_eq!(
+        slack["blocks"][1]["elements"][0]["text"],
+        "Reason: QA *signed* off"
+    );
+    assert_eq!(slack["blocks"][2]["elements"][0]["url"], link);
+
+    let rejected = promotion_payload(PromotionEvent::Rejected);
+    let text = promotion_mattermost_payload(&rejected, Some(link))["text"].to_string();
+    assert!(
+        text.contains("**rejected** for Production by lead"),
+        "{text}"
+    );
+    assert!(text.contains("Reason: Not on a Friday"), "{text}");
+    let (subject, html) = promotion_email_html(&promotion_payload(PromotionEvent::Approved), None);
+    assert_eq!(
+        subject,
+        "FlutterShop 2.4.0 (142) was approved for Production by lead@example.com"
+    );
+    assert!(html.contains("Not on a Friday"));
+}
+
+#[tokio::test]
+async fn webhook_docs_examples_match_the_payloads_sent() {
+    let examples = docs_examples();
+    let events: Vec<&str> = examples
+        .iter()
+        .map(|example| example["event"].as_str().unwrap())
+        .collect();
+    for family in [
+        "build.",
+        "build.qa_feedback",
+        "release.",
+        "signing.",
+        "approval.",
+        "promotion.",
+        "runner.",
+    ] {
+        assert!(
+            events.iter().any(|event| event.starts_with(family)),
+            "the webhooks page has no {family} example"
+        );
+    }
+
+    let mut differences = Vec::new();
+    for example in &examples {
+        let event = example["event"].as_str().unwrap();
+        let code = code_payload(event).await;
+        assert_eq!(code["event"], example["event"], "{event}: event name");
+        let mut found = Vec::new();
+        key_differences(example, &code, event, &mut found);
+        differences.extend(found);
+    }
+    assert!(differences.is_empty(), "{}", differences.join("\n"));
+}
+
+#[test]
+fn webhook_docs_list_every_release_event() {
+    let page = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../contracts/reference/webhooks.mdx"),
+    )
+    .unwrap();
+    let kinds = [
+        ReleaseEventKind::Created,
+        ReleaseEventKind::Uploaded,
+        ReleaseEventKind::Blocked,
+        ReleaseEventKind::Submitted,
+        ReleaseEventKind::StoreApproved,
+        ReleaseEventKind::Rejected,
+        ReleaseEventKind::Live,
+        ReleaseEventKind::RolloutStepRaised,
+        ReleaseEventKind::RolloutHalted,
+        ReleaseEventKind::RolloutCompleted,
+        ReleaseEventKind::ApprovalNeeded,
+        ReleaseEventKind::Failed,
+        ReleaseEventKind::Superseded,
+        ReleaseEventKind::RolloutPaused,
+        ReleaseEventKind::RolloutResumed,
+        ReleaseEventKind::Approved,
+        ReleaseEventKind::Updated,
+    ];
+    for kind in kinds {
+        if let Some(name) = release_event_type(kind) {
+            assert!(
+                page.contains(&format!("`release.{name}`")),
+                "the webhooks page does not list release.{name}"
+            );
+        }
+    }
+}

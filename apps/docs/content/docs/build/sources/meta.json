@@ -1,9 +1,0 @@
-{
-  "title": "Connect GitHub or GitLab",
-  "pages": [
-    "github",
-    "gitlab",
-    "../run/pull-request-checks",
-    "webhooks/troubleshoot"
-  ]
-}

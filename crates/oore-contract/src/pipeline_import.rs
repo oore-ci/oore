@@ -19,7 +19,7 @@ use crate::pipeline_config::{
 };
 use crate::pipeline_export::{
     FormSettings, OnSpec, default_artifacts, export_form_settings, map_triggers, on_of,
-    platform_inputs,
+    platform_inputs, play_spec, unique_trimmed,
 };
 use crate::pipeline_migrate::Behaviour;
 use crate::{
@@ -111,11 +111,40 @@ pub fn import_form_settings(yaml: &str, context: ImportContext<'_>) -> Result<Fo
 
     let plan = config.plan(None, None)?;
     let mut notes = Vec::new();
+    if !plan.signing.is_empty() {
+        unsupported.push(
+            "signing: the form cannot name signing identities; the pipeline's signing settings decide"
+                .to_string(),
+        );
+    }
+    if !plan.size_budgets.is_empty() {
+        unsupported.push("budgets: the form has no size limits per target".to_string());
+    }
+    if plan.release_notes.is_some() {
+        unsupported.push("release_notes: the form cannot say where release notes live".to_string());
+    }
+    if plan.publish.app_store.is_some() {
+        unsupported.push(
+            "publish.app_store: saved upload settings cannot hold this; keep it in the file"
+                .to_string(),
+        );
+    }
+    if !plan.publish.environments.is_empty() {
+        unsupported.push(
+            "publish.environment: the form cannot upload to an environment of the app".to_string(),
+        );
+    }
     let play_upload = context.google_play.filter(|play| play.enabled);
     let app_store = context.app_store.filter(|store| store.enabled);
 
     // Steps around the builds.
     for step in &plan.steps {
+        if step.device.is_some() {
+            unsupported.push(format!(
+                "steps: '{}' runs on a simulator or emulator (device), which the form cannot hold",
+                step.name
+            ));
+        }
         if step.test_report.is_some() {
             unsupported.push(format!(
                 "steps: '{}' reports test results (reports.tests), which the form cannot hold",
@@ -248,7 +277,7 @@ pub fn import_form_settings(yaml: &str, context: ImportContext<'_>) -> Result<Fo
     }
 
     // Publish: the form does not hold store settings, so the file must
-    // say what the pipeline's Publish settings already do.
+    // say what the pipeline's saved upload settings already do.
     let mut play = None;
     if let Some(planned) = &plan.publish.play {
         if let Some(error) = &planned.error {
@@ -257,10 +286,13 @@ pub fn import_form_settings(yaml: &str, context: ImportContext<'_>) -> Result<Fo
         let spec = planned.spec.clone();
         match (play_upload, expected_play(play_upload, &plan.platforms)) {
             (None, _) => unsupported.push(
-                "publish.play: turn on Google Play upload in the pipeline's Publish settings; the form cannot".to_string(),
+                "publish.play: the pipeline has no saved Google Play upload, and none can be added; keep publish.play in the file".to_string(),
+            ),
+            (Some(settings), _) if !same_play_upload(&spec, settings) => unsupported.push(
+                "publish.play: the file's service_account, preflight, listing_dir, in_app_update_priority or upload_mapping differs from the pipeline's saved Google Play upload; keep publish.play in the file".to_string(),
             ),
             (Some(_), Some(expected)) if !same_play(&spec, &expected) => unsupported.push(format!(
-                "publish.play: the pipeline's Google Play settings upload to {}; change the track, rollout or draft in the Publish settings",
+                "publish.play: the pipeline's saved Google Play upload goes to {}; keep publish.play in the file",
                 describe_play(&expected)
             )),
             _ => {}
@@ -275,14 +307,14 @@ pub fn import_form_settings(yaml: &str, context: ImportContext<'_>) -> Result<Fo
         let spec = planned.spec.clone();
         match app_store {
             None => unsupported.push(
-                "publish.testflight: turn on App Store Connect upload in the pipeline's Publish settings; the form cannot".to_string(),
+                "publish.testflight: the pipeline has no saved App Store Connect upload, and none can be added; keep publish.testflight in the file".to_string(),
             ),
             Some(store) => {
                 let matches = store.destination == AppStoreDestination::Testflight
                     && matches!(store.testflight_groups.as_slice(), [group] if group.trim() == spec.group);
                 if !matches {
                     unsupported.push(
-                        "publish.testflight: the pipeline's App Store Connect settings upload elsewhere; change the TestFlight group in the Publish settings".to_string(),
+                        "publish.testflight: the pipeline's saved App Store Connect upload goes elsewhere; keep publish.testflight in the file".to_string(),
                     );
                 }
             }
@@ -290,7 +322,6 @@ pub fn import_form_settings(yaml: &str, context: ImportContext<'_>) -> Result<Fo
         testflight = Some(spec);
     }
 
-    // Triggers.
     let file_on = match config.triggers(None) {
         Some(spec) => {
             if matches!(spec.pull_request, Some(BranchTrigger::Branches(_))) {
@@ -474,20 +505,9 @@ fn keep_base<T>(file: T, base: Option<T>, same: impl Fn(&T, &T) -> bool) -> T {
 /// The form's artifact list: the base's when it collects the same patterns
 /// (an empty list collects the defaults), else the file's.
 fn import_artifacts(plan: &PipelinePlan, base: Option<&PipelineExecutionConfig>) -> Vec<String> {
-    let mut patterns: Vec<String> = Vec::new();
-    for pattern in &plan.artifact_patterns {
-        let pattern = pattern.trim().to_string();
-        if !patterns.contains(&pattern) {
-            patterns.push(pattern);
-        }
-    }
+    let patterns = unique_trimmed(&plan.artifact_patterns);
     if let Some(base) = base {
-        let mut listed: Vec<String> = Vec::new();
-        for pattern in trimmed(&base.artifact_patterns) {
-            if !listed.contains(&pattern) {
-                listed.push(pattern);
-            }
-        }
+        let listed = unique_trimmed(&trimmed(&base.artifact_patterns));
         if listed == patterns
             || (listed.is_empty() && patterns == default_artifacts(&plan.platforms))
         {
@@ -560,7 +580,7 @@ fn target_inputs(
     (Some(build.to_string()), Vec::new())
 }
 
-/// The `publish.play` the Publish settings export to, as in the export.
+/// The `publish.play` the saved upload settings export to, as in the export.
 fn expected_play(
     play: Option<&GooglePlayPublishConfig>,
     platforms: &[BuildPlatform],
@@ -568,20 +588,10 @@ fn expected_play(
     let play = play?;
     platforms
         .contains(&BuildPlatform::Android)
-        .then(|| PlayPublishSpec {
-            track: play.track.trim().to_string(),
-            rollout: Some(
-                play.rollout_percent
-                    .filter(|percent| *percent < 100.0)
-                    .map_or(1.0, |percent| (percent * 10_000.0).round() / 1_000_000.0),
-            ),
-            service_account: None,
-            draft: Some(play.draft),
-            preflight: None,
-        })
+        .then(|| play_spec(play))
 }
 
-/// A field the file leaves out is left to the Publish settings, so it
+/// A field the file leaves out is left to the saved upload settings, so it
 /// matches them.
 fn same_play(file: &PlayPublishSpec, settings: &PlayPublishSpec) -> bool {
     file.track == settings.track
@@ -589,6 +599,26 @@ fn same_play(file: &PlayPublishSpec, settings: &PlayPublishSpec) -> bool {
             .rollout
             .is_none_or(|rollout| Some(rollout) == settings.rollout)
         && file.draft.is_none_or(|draft| Some(draft) == settings.draft)
+}
+
+/// The parts of `publish.play` the export leaves out.
+fn same_play_upload(file: &PlayPublishSpec, settings: &GooglePlayPublishConfig) -> bool {
+    file.service_account
+        .as_deref()
+        .is_none_or(|name| name == settings.service_account_secret.trim())
+        && file
+            .preflight
+            .is_none_or(|preflight| preflight == settings.preflight)
+        && file
+            .listing_dir
+            .as_ref()
+            .is_none_or(|dir| Some(dir) == settings.listing_dir.as_ref())
+        && file
+            .in_app_update_priority
+            .is_none_or(|priority| Some(priority) == settings.in_app_update_priority)
+        && file
+            .upload_mapping
+            .is_none_or(|upload| upload == settings.upload_mapping)
 }
 
 fn describe_play(spec: &PlayPublishSpec) -> String {
@@ -750,8 +780,8 @@ fn differences(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{AppStoreReleaseType, PublishPreflight};
-    use crate::{GooglePlayReleaseNotesSource, ScheduleTrigger};
+    use crate::ScheduleTrigger;
+    use crate::publish_test_helpers::play;
 
     fn execution(json: serde_json::Value) -> PipelineExecutionConfig {
         serde_json::from_value(json).unwrap()
@@ -761,43 +791,8 @@ mod tests {
         serde_json::from_value(json).unwrap()
     }
 
-    fn play(track: &str, rollout_percent: Option<f64>, draft: bool) -> GooglePlayPublishConfig {
-        GooglePlayPublishConfig {
-            enabled: true,
-            service_account_secret: "PLAY_SERVICE_ACCOUNT_JSON".to_string(),
-            package_name: Some("com.example.app".to_string()),
-            track: track.to_string(),
-            rollout_percent,
-            draft,
-            release_notes: GooglePlayReleaseNotesSource::default(),
-            release_notes_locale: "en-US".to_string(),
-            release_notes_dir: None,
-            listing_dir: None,
-            upload_mapping: true,
-            in_app_update_priority: None,
-            rollout_policy: None,
-            preflight: PublishPreflight::default(),
-        }
-    }
-
     fn app_store(groups: &[&str]) -> AppStorePublishConfig {
-        AppStorePublishConfig {
-            enabled: true,
-            destination: AppStoreDestination::Testflight,
-            testflight_groups: groups.iter().map(|g| g.to_string()).collect(),
-            release_notes: Vec::new(),
-            uses_non_exempt_encryption: false,
-            submit_for_review: false,
-            phased_release: false,
-            release_type: AppStoreReleaseType::default(),
-            earliest_release_date: None,
-            release_notes_dir: None,
-            listing_dir: None,
-            listing: Vec::new(),
-            cancel_previous_submission: false,
-            preflight: PublishPreflight::default(),
-            upload_with_signing_key: false,
-        }
+        crate::publish_test_helpers::app_store(AppStoreDestination::Testflight, groups)
     }
 
     fn import(yaml: &str) -> FormImport {
@@ -890,6 +885,14 @@ mod tests {
                 "runs several lines",
             ),
             (
+                format!("{TARGET}signing:\n  android: upload-key\n"),
+                "signing: the form",
+            ),
+            (
+                format!("{TARGET}release_notes:\n  changelog: CHANGELOG.md\n"),
+                "release_notes: the form",
+            ),
+            (
                 "version: 2\ntargets:\n  android:\n    build: flutter build apk --release\n".to_string(),
                 "always runs `flutter pub get`",
             ),
@@ -919,11 +922,11 @@ mod tests {
             ),
             (
                 "version: 2\ntargets:\n  android:\n    build: flutter build appbundle --release\n    publish:\n      play: { track: internal }\nsteps:\n  - name: Get packages\n    run: flutter pub get\n  - build\n".to_string(),
-                "turn on Google Play upload",
+                "no saved Google Play upload",
             ),
             (
                 "version: 2\ntargets:\n  ios:\n    build: flutter build ipa\n    publish:\n      testflight: { group: QA }\nsteps:\n  - name: Get packages\n    run: flutter pub get\n  - build\n".to_string(),
-                "turn on App Store Connect upload",
+                "no saved App Store Connect upload",
             ),
             (
                 "version: 1\nplatforms: [android]\n".to_string(),
@@ -1050,7 +1053,7 @@ mod tests {
         // The default build with the bundle Play needs reads back as no override.
         assert_eq!(import.execution.unwrap().platform_commands.android, None);
 
-        // A different track is the Publish settings' to change.
+        // A different track is the saved upload settings' to change.
         let changed = yaml.replace("track: production", "track: beta");
         let import = import_form_settings(&changed, context).unwrap();
         assert!(import.execution.is_none());

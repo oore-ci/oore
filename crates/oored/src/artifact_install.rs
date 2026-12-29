@@ -6,25 +6,24 @@ use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use oore_contract::{ApiError, ArtifactInstallLinkResponse, ArtifactInstallPlatform};
+use oore_contract::{ArtifactInstallLinkResponse, ArtifactInstallPlatform};
 use serde_json::Value;
 use sqlx::{Row, SqlitePool};
-use tracing::{error, info};
+use tracing::info;
 use url::Url;
 
 use crate::AppState;
-use crate::artifact_tokens::{create_download_token_for, validate_download_token};
+use crate::artifact_tokens::{
+    ValidatedDownloadToken, create_download_token, validate_download_token,
+};
 use crate::extractors::AuthUser;
 use crate::instance_settings::{
     load_effective_external_access_network_settings, load_warpgate_install_ticket,
 };
-use crate::project_rbac::{
-    ProjectPermission, require_project_permission, resolve_effective_project_role,
+use crate::util::{
+    ApiFailure, ApiResult, api_err, log_internal_err, map_store_error, not_found, now_unix,
+    unauthorized,
 };
-use crate::store::write_audit_log;
-use crate::util::{api_err, now_unix};
-
-type ApiResult<T> = Result<Json<T>, (StatusCode, Json<ApiError>)>;
 
 const INSTALL_TOKEN_TTL_SECS: i64 = 60 * 60;
 
@@ -47,7 +46,7 @@ struct IosManifestMetadata {
 async fn load_install_artifact(
     pool: &SqlitePool,
     artifact_id: &str,
-) -> Result<InstallArtifact, (StatusCode, Json<ApiError>)> {
+) -> Result<InstallArtifact, ApiFailure> {
     let row = sqlx::query(
         "SELECT a.id, a.artifact_type, a.metadata, a.expires_at, b.project_id \
          FROM artifacts a \
@@ -57,15 +56,8 @@ async fn load_install_artifact(
     .bind(artifact_id)
     .fetch_optional(pool)
     .await
-    .map_err(|e| {
-        error!(error = %e, "failed to load artifact for installation");
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store_error",
-            "Failed to load artifact",
-        )
-    })?
-    .ok_or_else(|| api_err(StatusCode::NOT_FOUND, "not_found", "Artifact not found"))?;
+    .map_err(map_store_error("Failed to load artifact"))?
+    .ok_or_else(|| not_found("not_found", "Artifact not found"))?;
 
     let metadata_raw: String = row.get("metadata");
     Ok(InstallArtifact {
@@ -75,22 +67,6 @@ async fn load_install_artifact(
         expires_at: row.get("expires_at"),
         project_id: row.get("project_id"),
     })
-}
-
-async fn require_artifact_read(
-    pool: &SqlitePool,
-    auth: &AuthUser,
-    project_id: &str,
-) -> Result<(), (StatusCode, Json<ApiError>)> {
-    let effective = resolve_effective_project_role(
-        pool,
-        &auth.0.user_id,
-        &auth.0.role,
-        project_id,
-        &auth.0.auth_source,
-    )
-    .await?;
-    require_project_permission(&effective, ProjectPermission::ReadArtifacts)
 }
 
 fn required_metadata_string(object: &Value, key: &str) -> Option<String> {
@@ -147,15 +123,6 @@ fn parse_ios_manifest_metadata(metadata: &Value) -> Result<IosManifestMetadata, 
     })
 }
 
-fn escape_xml(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
-}
-
 fn ios_manifest(metadata: &IosManifestMetadata, download_url: &str) -> String {
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -192,19 +159,19 @@ fn ios_manifest(metadata: &IosManifestMetadata, download_url: &str) -> String {
 </dict>
 </plist>
 "#,
-        escape_xml(download_url),
-        escape_xml(&metadata.bundle_identifier),
-        escape_xml(&metadata.build_number),
-        escape_xml(&metadata.version),
-        escape_xml(&metadata.build_number),
-        escape_xml(&metadata.display_name),
+        crate::util::html_escape(download_url),
+        crate::util::html_escape(&metadata.bundle_identifier),
+        crate::util::html_escape(&metadata.build_number),
+        crate::util::html_escape(&metadata.version),
+        crate::util::html_escape(&metadata.build_number),
+        crate::util::html_escape(&metadata.display_name),
     )
 }
 
 fn public_base_url(
     public_url: Option<&str>,
     require_https: bool,
-) -> Result<Option<Url>, (StatusCode, Json<ApiError>)> {
+) -> Result<Option<Url>, ApiFailure> {
     if public_url.is_none() && !require_https {
         return Ok(None);
     }
@@ -235,17 +202,10 @@ fn public_base_url(
 async fn artifact_delivery_base_url(
     pool: &SqlitePool,
     require_https: bool,
-) -> Result<Option<Url>, (StatusCode, Json<ApiError>)> {
+) -> Result<Option<Url>, ApiFailure> {
     let settings = load_effective_external_access_network_settings(pool)
         .await
-        .map_err(|e| {
-            error!(error = %e, "failed to load artifact delivery URL");
-            api_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "store_error",
-                "Failed to load artifact delivery settings",
-            )
-        })?;
+        .map_err(map_store_error("Failed to load artifact delivery settings"))?;
     public_base_url(
         settings
             .artifact_delivery_url
@@ -292,7 +252,7 @@ fn local_apk_links_work_without_weakening_ios_delivery_requirements() {
 fn install_platform(
     artifact_type: &str,
     metadata: &Value,
-) -> Result<ArtifactInstallPlatform, (StatusCode, Json<ApiError>)> {
+) -> Result<ArtifactInstallPlatform, ApiFailure> {
     match artifact_type {
         "apk" => Ok(ArtifactInstallPlatform::Android),
         "ipa" => {
@@ -335,19 +295,10 @@ async fn mint_install_link(
     artifact: &InstallArtifact,
     user_id: &str,
     purpose: &str,
-) -> Result<(ArtifactInstallLinkResponse, String, String), (StatusCode, Json<ApiError>)> {
+) -> Result<(ArtifactInstallLinkResponse, String, String), ApiFailure> {
     let pool = state.db.clone();
     let now = now_unix();
-    if artifact
-        .expires_at
-        .is_some_and(|expires_at| expires_at <= now)
-    {
-        return Err(api_err(
-            StatusCode::GONE,
-            "artifact_expired",
-            "This artifact has expired",
-        ));
-    }
+    crate::artifacts::refuse_expired(artifact.expires_at)?;
 
     let platform = install_platform(&artifact.artifact_type, &artifact.metadata)?;
 
@@ -356,14 +307,10 @@ async fn mint_install_link(
     let warpgate_ticket = if matches!(platform, ArtifactInstallPlatform::Ios) {
         load_warpgate_install_ticket(&pool, &state.encryption_key)
             .await
-            .map_err(|e| {
-                error!(error = %e, "failed to load Warpgate install ticket");
-                api_err(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "warpgate_ticket_error",
-                    "Failed to load Warpgate install configuration",
-                )
-            })?
+            .map_err(log_internal_err(
+                "warpgate_ticket_error",
+                "Failed to load Warpgate install configuration",
+            ))?
     } else {
         None
     };
@@ -372,16 +319,12 @@ async fn mint_install_link(
         .map(|expires_at| (expires_at - now).min(INSTALL_TOKEN_TTL_SECS))
         .unwrap_or(INSTALL_TOKEN_TTL_SECS);
     let (token_id, token, prefix, expires_at) =
-        create_download_token_for(&pool, &artifact.id, user_id, ttl_secs, false, purpose)
+        create_download_token(&pool, &artifact.id, user_id, ttl_secs, false, purpose)
             .await
-            .map_err(|e| {
-                error!(error = %e, "failed to create artifact install token");
-                api_err(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "db_error",
-                    "Failed to create install link",
-                )
-            })?;
+            .map_err(log_internal_err(
+                "db_error",
+                "Failed to create install link",
+            ))?;
 
     let download_url = public_endpoint(
         &base,
@@ -426,9 +369,26 @@ pub(crate) async fn install_link_for_artifact(
     artifact_id: &str,
     created_by: &str,
     purpose: &str,
-) -> Result<ArtifactInstallLinkResponse, (StatusCode, Json<ApiError>)> {
+) -> Result<ArtifactInstallLinkResponse, ApiFailure> {
     let artifact = load_install_artifact(&state.db, artifact_id).await?;
     mint_install_link(state, &artifact, created_by, purpose)
+        .await
+        .map(|(link, _, _)| link)
+}
+
+/// The device install link behind a share link. It is valid no longer than the
+/// share link itself.
+pub(crate) async fn install_link_for_share(
+    state: &AppState,
+    share: &ValidatedDownloadToken,
+) -> Result<ArtifactInstallLinkResponse, ApiFailure> {
+    let mut artifact = load_install_artifact(&state.db, &share.artifact_id).await?;
+    artifact.expires_at = Some(
+        artifact
+            .expires_at
+            .map_or(share.expires_at, |at| at.min(share.expires_at)),
+    );
+    mint_install_link(state, &artifact, &share.created_by, &share.purpose)
         .await
         .map(|(link, _, _)| link)
 }
@@ -440,7 +400,7 @@ pub async fn create_install_link(
 ) -> ApiResult<ArtifactInstallLinkResponse> {
     let pool = state.db.clone();
     let artifact = load_install_artifact(&pool, &artifact_id).await?;
-    require_artifact_read(&pool, &auth, &artifact.project_id).await?;
+    crate::artifacts::require_project_artifact_read(&pool, &auth, &artifact.project_id).await?;
 
     let (link, token_id, prefix) =
         mint_install_link(&state, &artifact, &auth.0.user_id, "install_page").await?;
@@ -456,7 +416,7 @@ pub async fn create_install_link(
         "expires_at": expires_at,
     })
     .to_string();
-    let _ = write_audit_log(
+    crate::store::audit_event(
         &pool,
         Some(&auth.0.user_id),
         "artifact_install_link_generated",
@@ -479,37 +439,23 @@ pub async fn create_install_link(
 pub async fn ios_install_manifest(
     State(state): State<Arc<AppState>>,
     Path(token): Path<String>,
-) -> Result<Response, (StatusCode, Json<ApiError>)> {
+) -> Result<Response, ApiFailure> {
     let pool = state.db.clone();
     let validated = validate_download_token(&pool, &token)
         .await
-        .map_err(|e| {
-            error!(error = %e, "failed to validate iOS install token");
-            api_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "db_error",
-                "Failed to validate install token",
-            )
-        })?
+        .map_err(log_internal_err(
+            "db_error",
+            "Failed to validate install token",
+        ))?
         .ok_or_else(|| {
-            api_err(
-                StatusCode::UNAUTHORIZED,
+            unauthorized(
                 "invalid_token",
                 "Install token is invalid, expired, or already used",
             )
         })?;
 
     let artifact = load_install_artifact(&pool, &validated.artifact_id).await?;
-    if artifact
-        .expires_at
-        .is_some_and(|expires_at| expires_at <= now_unix())
-    {
-        return Err(api_err(
-            StatusCode::GONE,
-            "artifact_expired",
-            "This artifact has expired",
-        ));
-    }
+    crate::artifacts::refuse_expired(artifact.expires_at)?;
     if artifact.artifact_type != "ipa" {
         return Err(api_err(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -527,14 +473,10 @@ pub async fn ios_install_manifest(
     let base = artifact_delivery_base_url(&pool, true).await?;
     let warpgate_ticket = load_warpgate_install_ticket(&pool, &state.encryption_key)
         .await
-        .map_err(|e| {
-            error!(error = %e, "failed to load Warpgate install ticket");
-            api_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "warpgate_ticket_error",
-                "Failed to load Warpgate install configuration",
-            )
-        })?;
+        .map_err(log_internal_err(
+            "warpgate_ticket_error",
+            "Failed to load Warpgate install configuration",
+        ))?;
     let download_url = public_endpoint(
         &base,
         &format!("install/artifact/{token}"),

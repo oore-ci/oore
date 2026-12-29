@@ -5,44 +5,24 @@ use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
 use oore_contract::{
-    AnalyzerCounts, AnalyzerDiagnostic, ApiError, BuildAnalysis, BuildAnalysisBaseline,
+    AnalyzerCounts, AnalyzerDiagnostic, BuildAnalysis, BuildAnalysisBaseline,
     BuildAnalysisResponse, OkResponse, RunnerAnalyzerReport,
 };
 use sqlx::{Row, SqlitePool};
-use tracing::error;
 
 use crate::AppState;
 use crate::artifact_sizes::{BaselineData, find_baseline};
 use crate::extractors::AuthUser;
 use crate::logs::require_build_log_read;
 use crate::runners::RunnerAuth;
-use crate::util::{api_err, now_unix};
-
-type ApiResult<T> = Result<Json<T>, (StatusCode, Json<ApiError>)>;
+use crate::util::{ApiResult, conflict, not_found, now_unix, store_error, truncate_bytes};
 
 /// Diagnostics kept per build; the counts include every diagnostic.
 const MAX_DIAGNOSTICS: usize = 50;
 const MAX_MESSAGE_BYTES: usize = 1024;
 const MAX_FILE_BYTES: usize = 512;
 const MAX_CODE_BYTES: usize = 128;
-
-fn store_error(message: &'static str, error: sqlx::Error) -> (StatusCode, Json<ApiError>) {
-    error!(error = %error, "{message}");
-    api_err(StatusCode::INTERNAL_SERVER_ERROR, "store_error", message)
-}
-
-fn truncate(value: &str, max_bytes: usize) -> String {
-    if value.len() <= max_bytes {
-        return value.to_string();
-    }
-    let mut end = max_bytes;
-    while !value.is_char_boundary(end) {
-        end -= 1;
-    }
-    value[..end].to_string()
-}
 
 /// `POST /v1/runners/{runner_id}/jobs/{job_id}/analysis`
 pub async fn report_job_analysis(
@@ -51,30 +31,10 @@ pub async fn report_job_analysis(
     runner_auth: RunnerAuth,
     Json(report): Json<RunnerAnalyzerReport>,
 ) -> ApiResult<OkResponse> {
-    if runner_auth.runner_id != runner_id {
-        return Err(api_err(
-            StatusCode::FORBIDDEN,
-            "runner_mismatch",
-            "Runner token does not match the requested runner ID",
-        ));
-    }
-    let row = sqlx::query("SELECT runner_id, status FROM builds WHERE id = ?1")
-        .bind(&job_id)
-        .fetch_optional(&state.db)
-        .await
-        .map_err(|e| store_error("Failed to fetch build", e))?
-        .ok_or_else(|| api_err(StatusCode::NOT_FOUND, "not_found", "Build not found"))?;
-    let build_runner_id: Option<String> = row.get("runner_id");
-    if build_runner_id.as_deref() != Some(runner_id.as_str()) {
-        return Err(api_err(
-            StatusCode::FORBIDDEN,
-            "runner_mismatch",
-            "This build is not assigned to your runner",
-        ));
-    }
-    if row.get::<String, _>("status") != "running" {
-        return Err(api_err(
-            StatusCode::CONFLICT,
+    runner_auth.require(&runner_id)?;
+    let build = crate::runners::require_assigned_build(&state.db, &runner_id, &job_id).await?;
+    if build.status != "running" {
+        return Err(conflict(
             "job_not_active",
             "An analysis can only be reported while the build is running",
         ));
@@ -97,9 +57,9 @@ pub(crate) async fn record_analysis(
         .take(MAX_DIAGNOSTICS)
         .map(|diagnostic| AnalyzerDiagnostic {
             severity: diagnostic.severity,
-            code: truncate(&diagnostic.code, MAX_CODE_BYTES),
-            message: truncate(&diagnostic.message, MAX_MESSAGE_BYTES),
-            file: truncate(&diagnostic.file, MAX_FILE_BYTES),
+            code: truncate_bytes(&diagnostic.code, MAX_CODE_BYTES).to_string(),
+            message: truncate_bytes(&diagnostic.message, MAX_MESSAGE_BYTES).to_string(),
+            file: truncate_bytes(&diagnostic.file, MAX_FILE_BYTES).to_string(),
             line: diagnostic.line.max(0),
             column: diagnostic.column.max(0),
         })
@@ -133,7 +93,7 @@ pub async fn get_build_analysis(
         .await
         .map_err(|e| store_error("Failed to load the analysis", e))?
         .map(Json)
-        .ok_or_else(|| api_err(StatusCode::NOT_FOUND, "not_found", "Build not found"))
+        .ok_or_else(|| not_found("not_found", "Build not found"))
 }
 
 async fn load_analysis(
@@ -196,23 +156,15 @@ mod tests {
     use oore_contract::AnalyzerSeverity;
 
     async fn pool() -> SqlitePool {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
-        for statement in [
+        crate::store::test_db::pool_with_sql(&[
             "INSERT INTO users (id, email, oidc_subject, created_at, updated_at) \
              VALUES ('u1', 'dev@example.com', 'sub', 0, 0)",
             "INSERT INTO projects (id, name, default_branch, created_by, created_at, updated_at) \
              VALUES ('p1', 'App', 'main', 'u1', 0, 0)",
             "INSERT INTO pipelines (id, project_id, name, created_at, updated_at) \
              VALUES ('pl1', 'p1', 'Android', 0, 0)",
-        ] {
-            sqlx::query(statement).execute(&pool).await.unwrap();
-        }
-        pool
+        ])
+        .await
     }
 
     async fn insert_build(pool: &SqlitePool, id: &str, number: i64, branch: &str, status: &str) {

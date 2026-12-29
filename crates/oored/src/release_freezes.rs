@@ -7,29 +7,20 @@ use std::sync::Arc;
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use oore_contract::{ApiError, ListReleaseFreezesResponse, ReleaseFreeze, SetReleaseFreezeRequest};
+use oore_contract::{ListReleaseFreezesResponse, ReleaseFreeze, SetReleaseFreezeRequest};
 use sqlx::{Row, SqlitePool};
-use tracing::error;
 use uuid::Uuid;
 
 use crate::AppState;
 use crate::extractors::AuthUser;
 use crate::project_rbac::{ProjectPermission, require_project_permission};
 use crate::releases::project_role;
-use crate::store::write_audit_log;
-use crate::util::{api_err, now_unix};
-
-type ApiFailure = (StatusCode, Json<ApiError>);
-type ApiResult<T> = Result<Json<T>, ApiFailure>;
+use crate::util::{
+    ApiFailure, ApiResult, bad_request, conflict, forbidden, map_store_error as store_err,
+    not_found, now_unix,
+};
 
 const MAX_REASON_CHARS: usize = 500;
-
-fn store_err(message: &'static str) -> impl FnOnce(sqlx::Error) -> ApiFailure {
-    move |e| {
-        error!(error = %e, "{message}");
-        api_err(StatusCode::INTERNAL_SERVER_ERROR, "store_error", message)
-    }
-}
 
 const SELECT: &str = "SELECT f.id, f.project_id, p.name AS project_name, f.reason, \
      u.email AS created_by_email, f.created_at \
@@ -70,8 +61,7 @@ pub fn frozen_error(freeze: &ReleaseFreeze) -> ApiFailure {
         Some(name) => format!("{name} is frozen"),
         None => "Releases are frozen".to_string(),
     };
-    api_err(
-        StatusCode::CONFLICT,
+    conflict(
         "release_frozen",
         format!("{scope}: {}. Lift the freeze to continue", freeze.reason),
     )
@@ -116,7 +106,15 @@ pub async fn list_release_freezes(
     }
     .map_err(store_err("Failed to load release freezes"))?;
     Ok(Json(ListReleaseFreezesResponse {
-        freezes: rows.iter().map(freeze_from_row).collect(),
+        freezes: rows
+            .iter()
+            .map(freeze_from_row)
+            .filter(|f| {
+                f.project_id
+                    .as_deref()
+                    .is_none_or(crate::session::current_allows_project)
+            })
+            .collect(),
     }))
 }
 
@@ -129,8 +127,7 @@ pub async fn set_release_freeze(
 ) -> ApiResult<ReleaseFreeze> {
     let reason = request.reason.trim();
     if reason.is_empty() || reason.chars().count() > MAX_REASON_CHARS {
-        return Err(api_err(
-            StatusCode::BAD_REQUEST,
+        return Err(bad_request(
             "invalid_input",
             "reason must be 1 to 500 characters",
         ));
@@ -139,10 +136,10 @@ pub async fn set_release_freeze(
         Some(project_id) => {
             let role = project_role(&state, &auth, project_id).await?;
             require_project_permission(&role, ProjectPermission::ManageReleases)?;
+            crate::project_rbac::require_project_exists(&state.db, project_id).await?;
         }
         None if !is_instance_admin(&auth) => {
-            return Err(api_err(
-                StatusCode::FORBIDDEN,
+            return Err(forbidden(
                 "forbidden",
                 "Only an instance owner or admin can freeze every app",
             ));
@@ -175,7 +172,7 @@ pub async fn set_release_freeze(
         .await
         .map_err(store_err("Failed to load the release freeze"))?;
     let freeze = freeze_from_row(&row);
-    let _ = write_audit_log(
+    crate::store::audit_event(
         &state.db,
         Some(&auth.0.user_id),
         "release_freeze_set",
@@ -204,22 +201,17 @@ pub async fn delete_release_freeze(
             .await
             .map_err(store_err("Failed to load the release freeze"))?;
     let Some(project_id) = project_id else {
-        return Err(api_err(
-            StatusCode::NOT_FOUND,
-            "not_found",
-            "Freeze not found",
-        ));
+        return Err(not_found("not_found", "Freeze not found"));
     };
     match &project_id {
         Some(project_id) => {
             let role = project_role(&state, &auth, project_id).await?;
             require_project_permission(&role, ProjectPermission::Read)
-                .map_err(|_| api_err(StatusCode::NOT_FOUND, "not_found", "Freeze not found"))?;
+                .map_err(|_| not_found("not_found", "Freeze not found"))?;
             require_project_permission(&role, ProjectPermission::ManageReleases)?;
         }
         None if !is_instance_admin(&auth) => {
-            return Err(api_err(
-                StatusCode::FORBIDDEN,
+            return Err(forbidden(
                 "forbidden",
                 "Only an instance owner or admin can lift a freeze of every app",
             ));
@@ -231,7 +223,7 @@ pub async fn delete_release_freeze(
         .execute(&state.db)
         .await
         .map_err(store_err("Failed to lift the release freeze"))?;
-    let _ = write_audit_log(
+    crate::store::audit_event(
         &state.db,
         Some(&auth.0.user_id),
         "release_freeze_lifted",
@@ -252,21 +244,13 @@ mod tests {
     use super::*;
 
     async fn pool() -> SqlitePool {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
-        for statement in [
+        crate::store::test_db::pool_with_sql(&[
             "INSERT INTO users (id, email, oidc_subject, role, created_at, updated_at) \
              VALUES ('u1', 'a@example.com', 's1', 'owner', 0, 0)",
             "INSERT INTO projects (id, name, created_by, created_at, updated_at) \
              VALUES ('p1', 'Shop', 'u1', 0, 0), ('p2', 'Pay', 'u1', 0, 0)",
-        ] {
-            sqlx::query(statement).execute(&pool).await.unwrap();
-        }
-        pool
+        ])
+        .await
     }
 
     async fn freeze(pool: &SqlitePool, project_id: Option<&str>, reason: &str) {

@@ -2,19 +2,15 @@ use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
-use oore_contract::{ApiError, ListOperatorIncidentsResponse, OperatorIncident};
+use oore_contract::{ListOperatorIncidentsResponse, OperatorIncident};
 use serde::Deserialize;
 use sqlx::{Row, SqlitePool};
-use tracing::error;
 use uuid::Uuid;
 
 use crate::AppState;
 use crate::extractors::AuthUser;
 use crate::rbac::check_permission;
-use crate::util::{api_err, now_unix};
-
-type ApiResult<T> = Result<Json<T>, (StatusCode, Json<ApiError>)>;
+use crate::util::{ApiResult, bad_request, map_store_error, not_found, now_unix};
 
 pub(crate) struct IncidentInput<'a> {
     pub deduplication_key: &'a str,
@@ -34,22 +30,15 @@ pub(crate) async fn open_incident(
     input: IncidentInput<'_>,
 ) -> anyhow::Result<String> {
     let now = now_unix();
-    let existing =
-        sqlx::query("SELECT id, status FROM operator_incidents WHERE deduplication_key = ?1")
+    let existing: Option<String> =
+        sqlx::query_scalar("SELECT status FROM operator_incidents WHERE deduplication_key = ?1")
             .bind(input.deduplication_key)
             .fetch_optional(pool)
             .await?;
-    let (incident_id, notify) = existing.as_ref().map_or_else(
-        || (Uuid::new_v4().to_string(), true),
-        |row| {
-            (
-                row.get::<String, _>("id"),
-                row.get::<String, _>("status") == "resolved",
-            )
-        },
-    );
+    let notify = existing.is_none_or(|status| status == "resolved");
 
-    sqlx::query(
+    // The stored ID, which is another request's when both report at once.
+    let incident_id: String = sqlx::query_scalar(
         "INSERT INTO operator_incidents (id, deduplication_key, status, severity, reason, \
          resource_kind, resource_id, resource_name, repair_action, repair_url, audience_resource, \
          audience_action, first_occurrence_at, latest_occurrence_at, occurrence_count, created_at, updated_at) \
@@ -58,9 +47,9 @@ pub(crate) async fn open_incident(
          reason = excluded.reason, resource_name = excluded.resource_name, repair_action = excluded.repair_action, \
          repair_url = excluded.repair_url, audience_resource = excluded.audience_resource, \
          audience_action = excluded.audience_action, latest_occurrence_at = excluded.latest_occurrence_at, \
-         occurrence_count = operator_incidents.occurrence_count + 1, resolved_at = NULL, updated_at = excluded.updated_at",
+         occurrence_count = operator_incidents.occurrence_count + 1, resolved_at = NULL, updated_at = excluded.updated_at RETURNING id",
     )
-    .bind(&incident_id)
+    .bind(Uuid::new_v4().to_string())
     .bind(input.deduplication_key)
     .bind(input.severity)
     .bind(input.reason)
@@ -72,12 +61,12 @@ pub(crate) async fn open_incident(
     .bind(input.audience_resource)
     .bind(input.audience_action)
     .bind(now)
-    .execute(pool)
+    .fetch_one(pool)
     .await?;
 
-    if existing.is_none() || notify {
+    if notify {
         let users = sqlx::query(
-            "SELECT id FROM users WHERE status = 'active' AND role IN ('owner', 'admin')",
+            "SELECT id FROM users WHERE status = 'active' AND kind = 'person' AND role IN ('owner', 'admin')",
         )
         .fetch_all(pool)
         .await?;
@@ -147,15 +136,14 @@ pub async fn list_incidents(
     check_permission(&state.enforcer, &auth.0.role, "integrations", "write").await?;
     let status = query.status.as_deref().unwrap_or("open");
     if !matches!(status, "open" | "resolved" | "all") {
-        return Err(api_err(
-            StatusCode::BAD_REQUEST,
+        return Err(bad_request(
             "invalid_status",
             "status must be open, resolved, or all",
         ));
     }
     let rows = sqlx::query(
         "SELECT i.*, n.read_at FROM operator_incidents i \
-         JOIN operator_incident_notifications n ON n.incident_id = i.id AND n.user_id = ?1 \
+         LEFT JOIN operator_incident_notifications n ON n.incident_id = i.id AND n.user_id = ?1 \
          WHERE (?2 = 'all' OR i.status = ?2) AND (?3 IS NULL OR i.resource_id = ?3) \
          ORDER BY CASE i.severity WHEN 'critical' THEN 0 WHEN 'warning' THEN 1 ELSE 2 END, \
          i.latest_occurrence_at DESC",
@@ -165,14 +153,7 @@ pub async fn list_incidents(
     .bind(query.resource_id)
     .fetch_all(&state.db)
     .await
-    .map_err(|error| {
-        error!(%error, "failed to list operator incidents");
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store_error",
-            "Failed to load operator incidents",
-        )
-    })?;
+    .map_err(map_store_error("Failed to load operator incidents"))?;
     Ok(Json(ListOperatorIncidentsResponse {
         incidents: rows.iter().map(row_to_incident).collect(),
     }))
@@ -185,22 +166,17 @@ pub async fn mark_incident_read(
 ) -> ApiResult<OperatorIncident> {
     check_permission(&state.enforcer, &auth.0.role, "integrations", "write").await?;
     sqlx::query(
-        "UPDATE operator_incident_notifications SET read_at = COALESCE(read_at, ?1) \
-         WHERE incident_id = ?2 AND user_id = ?3",
+        "INSERT INTO operator_incident_notifications (id, incident_id, user_id, created_at, read_at) \
+         SELECT ?1, id, ?3, ?4, ?4 FROM operator_incidents WHERE id = ?2 \
+         ON CONFLICT(incident_id, user_id) DO UPDATE SET read_at = COALESCE(read_at, excluded.read_at)",
     )
-    .bind(now_unix())
+    .bind(Uuid::new_v4().to_string())
     .bind(&incident_id)
     .bind(&auth.0.user_id)
+    .bind(now_unix())
     .execute(&state.db)
     .await
-    .map_err(|error| {
-        error!(%error, "failed to mark operator incident read");
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store_error",
-            "Failed to update notification",
-        )
-    })?;
+    .map_err(map_store_error("Failed to update notification"))?;
     let row = sqlx::query(
         "SELECT i.*, n.read_at FROM operator_incidents i \
          JOIN operator_incident_notifications n ON n.incident_id = i.id \
@@ -210,14 +186,7 @@ pub async fn mark_incident_read(
     .bind(&auth.0.user_id)
     .fetch_optional(&state.db)
     .await
-    .map_err(|error| {
-        error!(%error, "failed to load operator incident");
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store_error",
-            "Failed to load notification",
-        )
-    })?
-    .ok_or_else(|| api_err(StatusCode::NOT_FOUND, "not_found", "Notification not found"))?;
+    .map_err(map_store_error("Failed to load notification"))?
+    .ok_or_else(|| not_found("not_found", "Notification not found"))?;
     Ok(Json(row_to_incident(&row)))
 }

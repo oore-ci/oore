@@ -1,8 +1,9 @@
 <p align="center">
-  <img src=".github/logo.svg" alt="Oore CI" width="80" height="80" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/wordmark-dark.svg" />
+    <img src=".github/wordmark.svg" alt="Oore" width="188" height="50" />
+  </picture>
 </p>
-
-<h1 align="center">Oore CI</h1>
 
 <p align="center">Self-hosted, Flutter-first mobile CI and internal app distribution platform.</p>
 
@@ -17,14 +18,14 @@
 <p align="center">
   <a href="https://zerodha.tech"><img src="https://zerodha.tech/static/images/github-badge.svg" /></a>
   <br />
-  <a href="https://github.com/oore-ci/oore.build/actions/workflows/validate.yml"><img src="https://github.com/oore-ci/oore.build/actions/workflows/validate.yml/badge.svg?branch=master" alt="CI" /></a>
+  <a href="https://github.com/oore-ci/oore/actions/workflows/validate.yml"><img src="https://github.com/oore-ci/oore/actions/workflows/validate.yml/badge.svg?branch=master" alt="CI" /></a>
 </p>
 
 > **Alpha** — APIs, configuration formats, and CLI flags can change before the stable release.
 
 ## Overview
 
-Oore CI builds Flutter apps on Macs you control and ships them to testers, Google Play, and the App Store. Builds, signing keys, and artifacts stay on your own hardware. It runs Android, iOS, and macOS builds on a macOS host.
+Oore builds Flutter apps on Macs you control and ships them to testers, Google Play, and the App Store. Builds, signing keys, and artifacts stay on your own hardware. It runs Android, iOS, and macOS builds on a macOS host.
 
 Oore has three parts:
 
@@ -34,22 +35,24 @@ Oore has three parts:
 
 ## What you can do
 
-- **Start the day from Home.** See what needs attention, what is running, and what finished, next to live releases and their rollout. Build, project, and store health sit below, with problems sorted first. [Tour the demo](https://demo.oore.build).
+- **Start the day from the Inbox.** It lists what needs you, what is under way, and what is done, with the open item beside the list. Every app shows how it is doing in the sidebar, next to your build machines. [Tour the demo](https://demo.oore.build).
 - **Keep pipelines in the repository.** A `.oore.yaml` file names one or more workflows. Oore finds the files in the repository, shows what will run, and lets you pick the workflow when you start a build. Pushes and pull requests fan out to every workflow they trigger. [Files, pipelines, and workflows](https://docs.oore.build/concepts/files-pipelines-workflows).
 - **Sign once per project.** Store Android keystores and iOS certificates in the project's signing library, and let each workflow sign by name. The runner injects the keystore into Gradle, so apps need no committed keys. [Use the project signing library](https://docs.oore.build/build/sign/project-library).
-- **Follow a build in plain words.** The build page shows each step with a readable name and timing, the full log with search, analyzer warnings, artifacts, store releases, and a timeline. Pull request checks report app size against the base branch and can fail on a size budget. [See builds on pull requests](https://docs.oore.build/build/run/pull-request-checks).
-- **Ship through environments.** Promote a build from internal testing to beta and production, with approvers per environment. Set staged rollouts to an exact percentage, and see store refusals and Apple's review status on the release. [Promote builds between environments](https://docs.oore.build/build/distribute/environments).
+- **See why a build failed.** The build page leads with the step and the tests that failed, then each step on a timeline against its usual time, the log, the files, and what is in the stores now. Pull request checks report app size against the base branch and can fail on a size budget. [See builds on pull requests](https://docs.oore.build/build/run/pull-request-checks).
+- **Ship through environments.** Promote a build from internal testing to beta and production, with approvers per environment. Set staged rollouts to an exact percentage. Releases puts every rollout and review in one list, stopped ones first, with store refusals and crash rates on each release. [Promote builds between environments](https://docs.oore.build/build/distribute/environments).
 - **Hand builds to testers.** QA Viewers sign in on their phone, install the latest build from any iPhone browser or on Android, and send feedback that lands on the build. A share link sends one file without an account. [Share builds with testers](https://docs.oore.build/build/distribute/testers).
 - **Scale out on your own Macs.** Run several builds at once on one Mac, add runners on other Macs, and isolate builds in VMs that start from a warm image per project. [Run builds in VMs](https://docs.oore.build/operate/runners/vm-isolation).
 - **Let the team in.** Turn on External Access with OIDC, invite people, and give many of them project roles at once. [Let the team sign in](https://docs.oore.build/team/access).
 
 ## Screenshots
 
-| Home                                                                                                                                                                                                                                                      | Builds                                                                                                                                                                                                                                                   |
-| --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| <picture><source media="(prefers-color-scheme: dark)" srcset="shared/media/product/demo-dashboard-dark.png" /><img src="shared/media/product/demo-dashboard.png" alt="Oore Home with needs attention, builds in progress, and live releases" /></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="shared/media/product/demo-builds-dark.png" /><img src="shared/media/product/demo-builds.png" alt="Oore builds list with status, branch, and trigger" /></picture>                          |
-| **Build**                                                                                                                                                                                                                                                 | **Environments**                                                                                                                                                                                                                                         |
-| <picture><source media="(prefers-color-scheme: dark)" srcset="shared/media/product/demo-build-detail-dark.png" /><img src="shared/media/product/demo-build-detail.png" alt="Oore build page with readable steps and the build log" /></picture>           | <picture><source media="(prefers-color-scheme: dark)" srcset="shared/media/product/demo-environments-dark.png" /><img src="shared/media/product/demo-environments.png" alt="Oore project environments with staged rollouts and an approval" /></picture> |
+<picture><source media="(prefers-color-scheme: dark)" srcset="shared/media/product/demo-dashboard-dark.png" /><img src="shared/media/product/demo-dashboard.png" alt="Oore Inbox with what needs you on the left and a release that App Store Connect blocked open beside it" /></picture>
+
+| Failed build                                                                                                                                                                                                                                            | Running build                                                                                                                                                                                                                                                                                     |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="shared/media/product/demo-build-detail-dark.png" /><img src="shared/media/product/demo-build-detail.png" alt="A failed build with its failed tests, step timeline and log" /></picture>   | <picture><source media="(prefers-color-scheme: dark)" srcset="shared/media/product/demo-builds-dark.png" /><img src="shared/media/product/demo-builds.png" alt="The builds list with a running build open, showing five minutes left" /></picture>                                                |
+| **App**                                                                                                                                                                                                                                                 | **App releases**                                                                                                                                                                                                                                                                                  |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="shared/media/product/demo-app-dark.png" /><img src="shared/media/product/demo-app.png" alt="An app page with what is stuck, its pipelines, recent builds and store releases" /></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="shared/media/product/demo-environments-dark.png" /><img src="shared/media/product/demo-environments.png" alt="An app's releases with a staged rollout at 20 percent, a halted rollout and a blocked App Store release" /></picture> |
 
 ## Prerequisites
 
@@ -83,6 +86,16 @@ The download script verifies a signed release manifest and installs only the `oo
 
 Interactive installation continues to `oore setup`. SSH sessions use terminal setup. Local Complete installations use browser setup by default.
 
+Or run Oore and an Android builder in Docker, on Linux or anywhere else, and add a Mac later for iOS:
+
+```bash
+curl -fsSLO https://oore.build/compose.yaml
+docker compose up -d
+docker compose exec oore link
+```
+
+The images start with v0.1.54. For an alpha, first put `OORE_VERSION=alpha` in a file named `.env` beside `compose.yaml`. See [Run Oore in Docker](https://docs.oore.build/start/docker).
+
 Then follow the docs for your first app:
 
 - [Install Oore on one Mac](https://docs.oore.build/start)
@@ -115,15 +128,16 @@ oore update --check
 ## Development (from source)
 
 ```bash
-bun install
-
-make clean-dev-state
-make run-daemon
-make setup-token
-make dev-web
+make setup
+make dev
 ```
 
-To explore the UI with seeded data and no daemon, run `bun run dev:demo` in `apps/web` and sign in with any demo account (password `owner`). This is the same demo as [demo.oore.build](https://demo.oore.build).
+Open the local URL printed by Vite. Run `make setup-token` in another terminal
+if you need a setup token. Ctrl-C stops both processes. See the
+[contributor guide](CONTRIBUTING.md#working-across-core-and-web) for custom
+checkouts, preview SDKs and the web update workflow.
+
+To explore the UI with seeded data and no daemon, run `make dev-demo`. It opens signed in as the owner; sign out to pick another demo account. This is the same demo as [demo.oore.build](https://demo.oore.build).
 
 Notes:
 
@@ -137,17 +151,58 @@ Notes:
 ## Project Structure
 
 ```
-apps/web/                React 19 + TanStack Router (product UI)
-apps/docs/               Astro 7 + Fumadocs static documentation
-apps/site/               Landing and install site (oore.build)
+tools/web/               Standalone oore-web server and updater
+contracts/               Core API, CLI, pipeline and daemon reference files
 crates/oored/            Daemon — Axum HTTP server
 crates/oore/             Operator CLI — Clap
 crates/oore-runner/      Build runner agent
 crates/oore-contract/    Shared data types (Serde structs)
+crates/oore-ops/         Operations shared by the CLI and the MCP server
 crates/oore-google-play/ Google Play Developer API client
 crates/oore-cli-ui/      Shared terminal presentation for the CLIs
-shared/media/            Product screenshots used by the README, site, and docs
+shared/media/            Product screenshots used by the README
 ```
+
+## Documentation
+
+[Oore Docs](https://github.com/oore-ci/oore-docs) hosts the Astro and
+Fumadocs source. Run `make setup-docs` and `make dev-docs` to preview it
+with the current core contracts. The release bot proposes validated docs
+updates in one rolling PR. Releases build the commit pinned in `tools/docs.commit`. See the [contributor guide](CONTRIBUTING.md#building-documentation)
+for local checkouts and reference generation.
+
+## Product UI
+
+[Oore Web](https://github.com/oore-ci/oore-web) contains the Solid application.
+`make setup-web` creates a sibling checkout at the pinned commit when missing
+and installs its locked dependencies. It leaves an existing checkout on its
+current revision. Set `WEB_DIR` to use another checkout.
+
+The Sync Oore Web workflow proposes validated commits from web's `main`
+in one rolling pull request. Review and merge the pin in `tools/web.commit`
+to include that revision in the next release. CI checks the locked client
+against the daemon schema and validates the launcher. The release builds the pin from the tagged core revision. Production
+assets feed both Pages and the downloadable bundles. Demo assets are separate.
+Historical tags containing `apps/web` retain their bundled UI. To roll back the
+UI, pin a compatible earlier commit and ship a new core release.
+
+## Standalone web runtime
+
+`make build-web` builds the production UI in `$(WEB_DIR)/dist`. Run
+`make validate-web-launcher` to build the UI and check the native launcher,
+or `make validate-web-dist WEB_DIST=/path/to/dist` to check a prebuilt UI.
+The release workflow uses the same production directory for hosted deployment
+and every web bundle. The installed launcher in `bin/oore-web` still resolves
+`web-dist` beside `bin`. Demo builds are for the demo deployment only.
+
+## Website
+
+The [oore.build source](https://github.com/oore-ci/oore-website) lives separately.
+To ship a website change, update `tools/website.commit` to the full reviewed
+commit SHA after site CI passes. Alpha and beta preview their own pins.
+Production uses the latest published stable tag's pin, including when a
+prerelease refreshes the installers. Older tags build their bundled site.
+Core owns the Pages worker, headers and installer endpoints.
 
 ## Releases
 

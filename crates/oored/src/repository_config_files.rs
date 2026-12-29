@@ -12,23 +12,20 @@ use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use oore_contract::{
-    ApiError, Pipeline, PipelineHealth, PipelineHealthState, RepositoryConfigFile,
+    Pipeline, PipelineExecutionConfig, PipelineHealth, PipelineHealthState, RepositoryConfigFile,
     RepositoryConfigFilePipeline, RepositoryConfigFilesResponse, RepositoryWorkflowPreview,
 };
 use sqlx::Row;
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 
 use crate::AppState;
 use crate::extractors::AuthUser;
-use crate::project_rbac::{
-    ProjectPermission, require_project_permission, resolve_effective_project_role,
-};
+use crate::project_rbac::ProjectPermission;
 use crate::repository_workflows::{
-    config_path_candidates, discover_at, load_project_source, resolve_source_branch,
+    config_path_candidates, discover_at, is_root_config_name, is_yaml_name, load_project_source,
+    resolve_source_branch,
 };
-use crate::util::{api_err, now_unix};
-
-type ApiResult<T> = Result<Json<T>, (StatusCode, Json<ApiError>)>;
+use crate::util::{ApiFailure, ApiResult, SqliteRowExt, map_store_error, now_unix};
 
 /// Refreshes are rare and short; one at a time keeps two of them from both
 /// adding a pipeline for the same new file.
@@ -121,6 +118,10 @@ impl BranchCache {
     }
 }
 
+fn cache_error() -> impl FnOnce(sqlx::Error) -> ApiFailure {
+    map_store_error("Failed to update the repository config cache")
+}
+
 /// The branch the cache tracks: the project's default branch, else the
 /// repository's.
 pub(crate) async fn default_branch(
@@ -166,7 +167,7 @@ pub(crate) async fn load_cache(
         .iter()
         .map(|row| CachedFile {
             path: row.get("path"),
-            valid: row.get::<i64, _>("valid") != 0,
+            valid: row.flag("valid"),
             errors: serde_json::from_str(&row.get::<String, _>("errors")).unwrap_or_default(),
             workflows: serde_json::from_str(&row.get::<String, _>("workflows")).unwrap_or_default(),
             seen_at: row.get("seen_at"),
@@ -177,7 +178,7 @@ pub(crate) async fn load_cache(
         branch: branch.to_string(),
         sha: scan.get("sha"),
         scanned_at: scan.get("scanned_at"),
-        truncated: scan.get::<i64, _>("truncated") != 0,
+        truncated: scan.flag("truncated"),
         error: scan.get("error"),
         files,
     }))
@@ -250,11 +251,10 @@ pub(crate) fn suggested_pipeline_name(path: &str) -> String {
 
 /// Whether a changed file is one discovery reads.
 fn is_candidate_path(path: &str) -> bool {
-    let yaml = path.ends_with(".yaml") || path.ends_with(".yml");
-    yaml && ((path.starts_with(".oore.") && !path.contains('/'))
+    is_root_config_name(path)
         || path
             .strip_prefix(".oore/")
-            .is_some_and(|rest| rest.matches('/').count() <= 1))
+            .is_some_and(|rest| is_yaml_name(rest) && rest.matches('/').count() <= 1)
 }
 
 /// Whether a push may have changed the config files: it touches a candidate
@@ -291,15 +291,6 @@ async fn record_scan_error(pool: &sqlx::SqlitePool, project_id: &str, branch: &s
     }
 }
 
-fn store_error(e: sqlx::Error) -> (StatusCode, Json<ApiError>) {
-    error!(error = %e, "repository config cache store error");
-    api_err(
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "store_error",
-        "Failed to update the repository config cache",
-    )
-}
-
 /// Read the project's default branch and rewrite its cache. `pushed` is a
 /// `(branch, commit)` a webhook reported; a push to another branch is
 /// skipped. Without `force`, a commit the cache already holds is not read
@@ -310,11 +301,11 @@ pub(crate) async fn refresh(
     project_id: &str,
     pushed: Option<(&str, &str)>,
     force: bool,
-) -> Result<RefreshOutcome, (StatusCode, Json<ApiError>)> {
+) -> Result<RefreshOutcome, ApiFailure> {
     let _guard = REFRESH_LOCK.lock().await;
     let Some(branch) = default_branch(pool, project_id)
         .await
-        .map_err(store_error)?
+        .map_err(cache_error())?
     else {
         return Ok(RefreshOutcome::Skipped);
     };
@@ -334,7 +325,7 @@ pub(crate) async fn refresh(
     };
     let previous = load_cache(pool, project_id, &branch)
         .await
-        .map_err(store_error)?;
+        .map_err(cache_error())?;
     if !force
         && previous.as_ref().is_some_and(|cache| {
             cache.sha.as_deref() == Some(sha.as_str()) && cache.error.is_none()
@@ -368,17 +359,20 @@ pub(crate) async fn refresh(
         now,
     )
     .await
-    .map_err(store_error)?;
+    .map_err(cache_error())?;
     let cache = load_cache(pool, project_id, &branch)
         .await
-        .map_err(store_error)?
+        .map_err(cache_error())?
         .expect("cache just written");
     resolve_legacy_config_paths(pool, project_id, &cache)
         .await
-        .map_err(store_error)?;
-    let added_pipelines = auto_add_pipelines(pool, project_id, &cache, &previous_seen)
+        .map_err(cache_error())?;
+    let added_pipelines = auto_add_pipelines(pool, project_id, &cache, &found, &previous_seen)
         .await
-        .map_err(store_error)?;
+        .map_err(cache_error())?;
+    sync_file_runner_labels(pool, project_id, &cache, &found)
+        .await
+        .map_err(cache_error())?;
     info!(
         project_id,
         branch = %branch,
@@ -410,8 +404,8 @@ async fn write_cache(
     for file in found {
         sqlx::query(
             "INSERT INTO repository_config_files \
-             (project_id, branch, path, sha, valid, workflows, errors, seen_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+             (project_id, branch, path, sha, valid, workflows, errors, seen_at, credentials) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         )
         .bind(project_id)
         .bind(branch)
@@ -421,6 +415,7 @@ async fn write_cache(
         .bind(serde_json::to_string(&file.workflows).unwrap_or_else(|_| "[]".into()))
         .bind(serde_json::to_string(&file.errors).unwrap_or_else(|_| "[]".into()))
         .bind(previous_seen.get(&file.path).copied().unwrap_or(now))
+        .bind(serde_json::to_string(&file.credentials).unwrap_or_else(|_| "[]".into()))
         .execute(&mut *tx)
         .await?;
     }
@@ -469,6 +464,7 @@ async fn auto_add_pipelines(
     pool: &sqlx::SqlitePool,
     project_id: &str,
     cache: &BranchCache,
+    found: &[RepositoryWorkflowPreview],
     previous_seen: &HashMap<String, i64>,
 ) -> Result<Vec<String>, sqlx::Error> {
     let enabled: bool =
@@ -487,12 +483,94 @@ async fn auto_add_pipelines(
             continue;
         }
         let name = suggested_pipeline_name(&file.path);
-        let id =
-            crate::pipelines::insert_pipeline_for_file(pool, project_id, &name, &file.path).await?;
+        let execution_config = scheduling_seed(found.iter().find(|f| f.path == file.path));
+        let id = crate::pipelines::insert_pipeline_for_file(
+            pool,
+            project_id,
+            &name,
+            &file.path,
+            &execution_config,
+        )
+        .await?;
         info!(project_id, pipeline_id = %id, path = %file.path, "pipeline added from a repository config file");
         added.push(id);
     }
     Ok(added)
+}
+
+/// The scheduler reads a pipeline's own settings, not its file, to pick a
+/// runner. So a pipeline added for a file starts with the file's platforms,
+/// runner labels and isolation: a file with `runs_on: linux` must not wait
+/// for a Mac.
+fn scheduling_seed(file: Option<&RepositoryWorkflowPreview>) -> PipelineExecutionConfig {
+    let mut config = PipelineExecutionConfig::default();
+    if let Some(execution) = file.and_then(|file| file.execution.as_ref()) {
+        if !execution.platforms.is_empty() {
+            config.platforms = execution.platforms.clone();
+            config.artifact_patterns =
+                oore_contract::default_artifact_patterns_for_platforms(&config.platforms);
+        }
+        config.runs_on = execution.runs_on.clone();
+        config.isolation = execution.isolation;
+    }
+    config
+}
+
+/// The scheduler picks a runner from the pipeline's own `runs_on`, and the
+/// runner fails a build whose file asks for labels it lacks. So when the
+/// default branch's file sets `runs_on`, pipelines building from that file
+/// take it: editing a file to `runs_on: linux` moves its builds to Linux
+/// runners. A file without `runs_on` leaves the pipeline's labels alone.
+async fn sync_file_runner_labels(
+    pool: &sqlx::SqlitePool,
+    project_id: &str,
+    cache: &BranchCache,
+    found: &[RepositoryWorkflowPreview],
+) -> Result<(), sqlx::Error> {
+    let rows = sqlx::query(
+        "SELECT id, config_path, execution_config FROM pipelines WHERE project_id = ?1",
+    )
+    .bind(project_id)
+    .fetch_all(pool)
+    .await?;
+    for row in &rows {
+        let Some(file) = cache.resolve(&row.get::<String, _>("config_path")) else {
+            continue;
+        };
+        let Some(execution) = found
+            .iter()
+            .find(|preview| preview.path == file.path && preview.valid)
+            .and_then(|preview| preview.execution.as_ref())
+        else {
+            continue;
+        };
+        if execution.runs_on.is_empty() {
+            continue;
+        }
+        let raw: String = row.get("execution_config");
+        let Ok(mut config) = serde_json::from_str::<PipelineExecutionConfig>(&raw) else {
+            continue;
+        };
+        if config.runs_on == execution.runs_on {
+            continue;
+        }
+        let pipeline_id: String = row.get("id");
+        info!(
+            project_id,
+            pipeline_id = %pipeline_id,
+            from = ?config.runs_on,
+            to = ?execution.runs_on,
+            "pipeline runner labels follow its config file"
+        );
+        config.runs_on = execution.runs_on.clone();
+        sqlx::query("UPDATE pipelines SET execution_config = ?1, updated_at = ?2 WHERE id = ?3")
+            .bind(serde_json::to_string(&config).unwrap_or(raw))
+            .bind(now_unix())
+            .bind(&pipeline_id)
+            .execute(pool)
+            .await?;
+    }
+    Ok(())
 }
 
 /// Pipelines of a project with the cached file each builds from.
@@ -543,6 +621,30 @@ pub(crate) fn spawn_refresh(pool: sqlx::SqlitePool, encryption_key: Vec<u8>, pro
     });
 }
 
+/// Reads the files of projects that were last read before Oore noted which
+/// credentials a file names, one project after another.
+pub(crate) fn spawn_note_credentials(pool: sqlx::SqlitePool, encryption_key: Vec<u8>) {
+    tokio::spawn(async move {
+        let projects: Vec<String> = match sqlx::query_scalar(
+            "SELECT DISTINCT project_id FROM repository_config_files WHERE credentials IS NULL",
+        )
+        .fetch_all(&pool)
+        .await
+        {
+            Ok(projects) => projects,
+            Err(error) => {
+                warn!(%error, "failed to find config files to read again");
+                return;
+            }
+        };
+        for project_id in projects {
+            if let Err((_, body)) = refresh(&pool, &encryption_key, &project_id, None, true).await {
+                warn!(project_id = %project_id, error = %body.0.error, "could not read which credentials the config files name");
+            }
+        }
+    });
+}
+
 /// After a push, refresh each project linked to the repository whose
 /// default branch it updated. Runs in the background and never fails the
 /// delivery.
@@ -567,15 +669,14 @@ pub(crate) fn spawn_push_refresh(
     });
 }
 
-pub(crate) async fn refresh_after_push(
+/// The projects linked to a repository. A store error is logged and reads as
+/// none.
+pub(crate) async fn projects_of_repository(
     pool: &sqlx::SqlitePool,
-    encryption_key: &[u8],
     integration_id: &str,
     repo_full_name: &str,
-    branch: &str,
-    commit_sha: &str,
-) {
-    let projects: Vec<String> = match sqlx::query_scalar(
+) -> Vec<String> {
+    sqlx::query_scalar(
         "SELECT p.id FROM projects p \
          JOIN integration_repositories r ON r.id = p.repository_id \
          JOIN integration_installations i ON i.id = r.installation_id \
@@ -585,13 +686,21 @@ pub(crate) async fn refresh_after_push(
     .bind(repo_full_name)
     .fetch_all(pool)
     .await
-    {
-        Ok(projects) => projects,
-        Err(e) => {
-            warn!(error = %e, "failed to find projects for a repository config refresh");
-            return;
-        }
-    };
+    .unwrap_or_else(|e| {
+        warn!(error = %e, "failed to find the projects of a pushed repository");
+        Vec::new()
+    })
+}
+
+pub(crate) async fn refresh_after_push(
+    pool: &sqlx::SqlitePool,
+    encryption_key: &[u8],
+    integration_id: &str,
+    repo_full_name: &str,
+    branch: &str,
+    commit_sha: &str,
+) {
+    let projects = projects_of_repository(pool, integration_id, repo_full_name).await;
     for project_id in projects {
         if let Err((status, body)) = refresh(
             pool,
@@ -663,28 +772,9 @@ async fn authorize(
     auth: &AuthUser,
     project_id: &str,
     permission: ProjectPermission,
-) -> Result<(), (StatusCode, Json<ApiError>)> {
-    let effective = resolve_effective_project_role(
-        &state.db,
-        &auth.0.user_id,
-        &auth.0.role,
-        project_id,
-        &auth.0.auth_source,
-    )
-    .await?;
-    require_project_permission(&effective, permission)?;
-    let exists: bool = sqlx::query_scalar("SELECT COUNT(*) > 0 FROM projects WHERE id = ?1")
-        .bind(project_id)
-        .fetch_one(&state.db)
-        .await
-        .map_err(store_error)?;
-    if !exists {
-        return Err(api_err(
-            StatusCode::NOT_FOUND,
-            "not_found",
-            "Project not found",
-        ));
-    }
+) -> Result<(), ApiFailure> {
+    crate::project_rbac::require_project_access(&state.db, &auth.0, project_id, permission).await?;
+    crate::project_rbac::require_project_exists(&state.db, project_id).await?;
     Ok(())
 }
 
@@ -699,7 +789,7 @@ pub async fn list_repository_config_files(
     authorize(&state, &auth, &project_id, ProjectPermission::Read).await?;
     let (body, scanned) = response(&state.db, project_id.clone())
         .await
-        .map_err(store_error)?;
+        .map_err(cache_error())?;
     if !scanned && body.branch.is_some() {
         spawn_refresh(state.db.clone(), state.encryption_key.to_vec(), project_id);
     }
@@ -721,20 +811,31 @@ pub async fn refresh_repository_config_files(
         ProjectPermission::ManagePipelines,
     )
     .await?;
+    let mut failure = None;
     match refresh(&state.db, &state.encryption_key, &project_id, None, true).await {
         Ok(_) => {}
-        // Server-side failures are recorded on the scan and shown in `error`.
+        // Failures to read the source are recorded on the scan and shown in
+        // `error`.
         Err((status, body)) if status.is_server_error() || status == StatusCode::BAD_REQUEST => {
             warn!(project_id = %project_id, status = %status, error = %body.0.error, "repository config refresh failed");
+            failure = Some((status, body));
         }
         Err(error) => return Err(error),
     }
-    let (body, _) = response(&state.db, project_id).await.map_err(store_error)?;
+    let (body, _) = response(&state.db, project_id)
+        .await
+        .map_err(cache_error())?;
+    // Not recorded, so nothing else would say that it failed.
+    if let Some(failure) = failure
+        && body.error.is_none()
+    {
+        return Err(failure);
+    }
     Ok(Json(body))
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -767,7 +868,7 @@ mod tests {
         ]))));
     }
 
-    fn commit_files(repo: &std::path::Path, files: &[(&str, Option<&str>)]) -> String {
+    pub(crate) fn commit_files(repo: &std::path::Path, files: &[(&str, Option<&str>)]) -> String {
         let git = |args: &[&str]| {
             let output = std::process::Command::new("git")
                 .arg("-C")
@@ -797,13 +898,8 @@ mod tests {
         git(&["rev-parse", "HEAD"])
     }
 
-    async fn local_pool(repo: &std::path::Path, auto_add: bool) -> sqlx::SqlitePool {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+    pub(crate) async fn local_pool(repo: &std::path::Path, auto_add: bool) -> sqlx::SqlitePool {
+        let pool = crate::store::test_db::pool().await;
         let repo = repo.to_str().unwrap();
         for statement in [
             "INSERT INTO users (id, email, oidc_subject, role, created_at, updated_at) \
@@ -839,6 +935,58 @@ mod tests {
     }
 
     const V2: &str = "version: 2\ntargets:\n  android:\n    build: flutter build apk\nworkflows:\n  adhoc: {}\n  release: {}\n";
+
+    async fn runs_on(pool: &sqlx::SqlitePool, path: &str) -> Vec<String> {
+        let raw: String =
+            sqlx::query_scalar("SELECT execution_config FROM pipelines WHERE config_path = ?1")
+                .bind(path)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        serde_json::from_str::<PipelineExecutionConfig>(&raw)
+            .unwrap()
+            .runs_on
+    }
+
+    #[tokio::test]
+    async fn pipelines_follow_the_runner_labels_their_file_sets() {
+        let repo = tempfile::tempdir().unwrap();
+        let linux =
+            "version: 2\ntargets:\n  android:\n    build: flutter build apk\nruns_on: linux\n";
+        commit_files(
+            repo.path(),
+            &[
+                (".oore.yaml", Some(linux)),
+                (".oore.release.yaml", Some(V2)),
+            ],
+        );
+        let pool = local_pool(repo.path(), true).await;
+        let key = [0u8; 32];
+        refresh(&pool, &key, "p1", None, false).await.unwrap();
+        // A pipeline added for a file starts with the file's labels, so its
+        // builds go to a Linux runner, not the `macos` default.
+        assert_eq!(runs_on(&pool, ".oore.yaml").await, ["linux"]);
+        assert!(runs_on(&pool, ".oore.release.yaml").await.is_empty());
+
+        // Editing the file moves its builds; a file without runs_on leaves
+        // the pipeline's labels alone.
+        sqlx::query("UPDATE pipelines SET execution_config = json_set(execution_config, '$.runs_on', json('[\"gpu\"]')) WHERE config_path = '.oore.release.yaml'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let head = commit_files(
+            repo.path(),
+            &[(
+                ".oore.yaml",
+                Some(&linux.replace("runs_on: linux", "runs_on: [linux, ubuntu]")),
+            )],
+        );
+        refresh(&pool, &key, "p1", Some(("main", &head)), false)
+            .await
+            .unwrap();
+        assert_eq!(runs_on(&pool, ".oore.yaml").await, ["linux", "ubuntu"]);
+        assert_eq!(runs_on(&pool, ".oore.release.yaml").await, ["gpu"]);
+    }
 
     #[tokio::test]
     async fn new_files_on_the_default_branch_become_pipelines() {

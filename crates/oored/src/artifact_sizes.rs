@@ -5,19 +5,14 @@ use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
-use oore_contract::{
-    ApiError, ArtifactSizeComparison, BuildSizeBaseline, BuildSizeReport, SizeBudget,
-};
+use oore_contract::{ArtifactSizeComparison, BuildSizeBaseline, BuildSizeReport, SizeBudget};
 use sqlx::{Row, SqlitePool};
-use tracing::{error, warn};
+use tracing::warn;
 
 use crate::AppState;
 use crate::artifacts::require_project_artifact_read;
 use crate::extractors::AuthUser;
-use crate::util::{api_err, now_unix};
-
-type ApiResult<T> = Result<Json<T>, (StatusCode, Json<ApiError>)>;
+use crate::util::{ApiResult, map_store_error, not_found, now_unix};
 
 /// Remember an artifact's size once its upload is finished. Best effort: a
 /// missing size only leaves a gap in the comparison.
@@ -43,26 +38,13 @@ pub async fn get_build_size_report(
     auth: AuthUser,
     Path(build_id): Path<String>,
 ) -> ApiResult<BuildSizeReport> {
-    let store_error = |e: sqlx::Error| {
-        error!(error = %e, "failed to load artifact sizes");
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store_error",
-            "Failed to load artifact sizes",
-        )
-    };
-    let project_id: String = sqlx::query_scalar("SELECT project_id FROM builds WHERE id = ?1")
-        .bind(&build_id)
-        .fetch_optional(&state.db)
-        .await
-        .map_err(store_error)?
-        .ok_or_else(|| api_err(StatusCode::NOT_FOUND, "not_found", "Build not found"))?;
+    let project_id = crate::logs::load_build_project_id(&state.db, &build_id).await?;
     require_project_artifact_read(&state.db, &auth, &project_id).await?;
     load_size_report(&state.db, &build_id)
         .await
-        .map_err(store_error)?
+        .map_err(map_store_error("Failed to load artifact sizes"))?
         .map(Json)
-        .ok_or_else(|| api_err(StatusCode::NOT_FOUND, "not_found", "Build not found"))
+        .ok_or_else(|| not_found("not_found", "Build not found"))
 }
 
 #[derive(Debug, Clone)]
@@ -495,13 +477,7 @@ mod tests {
     }
 
     async fn seeded_pool() -> SqlitePool {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
-        for statement in [
+        crate::store::test_db::pool_with_sql(&[
             "INSERT INTO users (id, email, oidc_subject, created_at, updated_at) \
              VALUES ('u1', 'dev@example.com', 'sub', 0, 0)",
             "INSERT INTO projects (id, name, default_branch, created_by, created_at, updated_at) \
@@ -513,10 +489,8 @@ mod tests {
             "INSERT INTO integration_webhooks (id, integration_id, provider_delivery_id, event_type, payload, received_at) \
              VALUES ('w1', 'i1', 'd1', 'pull_request', \
                  '{\"pull_request\":{\"base\":{\"ref\":\"develop\"}}}', 0)",
-        ] {
-            sqlx::query(statement).execute(&pool).await.unwrap();
-        }
-        pool
+        ])
+        .await
     }
 
     struct Seed<'a> {

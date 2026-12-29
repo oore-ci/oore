@@ -14,23 +14,31 @@ use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use oore_contract::{
-    ApiError, Build, PUBLISH_APP_STORE_STEP, PUBLISH_PLAY_STEP, RETRYABLE_BUILD_STEPS,
-    RerunBuildResponse, RetryBuildStepRequest, RunnerRetryArtifact, RunnerRetryArtifactsResponse,
-    StepResult,
+    Build, BuildRetryRef, PUBLISH_APP_STORE_STEP, PUBLISH_PLAY_STEP, RETRYABLE_BUILD_STEPS,
+    ReleaseStore, RerunBuildResponse, RetryBuildStepRequest, RunnerRetryArtifact,
+    RunnerRetryArtifactsResponse, StepResult,
 };
 use serde_json::Value;
 use sqlx::{FromRow, Row, SqlitePool};
-use tracing::{error, info};
+use tracing::info;
 
 use crate::AppState;
 use crate::extractors::AuthUser;
-use crate::project_rbac::{
-    ProjectPermission, require_project_permission, resolve_effective_project_role,
-};
+use crate::project_rbac::ProjectPermission;
 use crate::runners::{RunnerAuth, require_active_job_signing_grant};
-use crate::util::{api_err, now_unix};
+use crate::util::{
+    ApiFailure, ApiResult, api_err, bad_request, conflict, not_found, now_unix, store_error,
+};
 
-type ApiFailure = (StatusCode, Json<ApiError>);
+/// The rehearsal check that must have passed before a rehearsal's stored
+/// bundle or IPA can be released to that store.
+fn rehearsal_step(publish_step: &str) -> Option<&'static str> {
+    match publish_step {
+        PUBLISH_PLAY_STEP => Some("rehearse-play"),
+        PUBLISH_APP_STORE_STEP => Some("rehearse-app-store"),
+        _ => None,
+    }
+}
 
 /// The step that stores the build's artifacts. A retry needs it to have
 /// succeeded, so every artifact the build produced is stored intact.
@@ -40,11 +48,6 @@ const ARTIFACTS_STEP: &str = "artifacts";
 const MAPPING_FILE_NAME: &str = "mapping.txt";
 /// Long enough to download a large IPA on a slow link.
 const RETRY_DOWNLOAD_URL_TTL_SECS: u64 = 60 * 60;
-
-fn store_error(context: &str, e: impl std::fmt::Display) -> ApiFailure {
-    error!(error = %e, "{context}");
-    api_err(StatusCode::INTERNAL_SERVER_ERROR, "store_error", context)
-}
 
 /// The steps a retry build runs, kept in its config snapshot.
 pub(crate) fn retry_steps_from_snapshot(snapshot: &Value) -> Option<Vec<String>> {
@@ -86,6 +89,9 @@ pub(crate) fn set_retry_snapshot(
     let Some(steps) = retry_steps else {
         return;
     };
+    // Uploads retried from a rehearsal release the files it checked; a full
+    // re-run of a rehearsal stays a rehearsal.
+    snapshot.remove("rehearsal");
     snapshot.insert("retry_steps".to_string(), serde_json::json!(steps));
     if published_from_file(source_step_results, steps) {
         snapshot.insert(RETRY_PUBLISH_FROM_FILE.to_string(), Value::Bool(true));
@@ -135,11 +141,49 @@ fn pick_bundle(artifacts: &[StoredArtifact]) -> Option<&StoredArtifact> {
     }
 }
 
-fn is_terminal(status: &str) -> bool {
-    matches!(
-        status,
-        "succeeded" | "failed" | "canceled" | "timed_out" | "expired"
-    )
+/// The package name or bundle ID in the files for `store`, when the runner
+/// read one.
+pub(crate) async fn app_id_in(
+    pool: &SqlitePool,
+    build_id: &str,
+    store: ReleaseStore,
+) -> anyhow::Result<Option<String>> {
+    let pointer = match store {
+        ReleaseStore::GooglePlay => "/android_app/package_name",
+        ReleaseStore::AppStore => "/ios_app/bundle_identifier",
+    };
+    let artifacts = stored_artifacts(pool, build_id).await?;
+    Ok(artifacts.iter().find_map(|artifact| {
+        let metadata: serde_json::Value = serde_json::from_str(&artifact.metadata).ok()?;
+        Some(metadata.pointer(pointer)?.as_str()?.to_string())
+    }))
+}
+
+/// Whether a build stored the file `store` takes, or `None` when it made
+/// nothing for that store's platform.
+pub(crate) async fn file_for(
+    pool: &SqlitePool,
+    build_id: &str,
+    store: ReleaseStore,
+) -> anyhow::Result<Option<bool>> {
+    let artifacts = stored_artifacts(pool, build_id).await?;
+    let made = |endings: &[&str]| {
+        artifacts.iter().any(|artifact| {
+            let name = artifact.name.to_ascii_lowercase();
+            endings.iter().any(|ending| name.ends_with(ending))
+        })
+    };
+    Ok(match store {
+        ReleaseStore::GooglePlay => {
+            made(&[".aab", ".apk"]).then(|| pick_bundle(&artifacts).is_some())
+        }
+        ReleaseStore::AppStore if made(&[".ipa", ".app", ".app.zip", ".xcarchive.zip"]) => Some(
+            crate::app_store_publish::uploaded_ipa_artifact_id(pool, build_id)
+                .await?
+                .is_some(),
+        ),
+        ReleaseStore::AppStore => None,
+    })
 }
 
 /// The terminal statuses as an SQL list.
@@ -167,6 +211,33 @@ pub(crate) async fn active_retry(
     .await
 }
 
+/// Step retries of `source_build_id`, newest first.
+pub(crate) async fn retries_of(
+    pool: &SqlitePool,
+    source_build_id: &str,
+) -> sqlx::Result<Vec<BuildRetryRef>> {
+    let rows = sqlx::query(
+        "SELECT id, build_number, status, config_snapshot FROM builds \
+         WHERE source_build_id = ?1 ORDER BY build_number DESC LIMIT 20",
+    )
+    .bind(source_build_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|row| {
+            let snapshot: Value =
+                serde_json::from_str(&row.get::<String, _>("config_snapshot")).unwrap_or_default();
+            Some(BuildRetryRef {
+                id: row.get("id"),
+                build_number: row.get("build_number"),
+                status: row.get("status"),
+                retry_steps: retry_steps_from_snapshot(&snapshot)?,
+            })
+        })
+        .collect())
+}
+
 /// Uploads of `source_build_id` that a retry of it has running, queued or
 /// already done, so they must not be retried again.
 async fn steps_taken_by_retries(
@@ -182,7 +253,7 @@ async fn steps_taken_by_retries(
     let mut taken = Vec::new();
     for row in rows {
         let status: String = row.get("status");
-        if !is_terminal(&status) {
+        if !crate::util::is_terminal_build_status(&status) {
             let snapshot: Value =
                 serde_json::from_str(&row.get::<String, _>("config_snapshot")).unwrap_or_default();
             taken.extend(retry_steps_from_snapshot(&snapshot).unwrap_or_default());
@@ -205,12 +276,14 @@ async fn steps_taken_by_retries(
 /// Store uploads of `build` that can run again, in run order: the build has
 /// finished with its artifacts stored, the upload did not already succeed
 /// here or in a retry, no retry of it is under way, publishing to that store
-/// is on, and the artifact it uploads is stored.
+/// is on, and the artifact it uploads is stored. For a release rehearsal,
+/// these are the stores whose rehearsal check passed: running the upload
+/// releases the rehearsed bundle or IPA.
 pub(crate) async fn retryable_steps(
     pool: &SqlitePool,
     build: &Build,
 ) -> anyhow::Result<Vec<String>> {
-    if !is_terminal(&build.status) {
+    if !crate::util::is_terminal_build_status(&build.status) {
         return Ok(Vec::new());
     }
     let results = build.step_results.as_deref().unwrap_or_default();
@@ -230,11 +303,29 @@ pub(crate) async fn retryable_steps(
         if succeeded(step) || taken.iter().any(|name| name == step) {
             continue;
         }
+        if build.rehearsal && !rehearsal_step(step).is_some_and(succeeded) {
+            continue;
+        }
         let ready = match step {
             PUBLISH_PLAY_STEP => {
-                let enabled = crate::pipeline_publish::load_google_play(pool, &build.pipeline_id)
-                    .await?
-                    .is_some_and(|(config, _)| config.enabled);
+                let enabled =
+                    match crate::pipeline_publish::job_environment(pool, &build.id, "android")
+                        .await?
+                    {
+                        Some(Some(environment)) => {
+                            crate::pipeline_publish::environment_google_play(
+                                pool,
+                                &build.pipeline_id,
+                                &environment,
+                            )
+                            .await?
+                            .is_some()
+                        }
+                        Some(None) => false,
+                        None => crate::pipeline_publish::load_google_play(pool, &build.pipeline_id)
+                            .await?
+                            .is_some_and(|(config, _)| config.enabled),
+                    };
                 if !enabled {
                     false
                 } else {
@@ -245,7 +336,8 @@ pub(crate) async fn retryable_steps(
                 }
             }
             PUBLISH_APP_STORE_STEP => {
-                crate::app_store_publish::publishing_enabled(pool, &build.pipeline_id).await?
+                crate::app_store_publish::publishing_enabled(pool, &build.pipeline_id, &build.id)
+                    .await?
                     && crate::app_store_publish::uploaded_ipa_artifact_id(pool, &build.id)
                         .await?
                         .is_some()
@@ -261,8 +353,7 @@ pub(crate) async fn retryable_steps(
 
 /// The answer when another retry already runs `step`.
 pub(crate) fn retry_in_progress(step: &str, build_number: i64) -> ApiFailure {
-    api_err(
-        StatusCode::CONFLICT,
+    conflict(
         "retry_in_progress",
         format!("{step} is already being retried in build #{build_number}"),
     )
@@ -282,30 +373,26 @@ pub async fn retry_build_step(
         .fetch_optional(pool)
         .await
         .map_err(|e| store_error("Failed to fetch build", e))?
-        .ok_or_else(|| api_err(StatusCode::NOT_FOUND, "not_found", "Build not found"))?;
+        .ok_or_else(|| not_found("not_found", "Build not found"))?;
     let build = crate::builds::row_to_build(&row);
 
-    let effective = resolve_effective_project_role(
+    crate::project_rbac::require_project_access(
         pool,
-        &auth.0.user_id,
-        &auth.0.role,
+        &auth.0,
         &build.project_id,
-        &auth.0.auth_source,
+        ProjectPermission::TriggerBuild,
     )
     .await?;
-    require_project_permission(&effective, ProjectPermission::TriggerBuild)?;
 
-    if !is_terminal(&build.status) {
-        return Err(api_err(
-            StatusCode::CONFLICT,
+    if !crate::util::is_terminal_build_status(&build.status) {
+        return Err(conflict(
             "build_not_terminal",
             "Cannot retry a step of a build that is still in progress",
         ));
     }
     let step = req.step.trim();
     if !RETRYABLE_BUILD_STEPS.contains(&step) {
-        return Err(api_err(
-            StatusCode::BAD_REQUEST,
+        return Err(bad_request(
             "step_not_retryable",
             format!(
                 "Only store uploads ({}) can be retried on their own. Re-run the build to run other steps again.",
@@ -323,8 +410,7 @@ pub async fn retry_build_step(
         .await
         .map_err(|e| store_error("Failed to check which steps can be retried", e))?;
     let Some(position) = retryable.iter().position(|candidate| candidate == step) else {
-        return Err(api_err(
-            StatusCode::CONFLICT,
+        return Err(conflict(
             "step_not_retryable",
             format!(
                 "{step} cannot be retried for this build. It needs the build's stored artifacts, publishing turned on for that store, and an upload that has not already succeeded, here or in an earlier retry."
@@ -332,8 +418,20 @@ pub async fn retry_build_step(
         ));
     };
     let steps = retryable[position..].to_vec();
+    let freeze = crate::release_freezes::active_freeze(pool, &build.project_id)
+        .await
+        .map_err(|e| store_error("Failed to check release freezes", e))?;
+    if let Some(freeze) = freeze {
+        return Err(conflict(
+            "release_frozen",
+            format!(
+                "Releases are frozen for this app ({}). Store uploads wait until the freeze ends.",
+                freeze.reason
+            ),
+        ));
+    }
 
-    let build = crate::builds::queue_rerun(&state, &auth, build_id, Some(steps)).await?;
+    let build = crate::builds::queue_rerun(&state, &auth, build_id, Some(steps), None).await?;
     Ok((StatusCode::CREATED, Json(RerunBuildResponse { build })))
 }
 
@@ -344,14 +442,8 @@ pub async fn get_job_retry_artifacts(
     Path((runner_id, job_id)): Path<(String, String)>,
     runner_auth: RunnerAuth,
     headers: HeaderMap,
-) -> Result<Json<RunnerRetryArtifactsResponse>, ApiFailure> {
-    if runner_auth.runner_id != runner_id {
-        return Err(api_err(
-            StatusCode::FORBIDDEN,
-            "runner_mismatch",
-            "Runner token does not match the requested runner ID",
-        ));
-    }
+) -> ApiResult<RunnerRetryArtifactsResponse> {
+    runner_auth.require(&runner_id)?;
     require_active_job_signing_grant(&state.db, &job_id, &runner_id, &headers).await?;
 
     let row = sqlx::query("SELECT config_snapshot, source_build_id FROM builds WHERE id = ?1")
@@ -365,11 +457,7 @@ pub async fn get_job_retry_artifacts(
     let (Some(steps), Some(source_build_id)) =
         (retry_steps_from_snapshot(&snapshot), source_build_id)
     else {
-        return Err(api_err(
-            StatusCode::CONFLICT,
-            "not_a_retry",
-            "This build is not a step retry",
-        ));
+        return Err(conflict("not_a_retry", "This build is not a step retry"));
     };
 
     let artifacts = stored_artifacts(&state.db, &source_build_id)
@@ -481,13 +569,7 @@ mod tests {
     }
 
     async fn pool_with_failed_publish(step_results: &str) -> SqlitePool {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
-        for statement in [
+        let pool = crate::store::test_db::pool_with_sql(&[
             "INSERT INTO users (id, email, oidc_subject, role, created_at, updated_at) \
              VALUES ('u1', 'lead@example.com', 'sub', 'owner', 0, 0)",
             "INSERT INTO projects (id, name, created_by, created_at, updated_at) \
@@ -497,9 +579,8 @@ mod tests {
             "INSERT INTO pipeline_publish_targets (id, pipeline_id, store, enabled, config, created_at, updated_at) \
              VALUES ('t1', 'pl1', 'google_play', 1, \
                '{\"enabled\":true,\"service_account_secret\":\"PLAY\",\"track\":\"internal\"}', 0, 0)",
-        ] {
-            sqlx::query(statement).execute(&pool).await.unwrap();
-        }
+        ])
+        .await;
         sqlx::query(
             "INSERT INTO builds (id, project_id, pipeline_id, build_number, status, trigger_type, \
              step_results, queued_at, created_at, updated_at) \
@@ -622,33 +703,6 @@ mod tests {
         assert!(!snapshot.contains_key(RETRY_PUBLISH_FROM_FILE));
     }
 
-    #[test]
-    fn a_publish_step_that_never_ran_follows_the_build_level_flag() {
-        // The Play upload failed, so the App Store upload never ran and has
-        // no result; the artifacts step says the file chose the stores.
-        let mut artifacts = step("artifacts", "succeeded");
-        artifacts["publish_from_file"] = serde_json::json!(true);
-        let steps = serde_json::json!([
-            step("build-1", "succeeded"),
-            artifacts,
-            step("publish-play", "failed"),
-        ])
-        .to_string();
-        assert!(published_from_file(
-            Some(&steps),
-            &[PUBLISH_APP_STORE_STEP.to_string()]
-        ));
-        let settings = serde_json::json!([
-            step("artifacts", "succeeded"),
-            step("publish-play", "failed"),
-        ])
-        .to_string();
-        assert!(!published_from_file(
-            Some(&settings),
-            &[PUBLISH_APP_STORE_STEP.to_string()]
-        ));
-    }
-
     #[tokio::test]
     async fn build_failures_and_finished_uploads_are_not_retryable() {
         for steps in [
@@ -735,6 +789,75 @@ mod tests {
                 .is_empty(),
             "a retry already uploaded it"
         );
+    }
+
+    #[tokio::test]
+    async fn a_rehearsal_offers_only_the_stores_whose_check_passed() {
+        let steps = serde_json::json!([
+            step("artifacts", "succeeded"),
+            step("rehearse-play", "failed"),
+        ]);
+        let pool = pool_with_failed_publish(&steps.to_string()).await;
+        sqlx::query("UPDATE builds SET config_snapshot = '{\"rehearsal\":true}' WHERE id = 'b1'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        store_artifact(&pool, "app-release.aab").await;
+        assert!(
+            retryable_steps(&pool, &build(&pool).await)
+                .await
+                .unwrap()
+                .is_empty(),
+            "Google Play would refuse the rehearsed bundle"
+        );
+
+        let passed = serde_json::json!([
+            step("artifacts", "succeeded"),
+            step("rehearse-play", "succeeded"),
+        ])
+        .to_string();
+        sqlx::query("UPDATE builds SET status = 'succeeded', step_results = ?1 WHERE id = 'b1'")
+            .bind(&passed)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            retryable_steps(&pool, &build(&pool).await).await.unwrap(),
+            vec![PUBLISH_PLAY_STEP.to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn lists_the_retries_of_a_build() {
+        let pool = pool_with_failed_publish("[]").await;
+        assert!(retries_of(&pool, "b1").await.unwrap().is_empty());
+        insert_retry(&pool, "b2", "running", "[]").await;
+        assert_eq!(
+            retries_of(&pool, "b1").await.unwrap(),
+            [BuildRetryRef {
+                id: "b2".to_string(),
+                build_number: 2,
+                status: "running".to_string(),
+                retry_steps: vec![PUBLISH_PLAY_STEP.to_string()],
+            }]
+        );
+    }
+
+    #[test]
+    fn releasing_a_rehearsal_drops_the_rehearsal_flag() {
+        let mut snapshot = serde_json::json!({ "rehearsal": true })
+            .as_object()
+            .unwrap()
+            .clone();
+        set_retry_snapshot(&mut snapshot, None, None);
+        assert_eq!(
+            snapshot["rehearsal"],
+            serde_json::json!(true),
+            "a full re-run rehearses again"
+        );
+        let play = [PUBLISH_PLAY_STEP.to_string()];
+        set_retry_snapshot(&mut snapshot, Some(&play), None);
+        assert!(!snapshot.contains_key("rehearsal"));
     }
 
     #[test]

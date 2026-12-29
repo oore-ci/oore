@@ -13,14 +13,13 @@ use std::convert::Infallible;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use axum::Json;
 use axum::extract::{Query, State};
-use axum::http::{HeaderName, HeaderValue, StatusCode};
+use axum::http::{HeaderName, HeaderValue};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use oore_contract::{
-    ApiError, BuildChangedEvent, EventStreamReady, EventStreamResync, ReleaseChangedEvent,
-    ReleaseState, RunnerChangedEvent,
+    BuildChangedEvent, EventStreamReady, EventStreamResync, ReleaseChangedEvent, ReleaseState,
+    RunnerChangedEvent, StoreChangedEvent,
 };
 use serde::Deserialize;
 use sqlx::{Row, SqlitePool};
@@ -37,7 +36,7 @@ use crate::project_rbac::{
 use crate::scheduler::Scheduler;
 use crate::session::SessionInfo;
 use crate::token::hash_token;
-use crate::util::{api_err, now_unix};
+use crate::util::{ApiFailure, now_unix, unauthorized};
 
 /// How often the watcher scans for changes while clients are connected.
 const WATCH_INTERVAL: Duration = Duration::from_millis(500);
@@ -60,10 +59,17 @@ pub const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 /// Reconnect delay suggested to EventSource-compatible clients.
 const CLIENT_RETRY: Duration = Duration::from_secs(3);
 
-const MAX_STREAMS_PER_USER: usize = 8;
+/// Live event streams per caller: per API token, or per person for browser
+/// and CLI sign-ins.
+pub(crate) const MAX_STREAMS_PER_USER: usize = 8;
+/// Live event streams of one person across their sign-ins and tokens.
+pub(crate) const MAX_STREAMS_PER_PERSON: usize = 24;
 const MAX_STREAMS_GLOBAL: usize = 256;
 
 const EVENT_CHANNEL_CAPACITY: usize = 1024;
+
+/// Recent events kept for clients that reconnect with `Last-Event-ID`.
+const REPLAY_WINDOW: usize = 512;
 
 /// A change fanned out to every connected stream before per-user filtering.
 #[derive(Debug, Clone)]
@@ -71,32 +77,69 @@ pub enum LiveEvent {
     Build(BuildChangedEvent),
     Runner(RunnerChangedEvent),
     Release(ReleaseChangedEvent),
+    Store(StoreChangedEvent),
     /// The watcher could not describe every change; clients must refetch.
     Resync(&'static str),
 }
 
+/// A live event with its stream id. Ids increase and start from the boot
+/// time in milliseconds times 1000, so ids from before a restart are older
+/// than every id after it.
+#[derive(Debug, Clone)]
+pub struct Sequenced {
+    pub id: u64,
+    pub event: LiveEvent,
+}
+
 /// Shared event fan-out and stream admission.
 pub struct EventHub {
-    tx: broadcast::Sender<LiveEvent>,
+    tx: broadcast::Sender<Sequenced>,
     active: Arc<Mutex<ActiveStreams>>,
+    replay: Mutex<ReplayLog>,
+}
+
+/// The last events sent, and the first id after which no change was missed.
+struct ReplayLog {
+    next_id: u64,
+    /// Changes before this id may be missing: the watcher stops scanning
+    /// while nobody listens.
+    continuous_from: u64,
+    recent: std::collections::VecDeque<Sequenced>,
+}
+
+/// What a reconnecting client gets before live events.
+pub enum Replay {
+    /// Every event after its last id, oldest first.
+    Events(Vec<Sequenced>),
+    /// Its last id is too old; it must refetch.
+    Resync,
 }
 
 #[derive(Default)]
 struct ActiveStreams {
     by_user: HashMap<String, usize>,
+    by_key: HashMap<String, usize>,
     total: usize,
 }
 
 impl EventHub {
     pub fn new() -> Self {
         let (tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
+        let first_id = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |elapsed| elapsed.as_millis() as u64 * 1000);
         Self {
             tx,
             active: Arc::new(Mutex::new(ActiveStreams::default())),
+            replay: Mutex::new(ReplayLog {
+                next_id: first_id,
+                continuous_from: first_id,
+                recent: std::collections::VecDeque::new(),
+            }),
         }
     }
 
-    pub fn subscribe(&self) -> broadcast::Receiver<LiveEvent> {
+    pub fn subscribe(&self) -> broadcast::Receiver<Sequenced> {
         self.tx.subscribe()
     }
 
@@ -104,22 +147,95 @@ impl EventHub {
         self.tx.receiver_count() > 0
     }
 
-    fn publish(&self, event: LiveEvent) {
-        let _ = self.tx.send(event);
+    fn replay_log(&self) -> MutexGuard<'_, ReplayLog> {
+        self.replay
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn acquire(&self, user_id: &str) -> Option<StreamAdmission> {
-        let mut active = lock(&self.active);
-        if active.total >= MAX_STREAMS_GLOBAL
-            || active.by_user.get(user_id).copied().unwrap_or(0) >= MAX_STREAMS_PER_USER
+    /// Reads of an app's stores are not rows the watcher could tell apart
+    /// from a refresh of the same row, so who reads says so.
+    pub(crate) fn store_changed(&self, project_id: &str, reading: bool) {
+        self.publish(LiveEvent::Store(StoreChangedEvent {
+            project_id: project_id.to_string(),
+            reading,
+        }));
+    }
+
+    fn publish(&self, event: LiveEvent) {
+        let mut log = self.replay_log();
+        let sequenced = Sequenced {
+            id: log.next_id,
+            event,
+        };
+        log.next_id += 1;
+        if matches!(sequenced.event, LiveEvent::Resync(_)) {
+            // Changes before a resync were not all described.
+            log.recent.clear();
+            log.continuous_from = log.next_id;
+        } else {
+            if log.recent.len() == REPLAY_WINDOW {
+                log.recent.pop_front();
+            }
+            log.recent.push_back(sequenced.clone());
+        }
+        // Sent under the lock so a subscriber that read the log sees every
+        // later event on its receiver.
+        let _ = self.tx.send(sequenced);
+    }
+
+    /// The watcher stopped scanning; changes from now on until it resumes
+    /// are not reported, so earlier ids cannot be replayed.
+    fn mark_gap(&self) {
+        let mut log = self.replay_log();
+        log.recent.clear();
+        // Skip an id, so a client whose last event was the newest one also
+        // learns it may have missed changes.
+        log.next_id += 1;
+        log.continuous_from = log.next_id;
+    }
+
+    /// Subscribes and returns what happened after `last_id`, so a client that
+    /// reconnects misses nothing.
+    pub fn resume(&self, last_id: u64) -> (broadcast::Receiver<Sequenced>, Replay) {
+        let log = self.replay_log();
+        let receiver = self.tx.subscribe();
+        let oldest_kept = log.recent.front().map_or(log.next_id, |event| event.id);
+        let replay = if last_id + 1 < log.continuous_from.max(oldest_kept) || last_id >= log.next_id
         {
-            return None;
+            Replay::Resync
+        } else {
+            Replay::Events(
+                log.recent
+                    .iter()
+                    .filter(|event| event.id > last_id)
+                    .cloned()
+                    .collect(),
+            )
+        };
+        (receiver, replay)
+    }
+
+    /// Admit a stream for `user_id`, counted against `limit_key` (see
+    /// `SessionInfo::limit_key`) and the person's total.
+    fn acquire(&self, user_id: &str, limit_key: &str) -> Result<StreamAdmission, StreamLimit> {
+        let mut active = lock(&self.active);
+        if active.total >= MAX_STREAMS_GLOBAL {
+            return Err(StreamLimit::Instance);
+        }
+        if active.by_user.get(user_id).copied().unwrap_or(0) >= MAX_STREAMS_PER_PERSON {
+            return Err(StreamLimit::Person);
+        }
+        if active.by_key.get(limit_key).copied().unwrap_or(0) >= MAX_STREAMS_PER_USER {
+            return Err(StreamLimit::Key);
         }
         active.total += 1;
         *active.by_user.entry(user_id.to_string()).or_default() += 1;
-        Some(StreamAdmission {
+        *active.by_key.entry(limit_key.to_string()).or_default() += 1;
+        Ok(StreamAdmission {
             active: self.active.clone(),
             user_id: user_id.to_string(),
+            limit_key: limit_key.to_string(),
         })
     }
 }
@@ -136,25 +252,41 @@ fn lock(active: &Mutex<ActiveStreams>) -> MutexGuard<'_, ActiveStreams> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// The limit that kept a stream out.
+#[derive(Debug, PartialEq, Eq)]
+enum StreamLimit {
+    /// [`MAX_STREAMS_GLOBAL`]
+    Instance,
+    /// [`MAX_STREAMS_PER_PERSON`]
+    Person,
+    /// [`MAX_STREAMS_PER_USER`], for one sign-in or API token
+    Key,
+}
+
 struct StreamAdmission {
     active: Arc<Mutex<ActiveStreams>>,
     user_id: String,
+    limit_key: String,
 }
 
 impl Drop for StreamAdmission {
     fn drop(&mut self) {
         let mut active = lock(&self.active);
+        let active = &mut *active;
         active.total -= 1;
-        if let Some(count) = active.by_user.get_mut(&self.user_id) {
-            *count -= 1;
-            if *count == 0 {
-                active.by_user.remove(&self.user_id);
+        for (counts, key) in [
+            (&mut active.by_user, &self.user_id),
+            (&mut active.by_key, &self.limit_key),
+        ] {
+            if let Some(count) = counts.get_mut(key) {
+                *count -= 1;
+                if *count == 0 {
+                    counts.remove(key);
+                }
             }
         }
     }
 }
-
-// ── Change watcher ──────────────────────────────────────────────
 
 /// Start the background task that turns database changes into live events.
 pub fn start_change_watcher(pool: SqlitePool, scheduler: Arc<Scheduler>, hub: Arc<EventHub>) {
@@ -175,7 +307,9 @@ pub fn start_change_watcher(pool: SqlitePool, scheduler: Arc<Scheduler>, hub: Ar
             }
 
             if !hub.has_subscribers() {
-                cursor = None;
+                if cursor.take().is_some() {
+                    hub.mark_gap();
+                }
                 continue;
             }
 
@@ -193,9 +327,6 @@ pub fn start_change_watcher(pool: SqlitePool, scheduler: Arc<Scheduler>, hub: Ar
             match result {
                 Ok(events) => {
                     for event in events {
-                        if matches!(event, LiveEvent::Resync(_)) {
-                            cursor = None;
-                        }
                         hub.publish(event);
                     }
                 }
@@ -250,6 +381,9 @@ impl RecentRows {
 }
 
 struct ChangeCursor {
+    /// Events of a pass that has not finished. A pass that fails halfway
+    /// leaves them for the next one.
+    pending: Vec<LiveEvent>,
     builds: RecentRows,
     releases: RecentRows,
     runners: HashMap<String, (String, String)>,
@@ -260,6 +394,7 @@ impl ChangeCursor {
     async fn baseline(pool: &SqlitePool) -> Result<Self, sqlx::Error> {
         let now = now_unix();
         let mut cursor = Self {
+            pending: Vec::new(),
             builds: RecentRows::starting_at(now),
             releases: RecentRows::starting_at(now),
             runners: load_runners(pool).await?,
@@ -271,16 +406,21 @@ impl ChangeCursor {
     }
 
     async fn scan(&mut self, pool: &SqlitePool) -> Result<Vec<LiveEvent>, sqlx::Error> {
-        let mut events = Vec::new();
         let (builds, builds_overflowed) = self.scan_builds(pool).await?;
+        self.pending
+            .extend(builds.into_iter().map(LiveEvent::Build));
         let (releases, releases_overflowed) = self.scan_releases(pool).await?;
+        self.pending
+            .extend(releases.into_iter().map(LiveEvent::Release));
         if builds_overflowed || releases_overflowed {
+            // Start over before clients hear about it, so a change after
+            // their reload is not taken for one they already saw.
+            *self = Self::baseline(pool).await?;
             return Ok(vec![LiveEvent::Resync("burst")]);
         }
-        events.extend(builds.into_iter().map(LiveEvent::Build));
-        events.extend(releases.into_iter().map(LiveEvent::Release));
-        events.extend(self.scan_runners(pool).await?);
-        Ok(events)
+        let runners = self.scan_runners(pool).await?;
+        self.pending.extend(runners);
+        Ok(std::mem::take(&mut self.pending))
     }
 
     async fn scan_builds(
@@ -393,11 +533,11 @@ async fn load_runners(pool: &SqlitePool) -> Result<HashMap<String, (String, Stri
         .collect())
 }
 
-// ── Handler ─────────────────────────────────────────────────────
-
 #[derive(Debug, Deserialize)]
 pub struct EventStreamQuery {
     pub project_id: Option<String>,
+    /// Replay events after this id, like `Last-Event-ID`.
+    pub since: Option<u64>,
 }
 
 /// `GET /v1/events` — SSE stream of build, runner and release changes.
@@ -406,36 +546,48 @@ pub async fn stream_events(
     auth: AuthUser,
     Query(query): Query<EventStreamQuery>,
     headers: axum::http::HeaderMap,
-) -> Result<Response, (StatusCode, Json<ApiError>)> {
+) -> Result<Response, ApiFailure> {
     let session = auth.0;
-    let credential_hash = hash_token(crate::util::extract_bearer(&headers).ok_or_else(|| {
-        api_err(
-            StatusCode::UNAUTHORIZED,
-            "missing_auth",
-            "Authentication required",
-        )
-    })?);
+    let credential_hash = hash_token(
+        crate::util::extract_bearer(&headers)
+            .ok_or_else(|| unauthorized("missing_auth", "Authentication required"))?,
+    );
     let project_id = query.project_id.filter(|id| !id.trim().is_empty());
 
     if let Some(project_id) = &project_id {
-        let effective = resolve_effective_project_role(
+        crate::project_rbac::require_project_access(
             &state.db,
-            &session.user_id,
-            &session.role,
+            &session,
             project_id,
-            &session.auth_source,
+            ProjectPermission::Read,
         )
         .await?;
-        require_project_permission(&effective, ProjectPermission::Read)?;
     }
 
-    let admission = state.events.acquire(&session.user_id).ok_or_else(|| {
-        api_err(
-            StatusCode::TOO_MANY_REQUESTS,
-            "stream_limit",
-            "Too many active event streams",
-        )
-    })?;
+    let admission = match state.events.acquire(&session.user_id, &session.limit_key()) {
+        Ok(admission) => admission,
+        Err(limit) => {
+            let message = match limit {
+                StreamLimit::Instance => format!(
+                    "This instance already has {MAX_STREAMS_GLOBAL} live event streams open. Try again when one closes."
+                ),
+                StreamLimit::Person => format!(
+                    "You already have {MAX_STREAMS_PER_PERSON} live event streams open across your browsers and API tokens. Close one first."
+                ),
+                StreamLimit::Key if session.token.is_some() => format!(
+                    "This API token already has {MAX_STREAMS_PER_USER} live event streams open. Close one, or use another token for another agent."
+                ),
+                StreamLimit::Key => format!(
+                    "You already have {MAX_STREAMS_PER_USER} live event streams open. Close a browser tab, or use an API token for agents."
+                ),
+            };
+            return Ok(crate::util::limit_reached_response(
+                "stream_limit",
+                message,
+                5,
+            ));
+        }
+    };
     let runners_visible = can_read_runners(&state, &session).await;
     let authorization = StreamAuthorization {
         user_id: session.user_id.clone(),
@@ -443,7 +595,18 @@ pub async fn stream_events(
         auth_source: session.auth_source.clone(),
         expires_at: session.expires_at,
     };
-    let receiver = state.events.subscribe();
+    let last_event_id = headers
+        .get("last-event-id")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .or(query.since);
+    let (receiver, replay) = match last_event_id {
+        Some(last_id) => {
+            let (receiver, replay) = state.events.resume(last_id);
+            (receiver, Some(replay))
+        }
+        None => (state.events.subscribe(), None),
+    };
 
     info!(user = %session.email, project_id = ?project_id, "event stream opened");
 
@@ -453,7 +616,7 @@ pub async fn stream_events(
         authorization,
         project_id,
         runners_visible,
-        receiver,
+        (receiver, replay),
         admission,
     );
     let sse = Sse::new(stream).keep_alive(KeepAlive::new().interval(KEEPALIVE_INTERVAL));
@@ -496,6 +659,12 @@ impl ProjectAccess {
         if let Some(readable) = self.readable.get(project_id) {
             return Some(*readable);
         }
+        // The stream outlives the request scope, so apply the token's app
+        // list from the session itself.
+        if !session.allows_project(project_id) {
+            self.readable.insert(project_id.to_string(), false);
+            return Some(false);
+        }
         let effective = resolve_effective_project_role(
             pool,
             &session.user_id,
@@ -508,6 +677,48 @@ impl ProjectAccess {
         let readable = require_project_permission(&effective, ProjectPermission::Read).is_ok();
         self.readable.insert(project_id.to_string(), readable);
         Some(readable)
+    }
+
+    /// The frame to send for `event` on a stream, if the caller may see it.
+    async fn frame(
+        &mut self,
+        pool: &SqlitePool,
+        session: &SessionInfo,
+        project_filter: Option<&str>,
+        runners_visible: bool,
+        event: &LiveEvent,
+    ) -> Option<Event> {
+        match event {
+            LiveEvent::Build(event) => {
+                if project_filter.is_some_and(|id| id != event.project_id) {
+                    return None;
+                }
+                self.project_event(pool, session, &event.project_id, || {
+                    json_event("build", event)
+                })
+                .await
+            }
+            LiveEvent::Release(event) => {
+                if project_filter.is_some_and(|id| id != event.project_id) {
+                    return None;
+                }
+                self.project_event(pool, session, &event.project_id, || {
+                    json_event("release", event)
+                })
+                .await
+            }
+            LiveEvent::Store(event) => {
+                if project_filter.is_some_and(|id| id != event.project_id) {
+                    return None;
+                }
+                self.project_event(pool, session, &event.project_id, || {
+                    json_event("store", event)
+                })
+                .await
+            }
+            LiveEvent::Runner(event) => runners_visible.then(|| json_event("runner", event)),
+            LiveEvent::Resync(reason) => Some(resync_event(reason)),
+        }
     }
 
     /// The frame to send for a project-scoped change: the event itself, or a
@@ -528,15 +739,15 @@ impl ProjectAccess {
                     project_id,
                     "project access check failed; asking client to resync"
                 );
-                Some(json_event(
-                    "resync",
-                    &EventStreamResync {
-                        reason: "access_check_failed".to_string(),
-                    },
-                ))
+                Some(resync_event("access_check_failed"))
             }
         }
     }
+}
+
+fn resync_event(reason: &str) -> Event {
+    let reason = reason.to_string();
+    json_event("resync", &EventStreamResync { reason })
 }
 
 fn json_event(name: &str, data: &impl serde::Serialize) -> Event {
@@ -551,7 +762,7 @@ fn event_stream(
     authorization: StreamAuthorization,
     project_filter: Option<String>,
     mut runners_visible: bool,
-    mut receiver: broadcast::Receiver<LiveEvent>,
+    (mut receiver, replay): (broadcast::Receiver<Sequenced>, Option<Replay>),
     admission: StreamAdmission,
 ) -> impl Stream<Item = Result<Event, Infallible>> {
     async_stream::stream! {
@@ -569,6 +780,26 @@ fn event_stream(
             runners: runners_visible,
         })
         .retry(CLIENT_RETRY));
+
+        // Live events already sent as replay are skipped below.
+        let mut replayed_up_to = 0;
+        match replay {
+            Some(Replay::Events(events)) => {
+                for sequenced in events {
+                    replayed_up_to = sequenced.id;
+                    if let Some(frame) = access
+                        .frame(&pool, &session, project_filter.as_deref(), runners_visible, &sequenced.event)
+                        .await
+                    {
+                        yield Ok(frame.id(sequenced.id.to_string()));
+                    }
+                }
+            }
+            Some(Replay::Resync) => {
+                yield Ok(json_event("resync", &EventStreamResync { reason: "replay_unavailable".to_string() }));
+            }
+            None => {}
+        }
 
         loop {
             tokio::select! {
@@ -596,31 +827,16 @@ fn event_stream(
                     runners_visible = can_read_runners(&state, &session).await;
                 }
                 received = receiver.recv() => match received {
-                    Ok(LiveEvent::Build(event)) => {
-                        if project_filter.as_ref().is_none_or(|id| *id == event.project_id)
-                            && let Some(frame) = access
-                                .project_event(&pool, &session, &event.project_id, || json_event("build", &event))
-                                .await
+                    Ok(sequenced) => {
+                        if sequenced.id <= replayed_up_to {
+                            continue;
+                        }
+                        if let Some(frame) = access
+                            .frame(&pool, &session, project_filter.as_deref(), runners_visible, &sequenced.event)
+                            .await
                         {
-                            yield Ok(frame);
+                            yield Ok(frame.id(sequenced.id.to_string()));
                         }
-                    }
-                    Ok(LiveEvent::Release(event)) => {
-                        if project_filter.as_ref().is_none_or(|id| *id == event.project_id)
-                            && let Some(frame) = access
-                                .project_event(&pool, &session, &event.project_id, || json_event("release", &event))
-                                .await
-                        {
-                            yield Ok(frame);
-                        }
-                    }
-                    Ok(LiveEvent::Runner(event)) => {
-                        if runners_visible {
-                            yield Ok(json_event("runner", &event));
-                        }
-                    }
-                    Ok(LiveEvent::Resync(reason)) => {
-                        yield Ok(json_event("resync", &EventStreamResync { reason: reason.to_string() }));
                     }
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
                         warn!(skipped, "event stream receiver lagged; asking client to resync");
@@ -659,30 +875,74 @@ mod tests {
     }
 
     async fn pool() -> SqlitePool {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
-        for statement in [
+        crate::store::test_db::pool_with_sql(&[
             "INSERT INTO users (id, email, oidc_subject, role, created_at, updated_at) \
              VALUES ('u1', 'dev@example.com', 'sub', 'developer', 0, 0)",
             "INSERT INTO projects (id, name, created_by, created_at, updated_at) VALUES ('p1', 'App', 'u1', 0, 0)",
             "INSERT INTO pipelines (id, project_id, name, created_at, updated_at) VALUES ('pl1', 'p1', 'main', 0, 0)",
             "INSERT INTO runners (id, name, token_hash, status, capabilities, created_at, updated_at) \
              VALUES ('r1', 'mac', 'hash', 'online', '{}', 0, 0)",
-        ] {
-            sqlx::query(statement).execute(&pool).await.unwrap();
-        }
-        pool
+        ])
+        .await
     }
 
-    async fn next_event(rx: &mut broadcast::Receiver<LiveEvent>) -> LiveEvent {
+    async fn next_event(rx: &mut broadcast::Receiver<Sequenced>) -> LiveEvent {
         tokio::time::timeout(Duration::from_secs(3), rx.recv())
             .await
             .expect("event within timeout")
             .expect("open channel")
+            .event
+    }
+
+    fn build_event(build_id: &str) -> LiveEvent {
+        LiveEvent::Build(BuildChangedEvent {
+            build_id: build_id.to_string(),
+            project_id: "p1".to_string(),
+            build_number: 1,
+            status: "running".to_string(),
+            updated_at: 0,
+        })
+    }
+
+    fn replayed_ids(replay: Replay) -> Option<Vec<String>> {
+        match replay {
+            Replay::Events(events) => Some(
+                events
+                    .into_iter()
+                    .map(|sequenced| match sequenced.event {
+                        LiveEvent::Build(event) => event.build_id,
+                        other => panic!("unexpected {other:?}"),
+                    })
+                    .collect(),
+            ),
+            Replay::Resync => None,
+        }
+    }
+
+    #[test]
+    fn a_reconnect_replays_what_came_after_its_last_id() {
+        let hub = EventHub::new();
+        let _listener = hub.subscribe();
+        hub.publish(build_event("a"));
+        hub.publish(build_event("b"));
+        hub.publish(build_event("c"));
+        let first = hub.replay_log().recent.front().unwrap().id;
+
+        let (_rx, replay) = hub.resume(first);
+        assert_eq!(replayed_ids(replay).unwrap(), ["b", "c"]);
+        let (_rx, replay) = hub.resume(first + 2);
+        assert!(replayed_ids(replay).unwrap().is_empty());
+        // An id from before this daemon started, or from the future.
+        assert!(replayed_ids(hub.resume(1).1).is_none());
+        assert!(replayed_ids(hub.resume(first + 100).1).is_none());
+
+        // While nobody listened, changes went unseen: even the newest id
+        // must resync.
+        hub.mark_gap();
+        assert!(replayed_ids(hub.resume(first + 2).1).is_none());
+        hub.publish(build_event("d"));
+        let after_gap = hub.replay_log().recent.front().unwrap().id;
+        assert_eq!(replayed_ids(hub.resume(after_gap - 1).1).unwrap(), ["d"]);
     }
 
     #[tokio::test]
@@ -735,6 +995,52 @@ mod tests {
         }
     }
 
+    async fn insert_builds(pool: &SqlitePool, from: i64, count: i64) {
+        sqlx::query(
+            "WITH RECURSIVE n(i) AS (SELECT ?1 UNION ALL SELECT i + 1 FROM n WHERE i + 1 < ?1 + ?2) \
+             INSERT INTO builds (id, project_id, pipeline_id, build_number, status, trigger_type, queued_at, created_at, updated_at) \
+             SELECT 'b' || i, 'p1', 'pl1', i, 'queued', 'manual', ?3, ?3, ?3 FROM n",
+        )
+        .bind(from)
+        .bind(count)
+        .bind(now_unix())
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_pass_that_fails_halfway_reports_its_changes_later() {
+        let pool = pool().await;
+        let mut cursor = ChangeCursor::baseline(&pool).await.unwrap();
+        insert_builds(&pool, 1, 1).await;
+        sqlx::query("ALTER TABLE releases RENAME TO gone")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(cursor.scan(&pool).await.is_err());
+        sqlx::query("ALTER TABLE gone RENAME TO releases")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let events = cursor.scan(&pool).await.unwrap();
+        assert!(matches!(&events[..], [LiveEvent::Build(event)] if event.build_id == "b1"));
+        assert!(cursor.scan(&pool).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_change_after_a_burst_is_not_taken_for_seen() {
+        let pool = pool().await;
+        let mut cursor = ChangeCursor::baseline(&pool).await.unwrap();
+        insert_builds(&pool, 1, WATCH_BATCH_LIMIT).await;
+        let events = cursor.scan(&pool).await.unwrap();
+        assert!(matches!(events[..], [LiveEvent::Resync("burst")]));
+
+        // The next pass must not hide a change made after clients reloaded.
+        insert_builds(&pool, WATCH_BATCH_LIMIT + 1, 1).await;
+        assert!(!cursor.scan(&pool).await.unwrap().is_empty());
+    }
+
     #[tokio::test]
     async fn failed_access_check_asks_for_resync_and_is_not_cached() {
         let pool = pool().await;
@@ -745,6 +1051,7 @@ mod tests {
             role: "developer".to_string(),
             expires_at: i64::MAX,
             auth_source: crate::session::AuthSource::Session,
+            token: None,
         };
         let mut access = ProjectAccess {
             readable: HashMap::new(),
@@ -768,11 +1075,13 @@ mod tests {
     fn admission_limits_streams_per_user() {
         let hub = EventHub::new();
         let held: Vec<_> = (0..MAX_STREAMS_PER_USER)
-            .map(|_| hub.acquire("u").expect("admitted"))
+            .map(|_| hub.acquire("u", "u").expect("admitted"))
             .collect();
-        assert!(hub.acquire("u").is_none());
-        assert!(hub.acquire("v").is_some());
+        assert_eq!(hub.acquire("u", "u").err(), Some(StreamLimit::Key));
+        // Another token of the same person has its own allowance.
+        assert!(hub.acquire("u", "token:t1").is_ok());
+        assert!(hub.acquire("v", "v").is_ok());
         drop(held);
-        assert!(hub.acquire("u").is_some());
+        assert!(hub.acquire("u", "u").is_ok());
     }
 }

@@ -16,6 +16,7 @@ concurrency:
 
 env:
   RELEASE_TAG: ${{ inputs.tag }}
+  DEMO_DIST: dist/web-demo
 
 permissions:
   actions: read
@@ -24,17 +25,33 @@ permissions:
 jobs:
   source:
     name: Resolve immutable release source
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.RUNNER_LINUX || 'oore-linux' }}
     timeout-minutes: 10
     outputs:
       commit: ${{ steps.source.outputs.commit }}
+      rust-checked: ${{ steps.rust-checks.outputs.already-ran }}
     steps:
+      # The Linux release jobs run on our own runners. Fail here, before any
+      # build starts, if one of them lacks a tool the later jobs call.
+      - name: Check the Linux release tools
+        run: |
+          missing=()
+          for tool in git gh jq ssh-keygen; do
+            command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
+          done
+          if (( ${#missing[@]} > 0 )); then
+            echo "This runner is missing: ${missing[*]}" >&2
+            exit 1
+          fi
+
       - name: Check out the trusted release tools
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           ref: ${{ github.workflow_sha }}
-          sparse-checkout: tools/require-current-release.sh
+          sparse-checkout: |
+            tools/require-current-release.sh
+            tools/resolve-tag-commit.sh
           sparse-checkout-cone-mode: false
           path: trusted
 
@@ -56,77 +73,63 @@ jobs:
           }
 
           bash trusted/tools/require-current-release.sh "$REQUESTED_RELEASE_TAG"
+          commit="$(bash trusted/tools/resolve-tag-commit.sh "$REQUESTED_RELEASE_TAG")"
+          printf 'commit=%s\n' "$commit" >> "$GITHUB_OUTPUT"
 
-          read -r object_type object_sha < <(
-            gh api \
-              "repos/$GITHUB_REPOSITORY/git/ref/tags/$REQUESTED_RELEASE_TAG" \
-              --jq '[.object.type, .object.sha] | @tsv'
-          )
-          for _ in 1 2 3 4 5; do
-            case "$object_type" in
-              commit)
-                [[ "$object_sha" =~ ^[0-9a-f]{40}$ ]] || {
-                  echo 'The release tag did not resolve to a valid commit.' >&2
-                  exit 1
-                }
-                printf 'commit=%s\n' "$object_sha" >> "$GITHUB_OUTPUT"
-                exit 0
-                ;;
-              tag)
-                read -r object_type object_sha < <(
-                  gh api \
-                    "repos/$GITHUB_REPOSITORY/git/tags/$object_sha" \
-                    --jq '[.object.type, .object.sha] | @tsv'
-                )
-                ;;
-              *)
-                echo 'The release tag does not point to a commit.' >&2
-                exit 1
-                ;;
-            esac
-          done
-          echo 'The release tag has too many nested tag objects.' >&2
-          exit 1
+      # Alpha only moves through a pull request that passed "Required
+      # validation", which already ran the Rust checks on the same tree.
+      # An alpha tag on alpha skips the repeat. Stable, beta, and an alpha
+      # tag anywhere else run it.
+      - name: Decide whether the Rust checks already ran
+        id: rust-checks
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_COMMIT: ${{ steps.source.outputs.commit }}
+        run: |
+          set -euo pipefail
+          already_ran=false
+          if [[ "$RELEASE_TAG" == *-alpha.* ]]; then
+            # `behind` means that alpha contains the commit.
+            status="$(gh api "repos/$GITHUB_REPOSITORY/compare/alpha...$RELEASE_COMMIT" --jq .status)"
+            if [[ "$status" == identical || "$status" == behind ]]; then
+              already_ran=true
+              echo 'Alpha release: Required validation on the alpha pull request covered the Rust checks.'
+            fi
+          fi
+          echo "already-ran=$already_ran" >> "$GITHUB_OUTPUT"
 
   # Runs beside the Rust builds instead of before them. Nothing is signed or
   # published until it passes, because the release job needs it.
   acceptance:
     name: Hermetic release acceptance
     needs: source
-    runs-on: ${{ vars.RUNNER_MACOS || 'macos-latest' }}
+    # With the Rust checks done, only the version check is left. Keep it off
+    # the two Macs, which the Rust builds need at this moment.
+    runs-on: ${{ needs.source.outputs.rust-checked == 'true' && (vars.RUNNER_LINUX || 'oore-linux') || vars.RUNNER_MACOS || 'oore-mac' }}
     timeout-minutes: 60
+    env:
+      SKIP_RUST_ACCEPTANCE: ${{ needs.source.outputs.rust-checked }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
+          persist-credentials: false
           ref: ${{ needs.source.outputs.commit }}
 
       - name: Validate release version
         run: bash tools/validate-release-tag.sh "$RELEASE_TAG"
 
-      # Alpha only moves through a pull request that passed "Required
-      # validation", which already ran these Rust checks on the same tree.
-      # An alpha tag on alpha skips the repeat. Stable, beta, and an alpha
-      # tag anywhere else run it.
-      - name: Decide whether the Rust checks already ran
-        env:
-          RELEASE_COMMIT: ${{ needs.source.outputs.commit }}
-        run: |
-          set -euo pipefail
-          skip=false
-          if [[ "$RELEASE_TAG" == *-alpha.* ]] && git merge-base --is-ancestor "$RELEASE_COMMIT" origin/alpha; then
-            skip=true
-            echo 'Alpha release: Required validation on the alpha pull request covered the Rust checks.'
-          fi
-          echo "SKIP_RUST_ACCEPTANCE=$skip" >> "$GITHUB_ENV"
-
-      # Tags cut before rust-toolchain.toml existed build with the image's rustc.
-      - name: Install pinned Rust toolchain
+      - name: Read pinned Rust toolchain
+        id: rust-toolchain
         if: env.SKIP_RUST_ACCEPTANCE != 'true'
-        run: |
-          if [[ -f rust-toolchain.toml ]]; then
-            rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
-          fi
+        run: echo "channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+
+      # Self-hosted Macs have no preinstalled rustup guarantee (jarvis has
+      # none on the runner PATH), so install it the way Validate does.
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        if: env.SKIP_RUST_ACCEPTANCE != 'true'
+        with:
+          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
+          components: rustfmt, clippy
 
       - name: Setup Bun
         if: env.SKIP_RUST_ACCEPTANCE != 'true'
@@ -134,8 +137,11 @@ jobs:
         with:
           bun-version: 1.4.4
 
+      # Self-hosted Macs share one user's ~/.cargo, and this cache's cleanup
+      # deletes registry sources another job is compiling from. Validate skips
+      # it on self-hosted runners for the same reason.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        if: env.SKIP_RUST_ACCEPTANCE != 'true'
+        if: env.SKIP_RUST_ACCEPTANCE != 'true' && runner.environment == 'github-hosted'
         with:
           cache-bin: false
           cache-on-failure: true
@@ -144,17 +150,39 @@ jobs:
         if: env.SKIP_RUST_ACCEPTANCE != 'true'
         run: make release-smoke
 
-  # Starts once the GitHub Release is published, beside the release index
-  # and installer jobs rather than after them.
+  web:
+    needs: source
+    uses: ./.github/workflows/web.yml
+    with:
+      revision: ${{ needs.source.outputs.commit }}
+
+  docs:
+    needs: source
+    uses: ./.github/workflows/docs.yml
+    with:
+      release: true
+      revision: ${{ needs.source.outputs.commit }}
+
+  website:
+    needs: [source, publish-release]
+    uses: ./.github/workflows/website.yml
+    with:
+      revision: ${{ needs.source.outputs.commit }}
+      preview: ${{ contains(inputs.tag, '-') }}
+
   deploy:
     name: Deploy Pages
-    needs: [source, acceptance, release, publish-release]
-    runs-on: ${{ vars.RUNNER_MACOS || 'macos-latest' }}
+    needs: [source, acceptance, release, publish-release, website, web, docs]
+    env:
+      DOCS_DIST: ${{ needs.docs.outputs.dist }}
+      WEB_DIST: ${{ needs.web.outputs.dist }}
+    runs-on: ${{ vars.RUNNER_MACOS || 'oore-mac' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
           ref: ${{ needs.source.outputs.commit }}
 
       - name: Check out the trusted release tools
@@ -162,7 +190,19 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ github.workflow_sha }}
-          sparse-checkout: tools/require-current-release.sh
+          sparse-checkout: |
+            tools/require-current-release.sh
+            tools/resolve-tag-commit.sh
+            tools/deploy-pages-with-retry.sh
+            tools/stage-website.sh
+            tools/sync-install-scripts.sh
+            tools/release-lib.sh
+            tools/release-signing-key.pub
+            tools/website/
+            scripts/install.sh
+            scripts/uninstall.sh
+            scripts/google-key.sh
+            docker/compose.yaml
           sparse-checkout-cone-mode: false
           path: trusted
 
@@ -171,13 +211,50 @@ jobs:
         with:
           bun-version: 1.4.4
 
+      # Wrangler runs on Node, which the self-hosted Macs do not have.
+      - name: Setup Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          name: release-docs-dist-${{ needs.source.outputs.commit }}
+          path: ${{ env.DOCS_DIST }}
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
           name: release-web-dist-${{ needs.source.outputs.commit }}
-          path: apps/web/dist
+          path: ${{ env.WEB_DIST }}
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-demo-dist-${{ needs.source.outputs.commit }}
+          path: ${{ env.DEMO_DIST }}
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: contains(inputs.tag, '-')
+        with:
+          name: website-preview
+          path: dist/website
+
+      - name: Stage preview installer and routing
+        if: contains(inputs.tag, '-')
+        run: |
+          bash trusted/tools/stage-website.sh dist/website
+          # Pre-extraction tags deploy from their old Makefile path.
+          if [[ ! -f tools/website.commit ]]; then
+            mv dist/website apps/site/dist
+          fi
+
+      - name: Keep the self-hosted Vite manifest off Pages
+        run: |
+          if [[ -d "$WEB_DIST/.vite" ]]; then
+            mv "$WEB_DIST/.vite" dist/web-build-metadata
+          fi
 
       - name: Build and deploy Pages
         env:
@@ -189,36 +266,7 @@ jobs:
           set -euo pipefail
           tag="${RELEASE_TAG}"
 
-          resolve_tag_commit() {
-            local object_type object_sha
-            read -r object_type object_sha < <(
-              gh api \
-                "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" \
-                --jq '[.object.type, .object.sha] | @tsv'
-            )
-            for _ in 1 2 3 4 5; do
-              case "$object_type" in
-                commit) printf '%s\n' "$object_sha"; return 0 ;;
-                tag)
-                  read -r object_type object_sha < <(
-                    gh api \
-                      "repos/$GITHUB_REPOSITORY/git/tags/$object_sha" \
-                      --jq '[.object.type, .object.sha] | @tsv'
-                  )
-                  ;;
-                *) return 1 ;;
-              esac
-            done
-            return 1
-          }
-          current_tag_commit="$(resolve_tag_commit)" || {
-            echo 'The release tag does not resolve to a commit.' >&2
-            exit 1
-          }
-          [[ "$current_tag_commit" == "$RELEASE_COMMIT" ]] || {
-            echo 'The release tag moved after source resolution.' >&2
-            exit 1
-          }
+          bash trusted/tools/resolve-tag-commit.sh "$tag" "$RELEASE_COMMIT"
           # A rerun of an older run must not deploy older Pages over newer ones.
           bash trusted/tools/require-current-release.sh "$tag"
           pages_branch="stable"
@@ -238,109 +286,207 @@ jobs:
           export PAGES_COMMIT_MESSAGE="$tag"
           export WRANGLER="./node_modules/.bin/wrangler"
 
-          make build-docs
-
-          deploy_pages() {
-            local target="$1"
-            local attempt log_file delay
-            log_file="$(mktemp)"
-            trap 'rm -f "$log_file"' RETURN
-
-            for attempt in 1 2 3 4; do
-              if make "$target" 2>&1 | tee "$log_file"; then
-                return 0
-              fi
-
-              if ! grep -Eq '(HTTP status|status code:)[[:space:]]*5[0-9]{2}' "$log_file"; then
-                echo "${target} failed with a non-transient error; not retrying."
-                return 1
-              fi
-
-              if [ "$attempt" -eq 4 ]; then
-                echo "${target} still failed after ${attempt} attempts."
-                return 1
-              fi
-
-              delay=$((attempt * 15))
-              echo "${target} hit a transient Cloudflare API error; retrying in ${delay}s (${attempt}/4)."
-              sleep "$delay"
-            done
-          }
-
           # Deploy serially so one release does not burst Cloudflare's Pages API.
-          deploy_pages deploy-docs-dist
-          deploy_pages deploy-web-dist
+          bash trusted/tools/deploy-pages-with-retry.sh deploy-docs-dist
+          bash trusted/tools/deploy-pages-with-retry.sh deploy-web-dist
 
-          make build-demo
-          deploy_pages deploy-demo-dist
+          # Old deploy-demo-dist targets read the same path as deploy-web-dist.
+          if [[ -f apps/web/package.json ]]; then
+            mv apps/web/dist dist/deployed-production
+            mv "$DEMO_DIST" apps/web/dist
+          fi
+          bash trusted/tools/deploy-pages-with-retry.sh deploy-demo-dist
 
           # Stable site publication stays behind the signed-installer job.
           # Alpha and beta need a candidate preview for site acceptance.
           if [ "$pages_branch" != "stable" ]; then
-            make build-site
-            deploy_pages deploy-site-dist
+            bash trusted/tools/deploy-pages-with-retry.sh deploy-site-dist
           fi
 
+  # Our Mac runners share one machine, so two jobs would only compete for its
+  # cores and build every macro twice. One Cargo run builds both targets.
   rust:
-    name: Build Rust (${{ matrix.arch }})
+    name: Build Rust (macOS)
     needs: source
-    runs-on: ${{ vars.RUNNER_MACOS || 'macos-latest' }}
+    runs-on: ${{ vars.RUNNER_MACOS || 'oore-mac' }}
     timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: arm64
-            target: aarch64-apple-darwin
-          - arch: x86_64
-            target: x86_64-apple-darwin
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           ref: ${{ needs.source.outputs.commit }}
 
-      # Tags cut before rust-toolchain.toml existed build with the image's rustc.
-      - name: Install pinned Rust toolchain
-        run: |
-          if [[ -f rust-toolchain.toml ]]; then
-            rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
-          fi
+      - name: Read pinned Rust toolchain
+        id: rust-toolchain
+        run: echo "channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
 
-      - name: Setup Rust target
-        run: rustup target add "${{ matrix.target }}"
+      # Self-hosted Macs have no preinstalled rustup guarantee, so install the
+      # pinned toolchain and target the way Validate does.
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
 
+      # See the acceptance job: never on self-hosted runners.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: runner.environment == 'github-hosted'
         with:
           cache-bin: false
           cache-on-failure: true
           cache-workspace-crates: true
-          key: ${{ matrix.target }}
+          key: darwin
+
+      # Alpha and beta builds start from what this runner's last release
+      # compiled, so Cargo builds only what changed. Cargo tells that from file
+      # times, which differ between checkouts: a directory shared by two runners
+      # could ship an old binary. Stable always builds from nothing.
+      - name: Start from this runner's last release build
+        if: runner.environment == 'self-hosted' && contains(inputs.tag, '-')
+        run: |
+          set -euo pipefail
+          target_dir="$HOME/.cache/oore-ci/release-target/$RUNNER_NAME"
+          mkdir -p "$target_dir"
+          # Start over when old builds have piled up.
+          if (( $(du -sk "$target_dir" | cut -f1) > 10 * 1024 * 1024 )); then
+            rm -rf "$target_dir"
+            mkdir -p "$target_dir"
+          fi
+          echo "CARGO_TARGET_DIR=$target_dir" >> "$GITHUB_ENV"
 
       - name: Build Rust
         run: |
-          cargo build --release -p oored -p oore --target "${{ matrix.target }}" --locked
-          mkdir -p dist/rust
-          cp "target/${{ matrix.target }}/release/oored" dist/rust/oored
-          cp "target/${{ matrix.target }}/release/oore" dist/rust/oore
+          set -euo pipefail
+          cargo build --release -p oored -p oore --locked \
+            --target aarch64-apple-darwin --target x86_64-apple-darwin
+          for pair in arm64:aarch64-apple-darwin x86_64:x86_64-apple-darwin; do
+            arch="${pair%%:*}"
+            built="${CARGO_TARGET_DIR:-target}/${pair#*:}/release"
+            mkdir -p "dist/rust/$arch"
+            cp "$built/oored" "$built/oore" "dist/rust/$arch/"
+          done
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: rust-${{ matrix.arch }}-${{ needs.source.outputs.commit }}
-          path: dist/rust
+          name: rust-arm64-${{ needs.source.outputs.commit }}
+          path: dist/rust/arm64
           if-no-files-found: error
 
-  release:
-    name: Build release assets
-    needs: [source, acceptance, rust]
-    runs-on: ${{ vars.RUNNER_MACOS || 'macos-latest' }}
-    timeout-minutes: 45
-    permissions:
-      actions: read
-      contents: read
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rust-x86_64-${{ needs.source.outputs.commit }}
+          path: dist/rust/x86_64
+          if-no-files-found: error
+
+  # Linux gets the CLI only (the cli-only profile), linked statically against
+  # musl so it runs in any distribution or container. Both architectures are
+  # cross-built on the self-hosted Linux runner with Zig as the C compiler and
+  # linker, so the job needs no root access and no arm64 machine.
+  rust-linux:
+    name: Build Linux CLI
+    needs: source
+    runs-on: ${{ vars.RUNNER_LINUX || 'oore-linux' }}
+    timeout-minutes: 60
+    env:
+      ZIG_VERSION: 0.14.1
+      ZIG_SHA256: 24aeeec8af16c381934a6cd7d95c807a8cb2cf7df9fa40d359aa884195c4716c
+      CARGO_ZIGBUILD_VERSION: 0.25.1
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ needs.source.outputs.commit }}
+
+      - name: Read pinned Rust toolchain
+        id: rust-toolchain
+        run: echo "channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+
+      # Same as the macOS builds: the self-hosted runner has no preinstalled
+      # rustup guarantee.
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
+          targets: x86_64-unknown-linux-musl, aarch64-unknown-linux-musl
+
+      - name: Install Zig and cargo-zigbuild
+        run: |
+          set -euo pipefail
+          tools="$RUNNER_TEMP/linux-cli-tools"
+          mkdir -p "$tools"
+          curl -fsSL -o "$tools/zig.tar.xz" \
+            "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
+          printf '%s  %s\n' "$ZIG_SHA256" "$tools/zig.tar.xz" | sha256sum --check --strict
+          tar -xJf "$tools/zig.tar.xz" -C "$tools"
+          echo "$tools/zig-x86_64-linux-${ZIG_VERSION}" >> "$GITHUB_PATH"
+          cargo install --locked --root "$tools/cargo" "cargo-zigbuild@${CARGO_ZIGBUILD_VERSION}"
+          echo "$tools/cargo/bin" >> "$GITHUB_PATH"
+
+      # See the acceptance job: never on self-hosted runners.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: runner.environment == 'github-hosted'
+        with:
+          cache-bin: false
+          cache-on-failure: true
+          cache-workspace-crates: true
+          key: linux-musl
+
+      - name: Build Linux CLI
+        run: |
+          set -euo pipefail
+          # One run builds both: each build has long stretches on one core.
+          packages=(-p oore)
+          # The daemon runs on Linux in the Docker image, which older tags
+          # do not have.
+          [[ ! -f docker/Dockerfile ]] || packages+=(-p oored)
+          cargo zigbuild --release "${packages[@]}" --locked \
+            --target aarch64-unknown-linux-musl --target x86_64-unknown-linux-musl
+          for pair in arm64:aarch64-unknown-linux-musl x86_64:x86_64-unknown-linux-musl; do
+            arch="${pair%%:*}"
+            target="${pair#*:}"
+            binary="target/$target/release/oore"
+            file "$binary"
+            file "$binary" | grep -Eq 'static(ally|-pie) linked' || {
+              echo "The $arch Linux CLI is not statically linked." >&2
+              exit 1
+            }
+            mkdir -p "dist/rust-linux/$arch"
+            cp "$binary" "dist/rust-linux/$arch/oore"
+            # Kept apart from the CLI, whose archive takes no other files.
+            mkdir -p "dist/daemon-linux/$arch"
+            [[ ! -f docker/Dockerfile ]] || cp "target/$target/release/oored" "dist/daemon-linux/$arch/oored"
+          done
+          # The runner is x86_64, so only that build can run here.
+          dist/rust-linux/x86_64/oore --help > /dev/null
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rust-linux-arm64-${{ needs.source.outputs.commit }}
+          path: dist/rust-linux/arm64
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rust-linux-x86_64-${{ needs.source.outputs.commit }}
+          path: dist/rust-linux/x86_64
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: daemon-linux-${{ needs.source.outputs.commit }}
+          path: dist/daemon-linux
+          if-no-files-found: ignore
+
+  # Compiling and signing the macOS launchers needs a Mac. Packaging does not.
+  web-launchers:
+    name: Build web launchers
+    needs: [source, web]
+    env:
+      WEB_DIST: ${{ needs.web.outputs.dist }}
+    runs-on: ${{ vars.RUNNER_MACOS || 'oore-mac' }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
           ref: ${{ needs.source.outputs.commit }}
 
       - name: Setup Bun
@@ -348,27 +494,13 @@ jobs:
         with:
           bun-version: 1.4.4
 
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: rust-arm64-${{ needs.source.outputs.commit }}
-          path: dist/rust/arm64
-
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: rust-x86_64-${{ needs.source.outputs.commit }}
-          path: dist/rust/x86_64
-
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
-      - name: Build web
-        run: make build-web
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-web-dist-${{ needs.source.outputs.commit }}
-          path: apps/web/dist
-          if-no-files-found: error
+          path: ${{ env.WEB_DIST }}
 
       - name: Compile standalone web server
         run: make compile-web-release-launchers WEB_RELEASE_OUTPUT=dist
@@ -381,31 +513,90 @@ jobs:
             x86_64) launcher=dist/oore-web-x86_64 ;;
             *) echo "Unsupported release runner architecture: $(uname -m)" >&2; exit 1 ;;
           esac
+          bash tools/validate-standalone-web.sh "$launcher"
 
-          "$launcher" validate-config \
-            --listen 100.64.10.30:4174 \
-            --backend-url http://100.64.10.20:8787 \
-            --browser-transport-protected \
-            --backend-transport-protected \
-            --dist-dir apps/web/dist
+      # Check the installed layout without the build-time dist override.
+      - name: Check the installed layout
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/installed-layout"
+          rm -rf "$root"
+          mkdir -p "$root/bin"
+          install -m 0755 "dist/oore-web-$(uname -m)" "$root/bin/oore-web"
+          cp -R "$WEB_DIST" "$root/web-dist"
+          env -u OORE_WEB_DIST_DIR "$root/bin/oore-web" validate-config \
+            --listen 127.0.0.1:4173 --backend-url http://127.0.0.1:8787
+          rm -rf "$root"
 
-          if "$launcher" validate-config \
-            --listen 100.64.10.30:4174 \
-            --backend-url http://100.64.10.20:8787 \
-            --browser-transport-protected \
-            --dist-dir apps/web/dist; then
-            echo 'Standalone launcher accepted an unprotected remote HTTP backend.' >&2
-            exit 1
-          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: web-launchers-${{ needs.source.outputs.commit }}
+          path: dist/oore-web-*
+          if-no-files-found: error
 
-          if "$launcher" validate-config \
-            --listen 100.64.10.30:4174 \
-            --backend-url http://100.64.10.20:8787 \
-            --backend-transport-protected \
-            --dist-dir apps/web/dist; then
-            echo 'Standalone launcher accepted an unprotected non-loopback listener.' >&2
-            exit 1
-          fi
+  release:
+    name: Build release assets
+    needs: [source, acceptance, rust, rust-linux, web-launchers, web, docs]
+    env:
+      WEB_DIST: ${{ needs.web.outputs.dist }}
+    # This job only moves and compresses files: 60 MB in, 380 MB out. Our own
+    # machines download from GitHub's artifact storage at about 2 MB/s, and a
+    # GitHub-hosted machine sits next to it. It holds no secret.
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ needs.source.outputs.commit }}
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rust-arm64-${{ needs.source.outputs.commit }}
+          path: dist/rust/arm64
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rust-x86_64-${{ needs.source.outputs.commit }}
+          path: dist/rust/x86_64
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rust-linux-arm64-${{ needs.source.outputs.commit }}
+          path: dist/rust/linux-arm64
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rust-linux-x86_64-${{ needs.source.outputs.commit }}
+          path: dist/rust/linux-x86_64
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: web-launchers-${{ needs.source.outputs.commit }}
+          path: dist
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-web-dist-${{ needs.source.outputs.commit }}
+          path: ${{ env.WEB_DIST }}
+
+      # A tag cut before this job moved to Linux has a packaging script that
+      # only runs on macOS.
+      - name: Check out the trusted packaging script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.workflow_sha }}
+          sparse-checkout: tools/package-release-assets.sh
+          sparse-checkout-cone-mode: false
+          path: trusted
+
+      - name: Use the trusted packaging script
+        run: cp trusted/tools/package-release-assets.sh tools/package-release-assets.sh
 
       - name: Package release tarballs
         run: |
@@ -414,76 +605,46 @@ jobs:
           ver="${tag#v}"
           mkdir -p "dist/releases/$tag"
 
-          stage_arm="dist/stage-arm64"
-          stage_x64="dist/stage-x86_64"
-          stage_cli_arm="dist/stage-cli-darwin-arm64"
-          stage_cli_x64="dist/stage-cli-darwin-x86_64"
-          stage_web_darwin_arm="dist/stage-web-darwin-arm64"
-          stage_web_darwin_x64="dist/stage-web-darwin-x86_64"
-          stage_web_linux_arm="dist/stage-web-linux-arm64"
-          stage_web_linux_x64="dist/stage-web-linux-x86_64"
-          rm -rf "$stage_arm" "$stage_x64" "$stage_cli_arm" "$stage_cli_x64" "$stage_web_darwin_arm" "$stage_web_darwin_x64" "$stage_web_linux_arm" "$stage_web_linux_x64"
-          mkdir -p "$stage_arm/bin" "$stage_x64/bin"
-          mkdir -p "$stage_cli_arm/bin" "$stage_cli_x64/bin"
-          mkdir -p "$stage_web_darwin_arm/bin" "$stage_web_darwin_x64/bin"
-          mkdir -p "$stage_web_linux_arm/bin" "$stage_web_linux_x64/bin"
+          stage_bundle() {
+            local dir="$1" web="$2" spec
+            shift 2
+            rm -rf "$dir"
+            mkdir -p "$dir/bin"
+            for spec in "$@"; do
+              install -m 0755 "${spec%%:*}" "$dir/bin/${spec#*:}"
+            done
+            [[ "$web" == true ]] && cp -R "$WEB_DIST" "$dir/web-dist"
+            cp LICENSE "$dir/LICENSE"
+            printf '%s\n' "$ver" > "$dir/VERSION"
+          }
 
-          install -m 0755 "dist/rust/arm64/oored" "$stage_arm/bin/oored"
-          install -m 0755 "dist/rust/arm64/oore"  "$stage_arm/bin/oore"
-          install -m 0755 "dist/oore-web-arm64" "$stage_arm/bin/oore-web"
-          cp -R "apps/web/dist" "$stage_arm/web-dist"
-          cp "LICENSE" "$stage_arm/LICENSE"
-          printf '%s\n' "$ver" > "$stage_arm/VERSION"
+          for arch in arm64 x86_64; do
+            stage_bundle "dist/stage-$arch" true \
+              "dist/rust/$arch/oored:oored" "dist/rust/$arch/oore:oore" "dist/oore-web-$arch:oore-web"
+            stage_bundle "dist/stage-cli-darwin-$arch" false "dist/rust/$arch/oore:oore"
+            stage_bundle "dist/stage-web-darwin-$arch" true "dist/oore-web-$arch:oore-web"
+            stage_bundle "dist/stage-web-linux-$arch" true "dist/oore-web-linux-$arch:oore-web"
+            stage_bundle "dist/stage-cli-linux-$arch" false "dist/rust/linux-$arch/oore:oore"
+            [[ -x "dist/stage-$arch/bin/oore" && -x "dist/stage-$arch/bin/oored" && -x "dist/stage-$arch/bin/oore-web" ]]
+          done
 
-          install -m 0755 "dist/rust/x86_64/oored" "$stage_x64/bin/oored"
-          install -m 0755 "dist/rust/x86_64/oore"  "$stage_x64/bin/oore"
-          install -m 0755 "dist/oore-web-x86_64" "$stage_x64/bin/oore-web"
-          cp -R "apps/web/dist" "$stage_x64/web-dist"
-          cp "LICENSE" "$stage_x64/LICENSE"
-          printf '%s\n' "$ver" > "$stage_x64/VERSION"
-
-          install -m 0755 "dist/rust/arm64/oore" "$stage_cli_arm/bin/oore"
-          cp "LICENSE" "$stage_cli_arm/LICENSE"
-          printf '%s\n' "$ver" > "$stage_cli_arm/VERSION"
-
-          install -m 0755 "dist/rust/x86_64/oore" "$stage_cli_x64/bin/oore"
-          cp "LICENSE" "$stage_cli_x64/LICENSE"
-          printf '%s\n' "$ver" > "$stage_cli_x64/VERSION"
-
-          install -m 0755 "dist/oore-web-arm64" "$stage_web_darwin_arm/bin/oore-web"
-          cp -R "apps/web/dist" "$stage_web_darwin_arm/web-dist"
-          cp "LICENSE" "$stage_web_darwin_arm/LICENSE"
-          printf '%s\n' "$ver" > "$stage_web_darwin_arm/VERSION"
-
-          install -m 0755 "dist/oore-web-x86_64" "$stage_web_darwin_x64/bin/oore-web"
-          cp -R "apps/web/dist" "$stage_web_darwin_x64/web-dist"
-          cp "LICENSE" "$stage_web_darwin_x64/LICENSE"
-          printf '%s\n' "$ver" > "$stage_web_darwin_x64/VERSION"
-
-          install -m 0755 "dist/oore-web-linux-arm64" "$stage_web_linux_arm/bin/oore-web"
-          cp -R "apps/web/dist" "$stage_web_linux_arm/web-dist"
-          cp "LICENSE" "$stage_web_linux_arm/LICENSE"
-          printf '%s\n' "$ver" > "$stage_web_linux_arm/VERSION"
-
-          install -m 0755 "dist/oore-web-linux-x86_64" "$stage_web_linux_x64/bin/oore-web"
-          cp -R "apps/web/dist" "$stage_web_linux_x64/web-dist"
-          cp "LICENSE" "$stage_web_linux_x64/LICENSE"
-          printf '%s\n' "$ver" > "$stage_web_linux_x64/VERSION"
-
-          [[ -x "$stage_arm/bin/oore" && -x "$stage_arm/bin/oored" && -x "$stage_arm/bin/oore-web" ]]
-          [[ -x "$stage_x64/bin/oore" && -x "$stage_x64/bin/oored" && -x "$stage_x64/bin/oore-web" ]]
+          # The Mac checked its own launchers; this machine can run one more.
+          env -u OORE_WEB_DIST_DIR dist/stage-web-linux-x86_64/bin/oore-web validate-config \
+            --listen 127.0.0.1:4173 --backend-url http://127.0.0.1:8787
 
           make package-release-assets \
             RELEASE_TAG="$tag" \
             RELEASE_OUTPUT="dist/releases/$tag" \
-            RELEASE_FULL_ARM64_STAGE="$stage_arm" \
-            RELEASE_FULL_X86_64_STAGE="$stage_x64" \
-            RELEASE_CLI_ARM64_STAGE="$stage_cli_arm" \
-            RELEASE_CLI_X86_64_STAGE="$stage_cli_x64" \
-            RELEASE_WEB_DARWIN_ARM64_STAGE="$stage_web_darwin_arm" \
-            RELEASE_WEB_DARWIN_X86_64_STAGE="$stage_web_darwin_x64" \
-            RELEASE_WEB_LINUX_ARM64_STAGE="$stage_web_linux_arm" \
-            RELEASE_WEB_LINUX_X86_64_STAGE="$stage_web_linux_x64"
+            RELEASE_FULL_ARM64_STAGE="dist/stage-arm64" \
+            RELEASE_FULL_X86_64_STAGE="dist/stage-x86_64" \
+            RELEASE_CLI_ARM64_STAGE="dist/stage-cli-darwin-arm64" \
+            RELEASE_CLI_X86_64_STAGE="dist/stage-cli-darwin-x86_64" \
+            RELEASE_WEB_DARWIN_ARM64_STAGE="dist/stage-web-darwin-arm64" \
+            RELEASE_WEB_DARWIN_X86_64_STAGE="dist/stage-web-darwin-x86_64" \
+            RELEASE_WEB_LINUX_ARM64_STAGE="dist/stage-web-linux-arm64" \
+            RELEASE_WEB_LINUX_X86_64_STAGE="dist/stage-web-linux-x86_64" \
+            RELEASE_CLI_LINUX_ARM64_STAGE="dist/stage-cli-linux-arm64" \
+            RELEASE_CLI_LINUX_X86_64_STAGE="dist/stage-cli-linux-x86_64"
 
       - name: Generate release notes
         env:
@@ -543,17 +704,37 @@ jobs:
           rm -f "$source_file"
           printf '%s\n' "$RELEASE_COMMIT" > "$source_file"
 
-      - name: Upload unsigned release assets
+      # The signer reads and signs only the checksums, so they travel apart
+      # from the tarballs. The publish job checks the tarballs against them.
+      - name: Set the unsigned checksums apart
+        run: |
+          set -euo pipefail
+          mkdir -p dist/unsigned-checksums
+          mv "dist/releases/$RELEASE_TAG/oore_${RELEASE_TAG#v}_checksums.txt" \
+            "dist/releases/$RELEASE_TAG/SOURCE_COMMIT" dist/unsigned-checksums/
+
+      - name: Upload unsigned checksums
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: unsigned-release-assets-${{ needs.source.outputs.commit }}
+          name: unsigned-release-checksums-${{ needs.source.outputs.commit }}
+          path: dist/unsigned-checksums
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload release assets
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets-${{ needs.source.outputs.commit }}
           path: dist/releases/${{ env.RELEASE_TAG }}
+          # The tarballs are compressed already.
+          compression-level: 0
           if-no-files-found: error
           retention-days: 7
 
   sign-release-assets:
-    name: Sign release assets
+    name: Sign release checksums
     needs: [source, release]
+    # The signing key stays off the self-hosted runners.
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment: release-signing
@@ -568,8 +749,8 @@ jobs:
           ref: ${{ github.workflow_sha }}
       - uses: ./.github/actions/sign-release-metadata
         with:
-          artifact-name: unsigned-release-assets-${{ needs.source.outputs.commit }}
-          output-artifact-name: signed-release-assets-${{ needs.source.outputs.commit }}
+          artifact-name: unsigned-release-checksums-${{ needs.source.outputs.commit }}
+          output-artifact-name: signed-release-checksums-${{ needs.source.outputs.commit }}
           release-commit: ${{ needs.source.outputs.commit }}
           release-tag: ${{ inputs.tag }}
           signing-kind: release-manifest
@@ -578,6 +759,7 @@ jobs:
   publish-release:
     name: Publish GitHub Release
     needs: [source, sign-release-assets]
+    # Next to the artifact storage, see the release job.
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment: release-publication
@@ -585,11 +767,44 @@ jobs:
       actions: read
       contents: write
     steps:
-      - name: Download signed release assets
+      - name: Check out the trusted release tools
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.workflow_sha }}
+          sparse-checkout: tools/resolve-tag-commit.sh
+          sparse-checkout-cone-mode: false
+          path: trusted
+
+      - name: Download release assets
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: signed-release-assets-${{ needs.source.outputs.commit }}
+          name: release-assets-${{ needs.source.outputs.commit }}
           path: dist/releases/${{ env.RELEASE_TAG }}
+
+      - name: Download signed checksums
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signed-release-checksums-${{ needs.source.outputs.commit }}
+          path: dist/releases/${{ env.RELEASE_TAG }}
+
+      # The tarballs never pass through the signer. Publish only the exact
+      # set of files that the signed checksums name.
+      - name: Check the assets against the signed checksums
+        run: |
+          set -euo pipefail
+          cd "dist/releases/$RELEASE_TAG"
+          checksums="oore_${RELEASE_TAG#v}_checksums.txt"
+          [[ -s "$checksums" && -s "$checksums.sig" ]] || {
+            echo 'The signed checksums are missing.' >&2
+            exit 1
+          }
+          sha256sum --check --strict "$checksums"
+          diff <(awk '{print $2}' "$checksums" | LC_ALL=C sort) \
+            <(printf '%s\n' *.tar.gz | LC_ALL=C sort) || {
+              echo 'The release assets are not the files the checksums name.' >&2
+              exit 1
+            }
 
       - name: Create GitHub Release
         env:
@@ -634,36 +849,7 @@ jobs:
             return 1
           }
 
-          resolve_tag_commit() {
-            local object_type object_sha
-            read -r object_type object_sha < <(
-              gh api \
-                "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" \
-                --jq '[.object.type, .object.sha] | @tsv'
-            )
-            for _ in 1 2 3 4 5; do
-              case "$object_type" in
-                commit) printf '%s\n' "$object_sha"; return 0 ;;
-                tag)
-                  read -r object_type object_sha < <(
-                    gh api \
-                      "repos/$GITHUB_REPOSITORY/git/tags/$object_sha" \
-                      --jq '[.object.type, .object.sha] | @tsv'
-                  )
-                  ;;
-                *) return 1 ;;
-              esac
-            done
-            return 1
-          }
-          current_tag_commit="$(resolve_tag_commit)" || {
-            echo 'The release tag does not resolve to a commit.' >&2
-            exit 1
-          }
-          [[ "$current_tag_commit" == "$RELEASE_COMMIT" ]] || {
-            echo 'The release tag moved after source resolution.' >&2
-            exit 1
-          }
+          bash trusted/tools/resolve-tag-commit.sh "$tag" "$RELEASE_COMMIT"
 
           require_immutable_release_policy
 
@@ -774,10 +960,100 @@ jobs:
           fi
           require_published_release_is_immutable
 
+  # Last, so that a registry that refuses cannot hold up the release itself.
+  docker-images:
+    name: Publish Docker images
+    needs: [source, rust-linux, web, web-launchers, publish-release]
+    # Next to the artifact storage, see the release job.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ needs.source.outputs.commit }}
+
+      - name: Check that this tag has Docker images
+        id: docker
+        run: "[[ ! -f docker/Dockerfile ]] || echo build=true >> \"$GITHUB_OUTPUT\""
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: steps.docker.outputs.build
+        with:
+          name: rust-linux-x86_64-${{ needs.source.outputs.commit }}
+          path: dist/linux/amd64
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: steps.docker.outputs.build
+        with:
+          name: rust-linux-arm64-${{ needs.source.outputs.commit }}
+          path: dist/linux/arm64
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: steps.docker.outputs.build
+        with:
+          name: daemon-linux-${{ needs.source.outputs.commit }}
+          path: dist/daemon
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: steps.docker.outputs.build
+        with:
+          name: web-launchers-${{ needs.source.outputs.commit }}
+          path: dist/web
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: steps.docker.outputs.build
+        with:
+          name: release-web-dist-${{ needs.source.outputs.commit }}
+          path: dist/web-dist
+
+      - name: Lay out the files of each architecture
+        if: steps.docker.outputs.build
+        run: |
+          set -euo pipefail
+          for pair in amd64:x86_64 arm64:arm64; do
+            cp "dist/daemon/${pair#*:}/oored" "dist/linux/${pair%%:*}/oored"
+            cp "dist/web/oore-web-linux-${pair#*:}" "dist/linux/${pair%%:*}/oore-web"
+          done
+          make docker-context DOCKER_WEB_DIST=dist/web-dist \
+            DOCKER_BINARIES='amd64=dist/linux/amd64 arm64=dist/linux/arm64'
+
+      - name: Build and push
+        if: steps.docker.outputs.build
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<< "$GITHUB_TOKEN"
+          # This builder brings its own emulator for the arm64 image.
+          docker buildx create --use
+          case "$RELEASE_TAG" in
+            *-alpha.*) channel=alpha ;;
+            *-beta.*) channel=beta ;;
+            *) channel=stable ;;
+          esac
+          tag="${channel/stable/latest}"
+          push() {
+            local target="$1" name="ghcr.io/${GITHUB_REPOSITORY_OWNER}/$2" platforms="$3"
+            docker buildx build dist/docker --file docker/Dockerfile \
+              --target "$target" --platform "$platforms" --push \
+              --build-arg "RELEASE=${RELEASE_TAG#v}" --build-arg "CHANNEL=$channel" \
+              --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+              --label "org.opencontainers.image.version=${RELEASE_TAG#v}" \
+              --tag "$name:${RELEASE_TAG#v}" --tag "$name:$tag"
+          }
+          push server oore linux/amd64,linux/arm64
+          # Google makes no Android build tools for Linux on Arm.
+          push runner oore-android linux/amd64
+
   release-index:
     name: Build release index
     needs: [source, publish-release]
-    runs-on: ${{ vars.RUNNER_MACOS || 'macos-latest' }}
+    runs-on: ${{ vars.RUNNER_LINUX || 'oore-linux' }}
     timeout-minutes: 15
     permissions:
       actions: read
@@ -786,6 +1062,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
           ref: ${{ needs.source.outputs.commit }}
 
       - name: Setup Bun
@@ -839,6 +1116,7 @@ jobs:
   sign-release-index:
     name: Sign release index
     needs: [source, release-index]
+    # The signing key stays off the self-hosted runners.
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment: release-signing
@@ -862,40 +1140,19 @@ jobs:
 
   deploy-installer:
     name: Deploy signed installer
-    needs: [source, sign-release-index]
-    runs-on: ${{ vars.RUNNER_MACOS || 'macos-latest' }}
+    # Runs while the index is built and signed. The index job waits for it.
+    needs: [source, publish-release, website]
+    runs-on: ${{ vars.RUNNER_MACOS || 'oore-mac' }}
     timeout-minutes: 20
     permissions:
       actions: read
       contents: read
     steps:
-      - name: Resolve the published stable site source
-        id: site-source
-        env:
-          GH_TOKEN: ${{ github.token }}
-        # Build the site from the newest published stable release, not the
-        # moving stable branch, so an alpha release never ships stable
-        # content that has not been released.
-        run: |
-          set -euo pipefail
-          stable_tag="$(
-            gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
-              --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' |
-              { grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true; } | sort -V | tail -n1
-          )"
-          if [[ -n "$stable_tag" ]]; then
-            printf 'ref=refs/tags/%s\n' "$stable_tag" >> "$GITHUB_OUTPUT"
-          else
-            echo '::warning::No stable release is published yet. Building the site from the stable branch.'
-            printf 'ref=refs/heads/stable\n' >> "$GITHUB_OUTPUT"
-          fi
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-          ref: ${{ steps.site-source.outputs.ref }}
-          path: site-source
+      # The self-hosted Macs reuse workspaces, and other jobs check out a
+      # sparse `trusted` holding one script. A checkout into that directory
+      # keeps its sparse pattern, so the installer scripts go missing.
+      - name: Remove an earlier sparse trusted checkout
+        run: rm -rf trusted
 
       - name: Check out the trusted installer source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -910,23 +1167,23 @@ jobs:
         with:
           bun-version: 1.4.4
 
-      - name: Install dependencies
-        working-directory: site-source
-        run: bun install --frozen-lockfile
+      # Wrangler runs on Node, which the self-hosted Macs do not have.
+      - name: Setup Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
 
       - name: Install trusted deploy dependencies
         working-directory: trusted
         run: bun install --frozen-lockfile
 
-      - name: Build signed installer
-        run: |
-          set -euo pipefail
-          # Build stable site content, then replace only the public installer
-          # endpoints with scripts generated from the protected master commit.
-          bash trusted/tools/sync-install-scripts.sh
-          make -C site-source build-site
-          install -m 0644 trusted/apps/site/public/install site-source/apps/site/dist/install
-          install -m 0644 trusted/apps/site/public/uninstall site-source/apps/site/dist/uninstall
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: website-stable
+          path: trusted/dist/website
+
+      - name: Stage protected installer and routing
+        run: bash trusted/tools/stage-website.sh trusted/dist/website
 
       - name: Deploy signed installer
         env:
@@ -938,52 +1195,27 @@ jobs:
         run: |
           set -euo pipefail
 
-          resolve_tag_commit() {
-            local object_type object_sha
-            read -r object_type object_sha < <(
-              gh api \
-                "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG" \
-                --jq '[.object.type, .object.sha] | @tsv'
-            )
-            for _ in 1 2 3 4 5; do
-              case "$object_type" in
-                commit) printf '%s\n' "$object_sha"; return 0 ;;
-                tag)
-                  read -r object_type object_sha < <(
-                    gh api \
-                      "repos/$GITHUB_REPOSITORY/git/tags/$object_sha" \
-                      --jq '[.object.type, .object.sha] | @tsv'
-                  )
-                  ;;
-                *) return 1 ;;
-              esac
-            done
-            return 1
-          }
-          current_tag_commit="$(resolve_tag_commit)" || {
-            echo 'The release tag does not resolve to a commit.' >&2
-            exit 1
-          }
-          [[ "$current_tag_commit" == "$RELEASE_COMMIT" ]] || {
-            echo 'The release tag moved after source resolution.' >&2
-            exit 1
-          }
+          bash trusted/tools/resolve-tag-commit.sh "$RELEASE_TAG" "$RELEASE_COMMIT"
           # Every channel shares the installer, so only the most recently
           # published release may deploy it.
           bash trusted/tools/require-current-release.sh "$RELEASE_TAG" --most-recent
 
-          PAGES_COMMIT_HASH="$(git -C site-source rev-parse HEAD)"
+          # On detached checkouts Wrangler infers "HEAD", a preview deployment.
+          PAGES_COMMIT_HASH="$RELEASE_COMMIT"
           "$GITHUB_WORKSPACE/trusted/node_modules/.bin/wrangler" pages deploy \
-            site-source/apps/site/dist \
-            --project-name=oore \
+            trusted/dist/website \
+            --project-name=oore --branch=stable \
             --commit-hash="$PAGES_COMMIT_HASH" \
             --commit-message="$PAGES_COMMIT_MESSAGE" \
             --commit-dirty=true
 
+      - name: Verify production installer endpoints before publishing the index
+        run: bash trusted/tools/verify-live-installer.sh trusted/dist/website
+
   deploy-release-index:
     name: Deploy release index
     needs: [source, sign-release-index, deploy-installer]
-    runs-on: ${{ vars.RUNNER_MACOS || 'macos-latest' }}
+    runs-on: ${{ vars.RUNNER_MACOS || 'oore-mac' }}
     timeout-minutes: 20
     permissions:
       actions: read
@@ -992,6 +1224,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
           ref: ${{ needs.source.outputs.commit }}
 
       - name: Check out the trusted release tools
@@ -999,7 +1232,10 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ github.workflow_sha }}
-          sparse-checkout: tools/require-current-release.sh
+          sparse-checkout: |
+            tools/require-current-release.sh
+            tools/resolve-tag-commit.sh
+            tools/deploy-pages-with-retry.sh
           sparse-checkout-cone-mode: false
           path: trusted
 
@@ -1007,6 +1243,12 @@ jobs:
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: 1.4.4
+
+      # Wrangler runs on Node, which the self-hosted Macs do not have.
+      - name: Setup Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
 
       - name: Install dependencies
         run: bun install --frozen-lockfile
@@ -1027,36 +1269,7 @@ jobs:
           WRANGLER: ./node_modules/.bin/wrangler
         run: |
           set -euo pipefail
-          resolve_tag_commit() {
-            local object_type object_sha
-            read -r object_type object_sha < <(
-              gh api \
-                "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG" \
-                --jq '[.object.type, .object.sha] | @tsv'
-            )
-            for _ in 1 2 3 4 5; do
-              case "$object_type" in
-                commit) printf '%s\n' "$object_sha"; return 0 ;;
-                tag)
-                  read -r object_type object_sha < <(
-                    gh api \
-                      "repos/$GITHUB_REPOSITORY/git/tags/$object_sha" \
-                      --jq '[.object.type, .object.sha] | @tsv'
-                  )
-                  ;;
-                *) return 1 ;;
-              esac
-            done
-            return 1
-          }
-          current_tag_commit="$(resolve_tag_commit)" || {
-            echo 'The release tag does not resolve to a commit.' >&2
-            exit 1
-          }
-          [[ "$current_tag_commit" == "$RELEASE_COMMIT" ]] || {
-            echo 'The release tag moved after source resolution.' >&2
-            exit 1
-          }
+          bash trusted/tools/resolve-tag-commit.sh "$RELEASE_TAG" "$RELEASE_COMMIT"
           [[ ! -e dist/release-index/SOURCE_COMMIT ]] || {
             echo 'The internal release source marker was not removed.' >&2
             exit 1
@@ -1067,15 +1280,4 @@ jobs:
 
           PAGES_COMMIT_HASH="$RELEASE_COMMIT"
           export PAGES_COMMIT_HASH
-          log_file="$(mktemp)"
-          trap 'rm -f "$log_file"' EXIT
-
-          for attempt in 1 2 3 4; do
-            if make deploy-release-index-dist 2>&1 | tee "$log_file"; then
-              exit 0
-            fi
-            if ! grep -Eq '(HTTP status|status code:)[[:space:]]*5[0-9]{2}' "$log_file" || [ "$attempt" -eq 4 ]; then
-              exit 1
-            fi
-            sleep $((attempt * 15))
-          done
+          bash trusted/tools/deploy-pages-with-retry.sh deploy-release-index-dist

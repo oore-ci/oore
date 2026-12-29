@@ -24,12 +24,10 @@ signer_identity='release@oore.build'
 temporary="$(mktemp -d "${TMPDIR:-/tmp}/oore-release-sign.XXXXXX")"
 trap 'rm -rf "$temporary"' EXIT
 
-for command_name in ssh-keygen awk chmod rm mktemp; do
-  command -v "$command_name" >/dev/null 2>&1 || {
-    echo "$command_name is required to sign an Oore release manifest." >&2
-    exit 1
-  }
-done
+command -v ssh-keygen >/dev/null 2>&1 || {
+  echo "ssh-keygen is required to sign an Oore release manifest." >&2
+  exit 1
+}
 
 [[ -f "$private_key" && ! -L "$private_key" ]] || {
   echo "The release signing key must be a regular file." >&2
@@ -40,20 +38,19 @@ done
   exit 1
 }
 
-normalize_public_key() {
-  awk 'NF >= 2 && $1 == "ssh-ed25519" { print $1 " " $2; found = 1; exit } END { if (!found) exit 1 }' "$1"
-}
+# shellcheck source=tools/release-lib.sh
+source "$root_dir/tools/release-lib.sh"
 
 derived_key_file="$temporary/derived.pub"
 ssh-keygen -y -f "$private_key" > "$derived_key_file" 2>/dev/null || {
   echo "The release signing secret is not a readable OpenSSH private key." >&2
   exit 1
 }
-derived_key="$(normalize_public_key "$derived_key_file")" || {
+derived_key="$(normalize_ed25519_key "$derived_key_file")" || {
   echo "The release signing secret does not contain an Ed25519 key." >&2
   exit 1
 }
-pinned_key="$(normalize_public_key "$pinned_key_file")" || {
+pinned_key="$(normalize_ed25519_key "$pinned_key_file")" || {
   echo "The repository has no configured Ed25519 release signing public key." >&2
   exit 1
 }

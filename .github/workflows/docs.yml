@@ -1,0 +1,82 @@
+name: Build documentation
+on:
+  workflow_call:
+    inputs:
+      revision:
+        required: true
+        type: string
+      release:
+        description: Produce the deployment artifact for the release workflow
+        type: boolean
+        default: false
+    outputs:
+      dist:
+        description: Pages input path expected by this core revision
+        value: ${{ jobs.build.outputs.dist }}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      dist: ${{ steps.docs.outputs.dist }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.revision }}
+          path: core
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.4
+      # The inputs remain available when a breaking change needs a docs PR.
+      - name: Upload preview inputs
+        if: ${{ !inputs.release }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: docs-contracts-${{ inputs.revision }}
+          path: core/contracts/
+          retention-days: 7
+          if-no-files-found: error
+          overwrite: true
+      - name: Build docs with the selected core contracts
+        id: docs
+        working-directory: core
+        run: |
+          # Transition tags had a candidate pin and still shipped bundled docs.
+          if [[ -f apps/docs/package.json ]]; then
+            bun install --frozen-lockfile
+            make build-docs
+            echo "dist=apps/docs/dist" >> "$GITHUB_OUTPUT"
+            mv apps/docs/dist ../site
+          else
+            bash tools/checkout-docs.sh ../docs
+            make setup-docs validate-docs DOCS_DIR=../docs
+            echo "dist=dist/docs" >> "$GITHUB_OUTPUT"
+            mv ../docs/dist ../site
+          fi
+      - name: Upload static preview
+        if: ${{ !inputs.release }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: docs-preview-${{ inputs.revision }}
+          path: site
+          retention-days: 7
+          if-no-files-found: error
+          include-hidden-files: true
+          overwrite: true
+      - name: Upload release documentation
+        if: inputs.release
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-docs-dist-${{ inputs.revision }}
+          path: site
+          if-no-files-found: error
+          include-hidden-files: true
+          overwrite: true

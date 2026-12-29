@@ -16,30 +16,31 @@ fail() {
   exit 1
 }
 
-[[ "$(uname -s)" == Darwin ]] || fail 'the installer supports macOS only.'
+case "$(uname -s)" in
+  Darwin) os=darwin ;;
+  Linux) os=linux ;;
+  *) fail "unsupported operating system $(uname -s)" ;;
+esac
 case "$(uname -m)" in
   arm64 | aarch64) arch=arm64 ;;
   x86_64 | amd64) arch=x86_64 ;;
   *) fail "unsupported architecture $(uname -m)" ;;
 esac
 
-version="$(awk '
-  $0 == "[workspace.package]" { inside = 1; next }
-  inside && /^\[/ { exit }
-  inside && /^[[:space:]]*version[[:space:]]*=/ {
-    value = $0
-    sub(/^[^=]*=[[:space:]]*"/, "", value)
-    sub(/"[[:space:]]*$/, "", value)
-    print value
-    exit
-  }
-' Cargo.toml)"
+# shellcheck source=tools/release-lib.sh
+source "$ROOT_DIR/tools/release-lib.sh"
+
+version="$(workspace_version Cargo.toml)"
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "unexpected workspace version: $version"
 
-log "Building oore $version..."
-cargo build -p oore --locked
-cli="${CARGO_TARGET_DIR:-$ROOT_DIR/target}/debug/oore"
-[[ -x "$cli" ]] || fail "cargo did not produce $cli"
+# tools/install-smoke-vm.sh brings a CLI that it built outside the VM.
+cli="${OORE_SMOKE_CLI:-}"
+if [[ -z "$cli" ]]; then
+  log "Building oore $version..."
+  cargo build -p oore --locked
+  cli="${CARGO_TARGET_DIR:-$ROOT_DIR/target}/debug/oore"
+fi
+[[ -x "$cli" ]] || fail "there is no CLI at $cli"
 
 work="$(mktemp -d "${TMPDIR:-/tmp}/oore-install-smoke.XXXXXX")"
 work="$(cd "$work" && pwd -P)"
@@ -53,13 +54,17 @@ cleanup() {
 }
 trap cleanup EXIT
 
-archive="oore-cli_${version}_darwin_${arch}.tar.gz"
+archive="oore-cli_${version}_${os}_${arch}.tar.gz"
 release_dir="$work/releases/v$version"
 mkdir -p "$work/stage/bin" "$release_dir"
 cp "$cli" "$work/stage/bin/oore"
 printf '%s\n' "$version" > "$work/stage/VERSION"
 tar -czf "$release_dir/$archive" -C "$work/stage" bin/oore VERSION
-(cd "$release_dir" && shasum -a 256 "$archive" > "oore_${version}_checksums.txt")
+if command -v shasum > /dev/null 2>&1; then
+  (cd "$release_dir" && shasum -a 256 "$archive" > "oore_${version}_checksums.txt")
+else
+  (cd "$release_dir" && sha256sum "$archive" > "oore_${version}_checksums.txt")
+fi
 
 port="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
 python3 -m http.server "$port" --bind 127.0.0.1 --directory "$work/releases" \
@@ -96,6 +101,22 @@ cmp -s "$cli" "$install_root/bin/oore" || fail 'the installed CLI differs from t
 [[ "$(< "$install_root/BOOTSTRAP_ARCHIVE")" == "$archive" ]] \
   || fail 'BOOTSTRAP_ARCHIVE metadata is wrong'
 "$install_root/bin/oore" --help > /dev/null || fail 'the installed CLI does not start'
+
+if [[ "$os" == linux ]]; then
+  log 'Checking that Linux refuses macOS-only profiles...'
+  if OORE_INSTALL_ROOT="$install_root" HOME="$home" "$install_root/bin/oore" install --profile control-plane \
+    < /dev/null > "$work/refusal.log" 2>&1; then
+    fail 'oore install --profile control-plane succeeded on Linux'
+  fi
+  grep -q 'needs macOS' "$work/refusal.log" || fail 'the Linux control-plane refusal does not say why'
+
+  if OORE_INSTALL_ROOT="$install_root" HOME="$home" "$install_root/bin/oore" install --profile runner \
+    < /dev/null > "$work/runner-refusal.log" 2>&1; then
+    fail 'oore install --profile runner succeeded on Linux'
+  fi
+  grep -q 'oore runner join' "$work/runner-refusal.log" \
+    || fail 'the Linux runner profile refusal does not point to oore runner join'
+fi
 
 log 'Reinstalling over the existing installation...'
 run_installer

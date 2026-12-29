@@ -1,34 +1,37 @@
+use std::pin::pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Json;
 use axum::extract::{FromRequestParts, Path, Query, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode};
 use oore_contract::{
-    ApiError, BuildDetailResponse, BuildStatus, ClaimJobRequest, ClaimJobResponse, ClaimedJob,
-    JobStatusResponse, ListRunnersResponse, MAX_RUNNER_CONCURRENT_BUILDS, RUNNER_PROTOCOL_VERSION,
+    BuildDetailResponse, BuildStatus, ClaimJobRequest, ClaimJobResponse, ClaimedJob,
+    CreateRunnerInviteResponse, JobStatusResponse, JoinRunnerRequest, ListRunnersResponse,
+    MAX_RUNNER_CONCURRENT_BUILDS, RUNNER_JOIN_CODE_PREFIX, RUNNER_PROTOCOL_VERSION,
     RegisterRunnerRequest, RegisterRunnerResponse, ReportBuildIdentityRequest, Runner,
     RunnerDiskPressure, RunnerHeartbeatRequest, RunnerHeartbeatResponse, RunnerMetrics,
     RunnerStatus, RunnerToolchainCheck, UpdateJobStatusRequest, UpdateRunnerRequest,
     UpdateRunnerResponse, effective_runner_labels, normalize_runner_labels, runner_disk_pressure,
 };
 use serde::Deserialize;
-use sqlx::{QueryBuilder, Row, Sqlite};
-use tracing::{error, info, warn};
+use sqlx::{QueryBuilder, Row, Sqlite, SqliteConnection, SqlitePool};
+use tokio::sync::{Mutex, Notify};
+use tokio::time::Instant;
+use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::builds::{
-    RunnerResults, fetch_build_events, transition_build, transition_build_with_results,
-};
+use crate::builds::{BuildClaim, RunnerResults, fetch_build_events, transition_build_with_results};
 use crate::extractors::AuthUser;
 use crate::incidents::{self, IncidentInput};
 use crate::rbac::check_permission;
-use crate::store::write_audit_log;
 use crate::token::{generate_token, hash_token};
-use crate::util::{api_err, extract_bearer, now_unix};
-
-type ApiResult<T> = Result<Json<T>, (StatusCode, Json<ApiError>)>;
+use crate::util::{
+    ApiFailure, ApiResult, bad_request, conflict, extract_bearer, forbidden, map_store_error,
+    not_found, now_unix, unauthorized,
+};
 
 /// Resolve the pipeline for a currently assigned job. Signing bundles are
 /// available only while the build is assigned or running; requeue and terminal
@@ -38,27 +41,21 @@ pub(crate) async fn require_active_job_signing_grant(
     job_id: &str,
     runner_id: &str,
     headers: &HeaderMap,
-) -> Result<String, (StatusCode, Json<ApiError>)> {
+) -> Result<String, ApiFailure> {
     let row = sqlx::query(
         "SELECT pipeline_id, status, runner_id, signing_token_hash FROM builds WHERE id = ?1",
     )
     .bind(job_id)
     .fetch_optional(pool)
     .await
-    .map_err(|e| {
-        error!(error = %e, job_id = %job_id, "failed to load active runner assignment");
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store_error",
-            "Failed to authorize runner job",
-        )
-    })?
-    .ok_or_else(|| api_err(StatusCode::NOT_FOUND, "not_found", "Build not found"))?;
+    .map_err(crate::util::map_store_error(
+        "Failed to authorize runner job",
+    ))?
+    .ok_or_else(|| not_found("not_found", "Build not found"))?;
 
     let status: String = row.get("status");
     if !matches!(status.as_str(), "assigned" | "running") {
-        return Err(api_err(
-            StatusCode::CONFLICT,
+        return Err(conflict(
             "job_not_active",
             "Signing material is available only while the job is active",
         ));
@@ -66,8 +63,7 @@ pub(crate) async fn require_active_job_signing_grant(
 
     let assigned_runner: Option<String> = row.get("runner_id");
     if assigned_runner.as_deref() != Some(runner_id) {
-        return Err(api_err(
-            StatusCode::FORBIDDEN,
+        return Err(forbidden(
             "runner_mismatch",
             "This build is not assigned to your runner",
         ));
@@ -78,8 +74,7 @@ pub(crate) async fn require_active_job_signing_grant(
         .and_then(|value| value.to_str().ok())
         .filter(|value| !value.is_empty())
         .ok_or_else(|| {
-            api_err(
-                StatusCode::UNAUTHORIZED,
+            unauthorized(
                 "signing_grant_required",
                 "A job-scoped signing grant is required",
             )
@@ -87,8 +82,7 @@ pub(crate) async fn require_active_job_signing_grant(
     let expected_hash: Option<String> = row.get("signing_token_hash");
     let supplied_hash = hash_token(supplied_token);
     if expected_hash.as_deref() != Some(supplied_hash.as_str()) {
-        return Err(api_err(
-            StatusCode::UNAUTHORIZED,
+        return Err(unauthorized(
             "invalid_signing_grant",
             "The job-scoped signing grant is invalid or expired",
         ));
@@ -97,7 +91,38 @@ pub(crate) async fn require_active_job_signing_grant(
     Ok(row.get("pipeline_id"))
 }
 
-// ── RunnerAuth extractor ────────────────────────────────────────
+/// The status, project and pipeline of a build, for the runner it is assigned
+/// to. Any other runner is refused.
+pub(crate) struct AssignedBuild {
+    pub status: String,
+    pub project_id: String,
+    pub pipeline_id: String,
+}
+
+pub(crate) async fn require_assigned_build(
+    pool: &sqlx::SqlitePool,
+    runner_id: &str,
+    build_id: &str,
+) -> Result<AssignedBuild, ApiFailure> {
+    let row =
+        sqlx::query("SELECT runner_id, status, project_id, pipeline_id FROM builds WHERE id = ?1")
+            .bind(build_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(map_store_error("Failed to fetch build"))?
+            .ok_or_else(|| not_found("not_found", "Build not found"))?;
+    if row.get::<Option<String>, _>("runner_id").as_deref() != Some(runner_id) {
+        return Err(forbidden(
+            "runner_mismatch",
+            "This build is not assigned to your runner",
+        ));
+    }
+    Ok(AssignedBuild {
+        status: row.get("status"),
+        project_id: row.get("project_id"),
+        pipeline_id: row.get("pipeline_id"),
+    })
+}
 
 /// Authenticated runner identity extracted from Bearer token.
 pub struct RunnerAuth {
@@ -105,58 +130,46 @@ pub struct RunnerAuth {
     pub runner_name: String,
 }
 
-impl FromRequestParts<Arc<AppState>> for RunnerAuth {
-    type Rejection = (StatusCode, Json<ApiError>);
-
-    fn from_request_parts(
-        parts: &mut Parts,
-        state: &Arc<AppState>,
-    ) -> impl std::future::Future<Output = Result<Self, Self::Rejection>> + Send {
-        let state = state.clone();
-        let headers = parts.headers.clone();
-
-        async move {
-            let token = extract_bearer(&headers).ok_or_else(|| {
-                api_err(
-                    StatusCode::UNAUTHORIZED,
-                    "missing_auth",
-                    "Authorization header required",
-                )
-            })?;
-
-            let token_hash = hash_token(token);
-
-            let pool = &state.db;
-
-            let row = sqlx::query("SELECT id, name FROM runners WHERE token_hash = ?1")
-                .bind(&token_hash)
-                .fetch_optional(pool)
-                .await
-                .map_err(|e| {
-                    error!(error = %e, "failed to look up runner by token");
-                    api_err(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "store_error",
-                        "Failed to authenticate runner",
-                    )
-                })?
-                .ok_or_else(|| {
-                    api_err(
-                        StatusCode::UNAUTHORIZED,
-                        "invalid_token",
-                        "Invalid runner token",
-                    )
-                })?;
-
-            Ok(RunnerAuth {
-                runner_id: row.get("id"),
-                runner_name: row.get("name"),
-            })
+impl RunnerAuth {
+    /// Refuses a token that belongs to another runner than the path names.
+    pub(crate) fn require(&self, runner_id: &str) -> Result<(), ApiFailure> {
+        if self.runner_id != runner_id {
+            return Err(forbidden(
+                "runner_mismatch",
+                "Runner token does not match the requested runner ID",
+            ));
         }
+        Ok(())
     }
 }
 
-// ── Row conversion ──────────────────────────────────────────────
+impl FromRequestParts<Arc<AppState>> for RunnerAuth {
+    type Rejection = ApiFailure;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<AppState>,
+    ) -> Result<Self, Self::Rejection> {
+        let token = extract_bearer(&parts.headers)
+            .ok_or_else(|| unauthorized("missing_auth", "Authorization header required"))?;
+
+        let token_hash = hash_token(token);
+
+        let pool = &state.db;
+
+        let row = sqlx::query("SELECT id, name FROM runners WHERE token_hash = ?1")
+            .bind(&token_hash)
+            .fetch_optional(pool)
+            .await
+            .map_err(map_store_error("Failed to authenticate runner"))?
+            .ok_or_else(|| unauthorized("invalid_token", "Invalid runner token"))?;
+
+        Ok(RunnerAuth {
+            runner_id: row.get("id"),
+            runner_name: row.get("name"),
+        })
+    }
+}
 
 fn json_labels(raw: &str) -> Vec<String> {
     serde_json::from_str(raw).unwrap_or_default()
@@ -202,8 +215,6 @@ fn row_to_runner(row: &sqlx::sqlite::SqliteRow) -> Runner {
     }
 }
 
-// ── Handlers ────────────────────────────────────────────────────
-
 /// `POST /v1/runners/register` — register a new runner (admin/owner only).
 pub async fn register_runner(
     State(state): State<Arc<AppState>>,
@@ -211,85 +222,230 @@ pub async fn register_runner(
     Json(req): Json<RegisterRunnerRequest>,
 ) -> ApiResult<RegisterRunnerResponse> {
     check_permission(&state.enforcer, &auth.0.role, "runners", "write").await?;
+    let new = NewRunner::check(req)?;
+    let mut connection = state
+        .db
+        .acquire()
+        .await
+        .map_err(map_store_error("Failed to register runner"))?;
+    let answer = insert_runner(&mut connection, new, &auth.0.user_id).await?;
+    drop(connection);
+    audit_registered(&state.db, &answer.runner, &auth.0.user_id, None).await;
+    Ok(Json(answer))
+}
 
-    // Validate name
-    let name = req.name.trim();
-    if name.is_empty() || name.len() > 255 {
-        return Err(api_err(
-            StatusCode::BAD_REQUEST,
-            "invalid_name",
-            "Runner name must be between 1 and 255 characters",
-        ));
+/// A runner that asks to be let in, with its name and labels checked.
+struct NewRunner {
+    name: String,
+    capabilities: serde_json::Value,
+    custom_labels: Vec<String>,
+}
+
+impl NewRunner {
+    fn check(req: RegisterRunnerRequest) -> Result<Self, ApiFailure> {
+        let name = req.name.trim();
+        if name.is_empty() || name.len() > 255 {
+            return Err(bad_request(
+                "invalid_name",
+                "Runner name must be between 1 and 255 characters",
+            ));
+        }
+        Ok(Self {
+            name: name.to_string(),
+            custom_labels: normalize_runner_labels(&req.labels)
+                .map_err(|error| bad_request("invalid_labels", error))?,
+            capabilities: req.capabilities,
+        })
     }
+}
 
-    let custom_labels = normalize_runner_labels(&req.labels)
-        .map_err(|error| api_err(StatusCode::BAD_REQUEST, "invalid_labels", error))?;
-    let labels = effective_runner_labels(&req.capabilities, &custom_labels);
+async fn insert_runner(
+    connection: &mut SqliteConnection,
+    new: NewRunner,
+    registered_by: &str,
+) -> Result<RegisterRunnerResponse, ApiFailure> {
+    let NewRunner {
+        name,
+        capabilities,
+        custom_labels,
+    } = new;
+    let labels = effective_runner_labels(&capabilities, &custom_labels);
 
     let token = generate_token();
     let token_hash = hash_token(&token);
     let runner_id = Uuid::new_v4().to_string();
     let now = now_unix();
-    let caps_str = serde_json::to_string(&req.capabilities).unwrap_or_else(|_| "{}".to_string());
-
-    let pool = &state.db;
+    let caps_str = serde_json::to_string(&capabilities).unwrap_or_else(|_| "{}".to_string());
 
     sqlx::query(
         "INSERT INTO runners (id, name, token_hash, status, capabilities, custom_labels, labels, registered_by, created_at, updated_at) \
          VALUES (?1, ?2, ?3, 'offline', ?4, ?5, ?6, ?7, ?8, ?8)",
     )
     .bind(&runner_id)
-    .bind(name)
+    .bind(&name)
     .bind(&token_hash)
     .bind(&caps_str)
     .bind(serde_json::to_string(&custom_labels).unwrap_or_else(|_| "[]".to_string()))
     .bind(serde_json::to_string(&labels).unwrap_or_else(|_| "[]".to_string()))
-    .bind(&auth.0.user_id)
+    .bind(registered_by)
     .bind(now)
-    .execute(pool)
+    .execute(connection)
     .await
-    .map_err(|e| {
-        error!(error = %e, "failed to insert runner");
-        api_err(StatusCode::INTERNAL_SERVER_ERROR, "store_error", "Failed to register runner")
-    })?;
-
-    let details = serde_json::json!({
-        "runner_id": runner_id,
-        "runner_name": name,
-        "registered_by": auth.0.email,
-    })
-    .to_string();
-    let _ = write_audit_log(
-        pool,
-        Some(&auth.0.user_id),
-        "runner_registered",
-        "runner",
-        Some(&runner_id),
-        Some(&details),
-    )
-    .await;
-
-    info!(runner_id = %runner_id, name = %name, registered_by = %auth.0.email, "runner registered");
+    .map_err(map_store_error("Failed to register runner"))?;
 
     let runner = Runner {
         id: runner_id,
-        name: name.to_string(),
+        name,
         status: "offline".to_string(),
-        toolchain: runner_toolchain(&req.capabilities),
-        capabilities: req.capabilities,
+        toolchain: runner_toolchain(&capabilities),
+        capabilities,
         labels,
         custom_labels,
         metrics: None,
         disk_pressure: None,
         last_heartbeat_at: None,
-        registered_by: Some(auth.0.user_id),
+        registered_by: Some(registered_by.to_string()),
         cache_purge_requested_at: None,
         max_concurrent_builds: 1,
         created_at: now,
         updated_at: now,
     };
 
-    Ok(Json(RegisterRunnerResponse { runner, token }))
+    Ok(RegisterRunnerResponse { runner, token })
+}
+
+async fn audit_registered(
+    pool: &SqlitePool,
+    runner: &Runner,
+    registered_by: &str,
+    invite_id: Option<&str>,
+) {
+    let details = serde_json::json!({
+        "runner_id": runner.id,
+        "runner_name": runner.name,
+        "invite_id": invite_id,
+    })
+    .to_string();
+    crate::store::audit_event(
+        pool,
+        Some(registered_by),
+        "runner_registered",
+        "runner",
+        Some(&runner.id),
+        Some(&details),
+    )
+    .await;
+    info!(runner_id = %runner.id, name = %runner.name, %registered_by, "runner registered");
+}
+
+/// How long a join code made in the web app works: long enough to install
+/// Oore on the machine first.
+const INVITE_TTL_SECS: i64 = 60 * 60;
+
+/// Stores a new join code for one runner and returns it.
+pub(crate) async fn create_invite(
+    pool: &SqlitePool,
+    created_by: &str,
+    ttl_secs: i64,
+) -> Result<CreateRunnerInviteResponse, sqlx::Error> {
+    // Short enough to read in a command. 96 random bits are plenty for a code
+    // that works once and for an hour.
+    let code = format!("{RUNNER_JOIN_CODE_PREFIX}{}", &generate_token()[..24]);
+    let id = Uuid::new_v4().to_string();
+    let now = now_unix();
+    let expires_at = now + ttl_secs;
+    // Codes nobody used say nothing worth keeping.
+    sqlx::query("DELETE FROM runner_invites WHERE consumed_at IS NULL AND expires_at < ?1")
+        .bind(now)
+        .execute(pool)
+        .await?;
+    sqlx::query(
+        "INSERT INTO runner_invites (id, code_hash, created_by, expires_at, created_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+    )
+    .bind(&id)
+    .bind(hash_token(&code))
+    .bind(created_by)
+    .bind(expires_at)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    crate::store::audit_event(
+        pool,
+        Some(created_by),
+        "runner_invite_created",
+        "runner_invite",
+        Some(&id),
+        None,
+    )
+    .await;
+    Ok(CreateRunnerInviteResponse { code, expires_at })
+}
+
+/// `POST /v1/runners/invites` — a code that registers one runner, once.
+pub async fn create_runner_invite(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+) -> ApiResult<CreateRunnerInviteResponse> {
+    check_permission(&state.enforcer, &auth.0.role, "runners", "write").await?;
+    create_invite(&state.db, &auth.0.user_id, INVITE_TTL_SECS)
+        .await
+        .map(Json)
+        .map_err(map_store_error("Failed to create the join code"))
+}
+
+/// `POST /v1/runners/join` — register a runner with a join code. The code is
+/// the only proof, so nothing else is asked for.
+pub async fn join_runner(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<JoinRunnerRequest>,
+) -> ApiResult<RegisterRunnerResponse> {
+    const FAILED: &str = "Failed to register runner";
+    let new = NewRunner::check(req.runner)?;
+    let mut transaction = state
+        .db
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(map_store_error(FAILED))?;
+    let now = now_unix();
+    // Whoever made the code must still be allowed to add runners.
+    let invite: Option<(String, String, String)> = sqlx::query_as(
+        "UPDATE runner_invites SET consumed_at = ?1 \
+         WHERE code_hash = ?2 AND consumed_at IS NULL AND expires_at >= ?1 \
+         RETURNING id, created_by, COALESCE((SELECT role FROM users \
+            WHERE users.id = created_by AND status = 'active'), '')",
+    )
+    .bind(now)
+    .bind(hash_token(req.code.trim()))
+    .fetch_optional(&mut *transaction)
+    .await
+    .map_err(map_store_error(FAILED))?;
+    let spent = || {
+        unauthorized(
+            "invalid_join_code",
+            "This join code is wrong, has expired or was already used. Make a new one under Settings > Runners",
+        )
+    };
+    let (invite_id, created_by, role) = invite.ok_or_else(spent)?;
+    if check_permission(&state.enforcer, &role, "runners", "write")
+        .await
+        .is_err()
+    {
+        return Err(spent());
+    }
+    let answer = insert_runner(&mut transaction, new, &created_by).await?;
+    sqlx::query("UPDATE runner_invites SET runner_id = ?1 WHERE id = ?2")
+        .bind(&answer.runner.id)
+        .bind(&invite_id)
+        .execute(&mut *transaction)
+        .await
+        .map_err(map_store_error(FAILED))?;
+    transaction
+        .commit()
+        .await
+        .map_err(map_store_error(FAILED))?;
+    audit_registered(&state.db, &answer.runner, &created_by, Some(&invite_id)).await;
+    Ok(Json(answer))
 }
 
 /// `POST /v1/runners/{runner_id}/heartbeat` — runner reports status.
@@ -300,18 +456,10 @@ pub async fn runner_heartbeat(
     Json(req): Json<RunnerHeartbeatRequest>,
 ) -> ApiResult<RunnerHeartbeatResponse> {
     // Prevent cross-runner access
-    if runner_auth.runner_id != runner_id {
-        return Err(api_err(
-            StatusCode::FORBIDDEN,
-            "runner_mismatch",
-            "Runner token does not match the requested runner ID",
-        ));
-    }
+    runner_auth.require(&runner_id)?;
 
-    // Validate status
     let _status: RunnerStatus = req.status.parse().map_err(|_| {
-        api_err(
-            StatusCode::BAD_REQUEST,
+        bad_request(
             "invalid_status",
             "Status must be one of: online, offline, busy, draining",
         )
@@ -326,15 +474,8 @@ pub async fn runner_heartbeat(
         .bind(&runner_id)
         .fetch_optional(pool)
         .await
-        .map_err(|e| {
-            error!(error = %e, runner_id = %runner_id, "failed to load runner for heartbeat");
-            api_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "store_error",
-                "Failed to update runner",
-            )
-        })?
-        .ok_or_else(|| api_err(StatusCode::NOT_FOUND, "not_found", "Runner not found"))?;
+        .map_err(crate::util::map_store_error("Failed to update runner"))?
+        .ok_or_else(|| not_found("not_found", "Runner not found"))?;
     let runner_name: String = previous.get("name");
     let previous_pressure = previous
         .get::<Option<String>, _>("metrics")
@@ -360,10 +501,21 @@ pub async fn runner_heartbeat(
             .push(", labels = ")
             .push_bind(serde_json::to_string(&labels).unwrap_or_else(|_| "[]".to_string()));
     }
-    let metrics = req.metrics.map(|metrics| RunnerMetrics {
+    let mut metrics = req.metrics.map(|metrics| RunnerMetrics {
         collected_at: Some(now),
         ..metrics
     });
+    if let Some(current) = &metrics {
+        let pressure = runner_disk_pressure(current.disk_free_bytes);
+        if pressure != previous_pressure
+            && let Err(error) =
+                record_disk_pressure(pool, &runner_id, &runner_name, current, pressure).await
+        {
+            warn!(%error, runner_id = %runner_id, "failed to record runner disk pressure");
+            // Without the new metrics, the next heartbeat sees the change again.
+            metrics = None;
+        }
+    }
     if let Some(metrics) = &metrics {
         update
             .push(", metrics = ")
@@ -371,31 +523,14 @@ pub async fn runner_heartbeat(
     }
     update.push(" WHERE id = ").push_bind(&runner_id);
 
-    let result = update.build().execute(pool).await.map_err(|e| {
-        error!(error = %e, runner_id = %runner_id, "failed to update runner heartbeat");
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store_error",
-            "Failed to update runner",
-        )
-    })?;
+    let result = update
+        .build()
+        .execute(pool)
+        .await
+        .map_err(crate::util::map_store_error("Failed to update runner"))?;
 
     if result.rows_affected() == 0 {
-        return Err(api_err(
-            StatusCode::NOT_FOUND,
-            "not_found",
-            "Runner not found",
-        ));
-    }
-
-    if let Some(metrics) = &metrics {
-        let pressure = runner_disk_pressure(metrics.disk_free_bytes);
-        if pressure != previous_pressure
-            && let Err(error) =
-                record_disk_pressure(pool, &runner_id, &runner_name, metrics, pressure).await
-        {
-            warn!(%error, runner_id = %runner_id, "failed to record runner disk pressure");
-        }
+        return Err(not_found("not_found", "Runner not found"));
     }
 
     // A runner reports the purge request it last completed; clear it unless a
@@ -406,28 +541,14 @@ pub async fn runner_heartbeat(
         .and_then(serde_json::Value::as_i64);
     let cache_purge_requested_at = settle_cache_purge_request(pool, &runner_id, purged_at)
         .await
-        .map_err(|e| {
-            error!(error = %e, runner_id = %runner_id, "failed to read runner cache purge request");
-            api_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "store_error",
-                "Failed to update runner",
-            )
-        })?;
+        .map_err(crate::util::map_store_error("Failed to update runner"))?;
 
     let max_concurrent_builds: i64 =
         sqlx::query_scalar("SELECT max_concurrent_builds FROM runners WHERE id = ?1")
             .bind(&runner_id)
             .fetch_one(pool)
             .await
-            .map_err(|e| {
-                error!(error = %e, runner_id = %runner_id, "failed to read runner build limit");
-                api_err(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "store_error",
-                    "Failed to update runner",
-                )
-            })?;
+            .map_err(crate::util::map_store_error("Failed to update runner"))?;
 
     Ok(Json(RunnerHeartbeatResponse {
         cache_purge_requested_at,
@@ -475,18 +596,13 @@ pub async fn purge_runner_caches(
     .bind(&runner_id)
     .fetch_optional(pool)
     .await
-    .map_err(|e| {
-        error!(error = %e, runner_id = %runner_id, "failed to request runner cache purge");
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store_error",
-            "Failed to request cache purge",
-        )
-    })?
-    .ok_or_else(|| api_err(StatusCode::NOT_FOUND, "not_found", "Runner not found"))?;
+    .map_err(crate::util::map_store_error(
+        "Failed to request cache purge",
+    ))?
+    .ok_or_else(|| not_found("not_found", "Runner not found"))?;
 
     let details = serde_json::json!({ "requested_by": auth.0.email }).to_string();
-    let _ = write_audit_log(
+    crate::store::audit_event(
         pool,
         Some(&auth.0.user_id),
         "runner_cache_purge_requested",
@@ -587,15 +703,11 @@ pub(crate) async fn claim_eligible_direct_runner_build(
     runner_id: &str,
     actor: &str,
     signing_token_hash: &str,
-) -> Result<bool, (StatusCode, Json<ApiError>)> {
-    let mut tx = pool.begin().await.map_err(|e| {
-        error!(error = %e, "failed to start runner claim transaction");
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store_error",
-            "Failed to claim build",
-        )
-    })?;
+) -> Result<bool, ApiFailure> {
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(map_store_error("Failed to claim build"))?;
     let now = now_unix();
     let result = sqlx::query(concat!(
         "UPDATE builds SET status = 'scheduled', updated_at = ?1 \
@@ -635,14 +747,7 @@ pub(crate) async fn claim_eligible_direct_runner_build(
     .bind(runner_id)
     .execute(&mut *tx)
     .await
-    .map_err(|e| {
-        error!(error = %e, build_id = %build_id, "failed to schedule eligible build");
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store_error",
-            "Failed to claim build",
-        )
-    })?;
+    .map_err(crate::util::map_store_error("Failed to claim build"))?;
 
     if result.rows_affected() == 0 {
         tx.rollback().await.ok();
@@ -660,14 +765,7 @@ pub(crate) async fn claim_eligible_direct_runner_build(
     .bind(now)
     .execute(&mut *tx)
     .await
-    .map_err(|e| {
-        error!(error = %e, build_id = %build_id, "failed to record runner claim event");
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store_error",
-            "Failed to claim build",
-        )
-    })?;
+    .map_err(crate::util::map_store_error("Failed to claim build"))?;
 
     let assigned = sqlx::query(
         "UPDATE builds SET status = 'assigned', runner_id = ?1, ran_on_runner_id = ?1, signing_token_hash = ?2, updated_at = ?3 \
@@ -679,14 +777,7 @@ pub(crate) async fn claim_eligible_direct_runner_build(
     .bind(build_id)
     .execute(&mut *tx)
     .await
-    .map_err(|e| {
-        error!(error = %e, build_id = %build_id, "failed to assign claimed build");
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store_error",
-            "Failed to claim build",
-        )
-    })?;
+    .map_err(crate::util::map_store_error("Failed to claim build"))?;
     if assigned.rows_affected() != 1 {
         tx.rollback().await.ok();
         return Ok(false);
@@ -702,29 +793,15 @@ pub(crate) async fn claim_eligible_direct_runner_build(
     .bind(now)
     .execute(&mut *tx)
     .await
-    .map_err(|e| {
-        error!(error = %e, build_id = %build_id, "failed to record runner assignment event");
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store_error",
-            "Failed to claim build",
-        )
-    })?;
+    .map_err(crate::util::map_store_error("Failed to claim build"))?;
 
-    tx.commit().await.map_err(|e| {
-        error!(error = %e, build_id = %build_id, "failed to commit runner claim");
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store_error",
-            "Failed to claim build",
-        )
-    })?;
+    tx.commit()
+        .await
+        .map_err(crate::util::map_store_error("Failed to claim build"))?;
     Ok(true)
 }
 
-async fn fail_credential_blocked_builds(
-    pool: &sqlx::SqlitePool,
-) -> Result<(), (StatusCode, Json<ApiError>)> {
+async fn fail_credential_blocked_builds(pool: &sqlx::SqlitePool) -> Result<(), ApiFailure> {
     let blocked = sqlx::query(
         "SELECT b.id, incident.repair_url \
          FROM builds b \
@@ -741,28 +818,17 @@ async fn fail_credential_blocked_builds(
     )
     .fetch_all(pool)
     .await
-    .map_err(|error| {
-        error!(%error, "failed to run source credential build preflight");
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store_error",
-            "Failed to check source credentials",
-        )
-    })?;
+    .map_err(map_store_error("Failed to check source credentials"))?;
 
     for row in blocked {
         let build_id: String = row.get("id");
         let repair_url: String = row.get("repair_url");
         let reason = format!("Source credentials require action. Repair: {repair_url}");
         let now = now_unix();
-        let mut tx = pool.begin().await.map_err(|error| {
-            error!(%error, build_id, "failed to start credential preflight failure");
-            api_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "store_error",
-                "Failed to fail build",
-            )
-        })?;
+        let mut tx = pool
+            .begin()
+            .await
+            .map_err(crate::util::map_store_error("Failed to fail build"))?;
         let result = sqlx::query(
             "UPDATE builds SET status = 'failed', finished_at = ?1, updated_at = ?1 \
              WHERE id = ?2 AND status = 'queued'",
@@ -771,14 +837,7 @@ async fn fail_credential_blocked_builds(
         .bind(&build_id)
         .execute(&mut *tx)
         .await
-        .map_err(|error| {
-            error!(%error, build_id, "failed source credential build preflight");
-            api_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "store_error",
-                "Failed to fail build",
-            )
-        })?;
+        .map_err(crate::util::map_store_error("Failed to fail build"))?;
         if result.rows_affected() == 1 {
             sqlx::query(
                 "INSERT INTO build_events \
@@ -791,23 +850,11 @@ async fn fail_credential_blocked_builds(
             .bind(now)
             .execute(&mut *tx)
             .await
-            .map_err(|error| {
-                error!(%error, build_id, "failed to record credential preflight event");
-                api_err(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "store_error",
-                    "Failed to fail build",
-                )
-            })?;
+            .map_err(crate::util::map_store_error("Failed to fail build"))?;
         }
-        tx.commit().await.map_err(|error| {
-            error!(%error, build_id, "failed to commit credential preflight failure");
-            api_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "store_error",
-                "Failed to fail build",
-            )
-        })?;
+        tx.commit()
+            .await
+            .map_err(crate::util::map_store_error("Failed to fail build"))?;
     }
     Ok(())
 }
@@ -839,6 +886,7 @@ const NEXT_ELIGIBLE_BUILD_SQL: &str = concat!(
            AND incident.resource_id = inst.integration_id \
            AND incident.reason IN ('expired', 'rejected', 'refresh_failed') \
        ) \
+       AND b.id NOT IN (SELECT value FROM json_each(?2)) \
      ORDER BY b.queued_at ASC, b.id ASC LIMIT 1",
 );
 
@@ -849,13 +897,17 @@ const NEXT_ELIGIBLE_BUILD_SQL: &str = concat!(
 /// work that needs labels this runner lacks, and work from a pipeline already
 /// at its `max_concurrent` limit, from starving later eligible builds. A
 /// pipeline with no limit runs as many builds as the runners have slots. A
-/// runner already running `max_concurrent_builds` builds gets none.
+/// runner already running `max_concurrent_builds` builds gets none. Nor does it
+/// get a build in `active`: one it holds went back to the queue while it could
+/// not reach the backend, and it would run that build twice.
 async fn next_eligible_build(
     pool: &sqlx::SqlitePool,
     runner_id: &str,
+    active: &[String],
 ) -> sqlx::Result<Option<sqlx::sqlite::SqliteRow>> {
     sqlx::query(NEXT_ELIGIBLE_BUILD_SQL)
         .bind(runner_id)
+        .bind(serde_json::json!(active).to_string())
         .fetch_optional(pool)
         .await
 }
@@ -882,7 +934,7 @@ pub(crate) async fn release_runner_builds_except(
     reason: &str,
 ) -> sqlx::Result<Vec<String>> {
     let rows = sqlx::query(
-        "SELECT id, status FROM builds \
+        "SELECT id, status, runner_id, signing_token_hash FROM builds \
          WHERE runner_id = ?1 AND status IN ('assigned', 'running')",
     )
     .bind(runner_id)
@@ -901,16 +953,24 @@ pub(crate) async fn release_runner_builds_except(
         } else {
             BuildStatus::Queued
         };
-        match transition_build(pool, &build_id, target, Some("system"), Some(reason)).await {
+        let claim = BuildClaim::from_row(&row);
+        match transition_build_with_results(
+            pool,
+            &build_id,
+            Some(&claim),
+            target,
+            Some("system"),
+            Some(reason),
+            None,
+        )
+        .await
+        {
             Ok(_) => {
                 info!(build_id = %build_id, runner_id = %runner_id, to = %target, reason, "released build held by runner");
                 if target == BuildStatus::Failed {
                     scheduler.publish_event(crate::scheduler::BuildStateEvent {
                         build_id: build_id.clone(),
-                        from_status: Some(from_status),
                         to_status: target.to_string(),
-                        actor: Some("system".to_string()),
-                        reason: Some(reason.to_string()),
                         timestamp: now_unix(),
                     });
                     failed.push(build_id);
@@ -925,23 +985,56 @@ pub(crate) async fn release_runner_builds_except(
     Ok(failed)
 }
 
+/// Longest an empty claim is held open. Keep it well under proxy timeouts.
+const MAX_CLAIM_HOLD: Duration = Duration::from_secs(10);
+
+/// How long the runner of a held claim has to say that the build started, which
+/// it does as soon as it has the answer. One that lost power or network while
+/// it waited cannot be told apart until then.
+const CLAIM_CONFIRM_WINDOW: Duration = Duration::from_secs(15);
+
+/// Wakes held claims to look at the queue again.
+static CLAIM_WAKE: Notify = Notify::const_new();
+/// Runners look for a build one at a time, so a build that wakes all of them
+/// is claimed once and the others only read.
+static CLAIM_TURN: Mutex<()> = Mutex::const_new(());
+
+/// Call after committing a change that may let a runner claim a build: one
+/// was queued or approved, or one ended and freed its pipeline's slot. A
+/// change that does not call this is seen by each runner's next claim.
+pub(crate) fn wake_held_claims() {
+    CLAIM_WAKE.notify_waiters();
+}
+
+/// How long the runner lets an empty claim wait for a build, from
+/// `Prefer: wait=<seconds>` (RFC 7240). Older runners do not send it and get
+/// their answer at once.
+fn claim_hold(headers: &HeaderMap) -> Duration {
+    headers
+        .get("prefer")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| {
+            value
+                .split(',')
+                .find_map(|preference| preference.trim().strip_prefix("wait="))
+        })
+        .and_then(|seconds| seconds.parse().ok())
+        .map_or(Duration::ZERO, Duration::from_secs)
+        .min(MAX_CLAIM_HOLD)
+}
+
 /// `POST /v1/runners/{runner_id}/claim` — runner claims next available build.
+/// With nothing to claim, the answer waits as long as the runner prefers.
 pub async fn claim_job(
     State(state): State<Arc<AppState>>,
     Path(runner_id): Path<String>,
     runner_auth: RunnerAuth,
+    headers: HeaderMap,
     Json(req): Json<ClaimJobRequest>,
 ) -> ApiResult<ClaimJobResponse> {
-    if runner_auth.runner_id != runner_id {
-        return Err(api_err(
-            StatusCode::FORBIDDEN,
-            "runner_mismatch",
-            "Runner token does not match the requested runner ID",
-        ));
-    }
+    runner_auth.require(&runner_id)?;
     if req.protocol_version != RUNNER_PROTOCOL_VERSION {
-        return Err(api_err(
-            StatusCode::CONFLICT,
+        return Err(conflict(
             "runner_protocol_mismatch",
             format!(
                 "Runner protocol {} is unsupported; expected {}",
@@ -963,29 +1056,82 @@ pub async fn claim_job(
         "The runner restarted or moved on without reporting this build's result",
     )
     .await
-    .map_err(|e| {
-        error!(error = %e, runner_id = %runner_id, "failed to release builds held by runner");
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store_error",
-            "Failed to claim build",
-        )
-    })?;
+    .map_err(crate::util::map_store_error("Failed to claim build"))?;
 
     fail_credential_blocked_builds(pool).await?;
 
-    let build_row = next_eligible_build(pool, &runner_id).await.map_err(|e| {
-        error!(error = %e, "failed to query queued builds");
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store_error",
-            "Failed to query builds",
-        )
-    })?;
+    // The wait holds no database connection and no turn.
+    let hold = claim_hold(&headers);
+    let deadline = Instant::now() + hold;
+    loop {
+        // Listen before looking, so a build queued in between still wakes it.
+        let mut wake = pin!(CLAIM_WAKE.notified());
+        wake.as_mut().enable();
+        let job = {
+            let _turn = CLAIM_TURN.lock().await;
+            claim_next_build(pool, &runner_id, &req.active_build_ids).await?
+        };
+        if let Some(job) = job.as_ref().filter(|_| !hold.is_zero()) {
+            let (pool, build_id) = (pool.clone(), job.build_id.clone());
+            let signing_token_hash = hash_token(&job.signing_token);
+            tokio::spawn(async move {
+                tokio::time::sleep(CLAIM_CONFIRM_WINDOW).await;
+                requeue_unconfirmed_claim(&pool, &build_id, &signing_token_hash).await;
+            });
+        }
+        if job.is_some()
+            || Instant::now() >= deadline
+            || tokio::time::timeout_at(deadline, wake).await.is_err()
+        {
+            return Ok(Json(ClaimJobResponse { job }));
+        }
+    }
+}
 
-    let build_row = match build_row {
-        Some(row) => row,
-        None => return Ok(Json(ClaimJobResponse { job: None })),
+/// Puts a build back in the queue if the runner that claimed it with this
+/// signing grant has not said that it started.
+async fn requeue_unconfirmed_claim(
+    pool: &sqlx::SqlitePool,
+    build_id: &str,
+    signing_token_hash: &str,
+) {
+    let claimed = sqlx::query(
+        "SELECT runner_id, signing_token_hash FROM builds \
+         WHERE id = ?1 AND status = 'assigned' AND signing_token_hash = ?2",
+    )
+    .bind(build_id)
+    .bind(signing_token_hash)
+    .fetch_optional(pool)
+    .await;
+    // The lease monitor requeues it later if this fails.
+    let Ok(Some(row)) = claimed else { return };
+    let requeued = transition_build_with_results(
+        pool,
+        build_id,
+        Some(&BuildClaim::from_row(&row)),
+        BuildStatus::Queued,
+        Some("system"),
+        Some("the runner did not confirm the build"),
+        None,
+    )
+    .await;
+    match requeued {
+        Ok(_) => info!(build_id, "requeued a build its runner did not confirm"),
+        Err(e) => warn!(build_id, error = ?e, "could not requeue an unconfirmed build"),
+    }
+}
+
+/// Assigns the oldest build the runner may take, if there is one.
+async fn claim_next_build(
+    pool: &sqlx::SqlitePool,
+    runner_id: &str,
+    active: &[String],
+) -> Result<Option<ClaimedJob>, ApiFailure> {
+    let Some(build_row) = next_eligible_build(pool, runner_id, active)
+        .await
+        .map_err(map_store_error("Failed to query builds"))?
+    else {
+        return Ok(None);
     };
 
     let build_id: String = build_row.get("id");
@@ -1010,14 +1156,7 @@ pub async fn claim_job(
     .bind(&build_id)
     .fetch_optional(pool)
     .await
-    .map_err(|e| {
-        error!(error = %e, project_id = %project_id, "failed to resolve runner checkout source");
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store_error",
-            "Failed to resolve checkout",
-        )
-    })?;
+    .map_err(crate::util::map_store_error("Failed to resolve checkout"))?;
     if let Some(source) = source_row
         && source.get::<String, _>("provider") == "gitlab"
         && let Some(snapshot) = config_snapshot.as_object_mut()
@@ -1038,17 +1177,10 @@ pub async fn claim_job(
     // scheduler only sees the pipeline's.
     let runner_labels: Option<String> =
         sqlx::query_scalar("SELECT labels FROM runners WHERE id = ?1")
-            .bind(&runner_id)
+            .bind(runner_id)
             .fetch_optional(pool)
             .await
-            .map_err(|e| {
-                error!(error = %e, runner_id = %runner_id, "failed to load runner labels");
-                api_err(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "store_error",
-                    "Failed to claim build",
-                )
-            })?;
+            .map_err(crate::util::map_store_error("Failed to claim build"))?;
     if let Some(snapshot) = config_snapshot.as_object_mut() {
         snapshot.insert(
             "runner_labels".to_string(),
@@ -1071,13 +1203,13 @@ pub async fn claim_job(
     if !claim_eligible_direct_runner_build(
         pool,
         &build_id,
-        &runner_id,
+        runner_id,
         &actor_str,
         &signing_token_hash,
     )
     .await?
     {
-        return Ok(Json(ClaimJobResponse { job: None }));
+        return Ok(None);
     }
 
     let now = now_unix();
@@ -1090,19 +1222,17 @@ pub async fn claim_job(
         "build claimed by runner"
     );
 
-    Ok(Json(ClaimJobResponse {
-        job: Some(ClaimedJob {
-            build_id,
-            project_id,
-            pipeline_id,
-            build_number,
-            config_snapshot,
-            commit_sha,
-            branch,
-            lease_expires_at,
-            signing_token,
-            retry_steps,
-        }),
+    Ok(Some(ClaimedJob {
+        build_id,
+        project_id,
+        pipeline_id,
+        build_number,
+        config_snapshot,
+        commit_sha,
+        branch,
+        lease_expires_at,
+        signing_token,
+        retry_steps,
     }))
 }
 
@@ -1113,44 +1243,27 @@ pub async fn update_job_status(
     runner_auth: RunnerAuth,
     Json(req): Json<UpdateJobStatusRequest>,
 ) -> ApiResult<BuildDetailResponse> {
-    if runner_auth.runner_id != runner_id {
-        return Err(api_err(
-            StatusCode::FORBIDDEN,
-            "runner_mismatch",
-            "Runner token does not match the requested runner ID",
-        ));
-    }
+    runner_auth.require(&runner_id)?;
 
     let pool = &state.db;
 
-    // Verify build exists and belongs to this runner
-    let build_row = sqlx::query("SELECT runner_id FROM builds WHERE id = ?1")
+    let build_row = sqlx::query("SELECT runner_id, signing_token_hash FROM builds WHERE id = ?1")
         .bind(&job_id)
         .fetch_optional(pool)
         .await
-        .map_err(|e| {
-            error!(error = %e, "failed to fetch build");
-            api_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "store_error",
-                "Failed to fetch build",
-            )
-        })?
-        .ok_or_else(|| api_err(StatusCode::NOT_FOUND, "not_found", "Build not found"))?;
+        .map_err(map_store_error("Failed to fetch build"))?
+        .ok_or_else(|| not_found("not_found", "Build not found"))?;
 
-    let build_runner_id: Option<String> = build_row.get("runner_id");
-    if build_runner_id.as_deref() != Some(&runner_id) {
-        return Err(api_err(
-            StatusCode::FORBIDDEN,
+    let claim = BuildClaim::from_row(&build_row);
+    if !claim.is_held_by(&runner_id) {
+        return Err(forbidden(
             "runner_mismatch",
             "This build is not assigned to your runner",
         ));
     }
 
-    // Parse target status
     let target_status: BuildStatus = req.status.parse().map_err(|_| {
-        api_err(
-            StatusCode::BAD_REQUEST,
+        bad_request(
             "invalid_status",
             format!("Unknown build status: {}", req.status),
         )
@@ -1161,8 +1274,7 @@ pub async fn update_job_status(
         target_status,
         BuildStatus::Running | BuildStatus::Succeeded | BuildStatus::Failed
     ) {
-        return Err(api_err(
-            StatusCode::BAD_REQUEST,
+        return Err(bad_request(
             "invalid_runner_status",
             format!(
                 "Runners can only set status to running, succeeded, or failed (got: {})",
@@ -1194,6 +1306,7 @@ pub async fn update_job_status(
     let build = transition_build_with_results(
         pool,
         &job_id,
+        Some(&claim),
         target_status,
         Some(&actor_str),
         Some(reason),
@@ -1201,7 +1314,6 @@ pub async fn update_job_status(
     )
     .await?;
 
-    // Fetch events for the response
     let events = fetch_build_events(pool, &job_id).await?;
 
     // Publish event for notification dispatch on terminal statuses
@@ -1210,10 +1322,7 @@ pub async fn update_job_status(
             .scheduler
             .publish_event(crate::scheduler::BuildStateEvent {
                 build_id: job_id.clone(),
-                from_status: None,
                 to_status: target_status.to_string(),
-                actor: Some(actor_str.clone()),
-                reason: Some(reason.to_string()),
                 timestamp: crate::util::now_unix(),
             });
     }
@@ -1229,9 +1338,11 @@ pub async fn update_job_status(
         build,
         events,
         retryable_steps: Vec::new(),
+        destinations: Vec::new(),
         queue: None,
         retention: None,
         release_notes: None,
+        retries: Vec::new(),
     }))
 }
 
@@ -1284,27 +1395,15 @@ pub async fn report_build_identity(
     Path((runner_id, job_id)): Path<(String, String)>,
     runner_auth: RunnerAuth,
     Json(req): Json<ReportBuildIdentityRequest>,
-) -> Result<StatusCode, (StatusCode, Json<ApiError>)> {
-    if runner_auth.runner_id != runner_id {
-        return Err(api_err(
-            StatusCode::FORBIDDEN,
-            "runner_mismatch",
-            "Runner token does not match the requested runner ID",
-        ));
-    }
+) -> Result<StatusCode, ApiFailure> {
+    runner_auth.require(&runner_id)?;
     let updated = store_build_identity(&state.db, &job_id, &runner_id, &req)
         .await
-        .map_err(|e| {
-            error!(error = %e, build_id = %job_id, "failed to store build identity");
-            api_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "store_error",
-                "Failed to store build identity",
-            )
-        })?;
+        .map_err(crate::util::map_store_error(
+            "Failed to store build identity",
+        ))?;
     if !updated {
-        return Err(api_err(
-            StatusCode::FORBIDDEN,
+        return Err(forbidden(
             "runner_mismatch",
             "This build is not assigned to your runner",
         ));
@@ -1327,40 +1426,11 @@ pub async fn get_job_status(
     Path((runner_id, job_id)): Path<(String, String)>,
     runner_auth: RunnerAuth,
 ) -> ApiResult<JobStatusResponse> {
-    if runner_auth.runner_id != runner_id {
-        return Err(api_err(
-            StatusCode::FORBIDDEN,
-            "runner_mismatch",
-            "Runner token does not match the requested runner ID",
-        ));
-    }
+    runner_auth.require(&runner_id)?;
 
     let pool = &state.db;
 
-    let row = sqlx::query("SELECT status, runner_id FROM builds WHERE id = ?1")
-        .bind(&job_id)
-        .fetch_optional(pool)
-        .await
-        .map_err(|e| {
-            error!(error = %e, "failed to fetch build status");
-            api_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "store_error",
-                "Failed to fetch build",
-            )
-        })?
-        .ok_or_else(|| api_err(StatusCode::NOT_FOUND, "not_found", "Build not found"))?;
-
-    let build_runner_id: Option<String> = row.get("runner_id");
-    if build_runner_id.as_deref() != Some(&runner_id) {
-        return Err(api_err(
-            StatusCode::FORBIDDEN,
-            "runner_mismatch",
-            "This build is not assigned to your runner",
-        ));
-    }
-
-    let status: String = row.get("status");
+    let AssignedBuild { status, .. } = require_assigned_build(pool, &runner_id, &job_id).await?;
     Ok(Json(JobStatusResponse { status }))
 }
 
@@ -1378,15 +1448,8 @@ pub async fn get_runner(
         .bind(&runner_id)
         .fetch_optional(pool)
         .await
-        .map_err(|e| {
-            error!(error = %e, runner_id = %runner_id, "failed to fetch runner");
-            api_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "store_error",
-                "Failed to fetch runner",
-            )
-        })?
-        .ok_or_else(|| api_err(StatusCode::NOT_FOUND, "not_found", "Runner not found"))?;
+        .map_err(crate::util::map_store_error("Failed to fetch runner"))?
+        .ok_or_else(|| not_found("not_found", "Runner not found"))?;
 
     Ok(Json(UpdateRunnerResponse {
         runner: row_to_runner(&row),
@@ -1431,38 +1494,24 @@ pub async fn list_runners(
     if let Some(search) = search {
         count
             .push(" WHERE lower(name || ' ' || id || ' ' || status || ' ' || COALESCE(registered_by, 'embedded') || ' ' || capabilities || ' ' || labels) LIKE ")
-            .push_bind(format!("%{}%", search.to_lowercase()));
+            .push_bind(crate::util::like_contains(&search.to_lowercase())).push(" ESCAPE '\\'");
     }
     let total: i64 = count
         .build_query_scalar()
         .fetch_one(pool)
         .await
-        .map_err(|e| {
-            error!(error = %e, "failed to count runners");
-            api_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "store_error",
-                "Failed to list runners",
-            )
-        })?;
+        .map_err(map_store_error("Failed to list runners"))?;
     let online_total: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM runners WHERE status IN ('online', 'busy')")
             .fetch_one(pool)
             .await
-            .map_err(|e| {
-                error!(error = %e, "failed to count online runners");
-                api_err(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "store_error",
-                    "Failed to list runners",
-                )
-            })?;
+            .map_err(map_store_error("Failed to list runners"))?;
 
     let mut query = QueryBuilder::<Sqlite>::new("SELECT * FROM runners");
     if let Some(search) = search {
         query
             .push(" WHERE lower(name || ' ' || id || ' ' || status || ' ' || COALESCE(registered_by, 'embedded') || ' ' || capabilities || ' ' || labels) LIKE ")
-            .push_bind(format!("%{}%", search.to_lowercase()));
+            .push_bind(crate::util::like_contains(&search.to_lowercase())).push(" ESCAPE '\\'");
     }
     query
         .push(" ORDER BY ")
@@ -1474,14 +1523,11 @@ pub async fn list_runners(
         .push(" OFFSET ")
         .push_bind(offset);
 
-    let rows = query.build().fetch_all(pool).await.map_err(|e| {
-        error!(error = %e, "failed to list runners");
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store_error",
-            "Failed to list runners",
-        )
-    })?;
+    let rows = query
+        .build()
+        .fetch_all(pool)
+        .await
+        .map_err(map_store_error("Failed to list runners"))?;
 
     let runners = rows.iter().map(row_to_runner).collect();
 
@@ -1500,14 +1546,7 @@ pub async fn list_runners(
     )
     .fetch_one(pool)
     .await
-    .map_err(|e| {
-        error!(error = %e, "failed to count queued builds");
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store_error",
-            "Failed to list runners",
-        )
-    })?;
+    .map_err(map_store_error("Failed to list runners"))?;
 
     Ok(Json(ListRunnersResponse {
         runners,
@@ -1529,8 +1568,7 @@ pub async fn update_runner(
 
     let name = req.name.as_deref().map(str::trim);
     if name.is_none() && req.custom_labels.is_none() && req.max_concurrent_builds.is_none() {
-        return Err(api_err(
-            StatusCode::BAD_REQUEST,
+        return Err(bad_request(
             "invalid_input",
             "Provide a runner name, custom labels or a concurrent build limit",
         ));
@@ -1539,15 +1577,13 @@ pub async fn update_runner(
         .max_concurrent_builds
         .is_some_and(|max| !(1..=MAX_RUNNER_CONCURRENT_BUILDS).contains(&max))
     {
-        return Err(api_err(
-            StatusCode::BAD_REQUEST,
+        return Err(bad_request(
             "invalid_max_concurrent_builds",
             format!("Concurrent builds must be between 1 and {MAX_RUNNER_CONCURRENT_BUILDS}"),
         ));
     }
     if name.is_some_and(|name| name.is_empty() || name.len() > 255) {
-        return Err(api_err(
-            StatusCode::BAD_REQUEST,
+        return Err(bad_request(
             "invalid_name",
             "Runner name must be between 1 and 255 characters",
         ));
@@ -1557,7 +1593,7 @@ pub async fn update_runner(
         .as_deref()
         .map(normalize_runner_labels)
         .transpose()
-        .map_err(|error| api_err(StatusCode::BAD_REQUEST, "invalid_labels", error))?;
+        .map_err(|error| bad_request("invalid_labels", error))?;
 
     let now = now_unix();
     let pool = &state.db;
@@ -1569,15 +1605,8 @@ pub async fn update_runner(
     .bind(&runner_id)
     .fetch_optional(pool)
     .await
-    .map_err(|e| {
-        error!(error = %e, runner_id = %runner_id, "failed to fetch runner");
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store_error",
-            "Failed to fetch runner",
-        )
-    })?
-    .ok_or_else(|| api_err(StatusCode::NOT_FOUND, "not_found", "Runner not found"))?;
+    .map_err(crate::util::map_store_error("Failed to fetch runner"))?
+    .ok_or_else(|| not_found("not_found", "Runner not found"))?;
 
     let previous_name: String = existing.get("name");
     let registered_by: Option<String> = existing.get("registered_by");
@@ -1588,8 +1617,7 @@ pub async fn update_runner(
         // Labels are scheduling policy, not identity, so managed runners keep
         // them editable; only the name is owned by the daemon.
         if registered_by.is_none() {
-            return Err(api_err(
-                StatusCode::CONFLICT,
+            return Err(conflict(
                 "managed_runner_locked",
                 "Managed runner name cannot be changed",
             ));
@@ -1601,14 +1629,7 @@ pub async fn update_runner(
             .bind(&runner_id)
             .execute(pool)
             .await
-            .map_err(|e| {
-                error!(error = %e, runner_id = %runner_id, "failed to rename runner");
-                api_err(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "store_error",
-                    "Failed to update runner",
-                )
-            })?;
+            .map_err(crate::util::map_store_error("Failed to update runner"))?;
 
         let details = serde_json::json!({
             "previous_name": previous_name,
@@ -1616,7 +1637,7 @@ pub async fn update_runner(
             "updated_by": auth.0.email,
         })
         .to_string();
-        let _ = write_audit_log(
+        crate::store::audit_event(
             pool,
             Some(&auth.0.user_id),
             "runner_renamed",
@@ -1651,14 +1672,7 @@ pub async fn update_runner(
         .bind(&runner_id)
         .execute(pool)
         .await
-        .map_err(|e| {
-            error!(error = %e, runner_id = %runner_id, "failed to update runner labels");
-            api_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "store_error",
-                "Failed to update runner",
-            )
-        })?;
+        .map_err(crate::util::map_store_error("Failed to update runner"))?;
 
         let details = serde_json::json!({
             "previous_labels": previous_labels,
@@ -1666,7 +1680,7 @@ pub async fn update_runner(
             "updated_by": auth.0.email,
         })
         .to_string();
-        let _ = write_audit_log(
+        crate::store::audit_event(
             pool,
             Some(&auth.0.user_id),
             "runner_labels_updated",
@@ -1687,14 +1701,7 @@ pub async fn update_runner(
             .bind(&runner_id)
             .execute(pool)
             .await
-            .map_err(|e| {
-                error!(error = %e, runner_id = %runner_id, "failed to update runner build limit");
-                api_err(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "store_error",
-                    "Failed to update runner",
-                )
-            })?;
+            .map_err(crate::util::map_store_error("Failed to update runner"))?;
 
         let details = serde_json::json!({
             "previous_max_concurrent_builds": previous_max,
@@ -1702,7 +1709,7 @@ pub async fn update_runner(
             "updated_by": auth.0.email,
         })
         .to_string();
-        let _ = write_audit_log(
+        crate::store::audit_event(
             pool,
             Some(&auth.0.user_id),
             "runner_concurrency_updated",
@@ -1717,14 +1724,7 @@ pub async fn update_runner(
         .bind(&runner_id)
         .fetch_one(pool)
         .await
-        .map_err(|e| {
-            error!(error = %e, runner_id = %runner_id, "failed to reload runner");
-            api_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "store_error",
-                "Failed to load runner",
-            )
-        })?;
+        .map_err(crate::util::map_store_error("Failed to load runner"))?;
 
     Ok(Json(UpdateRunnerResponse {
         runner: row_to_runner(&row),
@@ -1736,18 +1736,14 @@ pub async fn delete_runner(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
     Path(runner_id): Path<String>,
-) -> Result<StatusCode, (StatusCode, Json<ApiError>)> {
+) -> Result<StatusCode, ApiFailure> {
     check_permission(&state.enforcer, &auth.0.role, "runners", "delete").await?;
 
     let pool = &state.db;
-    let mut transaction = pool.begin().await.map_err(|error| {
-        error!(%error, runner_id = %runner_id, "failed to begin runner delete transaction");
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store_error",
-            "Failed to delete runner",
-        )
-    })?;
+    let mut transaction = pool
+        .begin()
+        .await
+        .map_err(crate::util::map_store_error("Failed to delete runner"))?;
     let runner_actor = format!("runner:{runner_id}");
     let deleted = sqlx::query(
         "DELETE FROM runners \
@@ -1762,14 +1758,7 @@ pub async fn delete_runner(
     .bind(&runner_actor)
     .execute(&mut *transaction)
     .await
-    .map_err(|error| {
-        error!(%error, runner_id = %runner_id, "failed to delete runner");
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store_error",
-            "Failed to delete runner",
-        )
-    })?;
+    .map_err(crate::util::map_store_error("Failed to delete runner"))?;
 
     if deleted.rows_affected() == 0 {
         let existing = sqlx::query(
@@ -1782,41 +1771,27 @@ pub async fn delete_runner(
         .bind(&runner_actor)
         .fetch_optional(&mut *transaction)
         .await
-        .map_err(|error| {
-            error!(%error, runner_id = %runner_id, "failed to inspect runner after delete refusal");
-            api_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "store_error",
-                "Failed to delete runner",
-            )
-        })?;
+        .map_err(crate::util::map_store_error("Failed to delete runner"))?;
         transaction.rollback().await.ok();
 
         let Some(existing) = existing else {
-            return Err(api_err(
-                StatusCode::NOT_FOUND,
-                "not_found",
-                "Runner not found",
-            ));
+            return Err(not_found("not_found", "Runner not found"));
         };
         let registered_by: Option<String> = existing.get("registered_by");
         if registered_by.is_none() {
-            return Err(api_err(
-                StatusCode::CONFLICT,
+            return Err(conflict(
                 "managed_runner_locked",
                 "Managed runners cannot be deleted through this endpoint",
             ));
         }
         let has_builds: bool = existing.get("has_builds");
         if has_builds {
-            return Err(api_err(
-                StatusCode::CONFLICT,
+            return Err(conflict(
                 "runner_has_builds",
                 "Runners with builds cannot be deleted",
             ));
         }
-        return Err(api_err(
-            StatusCode::CONFLICT,
+        return Err(conflict(
             "runner_delete_conflict",
             "Runner state changed before it could be deleted",
         ));
@@ -1828,31 +1803,22 @@ pub async fn delete_runner(
     .to_string();
     sqlx::query(
         "INSERT INTO audit_logs \
-         (actor_id, action, resource_type, resource_id, details, created_at) \
-         VALUES (?1, 'runner_deleted', 'runner', ?2, ?3, ?4)",
+         (actor_id, action, resource_type, resource_id, details, created_at, token_id, token_name) \
+         VALUES (?1, 'runner_deleted', 'runner', ?2, ?3, ?4, ?5, ?6)",
     )
     .bind(&auth.0.user_id)
     .bind(&runner_id)
     .bind(&details)
     .bind(now_unix())
+    .bind(auth.0.token_id())
+    .bind(auth.0.token_name())
     .execute(&mut *transaction)
     .await
-    .map_err(|error| {
-        error!(%error, runner_id = %runner_id, "failed to audit runner deletion");
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store_error",
-            "Failed to delete runner",
-        )
-    })?;
-    transaction.commit().await.map_err(|error| {
-        error!(%error, runner_id = %runner_id, "failed to commit runner deletion");
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store_error",
-            "Failed to delete runner",
-        )
-    })?;
+    .map_err(crate::util::map_store_error("Failed to delete runner"))?;
+    transaction
+        .commit()
+        .await
+        .map_err(crate::util::map_store_error("Failed to delete runner"))?;
 
     if let Err(error) = incidents::resolve_incident(pool, &format!("runner-disk:{runner_id}")).await
     {
@@ -1910,19 +1876,16 @@ fn checked_file_size_budgets(
 }
 
 #[cfg(test)]
+mod held_claim_tests;
+#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::builds::transition_build;
 
     const GIB: u64 = 1024 * 1024 * 1024;
 
     async fn pool() -> sqlx::SqlitePool {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
-        for statement in [
+        crate::store::test_db::pool_with_sql(&[
             "INSERT INTO users (id, email, oidc_subject, role, created_at, updated_at) \
              VALUES ('u1', 'owner@example.com', 'sub', 'owner', 0, 0)",
             "INSERT INTO integrations (id, provider, auth_mode, created_by, created_at, updated_at) \
@@ -1934,10 +1897,8 @@ mod tests {
             "INSERT INTO projects (id, name, created_by, repository_id, created_at, updated_at) \
              VALUES ('p1', 'App', 'u1', 'repo1', 0, 0)",
             "INSERT INTO pipelines (id, project_id, name, created_at, updated_at) VALUES ('pl1', 'p1', 'main', 0, 0)",
-        ] {
-            sqlx::query(statement).execute(&pool).await.unwrap();
-        }
-        pool
+        ])
+        .await
     }
 
     async fn insert_runner(pool: &sqlx::SqlitePool, id: &str, os: &str) {
@@ -1970,10 +1931,61 @@ mod tests {
     }
 
     async fn next_build_id(pool: &sqlx::SqlitePool, runner_id: &str) -> Option<String> {
-        next_eligible_build(pool, runner_id)
+        next_eligible_build(pool, runner_id, &[])
             .await
             .unwrap()
             .map(|row| row.get("id"))
+    }
+
+    #[tokio::test]
+    async fn a_join_code_adds_one_runner_for_whoever_made_it() {
+        use oore_contract::SetupState;
+        let daemon = crate::store::test_db::TestDaemon::start_with_setup(
+            &[
+                "INSERT INTO users (id, email, oidc_subject, role, created_at, updated_at) \
+               VALUES ('u1', 'owner@example.com', 'sub', 'owner', 0, 0)",
+            ],
+            Some(Some(SetupState::Ready)),
+        )
+        .await;
+        let session = daemon.session("u1").await;
+        let invite = async || {
+            let (status, answer) = daemon
+                .request("POST", Some(&session), "/v1/runners/invites", None)
+                .await;
+            assert_eq!(status, 200, "{answer}");
+            answer["code"].as_str().unwrap().to_string()
+        };
+        let join = async |code: &str| {
+            let body = serde_json::json!({
+                "code": code, "name": "Builder", "capabilities": { "os": "linux" },
+            });
+            daemon
+                .request("POST", None, "/v1/runners/join", Some(body))
+                .await
+        };
+
+        let code = invite().await;
+        assert!(code.starts_with(RUNNER_JOIN_CODE_PREFIX));
+        let (status, joined) = join(&code).await;
+        assert_eq!(status, 200, "{joined}");
+        assert_eq!(joined["runner"]["registered_by"], "u1");
+        assert_eq!(joined["runner"]["labels"], serde_json::json!(["linux"]));
+        assert_eq!(join(&code).await.0, 401, "a code works once");
+
+        let late = create_invite(&daemon.pool, "u1", -1).await.unwrap().code;
+        assert_eq!(join(&late).await.0, 401);
+
+        let demoted = invite().await;
+        sqlx::query("UPDATE users SET role = 'developer' WHERE id = 'u1'")
+            .execute(&daemon.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            join(&demoted).await.0,
+            401,
+            "who made it may no longer add runners"
+        );
     }
 
     #[tokio::test]
@@ -2156,21 +2168,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_assigned_build_holds_its_slot() {
-        let pool = pool().await;
-        insert_runner(&pool, "mac1", "macos").await;
-        insert_runner(&pool, "mac2", "macos").await;
-        limit_pipeline(&pool, "pl1", 1).await;
-        queue_build(&pool, "b1", 1, &[]).await;
-        queue_build(&pool, "b2", 2, &[]).await;
-        set_build(&pool, "b1", "assigned", Some("mac1")).await;
-
-        assert_eq!(claim(&pool, "mac2").await, None);
-        set_build(&pool, "b1", "queued", None).await;
-        assert_eq!(claim(&pool, "mac2").await.as_deref(), Some("b1"));
-    }
-
-    #[tokio::test]
     async fn the_slot_count_reads_the_active_builds_index() {
         let pool = pool().await;
         let plan: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -2310,19 +2307,11 @@ mod tests {
 
     #[tokio::test]
     async fn purge_request_clears_only_once_the_runner_caught_up() {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
-        sqlx::query(
+        let pool = crate::store::test_db::pool_with_sql(&[
             "INSERT INTO runners (id, name, token_hash, status, capabilities, created_at, updated_at, cache_purge_requested_at) \
              VALUES ('r1', 'Mac Studio', 'hash', 'online', '{}', 0, 0, 100)",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
+        ])
+        .await;
 
         assert_eq!(
             settle_cache_purge_request(&pool, "r1", None).await.unwrap(),
@@ -2657,6 +2646,7 @@ mod tests {
             transition_build_with_results(
                 &pool,
                 id,
+                None,
                 BuildStatus::Succeeded,
                 Some("runner:mac"),
                 None,
@@ -2723,6 +2713,79 @@ mod tests {
         );
     }
 
+    async fn claim_of(pool: &sqlx::SqlitePool, id: &str) -> BuildClaim {
+        let row = sqlx::query("SELECT runner_id, signing_token_hash FROM builds WHERE id = ?1")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        BuildClaim::from_row(&row)
+    }
+
+    async fn claim_b1(pool: &sqlx::SqlitePool, runner_id: &str, grant: &str) -> BuildClaim {
+        let actor = format!("runner:{runner_id}");
+        assert!(
+            claim_eligible_direct_runner_build(pool, "b1", runner_id, &actor, grant)
+                .await
+                .unwrap()
+        );
+        claim_of(pool, "b1").await
+    }
+
+    async fn report(
+        pool: &sqlx::SqlitePool,
+        claim: &BuildClaim,
+        status: BuildStatus,
+    ) -> Result<oore_contract::Build, ApiFailure> {
+        transition_build_with_results(pool, "b1", Some(claim), status, None, None, None).await
+    }
+
+    /// A runner repeats the report when it never got the answer to the first.
+    #[tokio::test]
+    async fn repeating_the_running_report_succeeds_without_a_second_event() {
+        let pool = pool().await;
+        insert_runner(&pool, "mac", "macos").await;
+        queue_build(&pool, "b1", 1, &[]).await;
+        let claim = claim_b1(&pool, "mac", "grant").await;
+
+        let first = report(&pool, &claim, BuildStatus::Running).await.unwrap();
+        let again = report(&pool, &claim, BuildStatus::Running).await.unwrap();
+
+        assert_eq!(again.status, "running");
+        assert_eq!(again.started_at, first.started_at);
+        let started: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM build_events WHERE build_id = 'b1' AND to_status = 'running'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(started, 1);
+        report(&pool, &claim, BuildStatus::Succeeded).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_late_change_cannot_touch_a_build_claimed_again() {
+        let pool = pool().await;
+        insert_runner(&pool, "mac", "macos").await;
+        insert_runner(&pool, "mini", "macos").await;
+        queue_build(&pool, "b1", 1, &[]).await;
+        let old = claim_b1(&pool, "mac", "grant-1").await;
+
+        for (runner_id, grant) in [("mini", "grant-2"), ("mac", "grant-3")] {
+            transition_build(&pool, "b1", BuildStatus::Queued, None, None)
+                .await
+                .unwrap();
+            let new = claim_b1(&pool, runner_id, grant).await;
+            // The old runner's report, and the lease monitor's requeue.
+            for late in [BuildStatus::Running, BuildStatus::Queued] {
+                let (status, _) = report(&pool, &old, late).await.unwrap_err();
+                assert_eq!(status, StatusCode::CONFLICT);
+            }
+            assert_eq!(claim_of(&pool, "b1").await, new);
+            assert_eq!(build_status(&pool, "b1").await.0, "assigned");
+        }
+    }
+
     #[tokio::test]
     async fn a_status_change_rolls_back_when_its_event_cannot_be_recorded() {
         let pool = pool().await;
@@ -2745,6 +2808,7 @@ mod tests {
         let (status, _) = transition_build_with_results(
             &pool,
             "b1",
+            None,
             BuildStatus::Succeeded,
             Some("runner:mac"),
             None,
@@ -2777,6 +2841,7 @@ mod tests {
         let build = transition_build_with_results(
             &pool,
             "b1",
+            None,
             BuildStatus::Succeeded,
             Some("runner:mac"),
             None,

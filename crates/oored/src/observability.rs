@@ -19,8 +19,6 @@ use axum::{
 use metrics::{counter, histogram};
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 
-// ── OpenTelemetry tracing setup ─────────────────────────────────
-
 /// Initialise the `tracing_subscriber` registry.
 ///
 /// When `OTEL_EXPORTER_OTLP_ENDPOINT` is set, a `tracing_opentelemetry`
@@ -105,21 +103,14 @@ pub fn shutdown_tracing(provider: Option<opentelemetry_sdk::trace::SdkTracerProv
     }
 }
 
-// ── Prometheus metrics ──────────────────────────────────────────
-
 /// Install the `metrics` recorder backed by Prometheus and return the
 /// handle used to render the text exposition format.
 pub fn init_metrics() -> PrometheusHandle {
-    metrics_builder()
+    PrometheusBuilder::new()
         .install_recorder()
         .expect("failed to install Prometheus metrics recorder")
 }
 
-pub(crate) fn metrics_builder() -> PrometheusBuilder {
-    PrometheusBuilder::new()
-}
-
-/// Axum handler for `GET /metrics`.
 async fn metrics_handler(State(handle): State<PrometheusHandle>) -> impl IntoResponse {
     handle.render()
 }
@@ -131,8 +122,6 @@ pub fn metrics_router(handle: PrometheusHandle) -> Router {
         .route("/metrics", get(metrics_handler))
         .with_state(handle)
 }
-
-// ── Request metrics middleware ───────────────────────────────────
 
 /// Axum middleware that records per-request metrics:
 ///

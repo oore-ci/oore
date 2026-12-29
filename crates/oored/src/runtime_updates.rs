@@ -3,7 +3,7 @@ use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
@@ -12,15 +12,14 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use oore_contract::runtime_update_preflight as preflight;
 use oore_contract::{
-    ApiError, DeferredRuntimeUpdateRequest, RuntimeUpdateCheck, RuntimeUpdateCheckStatus,
-    RuntimeUpdatePhase, RuntimeUpdatePreflight, RuntimeUpdateStatus,
+    DeferredRuntimeUpdateRequest, RuntimeUpdateCheck, RuntimeUpdateCheckStatus, RuntimeUpdatePhase,
+    RuntimeUpdatePreflight, RuntimeUpdateStatus,
 };
 use tokio::sync::{Mutex, RwLock};
 
 use crate::AppState;
 use crate::extractors::AuthUser;
-use crate::store::write_audit_log;
-use crate::util::api_err;
+use crate::util::{ApiFailure, ApiResult, conflict, internal_err};
 
 const UPDATE_SERVICE: &str = "system/build.oore.oore-updater";
 const UPDATE_STATUS_FILE: &str = ".runtime-update-status.json";
@@ -40,6 +39,22 @@ pub type RuntimeUpdateState = Arc<RwLock<RuntimeUpdateStatus>>;
 static PREFLIGHT_CACHE: Mutex<Option<(Instant, RuntimeUpdatePreflight)>> = Mutex::const_new(None);
 
 fn run_preflight_blocking() -> RuntimeUpdatePreflight {
+    if crate::util::in_container() {
+        return RuntimeUpdatePreflight {
+            ready: false,
+            checked_at: crate::util::now_unix(),
+            checks: vec![RuntimeUpdateCheck {
+                id: "container".to_string(),
+                label: "Oore runs in Docker".to_string(),
+                status: RuntimeUpdateCheckStatus::Fail,
+                detail: Some("A container is replaced, not updated.".to_string()),
+                fix: Some(
+                    "Run `docker compose pull && docker compose up -d` beside the compose file."
+                        .to_string(),
+                ),
+            }],
+        };
+    }
     match install_root_from_current_exe() {
         Ok(install_root) => preflight::run(&install_root),
         Err(error) => RuntimeUpdatePreflight {
@@ -132,44 +147,36 @@ fn read_persisted_status(path: &Path) -> anyhow::Result<Option<RuntimeUpdateStat
 }
 
 fn write_persisted_status(path: &Path, status: &RuntimeUpdateStatus) -> anyhow::Result<()> {
-    use std::os::unix::fs::OpenOptionsExt;
+    write_json(path, &serde_json::to_vec_pretty(status)?)
+}
 
-    let parent = path
-        .parent()
-        .context("runtime update status has no parent")?;
-    fs::create_dir_all(parent)?;
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let temporary = parent.join(format!(
-        ".{UPDATE_STATUS_FILE}.{}-{nonce}.tmp",
-        std::process::id()
-    ));
-    let mut file = fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(&temporary)?;
-    if let Err(error) = (|| -> anyhow::Result<()> {
-        serde_json::to_writer_pretty(&mut file, status)?;
+/// Replaces `path` whole, so a reader or a crash never sees half a file.
+fn write_json(path: &Path, json: &[u8]) -> anyhow::Result<()> {
+    let write = || -> anyhow::Result<()> {
+        let parent = path.parent().context("the file has no parent")?;
+        fs::create_dir_all(parent)?;
+        // Readable by its owner only.
+        let mut file = tempfile::NamedTempFile::new_in(parent)?;
+        file.write_all(json)?;
         file.write_all(b"\n")?;
-        file.sync_all()?;
-        fs::rename(&temporary, path)?;
+        file.as_file().sync_all()?;
+        file.persist(path)?;
         fs::File::open(parent)?.sync_all()?;
         Ok(())
-    })() {
-        let _ = fs::remove_file(&temporary);
-        return Err(error).with_context(|| {
-            format!("failed to publish runtime update status {}", path.display())
-        });
-    }
-    Ok(())
+    };
+    write().with_context(|| format!("failed to publish {}", path.display()))
 }
 
 /// `managed_service` starts false; `get_status` fills it from the preflight.
 fn initial_status() -> RuntimeUpdateStatus {
     let managed_service = false;
+    if crate::util::in_container() {
+        return RuntimeUpdateStatus {
+            phase: RuntimeUpdatePhase::Idle,
+            error: None,
+            managed_service,
+        };
+    }
     match update_status_path().and_then(|path| read_persisted_status(&path)) {
         Ok(Some(status)) => RuntimeUpdateStatus {
             managed_service,
@@ -279,74 +286,21 @@ pub fn new_state() -> RuntimeUpdateState {
     Arc::new(RwLock::new(initial_status()))
 }
 
-fn process_listen_address() -> anyhow::Result<SocketAddr> {
-    let arguments = std::env::args().collect::<Vec<_>>();
-    let from_arguments = arguments.iter().enumerate().find_map(|(index, argument)| {
-        if argument == "--listen" {
-            return arguments.get(index + 1).cloned();
-        }
-        argument.strip_prefix("--listen=").map(str::to_string)
-    });
-    from_arguments
-        .or_else(|| std::env::var("OORED_LISTEN_ADDR").ok())
-        .unwrap_or_else(|| "127.0.0.1:8787".to_string())
-        .parse()
-        .context("failed to determine the daemon loopback address for update verification")
-}
+/// The address the daemon listens on, set once at startup.
+pub static LISTEN_ADDRESS: OnceLock<SocketAddr> = OnceLock::new();
 
 fn loopback_daemon_url() -> anyhow::Result<String> {
-    let listen = process_listen_address()?;
+    let listen = *LISTEN_ADDRESS
+        .get()
+        .context("the daemon has not started listening")?;
     Ok(format!(
         "http://{}",
         crate::loopback_maintenance_addr(listen)
     ))
 }
 
-struct DeferredUpdateInvocation {
-    parent_pid: u32,
-    database: PathBuf,
-    key: PathBuf,
-    daemon_url: String,
-    status: PathBuf,
-}
-
-impl From<DeferredUpdateInvocation> for DeferredRuntimeUpdateRequest {
-    fn from(invocation: DeferredUpdateInvocation) -> Self {
-        Self {
-            parent_pid: invocation.parent_pid,
-            database: invocation.database,
-            key: invocation.key,
-            daemon_url: invocation.daemon_url,
-            status: invocation.status,
-        }
-    }
-}
-
 fn write_update_request(path: &Path, request: &DeferredRuntimeUpdateRequest) -> anyhow::Result<()> {
-    use std::os::unix::fs::OpenOptionsExt;
-
-    let parent = path
-        .parent()
-        .context("runtime update request has no parent")?;
-    fs::create_dir_all(parent)?;
-    let temporary = parent.join(format!(".{UPDATE_REQUEST_FILE}.{}.tmp", std::process::id()));
-    let mut file = fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(&temporary)?;
-    if let Err(error) = (|| -> anyhow::Result<()> {
-        serde_json::to_writer(&mut file, request)?;
-        file.write_all(b"\n")?;
-        file.sync_all()?;
-        fs::rename(&temporary, path)?;
-        fs::File::open(parent)?.sync_all()?;
-        Ok(())
-    })() {
-        let _ = fs::remove_file(&temporary);
-        return Err(error).context("failed to publish the runtime update request");
-    }
-    Ok(())
+    write_json(path, &serde_json::to_vec(request)?)
 }
 
 fn start_update_supervisor(
@@ -374,7 +328,7 @@ fn start_update_supervisor(
 pub async fn get_status(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
-) -> Result<Json<RuntimeUpdateStatus>, (StatusCode, Json<ApiError>)> {
+) -> ApiResult<RuntimeUpdateStatus> {
     auth.require_owner()?;
     // Reconciling may run `launchctl print`, so keep it off the async runtime.
     if let Ok(install_root) = install_root_from_current_exe()
@@ -411,9 +365,7 @@ pub async fn get_status(
     Ok(Json(status.clone()))
 }
 
-pub async fn get_preflight(
-    auth: AuthUser,
-) -> Result<Json<RuntimeUpdatePreflight>, (StatusCode, Json<ApiError>)> {
+pub async fn get_preflight(auth: AuthUser) -> ApiResult<RuntimeUpdatePreflight> {
     auth.require_owner()?;
     Ok(Json(update_preflight(false).await))
 }
@@ -421,20 +373,14 @@ pub async fn get_preflight(
 pub async fn start_update(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
-) -> Result<(StatusCode, Json<RuntimeUpdateStatus>), (StatusCode, Json<ApiError>)> {
+) -> Result<(StatusCode, Json<RuntimeUpdateStatus>), ApiFailure> {
     auth.require_owner()?;
 
-    let install_root = install_root_from_current_exe().map_err(|error| {
-        api_err(
-            StatusCode::CONFLICT,
-            "runtime_update_unavailable",
-            error.to_string(),
-        )
-    })?;
+    let install_root = install_root_from_current_exe()
+        .map_err(|error| conflict("runtime_update_unavailable", error.to_string()))?;
     let oore = install_root.join("bin/oore");
     if !oore.is_file() {
-        return Err(api_err(
-            StatusCode::CONFLICT,
+        return Err(conflict(
             "runtime_update_unavailable",
             "The installed oore updater was not found beside oored",
         ));
@@ -444,47 +390,30 @@ pub async fn start_update(
         let store = state.store.lock().await;
         store.path().to_path_buf()
     };
-    let key = crate::crypto::resolve_key_path().map_err(|error| {
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "runtime_update_unavailable",
-            error.to_string(),
-        )
-    })?;
-    let daemon_url = loopback_daemon_url().map_err(|error| {
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "runtime_update_unavailable",
-            error.to_string(),
-        )
-    })?;
-    reconcile_abandoned_update(&install_root, update_supervisor_running).map_err(|error| {
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "runtime_update_status_failed",
-            format!("{error:#}"),
-        )
-    })?;
+    let key = crate::crypto::resolve_key_path()
+        .map_err(|error| internal_err("runtime_update_unavailable", error.to_string()))?;
+    let daemon_url = loopback_daemon_url()
+        .map_err(|error| internal_err("runtime_update_unavailable", error.to_string()))?;
+    reconcile_abandoned_update(&install_root, update_supervisor_running)
+        .map_err(|error| internal_err("runtime_update_status_failed", format!("{error:#}")))?;
     let request_path = install_root
         .join(UPDATE_REQUEST_DIR)
         .join(UPDATE_REQUEST_FILE);
     if request_path.exists() {
-        return Err(api_err(
-            StatusCode::CONFLICT,
+        return Err(conflict(
             "runtime_update_in_progress",
             "A backend update request is already queued",
         ));
     }
     fs::create_dir_all(request_path.parent().expect("request path has a parent")).map_err(
         |error| {
-            api_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
+            internal_err(
                 "runtime_update_unavailable",
                 format!("Failed to prepare the update queue: {error}"),
             )
         },
     )?;
-    let invocation = DeferredUpdateInvocation {
+    let invocation = DeferredRuntimeUpdateRequest {
         parent_pid: std::process::id(),
         database,
         key,
@@ -495,19 +424,14 @@ pub async fn start_update(
 
     {
         let mut status = state.runtime_update.write().await;
-        if let Some(persisted) = read_persisted_status(&status_path).map_err(|error| {
-            api_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "runtime_update_status_failed",
-                error.to_string(),
-            )
-        })? {
+        if let Some(persisted) = read_persisted_status(&status_path)
+            .map_err(|error| internal_err("runtime_update_status_failed", error.to_string()))?
+        {
             *status = persisted;
         }
         if !preflight.ready {
             status.managed_service = false;
-            return Err(api_err(
-                StatusCode::CONFLICT,
+            return Err(conflict(
                 "runtime_update_unmanaged",
                 unavailable_message(&preflight),
             ));
@@ -516,8 +440,7 @@ pub async fn start_update(
             status.phase,
             RuntimeUpdatePhase::Updating | RuntimeUpdatePhase::Restarting
         ) {
-            return Err(api_err(
-                StatusCode::CONFLICT,
+            return Err(conflict(
                 "runtime_update_in_progress",
                 "A backend update is already in progress",
             ));
@@ -527,17 +450,12 @@ pub async fn start_update(
             error: None,
             managed_service: true,
         };
-        write_persisted_status(&status_path, &next).map_err(|error| {
-            api_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "runtime_update_status_failed",
-                error.to_string(),
-            )
-        })?;
+        write_persisted_status(&status_path, &next)
+            .map_err(|error| internal_err("runtime_update_status_failed", error.to_string()))?;
         *status = next;
     }
 
-    let _ = write_audit_log(
+    crate::store::audit_event(
         &state.db,
         Some(&auth.0.user_id),
         "runtime_update_started",
@@ -547,30 +465,21 @@ pub async fn start_update(
     )
     .await;
 
-    let result = tokio::task::spawn_blocking(move || {
-        start_update_supervisor(&request_path, &invocation.into())
-    })
-    .await;
+    let result =
+        tokio::task::spawn_blocking(move || start_update_supervisor(&request_path, &invocation))
+            .await;
     let failure = match result {
         Ok(Ok(())) => None,
         Ok(Err(error)) => Some(error.to_string()),
         Err(error) => Some(error.to_string()),
     };
     if let Some(failure) = failure {
-        let diagnostic = if failure.is_empty() {
-            "Could not queue the backend update".to_string()
-        } else {
-            failure.chars().take(2_000).collect()
-        };
+        let diagnostic: String = failure.chars().take(2_000).collect();
         let mut status = state.runtime_update.write().await;
         status.phase = RuntimeUpdatePhase::Failed;
         status.error = Some(diagnostic.clone());
         let _ = write_persisted_status(&status_path, &status);
-        return Err(api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "runtime_update_start_failed",
-            diagnostic,
-        ));
+        return Err(internal_err("runtime_update_start_failed", diagnostic));
     }
 
     Ok((

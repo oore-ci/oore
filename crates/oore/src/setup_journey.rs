@@ -1,4 +1,4 @@
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::net::{IpAddr, SocketAddr};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -11,7 +11,6 @@ use oore_cli_ui::{PromptResult, SelectChoice, Terminal};
 use oore_contract::{
     FrontendPairRequest, FrontendPairResponse, RemoteAuthMode, RuntimeMode, SetupState, SetupStatus,
 };
-use rand::RngCore;
 use serde::Deserialize;
 use tokio::process::Command;
 use tokio::time::{Instant, sleep, timeout};
@@ -19,6 +18,7 @@ use url::Url;
 
 use super::install_lock::InstallLock;
 use super::install_manifest::{InstallManifest, InstallProfile, InstallService, InstallState};
+use super::sys_util;
 use super::{
     LoginArgs, RunnerRegisterArgs, RunnerServiceArgs, SetupAccess, SetupArgs, SetupInitArgs,
     SetupInitMode, SetupInterface,
@@ -73,6 +73,8 @@ struct JourneyOptions {
     state_file: Option<String>,
     daemon_url: Option<String>,
     daemon_listen: String,
+    /// No flag, setup file or manifest names the daemon address.
+    daemon_listen_unset: bool,
     web_listen: String,
     backend_url: Option<String>,
     runner_token: Option<String>,
@@ -81,17 +83,9 @@ struct JourneyOptions {
     pairing_code: Option<String>,
     browser_transport_protected: bool,
     backend_transport_protected: bool,
-    trusted_proxy: TrustedProxyOptions,
+    trusted_proxy: TrustedProxyFile,
     plan_only: bool,
     json: bool,
-}
-
-#[derive(Debug, Default)]
-struct TrustedProxyOptions {
-    user_email_header: Option<String>,
-    trusted_proxy_cidrs: Option<Vec<String>>,
-    shared_secret_file: Option<PathBuf>,
-    upstream_shared_secret_file: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -167,14 +161,8 @@ pub(super) async fn handle(args: SetupArgs, terminal: Terminal) -> anyhow::Resul
         manifest == initial_manifest,
         "the installation changed while the setup plan was reviewed; run `oore setup` again"
     );
-    options.apply_manifest_defaults(&manifest);
-    validate_profile_interface(manifest.profile, options.interface)?;
-    validate_access_interface(options.access, options.interface)?;
-    options.validate(manifest.profile)?;
-    prepare_profile_backend(manifest.profile, &mut options, terminal)?;
     preflight_profile_backend(manifest.profile, &options).await?;
     authorize_service_changes(manifest.profile, terminal).await?;
-    options.validate(manifest.profile)?;
     revalidate_local_access(manifest.profile, &options).await?;
     publish_configuring(&mut manifest, &manifest_path, &options)?;
 
@@ -199,16 +187,11 @@ pub(super) async fn handle(args: SetupArgs, terminal: Terminal) -> anyhow::Resul
         terminal.outro("Setup is paused. Run `oore setup` to continue.")?;
         return Ok(());
     };
-    manifest.lifecycle.backend_url = Some(backend_url);
+    manifest.lifecycle.backend_url = Some(backend_url.clone());
     manifest.write_atomic(&manifest_path)?;
 
     verify_profile_services(&install_root, manifest.profile).await?;
-    let backend_url = manifest
-        .lifecycle
-        .backend_url
-        .as_deref()
-        .context("setup verification did not produce a control-plane URL")?;
-    super::save_cli_daemon_url(backend_url)?;
+    super::save_cli_daemon_url(&backend_url)?;
     manifest.mark_ready()?;
     manifest.write_atomic(&manifest_path)?;
     print_ready(&manifest, &manifest_path, options.json, terminal).await
@@ -244,13 +227,16 @@ impl JourneyOptions {
         } else {
             args.interface
         };
-        let daemon_listen = prefer_config_default(
-            args.daemon_listen,
-            DEFAULT_DAEMON_LISTEN,
-            file.daemon_listen,
-        );
-        let web_listen =
-            prefer_config_default(args.web_listen, DEFAULT_WEB_LISTEN, file.web_listen);
+        let saved = &manifest.lifecycle;
+        let daemon_listen = args
+            .daemon_listen
+            .or(file.daemon_listen)
+            .or_else(|| saved.daemon_listen.clone());
+        let web_listen = args
+            .web_listen
+            .or(file.web_listen)
+            .or_else(|| saved.web_listen.clone())
+            .unwrap_or_else(|| DEFAULT_WEB_LISTEN.to_string());
         let explicit_token = args
             .runner_token
             .map(|token| nonempty(token, "Oore API or session token"))
@@ -269,14 +255,14 @@ impl JourneyOptions {
                 "Oore API or session token",
             )?,
         };
-        let trusted_proxy_file = file.trusted_proxy.unwrap_or_default();
         let mut options = Self {
             interface,
             access: args.access.or(file.access),
             owner_email: args.owner_email.or(file.owner_email),
             state_file: args.state_file.or(file.state_file),
             daemon_url: args.daemon_url.or(file.daemon_url),
-            daemon_listen,
+            daemon_listen_unset: daemon_listen.is_none(),
+            daemon_listen: daemon_listen.unwrap_or_else(|| DEFAULT_DAEMON_LISTEN.to_string()),
             web_listen,
             backend_url: args.backend_url.or(file.backend_url),
             runner_token,
@@ -287,31 +273,15 @@ impl JourneyOptions {
                 || file.browser_transport_protected.unwrap_or(false),
             backend_transport_protected: args.backend_transport_protected
                 || file.backend_transport_protected.unwrap_or(false),
-            trusted_proxy: TrustedProxyOptions {
-                user_email_header: trusted_proxy_file.user_email_header,
-                trusted_proxy_cidrs: trusted_proxy_file.trusted_proxy_cidrs,
-                shared_secret_file: trusted_proxy_file.shared_secret_file,
-                upstream_shared_secret_file: trusted_proxy_file.upstream_shared_secret_file,
-            },
+            trusted_proxy: file.trusted_proxy.unwrap_or_default(),
             plan_only: args.plan,
             json: args.json,
         };
         options.apply_manifest_defaults(manifest);
-        options.validate(manifest.profile)?;
         Ok(options)
     }
 
     fn apply_manifest_defaults(&mut self, manifest: &InstallManifest) {
-        if self.daemon_listen == DEFAULT_DAEMON_LISTEN
-            && let Some(value) = manifest.lifecycle.daemon_listen.as_deref()
-        {
-            self.daemon_listen = value.to_string();
-        }
-        if self.web_listen == DEFAULT_WEB_LISTEN
-            && let Some(value) = manifest.lifecycle.web_listen.as_deref()
-        {
-            self.web_listen = value.to_string();
-        }
         if self.backend_url.is_none() {
             self.backend_url = manifest.lifecycle.backend_url.clone();
         }
@@ -361,8 +331,7 @@ fn apply_existing_daemon_defaults(
     else {
         return Ok(());
     };
-    if manifest.lifecycle.daemon_listen.is_none() && options.daemon_listen == DEFAULT_DAEMON_LISTEN
-    {
+    if options.daemon_listen_unset {
         options.daemon_listen = listen;
     }
     if options.state_file.is_none() {
@@ -544,15 +513,7 @@ fn persisted_local_setup_exists(
     options: &JourneyOptions,
 ) -> anyhow::Result<bool> {
     let state_file = super::resolve_db_path(options.state_file.as_deref())?;
-    let exists = match fs::symlink_metadata(&state_file) {
-        Ok(_) => true,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-        Err(error) => {
-            return Err(error).with_context(|| {
-                format!("failed to inspect setup state {}", state_file.display())
-            });
-        }
-    };
+    let exists = sys_util::path_exists(&state_file)?;
     anyhow::ensure!(
         exists || manifest.lifecycle.state != InstallState::Ready,
         "the installation is marked ready, but its saved setup state is missing at {}; restore a backup or run `oore uninstall --purge` before a fresh install",
@@ -630,11 +591,6 @@ async fn setup_control_plane(
     terminal: Terminal,
 ) -> anyhow::Result<Option<String>> {
     let daemon_url = ensure_daemon(install_root, options, terminal).await?;
-    if options.interface == SetupInterface::Browser {
-        anyhow::bail!(
-            "browser setup needs the Complete profile's local web service; rerun with `--interface terminal`"
-        );
-    }
     if !complete_access_in_terminal(
         install_root,
         InstallProfile::ControlPlane,
@@ -661,7 +617,6 @@ async fn setup_runner(
         .backend_url
         .clone()
         .context("runner setup is missing its control-plane URL")?;
-    require_ready_backend(&backend_url).await?;
 
     let needs_registration = match existing.as_ref() {
         Some(config) if same_http_endpoint(&config.daemon_url, &backend_url)? => {
@@ -680,15 +635,15 @@ async fn setup_runner(
         };
         if options.runner_token.is_none() && saved_token.is_none() && terminal.is_interactive() {
             terminal.note(
-                "Create a Runner token",
-                "Use a browser-connected Oore UI. Sign in as Owner or Admin, then open Settings > API tokens. A Control plane profile needs a Web node or another configured web client first.",
+                "Get a join code",
+                "Open Oore in a browser as Owner or Admin, go to Settings > Runners and press Add runner. The code works once, for an hour.",
             )?;
         }
         let token = required_secret(
             options.runner_token.clone().or(saved_token),
             terminal,
-            "Owner or Admin Oore API or session token",
-            "create an Owner or Admin token under Settings > API tokens, then set OORE_SESSION_TOKEN or runner_token_file",
+            "Join code",
+            "make a join code under Settings > Runners, then set OORE_SESSION_TOKEN or runner_token_file",
         )?
         .context("runner setup was cancelled")?;
         let name = optional_value(
@@ -700,6 +655,7 @@ async fn setup_runner(
         .context("runner setup was cancelled")?;
         super::handle_runner_register_with_lifecycle_lock(
             RunnerRegisterArgs {
+                json: false,
                 daemon_url: backend_url.clone(),
                 name: nonempty_optional(name),
                 labels: Vec::new(),
@@ -710,28 +666,37 @@ async fn setup_runner(
         .await?;
     }
 
-    let operation = terminal.operation("Starting the runner service");
-    let install_result = super::handle_runner_install_service(
-        RunnerServiceArgs {
-            config: None,
-            managed_local: false,
-            daemon_url: None,
-            state_file: None,
-            name: None,
-        },
-        true,
+    sys_util::run_operation_async(
+        &terminal,
+        "Starting the runner service",
+        "Runner service is ready",
+        "Setup step failed",
+        super::handle_runner_install_service(
+            RunnerServiceArgs {
+                json: false,
+                config: None,
+                managed_local: false,
+                daemon_url: None,
+                state_file: None,
+                name: None,
+            },
+            true,
+        ),
     )
-    .await;
-    finish_operation(operation, install_result, "Runner service is ready")?;
+    .await?;
     super::managed_services::verify_service(install_root, InstallService::Runner).await?;
     Ok(Some(backend_url))
 }
 
-async fn runner_registration_is_valid(config: &oore_runner::RunnerConfig) -> anyhow::Result<bool> {
-    let client = super::endpoint_http_client_builder(&config.daemon_url)
-        .timeout(Duration::from_secs(10))
+fn http_client(url: &str, timeout_secs: u64) -> anyhow::Result<reqwest::Client> {
+    super::endpoint_http_client_builder(url)
+        .timeout(Duration::from_secs(timeout_secs))
         .build()
-        .context("failed to prepare the runner registration check")?;
+        .context("failed to prepare the connection")
+}
+
+async fn runner_registration_is_valid(config: &oore_runner::RunnerConfig) -> anyhow::Result<bool> {
+    let client = http_client(&config.daemon_url, 10)?;
     let response = client
         .post(format!(
             "{}/v1/runners/{}/heartbeat",
@@ -774,24 +739,18 @@ async fn setup_web_node(
         backend_status.runtime_mode == RuntimeMode::Remote,
         "a Web node cannot sign in to a Local Only control plane; use Complete on that device, or configure Identity provider or Trusted Proxy access on the control plane first"
     );
-    let snapshot = capture_web_secrets(install_root)?;
-    let result = setup_web_node_inner(
+    with_web_secrets_rollback(
         install_root,
-        options,
-        terminal,
-        &backend_url,
-        &backend_status,
+        setup_web_node_inner(
+            install_root,
+            options,
+            terminal,
+            &backend_url,
+            &backend_status,
+        ),
     )
-    .await;
-    match result {
-        Ok(()) => Ok(Some(backend_url)),
-        Err(error) => match restore_web_secrets(&snapshot) {
-            Ok(()) => Err(error.context("the previous web credentials were restored")),
-            Err(rollback) => anyhow::bail!(
-                "{error:#}; restoring the previous web credentials also failed: {rollback:#}"
-            ),
-        },
-    }
+    .await?;
+    Ok(Some(backend_url))
 }
 
 async fn setup_web_node_inner(
@@ -801,14 +760,8 @@ async fn setup_web_node_inner(
     backend_url: &str,
     backend_status: &SetupStatus,
 ) -> anyhow::Result<()> {
-    let pairing_state = preflight_private_pair(
-        install_root,
-        WEB_PROOF_FILE,
-        WEB_IDENTITY_HEADER_FILE,
-        backend_url,
-    )?;
-    let uses_trusted_proxy = backend_status.runtime_mode == RuntimeMode::Remote
-        && backend_status.remote_auth_mode == RemoteAuthMode::TrustedProxy;
+    let pairing_state = preflight_private_pair(install_root, backend_url)?;
+    let uses_trusted_proxy = backend_status.remote_auth_mode == RemoteAuthMode::TrustedProxy;
     let pairing_code = if uses_trusted_proxy && pairing_state != WebPairingState::Bound {
         Some(
             required_secret(
@@ -846,10 +799,7 @@ async fn setup_cli_only(
         .clone()
         .context("CLI setup is missing its control-plane URL")?;
 
-    let client = super::endpoint_http_client_builder(&daemon_url)
-        .timeout(Duration::from_secs(10))
-        .build()
-        .context("failed to prepare the control-plane connection")?;
+    let client = http_client(&daemon_url, 10)?;
     let status = super::fetch_setup_status(&client, &daemon_url).await?;
     anyhow::ensure!(
         status.state == SetupState::Ready,
@@ -887,6 +837,7 @@ async fn setup_cli_only(
             daemon_url: Some(daemon_url.clone()),
             token,
             email: None,
+            device: false,
             json: false,
         },
         true,
@@ -914,10 +865,7 @@ async fn validated_saved_cli_token_for_backend(
         return Ok(None);
     };
 
-    let client = super::endpoint_http_client_builder(backend_url)
-        .timeout(Duration::from_secs(10))
-        .build()
-        .context("failed to prepare the saved token check")?;
+    let client = http_client(backend_url, 10)?;
     match super::fetch_user_profile(&client, backend_url, &token).await {
         Ok(profile) => Ok(Some((token, profile.user.role))),
         Err(_) => Ok(None),
@@ -930,16 +878,24 @@ async fn ensure_daemon(
     terminal: Terminal,
 ) -> anyhow::Result<String> {
     let daemon_url = local_daemon_url(&options.daemon_listen)?;
-    let operation = terminal.operation("Starting the control plane");
     let state_file = super::resolve_db_path(options.state_file.as_deref())?;
-    let result =
-        super::managed_services::install_daemon(install_root, &options.daemon_listen, &state_file)
-            .await;
-    finish_operation(operation, result, "Control plane is running")?;
+    sys_util::run_operation_async(
+        &terminal,
+        "Starting the control plane",
+        "Control plane is running",
+        "Setup step failed",
+        super::managed_services::install_daemon(install_root, &options.daemon_listen, &state_file),
+    )
+    .await?;
     super::managed_services::verify_service(install_root, InstallService::Daemon).await?;
-    let operation = terminal.operation("Preparing one-click updates");
-    let result = super::managed_services::install_update_supervisor(install_root).await;
-    finish_operation(operation, result, "One-click updates are ready")?;
+    sys_util::run_operation_async(
+        &terminal,
+        "Preparing one-click updates",
+        "One-click updates are ready",
+        "Setup step failed",
+        super::managed_services::install_update_supervisor(install_root),
+    )
+    .await?;
     super::managed_services::verify_service(install_root, InstallService::Updater).await?;
     Ok(daemon_url)
 }
@@ -950,16 +906,20 @@ async fn ensure_web(
     backend_url: &str,
     terminal: Terminal,
 ) -> anyhow::Result<()> {
-    let operation = terminal.operation("Starting the web service");
-    let result = super::managed_services::install_web(
-        install_root,
-        &options.web_listen,
-        backend_url,
-        options.browser_transport_protected,
-        options.backend_transport_protected,
+    sys_util::run_operation_async(
+        &terminal,
+        "Starting the web service",
+        "Web service is running",
+        "Setup step failed",
+        super::managed_services::install_web(
+            install_root,
+            &options.web_listen,
+            backend_url,
+            options.browser_transport_protected,
+            options.backend_transport_protected,
+        ),
     )
-    .await;
-    finish_operation(operation, result, "Web service is running")?;
+    .await?;
     super::managed_services::verify_service(install_root, InstallService::Web).await
 }
 
@@ -970,25 +930,15 @@ async fn reconcile_complete_web(
     terminal: Terminal,
     web_already_started: bool,
 ) -> anyhow::Result<()> {
-    let snapshot = capture_web_secrets(install_root)?;
-    let result: anyhow::Result<()> = async {
+    with_web_secrets_rollback(install_root, async {
         let changed =
             configure_complete_web_credentials(install_root, options, daemon_url, terminal).await?;
         if !web_already_started || changed {
             ensure_web(install_root, options, daemon_url, terminal).await?;
         }
         Ok(())
-    }
-    .await;
-    match result {
-        Ok(()) => Ok(()),
-        Err(error) => match restore_web_secrets(&snapshot) {
-            Ok(()) => Err(error.context("the previous web credentials were restored")),
-            Err(rollback) => anyhow::bail!(
-                "{error:#}; restoring the previous web credentials also failed: {rollback:#}"
-            ),
-        },
-    }
+    })
+    .await
 }
 
 async fn configure_complete_web_credentials(
@@ -998,12 +948,7 @@ async fn configure_complete_web_credentials(
     terminal: Terminal,
 ) -> anyhow::Result<bool> {
     let status = verify_daemon_instance(daemon_url).await?;
-    let pairing_state = preflight_private_pair(
-        install_root,
-        WEB_PROOF_FILE,
-        WEB_IDENTITY_HEADER_FILE,
-        daemon_url,
-    )?;
+    let pairing_state = preflight_private_pair(install_root, daemon_url)?;
     if status.runtime_mode != RuntimeMode::Remote
         || status.remote_auth_mode != RemoteAuthMode::TrustedProxy
     {
@@ -1036,14 +981,11 @@ fn ensure_upstream_proxy_proof(
 ) -> anyhow::Result<()> {
     let secrets = prepare_secrets_directory(install_root)?;
     let destination = secrets.join(WEB_UPSTREAM_PROOF_FILE);
-    let identity_header_path = secrets.join(WEB_IDENTITY_HEADER_FILE);
-    let identity_header = read_existing_private_value(&identity_header_path)?
+    let identity_header = read_existing_private_value(&secrets.join(WEB_IDENTITY_HEADER_FILE))?
         .context("the paired web service is missing its identity header")?;
     let identity_header = nonempty(
         String::from_utf8(identity_header)
-            .context("the paired web identity header is not UTF-8")?
-            .trim()
-            .to_string(),
+            .context("the paired web identity header is not UTF-8")?,
         "paired web identity header",
     )?;
     let existing = read_existing_private_value(&destination)?;
@@ -1056,16 +998,14 @@ fn ensure_upstream_proxy_proof(
         (None, Some(value)) => (
             nonempty(
                 String::from_utf8(value)
-                    .context("the stored upstream trusted proxy proof is not UTF-8")?
-                    .trim()
-                    .to_string(),
+                    .context("the stored upstream trusted proxy proof is not UTF-8")?,
                 "upstream trusted proxy proof",
             )?,
             false,
         ),
-        (None, None) => (generate_proxy_proof(), true),
+        (None, None) => (super::random_secret(), true),
     };
-    write_private_value(&secrets, &destination, WEB_UPSTREAM_PROOF_FILE, &value)?;
+    write_private_value(&secrets, WEB_UPSTREAM_PROOF_FILE, &value)?;
     let generated_note = if generated {
         "Oore generated this proof for you."
     } else {
@@ -1087,19 +1027,24 @@ async fn ensure_managed_local_runner(
     daemon_url: &str,
     terminal: Terminal,
 ) -> anyhow::Result<()> {
-    let operation = terminal.operation("Starting the local runner");
-    let result = super::handle_runner_install_service(
-        RunnerServiceArgs {
-            config: None,
-            managed_local: true,
-            daemon_url: Some(daemon_url.to_string()),
-            state_file: options.state_file.clone(),
-            name: options.runner_name.clone(),
-        },
-        true,
+    sys_util::run_operation_async(
+        &terminal,
+        "Starting the local runner",
+        "Local runner is ready",
+        "Setup step failed",
+        super::handle_runner_install_service(
+            RunnerServiceArgs {
+                json: false,
+                config: None,
+                managed_local: true,
+                daemon_url: Some(daemon_url.to_string()),
+                state_file: options.state_file.clone(),
+                name: options.runner_name.clone(),
+            },
+            true,
+        ),
     )
-    .await;
-    finish_operation(operation, result, "Local runner is ready")?;
+    .await?;
     super::managed_services::verify_service(install_root, InstallService::Runner).await
 }
 
@@ -1110,10 +1055,7 @@ async fn complete_access_in_terminal(
     daemon_url: &str,
     terminal: Terminal,
 ) -> anyhow::Result<bool> {
-    let client = super::endpoint_http_client_builder(daemon_url)
-        .timeout(Duration::from_secs(10))
-        .build()
-        .context("failed to prepare the setup connection")?;
+    let client = http_client(daemon_url, 10)?;
     let setup_status = super::fetch_setup_status(&client, daemon_url).await?;
     if setup_status.state == SetupState::Ready {
         ensure_persisted_access_matches(options.access, &setup_status)?;
@@ -1125,17 +1067,18 @@ async fn complete_access_in_terminal(
             "Owner account",
             "The owner already exists. Oore will finish the saved access setup without changing it.",
         )?;
-        let operation = terminal.operation("Finishing access setup");
-        let completed = finish_operation(
-            operation,
+        let completed = sys_util::run_operation_async(
+            &terminal,
+            "Finishing access setup",
+            "Access setup is complete",
+            "Setup step failed",
             super::resume_setup_completion_via_daemon(
                 &client,
                 daemon_url,
                 options.state_file.as_deref(),
-            )
-            .await,
-            "Access setup is complete",
-        )?;
+            ),
+        )
+        .await?;
         terminal.note(
             "Setup complete",
             format!("Instance: {}", completed.instance_id),
@@ -1280,7 +1223,7 @@ async fn setup_trusted_proxy(
         validate_secret_file(path, "Oore web-to-control-plane proof")?;
         (None, Some(path.display().to_string()))
     } else {
-        (Some(generate_proxy_proof()), None)
+        (Some(super::random_secret()), None)
     };
 
     super::handle_setup_init_via_daemon(
@@ -1323,7 +1266,7 @@ fn prepare_control_plane_proxy_proof(
     if let Some(value) = read_existing_private_value(&destination)? {
         let value = String::from_utf8(value)
             .context("the stored control-plane proxy proof is not UTF-8")?;
-        nonempty(value.trim().to_string(), "stored control-plane proxy proof")?;
+        nonempty(value, "stored control-plane proxy proof")?;
         return Ok(ControlPlaneProxyProof {
             path: destination,
             source: ControlPlaneProxyProofSource::Stored,
@@ -1332,9 +1275,8 @@ fn prepare_control_plane_proxy_proof(
 
     write_private_value(
         &secrets,
-        &destination,
         CONTROL_PLANE_PROXY_PROOF_FILE,
-        &generate_proxy_proof(),
+        &super::random_secret(),
     )?;
     Ok(ControlPlaneProxyProof {
         path: destination,
@@ -1427,10 +1369,7 @@ async fn wait_until_setup_ready(
     requested_access: Option<SetupAccess>,
     terminal: Terminal,
 ) -> anyhow::Result<bool> {
-    let client = super::endpoint_http_client_builder(daemon_url)
-        .timeout(Duration::from_secs(5))
-        .build()
-        .context("failed to prepare the setup status check")?;
+    let client = http_client(daemon_url, 5)?;
     let deadline = Instant::now() + SETUP_WAIT_TIMEOUT;
     let operation = terminal.operation("Waiting for browser setup to finish");
     loop {
@@ -1474,6 +1413,14 @@ fn setup_access_from_status(status: &SetupStatus) -> SetupAccess {
     }
 }
 
+fn setup_access_label(access: SetupAccess) -> &'static str {
+    match access {
+        SetupAccess::ThisDevice => "this device (passwordless loopback)",
+        SetupAccess::IdentityProvider => "identity provider (OIDC)",
+        SetupAccess::TrustedProxy => "trusted access proxy",
+    }
+}
+
 fn ensure_persisted_access_matches(
     requested: Option<SetupAccess>,
     status: &SetupStatus,
@@ -1481,20 +1428,12 @@ fn ensure_persisted_access_matches(
     let Some(requested) = requested else {
         return Ok(());
     };
-    if requested == setup_access_from_status(status) {
+    let current = setup_access_from_status(status);
+    if requested == current {
         return Ok(());
     }
-
-    let requested_label = match requested {
-        SetupAccess::ThisDevice => "this device (passwordless loopback)",
-        SetupAccess::IdentityProvider => "identity provider (OIDC)",
-        SetupAccess::TrustedProxy => "trusted access proxy",
-    };
-    let current_label = match (status.runtime_mode, status.remote_auth_mode) {
-        (RuntimeMode::Local, _) => "this device (passwordless loopback)",
-        (RuntimeMode::Remote, RemoteAuthMode::Oidc) => "identity provider (OIDC)",
-        (RuntimeMode::Remote, RemoteAuthMode::TrustedProxy) => "trusted access proxy",
-    };
+    let requested_label = setup_access_label(requested);
+    let current_label = setup_access_label(current);
     if status.state == SetupState::OwnerCreated {
         anyhow::bail!(
             "requested access is {requested_label}, but this instance already created its owner for {current_label}. Run `oore setup` without changing access to finish"
@@ -1506,10 +1445,7 @@ fn ensure_persisted_access_matches(
 }
 
 async fn pair_frontend(backend_url: &str, code: &str) -> anyhow::Result<FrontendPairResponse> {
-    let client = super::endpoint_http_client_builder(backend_url)
-        .timeout(Duration::from_secs(15))
-        .build()
-        .context("failed to prepare frontend pairing")?;
+    let client = http_client(backend_url, 15)?;
     let response = client
         .post(format!(
             "{}/v1/frontend/pair",
@@ -1530,9 +1466,8 @@ async fn pair_frontend(backend_url: &str, code: &str) -> anyhow::Result<Frontend
     let status = response.status();
     let message = super::extract_error_message(response).await;
     anyhow::bail!(
-        "frontend pairing failed (HTTP {}): {}",
-        status.as_u16(),
-        message
+        "frontend pairing failed (HTTP {}): {message}",
+        status.as_u16()
     )
 }
 
@@ -1542,20 +1477,9 @@ fn publish_configuring(
     options: &JourneyOptions,
 ) -> anyhow::Result<()> {
     manifest.lifecycle.state = InstallState::Configuring;
+    manifest.lifecycle.backend_transport_protected = options.backend_transport_protected;
     match manifest.profile {
-        InstallProfile::Complete => {
-            manifest.lifecycle.daemon_listen = Some(options.daemon_listen.clone());
-            manifest.lifecycle.state_file = Some(
-                super::resolve_db_path(options.state_file.as_deref())?
-                    .display()
-                    .to_string(),
-            );
-            manifest.lifecycle.web_listen = Some(options.web_listen.clone());
-            manifest.lifecycle.backend_url = Some(local_daemon_url(&options.daemon_listen)?);
-            manifest.lifecycle.browser_transport_protected = options.browser_transport_protected;
-            manifest.lifecycle.backend_transport_protected = options.backend_transport_protected;
-        }
-        InstallProfile::ControlPlane => {
+        InstallProfile::Complete | InstallProfile::ControlPlane => {
             manifest.lifecycle.daemon_listen = Some(options.daemon_listen.clone());
             manifest.lifecycle.state_file = Some(
                 super::resolve_db_path(options.state_file.as_deref())?
@@ -1563,19 +1487,19 @@ fn publish_configuring(
                     .to_string(),
             );
             manifest.lifecycle.backend_url = Some(local_daemon_url(&options.daemon_listen)?);
-            manifest.lifecycle.backend_transport_protected = options.backend_transport_protected;
+            if manifest.profile == InstallProfile::Complete {
+                manifest.lifecycle.web_listen = Some(options.web_listen.clone());
+                manifest.lifecycle.browser_transport_protected =
+                    options.browser_transport_protected;
+            }
         }
         InstallProfile::Runner | InstallProfile::WebNode | InstallProfile::CliOnly => {
-            manifest.lifecycle.backend_url = options
-                .backend_url
-                .clone()
-                .or_else(|| options.daemon_url.clone());
+            manifest.lifecycle.backend_url = options.backend_url.clone();
             if manifest.profile == InstallProfile::WebNode {
                 manifest.lifecycle.web_listen = Some(options.web_listen.clone());
                 manifest.lifecycle.browser_transport_protected =
                     options.browser_transport_protected;
             }
-            manifest.lifecycle.backend_transport_protected = options.backend_transport_protected;
         }
     }
     for service in manifest.profile.services() {
@@ -1588,24 +1512,18 @@ async fn verify_profile_services(
     install_root: &Path,
     profile: InstallProfile,
 ) -> anyhow::Result<()> {
-    for service in profile.services() {
+    let extra = matches!(
+        profile,
+        InstallProfile::Complete | InstallProfile::ControlPlane
+    )
+    .then_some(InstallService::Updater);
+    for service in profile.services().iter().copied().chain(extra) {
         anyhow::ensure!(
-            super::managed_services::service_is_owned(install_root, *service)?,
+            super::managed_services::service_is_owned(install_root, service)?,
             "{} is not managed by this Oore installation",
             service.label()
         );
-        super::managed_services::verify_service(install_root, *service).await?;
-    }
-    if matches!(
-        profile,
-        InstallProfile::Complete | InstallProfile::ControlPlane
-    ) {
-        anyhow::ensure!(
-            super::managed_services::service_is_owned(install_root, InstallService::Updater)?,
-            "{} is not managed by this Oore installation",
-            InstallService::Updater.label()
-        );
-        super::managed_services::verify_service(install_root, InstallService::Updater).await?;
+        super::managed_services::verify_service(install_root, service).await?;
     }
     Ok(())
 }
@@ -1820,23 +1738,6 @@ fn required_secret(
     }
 }
 
-fn finish_operation<T>(
-    operation: oore_cli_ui::Operation,
-    result: anyhow::Result<T>,
-    success: &str,
-) -> anyhow::Result<T> {
-    match result {
-        Ok(value) => {
-            operation.done(success);
-            Ok(value)
-        }
-        Err(error) => {
-            operation.failed("Setup step failed");
-            Err(error)
-        }
-    }
-}
-
 fn load_manifest(path: &Path) -> anyhow::Result<InstallManifest> {
     InstallManifest::load(path).with_context(|| {
         format!(
@@ -1941,17 +1842,11 @@ fn validate_secret_file(path: &Path, label: &str) -> anyhow::Result<()> {
 
 fn prepare_secrets_directory(install_root: &Path) -> anyhow::Result<PathBuf> {
     let secrets = install_root.join("secrets");
-    match fs::symlink_metadata(&secrets) {
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::DirBuilder::new()
-                .mode(0o700)
-                .create(&secrets)
-                .with_context(|| format!("failed to create {}", secrets.display()))?;
-        }
-        Err(error) => {
-            return Err(error).with_context(|| format!("failed to inspect {}", secrets.display()));
-        }
+    if !sys_util::path_exists(&secrets)? {
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&secrets)
+            .with_context(|| format!("failed to create {}", secrets.display()))?;
     }
     let directory = OpenOptions::new()
         .read(true)
@@ -1971,30 +1866,24 @@ fn prepare_secrets_directory(install_root: &Path) -> anyhow::Result<PathBuf> {
     Ok(secrets)
 }
 
-fn stage_private_value(
+fn stage_private_bytes(
     secrets: &Path,
-    name: &str,
-    value: &str,
+    bytes: &[u8],
+    context_msg: &str,
 ) -> anyhow::Result<tempfile::NamedTempFile> {
-    let value = nonempty(value.to_string(), name)?;
     let mut staged = tempfile::NamedTempFile::new_in(secrets)
-        .with_context(|| format!("failed to stage {name}"))?;
+        .with_context(|| format!("failed to stage {context_msg}"))?;
     staged
         .as_file()
         .set_permissions(fs::Permissions::from_mode(0o600))?;
-    staged.write_all(value.as_bytes())?;
-    staged.write_all(b"\n")?;
+    staged.write_all(bytes)?;
     staged.as_file_mut().sync_all()?;
     Ok(staged)
 }
 
 fn read_existing_private_value(path: &Path) -> anyhow::Result<Option<Vec<u8>>> {
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(error).with_context(|| format!("failed to inspect {}", path.display()));
-        }
+    let Some(metadata) = sys_util::symlink_metadata_opt(path)? else {
+        return Ok(None);
     };
     anyhow::ensure!(
         metadata.file_type().is_file()
@@ -2010,13 +1899,12 @@ fn read_existing_private_value(path: &Path) -> anyhow::Result<Option<Vec<u8>>> {
 
 fn preflight_private_pair(
     install_root: &Path,
-    first_name: &str,
-    second_name: &str,
     backend_url: &str,
 ) -> anyhow::Result<WebPairingState> {
     let secrets = prepare_secrets_directory(install_root)?;
-    let first_exists = read_existing_private_value(&secrets.join(first_name))?.is_some();
-    let second_exists = read_existing_private_value(&secrets.join(second_name))?.is_some();
+    let first_exists = read_existing_private_value(&secrets.join(WEB_PROOF_FILE))?.is_some();
+    let second_exists =
+        read_existing_private_value(&secrets.join(WEB_IDENTITY_HEADER_FILE))?.is_some();
     let binding = read_existing_private_value(&secrets.join(WEB_BACKEND_URL_FILE))?;
     anyhow::ensure!(
         first_exists == second_exists,
@@ -2036,11 +1924,11 @@ fn preflight_private_pair(
         String::from_utf8(binding).context("the stored frontend backend binding is not UTF-8")?;
     let bound_url = parse_http_url(binding.trim(), "stored frontend backend URL")?;
     let requested_url = parse_http_url(backend_url, "control-plane URL")?;
-    if bound_url == requested_url {
-        Ok(WebPairingState::Bound)
+    Ok(if bound_url == requested_url {
+        WebPairingState::Bound
     } else {
-        Ok(WebPairingState::DifferentBackend)
-    }
+        WebPairingState::DifferentBackend
+    })
 }
 
 fn web_secret_paths(secrets: &Path) -> [PathBuf; 4] {
@@ -2056,43 +1944,9 @@ fn capture_web_secrets(install_root: &Path) -> anyhow::Result<WebSecretsSnapshot
     let directory = prepare_secrets_directory(install_root)?;
     let values = web_secret_paths(&directory)
         .into_iter()
-        .map(|path| {
-            let value = read_existing_private_value(&path)?;
-            Ok((path, value))
-        })
+        .map(|path| Ok((path.clone(), read_existing_private_value(&path)?)))
         .collect::<anyhow::Result<Vec<_>>>()?;
     Ok(WebSecretsSnapshot { directory, values })
-}
-
-fn restore_web_secrets(snapshot: &WebSecretsSnapshot) -> anyhow::Result<()> {
-    let mut failures = Vec::new();
-    for (path, value) in &snapshot.values {
-        if let Err(error) = restore_private_value(&snapshot.directory, path, value.as_deref()) {
-            failures.push(format!("{}: {error:#}", path.display()));
-        }
-    }
-    anyhow::ensure!(
-        failures.is_empty(),
-        "failed to restore web credentials: {}",
-        failures.join("; ")
-    );
-    Ok(())
-}
-
-fn clear_web_proxy_credentials(install_root: &Path) -> anyhow::Result<()> {
-    let secrets = prepare_secrets_directory(install_root)?;
-    for path in web_secret_paths(&secrets) {
-        match fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(error).with_context(|| format!("failed to remove {}", path.display()));
-            }
-        }
-    }
-    File::open(&secrets)?
-        .sync_all()
-        .context("failed to sync the cleared web credentials")
 }
 
 fn restore_private_value(
@@ -2101,201 +1955,82 @@ fn restore_private_value(
     previous: Option<&[u8]>,
 ) -> anyhow::Result<()> {
     if let Some(previous) = previous {
-        let mut staged = tempfile::NamedTempFile::new_in(secrets)
-            .context("failed to stage the previous frontend proof")?;
-        staged
-            .as_file()
-            .set_permissions(fs::Permissions::from_mode(0o600))?;
-        staged.write_all(previous)?;
-        staged.as_file_mut().sync_all()?;
-        staged
+        stage_private_bytes(secrets, previous, "the previous frontend proof")?
             .persist(destination)
             .map_err(|error| error.error)
             .with_context(|| format!("failed to restore {}", destination.display()))?;
     } else {
-        match fs::remove_file(destination) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("failed to remove {}", destination.display()));
-            }
-        }
+        sys_util::remove_file_if_present(destination, "private value")?;
     }
-    File::open(secrets)?.sync_all()?;
+    sys_util::sync_directory(secrets)
+}
+
+fn restore_web_secrets(snapshot: &WebSecretsSnapshot) -> anyhow::Result<()> {
+    let failures: Vec<_> = snapshot
+        .values
+        .iter()
+        .filter_map(|(path, value)| {
+            restore_private_value(&snapshot.directory, path, value.as_deref())
+                .err()
+                .map(|error| format!("{}: {error:#}", path.display()))
+        })
+        .collect();
+    anyhow::ensure!(
+        failures.is_empty(),
+        "failed to restore web credentials: {}",
+        failures.join("; ")
+    );
     Ok(())
 }
 
-fn private_value_publish_error(
-    error: anyhow::Error,
-    secrets: &Path,
-    destination: &Path,
-    previous: Option<&[u8]>,
-) -> anyhow::Error {
-    match restore_private_value(secrets, destination, previous) {
-        Ok(()) => error.context("the previous private value was restored"),
-        Err(rollback) => anyhow::anyhow!(
-            "{error:#}; restoring the previous private value also failed: {rollback:#}"
-        ),
+async fn with_web_secrets_rollback<T, F>(install_root: &Path, action: F) -> anyhow::Result<T>
+where
+    F: std::future::Future<Output = anyhow::Result<T>>,
+{
+    let snapshot = capture_web_secrets(install_root)?;
+    match action.await {
+        Ok(value) => Ok(value),
+        Err(error) => match restore_web_secrets(&snapshot) {
+            Ok(()) => Err(error.context("the previous web credentials were restored")),
+            Err(rollback) => anyhow::bail!(
+                "{error:#}; restoring the previous web credentials also failed: {rollback:#}"
+            ),
+        },
     }
 }
 
-fn write_private_value(
-    secrets: &Path,
-    destination: &Path,
-    name: &str,
-    value: &str,
-) -> anyhow::Result<()> {
-    let previous = read_existing_private_value(destination)?;
-    let staged = stage_private_value(secrets, name, value)?;
-    let published = match staged.persist(destination) {
-        Ok(file) => file,
-        Err(error) => {
-            let error = anyhow::Error::new(error.error)
-                .context(format!("failed to save {}", destination.display()));
-            return Err(private_value_publish_error(
-                error,
-                secrets,
-                destination,
-                previous.as_deref(),
-            ));
-        }
-    };
-    if let Err(error) = published.sync_all() {
-        return Err(private_value_publish_error(
-            anyhow::Error::new(error).context(format!("failed to sync {}", destination.display())),
-            secrets,
-            destination,
-            previous.as_deref(),
-        ));
-    }
-    if let Err(error) = File::open(secrets).and_then(|directory| directory.sync_all()) {
-        return Err(private_value_publish_error(
-            anyhow::Error::new(error).context(format!("failed to sync {}", secrets.display())),
-            secrets,
-            destination,
-            previous.as_deref(),
-        ));
-    }
-    Ok(())
-}
-
-fn restore_private_pair(
-    secrets: &Path,
-    first_destination: &Path,
-    previous_first: Option<&[u8]>,
-    second_destination: &Path,
-    previous_second: Option<&[u8]>,
-) -> anyhow::Result<()> {
-    let first = restore_private_value(secrets, first_destination, previous_first);
-    let second = restore_private_value(secrets, second_destination, previous_second);
-    match (first, second) {
-        (Ok(()), Ok(())) => Ok(()),
-        (Err(first), Ok(())) => Err(first),
-        (Ok(()), Err(second)) => Err(second),
-        (Err(first), Err(second)) => {
-            anyhow::bail!("first restore failed ({first:#}); second restore failed ({second:#})")
-        }
-    }
-}
-
-fn pair_publish_error(
-    error: anyhow::Error,
-    secrets: &Path,
-    first_destination: &Path,
-    previous_first: Option<&[u8]>,
-    second_destination: &Path,
-    previous_second: Option<&[u8]>,
-) -> anyhow::Error {
-    match restore_private_pair(
-        secrets,
-        first_destination,
-        previous_first,
-        second_destination,
-        previous_second,
-    ) {
-        Ok(()) => error.context("the previous frontend pairing files were restored"),
-        Err(rollback) => anyhow::anyhow!(
-            "{error:#}; restoring the previous frontend pairing files also failed: {rollback:#}"
-        ),
-    }
-}
-
-fn write_private_pair(
-    install_root: &Path,
-    first: (&str, &str),
-    second: (&str, &str),
-) -> anyhow::Result<()> {
+fn clear_web_proxy_credentials(install_root: &Path) -> anyhow::Result<()> {
     let secrets = prepare_secrets_directory(install_root)?;
-    let first_destination = secrets.join(first.0);
-    let second_destination = secrets.join(second.0);
-    let previous_first = read_existing_private_value(&first_destination)?;
-    let previous_second = read_existing_private_value(&second_destination)?;
+    for path in web_secret_paths(&secrets) {
+        sys_util::remove_file_if_present(&path, "web credential")?;
+    }
+    sys_util::sync_directory(&secrets).context("failed to sync the cleared web credentials")
+}
 
-    let first_staged = stage_private_value(&secrets, first.0, first.1)?;
-    let second_staged = stage_private_value(&secrets, second.0, second.1)?;
-    let first_file = match first_staged.persist(&first_destination) {
-        Ok(file) => file,
-        Err(error) => {
-            let error = anyhow::Error::new(error.error)
-                .context(format!("failed to save {}", first_destination.display()));
-            return Err(pair_publish_error(
-                error,
-                &secrets,
-                &first_destination,
-                previous_first.as_deref(),
-                &second_destination,
-                previous_second.as_deref(),
-            ));
-        }
-    };
-    if let Err(error) = first_file.sync_all() {
-        return Err(pair_publish_error(
-            anyhow::Error::new(error).context("failed to sync the frontend proof"),
-            &secrets,
-            &first_destination,
-            previous_first.as_deref(),
-            &second_destination,
-            previous_second.as_deref(),
+/// Stages every value before it publishes the first one. Undoing a publish that
+/// fails part way is up to the caller, see `with_web_secrets_rollback`.
+fn publish_private_files(secrets: &Path, entries: &[(&str, &str)]) -> anyhow::Result<()> {
+    let mut staged = Vec::with_capacity(entries.len());
+    for &(name, value) in entries {
+        let mut bytes = nonempty(value.to_string(), name)?.into_bytes();
+        bytes.push(b'\n');
+        staged.push((
+            secrets.join(name),
+            stage_private_bytes(secrets, &bytes, name)?,
         ));
     }
+    for (dest, file) in staged {
+        file.persist(&dest)
+            .map_err(|error| error.error)
+            .with_context(|| format!("failed to save {}", dest.display()))?
+            .sync_all()
+            .with_context(|| format!("failed to sync {}", dest.display()))?;
+    }
+    sys_util::sync_directory(secrets)
+}
 
-    let second_file = match second_staged.persist(&second_destination) {
-        Ok(file) => file,
-        Err(error) => {
-            let error = anyhow::Error::new(error.error)
-                .context(format!("failed to save {}", second_destination.display()));
-            return Err(pair_publish_error(
-                error,
-                &secrets,
-                &first_destination,
-                previous_first.as_deref(),
-                &second_destination,
-                previous_second.as_deref(),
-            ));
-        }
-    };
-    if let Err(error) = second_file.sync_all() {
-        return Err(pair_publish_error(
-            anyhow::Error::new(error).context("failed to sync the frontend identity header"),
-            &secrets,
-            &first_destination,
-            previous_first.as_deref(),
-            &second_destination,
-            previous_second.as_deref(),
-        ));
-    }
-    if let Err(error) = File::open(&secrets).and_then(|directory| directory.sync_all()) {
-        return Err(pair_publish_error(
-            anyhow::Error::new(error).context("failed to sync the frontend pairing directory"),
-            &secrets,
-            &first_destination,
-            previous_first.as_deref(),
-            &second_destination,
-            previous_second.as_deref(),
-        ));
-    }
-    Ok(())
+fn write_private_value(secrets: &Path, name: &str, value: &str) -> anyhow::Result<()> {
+    publish_private_files(secrets, &[(name, value)])
 }
 
 fn write_bound_web_pairing(
@@ -2303,23 +2038,16 @@ fn write_bound_web_pairing(
     backend_url: &str,
     pairing: &FrontendPairResponse,
 ) -> anyhow::Result<()> {
-    write_private_pair(
-        install_root,
-        (WEB_PROOF_FILE, &pairing.backend_proof),
-        (WEB_IDENTITY_HEADER_FILE, &pairing.user_email_header),
-    )?;
     let secrets = prepare_secrets_directory(install_root)?;
-    let destination = secrets.join(WEB_BACKEND_URL_FILE);
+    publish_private_files(
+        &secrets,
+        &[
+            (WEB_PROOF_FILE, &pairing.backend_proof),
+            (WEB_IDENTITY_HEADER_FILE, &pairing.user_email_header),
+        ],
+    )?;
     let backend_url = parse_http_url(backend_url, "control-plane URL")?.to_string();
-    write_private_value(&secrets, &destination, WEB_BACKEND_URL_FILE, &backend_url)
-}
-
-fn prefer_config_default(cli: String, default: &str, config: Option<String>) -> String {
-    if cli == default {
-        config.unwrap_or(cli)
-    } else {
-        cli
-    }
+    write_private_value(&secrets, WEB_BACKEND_URL_FILE, &backend_url)
 }
 
 fn parse_listen(value: &str, label: &str) -> anyhow::Result<SocketAddr> {
@@ -2356,13 +2084,9 @@ fn local_daemon_url(listen: &str) -> anyhow::Result<String> {
 }
 
 fn local_url(listen: &str, label: &str) -> anyhow::Result<String> {
-    let address = parse_listen(listen, label)?;
-    let ip = match address.ip() {
-        IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-        IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
-        ip => ip,
-    };
-    Ok(format!("http://{}", SocketAddr::new(ip, address.port())))
+    Ok(sys_util::url_from_socket_address(parse_listen(
+        listen, label,
+    )?))
 }
 
 fn parse_http_url(value: &str, label: &str) -> anyhow::Result<Url> {
@@ -2397,7 +2121,10 @@ pub(super) fn same_http_endpoint(left: &str, right: &str) -> anyhow::Result<bool
 
 fn validate_backend_transport(value: &str, protected_http: bool) -> anyhow::Result<()> {
     let url = parse_http_url(value, "control-plane URL")?;
-    if url.scheme() == "https" || is_loopback_host(&url) || protected_http {
+    if url.scheme() == "https"
+        || url.host_str().is_some_and(sys_util::is_loopback_host)
+        || protected_http
+    {
         return Ok(());
     }
     anyhow::bail!(
@@ -2406,20 +2133,9 @@ fn validate_backend_transport(value: &str, protected_http: bool) -> anyhow::Resu
 }
 
 fn is_loopback_url(value: &str) -> anyhow::Result<bool> {
-    Ok(is_loopback_host(&parse_http_url(
-        value,
-        "control-plane URL",
-    )?))
-}
-
-fn is_loopback_host(url: &Url) -> bool {
-    url.host_str().is_some_and(|host| {
-        host.eq_ignore_ascii_case("localhost")
-            || host
-                .trim_matches(['[', ']'])
-                .parse::<IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback())
-    })
+    Ok(parse_http_url(value, "control-plane URL")?
+        .host_str()
+        .is_some_and(sys_util::is_loopback_host))
 }
 
 fn setup_browser_url(web_listen: &str, bootstrap_token: &str) -> anyhow::Result<Url> {
@@ -2434,33 +2150,31 @@ fn setup_browser_url(web_listen: &str, bootstrap_token: &str) -> anyhow::Result<
     Ok(url)
 }
 
+/// Forwards the same port to where the service listens. An IPv6 address
+/// prints in brackets.
+fn tunnel_forward(address: SocketAddr) -> String {
+    format!("-L {}:{address}", address.port())
+}
+
 fn ssh_tunnel_command(web_listen: &str, daemon_listen: &str) -> anyhow::Result<String> {
     let (target, server_port) = super::ssh_session_target()?;
-    let web_port = parse_listen(web_listen, "web listen address")?.port();
-    let daemon_port = parse_listen(daemon_listen, "daemon listen address")?.port();
+    let web = tunnel_forward(parse_listen(web_listen, "web listen address")?);
+    let daemon = tunnel_forward(parse_listen(daemon_listen, "daemon listen address")?);
     Ok(format!(
-        "ssh -o ExitOnForwardFailure=yes -p {server_port} -L {web_port}:127.0.0.1:{web_port} -L {daemon_port}:127.0.0.1:{daemon_port} {target}"
+        "ssh -o ExitOnForwardFailure=yes -p {server_port} {web} {daemon} {target}"
     ))
 }
 
 fn ssh_web_tunnel_command(web_listen: &str) -> anyhow::Result<String> {
     let (target, server_port) = super::ssh_session_target()?;
-    let web_address = parse_listen(web_listen, "web listen address")?;
-    let destination = match web_address.ip() {
-        IpAddr::V4(ip) => ip.to_string(),
-        IpAddr::V6(ip) => format!("[{ip}]"),
-    };
-    let web_port = web_address.port();
+    let web = tunnel_forward(parse_listen(web_listen, "web listen address")?);
     Ok(format!(
-        "ssh -o ExitOnForwardFailure=yes -p {server_port} -L {web_port}:{destination}:{web_port} {target}"
+        "ssh -o ExitOnForwardFailure=yes -p {server_port} {web} {target}"
     ))
 }
 
 async fn verify_daemon_instance(daemon_url: &str) -> anyhow::Result<SetupStatus> {
-    let client = super::endpoint_http_client_builder(daemon_url)
-        .timeout(Duration::from_secs(10))
-        .build()
-        .context("failed to prepare the setup status check")?;
+    let client = http_client(daemon_url, 10)?;
     super::fetch_setup_status(&client, daemon_url).await
 }
 
@@ -2494,12 +2208,6 @@ fn nonempty(value: String, label: &str) -> anyhow::Result<String> {
 fn nonempty_optional(value: String) -> Option<String> {
     let trimmed = value.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_string())
-}
-
-fn generate_proxy_proof() -> String {
-    let mut bytes = [0_u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut bytes);
-    hex::encode(bytes)
 }
 
 fn profile_label(profile: InstallProfile) -> &'static str {
@@ -2577,18 +2285,14 @@ async fn print_ready(
         .as_deref()
         .context("the ready installation is missing its control-plane URL")?;
     if json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "ok": true,
-                "profile": manifest.profile,
-                "state": manifest.lifecycle.state,
-                "manifest": manifest_path,
-                "services": manifest.lifecycle.services,
-                "backend_url": backend_url,
-            }))?
-        );
-        return Ok(());
+        return super::cli_contract::print_json(&serde_json::json!({
+            "ok": true,
+            "profile": manifest.profile,
+            "state": manifest.lifecycle.state,
+            "manifest": manifest_path,
+            "services": manifest.lifecycle.services,
+            "backend_url": backend_url,
+        }));
     }
     if manifest.profile == InstallProfile::Complete {
         let status = verify_daemon_instance(backend_url).await?;
@@ -2639,7 +2343,7 @@ async fn print_ready(
 
     let message = match manifest.profile {
         InstallProfile::ControlPlane => format!(
-            "Control plane setup is ready.\n\nControl plane:\n  {backend_url}\n\nNext: run `oore status` to inspect this instance."
+            "Control plane setup is ready.\n\nControl plane:\n  {backend_url}\n\nNext: run `oore next`, which says what is left before the first build."
         ),
         InstallProfile::Runner => format!(
             "Runner setup is ready.\n\nConnected control plane:\n  {backend_url}\n\nNext: run `oore status` to inspect the connected instance."
@@ -2668,7 +2372,7 @@ async fn print_ready(
             }
         }
         InstallProfile::CliOnly => format!(
-            "CLI-only setup is ready.\n\nConnected control plane:\n  {backend_url}\n\nNext: run `oore status`."
+            "CLI-only setup is ready.\n\nConnected control plane:\n  {backend_url}\n\nNext: run `oore next`."
         ),
         InstallProfile::Complete => unreachable!(),
     };
@@ -2696,5 +2400,48 @@ mod first_app_tests {
             .unwrap();
         assert_eq!(Path::new(&repo), fs::canonicalize(&dir).unwrap());
         let _ = fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+mod option_tests {
+    use super::*;
+
+    #[test]
+    fn a_listen_flag_wins_even_when_it_names_the_default() {
+        let release = super::super::install_manifest::InstallRelease::new(
+            "0.1.48".to_string(),
+            "stable".to_string(),
+            "oore-ci/oore.build".to_string(),
+            "oore_0.1.48_darwin_arm64.tar.gz".to_string(),
+            "a".repeat(64),
+        )
+        .unwrap();
+        let mut manifest =
+            InstallManifest::new(InstallProfile::Complete, release, Vec::new()).unwrap();
+        let merge = |flag: Option<&str>, file: Option<&str>, manifest: &InstallManifest| {
+            let mut args = SetupArgs::guided_defaults();
+            args.daemon_listen = flag.map(str::to_string);
+            let file = SetupFile {
+                daemon_listen: file.map(str::to_string),
+                ..Default::default()
+            };
+            let options = JourneyOptions::merge(args, file, manifest).unwrap();
+            (options.daemon_listen, options.daemon_listen_unset)
+        };
+        let named = |address: &str| (address.to_string(), false);
+
+        assert_eq!(
+            merge(None, None, &manifest),
+            (DEFAULT_DAEMON_LISTEN.to_string(), true)
+        );
+        manifest.lifecycle.daemon_listen = Some("127.0.0.1:9001".to_string());
+        assert_eq!(merge(None, None, &manifest), named("127.0.0.1:9001"));
+        let file = Some("127.0.0.1:9002");
+        assert_eq!(merge(None, file, &manifest), named("127.0.0.1:9002"));
+        assert_eq!(
+            merge(Some(DEFAULT_DAEMON_LISTEN), file, &manifest),
+            named(DEFAULT_DAEMON_LISTEN)
+        );
     }
 }

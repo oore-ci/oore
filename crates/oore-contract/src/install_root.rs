@@ -33,6 +33,16 @@ pub fn install_root_for_current_executable() -> Option<PathBuf> {
     install_root_for_executable(&std::env::current_exe().ok()?)
 }
 
+/// Whether both paths name one file once links are followed.
+#[must_use]
+pub fn paths_refer_to_same_file(left: &Path, right: &Path) -> bool {
+    left == right
+        || std::fs::canonicalize(left)
+            .ok()
+            .zip(std::fs::canonicalize(right).ok())
+            .is_some_and(|(left, right)| left == right)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -8,23 +8,23 @@
 //!
 //! Secret values never reach the file. Commands and env values are copied as
 //! written, so a `${{ secrets.NAME }}` reference stays a reference, and the
-//! Publish settings contribute only where to upload, never their credentials.
+//! saved upload settings contribute only where to upload, never their credentials.
 
 use std::collections::HashSet;
 
 use crate::pipeline_config::{
-    PipelinePlan, PlanRequest, PlayPublishSpec, RepositoryConfig, StepPhase, TestflightPublishSpec,
+    PipelinePlan, PlanRequest, PlannedPublish, PlayPublishSpec, StepPhase, TestflightPublishSpec,
     TriggerSpec, default_platform_command, default_play_bundle_command, parse_repository_config,
     plan_execution_config, platform_key, platform_title,
 };
 use crate::pipeline_migrate::{
-    Behaviour, Step, is_flow_safe, isolation_name, push_comment, push_list, push_step, scalar,
-    step_name, unique_name,
+    Behaviour, Step, push_artifacts, push_comment, push_env, push_flutter_version, push_list,
+    push_settings, push_step, scalar, unique_name, user_steps,
 };
 use crate::{
-    AppStoreDestination, AppStorePublishConfig, BuildIsolation, BuildPlatform,
-    GooglePlayPublishConfig, PipelineExecutionConfig, TriggerConfig,
-    default_artifact_patterns_for_platforms, normalize_runner_labels,
+    AppStoreDestination, AppStorePublishConfig, BuildPlatform, GooglePlayPublishConfig,
+    PipelineExecutionConfig, TriggerConfig, default_artifact_patterns_for_platforms,
+    normalize_runner_labels,
 };
 
 /// What the pipeline editor holds, as the daemon stores it.
@@ -49,8 +49,6 @@ pub struct FormExport {
     pub notes: Vec<String>,
 }
 
-const ARTIFACTS_ANCHOR: &str = "artifacts";
-
 /// The `on` a pipeline's trigger settings map to.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct OnSpec {
@@ -69,20 +67,31 @@ struct Target {
     testflight: Option<TestflightPublishSpec>,
 }
 
+/// The publish spec that uploads as the form's Google Play settings do.
+pub(crate) fn play_spec(upload: &GooglePlayPublishConfig) -> PlayPublishSpec {
+    PlayPublishSpec {
+        track: upload.track.trim().to_string(),
+        // Always explicit, so the committed file keeps this rollout
+        // whatever the settings hold later; unset is everyone. A
+        // fraction, rounded so 33.3% is 0.333 and not 0.33299999999999996.
+        rollout: Some(
+            upload
+                .rollout_percent
+                .filter(|percent| *percent < 100.0)
+                .map_or(1.0, |percent| (percent * 10_000.0).round() / 1_000_000.0),
+        ),
+        service_account: None,
+        listing_dir: None,
+        in_app_update_priority: None,
+        upload_mapping: None,
+        draft: Some(upload.draft),
+        preflight: None,
+    }
+}
+
 /// Export form settings. Errors say why the settings cannot become a file.
 pub fn export_form_settings(settings: FormSettings<'_>) -> Result<FormExport, String> {
     let config = settings.execution;
-    if config.platforms.is_empty() {
-        return Err("choose at least one platform to export".to_string());
-    }
-    for (index, platform) in config.platforms.iter().enumerate() {
-        if config.platforms[..index].contains(platform) {
-            return Err(format!(
-                "platforms lists {} more than once",
-                platform_key(platform)
-            ));
-        }
-    }
 
     let mut warnings = Vec::new();
     let mut notes = Vec::new();
@@ -123,21 +132,7 @@ pub fn export_form_settings(settings: FormSettings<'_>) -> Result<FormExport, St
                         .to_string(),
                 );
             }
-            play = Some(PlayPublishSpec {
-                track: upload.track.trim().to_string(),
-                // Always explicit, so the committed file keeps this rollout
-                // whatever the settings hold later; unset is everyone. A
-                // fraction, rounded so 33.3% is 0.333 and not 0.33299999999999996.
-                rollout: Some(
-                    upload
-                        .rollout_percent
-                        .filter(|percent| *percent < 100.0)
-                        .map_or(1.0, |percent| (percent * 10_000.0).round() / 1_000_000.0),
-                ),
-                service_account: None,
-                draft: Some(upload.draft),
-                preflight: None,
-            });
+            play = Some(play_spec(upload));
         }
         if *platform == BuildPlatform::Ios
             && let Some(store) = app_store
@@ -149,11 +144,11 @@ pub fn export_form_settings(settings: FormSettings<'_>) -> Result<FormExport, St
                     });
                 }
                 (AppStoreDestination::Testflight, groups) => notes.push(format!(
-                    "App Store Connect uploads stay in the pipeline's Publish settings: they name {} TestFlight groups, and publish.testflight names exactly one",
+                    "App Store Connect uploads stay in the pipeline's saved upload settings: they name {} TestFlight groups, and publish.testflight names exactly one",
                     if groups.is_empty() { "no" } else { "several" }
                 )),
                 (AppStoreDestination::AppStore, _) => notes.push(
-                    "App Store Connect uploads stay in the pipeline's Publish settings: they submit to the App Store, and publish.testflight only uploads to TestFlight".to_string(),
+                    "App Store Connect uploads stay in the pipeline's saved upload settings: they submit to the App Store, and publish.testflight only uploads to TestFlight".to_string(),
                 ),
             }
         }
@@ -180,7 +175,7 @@ pub fn export_form_settings(settings: FormSettings<'_>) -> Result<FormExport, St
         .any(|t| t.play.is_some() || t.testflight.is_some())
     {
         notes.push(
-            "Store credentials and release notes stay in the pipeline's Publish settings; the file's publish says where each build uploads. Keep the store's \"Upload after each build\" on: turned off later, the publish step fails".to_string(),
+            "Store credentials and release notes stay in the pipeline's saved upload settings; the file's publish says where each build uploads. Keep the store's \"Publish\" on: turned off later, the publish step fails".to_string(),
         );
     }
 
@@ -211,19 +206,7 @@ pub fn export_form_settings(settings: FormSettings<'_>) -> Result<FormExport, St
         .iter()
         .map(|target| format!("Build {}", platform_title(&target.platform)))
         .collect();
-    let user_steps = |names: &mut HashSet<String>, commands: &[String]| -> Vec<Step> {
-        commands
-            .iter()
-            .map(|command| {
-                let run = command.trim().to_string();
-                Step {
-                    name: unique_name(names, &step_name(&run)),
-                    run,
-                    comments: Vec::new(),
-                }
-            })
-            .collect()
-    };
+
     let mut pre_build = vec![Step {
         name: unique_name(&mut names, "Get packages"),
         run: "flutter pub get".to_string(),
@@ -268,7 +251,6 @@ pub fn export_form_settings(settings: FormSettings<'_>) -> Result<FormExport, St
 
     let runs_on = normalize_runner_labels(&config.runs_on)?;
 
-    // Render.
     let mut out = String::new();
     for line in [
         "Generated by Oore from the pipeline's settings. It runs the same commands in the same order.",
@@ -285,24 +267,12 @@ pub fn export_form_settings(settings: FormSettings<'_>) -> Result<FormExport, St
     }
     out.push_str("version: 2\n");
 
-    out.push('\n');
-    match config
-        .flutter_version
-        .as_deref()
-        .map(str::trim)
-        .filter(|version| !version.is_empty())
-    {
-        Some(version) => {
-            out.push_str("app:\n");
-            push_comment(&mut out, 2, "A .fvmrc file still takes precedence.");
-            out.push_str(&format!("  flutter:{}\n", scalar(version, 2)));
-        }
-        None => push_comment(
-            &mut out,
-            0,
-            "No Flutter version is pinned: a .fvmrc file, else the runner's Flutter, decides. Set app.flutter to pin one.",
-        ),
-    }
+    push_flutter_version(
+        &mut out,
+        config.flutter_version.as_deref(),
+        "A .fvmrc file still takes precedence.",
+        "No Flutter version is pinned: a .fvmrc file, else the runner's Flutter, decides. Set app.flutter to pin one.",
+    );
 
     out.push_str("\ntargets:\n");
     let artifacts_warning = warnings.iter().any(|w| w.contains("collects no artifacts"));
@@ -320,20 +290,13 @@ pub fn export_form_settings(settings: FormSettings<'_>) -> Result<FormExport, St
             );
         }
         if explicit_artifacts {
-            if targets.len() == 1 {
-                out.push_str("    artifacts:\n");
-                push_list(&mut out, 6, &artifacts);
-            } else if index == 0 {
-                push_comment(
-                    &mut out,
-                    4,
-                    "The pipeline collects one artifact list for the whole build, so every target uses it.",
-                );
-                out.push_str(&format!("    artifacts: &{ARTIFACTS_ANCHOR}\n"));
-                push_list(&mut out, 6, &artifacts);
-            } else {
-                out.push_str(&format!("    artifacts: *{ARTIFACTS_ANCHOR}\n"));
-            }
+            push_artifacts(
+                &mut out,
+                &artifacts,
+                index,
+                targets.len(),
+                "The pipeline collects one artifact list for the whole build, so every target uses it.",
+            );
         }
         if target.play.is_some() || target.testflight.is_some() {
             out.push_str("    publish:\n");
@@ -381,14 +344,7 @@ pub fn export_form_settings(settings: FormSettings<'_>) -> Result<FormExport, St
             0,
             "Copied from the pipeline's environment variables. Anyone who can read the repository can read these values: keep sensitive ones in secrets and reference them as ${{ secrets.NAME }}.",
         );
-        out.push_str("env:\n");
-        for entry in &config.env {
-            out.push_str(&format!(
-                "  {}:{}\n",
-                scalar(entry.key.trim(), 0).trim_start(),
-                scalar(entry.value.trim(), 2)
-            ));
-        }
+        push_env(&mut out, &config.env);
     }
 
     if let Some(on) = &on {
@@ -401,32 +357,12 @@ pub fn export_form_settings(settings: FormSettings<'_>) -> Result<FormExport, St
         render_on(&mut out, on);
     }
 
-    let mut extra = String::new();
-    if config.build_number_offset != 0 {
-        extra.push_str(&format!(
-            "build_number_offset: {}\n",
-            config.build_number_offset
-        ));
-    }
-    if !runs_on.is_empty() {
-        extra.push_str("runs_on:");
-        if runs_on.iter().all(|label| is_flow_safe(label)) {
-            extra.push_str(&format!(" [{}]\n", runs_on.join(", ")));
-        } else {
-            extra.push('\n');
-            push_list(&mut extra, 2, &runs_on);
-        }
-    }
-    if config.isolation != BuildIsolation::default() {
-        extra.push_str(&format!(
-            "isolation: {}\n",
-            isolation_name(config.isolation)
-        ));
-    }
-    if !extra.is_empty() {
-        out.push('\n');
-        out.push_str(&extra);
-    }
+    push_settings(
+        &mut out,
+        config.build_number_offset,
+        &runs_on,
+        config.isolation,
+    );
 
     let export = FormExport {
         yaml: out,
@@ -457,6 +393,18 @@ pub(crate) fn platform_inputs<'a>(
     }
 }
 
+/// The values trimmed, each kept once.
+pub(crate) fn unique_trimmed(values: &[String]) -> Vec<String> {
+    let mut unique: Vec<String> = Vec::new();
+    for value in values {
+        let value = value.trim();
+        if !unique.iter().any(|kept| kept == value) {
+            unique.push(value.to_string());
+        }
+    }
+    unique
+}
+
 pub(crate) fn default_artifacts(platforms: &[BuildPlatform]) -> Vec<String> {
     let mut patterns: Vec<String> = Vec::new();
     for platform in platforms {
@@ -468,8 +416,6 @@ pub(crate) fn default_artifacts(platforms: &[BuildPlatform]) -> Vec<String> {
     }
     patterns
 }
-
-// ── Triggers ────────────────────────────────────────────────────
 
 /// The `on` that starts builds for exactly the webhooks the trigger settings
 /// do, or why there is none. Without `on` the trigger settings keep applying,
@@ -549,7 +495,17 @@ fn render_on(out: &mut String, on: &OnSpec) {
     }
 }
 
-// ── Verification ────────────────────────────────────────────────
+fn planned_spec<T: Clone>(
+    publish: &Option<PlannedPublish<T>>,
+    store: &str,
+) -> Result<Option<T>, String> {
+    match publish {
+        Some(PlannedPublish {
+            error: Some(error), ..
+        }) => Err(format!("the generated {store} publish cannot run: {error}")),
+        publish => Ok(publish.as_ref().map(|publish| publish.spec.clone())),
+    }
+}
 
 /// Plan the form settings as the runner does without a repository file and
 /// plan the generated file, and require the same behaviour. The differences
@@ -562,15 +518,12 @@ fn verify(
     targets: &[Target],
     on: Option<&OnSpec>,
 ) -> Result<(), String> {
-    let generated = match parse_repository_config(&export.yaml) {
-        Ok(RepositoryConfig::V2(config)) => RepositoryConfig::V2(config),
-        Ok(RepositoryConfig::V1(_)) => {
-            return Err("the generated file is not version 2; please report this".to_string());
-        }
-        Err(error) => {
-            return Err(format!("the generated file does not validate:\n{error}"));
-        }
-    };
+    let generated = parse_repository_config(&export.yaml).map_err(|error| {
+        format!(
+            "the generated file does not validate:
+{error}"
+        )
+    })?;
     let config = settings.execution;
     let play_upload = settings.google_play.is_some_and(|play| play.enabled);
     let form_plan = plan_execution_config(config, true, play_upload);
@@ -584,27 +537,9 @@ fn verify(
     }
 
     let expected_play = targets.iter().find_map(|t| t.play.clone());
-    let actual_play = match &plan.publish.play {
-        Some(play) if play.error.is_some() => {
-            return Err(format!(
-                "the generated Google Play publish cannot run: {}",
-                play.error.clone().unwrap_or_default()
-            ));
-        }
-        Some(play) => Some(play.spec.clone()),
-        None => None,
-    };
+    let actual_play = planned_spec(&plan.publish.play, "Google Play")?;
     let expected_testflight = targets.iter().find_map(|t| t.testflight.clone());
-    let actual_testflight = match &plan.publish.testflight {
-        Some(testflight) if testflight.error.is_some() => {
-            return Err(format!(
-                "the generated TestFlight publish cannot run: {}",
-                testflight.error.clone().unwrap_or_default()
-            ));
-        }
-        Some(testflight) => Some(testflight.spec.clone()),
-        None => None,
-    };
+    let actual_testflight = planned_spec(&plan.publish.testflight, "TestFlight")?;
     if expected_play != actual_play || expected_testflight != actual_testflight {
         return Err(format!(
             "the generated file would publish differently; please report this.\nsettings: {expected_play:?} {expected_testflight:?}\nfile: {actual_play:?} {actual_testflight:?}"
@@ -671,119 +606,48 @@ pub(crate) fn on_of(spec: &TriggerSpec) -> OnSpec {
 mod tests {
     use super::*;
     use crate::pipeline_config::TriggerEvent;
-    use crate::{AppStoreReleaseType, PublishPreflight};
-    use crate::{GooglePlayReleaseNotesSource, PipelineEnvVar, ScheduleTrigger};
+    use crate::publish_test_helpers::{app_store, play};
+    use crate::{PipelineEnvVar, ScheduleTrigger};
 
     fn execution(json: serde_json::Value) -> PipelineExecutionConfig {
         serde_json::from_value(json).unwrap()
     }
 
     fn export(config: &PipelineExecutionConfig) -> FormExport {
-        export_form_settings(FormSettings {
-            execution: config,
-            triggers: None,
-            google_play: None,
-            app_store: None,
-        })
-        .unwrap_or_else(|error| panic!("{error}"))
-    }
-
-    fn play(track: &str, rollout_percent: Option<f64>, draft: bool) -> GooglePlayPublishConfig {
-        GooglePlayPublishConfig {
-            enabled: true,
-            service_account_secret: "PLAY_SERVICE_ACCOUNT_JSON".to_string(),
-            package_name: Some("com.example.app".to_string()),
-            track: track.to_string(),
-            rollout_percent,
-            draft,
-            release_notes: GooglePlayReleaseNotesSource::default(),
-            release_notes_locale: "en-US".to_string(),
-            release_notes_dir: None,
-            listing_dir: None,
-            upload_mapping: true,
-            in_app_update_priority: None,
-            rollout_policy: None,
-            preflight: PublishPreflight::default(),
-        }
-    }
-
-    fn app_store(destination: AppStoreDestination, groups: &[&str]) -> AppStorePublishConfig {
-        AppStorePublishConfig {
-            enabled: true,
-            destination,
-            testflight_groups: groups.iter().map(|g| g.to_string()).collect(),
-            release_notes: Vec::new(),
-            uses_non_exempt_encryption: false,
-            submit_for_review: false,
-            phased_release: false,
-            release_type: AppStoreReleaseType::default(),
-            earliest_release_date: None,
-            release_notes_dir: None,
-            listing_dir: None,
-            listing: Vec::new(),
-            cancel_previous_submission: false,
-            preflight: PublishPreflight::default(),
-            upload_with_signing_key: false,
-        }
+        export_with(config, None, None, None)
     }
 
     fn triggers(json: serde_json::Value) -> TriggerConfig {
         serde_json::from_value(json).unwrap()
     }
 
-    #[test]
-    fn plain_settings_round_trip() {
-        let config = execution(serde_json::json!({
-            "platforms": ["android", "ios"],
-            "flutter_version": "3.24.5",
-            "commands": {
-                "pre_build": ["dart run build_runner build"],
-                "build": [],
-                "post_build": ["echo \"done\""],
-            },
-            "platform_build_args": { "android": ["--split-per-abi"], "ios": [], "macos": [] },
-            "platform_commands": { "ios": "flutter build ipa --release" },
-            "env": [{ "key": "API_URL", "value": "https://staging.example.com" }],
-            "artifact_patterns": ["build/app/outputs/flutter-apk/*.apk", "build/ios/ipa/*.ipa"],
-            "build_number_offset": 100,
-            "runs_on": ["Xcode-16", "arm64"],
-            "isolation": "vm",
-        }));
-        let export = export(&config);
-        assert!(export.warnings.is_empty(), "{:?}", export.warnings);
-        let yaml = &export.yaml;
-        assert!(yaml.contains("version: 2\n"), "{yaml}");
-        assert!(
-            yaml.contains("build: flutter build apk --release --split-per-abi"),
-            "{yaml}"
-        );
-        assert!(
-            yaml.contains("build: flutter build ipa --release"),
-            "{yaml}"
-        );
-        assert!(yaml.contains("runs_on: [arm64, xcode-16]"), "{yaml}");
-        assert!(yaml.contains("isolation: vm"), "{yaml}");
-        // The form's list differs from the v2 defaults (which add the
-        // Android App Bundle), so every target names it.
-        assert!(yaml.contains("artifacts: &artifacts"), "{yaml}");
-        assert!(yaml.contains("artifacts: *artifacts"), "{yaml}");
+    fn export_with(
+        execution: &PipelineExecutionConfig,
+        triggers: Option<&TriggerConfig>,
+        google_play: Option<&GooglePlayPublishConfig>,
+        app_store: Option<&AppStorePublishConfig>,
+    ) -> FormExport {
+        export_form_settings(FormSettings {
+            execution,
+            triggers,
+            google_play,
+            app_store,
+        })
+        .unwrap_or_else(|error| panic!("{error}"))
+    }
 
-        // Planned side by side, the two run the same steps.
-        let form = plan_execution_config(&config, true, false);
-        let file = parse_repository_config(yaml)
+    fn plan_of(yaml: &str) -> PipelinePlan {
+        parse_repository_config(yaml)
             .unwrap()
             .plan(PlanRequest::default())
-            .unwrap();
-        let runs = |plan: &PipelinePlan| -> Vec<(StepPhase, String)> {
-            plan.steps
-                .iter()
-                .map(|step| (step.phase, step.run.clone()))
-                .collect()
-        };
-        assert_eq!(runs(&form), runs(&file));
-        assert_eq!(form.env, file.env);
-        assert_eq!(file.flutter_version.as_deref(), Some("3.24.5"));
-        assert_eq!(file.build_number_offset, 100);
+            .unwrap()
+    }
+
+    fn android() -> PipelineExecutionConfig {
+        execution(serde_json::json!({
+            "platforms": ["android"],
+            "artifact_patterns": ["build/app/outputs/flutter-apk/*.apk"],
+        }))
     }
 
     #[test]
@@ -799,10 +663,7 @@ mod tests {
         }));
         let export = export(&config);
         assert!(export.warnings.is_empty(), "{:?}", export.warnings);
-        let file = parse_repository_config(&export.yaml)
-            .unwrap()
-            .plan(PlanRequest::default())
-            .unwrap();
+        let file = plan_of(&export.yaml);
         let post: Vec<&str> = file
             .steps_in(StepPhase::PostBuild)
             .map(|step| step.run.as_str())
@@ -813,13 +674,7 @@ mod tests {
         // A `flutter build` among them is flagged.
         let mut config = config;
         config.commands.build = vec!["flutter build web".to_string()];
-        let export = export_form_settings(FormSettings {
-            execution: &config,
-            triggers: None,
-            google_play: None,
-            app_store: None,
-        })
-        .unwrap();
+        let export = export_with(&config, None, None, None);
         assert_eq!(export.warnings.len(), 1);
         assert!(export.yaml.contains("# WARNING:"), "{}", export.yaml);
     }
@@ -838,13 +693,7 @@ mod tests {
         }));
         let play = play("production", Some(10.0), false);
         let store = app_store(AppStoreDestination::Testflight, &["QA"]);
-        let export = export_form_settings(FormSettings {
-            execution: &config,
-            triggers: None,
-            google_play: Some(&play),
-            app_store: Some(&store),
-        })
-        .unwrap();
+        let export = export_with(&config, None, Some(&play), Some(&store));
         let yaml = &export.yaml;
         assert!(yaml.contains("${{ secrets.SENTRY_DSN }}"), "{yaml}");
         assert!(
@@ -882,41 +731,31 @@ mod tests {
             "platforms": ["ios"],
             "artifact_patterns": ["build/ios/ipa/*.ipa"],
         }));
-        for store in [
-            app_store(AppStoreDestination::Testflight, &["QA", "Beta"]),
-            app_store(AppStoreDestination::AppStore, &[]),
+        let kept = "stay in the pipeline's saved upload settings";
+        for (store, reason) in [
+            (
+                app_store(AppStoreDestination::Testflight, &["QA", "Beta"]),
+                kept,
+            ),
+            (app_store(AppStoreDestination::AppStore, &[]), kept),
+            (
+                app_store(AppStoreDestination::Testflight, &[]),
+                "no TestFlight groups",
+            ),
         ] {
-            let export = export_form_settings(FormSettings {
-                execution: &config,
-                triggers: None,
-                google_play: None,
-                app_store: Some(&store),
-            })
-            .unwrap();
+            let export = export_with(&config, None, None, Some(&store));
             assert!(!export.yaml.contains("publish:"), "{}", export.yaml);
             assert!(
-                export
-                    .notes
-                    .iter()
-                    .any(|note| note.contains("stay in the pipeline's Publish settings")),
-                "{:?}",
+                export.notes.iter().any(|note| note.contains(reason)),
+                "{reason}: {:?}",
                 export.notes
             );
         }
         // Off settings publish nothing.
         let mut off = play("internal", None, true);
         off.enabled = false;
-        let android = execution(serde_json::json!({
-            "platforms": ["android"],
-            "artifact_patterns": ["build/app/outputs/flutter-apk/*.apk"],
-        }));
-        let export = export_form_settings(FormSettings {
-            execution: &android,
-            triggers: None,
-            google_play: Some(&off),
-            app_store: None,
-        })
-        .unwrap();
+        let android = android();
+        let export = export_with(&android, None, Some(&off), None);
         assert!(!export.yaml.contains("publish:"));
         assert!(!export.yaml.contains("appbundle"));
     }
@@ -964,10 +803,7 @@ mod tests {
 
     #[test]
     fn trigger_settings_become_on_when_they_map_exactly() {
-        let config = execution(serde_json::json!({
-            "platforms": ["android"],
-            "artifact_patterns": ["build/app/outputs/flutter-apk/*.apk"],
-        }));
+        let config = android();
         for settings in [
             triggers(serde_json::json!({ "events": [], "branches": [] })),
             triggers(serde_json::json!({ "events": ["push"], "branches": ["main", "release/*"] })),
@@ -983,42 +819,36 @@ mod tests {
             triggers(serde_json::json!({ "events": ["tag_push"], "branches": [], "tags": ["v*"] })),
             triggers(serde_json::json!({ "events": ["push"], "branches": [], "tags": ["v*"] })),
         ] {
-            let export = export_form_settings(FormSettings {
-                execution: &config,
-                triggers: Some(&settings),
-                google_play: None,
-                app_store: None,
-            })
-            .unwrap_or_else(|error| panic!("{settings:?}: {error}"));
+            let export = export_with(&config, Some(&settings), None, None);
             assert_same_triggers(&settings, &export.yaml);
         }
     }
 
     #[test]
     fn trigger_settings_that_do_not_map_keep_applying() {
-        let config = execution(serde_json::json!({
-            "platforms": ["android"],
-            "artifact_patterns": ["build/app/outputs/flutter-apk/*.apk"],
-        }));
+        let config = android();
         let mut with_schedule =
             triggers(serde_json::json!({ "events": ["pull_request"], "branches": ["main"] }));
         with_schedule.schedules = vec![ScheduleTrigger {
             cron: "@daily".to_string(),
             branch: None,
         }];
-        for settings in [
-            with_schedule,
-            triggers(
-                serde_json::json!({ "events": ["push"], "branches": [], "paths_ignore": ["docs/**"] }),
+        for (settings, reason) in [
+            (with_schedule, "no `on`"),
+            (
+                triggers(
+                    serde_json::json!({ "events": ["push"], "branches": [], "paths_ignore": ["docs/**"] }),
+                ),
+                "no `on`",
+            ),
+            // An empty event list includes pull requests, whose branch filter
+            // matches the source branch.
+            (
+                triggers(serde_json::json!({ "events": [], "branches": ["main"] })),
+                "source branch",
             ),
         ] {
-            let export = export_form_settings(FormSettings {
-                execution: &config,
-                triggers: Some(&settings),
-                google_play: None,
-                app_store: None,
-            })
-            .unwrap();
+            let export = export_with(&config, Some(&settings), None, None);
             assert!(
                 parse_repository_config(&export.yaml)
                     .unwrap()
@@ -1027,7 +857,11 @@ mod tests {
                 "{}",
                 export.yaml
             );
-            assert!(export.notes.iter().any(|note| note.contains("no `on`")));
+            assert!(
+                export.notes.iter().any(|note| note.contains(reason)),
+                "{reason}: {:?}",
+                export.notes
+            );
         }
     }
 
@@ -1057,10 +891,7 @@ mod tests {
         let export = export(&config);
         // No artifacts: the file collects the defaults and says so.
         assert_eq!(export.warnings.len(), 1);
-        let file = parse_repository_config(&export.yaml)
-            .unwrap()
-            .plan(PlanRequest::default())
-            .unwrap();
+        let file = plan_of(&export.yaml);
         // YAML 1.1 keywords are quoted and read back as the same strings.
         assert!(export.yaml.contains("VALUE_0: 'yes'"), "{}", export.yaml);
         let values: Vec<&str> = file.env.iter().map(|entry| entry.value.as_str()).collect();
@@ -1074,17 +905,8 @@ mod tests {
         config: &PipelineExecutionConfig,
         upload: &GooglePlayPublishConfig,
     ) -> (FormExport, PipelinePlan) {
-        let export = export_form_settings(FormSettings {
-            execution: config,
-            triggers: None,
-            google_play: Some(upload),
-            app_store: None,
-        })
-        .unwrap_or_else(|error| panic!("{error}"));
-        let plan = parse_repository_config(&export.yaml)
-            .unwrap()
-            .plan(PlanRequest::default())
-            .unwrap();
+        let export = export_with(config, None, Some(upload), None);
+        let plan = plan_of(&export.yaml);
         (export, plan)
     }
 
@@ -1111,10 +933,7 @@ mod tests {
 
     #[test]
     fn a_full_or_unset_rollout_is_written_as_everyone() {
-        let config = execution(serde_json::json!({
-            "platforms": ["android"],
-            "artifact_patterns": ["build/app/outputs/flutter-apk/*.apk"],
-        }));
+        let config = android();
         for rollout in [None, Some(100.0)] {
             let (export, plan) = android_with_play(&config, &play("production", rollout, false));
             assert!(
@@ -1149,10 +968,7 @@ mod tests {
             "{}",
             export.yaml
         );
-        let plan = parse_repository_config(&export.yaml)
-            .unwrap()
-            .plan(PlanRequest::default())
-            .unwrap();
+        let plan = plan_of(&export.yaml);
         assert_eq!(plan.platforms, [BuildPlatform::Ios, BuildPlatform::Android]);
         assert_eq!(
             plan.artifact_patterns,
@@ -1161,71 +977,12 @@ mod tests {
     }
 
     #[test]
-    fn every_event_with_a_branch_filter_keeps_the_trigger_settings() {
-        let config = execution(serde_json::json!({
-            "platforms": ["android"],
-            "artifact_patterns": ["build/app/outputs/flutter-apk/*.apk"],
-        }));
-        // An empty event list includes pull requests, whose branch filter
-        // matches the source branch.
-        let settings = triggers(serde_json::json!({ "events": [], "branches": ["main"] }));
-        let export = export_form_settings(FormSettings {
-            execution: &config,
-            triggers: Some(&settings),
-            google_play: None,
-            app_store: None,
-        })
-        .unwrap();
-        assert!(!export.yaml.contains("\non:"), "{}", export.yaml);
-        assert!(
-            export
-                .notes
-                .iter()
-                .any(|note| note.contains("source branch"))
-        );
-    }
-
-    #[test]
     fn tag_pushes_without_tag_patterns_start_nothing() {
-        let config = execution(serde_json::json!({
-            "platforms": ["android"],
-            "artifact_patterns": ["build/app/outputs/flutter-apk/*.apk"],
-        }));
+        let config = android();
         let settings =
             triggers(serde_json::json!({ "events": ["tag_push"], "branches": ["main"] }));
-        let export = export_form_settings(FormSettings {
-            execution: &config,
-            triggers: Some(&settings),
-            google_play: None,
-            app_store: None,
-        })
-        .unwrap();
+        let export = export_with(&config, Some(&settings), None, None);
         assert!(export.yaml.contains("on: {}"), "{}", export.yaml);
         assert_same_triggers(&settings, &export.yaml);
-    }
-
-    #[test]
-    fn testflight_without_groups_stays_in_settings() {
-        let config = execution(serde_json::json!({
-            "platforms": ["ios"],
-            "artifact_patterns": ["build/ios/ipa/*.ipa"],
-        }));
-        let store = app_store(AppStoreDestination::Testflight, &[]);
-        let export = export_form_settings(FormSettings {
-            execution: &config,
-            triggers: None,
-            google_play: None,
-            app_store: Some(&store),
-        })
-        .unwrap();
-        assert!(!export.yaml.contains("publish:"));
-        assert!(
-            export
-                .notes
-                .iter()
-                .any(|note| note.contains("no TestFlight groups")),
-            "{:?}",
-            export.notes
-        );
     }
 }

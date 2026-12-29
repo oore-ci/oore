@@ -6,16 +6,17 @@
 use std::time::Duration;
 
 use anyhow::{Context, bail};
-use oore_contract::{Release, ReleaseStore};
+use oore_contract::{PUBLISH_PLAY_STEP, Release};
 use oore_google_play::{PlayEdits, ReleaseStatus, TrackRelease};
 use sqlx::SqlitePool;
 use zeroize::Zeroizing;
 
-use crate::pipeline_publish::load_google_play;
+use crate::pipeline_publish::{google_play_settings, load_google_play};
 use crate::releases::{
     BoxFuture, Promoted, PromotionTarget, ReleaseStoreClient, StoreChange, StoreObservation,
 };
 use crate::secrets::resolve_secret_value;
+use crate::store_problem::NotConnected;
 
 pub struct PlayReleaseStoreClient {
     pool: SqlitePool,
@@ -38,9 +39,10 @@ pub(crate) async fn play_service_account(
     project_id: &str,
     pipeline_id: &str,
 ) -> anyhow::Result<(Zeroizing<String>, oore_contract::GooglePlayPublishConfig)> {
-    let (config, _) = load_google_play(pool, pipeline_id)
-        .await?
-        .context("the pipeline has no Google Play settings")?;
+    let config = google_play_settings(pool, pipeline_id).await?;
+    if config.service_account_secret.trim().is_empty() {
+        return Err(NotConnected("Google Play is not connected in the app's Stores".into()).into());
+    }
     let service_account_json = resolve_secret_value(
         pool,
         encryption_key,
@@ -50,13 +52,92 @@ pub(crate) async fn play_service_account(
     )
     .await?
     .map(Zeroizing::new)
-    .with_context(|| {
-        format!(
-            "the service account secret {} is not set",
+    .ok_or_else(|| {
+        NotConnected(format!(
+            "the service account secret {} is not stored",
             config.service_account_secret
-        )
+        ))
     })?;
     Ok((service_account_json, config))
+}
+
+/// The email of the account `play_service_account` uses, when there is one.
+pub(crate) async fn play_account(
+    state: &crate::AppState,
+    project_id: &str,
+    pipeline_id: &str,
+) -> Option<String> {
+    let (key, _) = play_service_account(&state.db, &state.encryption_key, project_id, pipeline_id)
+        .await
+        .ok()?;
+    oore_google_play::service_account_email(&key).ok()
+}
+
+/// One lock per Play package, held while the daemon has an edit open. A new
+/// edit invalidates the open one of the same account, and a commit those of
+/// every account, so a read must never overlap a release change.
+pub(crate) fn play_edit_lock(package_name: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    crate::environments::keyed_lock(format!("play-edit\n{package_name}"))
+}
+
+/// Lines read from the end of a build's log to find the step it is in. The
+/// Play upload step logs far fewer than this.
+const STEP_LINES: i64 = 200;
+
+/// Whether a running build is uploading or rehearsing `package` on Google
+/// Play, or has yet to report the upload. The runner has an edit open then.
+///
+/// A build whose pipeline names another package is not in the way: the runner
+/// refuses to upload anything else. One that names none might upload any app
+/// of its project.
+pub(crate) async fn play_upload_running(pool: &SqlitePool, package: &str) -> anyhow::Result<bool> {
+    let builds: Vec<(String, String)> = sqlx::query_as(
+        "SELECT id, pipeline_id FROM builds
+         WHERE status = 'running'
+           AND project_id IN (SELECT project_id FROM store_app_vitals
+                              WHERE store = 'google_play' AND app_identifier = ?1)",
+    )
+    .bind(package)
+    .fetch_all(pool)
+    .await?;
+    for (build_id, pipeline_id) in builds {
+        let lines: Vec<String> = sqlx::query_scalar(
+            "SELECT content FROM build_logs WHERE build_id = ?1 ORDER BY sequence DESC LIMIT ?2",
+        )
+        .bind(&build_id)
+        .bind(STEP_LINES)
+        .fetch_all(pool)
+        .await?;
+        let in_play_step = lines
+            .iter()
+            .flat_map(|content| content.lines().rev())
+            .find_map(crate::build_failure_hint::step_marker)
+            .is_some_and(|(started, step)| {
+                started && (step == PUBLISH_PLAY_STEP || step == "rehearse-play")
+            });
+        if !in_play_step {
+            continue;
+        }
+        let names_another = load_google_play(pool, &pipeline_id)
+            .await
+            .unwrap_or_default()
+            .and_then(|(config, _)| config.package_name)
+            .is_some_and(|named| named != package);
+        if !names_another {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Held from before a promotion reaches the store until its release is
+/// recorded, and while the store check adopts what it found, so that the check
+/// never adopts a release that is about to be recorded.
+pub(crate) fn release_record_lock(
+    project_id: &str,
+    store: &str,
+) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    crate::environments::keyed_lock(format!("release-record\n{project_id}\n{store}"))
 }
 
 impl PlayReleaseStoreClient {
@@ -113,6 +194,8 @@ impl PlayReleaseStoreClient {
         let target = self.target(release).await?;
         let token =
             oore_google_play::access_token(&self.http, &target.service_account_json).await?;
+        let lock = play_edit_lock(&target.package_name);
+        let _edit = lock.lock().await;
         let edits = PlayEdits::insert(&self.http, &token, &target.package_name).await?;
         apply_on_edit(
             &edits,
@@ -133,6 +216,8 @@ impl PlayReleaseStoreClient {
     ) -> anyhow::Result<()> {
         let play = self.target(source).await?;
         let token = oore_google_play::access_token(&self.http, &play.service_account_json).await?;
+        let lock = play_edit_lock(&play.package_name);
+        let _edit = lock.lock().await;
         let edits = PlayEdits::insert(&self.http, &token, &play.package_name).await?;
         promote_on_edit(
             &edits,
@@ -151,6 +236,11 @@ impl PlayReleaseStoreClient {
         let target = self.target(release).await?;
         let token =
             oore_google_play::access_token(&self.http, &target.service_account_json).await?;
+        let lock = play_edit_lock(&target.package_name);
+        let _edit = lock.lock().await;
+        if play_upload_running(&self.pool, &target.package_name).await? {
+            bail!("not checked, a build is uploading this app to Google Play");
+        }
         // A read-only edit, deleted afterwards and never committed.
         let edits = PlayEdits::insert(&self.http, &token, &target.package_name).await?;
         let track = edits
@@ -197,6 +287,9 @@ async fn apply_on_edit(
         }
         StoreChange::Halt => (ReleaseStatus::Halted, Some(rollout_fraction)),
         StoreChange::Complete => (ReleaseStatus::Completed, None),
+        StoreChange::CompletePhasedEarly { .. } => {
+            anyhow::bail!("Google Play has no phased release to complete")
+        }
     };
     let staged = async {
         let current = edits.get_track(track).await?;
@@ -304,6 +397,7 @@ fn play_allows(change: StoreChange, current: ReleaseStatus) -> bool {
         StoreChange::Resume { .. } => matches!(current, InProgress | Halted | Draft),
         StoreChange::Halt => matches!(current, InProgress | Halted),
         StoreChange::Complete => matches!(current, InProgress | Draft),
+        StoreChange::CompletePhasedEarly { .. } => false,
         StoreChange::Pause => current != Completed,
     }
 }
@@ -335,17 +429,13 @@ fn observation(releases: &[TrackRelease], version_code: i64) -> StoreObservation
     }
 }
 
+/// `StoreRouter` sends it Google Play releases only.
 impl ReleaseStoreClient for PlayReleaseStoreClient {
     fn observe<'a>(
         &'a self,
         release: &'a Release,
     ) -> BoxFuture<'a, anyhow::Result<Option<StoreObservation>>> {
-        Box::pin(async move {
-            match release.store {
-                ReleaseStore::GooglePlay => self.observe_play(release).await.map(Some),
-                ReleaseStore::AppStore => Ok(None),
-            }
-        })
+        Box::pin(async move { self.observe_play(release).await.map(Some) })
     }
 
     fn apply<'a>(
@@ -353,25 +443,14 @@ impl ReleaseStoreClient for PlayReleaseStoreClient {
         release: &'a Release,
         change: StoreChange,
     ) -> BoxFuture<'a, anyhow::Result<()>> {
-        Box::pin(async move {
-            match release.store {
-                ReleaseStore::GooglePlay => self.apply_play(release, change).await,
-                // App Store phased release is driven by the App Store flow.
-                ReleaseStore::AppStore => Ok(()),
-            }
-        })
+        Box::pin(async move { self.apply_play(release, change).await })
     }
 
     fn crash_rate<'a>(
         &'a self,
         release: &'a Release,
     ) -> BoxFuture<'a, anyhow::Result<Option<f64>>> {
-        Box::pin(async move {
-            if release.store != ReleaseStore::GooglePlay {
-                bail!("crash rate is only read for Google Play releases");
-            }
-            self.play_crash_rate(release).await
-        })
+        Box::pin(async move { self.play_crash_rate(release).await })
     }
 
     fn promote<'a>(
@@ -380,9 +459,6 @@ impl ReleaseStoreClient for PlayReleaseStoreClient {
         target: PromotionTarget<'a>,
     ) -> BoxFuture<'a, anyhow::Result<Promoted>> {
         Box::pin(async move {
-            if source.store != ReleaseStore::GooglePlay {
-                bail!("only Google Play releases can be promoted here");
-            }
             self.promote_play(source, target).await?;
             Ok(Promoted::default())
         })

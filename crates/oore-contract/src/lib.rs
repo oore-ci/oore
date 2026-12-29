@@ -9,8 +9,11 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 #[cfg(unix)]
 use sha2::{Digest, Sha256};
+#[cfg(feature = "openapi")]
 use utoipa::ToSchema;
 
+#[cfg(feature = "storage")]
+pub mod crypto;
 pub mod data_paths;
 pub mod install_root;
 pub mod pipeline_config;
@@ -18,6 +21,8 @@ pub mod pipeline_export;
 pub mod pipeline_import;
 pub mod pipeline_migrate;
 pub mod runtime_update_preflight;
+#[cfg(feature = "storage")]
+pub mod storage;
 
 pub use pipeline_config::{
     AppStorePublishSpec, EffectivePublish, PipelinePlan, PlanPublish, PlanRequest, PlanStep,
@@ -25,9 +30,70 @@ pub use pipeline_config::{
     parse_repository_config, plan_execution_config,
 };
 
-// ── Setup state machine ─────────────────────────────────────────
+/// Generates `as_str`, `Display`, and optional `FromStr` for Copy string enums.
+macro_rules! impl_string_enum {
+    ($ty:ident, err = $label:literal, { $($variant:ident => $str:literal),+ $(,)? }) => {
+        impl_string_enum!($ty, display, { $($variant => $str),+ });
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+        impl FromStr for $ty {
+            type Err = String;
+
+            fn from_str(s: &str) -> Result<Self, Self::Err> {
+                match s {
+                    $($str => Ok(Self::$variant),)+
+                    other => Err(format!("unknown {}: {other}", $label)),
+                }
+            }
+        }
+    };
+    ($ty:ident, display, { $($variant:ident => $str:literal),+ $(,)? }) => {
+        impl_string_enum!($ty, as_str, { $($variant => $str),+ });
+
+        impl fmt::Display for $ty {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str((*self).as_str())
+            }
+        }
+    };
+    ($ty:ident, as_str, { $($variant:ident => $str:literal),+ $(,)? }) => {
+        impl $ty {
+            pub fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $str,)+
+                }
+            }
+        }
+    };
+}
+
+/// Generates `fmt::Debug` that redacts secret fields as `"[REDACTED]"`.
+macro_rules! impl_redacted_debug {
+    ($ty:ident { $($fields:tt)* }) => {
+        impl fmt::Debug for $ty {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                let mut s = f.debug_struct(stringify!($ty));
+                impl_redacted_debug!(@fields self, s, $($fields)*);
+                s.finish()
+            }
+        }
+    };
+    (@fields $self:ident, $s:ident,) => {};
+    (@fields $self:ident, $s:ident, redacted_opt $field:ident $(, $($rest:tt)*)?) => {
+        $s.field(stringify!($field), &$self.$field.as_ref().map(|_| "[REDACTED]"));
+        impl_redacted_debug!(@fields $self, $s, $($($rest)*)?);
+    };
+    (@fields $self:ident, $s:ident, redacted $field:ident $(, $($rest:tt)*)?) => {
+        $s.field(stringify!($field), &"[REDACTED]");
+        impl_redacted_debug!(@fields $self, $s, $($($rest)*)?);
+    };
+    (@fields $self:ident, $s:ident, $field:ident $(, $($rest:tt)*)?) => {
+        $s.field(stringify!($field), &$self.$field);
+        impl_redacted_debug!(@fields $self, $s, $($($rest)*)?);
+    };
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum SetupState {
@@ -38,48 +104,47 @@ pub enum SetupState {
     Ready,
 }
 
-impl fmt::Display for SetupState {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let s = match self {
-            Self::Uninitialized => "uninitialized",
-            Self::BootstrapPending => "bootstrap_pending",
-            Self::IdpConfigured => "idp_configured",
-            Self::OwnerCreated => "owner_created",
-            Self::Ready => "ready",
-        };
-        f.write_str(s)
-    }
+impl_string_enum!(SetupState, err = "setup state", {
+    Uninitialized => "uninitialized",
+    BootstrapPending => "bootstrap_pending",
+    IdpConfigured => "idp_configured",
+    OwnerCreated => "owner_created",
+    Ready => "ready",
+});
+
+/// How people sign in to this instance.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum InstanceAuthMode {
+    /// Passwordless sign-in on the daemon's own machine only.
+    Local,
+    Oidc,
+    TrustedProxy,
 }
 
-impl FromStr for SetupState {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "uninitialized" => Ok(Self::Uninitialized),
-            "bootstrap_pending" => Ok(Self::BootstrapPending),
-            "idp_configured" => Ok(Self::IdpConfigured),
-            "owner_created" => Ok(Self::OwnerCreated),
-            "ready" => Ok(Self::Ready),
-            other => Err(format!("unknown setup state: {other}")),
-        }
-    }
+/// `GET /v1/meta`: what this instance is and which optional API features it
+/// has, so tools can adapt without guessing from the version.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct InstanceMeta {
+    pub setup_state: SetupState,
+    pub auth_mode: InstanceAuthMode,
+    /// Optional features this daemon has, such as `diagnosis`,
+    /// `log_filters`, `build_wait`, `idempotency` and `mcp`. A new feature
+    /// adds a string; clients ignore ones they do not know.
+    pub features: Vec<String>,
+    /// The daemon's version. Only for a signed-in caller.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// The release channel it was installed from. Only for a signed-in caller.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
 }
 
-impl SetupState {
-    pub fn next(self) -> Option<SetupState> {
-        match self {
-            Self::BootstrapPending => Some(Self::IdpConfigured),
-            Self::IdpConfigured => Some(Self::OwnerCreated),
-            Self::OwnerCreated => Some(Self::Ready),
-            _ => None,
-        }
-    }
-}
-
-// ── Public setup status (non-sensitive) ─────────────────────────
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+// Served without a sign-in, so nothing sensitive belongs here.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct SetupStatus {
     pub instance_id: String,
     pub state: SetupState,
@@ -87,14 +152,20 @@ pub struct SetupStatus {
     pub remote_auth_mode: RemoteAuthMode,
     pub setup_mode: bool,
     pub is_configured: bool,
+    /// Oore runs in a container: it reads no folders of its host, and a person
+    /// signs in through a link from the terminal instead of over loopback.
+    #[serde(default)]
+    pub container: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct FrontendPairRequest {
     pub code: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct FrontendPairResponse {
     pub backend_proof: String,
     pub user_email_header: String,
@@ -117,18 +188,19 @@ impl SetupStatus {
             remote_auth_mode,
             setup_mode,
             is_configured,
+            container: false,
         }
     }
 }
 
-// ── API request/response types ──────────────────────────────────
-
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct BootstrapTokenVerifyRequest {
     pub token: String,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct BootstrapTokenVerifyResponse {
     pub session_token: String,
     pub expires_at: i64,
@@ -143,6 +215,9 @@ pub enum OperatorRequest {
         ttl_secs: u64,
     },
     CreateFrontendInvite {
+        ttl_secs: u64,
+    },
+    CreateRunnerInvite {
         ttl_secs: u64,
     },
     EnsureManagedRunner {
@@ -240,6 +315,11 @@ pub enum OperatorResponse {
         expires_at: i64,
         instance_id: String,
     },
+    RunnerInvite {
+        code: String,
+        expires_at: i64,
+        instance_id: String,
+    },
     ManagedRunner {
         runner_id: String,
         runner_name: String,
@@ -276,7 +356,8 @@ pub enum OperatorResponse {
     },
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct OidcConfigureRequest {
     pub issuer_url: String,
     pub client_id: String,
@@ -285,7 +366,8 @@ pub struct OidcConfigureRequest {
     pub clear_client_secret: bool,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct OidcConfigureResponse {
     pub state: SetupState,
     pub discovered_issuer: String,
@@ -293,24 +375,28 @@ pub struct OidcConfigureResponse {
     pub session_expires_at: Option<i64>,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct SetupOidcStartRequest {
     pub redirect_uri: String,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct SetupOidcStartResponse {
     pub authorization_url: String,
     pub state: String,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct SetupOidcVerifyRequest {
     pub code: String,
     pub state: String,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct SetupOidcVerifyResponse {
     pub state: SetupState,
     pub owner_email: String,
@@ -319,12 +405,14 @@ pub struct SetupOidcVerifyResponse {
     pub session_expires_at: Option<i64>,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct SetupLocalOwnerCreateRequest {
     pub email: String,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct SetupLocalOwnerCreateResponse {
     pub state: SetupState,
     pub owner_email: String,
@@ -332,14 +420,16 @@ pub struct SetupLocalOwnerCreateResponse {
     pub session_expires_at: Option<i64>,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct SetupPreferencesRequest {
     pub runtime_mode: RuntimeMode,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remote_auth_mode: Option<RemoteAuthMode>,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct SetupPreferencesResponse {
     pub runtime_mode: RuntimeMode,
     pub remote_auth_mode: RemoteAuthMode,
@@ -347,7 +437,8 @@ pub struct SetupPreferencesResponse {
     pub session_expires_at: Option<i64>,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct SetupTrustedProxyConfigureRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user_email_header: Option<String>,
@@ -359,7 +450,8 @@ pub struct SetupTrustedProxyConfigureRequest {
     pub shared_secret: Option<String>,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct SetupTrustedProxyConfigureResponse {
     pub state: SetupState,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -370,7 +462,8 @@ pub struct SetupTrustedProxyConfigureResponse {
     pub session_expires_at: Option<i64>,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct SetupTrustedProxyClaimOwnerResponse {
     pub state: SetupState,
     pub owner_email: String,
@@ -378,13 +471,19 @@ pub struct SetupTrustedProxyClaimOwnerResponse {
     pub session_expires_at: Option<i64>,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct SetupCompleteResponse {
     pub state: SetupState,
     pub instance_id: String,
+    /// Signs the new owner in once, in a container without an identity
+    /// provider. Send it as `recovery_capability` to the local login.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_in_capability: Option<String>,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct SetupSummaryResponse {
     pub instance_id: String,
     pub state: SetupState,
@@ -397,47 +496,70 @@ pub struct SetupSummaryResponse {
     pub owner_email: Option<String>,
 }
 
-// ── Structured API error ────────────────────────────────────────
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct OkResponse {
     pub ok: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct HealthResponse {
     pub version: String,
-    #[schema(required = true)]
+    #[cfg_attr(feature = "openapi", schema(required = true))]
     pub channel: Option<String>,
-    #[schema(required = true)]
+    #[cfg_attr(feature = "openapi", schema(required = true))]
     pub github_repo: Option<String>,
     pub package_version: String,
     pub ok: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct StreamTokenResponse {
     pub token: String,
     pub expires_at: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct WebhookResponse {
     pub ok: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duplicate: Option<bool>,
 }
 
-#[derive(ToSchema)]
-#[schema(value_type = String, format = Binary)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "openapi", schema(value_type = String, format = Binary))]
 pub struct BinaryPayload(pub Vec<u8>);
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ApiError {
     pub error: String,
     pub code: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub details: Option<String>,
+    /// What to do next, in plain words, when Oore knows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+    /// Whether sending the same request again later may succeed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retryable: Option<bool>,
+    /// The inputs that were rejected, when the request was invalid. Boxed
+    /// to keep error results small.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fields: Option<Box<Vec<ApiErrorField>>>,
+}
+
+/// One rejected input of an invalid request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct ApiErrorField {
+    /// Where the input is: a body field such as `name` or `steps[0].run`,
+    /// or a query parameter.
+    pub path: String,
+    pub message: String,
 }
 
 impl ApiError {
@@ -446,31 +568,33 @@ impl ApiError {
             error: error.into(),
             code: code.into(),
             details: None,
+            hint: None,
+            retryable: None,
+            fields: None,
         }
     }
 
-    pub fn with_details(mut self, details: impl Into<String>) -> Self {
-        self.details = Some(details.into());
+    pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
+        self.hint = Some(hint.into());
+        self
+    }
+
+    pub fn with_fields(mut self, fields: Vec<ApiErrorField>) -> Self {
+        self.fields = Some(Box::new(fields));
         self
     }
 }
 
-// ── State file model (shared between CLI and daemon) ────────────
-
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+// Written and read by both the CLI and the daemon.
+#[derive(Debug, Clone)]
 pub struct SetupStateFile {
     pub schema_version: u32,
     pub instance_id: String,
     pub setup_state: SetupState,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub bootstrap_token: Option<BootstrapTokenRecord>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub setup_session: Option<SetupSessionRecord>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub oidc_config: Option<OidcConfigRecord>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub oidc_secret: Option<OidcSecretRecord>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub owner: Option<OwnerRecord>,
     pub created_at: i64,
     pub updated_at: i64,
@@ -480,21 +604,20 @@ impl SetupStateFile {
     pub const CURRENT_SCHEMA_VERSION: u32 = 1;
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone)]
 pub struct BootstrapTokenRecord {
     pub hash: String,
     pub expires_at: i64,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub consumed_at: Option<i64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone)]
 pub struct SetupSessionRecord {
     pub hash: String,
     pub expires_at: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone)]
 pub struct OidcConfigRecord {
     pub issuer_url: String,
     pub client_id: String,
@@ -506,36 +629,36 @@ pub struct OidcConfigRecord {
     pub configured_at: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone)]
 pub struct OidcSecretRecord {
     pub encrypted_client_secret: String,
     pub stored_at: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone)]
 pub struct OwnerRecord {
     pub email: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub oidc_subject: Option<String>,
     pub created_at: i64,
 }
 
-// ── Auth response types ─────────────────────────────────────────
-
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct OidcStartResponse {
     pub authorization_url: String,
     pub state: String,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct OidcCallbackResponse {
     pub session_token: String,
     pub expires_at: i64,
     pub user: AuthenticatedUser,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct LocalLoginRequest {
     /// Optional account selector for Local Only login. In Ready Remote recovery,
     /// it may only confirm the account already bound to the capability.
@@ -621,32 +744,36 @@ pub enum LocalRecoveryMintResponse {
     },
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct LocalLoginResponse {
     pub session_token: String,
     pub expires_at: i64,
     pub user: AuthenticatedUser,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct AuthenticatedUser {
     pub email: String,
     pub oidc_subject: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[schema(value_type = Option<UserRole>)]
+    #[cfg_attr(feature = "openapi", schema(value_type = Option<UserRole>))]
     pub role: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub avatar_url: Option<String>,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct LogoutResponse {
     pub ok: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum RuntimeUpdatePhase {
     Idle,
@@ -655,7 +782,8 @@ pub enum RuntimeUpdatePhase {
     Failed,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct RuntimeUpdateStatus {
     pub phase: RuntimeUpdatePhase,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -663,7 +791,8 @@ pub struct RuntimeUpdateStatus {
     pub managed_service: bool,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum RuntimeUpdateCheckStatus {
     Pass,
@@ -672,7 +801,8 @@ pub enum RuntimeUpdateCheckStatus {
     Fail,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct RuntimeUpdateCheck {
     /// Stable identifier, for example `updater_definition`.
     pub id: String,
@@ -685,7 +815,8 @@ pub struct RuntimeUpdateCheck {
     pub fix: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct RuntimeUpdatePreflight {
     /// True when no check failed, so a one-click backend update can start.
     pub ready: bool,
@@ -703,9 +834,8 @@ pub struct DeferredRuntimeUpdateRequest {
     pub status: PathBuf,
 }
 
-// ── User management types ───────────────────────────────────────
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum UserRole {
     Owner,
@@ -714,33 +844,8 @@ pub enum UserRole {
     QaViewer,
 }
 
-impl std::fmt::Display for UserRole {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let s = match self {
-            Self::Owner => "owner",
-            Self::Admin => "admin",
-            Self::Developer => "developer",
-            Self::QaViewer => "qa_viewer",
-        };
-        f.write_str(s)
-    }
-}
-
-impl std::str::FromStr for UserRole {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "owner" => Ok(Self::Owner),
-            "admin" => Ok(Self::Admin),
-            "developer" => Ok(Self::Developer),
-            "qa_viewer" => Ok(Self::QaViewer),
-            other => Err(format!("unknown user role: {other}")),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum UserStatus {
     Active,
@@ -748,73 +853,139 @@ pub enum UserStatus {
     Invited,
 }
 
-impl std::fmt::Display for UserStatus {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let s = match self {
-            Self::Active => "active",
-            Self::Disabled => "disabled",
-            Self::Invited => "invited",
-        };
-        f.write_str(s)
+/// Whether an account is a person or a service account. Service accounts
+/// cannot sign in; they own API tokens for CI jobs and agents.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum UserKind {
+    #[default]
+    Person,
+    Service,
+}
+
+impl_string_enum!(UserKind, as_str, {
+    Person => "person",
+    Service => "service",
+});
+
+impl UserKind {
+    /// Reads the stored kind. Anything unknown is a person.
+    pub fn from_db(value: &str) -> Self {
+        if value == "service" {
+            Self::Service
+        } else {
+            Self::Person
+        }
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct User {
     pub id: String,
+    /// A person's email. Service accounts get a placeholder address that
+    /// cannot receive mail.
     pub email: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
-    #[schema(value_type = UserRole)]
+    #[cfg_attr(feature = "openapi", schema(value_type = UserRole))]
     pub role: String,
-    #[schema(value_type = UserStatus)]
+    #[cfg_attr(feature = "openapi", schema(value_type = UserStatus))]
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub avatar_url: Option<String>,
+    /// A person, or a service account that cannot sign in.
+    #[serde(default)]
+    pub kind: UserKind,
     pub created_at: i64,
     pub updated_at: i64,
+    /// How many apps the user can open; for owners and admins that is every
+    /// app. Only in the user list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_count: Option<i64>,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+/// An app a user can open.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct UserProject {
+    pub project_id: String,
+    pub project_name: String,
+    /// What the user can do in the app. A QA viewer is always a viewer.
+    pub role: ProjectRole,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct ListUserProjectsResponse {
+    /// An owner or admin opens every app, whatever `projects` says.
+    pub all_projects: bool,
+    /// The apps the user is a member of, by name.
+    pub projects: Vec<UserProject>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct CreateServiceAccountRequest {
+    /// Shown wherever the account acts, such as "deploy-bot".
+    pub name: String,
+    /// `admin`, `developer` or `qa_viewer`. Only the owner can make an admin.
+    pub role: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct CreateServiceAccountResponse {
+    pub user: User,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct InviteUserRequest {
     pub email: String,
     pub role: String,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct InviteUserResponse {
     pub user: User,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct UpdateUserRoleRequest {
     pub role: String,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct UpdateUserRoleResponse {
     pub user: User,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ReEnableUserResponse {
     pub user: User,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ListUsersResponse {
     pub users: Vec<User>,
     pub total: i64,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct UserProfileResponse {
     pub user: User,
 }
 
-// ── SCM Integration types ──────────────────────────────────────
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ScmProvider {
     Github,
@@ -822,29 +993,14 @@ pub enum ScmProvider {
     LocalGit,
 }
 
-impl fmt::Display for ScmProvider {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Github => f.write_str("github"),
-            Self::Gitlab => f.write_str("gitlab"),
-            Self::LocalGit => f.write_str("local_git"),
-        }
-    }
-}
+impl_string_enum!(ScmProvider, err = "SCM provider", {
+    Github => "github",
+    Gitlab => "gitlab",
+    LocalGit => "local_git",
+});
 
-impl FromStr for ScmProvider {
-    type Err = String;
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "github" => Ok(Self::Github),
-            "gitlab" => Ok(Self::Gitlab),
-            "local_git" => Ok(Self::LocalGit),
-            other => Err(format!("unknown SCM provider: {other}")),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum IntegrationAuthMode {
     GithubApp,
@@ -853,31 +1009,15 @@ pub enum IntegrationAuthMode {
     LocalPath,
 }
 
-impl fmt::Display for IntegrationAuthMode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::GithubApp => f.write_str("github_app"),
-            Self::OauthApp => f.write_str("oauth_app"),
-            Self::PersonalToken => f.write_str("personal_token"),
-            Self::LocalPath => f.write_str("local_path"),
-        }
-    }
-}
+impl_string_enum!(IntegrationAuthMode, err = "integration auth mode", {
+    GithubApp => "github_app",
+    OauthApp => "oauth_app",
+    PersonalToken => "personal_token",
+    LocalPath => "local_path",
+});
 
-impl FromStr for IntegrationAuthMode {
-    type Err = String;
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "github_app" => Ok(Self::GithubApp),
-            "oauth_app" => Ok(Self::OauthApp),
-            "personal_token" => Ok(Self::PersonalToken),
-            "local_path" => Ok(Self::LocalPath),
-            other => Err(format!("unknown integration auth mode: {other}")),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum IntegrationStatus {
     Active,
@@ -885,32 +1025,11 @@ pub enum IntegrationStatus {
     Error,
 }
 
-impl fmt::Display for IntegrationStatus {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Active => f.write_str("active"),
-            Self::Inactive => f.write_str("inactive"),
-            Self::Error => f.write_str("error"),
-        }
-    }
-}
-
-impl FromStr for IntegrationStatus {
-    type Err = String;
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "active" => Ok(Self::Active),
-            "inactive" => Ok(Self::Inactive),
-            "error" => Ok(Self::Error),
-            other => Err(format!("unknown integration status: {other}")),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct Integration {
     pub id: String,
-    #[schema(value_type = ScmProvider)]
+    #[cfg_attr(feature = "openapi", schema(value_type = ScmProvider))]
     pub provider: String,
     pub host_url: String,
     pub auth_mode: String,
@@ -932,7 +1051,8 @@ pub struct Integration {
     pub updated_at: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct IntegrationInstallation {
     pub id: String,
     pub integration_id: String,
@@ -942,7 +1062,8 @@ pub struct IntegrationInstallation {
     pub created_at: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct IntegrationRepository {
     pub id: String,
     pub installation_id: String,
@@ -956,42 +1077,47 @@ pub struct IntegrationRepository {
     pub updated_at: i64,
 }
 
-// ── SCM Integration API types ──────────────────────────────────
-
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct GitHubAppStartRequest {
     pub webhook_url: String,
     /// Frontend URL to redirect to after GitHub App creation completes.
     pub redirect_url: String,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct GitHubAppStartResponse {
     /// URL to navigate the browser to — serves an auto-submitting form that POSTs the manifest to GitHub.
     pub create_url: String,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct GitHubAppCompleteRequest {
     pub code: String,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct GitHubAppCompleteResponse {
     pub integration: Integration,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct SyncInstallationsRequest {
     pub installation_id: Option<String>,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct SyncInstallationsResponse {
     pub installations: Vec<IntegrationInstallation>,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct GitLabStartRequest {
     pub host_url: String,
     pub auth_mode: IntegrationAuthMode,
@@ -1003,30 +1129,35 @@ pub struct GitLabStartRequest {
     pub access_token: Option<String>,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct GitLabRepositoryWebhookSecretResponse {
     pub repository_id: String,
     pub webhook_secret: String,
     pub rotated_at: i64,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct GitLabCompleteResponse {
     pub integration: Integration,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct GitLabAuthorizeRequest {
     pub integration_id: String,
     pub redirect_url: String,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct GitLabAuthorizeResponse {
     pub authorize_url: String,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum GitLabCredentialStatus {
     Valid,
@@ -1036,47 +1167,54 @@ pub enum GitLabCredentialStatus {
     Unknown,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct GitLabCredentialStatusResponse {
-    #[schema(value_type = GitLabCredentialStatus)]
+    #[cfg_attr(feature = "openapi", schema(value_type = GitLabCredentialStatus))]
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<i64>,
     pub checked_at: i64,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ReplaceGitLabTokenRequest {
     pub access_token: String,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct CreateLocalGitIntegrationRequest {
     pub repository_path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct CreateLocalGitIntegrationResponse {
     pub integration: Integration,
     pub repository: IntegrationRepository,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct LocalGitDirectoryEntry {
     pub name: String,
     pub path: String,
     pub is_git_repository: bool,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct LocalGitPathSuggestion {
     pub label: String,
     pub path: String,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct BrowseLocalGitDirectoriesResponse {
     pub current_path: String,
     pub current_is_git_repository: bool,
@@ -1086,14 +1224,16 @@ pub struct BrowseLocalGitDirectoriesResponse {
     pub suggestions: Vec<LocalGitPathSuggestion>,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ListIntegrationsResponse {
     pub integrations: Vec<Integration>,
     pub total: i64,
     pub active_total: i64,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct IntegrationDetailResponse {
     pub integration: Integration,
     pub installation_count: i64,
@@ -1102,14 +1242,16 @@ pub struct IntegrationDetailResponse {
     pub last_webhook_at: Option<i64>,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum OperatorIncidentStatus {
     Open,
     Resolved,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum OperatorIncidentSeverity {
     Info,
@@ -1117,12 +1259,13 @@ pub enum OperatorIncidentSeverity {
     Critical,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct OperatorIncident {
     pub id: String,
-    #[schema(value_type = OperatorIncidentStatus)]
+    #[cfg_attr(feature = "openapi", schema(value_type = OperatorIncidentStatus))]
     pub status: String,
-    #[schema(value_type = OperatorIncidentSeverity)]
+    #[cfg_attr(feature = "openapi", schema(value_type = OperatorIncidentSeverity))]
     pub severity: String,
     pub reason: String,
     pub first_occurrence_at: i64,
@@ -1139,23 +1282,27 @@ pub struct OperatorIncident {
     pub read_at: Option<i64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ListOperatorIncidentsResponse {
     pub incidents: Vec<OperatorIncident>,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ListInstallationsResponse {
     pub installations: Vec<IntegrationInstallation>,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ListRepositoriesResponse {
     pub repositories: Vec<IntegrationRepository>,
     pub total: i64,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct SourceRepository {
     #[serde(flatten)]
     pub repository: IntegrationRepository,
@@ -1164,15 +1311,16 @@ pub struct SourceRepository {
     pub host_url: String,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ListSourceRepositoriesResponse {
     pub repositories: Vec<SourceRepository>,
     pub total: i64,
 }
 
-// ── Build domain types ─────────────────────────────────────────
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum BuildStatus {
     Queued,
@@ -1186,27 +1334,21 @@ pub enum BuildStatus {
     Expired,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum RunnerPolicyBlockReason {
     InstancePaused,
     RepositoryUnavailable,
 }
 
-impl FromStr for RunnerPolicyBlockReason {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "instance_paused" => Ok(Self::InstancePaused),
-            "repository_unavailable" => Ok(Self::RepositoryUnavailable),
-            other => Err(format!("unknown runner policy block reason: {other}")),
-        }
-    }
-}
+impl_string_enum!(RunnerPolicyBlockReason, err = "runner policy block reason", {
+    InstancePaused => "instance_paused",
+    RepositoryUnavailable => "repository_unavailable",
+});
 
 impl BuildStatus {
-    /// Returns true if this status is a terminal state (no further transitions).
     pub fn is_terminal(self) -> bool {
         matches!(
             self,
@@ -1214,7 +1356,6 @@ impl BuildStatus {
         )
     }
 
-    /// Returns the set of valid statuses this status can transition to.
     pub fn valid_transitions(self) -> &'static [BuildStatus] {
         match self {
             Self::Queued => &[Self::Scheduled, Self::Canceled, Self::Expired],
@@ -1232,48 +1373,25 @@ impl BuildStatus {
         }
     }
 
-    /// Check if transitioning from this status to `target` is valid.
     pub fn can_transition_to(self, target: BuildStatus) -> bool {
         self.valid_transitions().contains(&target)
     }
 }
 
-impl fmt::Display for BuildStatus {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let s = match self {
-            Self::Queued => "queued",
-            Self::Scheduled => "scheduled",
-            Self::Assigned => "assigned",
-            Self::Running => "running",
-            Self::Succeeded => "succeeded",
-            Self::Failed => "failed",
-            Self::Canceled => "canceled",
-            Self::TimedOut => "timed_out",
-            Self::Expired => "expired",
-        };
-        f.write_str(s)
-    }
-}
+impl_string_enum!(BuildStatus, err = "build status", {
+    Queued => "queued",
+    Scheduled => "scheduled",
+    Assigned => "assigned",
+    Running => "running",
+    Succeeded => "succeeded",
+    Failed => "failed",
+    Canceled => "canceled",
+    TimedOut => "timed_out",
+    Expired => "expired",
+});
 
-impl FromStr for BuildStatus {
-    type Err = String;
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "queued" => Ok(Self::Queued),
-            "scheduled" => Ok(Self::Scheduled),
-            "assigned" => Ok(Self::Assigned),
-            "running" => Ok(Self::Running),
-            "succeeded" => Ok(Self::Succeeded),
-            "failed" => Ok(Self::Failed),
-            "canceled" => Ok(Self::Canceled),
-            "timed_out" => Ok(Self::TimedOut),
-            "expired" => Ok(Self::Expired),
-            other => Err(format!("unknown build status: {other}")),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum TriggerType {
     Manual,
@@ -1282,50 +1400,26 @@ pub enum TriggerType {
     Schedule,
 }
 
-impl fmt::Display for TriggerType {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Manual => f.write_str("manual"),
-            Self::Api => f.write_str("api"),
-            Self::Webhook => f.write_str("webhook"),
-            Self::Schedule => f.write_str("schedule"),
-        }
-    }
-}
-
-impl FromStr for TriggerType {
-    type Err = String;
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "manual" => Ok(Self::Manual),
-            "api" => Ok(Self::Api),
-            "webhook" => Ok(Self::Webhook),
-            "schedule" => Ok(Self::Schedule),
-            other => Err(format!("unknown trigger type: {other}")),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ConcurrencyPolicy {
     #[serde(default)]
-    #[schema(required = true)]
+    #[cfg_attr(feature = "openapi", schema(required = true))]
     pub cancel_previous: bool,
     #[serde(default)]
     pub max_concurrent: Option<u32>,
 }
 
-// ── Trigger config ──────────────────────────────────────────────
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct TriggerConfig {
     #[serde(default)]
-    #[schema(required = true)]
+    #[cfg_attr(feature = "openapi", schema(required = true))]
     pub events: Vec<String>,
     /// Branch globs for push and pull request events. When only `tags` is
     /// set, branch events do not trigger.
     #[serde(default)]
-    #[schema(required = true)]
+    #[cfg_attr(feature = "openapi", schema(required = true))]
     pub branches: Vec<String>,
     /// Tag globs for tag push events. When only `branches` is set, tag
     /// events do not trigger.
@@ -1345,7 +1439,8 @@ pub struct TriggerConfig {
 }
 
 /// A cron schedule that starts a build on a branch.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ScheduleTrigger {
     /// Five-field cron expression (`minute hour day month weekday`) in UTC,
@@ -1358,11 +1453,12 @@ pub struct ScheduleTrigger {
 
 /// Which builds of a pipeline wait for a maintainer before a runner may
 /// claim them.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ApprovalPolicy {
     #[serde(default)]
-    #[schema(required = true)]
+    #[cfg_attr(feature = "openapi", schema(required = true))]
     pub required: bool,
     /// Trigger events that need approval: `push`, `pull_request`,
     /// `tag_push`, `manual` or `schedule`. Empty means every build.
@@ -1389,7 +1485,8 @@ impl ApprovalPolicy {
 
 /// What a pipeline's commit check does when an artifact is over its size
 /// budget. The build itself never fails.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum SizeBudgetMode {
     /// The check keeps its conclusion and shows a warning.
@@ -1400,7 +1497,8 @@ pub enum SizeBudgetMode {
 }
 
 /// Size limits for one kind of artifact. A rule needs at least one limit.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct SizeBudgetRule {
     /// The artifact kind: its lowercase file extension, such as `aab`,
@@ -1428,14 +1526,15 @@ impl SizeBudgetRule {
 /// Artifact size limits a pipeline's commit checks enforce. Increase limits
 /// compare with the same baseline as the build's size report; without a
 /// baseline only `max_bytes` applies. Empty `rules` turns the budget off.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct SizeBudget {
     #[serde(default)]
-    #[schema(required = true)]
+    #[cfg_attr(feature = "openapi", schema(required = true))]
     pub mode: SizeBudgetMode,
     #[serde(default)]
-    #[schema(required = true)]
+    #[cfg_attr(feature = "openapi", schema(required = true))]
     pub rules: Vec<SizeBudgetRule>,
 }
 
@@ -1501,7 +1600,8 @@ impl SizeBudget {
 /// A size budget a repository's `.oore.yaml` version 2 file sets on one
 /// target, after workflow overrides. That platform's commit check enforces it
 /// on top of the pipeline's `size_budget`, which stays a floor.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct TargetSizeBudget {
     pub platform: BuildPlatform,
     /// Where the budget came from, such as `targets.android.budgets`.
@@ -1510,7 +1610,9 @@ pub struct TargetSizeBudget {
 }
 
 /// Build approval state. Pending builds stay `queued` but no runner claims them.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum BuildApprovalState {
     Pending,
@@ -1518,29 +1620,15 @@ pub enum BuildApprovalState {
     Rejected,
 }
 
-impl fmt::Display for BuildApprovalState {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Pending => "pending",
-            Self::Approved => "approved",
-            Self::Rejected => "rejected",
-        })
-    }
-}
+impl_string_enum!(BuildApprovalState, err = "build approval state", {
+    Pending => "pending",
+    Approved => "approved",
+    Rejected => "rejected",
+});
 
-impl FromStr for BuildApprovalState {
-    type Err = String;
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "pending" => Ok(Self::Pending),
-            "approved" => Ok(Self::Approved),
-            "rejected" => Ok(Self::Rejected),
-            other => Err(format!("unknown build approval state: {other}")),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct BuildApproval {
     pub state: BuildApprovalState,
     pub requested_at: i64,
@@ -1550,9 +1638,15 @@ pub struct BuildApproval {
     pub decided_at: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// For a pending approval on a single build: whether the caller may
+    /// approve or reject it. A build that publishes to a track with an
+    /// approval rule is decided by that track's approvers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub can_decide: Option<bool>,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct BuildApprovalRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -1573,35 +1667,7 @@ impl TriggerConfig {
 
     /// Simple glob match supporting `*` (any chars) and `?` (single char).
     pub fn glob_match(pattern: &str, value: &str) -> bool {
-        Self::glob_match_inner(pattern.as_bytes(), value.as_bytes())
-    }
-
-    fn glob_match_inner(pattern: &[u8], value: &[u8]) -> bool {
-        let (mut pi, mut vi) = (0, 0);
-        let (mut star_pi, mut star_vi) = (usize::MAX, 0);
-
-        while vi < value.len() {
-            if pi < pattern.len() && (pattern[pi] == b'?' || pattern[pi] == value[vi]) {
-                pi += 1;
-                vi += 1;
-            } else if pi < pattern.len() && pattern[pi] == b'*' {
-                star_pi = pi;
-                star_vi = vi;
-                pi += 1;
-            } else if star_pi != usize::MAX {
-                pi = star_pi + 1;
-                star_vi += 1;
-                vi = star_vi;
-            } else {
-                return false;
-            }
-        }
-
-        while pi < pattern.len() && pattern[pi] == b'*' {
-            pi += 1;
-        }
-
-        pi == pattern.len()
+        segment_matches(pattern.as_bytes(), value.as_bytes())
     }
 
     /// Determine whether a webhook event should trigger this pipeline.
@@ -1616,7 +1682,6 @@ impl TriggerConfig {
         branch: Option<&str>,
         tag: Option<&str>,
     ) -> bool {
-        // Check event filter
         if !self.events.is_empty() {
             let canonical = Self::normalize_event(event_type);
             if !self
@@ -1683,20 +1748,27 @@ pub fn changed_path_matches(pattern: &str, path: &str) -> bool {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct Build {
     pub id: String,
     pub project_id: String,
     pub pipeline_id: String,
     pub build_number: i64,
-    #[schema(value_type = BuildStatus)]
+    #[cfg_attr(feature = "openapi", schema(value_type = BuildStatus))]
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub runner_policy_block_reason: Option<RunnerPolicyBlockReason>,
-    #[schema(value_type = TriggerType)]
+    #[cfg_attr(feature = "openapi", schema(value_type = TriggerType))]
     pub trigger_type: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trigger_actor: Option<String>,
+    /// The API token that started the build, when one did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_token_id: Option<String>,
+    /// That token's name, shown as "via token <name>".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_token_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trigger_event: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1742,7 +1814,7 @@ pub struct Build {
     /// files without workflows and for pipelines configured in the UI.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow: Option<String>,
-    #[schema(value_type = Object)]
+    #[cfg_attr(feature = "openapi", schema(value_type = Object))]
     pub config_snapshot: serde_json::Value,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub runner_id: Option<String>,
@@ -1772,7 +1844,9 @@ pub struct Build {
 
 /// The furthest-behind store release of a build, in words a build list can
 /// show beside the build status.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum BuildReleaseOutcome {
     /// Uploaded; the store is still processing it.
@@ -1857,14 +1931,17 @@ impl BuildReleaseOutcome {
 }
 
 /// Another build, by id and number.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct BuildReference {
     pub id: String,
     pub build_number: i64,
 }
 
 /// What a runner found out about a build after checkout.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ReportBuildIdentityRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit_title: Option<String>,
@@ -1881,7 +1958,8 @@ pub struct ReportBuildIdentityRequest {
 }
 
 /// Release notes a runner read from the repository.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct RepositoryReleaseNotes {
     /// The changelog file or directory, relative to the repository root.
     pub path: String,
@@ -1894,7 +1972,9 @@ pub struct RepositoryReleaseNotes {
 }
 
 /// Release notes in one language.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ReleaseNotesLocale {
     /// Such as `de-DE`.
     pub locale: String,
@@ -1902,7 +1982,9 @@ pub struct ReleaseNotesLocale {
 }
 
 /// Where an app version's release notes came from.
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ReleaseNotesSource {
     /// Drafted from commit titles since the last released version.
@@ -1917,7 +1999,9 @@ pub enum ReleaseNotesSource {
 /// The release notes of one app version (such as 2.5.1). Every build of the
 /// version shows them, and every store upload and promotion of it sends
 /// them: TestFlight "What to Test", App Store "What's New" and Google Play.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct VersionReleaseNotes {
     pub project_id: String,
     pub version_name: String,
@@ -1925,7 +2009,7 @@ pub struct VersionReleaseNotes {
     pub text: String,
     /// Other languages. Google Play and the App Store get each one.
     #[serde(default)]
-    #[schema(required = true)]
+    #[cfg_attr(feature = "openapi", schema(required = true))]
     pub locales: Vec<ReleaseNotesLocale>,
     pub source: ReleaseNotesSource,
     /// The repository file or directory, for `repository` notes.
@@ -1941,7 +2025,8 @@ pub struct VersionReleaseNotes {
 }
 
 /// `PUT /v1/projects/{project_id}/release-notes/{version_name}`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct UpdateVersionReleaseNotesRequest {
     /// The default-language text, at most 4,000 characters.
     pub text: String,
@@ -1952,7 +2037,8 @@ pub struct UpdateVersionReleaseNotesRequest {
 
 /// Release notes for a version that has none yet: commit titles since the
 /// last released version.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ReleaseNotesDraftResponse {
     pub text: String,
     /// The released version the draft starts after.
@@ -1960,7 +2046,8 @@ pub struct ReleaseNotesDraftResponse {
     pub since_version: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct BuildContext {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project_name: Option<String>,
@@ -1971,7 +2058,7 @@ pub struct BuildContext {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repository_full_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[schema(value_type = Option<ScmProvider>)]
+    #[cfg_attr(feature = "openapi", schema(value_type = Option<ScmProvider>))]
     pub repository_provider: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repository_host_url: Option<String>,
@@ -1981,7 +2068,8 @@ pub struct BuildContext {
     pub runner_name: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct BuildEvent {
     pub id: String,
     pub build_id: String,
@@ -1995,9 +2083,8 @@ pub struct BuildEvent {
     pub created_at: i64,
 }
 
-// ── Build API types ────────────────────────────────────────────
-
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct CreateBuildRequest {
     pub pipeline_id: String,
     /// Optional one-run platform selection. Omitted builds every platform configured by the pipeline.
@@ -2029,20 +2116,27 @@ pub struct CreateBuildRequest {
     pub rehearsal: Option<bool>,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct CreateBuildResponse {
     pub build: Build,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct BuildChangelogPreviewResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_commit: Option<String>,
     pub target_commit: String,
+    /// Subject line of `target_commit` when it was resolved from the branch
+    /// head. Absent when the request named a commit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_commit_title: Option<String>,
     pub markdown: String,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct BuildDetailResponse {
     pub build: Build,
     pub events: Vec<BuildEvent>,
@@ -2050,6 +2144,10 @@ pub struct BuildDetailResponse {
     /// can run again without rebuilding.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub retryable_steps: Vec<String>,
+    /// The stores this finished build's files belong in, and what stands in
+    /// the way. `POST /v1/builds/{build_id}/send` sends it to one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub destinations: Vec<BuildDestination>,
     /// Where a queued build stands: builds ahead of it and a rough wait.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue: Option<BuildQueueEstimate>,
@@ -2059,10 +2157,27 @@ pub struct BuildDetailResponse {
     /// The release notes of the build's app version.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release_notes: Option<VersionReleaseNotes>,
+    /// Step retries of this build, newest first. For a release rehearsal,
+    /// these are the builds that released its files.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retries: Vec<BuildRetryRef>,
+}
+
+/// A later build that ran some of a build's store uploads again from its
+/// stored files.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct BuildRetryRef {
+    pub id: String,
+    pub build_number: i64,
+    pub status: String,
+    /// The uploads it runs, such as `publish-play`.
+    pub retry_steps: Vec<String>,
 }
 
 /// Why retention keeps a finished build, and until when.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct BuildRetention {
     /// Someone chose to keep this build; retention never removes it.
     pub kept: bool,
@@ -2080,7 +2195,9 @@ pub struct BuildRetention {
 
 /// A queued build's place in line, from the builds queued before it and
 /// each pipeline's median build time.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct BuildQueueEstimate {
     /// Queued builds that a runner takes first.
     pub ahead: i64,
@@ -2091,7 +2208,8 @@ pub struct BuildQueueEstimate {
     pub estimated_wait_seconds: Option<i64>,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ListBuildsResponse {
     pub builds: Vec<Build>,
     pub total: i64,
@@ -2099,13 +2217,15 @@ pub struct ListBuildsResponse {
 
 /// Distinct `trigger_actor` values on builds the caller can see, most
 /// recently active first.
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ListBuildActorsResponse {
     pub actors: Vec<String>,
 }
 
 /// Outcome counts for builds that finished in a window.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, ToSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct BuildOutcomeTotals {
     pub finished: i64,
     pub succeeded: i64,
@@ -2121,7 +2241,8 @@ pub struct BuildOutcomeTotals {
 }
 
 /// Median and 90th percentile of a duration, in seconds.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, ToSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct DurationPercentiles {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub p50_seconds: Option<i64>,
@@ -2132,7 +2253,8 @@ pub struct DurationPercentiles {
 }
 
 /// One day of finished builds, in the caller's UTC offset.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct BuildInsightsDay {
     /// Unix seconds at the start of the day.
     pub day_start: i64,
@@ -2147,7 +2269,8 @@ pub struct BuildInsightsDay {
 }
 
 /// Builds waiting or running right now.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, ToSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct BuildQueueSnapshot {
     /// Queued and scheduled builds that a runner can pick up.
     pub waiting: i64,
@@ -2160,20 +2283,22 @@ pub struct BuildQueueSnapshot {
     pub oldest_waiting_since: Option<i64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ProjectBuildInsights {
     pub project_id: String,
     pub project_name: String,
     pub totals: BuildOutcomeTotals,
     pub duration: DurationPercentiles,
     /// Status of the project's newest finished build in the window.
-    #[schema(value_type = BuildStatus)]
+    #[cfg_attr(feature = "openapi", schema(value_type = BuildStatus))]
     pub last_status: String,
     pub last_finished_at: i64,
 }
 
 /// A pipeline with failed or timed-out builds in the window.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct FailingPipelineInsights {
     pub pipeline_id: String,
     pub pipeline_name: String,
@@ -2188,7 +2313,8 @@ pub struct FailingPipelineInsights {
     pub last_failed_at: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct BuildInsightsResponse {
     pub window_days: i64,
     /// Start of the window, in unix seconds.
@@ -2208,13 +2334,15 @@ pub struct BuildInsightsResponse {
     pub queue: BuildQueueSnapshot,
     /// Projects with finished builds in the window, most builds first.
     pub projects: Vec<ProjectBuildInsights>,
-    /// Up to five pipelines with the most failures in the window.
+    /// Pipelines with failures in the window, longest current streak first.
+    /// Up to `failing_limit`, five unless asked for more.
     pub failing_pipelines: Vec<FailingPipelineInsights>,
 }
 
 /// A test that failed and then passed on the same commit, so the failure
 /// was not the code's.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct FlakyTest {
     pub project_id: String,
     pub project_name: String,
@@ -2232,7 +2360,8 @@ pub struct FlakyTest {
 }
 
 /// A build step whose run time grew over the window.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct SlowerStep {
     pub project_id: String,
     pub project_name: String,
@@ -2247,7 +2376,8 @@ pub struct SlowerStep {
     pub builds: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct BuildTrendsResponse {
     pub window_days: i64,
     /// Most occurrences first, at most 20.
@@ -2256,9 +2386,37 @@ pub struct BuildTrendsResponse {
     pub slower_steps: Vec<SlowerStep>,
 }
 
+/// The subject a local account signs in as.
+pub fn local_subject_for_email(email: &str) -> String {
+    format!("local::{}", email.trim().to_lowercase())
+}
+
+/// The subject an account behind a trusted proxy signs in as.
+pub fn trusted_proxy_subject_for_email(email: &str) -> String {
+    format!("trusted-proxy::{}", email.trim().to_lowercase())
+}
+
+pub fn normalize_email(raw: &str) -> Option<String> {
+    let email = raw.trim().to_lowercase();
+    (!email.is_empty() && email.len() <= 256 && email.contains('@')).then_some(email)
+}
+
+/// The HTTP header `raw` names, in lower case, or `None` when no header can
+/// have that name.
+pub fn normalize_header_name(raw: &str) -> Option<String> {
+    let header = raw.trim().to_ascii_lowercase();
+    let valid = !header.is_empty()
+        && header
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(ch));
+    valid.then_some(header)
+}
+
 /// The first line of a failed build's log that explains the failure, with
 /// the likely cause.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct BuildFailureHint {
     /// The step whose log the line is in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2277,7 +2435,264 @@ pub struct BuildFailureHint {
     pub fix: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, ToSchema)]
+/// The step a failed build stopped at.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct BuildDiagnosisStep {
+    /// The step's name in the build, as in `step_results` and log markers.
+    pub name: String,
+    /// The name people see, such as `Check out code` for `checkout`.
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+}
+
+/// One failed test, kept short.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct BuildDiagnosisTest {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+/// `GET /v1/builds/{build_id}/diagnosis`: why a build failed, in one call.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct BuildDiagnosis {
+    pub build_id: String,
+    pub build_number: i64,
+    #[cfg_attr(feature = "openapi", schema(value_type = BuildStatus))]
+    pub status: String,
+    /// Absent when no step failed, as for a build that is still running,
+    /// passed, or was cancelled before a step ran.
+    #[cfg_attr(
+        feature = "schema",
+        schemars(description = "Absent when no step failed.")
+    )]
+    pub failed_step: Option<BuildDiagnosisStep>,
+    /// The log line that explains the failure, with its likely cause and fix.
+    pub hint: Option<BuildFailureHint>,
+    /// The last lines of the failed step's log, or of the whole log when no
+    /// step failed.
+    #[cfg_attr(
+        feature = "schema",
+        schemars(description = "Of the failed step, or of the whole log.")
+    )]
+    pub log_tail: Vec<String>,
+    /// More lines came before `log_tail`.
+    pub log_tail_truncated: bool,
+    /// Failed tests, at most 20.
+    pub failed_tests: Vec<BuildDiagnosisTest>,
+    pub failed_tests_total: i64,
+    /// The build's page in the web app, when the instance knows its address.
+    #[cfg_attr(feature = "schema", schemars(description = "In the web app."))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+/// Who explains failed builds. `anthropic` calls the Claude API;
+/// `openai_compatible` calls any `/chat/completions` endpoint, such as
+/// OpenAI, OpenRouter or a local Ollama. New values may be added.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum AiProvider {
+    #[default]
+    Anthropic,
+    OpenaiCompatible,
+    /// An organization's ChatGPT Business or Enterprise plan, through the
+    /// Codex CLI on the computer that runs Oore. `api_key` is an access token
+    /// of the workspace.
+    Chatgpt,
+}
+
+impl_string_enum!(AiProvider, err = "AI provider", {
+    Anthropic => "anthropic",
+    OpenaiCompatible => "openai_compatible",
+    Chatgpt => "chatgpt",
+});
+
+/// `GET /v1/settings/ai`: whether failed builds can be explained by a
+/// language model, and with which one. The API key itself is never returned.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct AiSettings {
+    /// Off until the owner turns it on. While off, nothing is sent anywhere.
+    pub enabled: bool,
+    /// Explain each failed build as soon as it fails, instead of when
+    /// someone asks. Capped per hour.
+    pub auto_explain: bool,
+    /// Let people have crashes from Firebase explained too. Off until the
+    /// owner turns it on. A crash is sent only when someone asks.
+    #[serde(default)]
+    pub explain_crashes: bool,
+    pub provider: AiProvider,
+    /// Model ID, such as `claude-opus-5-5`.
+    pub model: String,
+    /// The provider's API address. For `openai_compatible` it is required and
+    /// includes the version path, such as `https://api.openai.com/v1` or
+    /// `http://localhost:11434/v1`. For `anthropic` it is absent, meaning
+    /// `https://api.anthropic.com`, or a gateway's address without `/v1`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    pub has_api_key: bool,
+    /// The last four characters of the key, to tell keys apart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_last4: Option<String>,
+    /// Model calls in the last 24 hours, against `daily_limit`.
+    pub calls_today: i64,
+    /// Most model calls the instance makes in 24 hours.
+    pub daily_limit: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<i64>,
+}
+
+/// `PUT /v1/settings/ai`. Absent fields keep their value; an empty string
+/// clears `base_url` or `api_key`. Changing `provider` or `base_url` removes
+/// the stored key unless `api_key` is sent too, so a key never goes to an
+/// address it was not entered for.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct UpdateAiSettingsRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_explain: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explain_crashes: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<AiProvider>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+}
+
+/// `POST /v1/settings/ai/test`: one short call to the configured provider.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct AiSettingsTestResponse {
+    pub ok: bool,
+    /// The model that answered, as the provider named it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Why the call failed: `ai_auth_failed`, `ai_rate_limited`,
+    /// `ai_timeout`, `ai_refused`, `ai_codex_missing` or `ai_provider_error`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    /// The provider's own words, when it gave some.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+/// `POST /v1/builds/{build_id}/explanation`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct ExplainBuildRequest {
+    /// Write a new explanation even when one exists. Ignored for one written
+    /// in the last 5 minutes.
+    #[serde(default)]
+    pub refresh: bool,
+}
+
+/// Where an explanation is. New values may be added.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ExplanationStatus {
+    /// The model is being asked; poll `GET` until it changes.
+    Pending,
+    Ready,
+    Failed,
+}
+
+/// How sure the model is of its explanation. New values may be added.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ExplanationConfidence {
+    High,
+    Medium,
+    Low,
+}
+
+/// What kind of failure it is. New values may be added.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum FailureCategory {
+    /// The app's code or tests.
+    Code,
+    /// Packages, plugins, pods or Gradle dependencies.
+    Dependencies,
+    /// Project, pipeline or build settings.
+    Config,
+    /// Certificates, profiles, keystores or store credentials.
+    Signing,
+    /// The runner, VM, network or disk; often fixed by running it again.
+    Infrastructure,
+    /// A flaky test or step; running it again may pass.
+    Flaky,
+    Unknown,
+}
+
+/// Why writing an explanation failed.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct ExplanationError {
+    /// `ai_auth_failed`, `ai_rate_limited`, `ai_timeout`, `ai_refused`,
+    /// `ai_provider_error` or `ai_limit_reached`.
+    pub code: String,
+    pub message: String,
+}
+
+/// A language model's explanation of why a build failed and how to fix it,
+/// written from the build's diagnosis (failed step, its log, failed tests).
+/// The text is model-written: check it before acting on it. `cause` and
+/// `fix_steps` may hold `backticks` around commands and paths.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct BuildExplanation {
+    pub build_id: String,
+    pub status: ExplanationStatus,
+    /// One sentence: what broke. Set when `ready`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    /// Why it broke, in a few sentences. Set when `ready`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<String>,
+    /// What to do about it, in order. May be empty.
+    #[serde(default)]
+    pub fix_steps: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<FailureCategory>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<ExplanationConfidence>,
+    /// Log lines the explanation rests on, exactly as in the log. May be
+    /// empty.
+    #[serde(default)]
+    pub relevant_lines: Vec<String>,
+    pub provider: AiProvider,
+    pub model: String,
+    /// User ID of who asked; absent when it was written automatically.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_by: Option<String>,
+    pub requested_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<i64>,
+    /// Set when `failed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ExplanationError>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct BuildFailureHintResponse {
     /// Absent when the build did not fail or no line stood out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2286,7 +2701,8 @@ pub struct BuildFailureHintResponse {
 
 /// Store submissions and promotions are held, for one app or the whole
 /// instance.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ReleaseFreeze {
     pub id: String,
     /// Absent for a freeze of the whole instance.
@@ -2300,7 +2716,8 @@ pub struct ReleaseFreeze {
     pub created_at: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct SetReleaseFreezeRequest {
     /// The app to freeze; absent freezes the whole instance.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2308,22 +2725,26 @@ pub struct SetReleaseFreezeRequest {
     pub reason: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ListReleaseFreezesResponse {
     pub freezes: Vec<ReleaseFreeze>,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct CancelBuildResponse {
     pub build: Build,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct BuildApprovalResponse {
     pub build: Build,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct RerunBuildResponse {
     pub build: Build,
 }
@@ -2341,15 +2762,69 @@ pub const RETRYABLE_BUILD_STEPS: [&str; 2] = [PUBLISH_PLAY_STEP, PUBLISH_APP_STO
 /// reads the file at the build's commit again.
 pub const RETRY_PUBLISH_FROM_FILE: &str = "retry_publish_from_file";
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct RetryBuildStepRequest {
     /// One of the build's `retryable_steps`, such as `publish-play`.
     pub step: String,
 }
 
-// ── Runner domain types ─────────────────────────────────────────
+/// How a finished build stands with one store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum BuildDestinationState {
+    /// Its file can be sent now.
+    Ready,
+    /// Its file fits, but the app has no key for the store yet.
+    NotConnected,
+    /// It was built for this store's platform, but made no file the store
+    /// takes: Google Play takes an App Bundle, the App Store an IPA signed
+    /// for the App Store.
+    NoFile,
+    /// An upload is queued or running.
+    Sending,
+    /// The store has it.
+    Sent,
+}
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+/// A store a finished build can go to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct BuildDestination {
+    pub store: ReleaseStore,
+    pub state: BuildDestinationState,
+    /// The build that uploads, or uploaded, the file when it is a later one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_id: Option<String>,
+    /// The package name or bundle ID the file has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct SendBuildRequest {
+    pub store: ReleaseStore,
+    /// Google Play: `internal`, `closed`, `open`, `production` or a custom
+    /// track. App Store: `testflight` or `app_store`.
+    pub track: String,
+    /// TestFlight groups that get the build. Without any, it waits in
+    /// TestFlight until someone adds a group.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub testflight_groups: Vec<String>,
+    /// Google Play: leave the release as a draft. Play asks for this until an
+    /// app has had its first release.
+    #[serde(default)]
+    pub draft: bool,
+    /// Google Play production and open testing: the share of users, in
+    /// percent, that gets it first. Omitted means everyone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollout_percent: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum RunnerStatus {
     Online,
@@ -2358,38 +2833,21 @@ pub enum RunnerStatus {
     Draining,
 }
 
-impl fmt::Display for RunnerStatus {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let s = match self {
-            Self::Online => "online",
-            Self::Offline => "offline",
-            Self::Busy => "busy",
-            Self::Draining => "draining",
-        };
-        f.write_str(s)
-    }
-}
+impl_string_enum!(RunnerStatus, err = "runner status", {
+    Online => "online",
+    Offline => "offline",
+    Busy => "busy",
+    Draining => "draining",
+});
 
-impl FromStr for RunnerStatus {
-    type Err = String;
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "online" => Ok(Self::Online),
-            "offline" => Ok(Self::Offline),
-            "busy" => Ok(Self::Busy),
-            "draining" => Ok(Self::Draining),
-            other => Err(format!("unknown runner status: {other}")),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct Runner {
     pub id: String,
     pub name: String,
-    #[schema(value_type = RunnerStatus)]
+    #[cfg_attr(feature = "openapi", schema(value_type = RunnerStatus))]
     pub status: String,
-    #[schema(value_type = Object)]
+    #[cfg_attr(feature = "openapi", schema(value_type = Object))]
     pub capabilities: serde_json::Value,
     /// Every label the scheduler matches `runs_on` against: the labels detected
     /// from capabilities plus `custom_labels`.
@@ -2422,7 +2880,8 @@ pub struct Runner {
 }
 
 /// The outcome of one build tool check on a runner.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum RunnerToolchainStatus {
     Ok,
@@ -2433,7 +2892,8 @@ pub enum RunnerToolchainStatus {
 }
 
 /// One build tool a runner checked, such as Xcode or the Android SDK.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct RunnerToolchainCheck {
     /// Stable id, such as `xcode` or `android_sdk`.
     pub id: String,
@@ -2459,7 +2919,8 @@ fn default_runner_max_concurrent_builds() -> u32 {
 }
 
 /// Host utilisation a runner reports with each heartbeat.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct RunnerMetrics {
     /// One-minute load average as a share of logical CPUs, capped at 100.
     pub cpu_percent: f64,
@@ -2476,7 +2937,8 @@ pub struct RunnerMetrics {
     pub collected_at: Option<i64>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum RunnerDiskPressure {
     Warning,
@@ -2556,7 +3018,16 @@ pub fn detected_runner_labels(capabilities: &serde_json::Value) -> Vec<String> {
     };
     let mut labels = Vec::new();
     if let Some(os) = text("os").and_then(|os| normalize_runner_label(os).ok()) {
-        if let Some(version) = text("os_version").and_then(major) {
+        // A Linux version number means little without the distribution, so
+        // Linux runners get `ubuntu` and `ubuntu-24` instead of `linux-24`.
+        if os == "linux" {
+            if let Some(distro) = text("distro").and_then(|id| normalize_runner_label(id).ok()) {
+                if let Some(version) = text("os_version").and_then(major) {
+                    labels.push(format!("{distro}-{version}"));
+                }
+                labels.push(distro);
+            }
+        } else if let Some(version) = text("os_version").and_then(major) {
             labels.push(format!("{os}-{version}"));
         }
         labels.push(os);
@@ -2598,6 +3069,62 @@ pub fn scheduling_labels(runs_on: &[String]) -> Vec<String> {
     }
 }
 
+/// The labels a build of `config` waits for: the pipeline's labels, plus
+/// `macos` when the build can only run on a Mac (iOS and macOS targets, and
+/// VM isolation, which runs Tart). So a build with `runs_on: [release]` and an
+/// iOS target never lands on a Linux runner labelled `release`.
+pub fn build_scheduling_labels(config: &PipelineExecutionConfig) -> Vec<String> {
+    let mut labels = scheduling_labels(&config.runs_on);
+    if needs_macos_host(&config.platforms, config.isolation) && !labels.iter().any(|l| l == "macos")
+    {
+        labels.push("macos".to_string());
+        labels.sort();
+    }
+    labels
+}
+
+/// Whether a build of these platforms with this isolation needs a Mac.
+pub fn needs_macos_host(platforms: &[BuildPlatform], isolation: BuildIsolation) -> bool {
+    isolation == BuildIsolation::Vm
+        || platforms
+            .iter()
+            .any(|platform| matches!(platform, BuildPlatform::Ios | BuildPlatform::Macos))
+}
+
+/// Operating system labels a runner other than a Mac reports.
+const NON_MACOS_RUNNER_LABELS: &[&str] = &["linux"];
+
+/// Why `runs_on` can never be met for this build, when it asks for a Linux
+/// runner but the build needs a Mac.
+pub fn runs_on_host_conflict(
+    runs_on: &[String],
+    platforms: &[BuildPlatform],
+    isolation: BuildIsolation,
+) -> Option<String> {
+    let os = runs_on.iter().find(|label| {
+        NON_MACOS_RUNNER_LABELS.contains(&label.trim().to_ascii_lowercase().as_str())
+    })?;
+    if isolation == BuildIsolation::Vm {
+        return Some(format!(
+            "asks for a {os} runner, but isolation: vm runs Tart VMs on a Mac. Use isolation: host on {os} runners"
+        ));
+    }
+    let apple = platforms
+        .iter()
+        .filter_map(|platform| match platform {
+            BuildPlatform::Ios => Some("iOS"),
+            BuildPlatform::Macos => Some("macOS"),
+            BuildPlatform::Android => None,
+        })
+        .collect::<Vec<_>>();
+    (!apple.is_empty()).then(|| {
+        format!(
+            "asks for a {os} runner, but {} builds need a Mac. Build only Android on {os} runners",
+            apple.join(" and ")
+        )
+    })
+}
+
 /// Labels in `required` that `available` lacks.
 pub fn missing_runner_labels(required: &[String], available: &[String]) -> Vec<String> {
     required
@@ -2607,48 +3134,50 @@ pub fn missing_runner_labels(required: &[String], available: &[String]) -> Vec<S
         .collect()
 }
 
-/// Accept `runs_on: linux` as well as `runs_on: [macos, xcode-16]`.
-fn deserialize_runs_on<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum OneOrMany {
-        One(String),
-        Many(Vec<String>),
-    }
-    Ok(match Option::<OneOrMany>::deserialize(deserializer)? {
-        None => Vec::new(),
-        Some(OneOrMany::One(label)) => vec![label],
-        Some(OneOrMany::Many(labels)) => labels,
-    })
-}
-
-// ── Runner API types ────────────────────────────────────────────
-
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct RegisterRunnerRequest {
     pub name: String,
     #[serde(default)]
-    #[schema(value_type = Object)]
+    #[cfg_attr(feature = "openapi", schema(value_type = Object))]
     pub capabilities: serde_json::Value,
     /// Operator labels for the new runner, added to the detected labels.
     #[serde(default)]
     pub labels: Vec<String>,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+/// Every runner join code starts with this, which tells it from an API token.
+pub const RUNNER_JOIN_CODE_PREFIX: &str = "oore_join_";
+
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct CreateRunnerInviteResponse {
+    /// Registers one runner, once. It gives no other access.
+    pub code: String,
+    pub expires_at: i64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct JoinRunnerRequest {
+    pub code: String,
+    #[serde(flatten)]
+    pub runner: RegisterRunnerRequest,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct RegisterRunnerResponse {
     pub runner: Runner,
     pub token: String,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct RunnerHeartbeatRequest {
     pub status: String,
     #[serde(default)]
-    #[schema(value_type = Object)]
+    #[cfg_attr(feature = "openapi", schema(value_type = Object))]
     pub capabilities: serde_json::Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metrics: Option<RunnerMetrics>,
@@ -2657,7 +3186,8 @@ pub struct RunnerHeartbeatRequest {
 /// Heartbeat answer. Runners purge their dependency caches when
 /// `cache_purge_requested_at` is newer than their last purge, then report
 /// `capabilities.caches.purged_at` to clear the request.
-#[derive(Debug, Default, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct RunnerHeartbeatResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_purge_requested_at: Option<i64>,
@@ -2669,7 +3199,8 @@ pub struct RunnerHeartbeatResponse {
 
 pub const RUNNER_PROTOCOL_VERSION: u32 = 6;
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ClaimJobRequest {
     pub protocol_version: u32,
     /// The builds the runner is still running. The backend releases any
@@ -2678,7 +3209,8 @@ pub struct ClaimJobRequest {
     pub active_build_ids: Vec<String>,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct UpdateRunnerRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -2690,24 +3222,27 @@ pub struct UpdateRunnerRequest {
     pub max_concurrent_builds: Option<u32>,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct UpdateRunnerResponse {
     pub runner: Runner,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ClaimJobResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub job: Option<ClaimedJob>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ClaimedJob {
     pub build_id: String,
     pub project_id: String,
     pub pipeline_id: String,
     pub build_number: i64,
-    #[schema(value_type = Object)]
+    #[cfg_attr(feature = "openapi", schema(value_type = Object))]
     pub config_snapshot: serde_json::Value,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub commit_sha: Option<String>,
@@ -2723,7 +3258,8 @@ pub struct ClaimedJob {
     pub retry_steps: Option<Vec<String>>,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct UpdateJobStatusRequest {
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2739,7 +3275,8 @@ pub struct UpdateJobStatusRequest {
     pub size_budgets: Option<Vec<TargetSizeBudget>>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct StepResult {
     pub name: String,
     pub status: String,
@@ -2755,12 +3292,9 @@ pub struct StepResult {
     pub publish_from_file: bool,
 }
 
-// ── Analyzer ────────────────────────────────────────────────────
-
 /// Severity of a `dart analyze` diagnostic.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, ToSchema,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum AnalyzerSeverity {
     Error,
@@ -2769,7 +3303,8 @@ pub enum AnalyzerSeverity {
 }
 
 /// One `dart analyze` diagnostic.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct AnalyzerDiagnostic {
     pub severity: AnalyzerSeverity,
     /// The diagnostic code, such as `unused_import`.
@@ -2782,7 +3317,8 @@ pub struct AnalyzerDiagnostic {
 }
 
 /// Diagnostics counted by severity.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct AnalyzerCounts {
     pub errors: i64,
     pub warnings: i64,
@@ -2791,7 +3327,8 @@ pub struct AnalyzerCounts {
 
 /// The summary of `dart analyze --format=json` a runner reports after the
 /// build's steps.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct RunnerAnalyzerReport {
     pub counts: AnalyzerCounts,
     /// The most severe diagnostics, errors first. The daemon keeps at most
@@ -2800,7 +3337,8 @@ pub struct RunnerAnalyzerReport {
 }
 
 /// A build's analyzer summary.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct BuildAnalysis {
     pub counts: AnalyzerCounts,
     /// The most severe diagnostics, errors first, at most 50.
@@ -2810,7 +3348,8 @@ pub struct BuildAnalysis {
 
 /// The earlier build an analysis compares with: the latest successful build
 /// of the same pipeline on the base branch that reported one, as for sizes.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct BuildAnalysisBaseline {
     pub build_id: String,
     pub build_number: i64,
@@ -2818,7 +3357,8 @@ pub struct BuildAnalysisBaseline {
     pub counts: AnalyzerCounts,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct BuildAnalysisResponse {
     /// `null` when the build reported no analysis.
     pub analysis: Option<BuildAnalysis>,
@@ -2828,10 +3368,9 @@ pub struct BuildAnalysisResponse {
     pub baseline: Option<BuildAnalysisBaseline>,
 }
 
-// ── Test results ────────────────────────────────────────────────
-
 /// Test results parsed by the runner from one build step.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, ToSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct RunnerTestReport {
     /// Step that produced the report, such as `build-2`.
     pub step: String,
@@ -2842,9 +3381,13 @@ pub struct RunnerTestReport {
     pub duration_ms: i64,
     /// Failed tests. The daemon keeps at most 500 per build.
     pub failures: Vec<RunnerTestFailure>,
+    /// Simulator or emulator the step ran on, such as `iPhone 16 (iOS 18.2)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, ToSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct RunnerTestFailure {
     /// Test file or suite, such as `test/login_test.dart`.
     pub suite: String,
@@ -2859,7 +3402,8 @@ pub struct RunnerTestFailure {
 }
 
 /// Totals across every test report of a build.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct BuildTestSummary {
     pub total: i64,
     pub passed: i64,
@@ -2868,8 +3412,24 @@ pub struct BuildTestSummary {
     pub duration_ms: i64,
 }
 
+/// Test totals of one build step.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct BuildTestStepResult {
+    pub step: String,
+    /// Simulator or emulator the step ran on, such as `iPhone 16 (iOS 18.2)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
+    pub total: i64,
+    pub passed: i64,
+    pub failed: i64,
+    pub skipped: i64,
+    pub duration_ms: i64,
+}
+
 /// One earlier run of a test in the same pipeline.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct TestRunOutcome {
     pub build_id: String,
     pub build_number: i64,
@@ -2877,7 +3437,8 @@ pub struct TestRunOutcome {
     pub status: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct BuildTestFailure {
     pub suite: String,
     pub name: String,
@@ -2894,17 +3455,19 @@ pub struct BuildTestFailure {
     pub history: Vec<TestRunOutcome>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct BuildTestResultsResponse {
     /// Absent when the build reported no test results.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<BuildTestSummary>,
+    /// Totals per step that reported tests, in the order they reported.
+    #[serde(default)]
+    pub steps: Vec<BuildTestStepResult>,
     pub failures: Vec<BuildTestFailure>,
     /// How many recent test-reporting builds the history and flaky check cover.
     pub history_window: i64,
 }
-
-// ── Tester feedback ─────────────────────────────────────────────
 
 /// Largest accepted feedback message, in characters.
 pub const BUILD_FEEDBACK_MAX_MESSAGE_CHARS: usize = 4000;
@@ -2913,7 +3476,8 @@ pub const BUILD_FEEDBACK_MAX_FIELD_CHARS: usize = 120;
 /// Largest accepted screenshot after base64 decoding, in bytes.
 pub const BUILD_FEEDBACK_MAX_SCREENSHOT_BYTES: usize = 5 * 1024 * 1024;
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct CreateBuildFeedbackRequest {
     /// What the tester saw. 1 to 4000 characters.
     pub message: String,
@@ -2935,7 +3499,8 @@ pub struct CreateBuildFeedbackRequest {
     pub screenshot_base64: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct BuildFeedback {
     pub id: String,
     pub build_id: String,
@@ -2957,14 +3522,16 @@ pub struct BuildFeedback {
     pub created_at: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ListBuildFeedbackResponse {
     /// Oldest first.
     pub feedback: Vec<BuildFeedback>,
 }
 
 /// The earlier build a size report compares against.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct BuildSizeBaseline {
     pub build_id: String,
     pub build_number: i64,
@@ -2972,11 +3539,12 @@ pub struct BuildSizeBaseline {
 }
 
 /// One artifact's size, and its change from the matching baseline artifact.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ArtifactSizeComparison {
     pub artifact_id: String,
     pub name: String,
-    #[schema(value_type = ArtifactType)]
+    #[cfg_attr(feature = "openapi", schema(value_type = ArtifactType))]
     pub artifact_type: String,
     pub size_bytes: i64,
     /// Name of the baseline artifact this one was matched with.
@@ -2989,7 +3557,8 @@ pub struct ArtifactSizeComparison {
     pub delta_bytes: Option<i64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct BuildSizeReport {
     /// Branch the build is compared with: a pull request's target branch,
     /// otherwise the project's default branch. Absent when neither is known.
@@ -3002,7 +3571,8 @@ pub struct BuildSizeReport {
     pub artifacts: Vec<ArtifactSizeComparison>,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ListRunnersResponse {
     pub runners: Vec<Runner>,
     pub total: i64,
@@ -3015,24 +3585,24 @@ pub struct ListRunnersResponse {
     pub unmatched_queued_total: i64,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct JobStatusResponse {
     pub status: String,
 }
 
-// ── Artifact domain types ────────────────────────────────────
-
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct Artifact {
     pub id: String,
     pub build_id: String,
     pub name: String,
-    #[schema(value_type = ArtifactType)]
+    #[cfg_attr(feature = "openapi", schema(value_type = ArtifactType))]
     pub artifact_type: String,
     pub file_path: String,
     pub file_size: Option<i64>,
     pub checksum: Option<String>,
-    #[schema(value_type = Object)]
+    #[cfg_attr(feature = "openapi", schema(value_type = Object))]
     pub metadata: serde_json::Value,
     pub created_at: i64,
     pub state: String,
@@ -3040,7 +3610,8 @@ pub struct Artifact {
     pub expires_at: Option<i64>,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ArtifactType {
     Apk,
@@ -3051,7 +3622,8 @@ pub enum ArtifactType {
     Generic,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct CreateArtifactRequest {
     pub name: String,
     pub artifact_type: String,
@@ -3060,51 +3632,60 @@ pub struct CreateArtifactRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub checksum: Option<String>,
     #[serde(default)]
-    #[schema(value_type = Object)]
+    #[cfg_attr(feature = "openapi", schema(value_type = Object))]
     pub metadata: serde_json::Value,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct CreateArtifactResponse {
     pub artifact: Artifact,
     pub upload_url: String,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct CompleteArtifactRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_message: Option<String>,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct CompleteArtifactResponse {
     pub artifact: Artifact,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ListBuildArtifactsRequest {
     pub build_ids: Vec<String>,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ListArtifactsResponse {
     pub artifacts: Vec<Artifact>,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ArtifactDownloadLinkResponse {
     pub download_url: String,
     pub expires_at: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ArtifactInstallPlatform {
     Android,
     Ios,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ArtifactInstallLinkResponse {
     pub platform: ArtifactInstallPlatform,
     pub install_url: String,
@@ -3114,9 +3695,8 @@ pub struct ArtifactInstallLinkResponse {
     pub expires_at: i64,
 }
 
-// ── Scoped download token types ─────────────────────────────────
-
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct CreateScopedDownloadTokenRequest {
     /// TTL in seconds (default: 86400 = 24 hours, max: 604800 = 7 days).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3126,7 +3706,8 @@ pub struct CreateScopedDownloadTokenRequest {
     pub single_use: bool,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct CreateScopedDownloadTokenResponse {
     pub id: String,
     pub download_url: String,
@@ -3136,7 +3717,8 @@ pub struct CreateScopedDownloadTokenResponse {
     pub single_use: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ArtifactDownloadTokenSummary {
     pub id: String,
     pub artifact_id: String,
@@ -3155,19 +3737,20 @@ pub struct ArtifactDownloadTokenSummary {
     pub created_at: i64,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ListArtifactDownloadTokensResponse {
     pub tokens: Vec<ArtifactDownloadTokenSummary>,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct RevokeArtifactDownloadTokenResponse {
     pub revoked: bool,
 }
 
-// ── Artifact storage settings types ─────────────────────────────
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ArtifactStorageProvider {
     Disabled,
@@ -3176,32 +3759,15 @@ pub enum ArtifactStorageProvider {
     R2,
 }
 
-impl fmt::Display for ArtifactStorageProvider {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let s = match self {
-            Self::Disabled => "disabled",
-            Self::Local => "local",
-            Self::S3 => "s3",
-            Self::R2 => "r2",
-        };
-        f.write_str(s)
-    }
-}
+impl_string_enum!(ArtifactStorageProvider, err = "artifact storage provider", {
+    Disabled => "disabled",
+    Local => "local",
+    S3 => "s3",
+    R2 => "r2",
+});
 
-impl FromStr for ArtifactStorageProvider {
-    type Err = String;
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "disabled" => Ok(Self::Disabled),
-            "local" => Ok(Self::Local),
-            "s3" => Ok(Self::S3),
-            "r2" => Ok(Self::R2),
-            other => Err(format!("unknown artifact storage provider: {other}")),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ArtifactStorageSource {
     Database,
@@ -3209,7 +3775,8 @@ pub enum ArtifactStorageSource {
     Default,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ArtifactStorageSettings {
     pub provider: ArtifactStorageProvider,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3227,12 +3794,14 @@ pub struct ArtifactStorageSettings {
     pub updated_at: Option<i64>,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ArtifactStorageSettingsResponse {
     pub settings: ArtifactStorageSettings,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct UpdateArtifactStorageSettingsRequest {
     pub provider: ArtifactStorageProvider,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3249,91 +3818,47 @@ pub struct UpdateArtifactStorageSettingsRequest {
     pub secret_access_key: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum KeyStorageMode {
     Keychain,
     File,
 }
 
-impl fmt::Display for KeyStorageMode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let s = match self {
-            Self::Keychain => "keychain",
-            Self::File => "file",
-        };
-        f.write_str(s)
-    }
-}
+impl_string_enum!(KeyStorageMode, err = "key storage mode", {
+    Keychain => "keychain",
+    File => "file",
+});
 
-impl FromStr for KeyStorageMode {
-    type Err = String;
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "keychain" => Ok(Self::Keychain),
-            "file" => Ok(Self::File),
-            other => Err(format!("unknown key storage mode: {other}")),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum RuntimeMode {
     Local,
     Remote,
 }
 
-impl fmt::Display for RuntimeMode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let s = match self {
-            Self::Local => "local",
-            Self::Remote => "remote",
-        };
-        f.write_str(s)
-    }
-}
+impl_string_enum!(RuntimeMode, err = "runtime mode", {
+    Local => "local",
+    Remote => "remote",
+});
 
-impl FromStr for RuntimeMode {
-    type Err = String;
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "local" => Ok(Self::Local),
-            "remote" => Ok(Self::Remote),
-            other => Err(format!("unknown runtime mode: {other}")),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum RemoteAuthMode {
     Oidc,
     TrustedProxy,
 }
 
-impl fmt::Display for RemoteAuthMode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let s = match self {
-            Self::Oidc => "oidc",
-            Self::TrustedProxy => "trusted_proxy",
-        };
-        f.write_str(s)
-    }
-}
+impl_string_enum!(RemoteAuthMode, err = "remote auth mode", {
+    Oidc => "oidc",
+    TrustedProxy => "trusted_proxy",
+});
 
-impl FromStr for RemoteAuthMode {
-    type Err = String;
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "oidc" => Ok(Self::Oidc),
-            "trusted_proxy" => Ok(Self::TrustedProxy),
-            other => Err(format!("unknown remote auth mode: {other}")),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ExternalAccessPreflightCheck {
     pub id: String,
     pub label: String,
@@ -3343,13 +3868,15 @@ pub struct ExternalAccessPreflightCheck {
     pub failure_code: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ExternalAccessPreflightResponse {
     pub ready: bool,
     pub checks: Vec<ExternalAccessPreflightCheck>,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ExternalAccessNetworkSource {
     Database,
@@ -3357,7 +3884,8 @@ pub enum ExternalAccessNetworkSource {
     Default,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ExternalAccessNetworkSettings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub public_url: Option<String>,
@@ -3369,12 +3897,14 @@ pub struct ExternalAccessNetworkSettings {
     pub updated_at: Option<i64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ExternalAccessNetworkSettingsResponse {
     pub settings: ExternalAccessNetworkSettings,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct UpdateExternalAccessNetworkSettingsRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub public_url: Option<String>,
@@ -3383,7 +3913,8 @@ pub struct UpdateExternalAccessNetworkSettingsRequest {
     pub allowed_origins: Vec<String>,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ConfigureExternalAccessOidcRequest {
     pub issuer_url: String,
     pub client_id: String,
@@ -3391,14 +3922,16 @@ pub struct ConfigureExternalAccessOidcRequest {
     pub client_secret: Option<String>,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ConfigureExternalAccessOidcResponse {
     pub discovered_issuer: String,
     pub has_client_secret: bool,
     pub configured_at: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct GetExternalAccessOidcResponse {
     pub issuer_url: String,
     pub client_id: String,
@@ -3411,12 +3944,14 @@ pub struct GetExternalAccessOidcResponse {
     pub configured_at: i64,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct TestOidcConnectionRequest {
     pub issuer_url: String,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct TestOidcConnectionResponse {
     pub success: bool,
     pub discovered_issuer: String,
@@ -3428,7 +3963,8 @@ pub struct TestOidcConnectionResponse {
     pub scopes_supported: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct TrustedProxySettingsPublic {
     pub user_email_header: String,
     pub trusted_proxy_cidrs: Vec<String>,
@@ -3440,19 +3976,22 @@ pub struct TrustedProxySettingsPublic {
     pub updated_at: Option<i64>,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum WarpgateTicketSource {
     Database,
     Environment,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct TrustedProxySettingsResponse {
     pub settings: TrustedProxySettingsPublic,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct UpdateTrustedProxySettingsRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user_email_header: Option<String>,
@@ -3464,23 +4003,31 @@ pub struct UpdateTrustedProxySettingsRequest {
     pub warpgate_ticket: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct InstancePreferences {
     pub key_storage_mode: KeyStorageMode,
     pub runtime_mode: RuntimeMode,
     pub remote_auth_mode: RemoteAuthMode,
     pub direct_macos_runner_paused: bool,
+    /// The MCP server at `/mcp` answers AI agents. Off until an owner turns
+    /// it on.
+    #[serde(default)]
+    #[cfg_attr(feature = "openapi", schema(required = true))]
+    pub mcp_enabled: bool,
     pub restart_required: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<i64>,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct InstancePreferencesResponse {
     pub preferences: InstancePreferences,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct UpdateInstancePreferencesRequest {
     pub key_storage_mode: KeyStorageMode,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3489,11 +4036,13 @@ pub struct UpdateInstancePreferencesRequest {
     pub remote_auth_mode: Option<RemoteAuthMode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub direct_macos_runner_paused: Option<bool>,
+    /// Turn the MCP server at `/mcp` on or off. Owner only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_enabled: Option<bool>,
 }
 
-// ── Project API types ───────────────────────────────────────────
-
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct Project {
     pub id: String,
     pub name: String,
@@ -3507,7 +4056,7 @@ pub struct Project {
     pub repository_avatar_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repository_provider: Option<ScmProvider>,
-    #[schema(value_type = Object)]
+    #[cfg_attr(feature = "openapi", schema(value_type = Object))]
     pub settings: serde_json::Value,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_branch: Option<String>,
@@ -3518,26 +4067,84 @@ pub struct Project {
     /// Add a pipeline for each new config file that appears on the default
     /// branch and no pipeline uses.
     #[serde(default)]
-    #[schema(required = true)]
+    #[cfg_attr(feature = "openapi", schema(required = true))]
     pub auto_add_pipelines: bool,
     /// The signed-in person pinned this app; pinned apps sort first.
     #[serde(default)]
-    #[schema(required = true)]
+    #[cfg_attr(feature = "openapi", schema(required = true))]
     pub is_favorite: bool,
     /// When the app's newest build started, for sorting by activity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_build_at: Option<i64>,
+    /// Outcome of the app's newest build that has finished. A build that is waiting or
+    /// running does not count, so this can belong to an older build than
+    /// `last_build_at`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "openapi", schema(value_type = Option<BuildStatus>))]
+    pub last_build_status: Option<String>,
+    /// When the build behind `last_build_status` finished.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_build_finished_at: Option<i64>,
     /// Platforms its pipelines build.
     #[serde(default)]
-    #[schema(required = true)]
+    #[cfg_attr(feature = "openapi", schema(required = true))]
     pub platforms: Vec<BuildPlatform>,
     /// Version of the newest store release that is rolling out or complete.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live_version: Option<String>,
 }
 
+/// Largest accepted logo after base64 decoding, in bytes.
+pub const PROJECT_LOGO_MAX_BYTES: usize = 5 * 1024 * 1024;
+
+/// Where an app's logo comes from.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectLogoSource {
+    /// A person uploaded it.
+    Custom,
+    /// The app's own icon, found in its repository.
+    App,
+    /// The picture of the repository or of who owns it.
+    Repository,
+}
+
+impl_string_enum!(ProjectLogoSource, err = "project logo source", {
+    Custom => "custom",
+    App => "app",
+    Repository => "repository",
+});
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct ProjectLogo {
+    pub project_id: String,
+    pub source: ProjectLogoSource,
+    /// Path of the image on this Oore. It needs no session, cannot be
+    /// guessed, and is a new one whenever the picture changes.
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct ListProjectLogosResponse {
+    /// One for each app that has a logo.
+    pub logos: Vec<ProjectLogo>,
+    /// Oore has yet to look for the logo of some app.
+    pub pending: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct UpdateProjectLogoRequest {
+    /// A PNG, JPEG or WebP image, base64 encoded, at most 5 MiB decoded.
+    pub image_base64: String,
+}
+
 /// Which of their own builds a person hears about.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default, ToSchema)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum PersonalBuildEvents {
     Off,
@@ -3547,7 +4154,8 @@ pub enum PersonalBuildEvents {
 }
 
 /// One person's notification choices. Instance channels are unaffected.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct NotificationPreferences {
     /// Builds this person started.
     pub my_builds: PersonalBuildEvents,
@@ -3576,7 +4184,8 @@ impl Default for NotificationPreferences {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct NotificationPreferencesResponse {
     pub preferences: NotificationPreferences,
     /// An enabled email channel exists, so Oore can send personal email.
@@ -3585,7 +4194,8 @@ pub struct NotificationPreferencesResponse {
     pub email_address: String,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum InboxItemKind {
     Approval,
@@ -3595,7 +4205,8 @@ pub enum InboxItemKind {
 
 /// Something for this person: an approval they can give, a build of theirs
 /// that failed, or a change to a release of an app they pinned.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct InboxItem {
     pub id: String,
     pub kind: InboxItemKind,
@@ -3610,19 +4221,22 @@ pub struct InboxItem {
     pub at: i64,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct InboxResponse {
     /// Newest first, from the last 7 days.
     pub items: Vec<InboxItem>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct DigestPipeline {
     pub name: String,
     pub median_seconds: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct DigestRelease {
     pub version: String,
     pub store: String,
@@ -3630,7 +4244,8 @@ pub struct DigestRelease {
     pub state: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct DigestApp {
     pub project_id: String,
     pub name: String,
@@ -3642,7 +4257,8 @@ pub struct DigestApp {
     pub releases: Vec<DigestRelease>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct DigestExpiry {
     pub name: String,
     pub project_name: String,
@@ -3650,7 +4266,8 @@ pub struct DigestExpiry {
 }
 
 /// What the weekly digest says for this person: their apps' last 7 days.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct WeeklyDigest {
     pub period_start: i64,
     pub period_end: i64,
@@ -3659,7 +4276,8 @@ pub struct WeeklyDigest {
     pub expiring: Vec<DigestExpiry>,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct CreateProjectRequest {
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3676,7 +4294,8 @@ pub struct CreateProjectRequest {
     pub auto_add_pipelines: Option<bool>,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct UpdateProjectRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -3687,18 +4306,20 @@ pub struct UpdateProjectRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_branch: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[schema(value_type = Option<Object>)]
+    #[cfg_attr(feature = "openapi", schema(value_type = Option<Object>))]
     pub settings: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_add_pipelines: Option<bool>,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct CreateProjectResponse {
     pub project: Project,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ProjectDetailResponse {
     pub project: Project,
     pub pipeline_count: i64,
@@ -3711,7 +4332,8 @@ pub struct ProjectDetailResponse {
 
 /// What an app has set up beyond its first build, for the checklist that
 /// follows the first install.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ProjectSetupProgress {
     /// A pipeline signs release builds, or the app's signing library holds
     /// an identity.
@@ -3724,7 +4346,8 @@ pub struct ProjectSetupProgress {
 
 /// What Oore found in an app's repository on its default branch, to propose
 /// its first pipelines.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ProjectAppDetection {
     /// The branch or commit Oore read.
     pub reference: String,
@@ -3739,15 +4362,16 @@ pub struct ProjectAppDetection {
     pub config_files: Vec<String>,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ListProjectsResponse {
     pub projects: Vec<Project>,
     pub total: i64,
 }
 
-// ── Project member / per-project RBAC types ─────────────────────
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ProjectRole {
     Maintainer,
@@ -3755,31 +4379,14 @@ pub enum ProjectRole {
     Viewer,
 }
 
-impl fmt::Display for ProjectRole {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let s = match self {
-            Self::Maintainer => "maintainer",
-            Self::Developer => "developer",
-            Self::Viewer => "viewer",
-        };
-        f.write_str(s)
-    }
-}
+impl_string_enum!(ProjectRole, err = "project role", {
+    Maintainer => "maintainer",
+    Developer => "developer",
+    Viewer => "viewer",
+});
 
-impl FromStr for ProjectRole {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "maintainer" => Ok(Self::Maintainer),
-            "developer" => Ok(Self::Developer),
-            "viewer" => Ok(Self::Viewer),
-            other => Err(format!("unknown project role: {other}")),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ProjectMember {
     pub id: String,
     pub project_id: String,
@@ -3795,38 +4402,45 @@ pub struct ProjectMember {
     pub updated_at: i64,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct AddProjectMemberRequest {
     pub user_id: String,
     pub role: ProjectRole,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct AddProjectMemberResponse {
     pub member: ProjectMember,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct UpdateProjectMemberRequest {
     pub role: ProjectRole,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct UpdateProjectMemberResponse {
     pub member: ProjectMember,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct RemoveProjectMemberResponse {
     pub ok: bool,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ListProjectMembersResponse {
     pub members: Vec<ProjectMember>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ProjectMemberCandidate {
     pub id: String,
     pub email: String,
@@ -3836,14 +4450,15 @@ pub struct ProjectMemberCandidate {
     pub status: String,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ListProjectMemberCandidatesResponse {
     pub candidates: Vec<ProjectMemberCandidate>,
 }
 
-// ── Pipeline API types ──────────────────────────────────────────
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum BuildPlatform {
     #[default]
@@ -3852,22 +4467,34 @@ pub enum BuildPlatform {
     Macos,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default, ToSchema)]
+impl BuildPlatform {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Android => "android",
+            Self::Ios => "ios",
+            Self::Macos => "macos",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct PipelineCommandStages {
     #[serde(default)]
-    #[schema(required = true)]
+    #[cfg_attr(feature = "openapi", schema(required = true))]
     pub pre_build: Vec<String>,
     #[serde(default)]
-    #[schema(required = true)]
+    #[cfg_attr(feature = "openapi", schema(required = true))]
     pub build: Vec<String>,
     #[serde(default)]
-    #[schema(required = true)]
+    #[cfg_attr(feature = "openapi", schema(required = true))]
     pub post_build: Vec<String>,
 }
 
 /// Where a build's steps run.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default, ToSchema)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum BuildIsolation {
     /// Directly on the runner host, with the host's toolchains.
@@ -3877,21 +4504,23 @@ pub enum BuildIsolation {
     Vm,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct PlatformBuildArgs {
     #[serde(default)]
-    #[schema(required = true)]
+    #[cfg_attr(feature = "openapi", schema(required = true))]
     pub android: Vec<String>,
     #[serde(default)]
-    #[schema(required = true)]
+    #[cfg_attr(feature = "openapi", schema(required = true))]
     pub ios: Vec<String>,
     #[serde(default)]
-    #[schema(required = true)]
+    #[cfg_attr(feature = "openapi", schema(required = true))]
     pub macos: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct PlatformBuildCommands {
     #[serde(default)]
@@ -3902,22 +4531,24 @@ pub struct PlatformBuildCommands {
     pub macos: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct PipelineEnvVar {
     pub key: String,
     pub value: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct PipelineExecutionConfig {
     #[serde(default = "default_platforms")]
-    #[schema(required = true)]
+    #[cfg_attr(feature = "openapi", schema(required = true))]
     pub platforms: Vec<BuildPlatform>,
     #[serde(default)]
     pub flutter_version: Option<String>,
     #[serde(default)]
-    #[schema(required = true)]
+    #[cfg_attr(feature = "openapi", schema(required = true))]
     pub commands: PipelineCommandStages,
     #[serde(default)]
     pub platform_build_args: PlatformBuildArgs,
@@ -3926,21 +4557,22 @@ pub struct PipelineExecutionConfig {
     #[serde(default)]
     pub env: Vec<PipelineEnvVar>,
     #[serde(default = "default_artifact_patterns")]
-    #[schema(required = true)]
+    #[cfg_attr(feature = "openapi", schema(required = true))]
     pub artifact_patterns: Vec<String>,
     /// Added to the project build number to form `OORE_VERSION_CODE`, so the
     /// first store upload can start above the store's existing version code.
     #[serde(default)]
     pub build_number_offset: i64,
     /// Runner labels a build needs, all of them. Empty means `macos`.
-    #[serde(default, deserialize_with = "deserialize_runs_on")]
+    #[serde(default, deserialize_with = "pipeline_config::one_or_many")]
     pub runs_on: Vec<String>,
     #[serde(default)]
     pub isolation: BuildIsolation,
 }
 
 /// Secret-free representation of a repository-owned pipeline config.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct RepositoryWorkflowPreview {
     pub path: String,
     pub valid: bool,
@@ -3951,12 +4583,16 @@ pub struct RepositoryWorkflowPreview {
     /// pipeline can pick. Empty for version 1 files and files without
     /// workflows.
     #[serde(default)]
-    #[schema(required = true)]
+    #[cfg_attr(feature = "openapi", schema(required = true))]
     pub workflows: Vec<String>,
+    /// Secrets and signing identities the file names.
+    #[serde(default)]
+    pub credentials: Vec<NamedCredential>,
 }
 
 /// Pipeline behavior safe to show before import. Environment values are never returned.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct RepositoryWorkflowExecutionPreview {
     pub platforms: Vec<BuildPlatform>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3974,7 +4610,9 @@ pub struct RepositoryWorkflowExecutionPreview {
 }
 
 /// What Oore found at a pipeline's config path.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum PipelineFileState {
     /// No file, so the pipeline's UI configuration applies.
@@ -3988,7 +4626,8 @@ pub enum PipelineFileState {
 }
 
 /// One workflow a pipeline's file defines, as a build of it would run.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct PipelineWorkflowSummary {
     pub name: String,
     /// Platforms the workflow builds. Empty when it cannot be planned.
@@ -4012,7 +4651,8 @@ pub struct PipelineWorkflowSummary {
 
 /// `GET /v1/pipelines/{pipeline_id}/workflows`: the workflows a build of
 /// this pipeline can name at a ref.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct PipelineWorkflowsResponse {
     pub pipeline_id: String,
     /// Branch, tag, or commit the file was read at. Absent when the project
@@ -4036,7 +4676,9 @@ pub struct PipelineWorkflowsResponse {
 
 /// Whether a pipeline's repository file is usable on the project's default
 /// branch, from the last time Oore read the repository.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum PipelineHealthState {
     /// The file exists and parses, and the pipeline's workflow is in it.
@@ -4053,7 +4695,9 @@ pub enum PipelineHealthState {
 /// A pipeline's health on the project's default branch. Read from the
 /// repository files Oore last saw there, never from the provider while
 /// listing.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct PipelineHealth {
     pub state: PipelineHealthState,
     /// What is wrong, in one line. Absent when `state` is `ok`.
@@ -4071,7 +4715,8 @@ pub struct PipelineHealth {
 }
 
 /// A pipeline that builds from a repository config file.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct RepositoryConfigFilePipeline {
     pub id: String,
     pub name: String,
@@ -4079,7 +4724,8 @@ pub struct RepositoryConfigFilePipeline {
 
 /// A config file Oore found in the repository on the project's default
 /// branch.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct RepositoryConfigFile {
     pub path: String,
     pub valid: bool,
@@ -4098,7 +4744,8 @@ pub struct RepositoryConfigFile {
 
 /// `GET /v1/projects/{project_id}/repository-config-files`: config files on
 /// the project's default branch, as Oore last read them.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct RepositoryConfigFilesResponse {
     pub project_id: String,
     /// The default branch read. Absent when the project has none.
@@ -4118,7 +4765,8 @@ pub struct RepositoryConfigFilesResponse {
     pub files: Vec<RepositoryConfigFile>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct DiscoverRepositoryWorkflowsResponse {
     pub project_id: String,
     pub provider: ScmProvider,
@@ -4182,7 +4830,7 @@ struct RepositoryPipelineConfig {
     artifacts: Option<RepositoryArtifacts>,
     #[serde(default)]
     build_number_offset: i64,
-    #[serde(default, deserialize_with = "deserialize_runs_on")]
+    #[serde(default, deserialize_with = "pipeline_config::one_or_many")]
     runs_on: Vec<String>,
     #[serde(default)]
     isolation: BuildIsolation,
@@ -4326,23 +4974,9 @@ pub fn store_version_code(build_number: i64, offset: i64) -> Result<i64, String>
 
 pub fn validate_artifact_pattern(pattern: &str) -> Result<(), String> {
     let pattern = pattern.trim();
-    if pattern.is_empty() {
-        return Err("must not be empty".to_string());
-    }
-    if pattern.len() > 512 {
-        return Err("is too long (max 512 chars)".to_string());
-    }
+    validate_repository_config_path(pattern)?;
     if !pattern.contains(['*', '?']) {
         return Err("must contain '*' or '?'".to_string());
-    }
-    if pattern.contains('\\') || pattern.starts_with('/') {
-        return Err("must be a workspace-relative path using '/' separators".to_string());
-    }
-    if pattern
-        .split('/')
-        .any(|part| part.is_empty() || part == "." || part == "..")
-    {
-        return Err("must not contain empty, '.' or '..' path segments".to_string());
     }
     Ok(())
 }
@@ -4356,7 +4990,7 @@ pub fn validate_repository_config_path(path: &str) -> Result<(), String> {
         return Err("is too long (max 512 chars)".to_string());
     }
     if path.starts_with('/') {
-        return Err("must be a repository-relative path".to_string());
+        return Err("must be a relative path".to_string());
     }
     if path.contains('\\') {
         return Err("must use '/' separators".to_string());
@@ -4370,31 +5004,32 @@ pub fn validate_repository_config_path(path: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub fn artifact_pattern_matches(pattern: &str, relative_path: &str) -> bool {
-    fn segment_matches(pattern: &[u8], value: &[u8]) -> bool {
-        let (mut p, mut v, mut star, mut retry) = (0, 0, None, 0);
-        while v < value.len() {
-            if p < pattern.len() && (pattern[p] == b'?' || pattern[p] == value[v]) {
-                p += 1;
-                v += 1;
-            } else if p < pattern.len() && pattern[p] == b'*' {
-                star = Some(p);
-                p += 1;
-                retry = v;
-            } else if let Some(star_pos) = star {
-                p = star_pos + 1;
-                retry += 1;
-                v = retry;
-            } else {
-                return false;
-            }
-        }
-        while p < pattern.len() && pattern[p] == b'*' {
+/// Matches `*` (any characters) and `?` (one character).
+fn segment_matches(pattern: &[u8], value: &[u8]) -> bool {
+    let (mut p, mut v, mut star, mut retry) = (0, 0, None, 0);
+    while v < value.len() {
+        if p < pattern.len() && (pattern[p] == b'?' || pattern[p] == value[v]) {
             p += 1;
+            v += 1;
+        } else if p < pattern.len() && pattern[p] == b'*' {
+            star = Some(p);
+            p += 1;
+            retry = v;
+        } else if let Some(star_pos) = star {
+            p = star_pos + 1;
+            retry += 1;
+            v = retry;
+        } else {
+            return false;
         }
-        p == pattern.len()
     }
+    while p < pattern.len() && pattern[p] == b'*' {
+        p += 1;
+    }
+    p == pattern.len()
+}
 
+pub fn artifact_pattern_matches(pattern: &str, relative_path: &str) -> bool {
     fn path_matches(pattern: &[&str], path: &[&str]) -> bool {
         match pattern.split_first() {
             None => path.is_empty(),
@@ -4458,6 +5093,10 @@ fn validate_repository_execution_config(config: &PipelineExecutionConfig) -> Vec
     }
     if let Err(error) = normalize_runner_labels(&config.runs_on) {
         errors.push(format!("runs_on {error}"));
+    } else if let Some(conflict) =
+        runs_on_host_conflict(&config.runs_on, &config.platforms, config.isolation)
+    {
+        errors.push(format!("runs_on {conflict}"));
     }
     let mut env_keys = std::collections::HashSet::new();
     for (index, entry) in config.env.iter().enumerate() {
@@ -4491,7 +5130,8 @@ impl Default for PipelineExecutionConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct Pipeline {
     pub id: String,
     pub project_id: String,
@@ -4500,24 +5140,24 @@ pub struct Pipeline {
     /// `.oore.yaml` and missing, a legacy `.oore.yml` is read instead.
     pub config_path: String,
     /// Deprecated: always true. `config_path` always names the file.
-    #[serde(default = "default_config_path_explicit")]
-    #[schema(required = true, deprecated)]
+    #[serde(default = "default_true")]
+    #[cfg_attr(feature = "openapi", schema(required = true, deprecated))]
     pub config_path_explicit: bool,
     #[serde(default)]
-    #[schema(required = true)]
+    #[cfg_attr(feature = "openapi", schema(required = true))]
     pub execution_config: PipelineExecutionConfig,
     pub trigger_config: TriggerConfig,
     pub concurrency: ConcurrencyPolicy,
     /// Minutes a running build may take before it is marked `timed_out`.
     #[serde(default = "default_build_timeout_minutes")]
-    #[schema(required = true)]
+    #[cfg_attr(feature = "openapi", schema(required = true))]
     pub timeout_minutes: u32,
     #[serde(default)]
-    #[schema(required = true)]
+    #[cfg_attr(feature = "openapi", schema(required = true))]
     pub approval: ApprovalPolicy,
     /// Artifact size limits the commit checks enforce.
     #[serde(default)]
-    #[schema(required = true)]
+    #[cfg_attr(feature = "openapi", schema(required = true))]
     pub size_budget: SizeBudget,
     /// The `.oore.yaml` version 2 workflow this pipeline builds. `null`
     /// builds the file's only workflow, or its top level when it defines
@@ -4534,10 +5174,6 @@ pub struct Pipeline {
     pub health: Option<PipelineHealth>,
 }
 
-fn default_config_path_explicit() -> bool {
-    true
-}
-
 /// Distinguishes a field sent as `null` (`Some(None)`) from one left out
 /// (`None`) in a partial update.
 fn deserialize_present<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
@@ -4548,14 +5184,15 @@ where
     Option::<T>::deserialize(deserializer).map(Some)
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct CreatePipelineRequest {
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub config_path: Option<String>,
     /// Deprecated and ignored: `config_path` always names the file.
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[schema(deprecated)]
+    #[cfg_attr(feature = "openapi", schema(deprecated))]
     pub config_path_explicit: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub execution_config: Option<PipelineExecutionConfig>,
@@ -4574,7 +5211,8 @@ pub struct CreatePipelineRequest {
     pub workflow: Option<String>,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct UpdatePipelineRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -4582,7 +5220,7 @@ pub struct UpdatePipelineRequest {
     pub config_path: Option<String>,
     /// Deprecated and ignored: `config_path` always names the file.
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[schema(deprecated)]
+    #[cfg_attr(feature = "openapi", schema(deprecated))]
     pub config_path_explicit: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub execution_config: Option<PipelineExecutionConfig>,
@@ -4603,36 +5241,56 @@ pub struct UpdatePipelineRequest {
         skip_serializing_if = "Option::is_none",
         deserialize_with = "deserialize_present"
     )]
-    #[schema(value_type = Option<String>, nullable)]
+    #[cfg_attr(feature = "openapi", schema(value_type = Option<String>, nullable))]
     pub workflow: Option<Option<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct CreatePipelineResponse {
     pub pipeline: Pipeline,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct PipelineDetailResponse {
     pub pipeline: Pipeline,
     pub build_count: i64,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ListPipelinesResponse {
     pub pipelines: Vec<Pipeline>,
     pub total: i64,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+/// A pipeline with the app it belongs to, for lists across apps.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct PipelineListing {
+    #[serde(flatten)]
+    pub pipeline: Pipeline,
+    pub project_name: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct ListAllPipelinesResponse {
+    pub pipelines: Vec<PipelineListing>,
+    pub total: i64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ValidatePipelineRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub config_path: Option<String>,
     /// Deprecated and ignored: `config_path` always names the file.
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[schema(deprecated)]
+    #[cfg_attr(feature = "openapi", schema(deprecated))]
     pub config_path_explicit: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub execution_config: Option<PipelineExecutionConfig>,
@@ -4653,7 +5311,9 @@ pub struct ValidatePipelineRequest {
     pub workflow: Option<String>,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ValidatePipelineResponse {
     pub valid: bool,
     pub errors: Vec<String>,
@@ -4664,7 +5324,8 @@ pub struct ValidatePipelineResponse {
 pub const MAX_PLAN_REPOSITORY_YAML_BYTES: usize = 128 * 1024;
 
 /// What to plan: a repository file or the pipeline's form settings, never both.
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct PlanPipelineRequest {
     /// A `.oore.yaml` of either version.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4685,7 +5346,8 @@ pub struct PlanPipelineRequest {
 }
 
 /// One command a build runs. Secret references stay as written.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct PipelinePlanStep {
     pub name: String,
     pub phase: StepPhase,
@@ -4702,7 +5364,8 @@ pub struct PipelinePlanStep {
 }
 
 /// A resolved plan. Environment values are left out; only their keys are listed.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct PipelinePlanPreview {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow: Option<String>,
@@ -4745,7 +5408,8 @@ impl From<PipelinePlan> for PipelinePlanPreview {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct PlanPipelineResponse {
     /// No errors: `plan` is set.
     pub valid: bool,
@@ -4764,8 +5428,25 @@ pub struct PlanPipelineResponse {
     pub plan: Option<PipelinePlanPreview>,
 }
 
+/// `GET /v1/pipelines/{pipeline_id}/plan`: what a build would run at a ref.
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct PipelineRefPlanResponse {
+    pub pipeline_id: String,
+    /// The branch, tag or commit that was read. Left out when none was asked
+    /// for and the app has no default branch.
+    #[serde(rename = "ref", default, skip_serializing_if = "Option::is_none")]
+    pub reference: Option<String>,
+    /// The repository file that was planned. Left out when there is none, and
+    /// the pipeline's own settings were planned instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    pub result: PlanPipelineResponse,
+}
+
 /// The pipeline settings to write out as a `version: 2` `.oore.yaml`.
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ExportPipelineYamlRequest {
     /// The pipeline's form settings, as `POST /v1/pipelines/validate` takes them.
     pub execution_config: PipelineExecutionConfig,
@@ -4783,7 +5464,8 @@ pub struct ExportPipelineYamlRequest {
     pub app_store: Option<AppStorePublishConfig>,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ExportPipelineYamlResponse {
     /// No errors: `yaml` is set.
     pub valid: bool,
@@ -4802,7 +5484,8 @@ pub struct ExportPipelineYamlResponse {
 
 /// A `version: 2` `.oore.yaml` to read back into the pipeline editor's form,
 /// with the settings the editor holds now.
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ImportPipelineYamlRequest {
     /// The file's text.
     pub yaml: String,
@@ -4828,19 +5511,21 @@ pub struct ImportPipelineYamlRequest {
 }
 
 /// A file's `publish.play`, as written.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ImportedPlayPublish {
     pub track: String,
-    /// The staged rollout as a percentage. Left out, the Publish settings
+    /// The staged rollout as a percentage. Left out, the saved upload settings
     /// decide.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rollout_percent: Option<f64>,
-    /// Left out, the Publish settings decide.
+    /// Left out, the saved upload settings decide.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft: Option<bool>,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ImportPipelineYamlResponse {
     /// The file parses and validates as `oore pipeline validate` checks it.
     pub valid: bool,
@@ -4869,8 +5554,6 @@ pub struct ImportPipelineYamlResponse {
     pub testflight_group: Option<String>,
 }
 
-// ── Secret types ────────────────────────────────────────────────
-
 /// Maximum secret value size. Large enough for a Google Play service account JSON.
 pub const MAX_SECRET_VALUE_BYTES: usize = 64 * 1024;
 /// Maximum secret name length.
@@ -4878,7 +5561,8 @@ pub const MAX_SECRET_NAME_LENGTH: usize = 128;
 
 /// Where a secret is defined. A job sees instance, project and pipeline secrets;
 /// on a name clash the narrower scope wins.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum SecretScope {
     Instance,
@@ -4886,19 +5570,18 @@ pub enum SecretScope {
     Pipeline,
 }
 
-impl SecretScope {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Instance => "instance",
-            Self::Project => "project",
-            Self::Pipeline => "pipeline",
-        }
-    }
-}
+impl_string_enum!(SecretScope, as_str, {
+    Instance => "instance",
+    Project => "project",
+    Pipeline => "pipeline",
+});
 
 /// Secret metadata. Values are write-only and never returned by the user API.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct SecretSummary {
+    /// What a store connection picks it by, as `credential_id`.
+    pub id: String,
     pub name: String,
     pub scope: SecretScope,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -4909,66 +5592,211 @@ pub struct SecretSummary {
     pub updated_at: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ListSecretsResponse {
     pub secrets: Vec<SecretSummary>,
 }
 
-#[derive(Clone, Serialize, Deserialize, ToSchema)]
+/// What a stored credential is.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum CredentialKind {
+    /// A secret that pipeline files and commands read by name.
+    Secret,
+    /// A secret whose value is a Google service account JSON key.
+    GoogleServiceAccount,
+    AppStoreConnectKey,
+    AndroidKeystore,
+    IosDistribution,
+}
+
+/// What a stored credential is used for.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum CredentialPurpose {
+    GooglePlay,
+    Firebase,
+    AppStore,
+    Signing,
+}
+
+/// One use of a stored credential: an app's connection, or a pipeline.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct CredentialUse {
+    pub purpose: CredentialPurpose,
+    pub project_id: String,
+    pub project_name: String,
+    /// The pipeline, when its own settings pick the credential.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pipeline_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pipeline_name: Option<String>,
+}
+
+/// A pipeline file that names a stored credential, as Oore last read it on
+/// the app's default branch. Oore cannot change the file.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct CredentialMention {
+    pub project_id: String,
+    pub project_name: String,
+    /// The file's path in the app's repository.
+    pub path: String,
+}
+
+/// A stored credential. Its value is never returned.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct Credential {
+    pub id: String,
+    pub kind: CredentialKind,
+    /// `instance` belongs to the organization and every app can use it.
+    pub scope: SecretScope,
+    /// Unique among the secrets, keys or signing identities of its scope.
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pipeline_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pipeline_name: Option<String>,
+    /// What tells it apart: the service account's email, the App Store
+    /// Connect key ID, the key alias or the Apple team.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// The issuer ID of an App Store Connect key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer_id: Option<String>,
+    /// When the certificate or the first of its profiles expires.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+    /// The app has a secret of the same name, which wins over this one.
+    #[serde(default)]
+    pub overridden: bool,
+    /// Connections and pipeline settings that use it. It cannot be deleted
+    /// until it is removed from all of them.
+    #[serde(default)]
+    pub used_by: Vec<CredentialUse>,
+    /// Pipeline files that name it. They do not stop a deletion, but builds
+    /// from them fail once it is gone or renamed.
+    #[serde(default)]
+    pub named_in: Vec<CredentialMention>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    /// The name or email of who added or last changed it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_by: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct ListCredentialsResponse {
+    pub credentials: Vec<Credential>,
+}
+
+/// Rename a stored credential, or change who can use it. What uses it
+/// follows the new name.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct UpdateCredentialRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// `true` shares it with every app of the organization.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared: Option<bool>,
+    /// The one app that keeps it. Refused while another app uses it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+}
+
+/// Remove a stored credential from what uses it, without deleting it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct DetachCredentialRequest {
+    /// The app to remove it from. Without it, every app.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    /// Also delete an app's own secret or key once nothing uses it. Shared
+    /// ones stay stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delete_unused: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct DetachCredentialResponse {
+    /// The uses it was removed from.
+    pub removed: Vec<CredentialUse>,
+    /// Whether it was deleted too.
+    #[serde(default)]
+    #[cfg_attr(feature = "openapi", schema(required = true))]
+    pub deleted: bool,
+}
+
+/// What a pipeline file calls a stored credential.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum NamedCredentialKind {
+    Secret,
+    SigningIdentity,
+}
+
+/// A secret or signing identity that a pipeline file names.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct NamedCredential {
+    pub kind: NamedCredentialKind,
+    pub name: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct CreateSecretRequest {
     pub name: String,
     pub value: String,
 }
 
-impl fmt::Debug for CreateSecretRequest {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CreateSecretRequest")
-            .field("name", &self.name)
-            .field("value", &"[REDACTED]")
-            .finish()
-    }
-}
+impl_redacted_debug!(CreateSecretRequest { name, redacted value });
 
 /// Replace a secret's value (rotation).
-#[derive(Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct RotateSecretRequest {
     pub value: String,
 }
 
-impl fmt::Debug for RotateSecretRequest {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RotateSecretRequest")
-            .field("value", &"[REDACTED]")
-            .finish()
-    }
-}
+impl_redacted_debug!(RotateSecretRequest { redacted value });
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct SecretResponse {
     pub secret: SecretSummary,
 }
 
 /// A resolved secret delivered to the runner assigned to an active job.
-#[derive(Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct RunnerJobSecret {
     pub name: String,
     pub value: String,
     pub scope: SecretScope,
 }
 
-impl fmt::Debug for RunnerJobSecret {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RunnerJobSecret")
-            .field("name", &self.name)
-            .field("value", &"[REDACTED]")
-            .field("scope", &self.scope)
-            .finish()
-    }
-}
+impl_redacted_debug!(RunnerJobSecret { name, redacted value, scope });
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct RunnerJobSecretsResponse {
     pub secrets: Vec<RunnerJobSecret>,
 }
@@ -5086,10 +5914,9 @@ pub fn replace_secret_references(
     Ok(out)
 }
 
-// ── Pipeline publish types ──────────────────────────────────────
-
 /// Where Google Play release notes come from.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default, ToSchema)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum GooglePlayReleaseNotesSource {
     /// No release notes.
@@ -5104,7 +5931,8 @@ pub enum GooglePlayReleaseNotesSource {
 /// Per-pipeline Google Play upload settings. Credentials are referenced by
 /// secret name and never stored here. An empty `service_account_secret` uses
 /// the app's Google Play connection.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct GooglePlayPublishConfig {
     #[serde(default)]
@@ -5152,7 +5980,9 @@ pub struct GooglePlayPublishConfig {
 }
 
 /// What a failed pre-flight check does to the publish step.
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum PublishPreflight {
     /// Warn until the pipeline has had a release accepted by the store,
@@ -5168,16 +5998,12 @@ pub enum PublishPreflight {
     Off,
 }
 
-impl PublishPreflight {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Auto => "auto",
-            Self::Block => "block",
-            Self::Warn => "warn",
-            Self::Off => "off",
-        }
-    }
-}
+impl_string_enum!(PublishPreflight, as_str, {
+    Auto => "auto",
+    Block => "block",
+    Warn => "warn",
+    Off => "off",
+});
 
 fn default_release_notes_locale() -> String {
     "en-US".to_string()
@@ -5185,7 +6011,7 @@ fn default_release_notes_locale() -> String {
 
 impl GooglePlayPublishConfig {
     /// Settings for an upload a v2 file sets up on its own, with
-    /// `publish.play.service_account`: the Publish settings form's defaults,
+    /// `publish.play.service_account`: the saved upload settings form's defaults,
     /// release notes from the changelog.
     pub fn from_file_defaults() -> Self {
         GooglePlayPublishConfig {
@@ -5208,7 +6034,7 @@ impl GooglePlayPublishConfig {
 }
 
 /// `internal`, `closed`, `open`, `production` or a custom track name.
-pub(crate) fn is_valid_play_track(track: &str) -> bool {
+pub fn is_valid_play_track(track: &str) -> bool {
     !track.is_empty()
         && track.len() <= 128
         && track
@@ -5292,37 +6118,51 @@ pub fn validate_google_play_publish_config(config: &GooglePlayPublishConfig) -> 
     errors
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct PipelineGooglePlayPublishResponse {
-    pub pipeline_id: String,
-    /// Absent until publish settings are saved.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub config: Option<GooglePlayPublishConfig>,
-    /// Whether the referenced service account secret exists in a visible scope.
-    pub service_account_secret_present: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub updated_at: Option<i64>,
-    /// The latest credentials check, while the key it checked is still the
-    /// one its secret name resolves to.
+/// Why Oore could not read or use a store, in one line people can act on.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct StoreProblem {
+    pub code: StoreProblemCode,
+    /// One short sentence.
+    pub message: String,
+    /// The store's own full answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_credentials_check: Option<GooglePlayCredentialsTestResponse>,
+    pub detail: Option<String>,
+    /// The account that was refused: a service account's email or an App
+    /// Store Connect key ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    /// Where at the store this is fixed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fix_url: Option<String>,
 }
 
-/// Which service account key to check against Google Play. The values come
-/// from the form, so a key can be checked before the settings are saved.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct GooglePlayCredentialsTestRequest {
-    /// Name of the secret holding the service account JSON key.
-    pub service_account_secret: String,
-    /// The app to open. When omitted, the saved expected package is used,
-    /// then the package of the pipeline's latest Google Play release.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub package_name: Option<String>,
+/// What kind of problem it is, and so who can fix it where.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum StoreProblemCode {
+    /// The app has no account for this store.
+    NotConnected,
+    /// Oore does not know the app's package name or bundle ID.
+    AppUnknown,
+    /// The key is broken, revoked or not a key of this kind.
+    KeyInvalid,
+    /// The account lacks a permission.
+    NoAccess,
+    /// A Google API is switched off in the account's Cloud project.
+    ApiOff,
+    /// The store has no such app.
+    AppNotFound,
+    /// The store did not answer or asked to slow down. Oore tries again.
+    Unavailable,
+    Other,
 }
 
 /// Outcome of a Google Play credentials check. A failed check is a normal
 /// answer, with Google's reason in `message`, not an HTTP error.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct GooglePlayCredentialsTestResponse {
     pub ok: bool,
     /// The secret that was checked.
@@ -5336,10 +6176,14 @@ pub struct GooglePlayCredentialsTestResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub service_account_email: Option<String>,
     pub checked_at: i64,
+    /// The same in one line, when it failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<StoreProblem>,
 }
 
 /// Publish work for the runner, fetched with the job-scoped grant.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct RunnerPublishPlan {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub changelog: Option<String>,
@@ -5366,7 +6210,8 @@ pub struct RunnerPublishPlan {
 }
 
 /// The store submissions a rehearsal checks without making them.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct RunnerRehearsalPlan {
     /// Publishing is off for the build's workflow, so there is nothing to
     /// check. The top-level `disabled` is always set for a rehearsal.
@@ -5379,7 +6224,8 @@ pub struct RunnerRehearsalPlan {
 }
 
 /// One check a rehearsal ran, as the runner reports it.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct RehearsalCheck {
     /// Stable identifier, such as `play_validate` or `asc_validate`.
     pub code: String,
@@ -5391,17 +6237,19 @@ pub struct RehearsalCheck {
 
 /// `POST /v1/runners/{runner_id}/jobs/{job_id}/rehearsal` — what a
 /// rehearsal found for one store.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct RunnerRehearsalReport {
     pub store: PublishStore,
-    #[schema(required = true)]
+    #[cfg_attr(feature = "openapi", schema(required = true))]
     pub checks: Vec<RehearsalCheck>,
 }
 
 /// `POST /v1/runners/{runner_id}/jobs/{job_id}/app-store-preflight` — the
 /// signed IPA's identity, so Oore can read what App Store Connect already
 /// has for it before the upload.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct RunnerAppStorePreflightRequest {
     pub bundle_id: String,
     /// CFBundleShortVersionString.
@@ -5410,7 +6258,8 @@ pub struct RunnerAppStorePreflightRequest {
 
 /// What App Store Connect already has for an IPA's app and version. The
 /// runner turns it into pre-flight findings with the fix for its project.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct RunnerAppStorePreflightResponse {
     /// Whether App Store Connect has an app record for the bundle ID.
     pub app_found: bool,
@@ -5433,27 +6282,30 @@ pub struct RunnerAppStorePreflightResponse {
 
 /// The rehearsal findings for a store: the runner's checks plus what Oore
 /// reads from the store itself.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct RunnerRehearsalReportResponse {
-    #[schema(required = true)]
+    #[cfg_attr(feature = "openapi", schema(required = true))]
     pub checks: Vec<StoreReadinessItem>,
 }
 
 /// `GET /v1/builds/{build_id}/rehearsal`.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct BuildRehearsalResponse {
     pub build_id: String,
     /// Blocking findings first, then warnings, then passed checks.
-    #[schema(required = true)]
+    #[cfg_attr(feature = "openapi", schema(required = true))]
     pub checks: Vec<StoreReadinessItem>,
     /// The stores whose submission was checked. A store the pipeline
     /// publishes to but that is missing here was not reached, such as when
     /// the build failed first.
-    #[schema(required = true)]
+    #[cfg_attr(feature = "openapi", schema(required = true))]
     pub stores: Vec<ReleaseStore>,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum PublishStore {
     GooglePlay,
@@ -5461,26 +6313,29 @@ pub enum PublishStore {
 }
 
 /// A stored artifact of the build a retry job reuses.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct RunnerRetryArtifact {
     pub id: String,
     pub name: String,
     pub artifact_type: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checksum: Option<String>,
-    #[schema(value_type = Object)]
+    #[cfg_attr(feature = "openapi", schema(value_type = Object))]
     pub metadata: serde_json::Value,
     /// Short-lived download URL, relative to the daemon for local storage.
     pub download_url: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct RunnerRetryArtifactsResponse {
     pub artifacts: Vec<RunnerRetryArtifact>,
 }
 
 /// Outcome of a store upload, reported by the runner.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct RunnerPublishResult {
     pub store: PublishStore,
     /// Store track as sent to the store (for Play: internal, alpha, beta, production or custom).
@@ -5512,74 +6367,16 @@ pub struct RunnerPublishResult {
     pub listing: Option<Vec<AppStoreListing>>,
 }
 
-// ── Pipeline Android signing types ──────────────────────────────
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum AndroidSigningBuildType {
     Debug,
     Release,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default, ToSchema)]
-pub struct AndroidSigningProfileInput {
-    #[serde(default)]
-    pub enabled: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub keystore_filename: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub keystore_base64: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub store_password: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub key_alias: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub key_password: Option<String>,
-    /// Sign with this identity from the app's signing library. Omit to keep
-    /// the current choice; an empty string clears it. A keystore upload
-    /// replaces the choice and is added to the library.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub identity_id: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default, ToSchema)]
-pub struct UpdatePipelineAndroidSigningRequest {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub debug: Option<AndroidSigningProfileInput>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub release: Option<AndroidSigningProfileInput>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct AndroidSigningProfile {
-    pub build_type: AndroidSigningBuildType,
-    pub enabled: bool,
-    pub has_keystore: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub keystore_filename: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub keystore_checksum: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub key_alias: Option<String>,
-    pub has_store_password: bool,
-    pub has_key_password: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub updated_at: Option<i64>,
-    /// The signing library identity this build type signs with.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub identity_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub identity_name: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct PipelineAndroidSigningResponse {
-    pub pipeline_id: String,
-    pub debug: AndroidSigningProfile,
-    pub release: AndroidSigningProfile,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct RunnerAndroidSigningProfile {
     pub build_type: AndroidSigningBuildType,
     pub enabled: bool,
@@ -5590,7 +6387,8 @@ pub struct RunnerAndroidSigningProfile {
     pub key_password: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct RunnerAndroidSigningResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub debug: Option<RunnerAndroidSigningProfile>,
@@ -5598,10 +6396,9 @@ pub struct RunnerAndroidSigningResponse {
     pub release: Option<RunnerAndroidSigningProfile>,
 }
 
-// ── Project credential library ──────────────────────────────────
-
 /// What a signing identity in a project's credential library signs with.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum SigningIdentityKind {
     /// An Android keystore and key, for release builds.
@@ -5610,8 +6407,14 @@ pub enum SigningIdentityKind {
     IosDistribution,
 }
 
+impl_string_enum!(SigningIdentityKind, err = "signing identity kind", {
+    AndroidKeystore => "android_keystore",
+    IosDistribution => "ios_distribution",
+});
+
 /// Where a signing identity is used.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct SigningIdentityUse {
     pub pipeline_id: String,
     pub pipeline_name: String,
@@ -5620,7 +6423,8 @@ pub struct SigningIdentityUse {
 }
 
 /// A pipeline whose own signing picks a signing identity.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct SigningIdentityPipelineUse {
     pub pipeline_id: String,
     pub pipeline_name: String,
@@ -5630,7 +6434,8 @@ pub struct SigningIdentityPipelineUse {
 }
 
 /// A provisioning profile in an iOS signing identity, without its contents.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct SigningIdentityProfile {
     pub bundle_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -5642,7 +6447,8 @@ pub struct SigningIdentityProfile {
 }
 
 /// A named signing identity. Key material is never returned.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct SigningIdentity {
     pub id: String,
     pub project_id: String,
@@ -5677,12 +6483,54 @@ pub struct SigningIdentity {
     pub updated_at: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ListSigningIdentitiesResponse {
     pub identities: Vec<SigningIdentity>,
 }
 
-#[derive(Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ExpiringSigningKind {
+    /// A distribution certificate.
+    Certificate,
+    /// A provisioning profile.
+    Profile,
+}
+
+/// A certificate or provisioning profile that expires soon or already has.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct ExpiringSigning {
+    /// Stays the same for the same file.
+    pub key: String,
+    pub project_id: String,
+    pub project_name: String,
+    pub kind: ExpiringSigningKind,
+    /// The app a profile is for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_id: Option<String>,
+    /// Name of the signing identity or pipeline that holds the file.
+    pub name: String,
+    /// Set when the file is in the app's signing library.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_id: Option<String>,
+    /// Set when the file is kept on a pipeline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pipeline_id: Option<String>,
+    pub expires_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct ListExpiringSigningResponse {
+    /// Soonest first; what already expired comes before the rest.
+    pub signing: Vec<ExpiringSigning>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct AndroidKeystoreInput {
     pub keystore_filename: String,
     pub keystore_base64: String,
@@ -5691,13 +6539,15 @@ pub struct AndroidKeystoreInput {
     pub key_password: String,
 }
 
-#[derive(Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct IosProfileInput {
     pub profile_filename: String,
     pub profile_base64: String,
 }
 
-#[derive(Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct IosDistributionInput {
     pub p12_filename: String,
     pub p12_base64: String,
@@ -5707,7 +6557,8 @@ pub struct IosDistributionInput {
 }
 
 /// Create a signing identity. Set the input matching `kind`.
-#[derive(Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct CreateSigningIdentityRequest {
     pub name: String,
     pub kind: SigningIdentityKind,
@@ -5717,26 +6568,65 @@ pub struct CreateSigningIdentityRequest {
     pub ios: Option<IosDistributionInput>,
 }
 
-/// Rename an identity, or replace its material (the whole input for its
-/// kind).
-#[derive(Clone, Serialize, Deserialize, ToSchema)]
+/// Change a stored Android keystore. What is left out stays as it is.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct UpdateAndroidKeystoreInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keystore_filename: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keystore_base64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_password: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_alias: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_password: Option<String>,
+}
+
+/// Change a stored iOS certificate or its profiles. What is left out stays
+/// as it is.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct UpdateIosDistributionInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p12_filename: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p12_base64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p12_password: Option<String>,
+    /// New provisioning profiles. They take the place of all stored ones,
+    /// except those `keep_bundle_ids` names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profiles: Option<Vec<IosProfileInput>>,
+    /// Bundle IDs whose stored profile stays. A new profile for the same
+    /// bundle ID wins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_bundle_ids: Option<Vec<String>>,
+}
+
+/// Rename an identity, or change its material.
+#[derive(Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct UpdateSigningIdentityRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub android: Option<AndroidKeystoreInput>,
+    pub android: Option<UpdateAndroidKeystoreInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ios: Option<IosDistributionInput>,
+    pub ios: Option<UpdateIosDistributionInput>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct SigningIdentityResponse {
     pub identity: SigningIdentity,
 }
 
 /// Settings a pipeline keeps for one workflow of its file. Unset fields
 /// follow the file, then the pipeline.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct PipelineWorkflowSettings {
     pub workflow: String,
     /// Replaces the file's `signing.android`.
@@ -5746,7 +6636,7 @@ pub struct PipelineWorkflowSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ios_identity_id: Option<String>,
     /// `false` stops every store upload for the workflow. Unset follows
-    /// the file and the pipeline's Publish settings.
+    /// the file and the pipeline's saved upload settings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub publish_enabled: Option<bool>,
     /// Replaces the pipeline's approval policy for the workflow's builds.
@@ -5761,14 +6651,16 @@ pub struct PipelineWorkflowSettings {
     pub updated_at: Option<i64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ListPipelineWorkflowSettingsResponse {
     pub pipeline_id: String,
     pub settings: Vec<PipelineWorkflowSettings>,
 }
 
 /// Replace one workflow's settings. Omitted fields are cleared.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct UpdatePipelineWorkflowSettingsRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub android_identity_id: Option<String>,
@@ -5782,9 +6674,8 @@ pub struct UpdatePipelineWorkflowSettingsRequest {
     pub testflight_groups: Option<Vec<String>>,
 }
 
-// ── Pipeline iOS signing types ──────────────────────────────────
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default, ToSchema)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum IosSigningMode {
     #[default]
@@ -5798,7 +6689,8 @@ pub enum IosSigningMode {
 /// `ad_hoc` IPAs install on registered devices through Oore. `app_store` IPAs
 /// are signed with an App Store distribution profile and can only be uploaded
 /// to App Store Connect for TestFlight or App Store release.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default, ToSchema)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum IosExportMethod {
     #[default]
@@ -5806,14 +6698,12 @@ pub enum IosExportMethod {
     AppStore,
 }
 
-impl IosExportMethod {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::AdHoc => "ad_hoc",
-            Self::AppStore => "app_store",
-        }
-    }
+impl_string_enum!(IosExportMethod, as_str, {
+    AdHoc => "ad_hoc",
+    AppStore => "app_store",
+});
 
+impl IosExportMethod {
     /// Parses a stored value. Unknown values fall back to ad hoc so a newer
     /// database never makes an older daemon produce App Store builds.
     pub fn from_stored(raw: &str) -> Self {
@@ -5824,164 +6714,8 @@ impl IosExportMethod {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize, Default, ToSchema)]
-pub struct IosCertificateInput {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub p12_filename: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub p12_base64: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub p12_password: Option<String>,
-}
-
-impl fmt::Debug for IosCertificateInput {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("IosCertificateInput")
-            .field("p12_filename", &self.p12_filename)
-            .field("p12_base64", &"[REDACTED]")
-            .field("p12_password", &"[REDACTED]")
-            .finish()
-    }
-}
-
-#[derive(Clone, Serialize, Deserialize, Default, ToSchema)]
-pub struct IosProvisioningProfileInput {
-    pub bundle_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub profile_filename: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub profile_base64: Option<String>,
-}
-
-impl fmt::Debug for IosProvisioningProfileInput {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("IosProvisioningProfileInput")
-            .field("bundle_id", &self.bundle_id)
-            .field("profile_filename", &self.profile_filename)
-            .field("profile_base64", &"[REDACTED]")
-            .finish()
-    }
-}
-
-#[derive(Clone, Serialize, Deserialize, Default, ToSchema)]
-pub struct IosApiCredentialInput {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub key_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub issuer_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub private_key_base64: Option<String>,
-}
-
-impl fmt::Debug for IosApiCredentialInput {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("IosApiCredentialInput")
-            .field("key_id", &self.key_id)
-            .field("issuer_id", &self.issuer_id)
-            .field("private_key_base64", &"[REDACTED]")
-            .finish()
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default, ToSchema)]
-pub struct IosBundleProfileMappingInput {
-    pub bundle_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub profile_filename: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default, ToSchema)]
-pub struct UpdatePipelineIosSigningRequest {
-    #[serde(default)]
-    pub enabled: bool,
-    pub mode: IosSigningMode,
-    /// Omit to keep the stored export method. Changing it discards stored
-    /// provisioning profiles because ad hoc and App Store profiles differ.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub export_method: Option<IosExportMethod>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub team_id: Option<String>,
-    #[serde(default)]
-    pub bundle_ids: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub certificate: Option<IosCertificateInput>,
-    #[serde(default)]
-    pub provisioning_profiles: Vec<IosProvisioningProfileInput>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub api_credentials: Option<IosApiCredentialInput>,
-    /// Use a shared App Store Connect key instead of the pipeline's own.
-    /// Omit to keep the current choice; an empty string switches back to the
-    /// pipeline's own key.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub shared_api_key_id: Option<String>,
-    /// Manual mode: sign with this identity from the app's signing library,
-    /// which then sets the team, export method and bundle IDs. Omit to keep
-    /// the current choice; an empty string clears it. A certificate upload
-    /// replaces the choice and is added to the library.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub identity_id: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct IosProvisioningProfileSummary {
-    pub bundle_id: String,
-    pub has_profile: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub profile_filename: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub profile_uuid: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub profile_name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub team_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub expires_at: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub checksum: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct PipelineIosSigningResponse {
-    pub pipeline_id: String,
-    pub enabled: bool,
-    pub mode: IosSigningMode,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub team_id: Option<String>,
-    pub export_method: IosExportMethod,
-    #[serde(default)]
-    #[schema(required = true)]
-    pub bundle_ids: Vec<String>,
-    pub has_p12: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub p12_filename: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub p12_fingerprint: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub p12_expires_at: Option<i64>,
-    pub has_p12_password: bool,
-    /// Whether the pipeline stores its own App Store Connect API key.
-    pub has_api_key: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub api_key_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub api_issuer_id: Option<String>,
-    /// The shared App Store Connect key in use. When set it takes the place of
-    /// the pipeline's own key, which stays stored for switching back.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub shared_api_key: Option<AppStoreConnectKeySummary>,
-    #[serde(default)]
-    #[schema(required = true)]
-    pub provisioning_profiles: Vec<IosProvisioningProfileSummary>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub updated_at: Option<i64>,
-    /// Manual mode: the signing library identity iOS builds sign with.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub identity_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub identity_name: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct RunnerIosProvisioningProfile {
     pub bundle_id: String,
     pub profile_filename: String,
@@ -5992,7 +6726,8 @@ pub struct RunnerIosProvisioningProfile {
     pub profile_name: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct RunnerIosSigningBundle {
     pub enabled: bool,
     pub mode: IosSigningMode,
@@ -6005,89 +6740,45 @@ pub struct RunnerIosSigningBundle {
     pub provisioning_profiles: Vec<RunnerIosProvisioningProfile>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct RunnerIosSigningResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bundle: Option<RunnerIosSigningBundle>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct RegisteredIosDevice {
-    pub id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub device_id: Option<String>,
-    pub udid: String,
-    pub name: String,
-    pub platform: String,
-    pub status: String,
-    pub added_at: i64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub last_synced_at: Option<i64>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct ListPipelineIosDevicesResponse {
-    pub pipeline_id: String,
-    #[serde(default)]
-    #[schema(required = true)]
-    pub devices: Vec<RegisteredIosDevice>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct RegisterIosDeviceRequest {
-    pub udid: String,
-    pub name: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub platform: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct RegisterIosDeviceResponse {
-    pub pipeline_id: String,
-    pub device: RegisteredIosDevice,
-    pub profile_sync_triggered: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct SyncPipelineIosSigningResponse {
-    pub pipeline_id: String,
-    pub ok: bool,
-    pub updated_profiles: usize,
-    #[serde(default)]
-    #[schema(required = true)]
-    pub synced_bundle_ids: Vec<String>,
-    #[serde(default)]
-    #[schema(required = true)]
-    pub warnings: Vec<String>,
-}
-
-// ── Shared App Store Connect API keys ──────────────────────────
-
 /// An App Store Connect API key stored once for the instance. Pipelines that
 /// sign or publish for the same Apple team can use it instead of their own key.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct AppStoreConnectKeySummary {
     pub id: String,
     pub name: String,
     pub key_id: String,
     pub issuer_id: String,
+    /// The app the key belongs to. Absent for a key every app can use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
     /// Pipelines whose iOS signing uses this key.
     pub pipeline_count: i64,
     pub created_at: i64,
     pub updated_at: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ListAppStoreConnectKeysResponse {
     pub keys: Vec<AppStoreConnectKeySummary>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct AppStoreConnectKeyResponse {
     pub key: AppStoreConnectKeySummary,
 }
 
-#[derive(Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct CreateAppStoreConnectKeyRequest {
     pub name: String,
@@ -6095,22 +6786,17 @@ pub struct CreateAppStoreConnectKeyRequest {
     pub issuer_id: String,
     /// Base64 of the `.p8` file downloaded from App Store Connect.
     pub private_key_base64: String,
+    /// The app that owns the key. Without it, every app can use the key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
 }
 
-impl fmt::Debug for CreateAppStoreConnectKeyRequest {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CreateAppStoreConnectKeyRequest")
-            .field("name", &self.name)
-            .field("key_id", &self.key_id)
-            .field("issuer_id", &self.issuer_id)
-            .field("private_key_base64", &"[REDACTED]")
-            .finish()
-    }
-}
+impl_redacted_debug!(CreateAppStoreConnectKeyRequest { name, key_id, issuer_id, project_id, redacted private_key_base64 });
 
 /// Rename a shared key or replace it. Omitted fields keep their stored value;
 /// a new `key_id` requires a new private key.
-#[derive(Clone, Serialize, Deserialize, Default, ToSchema)]
+#[derive(Clone, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct UpdateAppStoreConnectKeyRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -6123,43 +6809,65 @@ pub struct UpdateAppStoreConnectKeyRequest {
     pub private_key_base64: Option<String>,
 }
 
-impl fmt::Debug for UpdateAppStoreConnectKeyRequest {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("UpdateAppStoreConnectKeyRequest")
-            .field("name", &self.name)
-            .field("key_id", &self.key_id)
-            .field("issuer_id", &self.issuer_id)
-            .field(
-                "private_key_base64",
-                &self.private_key_base64.as_ref().map(|_| "[REDACTED]"),
-            )
-            .finish()
-    }
+impl_redacted_debug!(UpdateAppStoreConnectKeyRequest { name, key_id, issuer_id, redacted_opt private_key_base64 });
+
+/// What Oore last heard from a store with an account.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct StoreReadStatus {
+    /// Oore is reading the store now, or is about to.
+    pub reading: bool,
+    /// When the store last answered or refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked_at: Option<i64>,
+    /// What is wrong, unless a read of it is under way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<StoreProblem>,
 }
 
-// ── App store connections ───────────────────────────────────────
+/// A pipeline with saved settings that upload with the app's account.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct ProjectStoreUpload {
+    pub pipeline_id: String,
+    pub pipeline_name: String,
+    pub store: PublishStore,
+    /// Whether its builds upload while the app is connected. A workflow file
+    /// that asks for an upload gets one either way.
+    pub enabled: bool,
+}
 
 /// An app's Google Play connection: the service account key its pipelines
 /// upload with, and the app's package.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ProjectGooglePlayConnection {
-    /// Name of the secret holding the service account JSON key, resolved in
-    /// the app's scope, then the instance's.
+    /// Name of the secret holding the service account JSON key.
     pub service_account_secret: String,
+    /// The exact stored secret, by its ID in `GET /v1/credentials`. Absent
+    /// while nothing with that name is stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_id: Option<String>,
+    /// The service account's email.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    /// Whether the secret is stored for the whole organization.
+    pub shared: bool,
     /// Whether that secret exists in the app or the instance.
     pub service_account_secret_present: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub package_name: Option<String>,
-    /// The latest connection test, while the key it checked is still the
-    /// one the secret name resolves to.
+    /// The latest connection test, while the key it checked is unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_check: Option<GooglePlayCredentialsTestResponse>,
+    pub status: StoreReadStatus,
     pub updated_at: i64,
 }
 
 /// An app's App Store Connect connection: a stored API key and the app's
 /// bundle ID.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ProjectAppStoreConnection {
     pub key: AppStoreConnectKeySummary,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -6167,12 +6875,14 @@ pub struct ProjectAppStoreConnection {
     /// The latest connection test, while the key is unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_check: Option<AppStoreConnectionTestResponse>,
+    pub status: StoreReadStatus,
     pub updated_at: i64,
 }
 
 /// A pipeline of the app that uploads with its own credentials instead of
 /// the app's connection.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ProjectStoreOverride {
     pub pipeline_id: String,
     pub pipeline_name: String,
@@ -6182,7 +6892,8 @@ pub struct ProjectStoreOverride {
 }
 
 /// `GET /v1/projects/{project_id}/stores`
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ProjectStoresResponse {
     pub project_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -6191,21 +6902,482 @@ pub struct ProjectStoresResponse {
     pub app_store: Option<ProjectAppStoreConnection>,
     /// Pipelines that keep their own credentials.
     #[serde(default)]
-    #[schema(required = true)]
+    #[cfg_attr(feature = "openapi", schema(required = true))]
     pub overrides: Vec<ProjectStoreOverride>,
+    /// Pipelines whose saved settings use the app's Google Play account.
+    #[serde(default)]
+    #[cfg_attr(feature = "openapi", schema(required = true))]
+    pub uploads: Vec<ProjectStoreUpload>,
+}
+
+/// `GET /v1/projects/{project_id}/firebase`
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct ProjectFirebaseResponse {
+    pub project_id: String,
+    /// Absent until the app is connected to Firebase.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection: Option<ProjectFirebaseConnection>,
+}
+
+/// The Firebase project an app reports its crashes to.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct ProjectFirebaseConnection {
+    /// The secret holding the service account JSON key.
+    pub service_account_secret: String,
+    /// The exact stored secret, by its ID in `GET /v1/credentials`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_id: Option<String>,
+    /// The service account's email.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    /// Whether the secret is stored for the whole organization.
+    pub shared: bool,
+    /// Whether the app can read a secret with that name.
+    pub service_account_secret_present: bool,
+    pub apps: Vec<ProjectFirebaseApp>,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct ProjectFirebaseApp {
+    /// `android` or `ios`.
+    pub platform: String,
+    /// Such as `1:1234567890:android:321abc456def7890`.
+    pub app_id: String,
+    /// When Oore last read Crashlytics for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_at: Option<i64>,
+    /// Why the newest read failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub status: StoreReadStatus,
+}
+
+/// `GET /v1/projects/{project_id}/firebase/apps`: the Firebase apps a stored
+/// service account can see, to pick from.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct ListFirebaseAppsResponse {
+    pub apps: Vec<FirebaseAppChoice>,
+    /// Why the list may be empty or short.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<StoreProblem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct FirebaseAppChoice {
+    /// `android` or `ios`.
+    pub platform: String,
+    /// Such as `1:1234567890:android:321abc456def7890`.
+    pub app_id: String,
+    /// The package name or bundle ID.
+    pub identifier: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// The Firebase project it is in.
+    pub firebase_project: String,
+}
+
+/// `PUT /v1/projects/{project_id}/firebase`. At least one app ID is needed.
+/// An app that Google refuses is saved too, with the problem in its status.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct UpdateProjectFirebaseRequest {
+    /// Name of the secret with the service account key: the app's own before
+    /// a shared one. Not needed with `credential_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_account_secret: Option<String>,
+    /// The exact stored secret, by its ID in `GET /v1/credentials`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub android_app_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ios_app_id: Option<String>,
+}
+
+/// `GET /v1/projects/{project_id}/version-use`
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct ProjectVersionUseResponse {
+    pub project_id: String,
+    /// Whether the app is connected to Firebase, which counts all of this.
+    pub connected: bool,
+    pub stores: Vec<StoreVersionUse>,
+}
+
+/// Who has each version of an app on one store.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct StoreVersionUse {
+    pub store: ReleaseStore,
+    /// The UTC days of every version's `shares`, oldest first. The last one is
+    /// today, which is not over.
+    pub days: Vec<String>,
+    /// Newest version first.
+    pub versions: Vec<VersionUse>,
+    /// How often the whole app crashed, and on what. Absent until it was read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crashes: Option<CrashlyticsCrashes>,
+    /// When Crashlytics said this. Absent until it was first read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_at: Option<i64>,
+    /// Why the newest read failed; the numbers are then from `read_at`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Who has one build of an app and how it does for them. Crashlytics counts
+/// installations of the app that opened it, not everyone who has it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct VersionUse {
+    pub version_name: String,
+    /// Android version code or iOS build number.
+    pub build: String,
+    /// Devices that opened it in the last 7 days.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub devices: Option<i64>,
+    /// The part of those devices it never crashed on, 0..1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crash_free: Option<f64>,
+    /// Its part of the devices that opened the app, for each of the store's
+    /// `days`, 0..1. A device that updated counts in both versions that day.
+    #[serde(default)]
+    pub shares: Vec<Option<f64>>,
+    /// The older version most devices had, over the days this one is out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compared: Option<VersionComparison>,
+    /// Crashes and ANRs first seen in it or back in it, most devices first,
+    /// up to 10. Absent for versions that are not among the 3 newest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_issues: Option<Vec<VersionIssue>>,
+}
+
+/// How often an app crashed on one store, as Crashlytics counts it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct CrashlyticsCrashes {
+    /// The part of its devices it never crashed on in the last 7 days, 0..1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crash_free_users: Option<f64>,
+    /// `crash_free_users` for each of the store's `days`.
+    pub crash_free_days: Vec<Option<f64>>,
+    /// Open crashes and ANRs of the last 7 days in every version, most
+    /// devices first, up to 25.
+    pub issues: Vec<CrashlyticsIssue>,
+    /// The same of errors the app caught and reported, after which it went
+    /// on. Absent until they were read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub non_fatals: Option<Vec<CrashlyticsIssue>>,
+}
+
+/// An open crash, ANR or caught error of an app, in whichever versions it happens.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct CrashlyticsIssue {
+    pub id: String,
+    /// `crash`, `anr`, or `non_fatal`: an error the app caught and reported.
+    pub kind: String,
+    /// Usually the file or method it happened in.
+    pub title: String,
+    /// Usually the error.
+    pub subtitle: String,
+    /// Devices it happened on in the last 7 days.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub devices: Option<i64>,
+    /// Times it happened in the last 7 days.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub events: Option<i64>,
+    /// The oldest and the newest version it was seen in, by name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_at: Option<i64>,
+    /// The issue in the Firebase console.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+/// `GET /v1/projects/{project_id}/crashes`: the open crashes and ANRs of one
+/// version, or its non-fatal errors, in the last 7 days, most devices first, up to 100.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct ListCrashesResponse {
+    pub crashes: Vec<CrashlyticsIssue>,
+}
+
+/// One crash, ANR or caught error of an app: what Crashlytics counts of it, over the last
+/// 7 days, and its newest reports.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct CrashReport {
+    pub issue: CrashlyticsIssue,
+    /// `open`, `closed` or `muted` in Crashlytics.
+    pub state: String,
+    /// What Crashlytics noticed: `early` (soon after the app starts),
+    /// `fresh`, `regressed` (closed before, and back) or `repetitive` (often
+    /// on the same device).
+    pub signals: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_seen_at: Option<i64>,
+    /// Each of the last 7 UTC days, oldest first. The last one is today,
+    /// which is not over.
+    pub days: Vec<CrashReach>,
+    /// The versions it happened in, whichever version was asked for. Named as
+    /// `version` takes them, such as `2.4.0 (141)`.
+    pub versions: Vec<CrashReach>,
+    pub devices: Vec<CrashReach>,
+    pub systems: Vec<CrashReach>,
+    /// The newest reports, up to 50. Of a frequent crash Google keeps a part.
+    pub events: Vec<CrashEventSummary>,
+    /// The stack trace of the newest report as text. Email addresses, long
+    /// numbers, tokens and what follows `?` in links are taken out of its
+    /// messages. An AI explanation is written from this text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stack_trace: Option<String>,
+}
+
+/// How often a crash happened on a day, in a version or on a kind of device.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct CrashReach {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub events: Option<i64>,
+    /// Devices it happened on; approximate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub devices: Option<i64>,
+}
+
+/// One report of a crash, from one device.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct CrashEventSummary {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<i64>,
+    /// Such as `2.4.0 (141)`.
+    pub version: String,
+    pub device: String,
+    /// Such as `Android (14)`.
+    pub system: String,
+}
+
+/// Everything one device reported about a crash.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct CrashEvent {
+    pub event: CrashEventSummary,
+    /// The exceptions first, then the threads that crashed or are blamed,
+    /// then the other threads.
+    pub traces: Vec<CrashTrace>,
+    /// Such as `arm64`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub architecture: Option<String>,
+    /// `foreground` or `background`, as the app said it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_state: Option<String>,
+    /// `portrait` or `landscape`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orientation: Option<String>,
+    /// The device is jailbroken or rooted.
+    #[serde(default)]
+    pub modified_system: bool,
+    /// Bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_free: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_used: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_free: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_used: Option<i64>,
+    /// What the app recorded about the person and what they did. Absent for
+    /// someone who may not run builds in the app.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<CrashSession>,
+}
+
+/// The stack of an exception, an error or a thread.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct CrashTrace {
+    /// The exception, or the thread's name.
+    pub title: String,
+    /// What the exception said.
+    pub message: String,
+    /// `exception` or `thread`.
+    pub kind: String,
+    /// The exception before this one was thrown because of it.
+    #[serde(default)]
+    pub caused_previous: bool,
+    /// Where it crashed, or where Crashlytics sees the fault.
+    #[serde(default)]
+    pub blamed: bool,
+    pub frames: Vec<CrashFrame>,
+}
+
+/// One call in a stack, the innermost first.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct CrashFrame {
+    pub symbol: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<i64>,
+    /// The library it is in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub library: Option<String>,
+    /// The app's own code, not a library's or the system's.
+    #[serde(default)]
+    pub own: bool,
+    /// The frame Crashlytics sees the fault in.
+    #[serde(default)]
+    pub blamed: bool,
+}
+
+/// What an app recorded before it crashed. It can name a person.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct CrashSession {
+    /// The ID the app gave its user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<String>,
+    /// The app's custom keys.
+    pub keys: Vec<CrashKey>,
+    /// Log lines, oldest first.
+    pub logs: Vec<CrashMoment>,
+    /// Analytics events, oldest first.
+    pub breadcrumbs: Vec<CrashMoment>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct CrashKey {
+    pub name: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct CrashMoment {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<i64>,
+    pub text: String,
+}
+
+/// `POST /v1/projects/{project_id}/crashes/{crash_id}/explanation`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct ExplainCrashRequest {
+    /// Write a new explanation even when one exists. Ignored for one written
+    /// in the last 5 minutes.
+    #[serde(default)]
+    pub refresh: bool,
+}
+
+/// A language model's explanation of a crash and how to fix it, written from
+/// its stack trace and where it happens. The text is model-written: check it
+/// before acting on it. `cause` and `fix_steps` may hold `backticks` around
+/// code.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct CrashExplanation {
+    pub crash_id: String,
+    pub status: ExplanationStatus,
+    /// One sentence: what goes wrong. Set when `ready`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    /// Why, in a few sentences. Set when `ready`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<String>,
+    /// What to do about it, in order. May be empty.
+    #[serde(default)]
+    pub fix_steps: Vec<String>,
+    /// A short example of the fix. The model has not seen the app's code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub example: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<ExplanationConfidence>,
+    /// The lines of the stack trace it rests on, exactly as sent.
+    #[serde(default)]
+    pub relevant_lines: Vec<String>,
+    pub provider: AiProvider,
+    pub model: String,
+    /// User ID of who asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_by: Option<String>,
+    pub requested_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<i64>,
+    /// Set when `failed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ExplanationError>,
+}
+
+/// An older version over the same days, so both rates mean the same.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct VersionComparison {
+    pub version_name: String,
+    pub build: String,
+    pub devices: i64,
+    pub crash_free: f64,
+}
+
+/// A crash or ANR Crashlytics grouped.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct VersionIssue {
+    pub id: String,
+    /// `crash` or `anr`.
+    pub kind: String,
+    /// Usually the file or method it happened in.
+    pub title: String,
+    /// Usually the error.
+    pub subtitle: String,
+    /// Closed in Crashlytics before, and back in this version.
+    pub regressed: bool,
+    /// Devices it happened on in the last 7 days.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub devices: Option<i64>,
+    /// The issue in the Firebase console.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
 }
 
 /// `PUT /v1/projects/{project_id}/stores/google-play`
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct UpdateProjectGooglePlayConnectionRequest {
-    pub service_account_secret: String,
+    /// Name of the secret with the service account key: the app's own before
+    /// a shared one. Not needed with `credential_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_account_secret: Option<String>,
+    /// The exact stored secret, by its ID in `GET /v1/credentials`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub package_name: Option<String>,
+    /// Also turn uploads on for the pipelines in `uploads` that have them
+    /// off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_on_uploads: Option<bool>,
 }
 
 /// `PUT /v1/projects/{project_id}/stores/app-store`
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct UpdateProjectAppStoreConnectionRequest {
     /// A stored App Store Connect key, from `GET /v1/app-store-connect-keys`.
@@ -6216,7 +7388,8 @@ pub struct UpdateProjectAppStoreConnectionRequest {
 
 /// Outcome of an App Store Connect connection test. A failed test is a
 /// normal answer, with Apple's reason in `message`.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct AppStoreConnectionTestResponse {
     pub ok: bool,
     /// What passed, or the exact failure.
@@ -6224,12 +7397,14 @@ pub struct AppStoreConnectionTestResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bundle_id: Option<String>,
     pub checked_at: i64,
+    /// The same in one line, when it failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<StoreProblem>,
 }
 
-// ── Pipeline App Store publishing types ─────────────────────────
-
 /// Where an App Store Connect upload goes once Apple finishes processing it.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default, ToSchema)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum AppStoreDestination {
     /// Add the build to the named TestFlight groups.
@@ -6239,24 +7414,14 @@ pub enum AppStoreDestination {
     AppStore,
 }
 
-impl AppStoreDestination {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Testflight => "testflight",
-            Self::AppStore => "app_store",
-        }
-    }
-
-    pub fn from_stored(raw: &str) -> Self {
-        match raw {
-            "app_store" => Self::AppStore,
-            _ => Self::Testflight,
-        }
-    }
-}
+impl_string_enum!(AppStoreDestination, as_str, {
+    Testflight => "testflight",
+    AppStore => "app_store",
+});
 
 /// Release notes for one App Store Connect locale, such as `en-US`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct AppStoreReleaseNote {
     pub locale: String,
     pub whats_new: String,
@@ -6264,7 +7429,8 @@ pub struct AppStoreReleaseNote {
 
 /// One language of an App Store listing, read from the repository. Absent
 /// fields are left as they are in App Store Connect.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct AppStoreListing {
     pub locale: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -6283,18 +7449,19 @@ pub struct AppStoreListing {
 /// publish target. Uploads use the app's App Store Connect connection (or,
 /// without one or with `upload_with_signing_key`, the API key from the
 /// pipeline's iOS signing settings) and require the `app_store` export method.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct AppStorePublishConfig {
     pub enabled: bool,
     #[serde(default)]
     pub destination: AppStoreDestination,
     /// TestFlight group names. Used when `destination` is `testflight`.
     #[serde(default)]
-    #[schema(required = true)]
+    #[cfg_attr(feature = "openapi", schema(required = true))]
     pub testflight_groups: Vec<String>,
     /// TestFlight "What to Test" or App Store "What's New", per locale.
     #[serde(default)]
-    #[schema(required = true)]
+    #[cfg_attr(feature = "openapi", schema(required = true))]
     pub release_notes: Vec<AppStoreReleaseNote>,
     /// Export compliance answer set on each processed build.
     #[serde(default)]
@@ -6305,6 +7472,10 @@ pub struct AppStorePublishConfig {
     /// Release the approved version with Apple's seven-day phased release.
     #[serde(default)]
     pub phased_release: bool,
+    /// With `phased_release`: release to everyone early when the version is
+    /// healthy. Omitted means never. An environment's rollout policy replaces it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phased_release_policy: Option<PhasedReleasePolicy>,
     /// When Apple releases an approved version. App Store destination only.
     #[serde(default)]
     pub release_type: AppStoreReleaseType,
@@ -6343,46 +7514,14 @@ pub struct AppStorePublishConfig {
 /// Whether `value` is an RFC 3339 date-time such as `2026-12-01T09:00:00Z`
 /// or `2026-12-01T09:00:00+05:30`, the form App Store Connect takes.
 pub fn is_rfc3339_date_time(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    let digits = |range: std::ops::Range<usize>| {
-        bytes
-            .get(range)
-            .is_some_and(|part| part.iter().all(u8::is_ascii_digit))
-    };
-    if bytes.len() < 20
-        || !digits(0..4)
-        || bytes[4] != b'-'
-        || !digits(5..7)
-        || bytes[7] != b'-'
-        || !digits(8..10)
-        || !matches!(bytes[10], b'T' | b't')
-        || !digits(11..13)
-        || bytes[13] != b':'
-        || !digits(14..16)
-        || bytes[16] != b':'
-        || !digits(17..19)
-    {
-        return false;
-    }
-    let mut rest = &value[19..];
-    if let Some(fraction) = rest.strip_prefix('.') {
-        let end = fraction
-            .find(|character: char| !character.is_ascii_digit())
-            .unwrap_or(fraction.len());
-        if end == 0 {
-            return false;
-        }
-        rest = &fraction[end..];
-    }
-    match rest.as_bytes() {
-        [b'Z' | b'z'] => true,
-        [b'+' | b'-', h1, h2, b':', m1, m2] => [h1, h2, m1, m2].iter().all(|b| b.is_ascii_digit()),
-        _ => false,
-    }
+    // chrono also takes a space between the date and the time.
+    matches!(value.as_bytes().get(10), Some(b'T' | b't'))
+        && chrono::DateTime::parse_from_rfc3339(value).is_ok()
 }
 
 /// When Apple releases a version App Review approved.
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum AppStoreReleaseType {
     /// As soon as App Review approves it (Apple's `AFTER_APPROVAL`).
@@ -6395,15 +7534,13 @@ pub enum AppStoreReleaseType {
     Scheduled,
 }
 
-impl AppStoreReleaseType {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::AfterApproval => "after_approval",
-            Self::Manual => "manual",
-            Self::Scheduled => "scheduled",
-        }
-    }
+impl_string_enum!(AppStoreReleaseType, as_str, {
+    AfterApproval => "after_approval",
+    Manual => "manual",
+    Scheduled => "scheduled",
+});
 
+impl AppStoreReleaseType {
     /// The `releaseType` App Store Connect stores on a version.
     pub fn asc_value(self) -> &'static str {
         match self {
@@ -6414,81 +7551,62 @@ impl AppStoreReleaseType {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct PipelineAppStorePublishResponse {
-    pub pipeline_id: String,
-    pub config: AppStorePublishConfig,
-    /// Whether the pipeline's iOS signing has an App Store Connect API key,
-    /// its own or a shared one.
-    pub has_api_key: bool,
-    /// Whether the pipeline's iOS signing exports App Store IPAs.
-    pub app_store_export: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub updated_at: Option<i64>,
-}
-
 /// App Store Connect API key handed to the runner for `altool` upload.
-#[derive(Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct RunnerAppStoreUploadCredentials {
     pub key_id: String,
     pub issuer_id: String,
     pub private_key_pem: String,
 }
 
-impl fmt::Debug for RunnerAppStoreUploadCredentials {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RunnerAppStoreUploadCredentials")
-            .field("key_id", &self.key_id)
-            .field("issuer_id", &self.issuer_id)
-            .field("private_key_pem", &"[REDACTED]")
-            .finish()
-    }
-}
+impl_redacted_debug!(RunnerAppStoreUploadCredentials { key_id, issuer_id, redacted private_key_pem });
 
 /// What the runner needs to upload the job's IPA to App Store Connect.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct RunnerAppStorePublishPlan {
     pub config: AppStorePublishConfig,
     pub credentials: RunnerAppStoreUploadCredentials,
 }
 
-// ── Build log types ─────────────────────────────────────────────
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum BuildLogStream {
     Stdout,
     Stderr,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct BuildLogChunk {
     pub sequence: i64,
     pub content: String,
-    #[schema(value_type = BuildLogStream)]
+    #[cfg_attr(feature = "openapi", schema(value_type = BuildLogStream))]
     pub stream: String,
 }
 
-// ── Live events (SSE) ───────────────────────────────────────────
-
 /// `build` event on `GET /v1/events`: a build was created or changed.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct BuildChangedEvent {
     pub build_id: String,
     pub project_id: String,
     pub build_number: i64,
-    #[schema(value_type = BuildStatus)]
+    #[cfg_attr(feature = "openapi", schema(value_type = BuildStatus))]
     pub status: String,
     pub updated_at: i64,
 }
 
 /// `runner` event on `GET /v1/events`: a runner was registered, removed,
 /// renamed or changed status. Sent only to users who can read runners.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct RunnerChangedEvent {
     pub runner_id: String,
     pub name: String,
-    #[schema(value_type = RunnerStatus)]
+    #[cfg_attr(feature = "openapi", schema(value_type = RunnerStatus))]
     pub status: String,
     /// True when the runner no longer exists; `status` is its last known one.
     pub removed: bool,
@@ -6496,7 +7614,8 @@ pub struct RunnerChangedEvent {
 
 /// `release` event on `GET /v1/events`: a release was created or its state
 /// or rollout changed.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ReleaseChangedEvent {
     pub release_id: String,
     pub project_id: String,
@@ -6508,10 +7627,21 @@ pub struct ReleaseChangedEvent {
     pub updated_at: i64,
 }
 
+/// `store` event on `GET /v1/events`: Oore began or ended reading one of an
+/// app's stores, or its account changed.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct StoreChangedEvent {
+    pub project_id: String,
+    /// Whether a read is under way.
+    pub reading: bool,
+}
+
 /// `ready` event, the first event on every `GET /v1/events` connection.
 /// Clients refetch once on `ready` after a reconnect, since events sent while
 /// disconnected are not replayed.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct EventStreamReady {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
@@ -6520,58 +7650,46 @@ pub struct EventStreamReady {
 }
 
 /// `resync` event: events were dropped, so clients should refetch.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct EventStreamResync {
     pub reason: String,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct AppendBuildLogsRequest {
     pub chunks: Vec<BuildLogChunk>,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct AppendBuildLogsResponse {
     pub appended: i64,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct BuildLogsResponse {
     pub logs: Vec<BuildLogChunk>,
     pub total: i64,
 }
 
-// ── Retention policy types ───────────────────────────────────────
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum RetentionCleanupTarget {
     ArtifactsOnly,
     Full,
 }
 
-impl fmt::Display for RetentionCleanupTarget {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let s = match self {
-            Self::ArtifactsOnly => "artifacts_only",
-            Self::Full => "full",
-        };
-        f.write_str(s)
-    }
-}
+impl_string_enum!(RetentionCleanupTarget, err = "retention cleanup target", {
+    ArtifactsOnly => "artifacts_only",
+    Full => "full",
+});
 
-impl FromStr for RetentionCleanupTarget {
-    type Err = String;
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "artifacts_only" => Ok(Self::ArtifactsOnly),
-            "full" => Ok(Self::Full),
-            other => Err(format!("unknown retention cleanup target: {other}")),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct RetentionPolicy {
     pub enabled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -6582,7 +7700,7 @@ pub struct RetentionPolicy {
     pub max_artifact_size_bytes: Option<i64>,
     pub cleanup_target: RetentionCleanupTarget,
     #[serde(default)]
-    #[schema(required = true)]
+    #[cfg_attr(feature = "openapi", schema(required = true))]
     pub keep_statuses: Vec<String>,
     pub dry_run: bool,
     pub cleanup_interval_secs: i64,
@@ -6592,12 +7710,14 @@ pub struct RetentionPolicy {
     pub updated_at: Option<i64>,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct RetentionPolicyResponse {
     pub policy: RetentionPolicy,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct UpdateRetentionPolicyRequest {
     pub enabled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -6621,7 +7741,8 @@ fn default_cleanup_interval() -> i64 {
     3600
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ProjectRetentionOverride {
     pub project_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -6642,7 +7763,8 @@ pub struct ProjectRetentionOverride {
     pub updated_at: Option<i64>,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct EffectiveProjectRetentionResponse {
     pub effective: RetentionPolicy,
     pub has_override: bool,
@@ -6650,7 +7772,8 @@ pub struct EffectiveProjectRetentionResponse {
     pub override_fields: Option<ProjectRetentionOverride>,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct UpdateProjectRetentionOverrideRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
@@ -6668,7 +7791,8 @@ pub struct UpdateProjectRetentionOverrideRequest {
     pub artifact_ttl_days: Option<i64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct RetentionCleanupSummary {
     pub builds_expired: i64,
     pub artifacts_deleted: i64,
@@ -6677,16 +7801,16 @@ pub struct RetentionCleanupSummary {
     pub ran_at: i64,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct RetentionCleanupSummaryResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_cleanup: Option<RetentionCleanupSummary>,
 }
 
-// ── Audit Logs ──────────────────────────────────────────────────
-
 /// The kind of activity an audit entry records. The audit log filters on it.
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum AuditLogCategory {
     /// Sign-ins, users, roles, app members and API tokens.
@@ -6700,18 +7824,15 @@ pub enum AuditLogCategory {
     System,
 }
 
-impl AuditLogCategory {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Access => "access",
-            Self::Builds => "builds",
-            Self::Settings => "settings",
-            Self::System => "system",
-        }
-    }
-}
+impl_string_enum!(AuditLogCategory, as_str, {
+    Access => "access",
+    Builds => "builds",
+    Settings => "settings",
+    System => "system",
+});
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct AuditLogEntry {
     pub id: i64,
     pub actor_id: Option<String>,
@@ -6719,6 +7840,15 @@ pub struct AuditLogEntry {
     /// The actor's display name, when they have one.
     #[serde(default)]
     pub actor_name: Option<String>,
+    /// The API token the actor used, when the action came through one.
+    #[serde(default)]
+    pub token_id: Option<String>,
+    /// That token's name when it acted, shown as "via token <name>".
+    #[serde(default)]
+    pub token_name: Option<String>,
+    /// Whether the actor is a person or a service account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_kind: Option<UserKind>,
     pub action: String,
     #[serde(default)]
     pub category: AuditLogCategory,
@@ -6747,13 +7877,15 @@ pub struct AuditLogEntry {
     pub created_at: i64,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ListAuditLogsResponse {
     pub entries: Vec<AuditLogEntry>,
     pub total: i64,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct AuditLogActivityDay {
     /// Calendar day in the caller's time zone, `YYYY-MM-DD`.
     pub date: String,
@@ -6761,7 +7893,8 @@ pub struct AuditLogActivityDay {
 }
 
 /// Audit activity over the most recent days, oldest day first.
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct AuditLogActivityResponse {
     pub days: Vec<AuditLogActivityDay>,
     pub total: i64,
@@ -6771,11 +7904,8 @@ pub struct AuditLogActivityResponse {
     pub problems: i64,
 }
 
-// ── Tests ──────────────────────────────────────────────────────
-
-// ── Notification channel types ──────────────────────────────────
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum NotificationChannelType {
     Webhook,
@@ -6784,31 +7914,15 @@ pub enum NotificationChannelType {
     Slack,
 }
 
-impl fmt::Display for NotificationChannelType {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Webhook => f.write_str("webhook"),
-            Self::Mattermost => f.write_str("mattermost"),
-            Self::Email => f.write_str("email"),
-            Self::Slack => f.write_str("slack"),
-        }
-    }
-}
+impl_string_enum!(NotificationChannelType, err = "notification channel type", {
+    Webhook => "webhook",
+    Mattermost => "mattermost",
+    Email => "email",
+    Slack => "slack",
+});
 
-impl FromStr for NotificationChannelType {
-    type Err = String;
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "webhook" => Ok(Self::Webhook),
-            "mattermost" => Ok(Self::Mattermost),
-            "email" => Ok(Self::Email),
-            "slack" => Ok(Self::Slack),
-            other => Err(format!("unknown notification channel type: {other}")),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum SmtpTlsMode {
     None,
@@ -6816,7 +7930,8 @@ pub enum SmtpTlsMode {
     Tls,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct SmtpConfig {
     pub host: String,
     pub port: u16,
@@ -6829,7 +7944,8 @@ pub struct SmtpConfig {
 
 /// The SMTP settings an operator can read back. The password is never
 /// returned.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct SmtpConfigSummary {
     pub host: String,
     pub port: u16,
@@ -6839,7 +7955,8 @@ pub struct SmtpConfigSummary {
     pub recipients: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct UpdateSmtpConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
@@ -6857,7 +7974,8 @@ pub struct UpdateSmtpConfig {
     pub recipients: Option<Vec<String>>,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum NotificationDeliveryStatus {
     Pending,
@@ -6865,17 +7983,14 @@ pub enum NotificationDeliveryStatus {
     Failed,
 }
 
-impl fmt::Display for NotificationDeliveryStatus {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Pending => f.write_str("pending"),
-            Self::Delivered => f.write_str("delivered"),
-            Self::Failed => f.write_str("failed"),
-        }
-    }
-}
+impl_string_enum!(NotificationDeliveryStatus, display, {
+    Pending => "pending",
+    Delivered => "delivered",
+    Failed => "failed",
+});
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct NotificationChannel {
     pub id: String,
     pub name: String,
@@ -6883,7 +7998,7 @@ pub struct NotificationChannel {
     pub enabled: bool,
     /// Which events trigger this channel. Empty means all.
     #[serde(default)]
-    #[schema(required = true)]
+    #[cfg_attr(feature = "openapi", schema(required = true))]
     pub events: Vec<String>,
     /// Project this channel is scoped to. Absent means the channel receives
     /// events from every project, plus instance-wide events such as runner
@@ -6923,7 +8038,8 @@ pub struct NotificationChannel {
 }
 
 /// Maps a person to the Slack member mentioned in their notifications.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct SlackMention {
     /// Oore sign-in email (manual and API builds, releases) or Git username
     /// (push and merge request builds). Matched without regard to case.
@@ -6932,7 +8048,8 @@ pub struct SlackMention {
     pub member_id: String,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct CreateNotificationChannelRequest {
     pub name: String,
     pub channel_type: NotificationChannelType,
@@ -6967,7 +8084,8 @@ fn default_true() -> bool {
     true
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct UpdateNotificationChannelRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -6999,30 +8117,35 @@ pub struct UpdateNotificationChannelRequest {
     pub slack_channel_id: Option<String>,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct NotificationChannelResponse {
     pub channel: NotificationChannel,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ListNotificationChannelsResponse {
     pub channels: Vec<NotificationChannel>,
     pub total: i64,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct DeleteNotificationChannelResponse {
     pub deleted: bool,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct TestNotificationChannelResponse {
     pub success: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct NotificationDelivery {
     pub id: String,
     pub channel_id: String,
@@ -7040,16 +8163,16 @@ pub struct NotificationDelivery {
     pub delivered_at: Option<i64>,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ListNotificationDeliveriesResponse {
     pub deliveries: Vec<NotificationDelivery>,
     pub total: i64,
 }
 
-// ── Release domain types ────────────────────────────────────────
-
 /// A store health metric shown on Home.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum StoreVitalKind {
     /// Google Play user-perceived crash rate, 0..1.
@@ -7063,15 +8186,21 @@ pub enum StoreVitalKind {
 }
 
 /// One point of a store metric: a day for Google Play, an app version for the App Store.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct StoreVitalPoint {
     /// `YYYY-MM-DD` for Google Play, the app version for the App Store.
     pub label: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub value: Option<f64>,
+    /// People active that day, the number the rate is measured on. Rounded by
+    /// the store. Google Play only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub users: Option<i64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct StoreVital {
     pub kind: StoreVitalKind,
     /// Headline value: Play's 28-day user-weighted rate, or the latest App Store version's value.
@@ -7085,10 +8214,54 @@ pub struct StoreVital {
     pub threshold: Option<f64>,
     /// Oldest first.
     pub points: Vec<StoreVitalPoint>,
+    /// The same 28-day rate, 28 days before `measured_through`. Google Play only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous: Option<f64>,
+    /// `YYYY-MM-DD` of the last day `value` covers. Google Play only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measured_through: Option<String>,
+    /// `YYYY-MM-DD` of the first day of the current unbroken stretch at or
+    /// over `threshold`, looking back 57 days. Google Play only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub over_since: Option<String>,
+}
+
+/// An app version a store names.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct StoreAppVersion {
+    pub version_code: i64,
+    /// Known when a build or release of the app has this version code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_name: Option<String>,
+}
+
+/// Store health of one app version on the newest day with data.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct StoreVersionVitals {
+    pub version_code: i64,
+    /// Known when a build or release of the app has this version code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_name: Option<String>,
+    /// 7-day user-weighted user-perceived crash rate, 0..1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crash_rate: Option<f64>,
+    /// 7-day user-weighted user-perceived ANR rate, 0..1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anr_rate: Option<f64>,
+    /// People who used this version that day, rounded by the store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub users: Option<i64>,
+    /// `users` as a part of everyone who used the app that day, 0..1. Someone
+    /// who updated counts in both versions, so shares need not add up to 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share: Option<f64>,
 }
 
 /// A grouped crash or ANR reported by the store.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct StoreErrorIssue {
     /// `crash` or `anr`.
     pub kind: String,
@@ -7098,13 +8271,21 @@ pub struct StoreErrorIssue {
     pub users: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_reported_at: Option<i64>,
+    /// Oldest version with this issue in the last 28 days. Older reports are
+    /// not looked at, so this does not mean the issue is new.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_version: Option<StoreAppVersion>,
+    /// Newest version with this issue in the last 28 days.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_version: Option<StoreAppVersion>,
     /// The issue in the store's console.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
 }
 
 /// Store health of one app: a project shipped to one store under one package name or bundle id.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct StoreAppVitals {
     pub project_id: String,
     pub project_name: String,
@@ -7112,37 +8293,91 @@ pub struct StoreAppVitals {
     /// Package name on Google Play, bundle id on the App Store.
     pub app_identifier: String,
     pub vitals: Vec<StoreVital>,
-    /// Most-reported issues of the last 28 days. Google Play only.
+    /// The issues that reached the most people in the last 28 days. Google
+    /// Play only.
     pub issues: Vec<StoreErrorIssue>,
+    /// Up to 20 app versions in use, newest version code first. Google Play
+    /// only; absent until the store has been read for them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub versions: Option<Vec<StoreVersionVitals>>,
     /// When Oore last read the store; absent until the first read finishes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refreshed_at: Option<i64>,
     /// Why the last read failed, such as missing credentials or access.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    pub status: StoreReadStatus,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct FirebaseAppRead {
+    pub project_id: String,
+    pub project_name: String,
+    /// `android` or `ios`.
+    pub platform: String,
+    pub app_id: String,
+    pub status: StoreReadStatus,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct StoreVitalsResponse {
     pub apps: Vec<StoreAppVitals>,
+    /// How the last read of each connected Firebase app went.
+    #[serde(default)]
+    #[cfg_attr(feature = "openapi", schema(required = true))]
+    pub firebase: Vec<FirebaseAppRead>,
+    /// What a refresh did. Only in the answer to a refresh.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh: Option<StoreVitalsRefresh>,
+}
+
+/// `POST /v1/store-vitals/refresh`: read the stores now.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct RefreshStoreVitalsRequest {
+    /// Only this project's apps. Omitted reads every app the caller can see.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    /// `false` answers at once, while the stores are still read. Each app's
+    /// `status`, and `store` events, tell when its read is over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait: Option<bool>,
+}
+
+/// How far a refresh got, counted in store entries: one app in one store.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct StoreVitalsRefresh {
+    /// Entries the refresh was asked for.
+    pub total: i64,
+    /// Entries read by this refresh or moments before it, also those the
+    /// store refused.
+    pub read: i64,
+    /// Entries of `read` the store refused; their `error` says why.
+    pub failed: i64,
+    /// Entries not read yet: `total` less `read`. They are read on their
+    /// schedule, or by asking again.
+    pub waiting: i64,
 }
 
 /// Store a release is published to.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ReleaseStore {
     GooglePlay,
     AppStore,
 }
 
-impl ReleaseStore {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::GooglePlay => "google_play",
-            Self::AppStore => "app_store",
-        }
-    }
+impl_string_enum!(ReleaseStore, err = "release store", {
+    GooglePlay => "google_play",
+    AppStore => "app_store",
+});
 
+impl ReleaseStore {
     /// Build platform the store distributes.
     pub fn platform(self) -> &'static str {
         match self {
@@ -7152,25 +8387,9 @@ impl ReleaseStore {
     }
 }
 
-impl fmt::Display for ReleaseStore {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for ReleaseStore {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "google_play" => Ok(Self::GooglePlay),
-            "app_store" => Ok(Self::AppStore),
-            other => Err(format!("unknown release store: {other}")),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ReleaseState {
     Uploading,
@@ -7194,23 +8413,21 @@ pub enum ReleaseState {
     Failed,
 }
 
-impl ReleaseState {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Uploading => "uploading",
-            Self::Processing => "processing",
-            Self::Blocked => "blocked",
-            Self::InReview => "in_review",
-            Self::Approved => "approved",
-            Self::Rejected => "rejected",
-            Self::Rolling => "rolling",
-            Self::Paused => "paused",
-            Self::Halted => "halted",
-            Self::Complete => "complete",
-            Self::Failed => "failed",
-        }
-    }
+impl_string_enum!(ReleaseState, err = "release state", {
+    Uploading => "uploading",
+    Processing => "processing",
+    Blocked => "blocked",
+    InReview => "in_review",
+    Approved => "approved",
+    Rejected => "rejected",
+    Rolling => "rolling",
+    Paused => "paused",
+    Halted => "halted",
+    Complete => "complete",
+    Failed => "failed",
+});
 
+impl ReleaseState {
     pub fn is_terminal(self) -> bool {
         matches!(self, Self::Complete | Self::Failed)
     }
@@ -7288,35 +8505,10 @@ impl ReleaseState {
     }
 }
 
-impl fmt::Display for ReleaseState {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for ReleaseState {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "uploading" => Ok(Self::Uploading),
-            "processing" => Ok(Self::Processing),
-            "blocked" => Ok(Self::Blocked),
-            "in_review" => Ok(Self::InReview),
-            "approved" => Ok(Self::Approved),
-            "rejected" => Ok(Self::Rejected),
-            "rolling" => Ok(Self::Rolling),
-            "paused" => Ok(Self::Paused),
-            "halted" => Ok(Self::Halted),
-            "complete" => Ok(Self::Complete),
-            "failed" => Ok(Self::Failed),
-            other => Err(format!("unknown release state: {other}")),
-        }
-    }
-}
-
 /// Manual controls on a release.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ReleaseAction {
     Raise,
@@ -7346,52 +8538,26 @@ pub enum ReleaseAction {
     DetachSchedule,
 }
 
-impl ReleaseAction {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Raise => "raise",
-            Self::Pause => "pause",
-            Self::Resume => "resume",
-            Self::Halt => "halt",
-            Self::Complete => "complete",
-            Self::Approve => "approve",
-            Self::Retry => "retry",
-            Self::ReleaseNow => "release_now",
-            Self::Resubmit => "resubmit",
-            Self::PullFromReview => "pull_from_review",
-            Self::MarkSentForReview => "mark_sent_for_review",
-            Self::MarkRejected => "mark_rejected",
-            Self::AttachSchedule => "attach_schedule",
-            Self::DetachSchedule => "detach_schedule",
-        }
-    }
-}
+impl_string_enum!(ReleaseAction, err = "release action", {
+    Raise => "raise",
+    Pause => "pause",
+    Resume => "resume",
+    Halt => "halt",
+    Complete => "complete",
+    Approve => "approve",
+    Retry => "retry",
+    ReleaseNow => "release_now",
+    Resubmit => "resubmit",
+    PullFromReview => "pull_from_review",
+    MarkSentForReview => "mark_sent_for_review",
+    MarkRejected => "mark_rejected",
+    AttachSchedule => "attach_schedule",
+    DetachSchedule => "detach_schedule",
+});
 
-impl FromStr for ReleaseAction {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "raise" => Ok(Self::Raise),
-            "pause" => Ok(Self::Pause),
-            "resume" => Ok(Self::Resume),
-            "halt" => Ok(Self::Halt),
-            "complete" => Ok(Self::Complete),
-            "approve" => Ok(Self::Approve),
-            "retry" => Ok(Self::Retry),
-            "release_now" => Ok(Self::ReleaseNow),
-            "resubmit" => Ok(Self::Resubmit),
-            "pull_from_review" => Ok(Self::PullFromReview),
-            "mark_sent_for_review" => Ok(Self::MarkSentForReview),
-            "mark_rejected" => Ok(Self::MarkRejected),
-            "attach_schedule" => Ok(Self::AttachSchedule),
-            "detach_schedule" => Ok(Self::DetachSchedule),
-            other => Err(format!("unknown release action: {other}")),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ReleaseHealth {
     Unknown,
@@ -7413,7 +8579,8 @@ impl ReleaseHealth {
 }
 
 /// Where a maintainer approval is required, if anywhere.
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ReleaseApprovalGate {
     #[default]
@@ -7426,7 +8593,8 @@ pub enum ReleaseApprovalGate {
 }
 
 /// Staged rollout policy stored with each release.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ReleasePolicy {
     /// Ascending rollout fractions in (0, 1]; the last step must be 1.
     #[serde(default = "default_release_steps")]
@@ -7439,6 +8607,51 @@ pub struct ReleasePolicy {
     pub crash_rate_threshold: Option<f64>,
     #[serde(default)]
     pub approval: ReleaseApprovalGate,
+    /// App Store only: release to everyone before Apple's seven days are over
+    /// when the version is healthy. Omitted means never.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phased_release_policy: Option<PhasedReleasePolicy>,
+}
+
+/// When Oore completes an App Store phased release early: from `min_day` on,
+/// once Apple's figures for the version being rolled out are within both
+/// limits. Missing figures, or figures of another version, never count as
+/// healthy. Apple reports no crash rate, so none is checked.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct PhasedReleasePolicy {
+    /// First day of Apple's phased release, 2 to 6, on which Oore may complete it.
+    #[serde(default = "default_phased_min_day")]
+    pub min_day: i64,
+    /// Highest healthy hang rate, in seconds of hang per hour of use, for the
+    /// typical iPhone user.
+    pub max_hang_rate: f64,
+    /// Highest healthy time to first frame at launch, in milliseconds, for
+    /// the typical iPhone user.
+    pub max_launch_time_ms: f64,
+}
+
+fn default_phased_min_day() -> i64 {
+    3
+}
+
+impl PhasedReleasePolicy {
+    pub fn validate(&self) -> Result<(), String> {
+        if !(2..=6).contains(&self.min_day) {
+            return Err("phased_release_policy.min_day must be from 2 to 6".into());
+        }
+        for (name, limit) in [
+            ("max_hang_rate", self.max_hang_rate),
+            ("max_launch_time_ms", self.max_launch_time_ms),
+        ] {
+            if !limit.is_finite() || limit <= 0.0 {
+                return Err(format!(
+                    "phased_release_policy.{name} must be greater than zero"
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 fn default_release_steps() -> Vec<f64> {
@@ -7456,6 +8669,7 @@ impl Default for ReleasePolicy {
             interval_hours: default_release_interval_hours(),
             crash_rate_threshold: None,
             approval: ReleaseApprovalGate::None,
+            phased_release_policy: None,
         }
     }
 }
@@ -7487,6 +8701,11 @@ impl ReleasePolicy {
         {
             return Err("policy.crash_rate_threshold must be a fraction in (0, 1]".into());
         }
+        if let Some(phased) = &self.phased_release_policy {
+            phased
+                .validate()
+                .map_err(|message| format!("policy.{message}"))?;
+        }
         Ok(())
     }
 
@@ -7513,7 +8732,8 @@ impl ReleasePolicy {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct Release {
     pub id: String,
     pub project_id: String,
@@ -7588,6 +8808,14 @@ pub struct Release {
     /// until the app has finished two reviews.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub typical_review_seconds: Option<i64>,
+    /// Where Apple's seven-day phased release stands. Only on App Store
+    /// releases that are rolling out or paused in one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phased_release: Option<PhasedReleaseStatus>,
+    /// What testers did with the build, on TestFlight releases Oore
+    /// uploaded. Absent until Apple has numbers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub testflight_usage: Option<TestflightUsage>,
     /// Why the release is in its state, in the store's words where there
     /// are some: the reason of its latest history entry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -7598,18 +8826,158 @@ pub struct Release {
     pub console_url: Option<String>,
     /// Google Play: whether Oore drives the rollout on `policy`'s schedule.
     /// Off for a release found in the store until a schedule is attached.
-    #[serde(default = "default_true_bool")]
+    #[serde(default = "default_true")]
     pub auto_rollout: bool,
+    /// App Store: the submission for review someone scheduled, while it
+    /// waits, runs, or has failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submission_schedule: Option<SubmissionSchedule>,
+    /// Whether the caller may schedule this version's submission for review
+    /// now, or move the time it has.
+    #[serde(default)]
+    pub can_schedule_submission: bool,
     pub created_at: i64,
     pub updated_at: i64,
 }
 
-fn default_true_bool() -> bool {
-    true
+/// Where a scheduled submission for App Review stands.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum SubmissionScheduleStatus {
+    /// Waiting for its time.
+    Scheduled,
+    /// Oore is submitting the version now.
+    Submitting,
+    /// The version is with App Review.
+    Submitted,
+    /// The version was not submitted; someone has to act.
+    Failed,
+    Canceled,
+}
+
+impl_string_enum!(SubmissionScheduleStatus, err = "submission schedule status", {
+    Scheduled => "scheduled",
+    Submitting => "submitting",
+    Submitted => "submitted",
+    Failed => "failed",
+    Canceled => "canceled",
+});
+
+/// An App Store version's submission for review at a set time.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct SubmissionSchedule {
+    pub id: String,
+    /// When Oore submits the version, in unix seconds (UTC).
+    pub submit_at: i64,
+    pub status: SubmissionScheduleStatus,
+    /// Why the submission failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Who chose the time. The submission needs their permission when it runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by_email: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct ScheduleSubmissionRequest {
+    /// When to submit, in unix seconds (UTC). In the future, at most a year
+    /// ahead.
+    pub submit_at: i64,
+}
+
+/// What a release calendar entry marks.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ReleaseCalendarKind {
+    /// A scheduled submission for App Review.
+    Submission,
+    /// The date Apple releases an approved version on.
+    StoreRelease,
+    /// The next step of a Google Play rollout.
+    RolloutStep,
+    /// The release first reached users on the store.
+    Live,
+}
+
+/// One dated thing on the release calendar.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct ReleaseCalendarEntry {
+    pub kind: ReleaseCalendarKind,
+    /// Unix seconds (UTC).
+    pub at: i64,
+    pub project_id: String,
+    pub project_name: String,
+    pub release_id: String,
+    pub store: ReleaseStore,
+    pub track: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_name: Option<String>,
+    pub release_state: ReleaseState,
+    /// On `submission` entries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submission_status: Option<SubmissionScheduleStatus>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct ReleaseCalendarResponse {
+    /// Oldest first.
+    pub entries: Vec<ReleaseCalendarEntry>,
+}
+
+/// Apple's phased release of one App Store version, as Oore last read it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct PhasedReleaseStatus {
+    pub state: PhasedReleaseState,
+    /// Day of the phased release, 1 to 7. Absent before it starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub day: Option<i64>,
+    /// Share of users with automatic updates Apple offers the version to on
+    /// that day: 1, 2, 5, 10, 20, 50 or 100.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub percent: Option<i64>,
+    /// When Oore read it.
+    pub read_at: i64,
+    /// Why `policy.phased_release_policy` has not completed it early. Absent
+    /// without a policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_note: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum PhasedReleaseState {
+    /// The version is live and the phased release has not started.
+    Waiting,
+    Active,
+    Paused,
+}
+
+/// TestFlight's counts for one build, over all the tester groups that have it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct TestflightUsage {
+    pub installs: i64,
+    pub invites: i64,
+    pub sessions: i64,
+    pub crashes: i64,
+    pub feedback: i64,
+    /// When Oore read the counts.
+    pub read_at: i64,
 }
 
 /// Whether Oore uploaded a release or found it in the store.
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ReleaseOrigin {
     /// A build Oore uploaded.
@@ -7619,28 +8987,13 @@ pub enum ReleaseOrigin {
     Adopted,
 }
 
-impl ReleaseOrigin {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Oore => "oore",
-            Self::Adopted => "adopted",
-        }
-    }
-}
+impl_string_enum!(ReleaseOrigin, err = "release origin", {
+    Oore => "oore",
+    Adopted => "adopted",
+});
 
-impl FromStr for ReleaseOrigin {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "oore" => Ok(Self::Oore),
-            "adopted" => Ok(Self::Adopted),
-            other => Err(format!("unknown release origin: {other}")),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ReleaseHistoryEntry {
     pub id: String,
     pub at: i64,
@@ -7662,7 +9015,8 @@ pub struct ReleaseHistoryEntry {
 }
 
 /// A history entry with the release it belongs to, for activity feeds.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ReleaseActivityEvent {
     #[serde(flatten)]
     pub entry: ReleaseHistoryEntry,
@@ -7678,24 +9032,28 @@ pub struct ReleaseActivityEvent {
     pub version_name: Option<String>,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ListReleasesResponse {
     pub releases: Vec<Release>,
     pub total: i64,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ReleaseDetailResponse {
     pub release: Release,
     pub history: Vec<ReleaseHistoryEntry>,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ListReleaseActivityResponse {
     pub events: Vec<ReleaseActivityEvent>,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ReleaseActionRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -7709,26 +9067,30 @@ pub struct ReleaseActionRequest {
 }
 
 /// `POST /v1/releases/store-sync`: read the stores now.
-#[derive(Debug, Default, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct StoreSyncRequest {
     /// Only this project's apps. Omitted reads every app the caller can see.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct StoreSyncResponse {
     /// Apps read.
     pub apps: i64,
     /// Store releases Oore had no record of and now follows.
     pub adopted: i64,
     /// Apps that could not be read, with why.
-    #[schema(required = true)]
+    #[cfg_attr(feature = "openapi", schema(required = true))]
     pub errors: Vec<String>,
 }
 
 /// How serious a store readiness finding is.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ReadinessLevel {
     Ok,
@@ -7738,8 +9100,16 @@ pub enum ReadinessLevel {
     Block,
 }
 
+impl_string_enum!(ReadinessLevel, err = "readiness level", {
+    Ok => "ok",
+    Warn => "warn",
+    Block => "block",
+});
+
 /// One store readiness finding for a pipeline's publishing.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct StoreReadinessItem {
     pub store: ReleaseStore,
     /// Stable identifier, such as `age_rating` or `version_live`.
@@ -7757,17 +9127,20 @@ pub struct StoreReadinessItem {
 }
 
 /// `GET /v1/pipelines/{pipeline_id}/publish/readiness`.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct StoreReadinessResponse {
     pub pipeline_id: String,
-    #[schema(required = true)]
+    #[cfg_attr(feature = "openapi", schema(required = true))]
     pub items: Vec<StoreReadinessItem>,
     /// What a blocking finding does to the next build's publish step.
     pub preflight: PublishPreflight,
     pub checked_at: i64,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct CreateReleaseRequest {
     pub build_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -7792,11 +9165,10 @@ pub struct CreateReleaseRequest {
     pub reason: Option<String>,
 }
 
-// ── Project environments ────────────────────────────────────────
-
 /// A release environment on a project, such as `internal` or `production`,
 /// with its store target, rollout policy and approval rule.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ProjectEnvironment {
     pub id: String,
     pub project_id: String,
@@ -7826,6 +9198,10 @@ pub struct ProjectEnvironment {
     /// someone to submit it in App Store Connect.
     #[serde(default)]
     pub submit_for_review: bool,
+    /// The channel that gets this environment's release and promotion
+    /// events. Only shown to people who may see notification channels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notification_channel: Option<EnvironmentNotificationChannel>,
     /// The newest release in this environment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_release: Option<Release>,
@@ -7835,8 +9211,20 @@ pub struct ProjectEnvironment {
     pub updated_at: i64,
 }
 
+/// The notification channel an environment names.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct EnvironmentNotificationChannel {
+    pub id: String,
+    pub name: String,
+    /// While a channel is off, the environment's events go to the other
+    /// matching channels.
+    pub enabled: bool,
+}
+
 /// The lowest project role that may approve promotions into an environment.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ApproverRole {
     /// Maintainers.
@@ -7845,26 +9233,10 @@ pub enum ApproverRole {
     Developer,
 }
 
-impl ApproverRole {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Maintainer => "maintainer",
-            Self::Developer => "developer",
-        }
-    }
-}
-
-impl FromStr for ApproverRole {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "maintainer" => Ok(Self::Maintainer),
-            "developer" => Ok(Self::Developer),
-            other => Err(format!("unknown approver role: {other}")),
-        }
-    }
-}
+impl_string_enum!(ApproverRole, err = "approver role", {
+    Maintainer => "maintainer",
+    Developer => "developer",
+});
 
 /// Who may approve or reject promotions into an environment.
 ///
@@ -7873,7 +9245,8 @@ impl FromStr for ApproverRole {
 /// and no users, any project maintainer may decide, as before approvers
 /// existed. Instance owners and admins may always decide. API tokens never
 /// decide: approvals are interactive.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct EnvironmentApprovers {
     /// A developer role lets developers and maintainers approve.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -7884,7 +9257,8 @@ pub struct EnvironmentApprovers {
 }
 
 /// A project member named as an approver.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct EnvironmentApprover {
     pub user_id: String,
     pub email: String,
@@ -7892,7 +9266,8 @@ pub struct EnvironmentApprover {
 
 /// Approvers to set on an environment. Replaces the whole set; send an empty
 /// object to go back to "any maintainer".
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct EnvironmentApproversInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<ApproverRole>,
@@ -7902,7 +9277,9 @@ pub struct EnvironmentApproversInput {
     pub user_ids: Vec<String>,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum PromotionState {
     /// Waiting for an approval; nothing changed at the store.
@@ -7914,35 +9291,17 @@ pub enum PromotionState {
     Failed,
 }
 
-impl PromotionState {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Pending => "pending",
-            Self::Promoting => "promoting",
-            Self::Completed => "completed",
-            Self::Rejected => "rejected",
-            Self::Failed => "failed",
-        }
-    }
-}
-
-impl FromStr for PromotionState {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "pending" => Ok(Self::Pending),
-            "promoting" => Ok(Self::Promoting),
-            "completed" => Ok(Self::Completed),
-            "rejected" => Ok(Self::Rejected),
-            "failed" => Ok(Self::Failed),
-            other => Err(format!("unknown promotion state: {other}")),
-        }
-    }
-}
+impl_string_enum!(PromotionState, err = "promotion state", {
+    Pending => "pending",
+    Promoting => "promoting",
+    Completed => "completed",
+    Rejected => "rejected",
+    Failed => "failed",
+});
 
 /// A request to put an existing build into an environment.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct EnvironmentPromotion {
     pub id: String,
     pub project_id: String,
@@ -7984,7 +9343,8 @@ pub struct EnvironmentPromotion {
     pub updated_at: i64,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ListProjectEnvironmentsResponse {
     /// Environments in promotion order.
     pub environments: Vec<ProjectEnvironment>,
@@ -7992,7 +9352,8 @@ pub struct ListProjectEnvironmentsResponse {
     pub promotions: Vec<EnvironmentPromotion>,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct CreateProjectEnvironmentRequest {
     pub key: String,
     pub name: String,
@@ -8010,10 +9371,18 @@ pub struct CreateProjectEnvironmentRequest {
     /// Who may approve promotions. Defaults to any project maintainer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approvers: Option<EnvironmentApproversInput>,
+    /// Send this environment's release and promotion events to this channel
+    /// instead of every matching one. It must be for every app or for this
+    /// one, and its event filter still applies: events it leaves out go to
+    /// the other matching channels. Choosing one takes the right to change
+    /// notification channels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notification_channel_id: Option<String>,
 }
 
 /// Changes to an environment. The key and store are fixed once created.
-#[derive(Debug, Default, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct UpdateProjectEnvironmentRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -8031,9 +9400,15 @@ pub struct UpdateProjectEnvironmentRequest {
     /// them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approvers: Option<EnvironmentApproversInput>,
+    /// Replaces the notification channel; an empty string removes it. Leave
+    /// out (or send null) to keep it. Changing it takes the right to change
+    /// notification channels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notification_channel_id: Option<String>,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct CreatePromotionRequest {
     pub build_id: String,
     /// The environment to promote into.
@@ -8042,23 +9417,120 @@ pub struct CreatePromotionRequest {
     pub reason: Option<String>,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct PromotionDecisionRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
 
-// ── API Tokens ──────────────────────────────────────────────────
-
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct CreateApiTokenRequest {
-    pub name: String,
-    pub role: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub expires_at: Option<i64>,
+/// What an API token may do, on top of its role. A token may do the least
+/// of its creator's own rights, its role, its abilities and its app list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum TokenAbility {
+    /// Read apps, pipelines, builds, logs, artifacts and releases.
+    Read,
+    /// Read people, settings, API tokens, names of secrets and the audit log
+    /// over MCP. The API itself goes by the token's role.
+    ReadAdmin,
+    /// Start, cancel, re-run and retry builds, set release notes and send
+    /// builds to testers.
+    Build,
+    /// Pause or halt a store release.
+    ReleaseOperate,
+    /// Raise, resume, complete, approve and promote store releases, and
+    /// approve gated builds.
+    ReleaseManage,
+    /// Change pipelines, secrets, signing, members and settings.
+    Manage,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+impl_string_enum!(TokenAbility, as_str, {
+    Read => "read",
+    ReadAdmin => "read_admin",
+    Build => "build",
+    ReleaseOperate => "release_operate",
+    ReleaseManage => "release_manage",
+    Manage => "manage",
+});
+
+impl TokenAbility {
+    pub const ALL: [Self; 6] = [
+        Self::Read,
+        Self::ReadAdmin,
+        Self::Build,
+        Self::ReleaseOperate,
+        Self::ReleaseManage,
+        Self::Manage,
+    ];
+
+    /// The abilities a token of `role` held before abilities existed.
+    pub fn implied_by_role(role: &str) -> Vec<Self> {
+        match role {
+            "owner" | "admin" => Self::ALL.to_vec(),
+            "developer" => vec![
+                Self::Read,
+                Self::ReadAdmin,
+                Self::Build,
+                Self::ReleaseOperate,
+                Self::Manage,
+            ],
+            _ => vec![Self::Read],
+        }
+    }
+}
+
+impl std::str::FromStr for TokenAbility {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .into_iter()
+            .find(|ability| ability.as_str() == value)
+            .ok_or_else(|| {
+                format!(
+                    "unknown ability '{value}'; use read, read_admin, build, release_operate, release_manage or manage"
+                )
+            })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct CreateApiTokenRequest {
+    pub name: String,
+    /// The most the token may do. Leave out for your own role, or for the
+    /// service account's when that is lower. An owner's or admin's token
+    /// with a lower role opens only the apps they were added to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    /// Unix time the token stops working. Leave out for a token that never
+    /// expires; the web UI and CLI suggest 90 days.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+    /// What the token may do. Leave out for `read` and `build`. `read` is
+    /// always included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abilities: Option<Vec<TokenAbility>>,
+    /// Apps the token may reach. Leave out or empty for every app you reach.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_ids: Option<Vec<String>>,
+    /// Make the token for this service account instead of yourself. The
+    /// token acts as the service account. Owners and admins only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_account_id: Option<String>,
+    /// Abilities whose calls wait for a person to approve them ("ask a
+    /// person first"): any of `build`, `release_operate`, `release_manage`
+    /// and `manage` the token holds. A token made with a token keeps that
+    /// token's list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_abilities: Option<Vec<TokenAbility>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct CreateApiTokenResponse {
     pub id: String,
     pub name: String,
@@ -8066,16 +9538,26 @@ pub struct CreateApiTokenResponse {
     pub role: String,
     pub created_at: i64,
     pub expires_at: Option<i64>,
+    /// Abilities the token holds.
+    #[serde(default)]
+    pub abilities: Vec<TokenAbility>,
+    /// Apps the token may reach. Empty means every app its creator reaches.
+    #[serde(default)]
+    pub project_ids: Vec<String>,
+    /// Abilities whose calls wait for a person to approve them.
+    #[serde(default)]
+    pub approval_abilities: Vec<TokenAbility>,
     /// The plaintext token. Only returned on creation, never again.
     pub token: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ApiTokenSummary {
     pub id: String,
     pub name: String,
     pub prefix: String,
-    #[schema(value_type = UserRole)]
+    #[cfg_attr(feature = "openapi", schema(value_type = UserRole))]
     pub role: String,
     pub created_by: String,
     pub created_by_email: String,
@@ -8084,17 +9566,295 @@ pub struct ApiTokenSummary {
     pub last_used_at: Option<i64>,
     pub is_expired: bool,
     pub is_revoked: bool,
+    /// Abilities the token holds. Tokens made before abilities existed show
+    /// the abilities their role implies.
+    #[serde(default)]
+    pub abilities: Vec<TokenAbility>,
+    /// Whether `abilities` was chosen when the token was made, rather than
+    /// implied by its role.
+    #[serde(default)]
+    pub abilities_chosen: bool,
+    /// Apps the token may reach. Empty means every app its creator reaches.
+    #[serde(default)]
+    pub project_ids: Vec<String>,
+    /// Whether the token acts as a service account (`created_by`) rather
+    /// than a person.
+    #[serde(default)]
+    pub service_account: bool,
+    /// The person who made a service account's token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issued_by_email: Option<String>,
+    /// Abilities whose calls wait for a person to approve them.
+    #[serde(default)]
+    pub approval_abilities: Vec<TokenAbility>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+/// Where an approval request stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalRequestStatus {
+    /// Waiting for a person.
+    Pending,
+    /// Approved, and the call is running now.
+    Running,
+    /// Approved and run. `result` holds the call's answer, which may itself
+    /// be an error.
+    Approved,
+    /// Approved, but the call could not run, for example because its token
+    /// was revoked. `result` says why.
+    Failed,
+    Denied,
+    /// Nobody answered in time.
+    Expired,
+}
+
+impl_string_enum!(ApprovalRequestStatus, err = "approval request status", {
+    Pending => "pending",
+    Running => "running",
+    Approved => "approved",
+    Failed => "failed",
+    Denied => "denied",
+    Expired => "expired",
+});
+
+/// The answer of an approved call, as the API gave it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ApprovalRequestResult {
+    /// The HTTP status the call answered with.
+    pub status: u16,
+    /// The JSON body it answered with, when it was JSON.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<serde_json::Value>,
+}
+
+/// A call an API token made that waits for a person to approve it ("ask a
+/// person first"). A gated call answers 202 with this.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct ApprovalRequest {
+    pub id: String,
+    pub status: ApprovalRequestStatus,
+    /// The ability the call needs.
+    pub ability: TokenAbility,
+    pub method: String,
+    /// Path and query of the call.
+    pub path: String,
+    /// What the call does, in a few words.
+    pub summary: String,
+    /// The JSON body of the call, with secret-looking values hidden.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_body: Option<serde_json::Value>,
+    pub token_id: String,
+    pub token_name: String,
+    /// Email of the person who owns the token.
+    pub requested_by_email: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_name: Option<String>,
+    /// The page in Oore where a person approves or denies it, when the
+    /// instance has a public web address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    pub created_at: i64,
+    pub expires_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_by_email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<ApprovalRequestResult>,
+    /// Whether the caller may approve or deny it.
+    #[serde(default)]
+    pub can_decide: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct ListApprovalRequestsResponse {
+    pub approval_requests: Vec<ApprovalRequest>,
+    pub total: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ListApiTokensResponse {
     pub tokens: Vec<ApiTokenSummary>,
     pub total: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct RevokeApiTokenResponse {
     pub revoked: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct StartDeviceLoginRequest {
+    /// What asks to sign in, such as "oore CLI on build-box". The API token
+    /// is named after it. Shown to the person who approves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct StartDeviceLoginResponse {
+    /// Secret the device polls with. Keep it on the device.
+    pub device_code: String,
+    /// Short code the person confirms in the browser, shown as `XXXX-XXXX`.
+    pub user_code: String,
+    /// Web page where a signed-in person approves the code.
+    pub verification_url: String,
+    /// The same page with the code filled in.
+    pub verification_url_complete: String,
+    /// Seconds until the codes stop working.
+    pub expires_in: i64,
+    /// Seconds to wait between polls.
+    pub interval: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct DeviceLoginTokenRequest {
+    pub device_code: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceLoginStatus {
+    Pending,
+    Approved,
+    Denied,
+    /// Approved, and the device has picked up its token.
+    Consumed,
+    Expired,
+}
+
+/// A device waiting for a person to approve it, as the approval page shows
+/// it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct DeviceLoginRequestSummary {
+    /// The code, shown as `XXXX-XXXX`.
+    pub user_code: String,
+    /// What asks to sign in. The token is named after it.
+    pub client_name: String,
+    /// The address the request came from, as the daemon saw it.
+    pub requester_ip: Option<String>,
+    pub requester_user_agent: Option<String>,
+    pub created_at: i64,
+    pub expires_at: i64,
+    pub status: DeviceLoginStatus,
+    /// The role the token gets: your own.
+    #[cfg_attr(feature = "openapi", schema(value_type = UserRole))]
+    pub role: String,
+    /// Abilities you may give the token.
+    pub available_abilities: Vec<TokenAbility>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct ApproveDeviceLoginRequest {
+    /// What the token may do. Leave out for `read` and `build`. `read` is
+    /// always included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abilities: Option<Vec<TokenAbility>>,
+    /// Apps the token may reach. Leave out or empty for every app you reach.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_ids: Option<Vec<String>>,
+    /// Unix time the token stops working. Leave out for 90 days.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+    /// Abilities whose calls wait for a person to approve them ("ask a
+    /// person first"): any of `build`, `release_operate`, `release_manage`
+    /// and `manage` the token holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_abilities: Option<Vec<TokenAbility>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum McpOAuthRequestStatus {
+    Pending,
+    Approved,
+    Denied,
+    /// Approved, and the client has traded its code for a token.
+    Consumed,
+    Expired,
+}
+
+/// A chat client asking to connect to Oore's MCP server, as the consent
+/// page shows it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct McpOAuthRequestSummary {
+    /// The client's identifier: the HTTPS URL of its metadata document.
+    pub client_id: String,
+    /// The host of `client_id`, the part people can check.
+    pub client_host: String,
+    /// The name the client gives itself. The token is named after it.
+    pub client_name: String,
+    /// The client's home page, from its metadata document.
+    pub client_uri: Option<String>,
+    /// The client's logo, from its metadata document.
+    pub logo_uri: Option<String>,
+    /// Where the browser goes after you decide.
+    pub redirect_uri: String,
+    /// The host of `redirect_uri`.
+    pub redirect_host: String,
+    /// The browser returns to a program on this computer (`localhost`),
+    /// which any app on it could pretend to be.
+    pub redirect_is_local: bool,
+    /// Abilities the client asked for. Only a suggestion: you decide.
+    pub requested_abilities: Vec<TokenAbility>,
+    /// The address the request came from, as the daemon saw it.
+    pub requester_ip: Option<String>,
+    pub created_at: i64,
+    pub expires_at: i64,
+    pub status: McpOAuthRequestStatus,
+    /// The role the token gets: your own.
+    #[cfg_attr(feature = "openapi", schema(value_type = UserRole))]
+    pub role: String,
+    /// Abilities you may give the token.
+    pub available_abilities: Vec<TokenAbility>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct ApproveMcpOAuthRequest {
+    /// What the token may do. Leave out for `read` and `build`. `read` is
+    /// always included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abilities: Option<Vec<TokenAbility>>,
+    /// Apps the token may reach. Leave out or empty for every app you reach.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_ids: Option<Vec<String>>,
+    /// Unix time the token stops working. Leave out for 90 days.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+    /// Abilities whose calls wait for a person to approve them ("ask a
+    /// person first"): any of `build`, `release_operate`, `release_manage`
+    /// and `manage` the token holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_abilities: Option<Vec<TokenAbility>>,
+}
+
+/// The outcome of approving or denying a client.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct McpOAuthDecision {
+    pub status: McpOAuthRequestStatus,
+    /// Send the browser here: the client's redirect URI with the
+    /// authorization code, or with `error=access_denied`.
+    pub redirect_to: String,
 }
 
 #[cfg(test)]
@@ -8237,6 +9997,69 @@ mod tests {
             ["linux"]
         );
         assert!(super::normalize_runner_labels(&["has space".into()]).is_err());
+    }
+
+    #[test]
+    fn linux_runners_get_distribution_labels() {
+        let capabilities = serde_json::json!({
+            "os": "linux",
+            "os_version": "24.04",
+            "distro": "ubuntu",
+            "arch": "x86_64",
+        });
+        assert_eq!(
+            super::detected_runner_labels(&capabilities),
+            ["linux", "ubuntu", "ubuntu-24", "x86_64"]
+        );
+    }
+
+    #[test]
+    fn builds_that_need_a_mac_never_schedule_on_linux() {
+        use super::{BuildIsolation, BuildPlatform, PipelineExecutionConfig};
+        let config =
+            |platforms: Vec<BuildPlatform>, runs_on: &[&str], isolation| PipelineExecutionConfig {
+                platforms,
+                runs_on: runs_on.iter().map(|label| label.to_string()).collect(),
+                isolation,
+                ..PipelineExecutionConfig::default()
+            };
+        let android = config(
+            vec![BuildPlatform::Android],
+            &["linux"],
+            BuildIsolation::Host,
+        );
+        assert_eq!(super::build_scheduling_labels(&android), ["linux"]);
+        let ios = config(vec![BuildPlatform::Ios], &["release"], BuildIsolation::Host);
+        assert_eq!(super::build_scheduling_labels(&ios), ["macos", "release"]);
+        let vm = config(vec![BuildPlatform::Android], &[], BuildIsolation::Vm);
+        assert_eq!(super::build_scheduling_labels(&vm), ["macos"]);
+
+        assert_eq!(
+            super::runs_on_host_conflict(&android.runs_on, &android.platforms, android.isolation),
+            None
+        );
+        let both = [BuildPlatform::Android, BuildPlatform::Ios];
+        assert!(
+            super::runs_on_host_conflict(&["linux".into()], &both, BuildIsolation::Host)
+                .unwrap()
+                .contains("iOS builds need a Mac")
+        );
+        assert!(
+            super::runs_on_host_conflict(
+                &["linux".into()],
+                &[BuildPlatform::Android],
+                BuildIsolation::Vm
+            )
+            .unwrap()
+            .contains("isolation: vm")
+        );
+        assert!(
+            super::parse_repository_pipeline_yaml(
+                "version: 1\nplatforms: [android, ios]\nruns_on: linux\n"
+            )
+            .unwrap_err()
+            .contains("need a Mac")
+        );
     }
 
     #[test]
@@ -8411,11 +10234,10 @@ mod tests {
     }
 }
 
-// ── Testers: latest links, groups, installs, device registration ──
-
 /// A link that always installs the newest succeeded build of a pipeline,
 /// optionally only from one branch.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct LatestInstallLink {
     pub id: String,
     pub project_id: String,
@@ -8436,7 +10258,8 @@ pub struct LatestInstallLink {
     pub use_count: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct CreateLatestInstallLinkRequest {
     pub platform: BuildPlatform,
     /// Only builds from this branch. Empty or absent means any branch.
@@ -8444,12 +10267,14 @@ pub struct CreateLatestInstallLinkRequest {
     pub branch: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ListLatestInstallLinksResponse {
     pub links: Vec<LatestInstallLink>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct TesterGroupMember {
     pub user_id: String,
     pub email: String,
@@ -8458,7 +10283,8 @@ pub struct TesterGroupMember {
 }
 
 /// A named set of people a build can be sent to, such as QA or design.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct TesterGroup {
     pub id: String,
     pub name: String,
@@ -8467,19 +10293,22 @@ pub struct TesterGroup {
     pub updated_at: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct TesterGroupRequest {
     /// 1 to 80 characters, unique on the instance.
     pub name: String,
     pub member_user_ids: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ListTesterGroupsResponse {
     pub groups: Vec<TesterGroup>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct SendBuildToGroupRequest {
     pub group_id: String,
     /// What to test, up to 1000 characters. Shown in the email.
@@ -8487,7 +10316,8 @@ pub struct SendBuildToGroupRequest {
     pub message: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct BuildShareRecipient {
     pub user_id: String,
     pub email: String,
@@ -8501,7 +10331,8 @@ pub struct BuildShareRecipient {
 }
 
 /// A build sent to a tester group, with who installed it since.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct BuildShare {
     pub id: String,
     pub build_id: String,
@@ -8515,13 +10346,15 @@ pub struct BuildShare {
     pub recipients: Vec<BuildShareRecipient>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ListBuildSharesResponse {
     pub shares: Vec<BuildShare>,
 }
 
 /// Someone installing one of a build's artifacts.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ArtifactInstall {
     pub artifact_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -8531,12 +10364,14 @@ pub struct ArtifactInstall {
     pub installed_at: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ListArtifactInstallsResponse {
     pub installs: Vec<ArtifactInstall>,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum DeviceRegistrationState {
     /// Waiting for the iPhone to install the profile.
@@ -8549,7 +10384,8 @@ pub enum DeviceRegistrationState {
 
 /// Registering an iPhone for a pipeline's ad hoc builds from the install
 /// page: the phone installs a profile that reports its UDID.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct DeviceRegistration {
     pub id: String,
     pub pipeline_id: String,
@@ -8565,7 +10401,8 @@ pub struct DeviceRegistration {
     pub expires_at: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct CreateDeviceRegistrationRequest {
     /// A name for the device in Apple's list, such as `Asha's iPhone`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -8573,7 +10410,8 @@ pub struct CreateDeviceRegistrationRequest {
 }
 
 /// Recent tester feedback across apps the caller can see.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct RecentFeedback {
     pub feedback: BuildFeedback,
     pub project_id: String,
@@ -8581,13 +10419,15 @@ pub struct RecentFeedback {
     pub build_number: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ListRecentFeedbackResponse {
     pub feedback: Vec<RecentFeedback>,
 }
 
 /// Web push for the installed tester portal.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct WebPushConfig {
     /// VAPID public key, base64url, for `PushManager.subscribe`.
     pub public_key: String,
@@ -8595,7 +10435,8 @@ pub struct WebPushConfig {
     pub subscribed: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct WebPushSubscriptionRequest {
     pub endpoint: String,
     /// The subscription's `p256dh` key, base64url.
@@ -8604,7 +10445,63 @@ pub struct WebPushSubscriptionRequest {
     pub auth: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct WebPushUnsubscribeRequest {
     pub endpoint: String,
+}
+
+#[cfg(test)]
+pub(crate) mod publish_test_helpers {
+    use super::{
+        AppStoreDestination, AppStorePublishConfig, AppStoreReleaseType, GooglePlayPublishConfig,
+        GooglePlayReleaseNotesSource, PublishPreflight,
+    };
+
+    pub(crate) fn play(
+        track: &str,
+        rollout_percent: Option<f64>,
+        draft: bool,
+    ) -> GooglePlayPublishConfig {
+        GooglePlayPublishConfig {
+            enabled: true,
+            service_account_secret: "PLAY_SERVICE_ACCOUNT_JSON".to_string(),
+            package_name: Some("com.example.app".to_string()),
+            track: track.to_string(),
+            rollout_percent,
+            draft,
+            release_notes: GooglePlayReleaseNotesSource::default(),
+            release_notes_locale: "en-US".to_string(),
+            release_notes_dir: None,
+            listing_dir: None,
+            upload_mapping: true,
+            in_app_update_priority: None,
+            rollout_policy: None,
+            preflight: PublishPreflight::default(),
+        }
+    }
+
+    pub(crate) fn app_store(
+        destination: AppStoreDestination,
+        groups: &[&str],
+    ) -> AppStorePublishConfig {
+        AppStorePublishConfig {
+            enabled: true,
+            destination,
+            testflight_groups: groups.iter().map(|g| g.to_string()).collect(),
+            release_notes: Vec::new(),
+            uses_non_exempt_encryption: false,
+            submit_for_review: false,
+            phased_release: false,
+            phased_release_policy: None,
+            release_type: AppStoreReleaseType::default(),
+            earliest_release_date: None,
+            release_notes_dir: None,
+            listing_dir: None,
+            listing: Vec::new(),
+            cancel_previous_submission: false,
+            preflight: PublishPreflight::default(),
+            upload_with_signing_key: false,
+        }
+    }
 }

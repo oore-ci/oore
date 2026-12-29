@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -5,54 +6,54 @@ use axum::Json;
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
-use oore_contract::{ApiError, WebhookResponse};
+use oore_contract::WebhookResponse;
 use ring::hmac;
-use serde::Serialize;
 use sha2::{Digest, Sha256};
 use sqlx::Row;
 use tokio::sync::mpsc;
+use tokio::task::{Id as TaskId, JoinSet};
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use super::require_remote_mode;
 use crate::AppState;
 use crate::crypto;
-use crate::util::{api_err, now_unix};
+use crate::util::{
+    ApiFailure, ApiResult, api_err, constant_time_eq, log_bad_request, map_store_error, now_unix,
+    unauthorized,
+};
 
 /// Maximum webhook body size (1 MB).
 const MAX_WEBHOOK_BODY_SIZE: usize = 1_048_576;
 
 /// Maximum age of a webhook event before rejection (5 minutes).
-const MAX_WEBHOOK_AGE_SECS: i64 = 300;
 /// Webhook secret cache TTL (seconds).
 const WEBHOOK_SECRET_CACHE_TTL_SECS: i64 = 60;
 const WEBHOOK_WAKE_CAPACITY: usize = 1;
 const WEBHOOK_RECOVERY_INTERVAL_SECS: u64 = 30;
+/// Webhooks processed at once, at most one per repository.
+const WEBHOOK_LANES: usize = 4;
 const WEBHOOK_PROCESSING_LEASE_SECS: i64 = 5 * 60;
-const MAX_WEBHOOK_PROCESSING_ATTEMPTS: i64 = 5;
+/// How long a failed webhook waits before each retry. A hiccup costs seconds,
+/// and together they outlast a short outage.
+const WEBHOOK_RETRY_DELAYS_SECS: [i64; 7] = [2, 5, 15, 30, 60, 60, 60];
+const MAX_WEBHOOK_PROCESSING_ATTEMPTS: i64 = WEBHOOK_RETRY_DELAYS_SECS.len() as i64 + 1;
+/// How long after its arrival a webhook that waits for a retry holds back newer
+/// ones of its repository. Just over the sum of the retry delays.
+const WEBHOOK_ORDER_HOLD_SECS: i64 = 4 * 60;
 
 #[derive(Debug, Clone)]
 struct CachedWebhookSecret {
     integration_id: String,
     repository_id: Option<String>,
     repository_external_id: Option<String>,
-    repository_full_name: Option<String>,
     secret: Vec<u8>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct ProviderSecretCache {
     refreshed_at: i64,
     entries: Arc<Vec<CachedWebhookSecret>>,
-}
-
-impl Default for ProviderSecretCache {
-    fn default() -> Self {
-        Self {
-            refreshed_at: 0,
-            entries: Arc::new(Vec::new()),
-        }
-    }
 }
 
 #[derive(Debug, Default)]
@@ -95,7 +96,7 @@ impl WebhookProvider {
 static WEBHOOK_SECRET_CACHE: OnceLock<tokio::sync::RwLock<WebhookSecretCache>> = OnceLock::new();
 
 fn webhook_secret_cache() -> &'static tokio::sync::RwLock<WebhookSecretCache> {
-    WEBHOOK_SECRET_CACHE.get_or_init(|| tokio::sync::RwLock::new(WebhookSecretCache::default()))
+    WEBHOOK_SECRET_CACHE.get_or_init(Default::default)
 }
 
 pub(crate) async fn invalidate_webhook_secret_cache(provider: WebhookProvider) {
@@ -108,20 +109,15 @@ async fn get_webhook_secrets(
     encryption_key: &[u8],
     provider: WebhookProvider,
     force_refresh: bool,
-) -> Result<Arc<Vec<CachedWebhookSecret>>, (StatusCode, Json<ApiError>)> {
+) -> Result<Arc<Vec<CachedWebhookSecret>>, ApiFailure> {
     let now = now_unix();
 
     if !force_refresh {
         let cached = {
             let cache = webhook_secret_cache().read().await;
             let slot = cache.provider(provider);
-            if now - slot.refreshed_at <= WEBHOOK_SECRET_CACHE_TTL_SECS {
-                Some(slot.entries.clone())
-            } else {
-                None
-            }
+            (now - slot.refreshed_at <= WEBHOOK_SECRET_CACHE_TTL_SECS).then(|| slot.entries.clone())
         };
-
         if let Some(entries) = cached {
             return Ok(entries);
         }
@@ -130,7 +126,7 @@ async fn get_webhook_secrets(
     let query = match provider {
         WebhookProvider::Github => {
             "SELECT i.id AS integration_id, NULL AS repository_id, \
-                    NULL AS repository_external_id, NULL AS repository_full_name, \
+                    NULL AS repository_external_id, \
                     c.encrypted_value AS encrypted_secret \
              FROM integrations i \
              JOIN integration_credentials c ON c.integration_id = i.id \
@@ -140,7 +136,6 @@ async fn get_webhook_secrets(
         WebhookProvider::Gitlab => {
             "SELECT i.id AS integration_id, r.id AS repository_id, \
                     r.external_id AS repository_external_id, \
-                    r.full_name AS repository_full_name, \
                     s.encrypted_secret \
              FROM integration_repository_webhook_secrets s \
              JOIN integration_repositories r ON r.id = s.repository_id \
@@ -149,37 +144,28 @@ async fn get_webhook_secrets(
              WHERE i.provider = 'gitlab' AND i.status = 'active'"
         }
     };
-    let rows = sqlx::query(query).fetch_all(pool).await.map_err(|e| {
-        error!(error = %e, provider = provider.as_str(), "failed to fetch webhook integrations");
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store_error",
-            "Internal error",
-        )
-    })?;
+    let rows = sqlx::query(query)
+        .fetch_all(pool)
+        .await
+        .map_err(map_store_error("Internal error"))?;
 
     let mut decrypted = Vec::with_capacity(rows.len());
     for row in rows {
         let integration_id: String = row.get("integration_id");
         let encrypted_secret: String = row.get("encrypted_secret");
-        let secret = match crypto::decrypt(&encrypted_secret, encryption_key) {
-            Ok(s) => s.into_bytes(),
-            Err(e) => {
-                error!(
-                    error = %e,
-                    integration_id = %integration_id,
-                    provider = provider.as_str(),
-                    "failed to decrypt webhook secret"
-                );
-                continue;
-            }
+        let Ok(secret) = crypto::decrypt(&encrypted_secret, encryption_key) else {
+            error!(
+                integration_id = %integration_id,
+                provider = provider.as_str(),
+                "failed to decrypt webhook secret"
+            );
+            continue;
         };
         decrypted.push(CachedWebhookSecret {
             integration_id,
             repository_id: row.get("repository_id"),
             repository_external_id: row.get("repository_external_id"),
-            repository_full_name: row.get("repository_full_name"),
-            secret,
+            secret: secret.into_bytes(),
         });
     }
 
@@ -188,13 +174,25 @@ async fn get_webhook_secrets(
     let slot = cache.provider_mut(provider);
     slot.refreshed_at = now;
     slot.entries = entries.clone();
-    drop(cache);
-
     Ok(entries)
 }
 
+async fn match_webhook_secret(
+    pool: &sqlx::SqlitePool,
+    encryption_key: &[u8],
+    provider: WebhookProvider,
+    predicate: impl Fn(&CachedWebhookSecret) -> bool,
+) -> Result<Option<CachedWebhookSecret>, ApiFailure> {
+    let secrets = get_webhook_secrets(pool, encryption_key, provider, false).await?;
+    if let Some(found) = secrets.iter().find(|c| predicate(c)) {
+        return Ok(Some(found.clone()));
+    }
+    let refreshed = get_webhook_secrets(pool, encryption_key, provider, true).await?;
+    Ok(refreshed.iter().find(|c| predicate(c)).cloned())
+}
+
 /// Normalized webhook event for downstream processing.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct NormalizedWebhookEvent {
     pub provider: String,
     pub event_type: String,
@@ -229,28 +227,45 @@ pub fn start_webhook_processor(
 
     let worker_pool = pool.clone();
     tokio::spawn(async move {
-        while receiver.recv().await.is_some() {
-            loop {
-                let webhook_id = match claim_next_webhook(&worker_pool).await {
-                    Ok(Some(webhook_id)) => webhook_id,
-                    Ok(None) => break,
+        let mut lanes = JoinSet::new();
+        // The repository of each webhook in `lanes`.
+        let mut busy: HashMap<TaskId, String> = HashMap::new();
+        loop {
+            let next_due = loop {
+                if lanes.len() >= WEBHOOK_LANES {
+                    break None;
+                }
+                match claim_next_webhook(&worker_pool, &busy).await {
+                    Ok(NextWebhook::Claimed { id, repository }) => {
+                        let work = work_on_webhook(worker_pool.clone(), encryption_key.clone(), id);
+                        busy.insert(lanes.spawn(work).id(), repository);
+                    }
+                    Ok(NextWebhook::NoneDue(next_due)) => break next_due,
                     Err(error) => {
                         error!(%error, "failed to claim webhook work");
-                        break;
-                    }
-                };
-
-                if let Err(error) =
-                    process_claimed_webhook(&worker_pool, &encryption_key, &webhook_id).await
-                {
-                    error!(%error, %webhook_id, "webhook processing failed");
-                    if let Err(store_error) =
-                        record_webhook_processing_error(&worker_pool, &webhook_id, &error).await
-                    {
-                        error!(%store_error, %webhook_id, "failed to record webhook processing error");
+                        break None;
                     }
                 }
-                tokio::task::yield_now().await;
+            };
+            let wait =
+                Duration::from_secs(next_due.map_or(0, |due| (due - now_unix()).max(0) as u64));
+            tokio::select! {
+                woken = receiver.recv() => {
+                    if woken.is_none() {
+                        return;
+                    }
+                }
+                Some(done) = lanes.join_next_with_id() => {
+                    let id = match done {
+                        Ok((id, ())) => id,
+                        Err(error) => {
+                            error!(%error, "webhook processing stopped");
+                            error.id()
+                        }
+                    };
+                    busy.remove(&id);
+                }
+                () = tokio::time::sleep(wait), if next_due.is_some() => {}
             }
         }
     });
@@ -273,6 +288,16 @@ pub fn start_webhook_processor(
     sender
 }
 
+async fn work_on_webhook(pool: sqlx::SqlitePool, encryption_key: Vec<u8>, webhook_id: String) {
+    if let Err(error) = process_claimed_webhook(&pool, &encryption_key, &webhook_id).await {
+        error!(%error, %webhook_id, "webhook processing failed");
+        if let Err(store_error) = record_webhook_processing_error(&pool, &webhook_id, &error).await
+        {
+            error!(%store_error, %webhook_id, "failed to record webhook processing error");
+        }
+    }
+}
+
 fn signal_webhook_processor(sender: &mpsc::Sender<()>) -> Result<(), ()> {
     match sender.try_send(()) {
         Ok(()) | Err(mpsc::error::TrySendError::Full(())) => Ok(()),
@@ -280,7 +305,7 @@ fn signal_webhook_processor(sender: &mpsc::Sender<()>) -> Result<(), ()> {
     }
 }
 
-fn wake_webhook_processor(state: &AppState) -> Result<(), (StatusCode, Json<ApiError>)> {
+fn wake_webhook_processor(state: &AppState) -> Result<(), ApiFailure> {
     signal_webhook_processor(&state.webhook_wake).map_err(|()| {
         api_err(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -288,6 +313,73 @@ fn wake_webhook_processor(state: &AppState) -> Result<(), (StatusCode, Json<ApiE
             "Webhook processing is unavailable",
         )
     })
+}
+
+fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers.get(name).and_then(|v| v.to_str().ok())
+}
+
+fn check_body_size(body: &Bytes) -> Result<(), ApiFailure> {
+    if body.len() > MAX_WEBHOOK_BODY_SIZE {
+        return Err(api_err(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "payload_too_large",
+            "Webhook payload exceeds size limit",
+        ));
+    }
+    Ok(())
+}
+
+async fn parse_payload_and_check_remote(
+    body: &Bytes,
+    pool: &sqlx::SqlitePool,
+) -> Result<serde_json::Value, ApiFailure> {
+    let payload = serde_json::from_slice(body)
+        .map_err(log_bad_request("invalid_payload", "Invalid JSON payload"))?;
+    require_remote_mode(pool).await?;
+    Ok(payload)
+}
+
+async fn is_duplicate_delivery(
+    pool: &sqlx::SqlitePool,
+    integration_id: &str,
+    delivery_id: &str,
+) -> Result<bool, ApiFailure> {
+    let existing: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM integration_webhooks \
+         WHERE integration_id = ?1 AND provider_delivery_id = ?2",
+    )
+    .bind(integration_id)
+    .bind(delivery_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(map_store_error("Failed to check webhook delivery"))?;
+    Ok(existing.is_some())
+}
+
+async fn store_and_wake_webhook(
+    state: &AppState,
+    pool: &sqlx::SqlitePool,
+    integration_id: &str,
+    delivery_id: &str,
+    event_type: &str,
+    payload: &serde_json::Value,
+    now: i64,
+) -> Result<(), ApiFailure> {
+    sqlx::query(
+        "INSERT INTO integration_webhooks (id, integration_id, provider_delivery_id, event_type, payload, status, received_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, 'received', ?6)",
+    )
+    .bind(Uuid::new_v4().to_string())
+    .bind(integration_id)
+    .bind(delivery_id)
+    .bind(event_type)
+    .bind(payload.to_string())
+    .bind(now)
+    .execute(pool)
+    .await
+    .map_err(map_store_error("Failed to store webhook"))?;
+    wake_webhook_processor(state)
 }
 
 fn json_id(value: Option<&serde_json::Value>) -> Option<String> {
@@ -300,6 +392,10 @@ fn json_id(value: Option<&serde_json::Value>) -> Option<String> {
     (!id.is_empty()).then(|| id.to_string())
 }
 
+fn json_str(value: Option<&serde_json::Value>) -> Option<String> {
+    value?.as_str().map(String::from)
+}
+
 fn json_non_empty_string(value: Option<&serde_json::Value>) -> Option<String> {
     value?
         .as_str()
@@ -307,8 +403,6 @@ fn json_non_empty_string(value: Option<&serde_json::Value>) -> Option<String> {
         .filter(|value| !value.is_empty())
         .map(str::to_string)
 }
-
-// ── GitHub webhook handler ──────────────────────────────────────
 
 /// `POST /v1/webhooks/github` — GitHub webhook receiver.
 ///
@@ -318,135 +412,57 @@ pub async fn github_webhook(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     body: Bytes,
-) -> Result<Json<WebhookResponse>, (StatusCode, Json<ApiError>)> {
-    // Body size check
-    if body.len() > MAX_WEBHOOK_BODY_SIZE {
-        return Err(api_err(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "payload_too_large",
-            "Webhook payload exceeds size limit",
-        ));
-    }
+) -> ApiResult<WebhookResponse> {
+    check_body_size(&body)?;
 
-    // Extract required headers
-    let signature = headers
-        .get("x-hub-signature-256")
-        .and_then(|v| v.to_str().ok())
-        .ok_or_else(|| {
-            warn!("GitHub webhook missing X-Hub-Signature-256");
-            api_err(
-                StatusCode::UNAUTHORIZED,
-                "missing_signature",
-                "X-Hub-Signature-256 header required",
-            )
-        })?;
-
-    let delivery_id = headers
-        .get("x-github-delivery")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_string();
-
-    let event_type = headers
-        .get("x-github-event")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("unknown")
-        .to_string();
-
-    // Parse payload to extract repository info for integration resolution
-    let payload: serde_json::Value = serde_json::from_slice(&body).map_err(|e| {
-        error!(error = %e, "failed to parse GitHub webhook payload");
-        api_err(
-            StatusCode::BAD_REQUEST,
-            "invalid_payload",
-            "Invalid JSON payload",
-        )
+    let signature = header_str(&headers, "x-hub-signature-256").ok_or_else(|| {
+        warn!("GitHub webhook missing X-Hub-Signature-256");
+        unauthorized("missing_signature", "X-Hub-Signature-256 header required")
     })?;
+    let delivery_id = header_str(&headers, "x-github-delivery").unwrap_or("");
+    let event_type = header_str(&headers, "x-github-event").unwrap_or("unknown");
 
     let pool = state.db.clone();
-    require_remote_mode(&pool).await?;
+    let payload = parse_payload_and_check_remote(&body, &pool).await?;
 
-    let secrets =
-        get_webhook_secrets(&pool, &state.encryption_key, WebhookProvider::Github, false).await?;
-
-    let mut matched_integration_id = secrets
-        .iter()
-        .find(|candidate| verify_github_signature(signature, &body, &candidate.secret))
-        .map(|candidate| candidate.integration_id.clone());
-
-    if matched_integration_id.is_none() {
-        let refreshed =
-            get_webhook_secrets(&pool, &state.encryption_key, WebhookProvider::Github, true)
-                .await?;
-
-        if !Arc::ptr_eq(&secrets, &refreshed) {
-            matched_integration_id = refreshed
-                .iter()
-                .find(|candidate| verify_github_signature(signature, &body, &candidate.secret))
-                .map(|candidate| candidate.integration_id.clone());
-        }
-    }
-
-    let integration_id = matched_integration_id.ok_or_else(|| {
-        warn!("GitHub webhook signature verification failed for all integrations");
-        api_err(
-            StatusCode::UNAUTHORIZED,
-            "invalid_signature",
-            "Webhook signature verification failed",
-        )
-    })?;
-
-    // Idempotency check
-    if !delivery_id.is_empty() {
-        let existing: Option<String> = sqlx::query_scalar(
-            "SELECT id FROM integration_webhooks \
-             WHERE integration_id = ?1 AND provider_delivery_id = ?2",
-        )
-        .bind(&integration_id)
-        .bind(&delivery_id)
-        .fetch_optional(&pool)
-        .await
-        .map_err(|error| {
-            error!(%error, "failed to check GitHub webhook idempotency");
-            api_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "store_error",
-                "Failed to check webhook delivery",
-            )
-        })?;
-
-        if existing.is_some() {
-            wake_webhook_processor(&state)?;
-            info!(delivery_id = %delivery_id, "duplicate GitHub webhook delivery, returning OK");
-            return Ok(Json(WebhookResponse {
-                ok: true,
-                duplicate: Some(true),
-            }));
-        }
-    }
-
-    let now = now_unix();
-
-    // Store webhook record
-    let webhook_id = Uuid::new_v4().to_string();
-    sqlx::query(
-        "INSERT INTO integration_webhooks (id, integration_id, provider_delivery_id, event_type, payload, status, received_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, 'received', ?6)",
+    let matched = match_webhook_secret(
+        &pool,
+        &state.encryption_key,
+        WebhookProvider::Github,
+        |candidate| verify_github_signature(signature, &body, &candidate.secret),
     )
-    .bind(&webhook_id)
-    .bind(&integration_id)
-    .bind(&delivery_id)
-    .bind(&event_type)
-    .bind(payload.to_string())
-    .bind(now)
-    .execute(&pool)
-    .await
-    .map_err(|e| {
-        error!(error = %e, "failed to store webhook record");
-        api_err(StatusCode::INTERNAL_SERVER_ERROR, "store_error", "Failed to store webhook")
-    })?;
+    .await?;
+    let integration_id = matched
+        .map(|candidate| candidate.integration_id)
+        .ok_or_else(|| {
+            warn!("GitHub webhook signature verification failed for all integrations");
+            unauthorized("invalid_signature", "Webhook signature verification failed")
+        })?;
+    // Its permissions, repositories or suspension changed.
+    if event_type.starts_with("installation") {
+        super::github::forget_installation_tokens(&integration_id);
+    }
 
-    wake_webhook_processor(&state)?;
+    if !delivery_id.is_empty() && is_duplicate_delivery(&pool, &integration_id, delivery_id).await?
+    {
+        wake_webhook_processor(&state)?;
+        info!(delivery_id = %delivery_id, "duplicate GitHub webhook delivery, returning OK");
+        return Ok(Json(WebhookResponse {
+            ok: true,
+            duplicate: Some(true),
+        }));
+    }
+
+    store_and_wake_webhook(
+        &state,
+        &pool,
+        &integration_id,
+        delivery_id,
+        event_type,
+        &payload,
+        now_unix(),
+    )
+    .await?;
 
     info!(
         delivery_id = %delivery_id,
@@ -461,24 +477,13 @@ pub async fn github_webhook(
     }))
 }
 
-/// Verify GitHub HMAC-SHA256 signature.
 fn verify_github_signature(signature_header: &str, body: &[u8], secret: &[u8]) -> bool {
-    let expected = match signature_header.strip_prefix("sha256=") {
-        Some(hex) => hex,
-        None => return false,
+    let Some(expected) = signature_header.strip_prefix("sha256=") else {
+        return false;
     };
-
     let key = hmac::Key::new(hmac::HMAC_SHA256, secret);
-    let tag = hmac::sign(&key, body);
-    let computed = hex::encode(tag.as_ref());
-
-    // Constant-time comparison
-    computed.len() == expected.len()
-        && computed
-            .bytes()
-            .zip(expected.bytes())
-            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
-            == 0
+    let computed = hex::encode(hmac::sign(&key, body).as_ref());
+    constant_time_eq(computed.as_bytes(), expected.as_bytes())
 }
 
 /// Files added, modified or removed across a push's commits. `None` when the
@@ -513,87 +518,56 @@ fn normalize_github_event(
     integration_id: &str,
     payload: &serde_json::Value,
 ) -> NormalizedWebhookEvent {
-    let repo_full_name = payload
-        .get("repository")
-        .and_then(|r| r.get("full_name"))
-        .and_then(|v| v.as_str())
-        .map(String::from);
-    let repository_external_id = json_id(payload.pointer("/repository/id"));
-
     let git_ref = payload.get("ref").and_then(|v| v.as_str()).unwrap_or("");
-    let tag = (event_type == "push")
-        .then(|| git_ref.strip_prefix("refs/tags/").map(String::from))
-        .flatten();
+    let is_pr = event_type == "pull_request";
     let (branch, commit_sha) = match event_type {
-        "push" => {
-            let branch = git_ref.strip_prefix("refs/heads/").map(String::from);
-            let sha = payload
-                .get("after")
-                .and_then(|v| v.as_str())
-                .map(String::from);
-            (branch, sha)
-        }
-        "pull_request" => {
-            let branch = payload
-                .get("pull_request")
-                .and_then(|pr| pr.get("head"))
-                .and_then(|h| h.get("ref"))
-                .and_then(|v| v.as_str())
-                .map(String::from);
-            let sha = json_non_empty_string(payload.pointer("/pull_request/head/sha"));
-            (branch, sha)
-        }
+        "push" => (
+            git_ref.strip_prefix("refs/heads/").map(String::from),
+            json_str(payload.get("after")),
+        ),
+        "pull_request" => (
+            json_str(payload.pointer("/pull_request/head/ref")),
+            json_non_empty_string(payload.pointer("/pull_request/head/sha")),
+        ),
         _ => (None, None),
     };
-
-    let (source_repository_external_id, target_repository_external_id, action, change_number) =
-        if event_type == "pull_request" {
-            (
-                json_id(payload.pointer("/pull_request/head/repo/id")),
-                json_id(payload.pointer("/pull_request/base/repo/id")),
-                json_non_empty_string(payload.get("action")),
-                json_id(payload.get("number")),
-            )
-        } else {
-            (None, None, None, None)
-        };
-
-    let actor = payload
-        .get("sender")
-        .and_then(|s| s.get("login"))
-        .and_then(|v| v.as_str())
-        .map(String::from);
 
     NormalizedWebhookEvent {
         provider: "github".to_string(),
         event_type: event_type.to_string(),
         delivery_id: delivery_id.to_string(),
         integration_id: integration_id.to_string(),
-        repository_full_name: repo_full_name,
-        repository_external_id,
-        source_repository_external_id,
-        target_repository_external_id,
-        action,
-        change_number,
+        repository_full_name: json_str(payload.pointer("/repository/full_name")),
+        repository_external_id: json_id(payload.pointer("/repository/id")),
+        source_repository_external_id: is_pr
+            .then(|| json_id(payload.pointer("/pull_request/head/repo/id")))
+            .flatten(),
+        target_repository_external_id: is_pr
+            .then(|| json_id(payload.pointer("/pull_request/base/repo/id")))
+            .flatten(),
+        action: is_pr
+            .then(|| json_non_empty_string(payload.get("action")))
+            .flatten(),
+        change_number: is_pr.then(|| json_id(payload.get("number"))).flatten(),
         branch,
-        tag,
+        tag: (event_type == "push")
+            .then(|| git_ref.strip_prefix("refs/tags/").map(String::from))
+            .flatten(),
         commit_sha,
         previous_commit_sha: None,
         changed_files: (event_type == "push")
             .then(|| push_changed_files(payload, None))
             .flatten(),
-        compare_base: (event_type == "pull_request")
+        compare_base: is_pr
             .then(|| json_non_empty_string(payload.pointer("/pull_request/base/sha")))
             .flatten(),
-        target_branch: (event_type == "pull_request")
+        target_branch: is_pr
             .then(|| json_non_empty_string(payload.pointer("/pull_request/base/ref")))
             .flatten(),
-        actor,
+        actor: json_str(payload.pointer("/sender/login")),
         payload: payload.clone(),
     }
 }
-
-// ── GitLab webhook handler ──────────────────────────────────────
 
 /// `POST /v1/webhooks/gitlab` — GitLab webhook receiver.
 ///
@@ -603,123 +577,43 @@ pub async fn gitlab_webhook(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     body: Bytes,
-) -> Result<Json<WebhookResponse>, (StatusCode, Json<ApiError>)> {
-    // Body size check
-    if body.len() > MAX_WEBHOOK_BODY_SIZE {
-        return Err(api_err(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "payload_too_large",
-            "Webhook payload exceeds size limit",
-        ));
-    }
+) -> ApiResult<WebhookResponse> {
+    check_body_size(&body)?;
 
-    // Extract GitLab token
-    let gitlab_token = headers
-        .get("x-gitlab-token")
-        .and_then(|v| v.to_str().ok())
-        .ok_or_else(|| {
-            warn!("GitLab webhook missing X-Gitlab-Token");
-            api_err(
-                StatusCode::UNAUTHORIZED,
-                "missing_token",
-                "X-Gitlab-Token header required",
-            )
-        })?;
-
-    let mut event_uuid = headers
-        .get("x-gitlab-event-uuid")
-        .and_then(|v| v.to_str().ok())
+    let gitlab_token = header_str(&headers, "x-gitlab-token").ok_or_else(|| {
+        warn!("GitLab webhook missing X-Gitlab-Token");
+        unauthorized("missing_token", "X-Gitlab-Token header required")
+    })?;
+    let mut event_uuid = header_str(&headers, "x-gitlab-event-uuid")
         .unwrap_or("")
         .to_string();
-
-    let event_type = headers
-        .get("x-gitlab-event")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("unknown")
-        .to_string();
-
-    // Parse payload
-    let payload: serde_json::Value = serde_json::from_slice(&body).map_err(|e| {
-        error!(error = %e, "failed to parse GitLab webhook payload");
-        api_err(
-            StatusCode::BAD_REQUEST,
-            "invalid_payload",
-            "Invalid JSON payload",
-        )
-    })?;
+    let event_type = header_str(&headers, "x-gitlab-event").unwrap_or("unknown");
 
     let pool = state.db.clone();
-    require_remote_mode(&pool).await?;
+    let payload = parse_payload_and_check_remote(&body, &pool).await?;
 
-    let payload_repository_id = payload
-        .pointer("/project/id")
-        .and_then(|value| {
-            value
-                .as_str()
-                .map(str::to_string)
-                .or_else(|| value.as_i64().map(|id| id.to_string()))
-                .or_else(|| value.as_u64().map(|id| id.to_string()))
-        })
-        .ok_or_else(|| {
-            warn!("GitLab webhook payload is missing project.id");
-            api_err(
-                StatusCode::UNAUTHORIZED,
-                "invalid_token",
-                "Webhook token verification failed",
-            )
-        })?;
+    let invalid_token = || unauthorized("invalid_token", "Webhook token verification failed");
+    let payload_repository_id = json_id(payload.pointer("/project/id")).ok_or_else(|| {
+        warn!("GitLab webhook payload is missing project.id");
+        invalid_token()
+    })?;
 
-    let secrets =
-        get_webhook_secrets(&pool, &state.encryption_key, WebhookProvider::Gitlab, false).await?;
-
-    let mut matched = secrets
-        .iter()
-        .find(|candidate| {
+    let matched = match_webhook_secret(
+        &pool,
+        &state.encryption_key,
+        WebhookProvider::Gitlab,
+        |candidate| {
             candidate.repository_external_id.as_deref() == Some(payload_repository_id.as_str())
                 && constant_time_eq(gitlab_token.as_bytes(), &candidate.secret)
-        })
-        .cloned();
-
-    if matched.is_none() {
-        let refreshed =
-            get_webhook_secrets(&pool, &state.encryption_key, WebhookProvider::Gitlab, true)
-                .await?;
-
-        if !Arc::ptr_eq(&secrets, &refreshed) {
-            matched = refreshed
-                .iter()
-                .find(|candidate| {
-                    candidate.repository_external_id.as_deref()
-                        == Some(payload_repository_id.as_str())
-                        && constant_time_eq(gitlab_token.as_bytes(), &candidate.secret)
-                })
-                .cloned();
-        }
-    }
-
-    let matched = matched.ok_or_else(|| {
+        },
+    )
+    .await?
+    .ok_or_else(|| {
         warn!("GitLab webhook token verification failed for all integrations");
-        api_err(
-            StatusCode::UNAUTHORIZED,
-            "invalid_token",
-            "Webhook token verification failed",
-        )
+        invalid_token()
     })?;
     let integration_id = matched.integration_id;
-    let repository_id = matched.repository_id.ok_or_else(|| {
-        api_err(
-            StatusCode::UNAUTHORIZED,
-            "invalid_token",
-            "Webhook token verification failed",
-        )
-    })?;
-    matched.repository_full_name.ok_or_else(|| {
-        api_err(
-            StatusCode::UNAUTHORIZED,
-            "invalid_token",
-            "Webhook token verification failed",
-        )
-    })?;
+    let repository_id = matched.repository_id.ok_or_else(invalid_token)?;
 
     if event_uuid.is_empty() {
         let mut hasher = Sha256::new();
@@ -731,25 +625,7 @@ pub async fn gitlab_webhook(
         event_uuid = format!("sha256:{}", hex::encode(hasher.finalize()));
     }
 
-    // Idempotency check
-    let existing: Option<String> = sqlx::query_scalar(
-        "SELECT id FROM integration_webhooks \
-         WHERE integration_id = ?1 AND provider_delivery_id = ?2",
-    )
-    .bind(&integration_id)
-    .bind(&event_uuid)
-    .fetch_optional(&pool)
-    .await
-    .map_err(|error| {
-        error!(%error, "failed to check GitLab webhook idempotency");
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store_error",
-            "Failed to check webhook delivery",
-        )
-    })?;
-
-    if existing.is_some() {
+    if is_duplicate_delivery(&pool, &integration_id, &event_uuid).await? {
         wake_webhook_processor(&state)?;
         info!(event_uuid = %event_uuid, "duplicate GitLab webhook delivery, returning OK");
         return Ok(Json(WebhookResponse {
@@ -760,49 +636,19 @@ pub async fn gitlab_webhook(
 
     let now = now_unix();
 
-    // Replay window check — reject events with timestamps > 5 min old
-    if let Some(timestamp) = payload.get("created_at").and_then(|v| v.as_str())
-        && let Ok(event_time) = chrono::DateTime::parse_from_rfc3339(timestamp)
-    {
-        let event_unix = event_time.timestamp();
-        if now - event_unix > MAX_WEBHOOK_AGE_SECS {
-            warn!(
-                event_age = now - event_unix,
-                "rejecting stale GitLab webhook"
-            );
-            return Err(api_err(
-                StatusCode::BAD_REQUEST,
-                "stale_event",
-                "Webhook event is too old",
-            ));
-        }
-    }
-
-    // Store webhook record
-    let webhook_id = Uuid::new_v4().to_string();
-    let delivery_id = event_uuid.clone();
-
-    sqlx::query(
-        "INSERT INTO integration_webhooks (id, integration_id, provider_delivery_id, event_type, payload, status, received_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, 'received', ?6)",
+    store_and_wake_webhook(
+        &state,
+        &pool,
+        &integration_id,
+        &event_uuid,
+        event_type,
+        &payload,
+        now,
     )
-    .bind(&webhook_id)
-    .bind(&integration_id)
-    .bind(&delivery_id)
-    .bind(&event_type)
-    .bind(payload.to_string())
-    .bind(now)
-    .execute(&pool)
-    .await
-    .map_err(|e| {
-        error!(error = %e, "failed to store webhook record");
-        api_err(StatusCode::INTERNAL_SERVER_ERROR, "store_error", "Failed to store webhook")
-    })?;
-
-    wake_webhook_processor(&state)?;
+    .await?;
 
     info!(
-        event_uuid = %delivery_id,
+        event_uuid = %event_uuid,
         event_type = %event_type,
         integration_id = %integration_id,
         repository_id = %repository_id,
@@ -815,17 +661,6 @@ pub async fn gitlab_webhook(
     }))
 }
 
-/// Constant-time byte comparison.
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    a.iter()
-        .zip(b.iter())
-        .fold(0u8, |acc, (x, y)| acc | (x ^ y))
-        == 0
-}
-
 fn normalize_gitlab_event(
     event_type: &str,
     delivery_id: &str,
@@ -833,56 +668,22 @@ fn normalize_gitlab_event(
     repository_full_name: &str,
     payload: &serde_json::Value,
 ) -> NormalizedWebhookEvent {
-    let repository_external_id = json_id(payload.pointer("/project/id"));
     let git_ref = payload.get("ref").and_then(|v| v.as_str()).unwrap_or("");
-    let tag = (event_type == "Tag Push Hook")
-        .then(|| git_ref.strip_prefix("refs/tags/").map(String::from))
-        .flatten();
+    let is_mr = event_type == "Merge Request Hook";
     let (branch, commit_sha) = match event_type {
-        "Push Hook" | "Tag Push Hook" => {
-            let branch = git_ref.strip_prefix("refs/heads/").map(String::from);
-            let sha = payload
-                .get("checkout_sha")
-                .and_then(|v| v.as_str())
-                .map(String::from);
-            (branch, sha)
-        }
-        "Merge Request Hook" => {
-            let branch = payload
-                .get("object_attributes")
-                .and_then(|oa| oa.get("source_branch"))
-                .and_then(|v| v.as_str())
-                .map(String::from);
-            let sha = json_non_empty_string(payload.pointer("/object_attributes/last_commit/id"));
-            (branch, sha)
-        }
+        "Push Hook" | "Tag Push Hook" => (
+            git_ref.strip_prefix("refs/heads/").map(String::from),
+            json_str(payload.get("checkout_sha")),
+        ),
+        "Merge Request Hook" => (
+            json_str(payload.pointer("/object_attributes/source_branch")),
+            json_non_empty_string(payload.pointer("/object_attributes/last_commit/id")),
+        ),
         _ => (None, None),
     };
-
-    let (
-        source_repository_external_id,
-        target_repository_external_id,
-        action,
-        change_number,
-        previous_commit_sha,
-    ) = if event_type == "Merge Request Hook" {
-        (
-            json_id(payload.pointer("/object_attributes/source_project_id")),
-            json_id(payload.pointer("/object_attributes/target_project_id")),
-            json_non_empty_string(payload.pointer("/object_attributes/action")),
-            json_id(payload.pointer("/object_attributes/iid")),
-            json_non_empty_string(payload.pointer("/object_attributes/oldrev")),
-        )
-    } else {
-        (None, None, None, None, None)
-    };
-
-    let actor = payload
-        .get("user")
-        .and_then(|u| u.get("username"))
-        .and_then(|v| v.as_str())
-        .or_else(|| payload.get("user_username").and_then(|v| v.as_str()))
-        .map(String::from);
+    let target_branch = is_mr
+        .then(|| json_non_empty_string(payload.pointer("/object_attributes/target_branch")))
+        .flatten();
 
     NormalizedWebhookEvent {
         provider: "gitlab".to_string(),
@@ -890,15 +691,27 @@ fn normalize_gitlab_event(
         delivery_id: delivery_id.to_string(),
         integration_id: integration_id.to_string(),
         repository_full_name: Some(repository_full_name.to_string()),
-        repository_external_id,
-        source_repository_external_id,
-        target_repository_external_id,
-        action,
-        change_number,
+        repository_external_id: json_id(payload.pointer("/project/id")),
+        source_repository_external_id: is_mr
+            .then(|| json_id(payload.pointer("/object_attributes/source_project_id")))
+            .flatten(),
+        target_repository_external_id: is_mr
+            .then(|| json_id(payload.pointer("/object_attributes/target_project_id")))
+            .flatten(),
+        action: is_mr
+            .then(|| json_non_empty_string(payload.pointer("/object_attributes/action")))
+            .flatten(),
+        change_number: is_mr
+            .then(|| json_id(payload.pointer("/object_attributes/iid")))
+            .flatten(),
         branch,
-        tag,
+        tag: (event_type == "Tag Push Hook")
+            .then(|| git_ref.strip_prefix("refs/tags/").map(String::from))
+            .flatten(),
         commit_sha,
-        previous_commit_sha,
+        previous_commit_sha: is_mr
+            .then(|| json_non_empty_string(payload.pointer("/object_attributes/oldrev")))
+            .flatten(),
         changed_files: (event_type == "Push Hook")
             .then(|| {
                 push_changed_files(
@@ -910,18 +723,13 @@ fn normalize_gitlab_event(
             })
             .flatten(),
         // Comparing from the target branch name diffs against the merge base.
-        compare_base: (event_type == "Merge Request Hook")
-            .then(|| json_non_empty_string(payload.pointer("/object_attributes/target_branch")))
-            .flatten(),
-        target_branch: (event_type == "Merge Request Hook")
-            .then(|| json_non_empty_string(payload.pointer("/object_attributes/target_branch")))
-            .flatten(),
-        actor,
+        compare_base: target_branch.clone(),
+        target_branch,
+        actor: json_str(payload.pointer("/user/username"))
+            .or_else(|| json_str(payload.get("user_username"))),
         payload: payload.clone(),
     }
 }
-
-// ── Webhook event processing ────────────────────────────────────
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WebhookTriggerDecision {
@@ -948,6 +756,54 @@ async fn registered_target_repository_matches(
     .fetch_one(pool)
     .await?;
     Ok(matches)
+}
+
+async fn verify_change_request_target(
+    pool: &sqlx::SqlitePool,
+    event: &NormalizedWebhookEvent,
+) -> anyhow::Result<WebhookTriggerDecision> {
+    if event.change_number.is_none() || event.commit_sha.as_deref().is_none_or(str::is_empty) {
+        return Ok(WebhookTriggerDecision::Ignore(
+            "pull or merge request revision identity is incomplete",
+        ));
+    }
+    let (Some(repository_id), Some(source_id), Some(target_id)) = (
+        event.repository_external_id.as_deref(),
+        event.source_repository_external_id.as_deref(),
+        event.target_repository_external_id.as_deref(),
+    ) else {
+        return Ok(WebhookTriggerDecision::Ignore(
+            "pull or merge request repository identity is incomplete",
+        ));
+    };
+    if repository_id != target_id {
+        return Ok(WebhookTriggerDecision::Ignore(
+            "pull or merge request target repository is ambiguous",
+        ));
+    }
+    if source_id != target_id {
+        return Ok(WebhookTriggerDecision::Ignore(
+            "external-fork pull or merge request revisions are blocked by policy",
+        ));
+    }
+    let Some(repository_full_name) = event.repository_full_name.as_deref() else {
+        return Ok(WebhookTriggerDecision::Ignore(
+            "pull or merge request target repository name is missing",
+        ));
+    };
+    if !registered_target_repository_matches(
+        pool,
+        &event.integration_id,
+        target_id,
+        repository_full_name,
+    )
+    .await?
+    {
+        return Ok(WebhookTriggerDecision::Ignore(
+            "target repository does not match the integration",
+        ));
+    }
+    Ok(WebhookTriggerDecision::Trigger)
 }
 
 /// GitHub marks a deleted branch or tag with `deleted`. GitLab sends an
@@ -1003,51 +859,7 @@ async fn webhook_trigger_decision(
                     "pull request action does not introduce a revision",
                 ));
             }
-            if event.change_number.is_none()
-                || event.commit_sha.as_deref().is_none_or(str::is_empty)
-            {
-                return Ok(WebhookTriggerDecision::Ignore(
-                    "pull request revision identity is incomplete",
-                ));
-            }
-
-            let (Some(repository_id), Some(source_id), Some(target_id)) = (
-                event.repository_external_id.as_deref(),
-                event.source_repository_external_id.as_deref(),
-                event.target_repository_external_id.as_deref(),
-            ) else {
-                return Ok(WebhookTriggerDecision::Ignore(
-                    "pull request repository identity is incomplete",
-                ));
-            };
-            if repository_id != target_id {
-                return Ok(WebhookTriggerDecision::Ignore(
-                    "pull request target repository is ambiguous",
-                ));
-            }
-            if source_id != target_id {
-                return Ok(WebhookTriggerDecision::Ignore(
-                    "external-fork pull request revisions are blocked by policy",
-                ));
-            }
-            let Some(repository_full_name) = event.repository_full_name.as_deref() else {
-                return Ok(WebhookTriggerDecision::Ignore(
-                    "pull request target repository name is missing",
-                ));
-            };
-            if !registered_target_repository_matches(
-                pool,
-                &event.integration_id,
-                target_id,
-                repository_full_name,
-            )
-            .await?
-            {
-                return Ok(WebhookTriggerDecision::Ignore(
-                    "target repository does not match the integration",
-                ));
-            }
-            Ok(WebhookTriggerDecision::Trigger)
+            verify_change_request_target(pool, event).await
         }
         "Merge Request Hook" => {
             let revision_action = match event.action.as_deref() {
@@ -1057,9 +869,8 @@ async fn webhook_trigger_decision(
                         event.previous_commit_sha.as_deref(),
                         event.commit_sha.as_deref()
                     ),
-                    (Some(previous), Some(current)) if !previous.is_empty()
-                        && !current.is_empty()
-                        && previous != current
+                    (Some(previous), Some(current))
+                        if !previous.is_empty() && !current.is_empty() && previous != current
                 ),
                 _ => false,
             };
@@ -1068,76 +879,104 @@ async fn webhook_trigger_decision(
                     "merge request action does not prove a new revision",
                 ));
             }
-            if event.change_number.is_none()
-                || event.commit_sha.as_deref().is_none_or(str::is_empty)
-            {
-                return Ok(WebhookTriggerDecision::Ignore(
-                    "merge request revision identity is incomplete",
-                ));
-            }
-
-            let (Some(repository_id), Some(source_id), Some(target_id)) = (
-                event.repository_external_id.as_deref(),
-                event.source_repository_external_id.as_deref(),
-                event.target_repository_external_id.as_deref(),
-            ) else {
-                return Ok(WebhookTriggerDecision::Ignore(
-                    "merge request repository identity is incomplete",
-                ));
-            };
-            if repository_id != target_id {
-                return Ok(WebhookTriggerDecision::Ignore(
-                    "merge request target repository is ambiguous",
-                ));
-            }
-            if source_id != target_id {
-                return Ok(WebhookTriggerDecision::Ignore(
-                    "external-fork merge request revisions are blocked by policy",
-                ));
-            }
-            let Some(repository_full_name) = event.repository_full_name.as_deref() else {
-                return Ok(WebhookTriggerDecision::Ignore(
-                    "merge request target repository name is missing",
-                ));
-            };
-            if !registered_target_repository_matches(
-                pool,
-                &event.integration_id,
-                target_id,
-                repository_full_name,
-            )
-            .await?
-            {
-                return Ok(WebhookTriggerDecision::Ignore(
-                    "target repository does not match the integration",
-                ));
-            }
-            Ok(WebhookTriggerDecision::Trigger)
+            verify_change_request_target(pool, event).await
         }
         _ => Ok(WebhookTriggerDecision::NotActionable),
     }
 }
 
-async fn claim_next_webhook(pool: &sqlx::SqlitePool) -> Result<Option<String>, sqlx::Error> {
+/// A webhook that is not finished yet, in the order of arrival.
+#[derive(sqlx::FromRow)]
+struct PendingWebhook {
+    id: String,
+    repository: String,
+    received_at: i64,
+    processing_attempts: i64,
+    processing_started_at: Option<i64>,
+    next_attempt_at: Option<i64>,
+}
+
+/// The first webhook to process now, or when to look again. `busy` repositories
+/// have one in the works, which wakes the caller when it ends. One that waits
+/// for a retry holds back newer ones of its repository, so that an older commit
+/// never builds after a newer one and cancels it.
+fn next_webhook<'a>(
+    pending: &'a [PendingWebhook],
+    busy: &HashMap<TaskId, String>,
+    now: i64,
+) -> Result<&'a PendingWebhook, Option<i64>> {
+    let mut held: HashMap<&str, i64> = HashMap::new();
+    let mut next_due: Option<i64> = None;
+    for webhook in pending {
+        if webhook.processing_attempts >= MAX_WEBHOOK_PROCESSING_ATTEMPTS
+            || busy.values().any(|name| *name == webhook.repository)
+        {
+            continue;
+        }
+        let lease_ends = webhook
+            .processing_started_at
+            .map(|started| started + WEBHOOK_PROCESSING_LEASE_SECS + 1);
+        let held_until = held.get(webhook.repository.as_str()).copied();
+        let due = [webhook.next_attempt_at, lease_ends, held_until]
+            .into_iter()
+            .flatten()
+            .max();
+        let Some(due) = due.filter(|due| *due > now) else {
+            return Ok(webhook);
+        };
+        next_due = Some(next_due.map_or(due, |other| other.min(due)));
+        // Not after the clock was set back, which would make it a long wait.
+        if webhook.processing_started_at.is_none() && webhook.received_at <= now {
+            let until = webhook.received_at + WEBHOOK_ORDER_HOLD_SECS;
+            let held = held.entry(&webhook.repository).or_insert(until);
+            *held = until.max(*held);
+        }
+    }
+    Err(next_due)
+}
+
+#[derive(Debug, PartialEq)]
+enum NextWebhook {
+    Claimed {
+        id: String,
+        repository: String,
+    },
+    /// Nothing to do before this time, unless a new webhook arrives.
+    NoneDue(Option<i64>),
+}
+
+async fn claim_next_webhook(
+    pool: &sqlx::SqlitePool,
+    busy: &HashMap<TaskId, String>,
+) -> Result<NextWebhook, sqlx::Error> {
     let now = now_unix();
-    sqlx::query_scalar(
+    let pending: Vec<PendingWebhook> = sqlx::query_as(
+        "SELECT id, received_at, processing_attempts, processing_started_at, next_attempt_at, \
+                integration_id || '/' || CASE WHEN json_valid(payload) THEN COALESCE( \
+                    json_extract(payload, '$.repository.id'), \
+                    json_extract(payload, '$.project.id'), '') ELSE '' END AS repository \
+         FROM integration_webhooks WHERE status = 'received' \
+         ORDER BY received_at, rowid",
+    )
+    .fetch_all(pool)
+    .await?;
+    let webhook = match next_webhook(&pending, busy, now) {
+        Ok(webhook) => webhook,
+        Err(next_due) => return Ok(NextWebhook::NoneDue(next_due)),
+    };
+    sqlx::query(
         "UPDATE integration_webhooks \
          SET processing_started_at = ?1, processing_attempts = processing_attempts + 1 \
-         WHERE id = ( \
-             SELECT id FROM integration_webhooks \
-             WHERE status = 'received' \
-               AND processing_attempts < ?2 \
-               AND (next_attempt_at IS NULL OR next_attempt_at <= ?1) \
-               AND (processing_started_at IS NULL OR processing_started_at < ?3) \
-             ORDER BY received_at LIMIT 1 \
-         ) \
-         RETURNING id",
+         WHERE id = ?2 AND status = 'received'",
     )
     .bind(now)
-    .bind(MAX_WEBHOOK_PROCESSING_ATTEMPTS)
-    .bind(now - WEBHOOK_PROCESSING_LEASE_SECS)
-    .fetch_optional(pool)
-    .await
+    .bind(&webhook.id)
+    .execute(pool)
+    .await?;
+    Ok(NextWebhook::Claimed {
+        id: webhook.id.clone(),
+        repository: webhook.repository.clone(),
+    })
 }
 
 async fn fail_exhausted_webhook_leases(pool: &sqlx::SqlitePool) -> Result<u64, sqlx::Error> {
@@ -1159,7 +998,6 @@ async fn fail_exhausted_webhook_leases(pool: &sqlx::SqlitePool) -> Result<u64, s
     Ok(result.rows_affected())
 }
 
-/// Load and process one claimed webhook event.
 async fn process_claimed_webhook(
     pool: &sqlx::SqlitePool,
     encryption_key: &[u8],
@@ -1182,8 +1020,7 @@ async fn process_claimed_webhook(
     let delivery_id: String = row.get("provider_delivery_id");
     let event_type: String = row.get("event_type");
     let provider: String = row.get("provider");
-    let payload_raw: String = row.get("payload");
-    let payload: serde_json::Value = serde_json::from_str(&payload_raw)?;
+    let payload: serde_json::Value = serde_json::from_str(&row.get::<String, _>("payload"))?;
 
     let event = match provider.as_str() {
         "github" => normalize_github_event(&event_type, &delivery_id, &integration_id, &payload),
@@ -1221,25 +1058,16 @@ async fn record_webhook_processing_error(
     let now = now_unix();
     sqlx::query(
         "UPDATE integration_webhooks \
-         SET status = CASE \
-                 WHEN processing_attempts >= ?1 THEN 'failed' \
-                 ELSE 'received' \
-             END, \
+         SET status = CASE WHEN processing_attempts >= ?1 THEN 'failed' ELSE 'received' END, \
              processing_error = ?2, \
              processing_started_at = NULL, \
-             next_attempt_at = CASE \
-                 WHEN processing_attempts >= ?1 THEN NULL \
-                 ELSE ?3 \
-             END, \
-             processed_at = CASE \
-                 WHEN processing_attempts >= ?1 THEN ?4 \
-                 ELSE NULL \
-             END \
+             next_attempt_at = ?4 + json_extract(?3, '$[' || (processing_attempts - 1) || ']'), \
+             processed_at = CASE WHEN processing_attempts >= ?1 THEN ?4 ELSE NULL END \
          WHERE id = ?5 AND status = 'received'",
     )
     .bind(MAX_WEBHOOK_PROCESSING_ATTEMPTS)
     .bind(format!("{error:#}"))
-    .bind(now + WEBHOOK_RECOVERY_INTERVAL_SECS as i64)
+    .bind(serde_json::json!(WEBHOOK_RETRY_DELAYS_SECS).to_string())
     .bind(now)
     .bind(webhook_id)
     .execute(pool)
@@ -1247,9 +1075,31 @@ async fn record_webhook_processing_error(
     Ok(())
 }
 
-/// A branch push that may change the repository's config files refreshes
-/// their cache in the background. It never delays or fails the delivery.
-fn spawn_config_file_refresh(
+async fn finish_webhook(
+    pool: &sqlx::SqlitePool,
+    webhook_id: &str,
+    status: &str,
+    processing_error: Option<&str>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE integration_webhooks \
+         SET status = ?1, processing_error = COALESCE(?2, processing_error), \
+             processing_started_at = NULL, next_attempt_at = NULL, processed_at = ?3 \
+         WHERE id = ?4 AND status = 'received'",
+    )
+    .bind(status)
+    .bind(processing_error)
+    .bind(now_unix())
+    .bind(webhook_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// A branch push that may change the repository's config files or an app's
+/// icon has them read again in the background. It never delays or fails the
+/// delivery.
+fn spawn_source_refresh(
     pool: &sqlx::SqlitePool,
     encryption_key: &[u8],
     event: &NormalizedWebhookEvent,
@@ -1263,12 +1113,21 @@ fn spawn_config_file_refresh(
     ) else {
         return;
     };
-    // A deleted branch reports an all-zero commit.
-    if oore_contract::TriggerConfig::normalize_event(&event.event_type) != "push"
-        || sha.is_empty()
-        || sha.bytes().all(|byte| byte == b'0')
-        || !push_touches_config_files(event.changed_files.as_deref())
-    {
+    if oore_contract::TriggerConfig::normalize_event(&event.event_type) != "push" {
+        return;
+    }
+    let changed_files = event.changed_files.as_deref();
+    if crate::project_logos::push_touches_icons(changed_files) {
+        crate::project_logos::spawn_push_refresh(
+            pool.clone(),
+            encryption_key.to_vec(),
+            event.integration_id.clone(),
+            repo.to_string(),
+            branch.to_string(),
+            sha.to_string(),
+        );
+    }
+    if !push_touches_config_files(changed_files) {
         return;
     }
     spawn_push_refresh(
@@ -1292,18 +1151,7 @@ async fn process_webhook_event(
     let decision = webhook_trigger_decision(pool, event).await?;
 
     if let WebhookTriggerDecision::Ignore(reason) = decision {
-        let now = now_unix();
-        sqlx::query(
-            "UPDATE integration_webhooks \
-             SET status = 'ignored', processing_error = ?1, processing_started_at = NULL, \
-                 next_attempt_at = NULL, processed_at = ?2 \
-             WHERE id = ?3 AND status = 'received'",
-        )
-        .bind(reason)
-        .bind(now)
-        .bind(webhook_id)
-        .execute(pool)
-        .await?;
+        finish_webhook(pool, webhook_id, "ignored", Some(reason)).await?;
         info!(
             webhook_id = %webhook_id,
             provider = %event.provider,
@@ -1314,19 +1162,19 @@ async fn process_webhook_event(
         return Ok(());
     }
 
-    spawn_config_file_refresh(pool, encryption_key, event);
+    spawn_source_refresh(pool, encryption_key, event);
 
     if decision == WebhookTriggerDecision::Trigger
         && let Some(repo) = event.repository_full_name.as_deref()
+        && let Some(commit_sha) = event.commit_sha.as_deref()
     {
-        let changes = match (
-            &event.changed_files,
-            event.compare_base.as_deref(),
-            event.commit_sha.as_deref(),
-        ) {
-            (Some(files), _, _) => ChangeSet::Files(files),
-            (None, Some(base), Some(head)) => ChangeSet::Compare { base, head },
-            _ => ChangeSet::Unknown,
+        let changes = match (&event.changed_files, event.compare_base.as_deref()) {
+            (Some(files), _) => ChangeSet::Files(files),
+            (None, Some(base)) => ChangeSet::Compare {
+                base,
+                head: commit_sha,
+            },
+            (None, None) => ChangeSet::Unknown,
         };
         match trigger_build_from_webhook(
             pool,
@@ -1339,7 +1187,7 @@ async fn process_webhook_event(
                 branch: event.branch.as_deref(),
                 tag: event.tag.as_deref(),
                 target_branch: event.target_branch.as_deref(),
-                commit_sha: event.commit_sha.as_deref(),
+                commit_sha,
                 actor: event.actor.as_deref(),
                 changes,
             },
@@ -1360,34 +1208,13 @@ async fn process_webhook_event(
             }
             Err(e) => {
                 error!(error = ?e, webhook_id = %webhook_id, "failed to trigger builds from webhook");
-                let now = now_unix();
-                let _ = sqlx::query(
-                    "UPDATE integration_webhooks \
-                     SET status = 'failed', processing_error = ?1, processing_started_at = NULL, \
-                         next_attempt_at = NULL, processed_at = ?2 \
-                     WHERE id = ?3 AND status = 'received'",
-                )
-                .bind(format!("{e:?}"))
-                .bind(now)
-                .bind(webhook_id)
-                .execute(pool)
-                .await;
+                let _ = finish_webhook(pool, webhook_id, "failed", Some(&format!("{e:?}"))).await;
                 return Ok(());
             }
         }
     }
 
-    let now = now_unix();
-    sqlx::query(
-        "UPDATE integration_webhooks \
-         SET status = 'processed', processing_started_at = NULL, next_attempt_at = NULL, processed_at = ?1 \
-         WHERE id = ?2 AND status = 'received'",
-    )
-    .bind(now)
-    .bind(webhook_id)
-    .execute(pool)
-    .await?;
-
+    finish_webhook(pool, webhook_id, "processed", None).await?;
     info!(
         webhook_id = %webhook_id,
         provider = %event.provider,
@@ -1396,13 +1223,21 @@ async fn process_webhook_event(
         branch = ?event.branch,
         "webhook event processed"
     );
-
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn github_push_payload() -> serde_json::Value {
+        serde_json::json!({
+            "ref": "refs/heads/main",
+            "after": "abc123",
+            "repository": { "full_name": "acme/app", "id": 7 },
+            "commits": [],
+        })
+    }
 
     #[test]
     fn github_tag_push_carries_the_tag_and_no_branch() {
@@ -1498,34 +1333,15 @@ mod tests {
     }
 
     async fn pool(provider: &str) -> sqlx::SqlitePool {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
-        for statement in [
-            "INSERT INTO users (id, email, oidc_subject, role, created_at, updated_at) \
-             VALUES ('u1', 'lead@example.com', 'sub', 'owner', 0, 0)"
-                .to_string(),
-            format!(
-                "INSERT INTO integrations (id, provider, auth_mode, created_by, created_at, updated_at) \
-                 VALUES ('i1', '{provider}', 'github_app', 'u1', 0, 0)"
-            ),
-            "INSERT INTO integration_installations (id, integration_id, external_id, account_name, created_at, updated_at) \
-             VALUES ('inst1', 'i1', '42', 'acme', 0, 0)"
-                .to_string(),
-            "INSERT INTO integration_repositories (id, installation_id, external_id, full_name, created_at, updated_at) \
-             VALUES ('r1', 'inst1', '7', 'acme/app', 0, 0)"
-                .to_string(),
-            "INSERT INTO projects (id, name, repository_id, created_by, created_at, updated_at) \
-             VALUES ('p1', 'App', 'r1', 'u1', 0, 0)"
-                .to_string(),
+        let pool = crate::store::test_db::pool().await;
+        for sql in [
+            "INSERT INTO users (id, email, oidc_subject, role, created_at, updated_at) VALUES ('u1', 'lead@example.com', 'sub', 'owner', 0, 0)".to_string(),
+            format!("INSERT INTO integrations (id, provider, auth_mode, created_by, created_at, updated_at) VALUES ('i1', '{provider}', 'github_app', 'u1', 0, 0)"),
+            "INSERT INTO integration_installations (id, integration_id, external_id, account_name, created_at, updated_at) VALUES ('inst1', 'i1', '42', 'acme', 0, 0)".to_string(),
+            "INSERT INTO integration_repositories (id, installation_id, external_id, full_name, created_at, updated_at) VALUES ('r1', 'inst1', '7', 'acme/app', 0, 0)".to_string(),
+            "INSERT INTO projects (id, name, repository_id, created_by, created_at, updated_at) VALUES ('p1', 'App', 'r1', 'u1', 0, 0)".to_string(),
         ] {
-            sqlx::query(sqlx::AssertSqlSafe(statement))
-                .execute(&pool)
-                .await
-                .unwrap();
+            sqlx::query(sqlx::AssertSqlSafe(sql)).execute(&pool).await.unwrap();
         }
         for pipeline in ["pl1", "pl2"] {
             sqlx::query(
@@ -1599,12 +1415,7 @@ mod tests {
     async fn an_unreadable_file_retries_only_pipelines_with_a_workflow() {
         // No GitHub credentials, so reading the pipeline file fails.
         let pool = pool("github").await;
-        let payload = serde_json::json!({
-            "ref": "refs/heads/main",
-            "after": "abc123",
-            "repository": { "full_name": "acme/app", "id": 7 },
-            "commits": [],
-        });
+        let payload = github_push_payload();
 
         // Without a workflow, the trigger settings apply as before.
         receive(&pool, "wh1").await;
@@ -1665,13 +1476,7 @@ mod tests {
     async fn a_failed_build_insert_is_retried_without_duplicating_builds() {
         let pool = pool("github").await;
         receive(&pool, "wh1").await;
-        let payload = serde_json::json!({
-            "ref": "refs/heads/main",
-            "after": "abc123",
-            "repository": { "full_name": "acme/app", "id": 7 },
-            "commits": [],
-        });
-        let event = normalize_github_event("push", "wh1", "i1", &payload);
+        let event = normalize_github_event("push", "wh1", "i1", &github_push_payload());
         sqlx::query(
             "CREATE TRIGGER fail_pl2 BEFORE INSERT ON builds WHEN NEW.pipeline_id = 'pl2' \
              BEGIN SELECT RAISE(ABORT, 'database is locked'); END",
@@ -1701,5 +1506,225 @@ mod tests {
             builds_per_pipeline(&pool).await,
             [("pl1".to_string(), 1), ("pl2".to_string(), 1)]
         );
+    }
+
+    /// A webhook of `repository` received at `received_at` and not tried yet.
+    fn pending(id: &str, repository: &str, received_at: i64) -> PendingWebhook {
+        PendingWebhook {
+            id: id.into(),
+            repository: repository.into(),
+            received_at,
+            processing_attempts: 0,
+            processing_started_at: None,
+            next_attempt_at: None,
+        }
+    }
+
+    fn waiting(webhook: PendingWebhook, attempts: i64, next: i64) -> PendingWebhook {
+        PendingWebhook {
+            processing_attempts: attempts,
+            next_attempt_at: Some(next),
+            ..webhook
+        }
+    }
+
+    fn next(pending: &[PendingWebhook], now: i64) -> Result<&str, Option<i64>> {
+        next_webhook(pending, &HashMap::new(), now).map(|webhook| webhook.id.as_str())
+    }
+
+    async fn claim(pool: &sqlx::SqlitePool) -> Result<String, Option<i64>> {
+        match claim_next_webhook(pool, &HashMap::new()).await.unwrap() {
+            NextWebhook::Claimed { id, .. } => Ok(id),
+            NextWebhook::NoneDue(next_due) => Err(next_due),
+        }
+    }
+
+    #[test]
+    fn a_retry_goes_before_newer_webhooks_of_its_repository() {
+        let list = [
+            waiting(pending("old", "a", 100), 1, 104),
+            pending("new", "a", 101),
+        ];
+        assert_eq!(next(&list, 102), Err(Some(104)));
+        assert_eq!(next(&list, 104), Ok("old"));
+        // Another repository does not wait.
+        let list = [
+            waiting(pending("old", "a", 100), 1, 104),
+            pending("new", "a", 101),
+            pending("other", "b", 101),
+        ];
+        assert_eq!(next(&list, 102), Ok("other"));
+        // Nor does the repository, once the old one fails for too long.
+        let list = [
+            waiting(pending("old", "a", 100), 6, 400),
+            pending("new", "a", 101),
+        ];
+        assert_eq!(next(&list, 339), Err(Some(340)));
+        assert_eq!(next(&list, 340), Ok("new"));
+    }
+
+    #[test]
+    fn a_lost_or_misdated_webhook_does_not_hold_back_others() {
+        // Its daemon was killed: it waits for the lease, the next one does not.
+        let mut lost = waiting(pending("lost", "a", 100), 2, 90);
+        lost.processing_started_at = Some(110);
+        let list = [lost, pending("new", "a", 101)];
+        assert_eq!(next(&list, 120), Ok("new"));
+        assert_eq!(next(&list[..1], 410), Err(Some(411)));
+        assert_eq!(next(&list[..1], 411), Ok("lost"));
+
+        // Out of attempts, until the recovery loop marks it as failed.
+        let mut spent = pending("spent", "a", 0);
+        spent.processing_attempts = MAX_WEBHOOK_PROCESSING_ATTEMPTS;
+        spent.processing_started_at = Some(0);
+        assert_eq!(next(&[spent], 9999), Err(None));
+
+        // The clock was set back.
+        let list = [
+            waiting(pending("ahead", "a", 5000), 1, 5002),
+            pending("new", "a", 101),
+        ];
+        assert_eq!(next(&list, 120), Ok("new"));
+    }
+
+    #[tokio::test]
+    async fn retries_start_after_seconds_and_last_for_minutes() {
+        let pool = pool("github").await;
+        // Payloads that cannot be read do not stop the others.
+        sqlx::query(
+            "INSERT INTO integration_webhooks (id, integration_id, provider_delivery_id, event_type, payload, received_at) \
+             VALUES ('wh1', 'i1', 'd1', 'push', 'not json', 5)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let mut waits = Vec::new();
+        for _ in 1..MAX_WEBHOOK_PROCESSING_ATTEMPTS {
+            assert_eq!(claim(&pool).await, Ok("wh1".into()));
+            let before = now_unix();
+            record_webhook_processing_error(&pool, "wh1", &anyhow::anyhow!("blip"))
+                .await
+                .unwrap();
+            let Err(Some(due)) = claim(&pool).await else {
+                panic!("retried at once");
+            };
+            let wait = WEBHOOK_RETRY_DELAYS_SECS[waits.len()];
+            assert!((before + wait..=now_unix() + wait).contains(&due));
+            waits.push(wait);
+            sqlx::query("UPDATE integration_webhooks SET next_attempt_at = 0")
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        // No shorter than the five attempts 30 to 60 seconds apart it replaced.
+        assert!((120..=240).contains(&waits.iter().sum::<i64>()));
+
+        assert_eq!(claim(&pool).await, Ok("wh1".into()));
+        record_webhook_processing_error(&pool, "wh1", &anyhow::anyhow!("still down"))
+            .await
+            .unwrap();
+        assert_eq!(webhook_status(&pool, "wh1").await, "failed");
+        assert_eq!(claim(&pool).await, Err(None));
+    }
+
+    #[tokio::test]
+    async fn webhooks_are_claimed_by_repository_in_order() {
+        let pool = pool("github").await;
+        for (id, payload) in [
+            ("a1", r#"{"repository":{"id":7}}"#),
+            ("a2", r#"{"repository":{"id":7},"project":{"id":8}}"#),
+            ("b1", r#"{"project":{"id":8}}"#),
+        ] {
+            sqlx::query(
+                "INSERT INTO integration_webhooks (id, integration_id, provider_delivery_id, event_type, payload, received_at) \
+                 VALUES (?1, 'i1', ?1, 'push', ?2, 5)",
+            )
+            .bind(id)
+            .bind(payload)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        // A webhook holds back others only while it is new.
+        sqlx::query("UPDATE integration_webhooks SET received_at = ?1")
+            .bind(now_unix())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let claimed = |id: &str| Ok(id.to_string());
+        assert_eq!(claim(&pool).await, claimed("a1"));
+        record_webhook_processing_error(&pool, "a1", &anyhow::anyhow!("blip"))
+            .await
+            .unwrap();
+        assert_eq!(claim(&pool).await, claimed("b1"));
+        assert!(matches!(claim(&pool).await, Err(Some(_))));
+        sqlx::query("UPDATE integration_webhooks SET next_attempt_at = 0 WHERE id = 'a1'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(claim(&pool).await, claimed("a1"));
+        finish_webhook(&pool, "a1", "processed", None)
+            .await
+            .unwrap();
+        assert_eq!(claim(&pool).await, claimed("a2"));
+    }
+
+    #[tokio::test]
+    async fn repositories_take_turns_apart_from_each_other() {
+        let mut lanes = JoinSet::new();
+        let busy = HashMap::from([(lanes.spawn(async {}).id(), "a".to_string())]);
+        let list = [
+            pending("a2", "a", 100),
+            pending("a3", "a", 101),
+            pending("b1", "b", 102),
+        ];
+        assert_eq!(next_webhook(&list, &busy, 200).ok().unwrap().id, "b1");
+        // Its end wakes the worker, so there is no time to wait for.
+        assert_eq!(next_webhook(&list[..2], &busy, 200).err(), Some(None));
+    }
+
+    #[tokio::test]
+    async fn the_processor_drains_every_repository_in_order() {
+        let pool = pool("github").await;
+        // Twelve pushes to the linked repository, among others that end early.
+        for number in 0..60 {
+            let repository = if number % 5 == 0 { 7 } else { 100 + number % 5 };
+            let payload = serde_json::json!({
+                "ref": "refs/heads/main",
+                "after": format!("c{number:03}"),
+                "repository": { "full_name": "acme/app", "id": repository },
+                "commits": [],
+            });
+            sqlx::query(
+                "INSERT INTO integration_webhooks (id, integration_id, provider_delivery_id, event_type, payload, received_at) \
+                 VALUES (?1, 'i1', ?1, 'push', ?2, 5)",
+            )
+            .bind(format!("wh{number}"))
+            .bind(payload.to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let _wake = start_webhook_processor(pool.clone(), vec![0; 32]);
+        for _ in 0..1000 {
+            let left: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM integration_webhooks WHERE status = 'received'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            if left == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let commits: Vec<String> = sqlx::query_scalar(
+            "SELECT commit_sha FROM builds WHERE pipeline_id = 'pl1' ORDER BY build_number",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let pushed: Vec<String> = (0..60).step_by(5).map(|n| format!("c{n:03}")).collect();
+        assert_eq!(commits, pushed);
     }
 }

@@ -29,79 +29,8 @@
     "**/snap/**",
     "**/vite.config.*.timestamp-*.*",
     "**/tools/oxlint/anti-slop/**",
-    "**/generated/**"
+    "**/generated/**",
+    "**/routeTree.gen.ts"
   ],
-  "overrides": [
-    {
-      "files": ["apps/site/tests/**/*.mjs"],
-      "rules": {
-        "typescript/no-floating-promises": "off"
-      }
-    },
-    {
-      "files": ["apps/web/src/**/*.{ts,tsx}"],
-      "rules": {
-        // DESIGN.md, "Layout primitives": a long class list belongs in a
-        // recipe or a primitive, so only the primitives may exceed it.
-        "layout/max-class-utilities": "error"
-      }
-    },
-    {
-      "files": [
-        "apps/web/src/components/ui/**",
-        "apps/web/src/components/layout/**",
-        "apps/web/src/lib/recipes.ts"
-      ],
-      "rules": {
-        "layout/max-class-utilities": "off"
-      }
-    },
-    {
-      "files": ["apps/web/**/*.{js,jsx,mjs,cjs,ts,tsx}"],
-      "rules": {
-        "anti-slop/no-chained-type-assertions": "error",
-        "anti-slop/no-conditional-empty-object-spread": "error",
-        "anti-slop/no-known-value-widening": "error",
-        "anti-slop/no-module-mocking": "error",
-        "anti-slop/no-object-parameters": "error",
-        "anti-slop/no-reflect-apply": "error",
-        "anti-slop/no-reflect-get": "error",
-        "anti-slop/no-runtime-typeof": "error",
-        "anti-slop/no-shape-in-symbol-names": "error",
-        "anti-slop/no-unknown-parameters": "error",
-        "anti-slop/no-unknown-returns": "error",
-        "anti-slop/no-unknown-type-aliases": "error",
-        "anti-slop/no-unsafe-dictionary-type": "error",
-        "anti-slop/no-widen-then-assert": "error",
-        "anti-slop/require-safety-comment-for-type-assertion": "error"
-      }
-    }
-  ],
-  "jsPlugins": [
-    "oxlint-tailwindcss",
-    {
-      "name": "layout",
-      "specifier": "./apps/web/tools/oxlint/layout/index.ts"
-    },
-    {
-      "name": "anti-slop",
-      "specifier": "./apps/web/tools/oxlint/anti-slop/index.ts"
-    }
-  ],
-  "settings": {
-    "tailwindcss": {
-      "entryPoint": "apps/web/src/styles.css" // your CSS file with @import "tailwindcss"
-    }
-  },
-  "rules": {
-    "tailwindcss/no-conflicting-classes": "error",
-    "tailwindcss/no-duplicate-classes": "error",
-    "tailwindcss/no-contradicting-variants": "error",
-    "tailwindcss/no-unnecessary-whitespace": "error",
-    "tailwindcss/no-deprecated-classes": "error",
-    "tailwindcss/enforce-sort-order": "error",
-    "tailwindcss/enforce-canonical": "error",
-    "tailwindcss/enforce-shorthand": "error"
-  },
   "plugins": ["react", "import", "react-perf", "oxc", "promise", "typescript"]
 }

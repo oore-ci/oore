@@ -13,7 +13,7 @@ use axum::http::{StatusCode, header};
 use axum::response::Response;
 use base64::Engine as _;
 use oore_contract::{
-    ApiError, BUILD_FEEDBACK_MAX_FIELD_CHARS, BUILD_FEEDBACK_MAX_MESSAGE_CHARS,
+    BUILD_FEEDBACK_MAX_FIELD_CHARS, BUILD_FEEDBACK_MAX_MESSAGE_CHARS,
     BUILD_FEEDBACK_MAX_SCREENSHOT_BYTES, BuildFeedback, CreateBuildFeedbackRequest,
     ListBuildFeedbackResponse,
 };
@@ -23,12 +23,11 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::extractors::AuthUser;
-use crate::project_rbac::{
-    ProjectPermission, require_project_permission, resolve_effective_project_role,
+use crate::project_rbac::{ProjectPermission, require_project_access};
+use crate::util::{
+    ApiFailure, ApiResult, api_err, bad_request, conflict, internal_err, log_internal_err,
+    not_found, now_unix, store_error,
 };
-use crate::util::{api_err, now_unix};
-
-type ApiFailure = (StatusCode, Json<ApiError>);
 
 /// Request body limit for the create route: a base64 screenshot plus text.
 pub const MAX_FEEDBACK_REQUEST_BYTES: usize =
@@ -37,13 +36,8 @@ pub const MAX_FEEDBACK_REQUEST_BYTES: usize =
 const RATE_LIMIT: i64 = 10;
 const RATE_WINDOW_SECS: i64 = 10 * 60;
 
-fn store_error(message: &'static str, error: sqlx::Error) -> ApiFailure {
-    error!(error = %error, "{message}");
-    api_err(StatusCode::INTERNAL_SERVER_ERROR, "store_error", message)
-}
-
 fn invalid(message: impl Into<String>) -> ApiFailure {
-    api_err(StatusCode::BAD_REQUEST, "invalid_input", message)
+    bad_request("invalid_input", message)
 }
 
 /// Trim, drop control characters and enforce a character limit. Line breaks
@@ -127,27 +121,10 @@ async fn authorize_build(
     build_id: &str,
     permission: ProjectPermission,
 ) -> Result<String, ApiFailure> {
-    let project_id: String = sqlx::query_scalar("SELECT project_id FROM builds WHERE id = ?1")
-        .bind(build_id)
-        .fetch_optional(pool)
+    let project_id = crate::logs::load_build_project_id(pool, build_id).await?;
+    require_project_access(pool, &auth.0, &project_id, permission)
         .await
-        .map_err(|e| store_error("Failed to fetch build", e))?
-        .ok_or_else(|| api_err(StatusCode::NOT_FOUND, "not_found", "Build not found"))?;
-    let effective = resolve_effective_project_role(
-        pool,
-        &auth.0.user_id,
-        &auth.0.role,
-        &project_id,
-        &auth.0.auth_source,
-    )
-    .await?;
-    require_project_permission(&effective, permission).map_err(|(status, body)| {
-        if status == StatusCode::NOT_FOUND {
-            api_err(StatusCode::NOT_FOUND, "not_found", "Build not found")
-        } else {
-            (status, body)
-        }
-    })?;
+        .map_err(crate::project_rbac::hide_build)?;
     Ok(project_id)
 }
 
@@ -353,13 +330,12 @@ pub async fn create_build_feedback(
     };
 
     let feedback_id = Uuid::new_v4().to_string();
-    let (screenshot_key, screenshot_content_type) = match screenshot {
+    let screenshot_key = match screenshot {
         Some((bytes, content_type, extension)) => {
             let key = format!("feedback/{project_id}/{build_id}/{feedback_id}.{extension}");
             let storage = state.storage.read().await.clone();
             if matches!(storage, crate::storage::StorageBackend::Disabled) {
-                return Err(api_err(
-                    StatusCode::CONFLICT,
+                return Err(conflict(
                     "storage_unavailable",
                     "Screenshots need artifact storage. Send the note without one, or ask an admin to set up storage.",
                 ));
@@ -369,22 +345,18 @@ pub async fn create_build_feedback(
                 .await
                 .map_err(|e| {
                     error!(error = %e, %build_id, "failed to store feedback screenshot");
-                    api_err(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "storage_error",
-                        "Failed to store the screenshot",
-                    )
+                    internal_err("storage_error", "Failed to store the screenshot")
                 })?;
-            (Some(key), Some(content_type))
+            Some(key)
         }
-        None => (None, None),
+        None => None,
     };
 
     let inserted = sqlx::query(
         "INSERT INTO build_feedback \
          (id, build_id, author_user_id, author_email, message, device, os_version, app_version, \
-          artifact_id, screenshot_key, screenshot_content_type, created_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+          artifact_id, screenshot_key, created_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
     )
     .bind(&feedback_id)
     .bind(&build_id)
@@ -396,7 +368,6 @@ pub async fn create_build_feedback(
     .bind(&app_version)
     .bind(&artifact_id)
     .bind(&screenshot_key)
-    .bind(screenshot_content_type)
     .bind(now)
     .execute(pool)
     .await;
@@ -413,13 +384,7 @@ pub async fn create_build_feedback(
     let feedback = load_feedback(pool, &feedback_id)
         .await
         .map_err(|e| store_error("Failed to load feedback", e))?
-        .ok_or_else(|| {
-            api_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "store_error",
-                "Failed to load feedback",
-            )
-        })?;
+        .ok_or_else(|| internal_err("store_error", "Failed to load feedback"))?;
 
     if let Err(e) = crate::notification_dispatch::dispatch_build_feedback(
         pool,
@@ -439,7 +404,7 @@ pub async fn list_build_feedback(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
     Path(build_id): Path<String>,
-) -> Result<Json<ListBuildFeedbackResponse>, ApiFailure> {
+) -> ApiResult<ListBuildFeedbackResponse> {
     let pool = &state.db;
     authorize_build(pool, &auth, &build_id, ProjectPermission::Read).await?;
     let rows = sqlx::query(select_feedback!(
@@ -462,7 +427,7 @@ pub async fn get_build_feedback_screenshot(
 ) -> Result<Response, ApiFailure> {
     let pool = &state.db;
     authorize_build(pool, &auth, &build_id, ProjectPermission::Read).await?;
-    let not_found = || api_err(StatusCode::NOT_FOUND, "not_found", "Screenshot not found");
+    let not_found = || not_found("not_found", "Screenshot not found");
     let row = sqlx::query(
         "SELECT screenshot_key FROM build_feedback \
          WHERE id = ?1 AND build_id = ?2 AND screenshot_key IS NOT NULL",
@@ -481,11 +446,7 @@ pub async fn get_build_feedback_screenshot(
         .await
         .map_err(|e| {
             error!(error = %e, %key, "failed to read feedback screenshot");
-            api_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "storage_error",
-                "Failed to read the screenshot",
-            )
+            internal_err("storage_error", "Failed to read the screenshot")
         })?
         .ok_or_else(not_found)?;
     // Sniff again: the stored object is served with the type of its bytes,
@@ -506,14 +467,10 @@ pub async fn get_build_feedback_screenshot(
         )
         .header(header::CACHE_CONTROL, "private, no-store")
         .body(Body::from(bytes))
-        .map_err(|e| {
-            error!(error = %e, "failed to build screenshot response");
-            api_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "response_error",
-                "Failed to send the screenshot",
-            )
-        })
+        .map_err(log_internal_err(
+            "response_error",
+            "Failed to send the screenshot",
+        ))
 }
 
 #[cfg(test)]
@@ -602,12 +559,8 @@ mod tests {
                 ),
             )
             .with_state(received.clone());
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let hook = format!(
-            "http://localhost:{}/hook",
-            listener.local_addr().unwrap().port()
-        );
-        tokio::spawn(async move { axum::serve(listener, capture).await.unwrap() });
+        let port = crate::store::test_db::serve(capture).await;
+        let hook = format!("http://localhost:{port}/hook");
 
         let storage_dir = dir.path().join("artifacts");
         for (statement, binds) in [
@@ -672,23 +625,10 @@ mod tests {
             query.execute(&pool).await.unwrap();
         }
         let sessions = crate::session::SessionStore::new(pool.clone());
-        let qa = sessions.create_session("qa", 3600).await.unwrap();
-        let dev = sessions.create_session("dev", 3600).await.unwrap();
+        let qa = sessions.create_session("qa", 3600).await.unwrap().0;
+        let dev = sessions.create_session("dev", 3600).await.unwrap().0;
 
-        let metrics = crate::observability::metrics_builder()
-            .build_recorder()
-            .handle();
-        let router = crate::build_router(store, key, metrics).await.unwrap();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
-        tokio::spawn(async move {
-            axum::serve(
-                listener,
-                router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-            )
-            .await
-            .unwrap()
-        });
+        let base = crate::store::test_db::spawn_router(store, key).await;
         (base, qa, dev, received, pool, dir)
     }
 

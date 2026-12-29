@@ -22,6 +22,10 @@ pub const SETTINGS_KEYS: &[(&str, &str)] = &[
         "OORE_RUNNER_CACHE_MAX_GB",
         "Largest size of the build caches, in GB",
     ),
+    (
+        "OORE_RUNNER_SOURCE_CACHE_DAYS",
+        "Days the runner keeps an app's source after its last build; 0 keeps none",
+    ),
     ("OORE_TART_BIN", "Path to the tart binary"),
     ("OORE_TART_IMAGE", "VM image to clone for each build"),
     (
@@ -29,8 +33,12 @@ pub const SETTINGS_KEYS: &[(&str, &str)] = &[
         "Base image the runner builds its VM images from",
     ),
     (
+        "OORE_TART_REGISTRY",
+        "Private OCI registry where runners share the VM images they build",
+    ),
+    (
         "OORE_TART_IMAGE_MAX_AGE_DAYS",
-        "Days before the runner rebuilds a VM image",
+        "Days a VM image can go unused before the runner deletes it",
     ),
     (
         "OORE_TART_WARM_IMAGE_MAX_AGE_DAYS",
@@ -91,6 +99,10 @@ pub fn write_setting(runner_config: &Path, key: &str, value: Option<&str>) -> an
     );
     if let Some(value) = value {
         anyhow::ensure!(!value.contains('\n'), "a runner setting is one line");
+        anyhow::ensure!(
+            key != crate::tart::REGISTRY_ENV || crate::tart::is_registry_reference(value),
+            "{key} needs a registry and a path, such as ghcr.io/acme/oore"
+        );
     }
     let mut settings = read_settings(runner_config)?;
     match value {

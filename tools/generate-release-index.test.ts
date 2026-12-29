@@ -77,7 +77,7 @@ describe('buildReleaseIndex', () => {
     const notes = `Fixes.\n\n**Full Changelog**: https://github.com/oore-ci/oore.build/compare/v0.1.9...v0.1.10`
     const index = buildReleaseIndex(
       [
-        [release('0.1.10', { body: notes, name: '', published_at: null })],
+        [release('v0.1.10', { body: notes, name: '', published_at: null })],
         [release('v0.1.9', { body: null })],
       ],
       'example/fork',
@@ -90,14 +90,14 @@ describe('buildReleaseIndex', () => {
         version: '0.1.10',
         tag: 'v0.1.10',
         published_at: '2026-09-30T00:00:00Z',
-        release_name: '0.1.10',
+        release_name: 'v0.1.10',
         release_notes: notes,
         release_url:
-          'https://github.com/oore-ci/oore.build/releases/tag/0.1.10',
+          'https://github.com/oore-ci/oore.build/releases/tag/v0.1.10',
         changelog_url:
           'https://github.com/oore-ci/oore.build/compare/v0.1.9...v0.1.10',
         download_base_url:
-          'https://github.com/example/fork/releases/download/0.1.10',
+          'https://github.com/example/fork/releases/download/v0.1.10',
       },
       expect.objectContaining({
         tag: 'v0.1.9',

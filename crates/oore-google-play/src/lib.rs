@@ -4,19 +4,25 @@
 //! upload a bundle and its deobfuscation file, set a track release, commit.
 
 use std::path::Path;
+use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 
 mod aab;
+pub mod crashlytics;
+pub mod firebase;
+mod pace;
 
 pub use aab::{AabManifest, read_aab_manifest};
+pub use pace::Pace;
 
 const API_BASE: &str = "https://androidpublisher.googleapis.com/androidpublisher/v3/applications";
 const UPLOAD_BASE: &str =
     "https://androidpublisher.googleapis.com/upload/androidpublisher/v3/applications";
-const PUBLISHER_SCOPE: &str = "https://www.googleapis.com/auth/androidpublisher";
+/// Scope for the Android Publisher API (edits, tracks, uploads).
+pub const PUBLISHER_SCOPE: &str = "https://www.googleapis.com/auth/androidpublisher";
 /// Scope for the Play Developer Reporting API (vitals such as crash rate).
 pub const REPORTING_SCOPE: &str = "https://www.googleapis.com/auth/playdeveloperreporting";
 const REPORTING_BASE: &str = "https://playdeveloperreporting.googleapis.com/v1beta1/apps";
@@ -29,6 +35,33 @@ const DEFAULT_TOKEN_URI: &str = "https://oauth2.googleapis.com/token";
 /// documents as retryable.
 const PLAY_ATTEMPTS: u32 = 3;
 const PLAY_RETRY_DELAY: Duration = Duration::from_secs(1);
+/// The longest `Retry-After` of a 429 that is waited for before trying again.
+/// Google asking for more fails the call at once.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(10);
+
+/// The slowest upload still given time to finish, in bytes per second.
+const SLOWEST_UPLOAD: u64 = 64 * 1024;
+
+/// The client for sending large files. reqwest's read timeout also runs while
+/// a body is being sent, so this client has none; bound each request with
+/// [`upload_time_limit`] instead.
+pub fn upload_client() -> anyhow::Result<&'static reqwest::Client> {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client);
+    }
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .tcp_keepalive(Duration::from_secs(30))
+        .build()
+        .context("failed to build the upload client")?;
+    Ok(CLIENT.get_or_init(|| client))
+}
+
+/// How long a file of `bytes` may take to send and be answered.
+pub fn upload_time_limit(bytes: u64) -> Duration {
+    Duration::from_secs(120 + bytes / SLOWEST_UPLOAD)
+}
 
 /// Play limits release notes to 500 characters per language.
 pub const MAX_RELEASE_NOTES_CHARS: usize = 500;
@@ -50,10 +83,43 @@ struct JwtClaims<'a> {
     exp: u64,
 }
 
+/// The stored value is no Google service account key.
+#[derive(Debug)]
+pub struct InvalidKey(&'static str);
+
+impl std::fmt::Display for InvalidKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for InvalidKey {}
+
+const NOT_A_KEY: InvalidKey =
+    InvalidKey("the service account secret is not a Google service account JSON key");
+
+/// Google gave no token for the key, such as one that was revoked.
+#[derive(Debug, Clone)]
+pub struct TokenRefused {
+    pub status: reqwest::StatusCode,
+    pub message: String,
+}
+
+impl std::fmt::Display for TokenRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Google rejected the service account ({}): {}",
+            self.status, self.message
+        )
+    }
+}
+
+impl std::error::Error for TokenRefused {}
+
 /// The `client_email` of a service account JSON key.
 pub fn service_account_email(service_account_json: &str) -> anyhow::Result<String> {
-    let key: ServiceAccountKey = serde_json::from_str(service_account_json)
-        .context("the service account secret is not a Google service account JSON key")?;
+    let key: ServiceAccountKey = serde_json::from_str(service_account_json).context(NOT_A_KEY)?;
     Ok(key.client_email)
 }
 
@@ -71,8 +137,25 @@ pub async fn access_token_with_scope(
     service_account_json: &str,
     scope: &str,
 ) -> anyhow::Result<String> {
-    let key: ServiceAccountKey = serde_json::from_str(service_account_json)
-        .context("the service account secret is not a Google service account JSON key")?;
+    Ok(request_access_token(http, service_account_json, scope)
+        .await?
+        .secret)
+}
+
+/// An access token and how long Google said it is good for.
+pub struct AccessToken {
+    pub secret: String,
+    pub expires_in: Duration,
+}
+
+/// [`access_token_with_scope`], with the token's lifetime for callers that
+/// keep it.
+pub async fn request_access_token(
+    http: &reqwest::Client,
+    service_account_json: &str,
+    scope: &str,
+) -> anyhow::Result<AccessToken> {
+    let key: ServiceAccountKey = serde_json::from_str(service_account_json).context(NOT_A_KEY)?;
     let token_uri = key.token_uri.as_deref().unwrap_or(DEFAULT_TOKEN_URI);
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     let claims = JwtClaims {
@@ -82,8 +165,9 @@ pub async fn access_token_with_scope(
         iat: now,
         exp: now + 3600,
     };
-    let signing_key = jsonwebtoken::EncodingKey::from_rsa_pem(key.private_key.as_bytes())
-        .context("the service account private_key is not a valid RSA PEM key")?;
+    let signing_key = jsonwebtoken::EncodingKey::from_rsa_pem(key.private_key.as_bytes()).context(
+        InvalidKey("the service account private_key is not a valid RSA PEM key"),
+    )?;
     let assertion = jsonwebtoken::encode(
         &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256),
         &claims,
@@ -103,18 +187,25 @@ pub async fn access_token_with_scope(
     let status = response.status();
     let body = response.text().await?;
     if !status.is_success() {
-        bail!(
-            "Google rejected the service account ({status}): {}",
-            google_error_message(&body)
-        );
+        return Err(TokenRefused {
+            status,
+            message: google_error_message(&body),
+        }
+        .into());
     }
     #[derive(Deserialize)]
     struct TokenResponse {
         access_token: String,
+        /// Without it the token is good for the call at hand only.
+        #[serde(default)]
+        expires_in: u64,
     }
     let token: TokenResponse =
         serde_json::from_str(&body).context("unexpected Google token response")?;
-    Ok(token.access_token)
+    Ok(AccessToken {
+        secret: token.access_token,
+        expires_in: Duration::from_secs(token.expires_in),
+    })
 }
 
 /// Extract `error.message` (API errors) or `error_description` (OAuth errors).
@@ -264,6 +355,8 @@ pub struct PlayApiError {
     pub action: String,
     pub status: reqwest::StatusCode,
     pub message: String,
+    /// How long Google asked to wait before the next call.
+    pub retry_after: Option<Duration>,
 }
 
 impl std::fmt::Display for PlayApiError {
@@ -303,9 +396,18 @@ async fn play_send(
     let mut attempt = 1;
     loop {
         let last = attempt >= attempts;
+        let mut delay = PLAY_RETRY_DELAY * 2u32.pow(attempt - 1);
         match build()?.send().await {
             Ok(response) => {
                 let status = response.status();
+                let retry_after = retry_after(&response);
+                let mut last = last;
+                if status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                    && let Some(asked) = retry_after
+                {
+                    last |= asked > MAX_RETRY_AFTER;
+                    delay = delay.max(asked);
+                }
                 match response.text().await {
                     Ok(body) if status.is_success() => return Ok(body),
                     Ok(body) if last || !is_retryable_status(status) => {
@@ -313,6 +415,7 @@ async fn play_send(
                             action: action.to_string(),
                             status,
                             message: google_error_message(&body),
+                            retry_after,
                         }
                         .into());
                     }
@@ -330,15 +433,27 @@ async fn play_send(
             }
             Err(_) => {}
         }
-        tokio::time::sleep(PLAY_RETRY_DELAY * 2u32.pow(attempt - 1)).await;
+        tokio::time::sleep(delay).await;
         attempt += 1;
     }
+}
+
+/// `Retry-After` in seconds, the form Google sends.
+fn retry_after(response: &reqwest::Response) -> Option<Duration> {
+    let value = response.headers().get(reqwest::header::RETRY_AFTER)?;
+    value
+        .to_str()
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+        .map(Duration::from_secs)
 }
 
 /// Send `request` and parse its JSON reply. A failure names `action`, the
 /// HTTP status and Google's own error message, plus a hint on 401 and 403.
 /// A 429 or 5xx is retried; so is a lost connection on a GET, PUT or DELETE.
-pub async fn play_json<T: serde::de::DeserializeOwned>(
+async fn play_json<T: serde::de::DeserializeOwned>(
     request: reqwest::RequestBuilder,
     action: &str,
 ) -> anyhow::Result<T> {
@@ -448,10 +563,6 @@ impl<'a> PlayEdits<'a> {
         })
     }
 
-    pub fn edit_id(&self) -> &str {
-        &self.edit_id
-    }
-
     fn api(&self, path: &str) -> String {
         format!(
             "{}/{}/edits/{}{path}",
@@ -476,9 +587,9 @@ impl<'a> PlayEdits<'a> {
         let mut attempt = 1;
         loop {
             let (body, length) = file_body(path).await?;
-            let request = self
-                .http
+            let request = upload_client()?
                 .post(url)
+                .timeout(upload_time_limit(length))
                 .bearer_auth(&self.token)
                 .header("content-type", "application/octet-stream")
                 .header("content-length", length)
@@ -612,6 +723,26 @@ impl<'a> PlayEdits<'a> {
         Ok(tracks.tracks)
     }
 
+    /// The version code of every bundle uploaded to the app, on any track or none.
+    pub async fn list_bundles(&self) -> anyhow::Result<Vec<i64>> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Bundle {
+            version_code: i64,
+        }
+        #[derive(Deserialize)]
+        struct Bundles {
+            #[serde(default)]
+            bundles: Vec<Bundle>,
+        }
+        let bundles: Bundles = play_json(
+            self.http.get(self.api("/bundles")).bearer_auth(&self.token),
+            "list bundles",
+        )
+        .await?;
+        Ok(bundles.bundles.iter().map(|b| b.version_code).collect())
+    }
+
     // Google's front end answers a bodyless POST with 411 Length Required,
     // so send an empty JSON object as insert does.
     fn commit_request(&self, changes_not_sent_for_review: bool) -> reqwest::RequestBuilder {
@@ -681,25 +812,14 @@ pub async fn crash_rate(
     version_code: i64,
 ) -> anyhow::Result<Option<f64>> {
     // Querying past the freshest available day is an error, so read it first.
-    let metric_set: serde_json::Value = play_json(
-        http.get(format!(
-            "{REPORTING_BASE}/{package_name}/crashRateMetricSet"
-        ))
-        .bearer_auth(reporting_token),
+    let Some(end) = latest_daily_date(
+        http,
+        reporting_token,
+        package_name,
+        "crashRateMetricSet",
         "read crash rate freshness",
     )
-    .await?;
-    let Some(end) = metric_set
-        .pointer("/freshnessInfo/freshnesses")
-        .and_then(|value| value.as_array())
-        .and_then(|freshnesses| {
-            freshnesses
-                .iter()
-                .find(|entry| entry["aggregationPeriod"] == "DAILY")
-        })
-        .and_then(|entry| {
-            serde_json::from_value::<ReportingDate>(entry["latestEndTime"].clone()).ok()
-        })
+    .await?
     else {
         return Ok(None);
     };
@@ -740,14 +860,7 @@ fn latest_crash_rate(response: &serde_json::Value, version_code: i64) -> Option<
         })
         .filter_map(|row| {
             let date: ReportingDate = serde_json::from_value(row["startTime"].clone()).ok()?;
-            let rate = row["metrics"]
-                .as_array()?
-                .iter()
-                .find(|metric| metric["metric"] == "userPerceivedCrashRate")?
-                .pointer("/decimalValue/value")?
-                .as_str()?
-                .parse::<f64>()
-                .ok()?;
+            let rate = metric_value(row, "userPerceivedCrashRate")?;
             Some(((date.year, date.month, date.day), rate))
         })
         .max_by_key(|(date, _)| *date)
@@ -760,43 +873,55 @@ pub struct PlayVitalsDay {
     /// `YYYY-MM-DD`.
     pub date: String,
     pub rate: Option<f64>,
+    /// 28-day user-weighted rate (0..1) up to and including this day, the
+    /// figure Play Console shows.
+    pub rate_28d: Option<f64>,
+    /// Distinct users that day. Must not be added up over days.
+    pub users: Option<i64>,
 }
 
-/// An app-wide Android vitals rate over the last 28 days.
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct PlayVitalsRate {
-    /// Latest 28-day user-weighted rate (0..1), the figure Play Console shows.
-    pub rate_28d: Option<f64>,
-    /// Daily rates, oldest first.
-    pub days: Vec<PlayVitalsDay>,
+/// One app version's rate on a day.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlayVersionRate {
+    pub version_code: i64,
+    /// 7-day user-weighted rate (0..1) up to and including the day.
+    pub rate_7d: Option<f64>,
+    /// Distinct users of the version that day.
+    pub users: Option<i64>,
 }
 
 /// A grouped crash or ANR from Android vitals.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlayErrorIssue {
-    /// `CRASH` or `ANR`.
+    /// `CRASH` or `APPLICATION_NOT_RESPONDING`.
     pub kind: String,
     pub cause: String,
     pub location: String,
     pub reports: i64,
     pub users: i64,
+    /// Oldest and newest version codes with the issue in the searched period.
+    pub first_version_code: Option<i64>,
+    pub last_version_code: Option<i64>,
     /// RFC 3339 start of the hour of the latest report.
     pub last_report_time: Option<String>,
     pub url: Option<String>,
 }
 
-const VITALS_LOOKBACK_DAYS: i64 = 27;
+/// Days of vitals to read: the last 28 to show, and before them enough to
+/// compare with the previous 28-day rate and to say since when a rate is high.
+const VITALS_LOOKBACK_DAYS: i64 = 57;
 
 async fn latest_daily_date(
     http: &reqwest::Client,
     reporting_token: &str,
     package_name: &str,
     metric_set: &str,
+    action: &str,
 ) -> anyhow::Result<Option<ReportingDate>> {
     let response: serde_json::Value = play_json(
         http.get(format!("{REPORTING_BASE}/{package_name}/{metric_set}"))
             .bearer_auth(reporting_token),
-        "read vitals freshness",
+        action,
     )
     .await?;
     Ok(response
@@ -813,19 +938,31 @@ async fn latest_daily_date(
 }
 
 /// App-wide user-perceived crash rate (`crashRateMetricSet`) or ANR rate
-/// (`anrRateMetricSet`) for the last 28 days with data.
+/// (`anrRateMetricSet`) for the last 57 days with data, oldest first. Takes
+/// a turn of `pace` for each call, as the other vitals reads do.
 pub async fn app_vitals_rate(
     http: &reqwest::Client,
+    pace: &Pace,
     reporting_token: &str,
     package_name: &str,
     kind: PlayVitalsKind,
-) -> anyhow::Result<PlayVitalsRate> {
-    let (metric_set, daily, rolling) = kind.metrics();
-    let Some(end) = latest_daily_date(http, reporting_token, package_name, metric_set).await?
+) -> anyhow::Result<Vec<PlayVitalsDay>> {
+    let (metric_set, daily, _, rolling) = kind.metrics();
+    pace.turn().await;
+    let Some(end) = latest_daily_date(
+        http,
+        reporting_token,
+        package_name,
+        metric_set,
+        "read vitals freshness",
+    )
+    .await?
     else {
-        return Ok(PlayVitalsRate::default());
+        return Ok(Vec::new());
     };
+    // The end of a timeline is exclusive.
     let start = end.days_before(VITALS_LOOKBACK_DAYS)?;
+    pace.turn().await;
     let response: serde_json::Value = play_json(
         http.post(format!(
             "{REPORTING_BASE}/{package_name}/{metric_set}:query"
@@ -837,14 +974,56 @@ pub async fn app_vitals_rate(
                 "startTime": start.to_wire(),
                 "endTime": end.to_wire(),
             },
-            "metrics": [daily, rolling],
+            "metrics": [daily, rolling, DISTINCT_USERS],
             "pageSize": 100,
         })),
         "query vitals",
     )
     .await?;
-    Ok(parse_vitals_rate(&response, daily, rolling))
+    Ok(parse_vitals_days(&response, daily, rolling))
 }
+
+/// Each app version's rate on `day` (`YYYY-MM-DD`, a day of
+/// [`app_vitals_rate`]).
+pub async fn version_vitals_rates(
+    http: &reqwest::Client,
+    pace: &Pace,
+    reporting_token: &str,
+    package_name: &str,
+    kind: PlayVitalsKind,
+    day: &str,
+) -> anyhow::Result<Vec<PlayVersionRate>> {
+    use chrono::Datelike;
+    let (metric_set, _, weekly, _) = kind.metrics();
+    let date = chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d").context("invalid vitals day")?;
+    let start = ReportingDate {
+        year: date.year(),
+        month: date.month(),
+        day: date.day(),
+    };
+    pace.turn().await;
+    let response: serde_json::Value = play_json(
+        http.post(format!(
+            "{REPORTING_BASE}/{package_name}/{metric_set}:query"
+        ))
+        .bearer_auth(reporting_token)
+        .json(&serde_json::json!({
+            "timelineSpec": {
+                "aggregationPeriod": "DAILY",
+                "startTime": start.to_wire(),
+                "endTime": start.days_before(-1)?.to_wire(),
+            },
+            "dimensions": ["versionCode"],
+            "metrics": [weekly, DISTINCT_USERS],
+            "pageSize": 1000,
+        })),
+        "query vitals per version",
+    )
+    .await?;
+    Ok(parse_version_rates(&response, weekly))
+}
+
+const DISTINCT_USERS: &str = "distinctUsers";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlayVitalsKind {
@@ -853,16 +1032,19 @@ pub enum PlayVitalsKind {
 }
 
 impl PlayVitalsKind {
-    fn metrics(self) -> (&'static str, &'static str, &'static str) {
+    /// The metric set, and its daily, 7-day and 28-day metrics.
+    fn metrics(self) -> (&'static str, &'static str, &'static str, &'static str) {
         match self {
             Self::CrashRate => (
                 "crashRateMetricSet",
                 "userPerceivedCrashRate",
+                "userPerceivedCrashRate7dUserWeighted",
                 "userPerceivedCrashRate28dUserWeighted",
             ),
             Self::AnrRate => (
                 "anrRateMetricSet",
                 "userPerceivedAnrRate",
+                "userPerceivedAnrRate7dUserWeighted",
                 "userPerceivedAnrRate28dUserWeighted",
             ),
         }
@@ -880,33 +1062,64 @@ fn metric_value(row: &serde_json::Value, metric: &str) -> Option<f64> {
         .ok()
 }
 
-fn parse_vitals_rate(response: &serde_json::Value, daily: &str, rolling: &str) -> PlayVitalsRate {
-    let mut rows: Vec<(ReportingDate, Option<f64>, Option<f64>)> =
-        response["rows"].as_array().map_or_default(|rows| {
-            rows.iter()
-                .filter_map(|row| {
-                    let date: ReportingDate =
-                        serde_json::from_value(row["startTime"].clone()).ok()?;
-                    Some((date, metric_value(row, daily), metric_value(row, rolling)))
-                })
-                .collect()
-        });
-    rows.sort_by_key(|(date, _, _)| (date.year, date.month, date.day));
-    PlayVitalsRate {
-        rate_28d: rows.iter().rev().find_map(|(_, _, rolling)| *rolling),
-        days: rows
-            .into_iter()
-            .map(|(date, rate, _)| PlayVitalsDay {
-                date: format!("{:04}-{:02}-{:02}", date.year, date.month, date.day),
-                rate,
-            })
-            .collect(),
-    }
+/// The API writes 64-bit integers as strings.
+fn int64(value: &serde_json::Value) -> Option<i64> {
+    value
+        .as_str()
+        .and_then(|raw| raw.parse().ok())
+        .or_else(|| value.as_i64())
 }
 
-/// The most-reported user-perceived crashes and ANRs of the last 28 days.
+fn users_value(row: &serde_json::Value) -> Option<i64> {
+    metric_value(row, DISTINCT_USERS).map(|users| users.round() as i64)
+}
+
+fn parse_vitals_days(
+    response: &serde_json::Value,
+    daily: &str,
+    rolling: &str,
+) -> Vec<PlayVitalsDay> {
+    let mut days: Vec<PlayVitalsDay> = response["rows"].as_array().map_or_default(|rows| {
+        rows.iter()
+            .filter_map(|row| {
+                let date: ReportingDate = serde_json::from_value(row["startTime"].clone()).ok()?;
+                Some(PlayVitalsDay {
+                    date: format!("{:04}-{:02}-{:02}", date.year, date.month, date.day),
+                    rate: metric_value(row, daily),
+                    rate_28d: metric_value(row, rolling),
+                    users: users_value(row),
+                })
+            })
+            .collect()
+    });
+    days.sort_by(|a, b| a.date.cmp(&b.date));
+    days
+}
+
+fn parse_version_rates(response: &serde_json::Value, weekly: &str) -> Vec<PlayVersionRate> {
+    response["rows"].as_array().map_or_default(|rows| {
+        rows.iter()
+            .filter_map(|row| {
+                let version = row["dimensions"]
+                    .as_array()?
+                    .iter()
+                    .find(|dimension| dimension["dimension"] == "versionCode")?;
+                Some(PlayVersionRate {
+                    version_code: int64(&version["int64Value"])
+                        .or_else(|| int64(&version["stringValue"]))?,
+                    rate_7d: metric_value(row, weekly),
+                    users: users_value(row),
+                })
+            })
+            .collect()
+    })
+}
+
+/// The user-perceived crashes and ANRs of the last 28 days that reached the
+/// most people.
 pub async fn top_error_issues(
     http: &reqwest::Client,
+    pace: &Pace,
     reporting_token: &str,
     package_name: &str,
     limit: u32,
@@ -920,7 +1133,7 @@ pub async fn top_error_issues(
     let start = end - Duration::days(28);
     let mut query: Vec<(String, String)> = vec![
         ("pageSize".into(), limit.to_string()),
-        ("orderBy".into(), "errorReportCount desc".into()),
+        ("orderBy".into(), "distinctUsers desc".into()),
         (
             "filter".into(),
             "(errorIssueType = CRASH OR errorIssueType = ANR) AND isUserPerceived".into(),
@@ -938,6 +1151,7 @@ pub async fn top_error_issues(
             query.push((format!("interval.{name}.{field}"), value));
         }
     }
+    pace.turn().await;
     let response: serde_json::Value = play_json(
         http.get(format!(
             "{REPORTING_BASE}/{package_name}/errorIssues:search"
@@ -951,13 +1165,7 @@ pub async fn top_error_issues(
 }
 
 fn parse_error_issues(response: &serde_json::Value) -> Vec<PlayErrorIssue> {
-    let count = |value: &serde_json::Value| {
-        value
-            .as_str()
-            .and_then(|raw| raw.parse::<i64>().ok())
-            .or_else(|| value.as_i64())
-            .unwrap_or(0)
-    };
+    let count = |value: &serde_json::Value| int64(value).unwrap_or(0);
     let text = |value: &serde_json::Value| value.as_str().unwrap_or_default().to_string();
     response["errorIssues"].as_array().map_or_default(|issues| {
         issues
@@ -968,6 +1176,8 @@ fn parse_error_issues(response: &serde_json::Value) -> Vec<PlayErrorIssue> {
                 location: text(&issue["location"]),
                 reports: count(&issue["errorReportCount"]),
                 users: count(&issue["distinctUsers"]),
+                first_version_code: int64(&issue["firstAppVersion"]["versionCode"]),
+                last_version_code: int64(&issue["lastAppVersion"]["versionCode"]),
                 last_report_time: issue["lastErrorReportTime"].as_str().map(str::to_string),
                 url: issue["issueUri"].as_str().map(str::to_string),
             })
@@ -1043,49 +1253,72 @@ mod tests {
     }
 
     #[test]
-    fn vitals_rate_keeps_days_in_order_and_the_latest_rolling_rate() {
-        let day = |d: u32, daily: &str, rolling: Option<&str>| {
-            let mut metrics = vec![serde_json::json!({
-                "metric": "userPerceivedCrashRate",
-                "decimalValue": {"value": daily}
-            })];
-            if let Some(rolling) = rolling {
-                metrics.push(serde_json::json!({
-                    "metric": "userPerceivedCrashRate28dUserWeighted",
-                    "decimalValue": {"value": rolling}
-                }));
-            }
+    fn vitals_days_come_in_order_with_rolling_rate_and_users() {
+        let day = |d: u32, metrics: &[(&str, &str)]| {
             serde_json::json!({
                 "startTime": {"year": 2026, "month": 10, "day": d},
-                "metrics": metrics
+                "metrics": metrics.iter().map(|(metric, value)| serde_json::json!({
+                    "metric": metric, "decimalValue": {"value": value}
+                })).collect::<Vec<_>>()
             })
         };
         let response = serde_json::json!({"rows": [
-            day(19, "0.02", Some("0.011")),
-            day(17, "0.01", Some("0.009")),
-            day(20, "0.015", None),
+            day(19, &[
+                ("userPerceivedCrashRate", "0.02"),
+                ("userPerceivedCrashRate28dUserWeighted", "0.011"),
+                ("distinctUsers", "5400"),
+            ]),
+            day(9, &[("userPerceivedCrashRate", "0.01")]),
         ]});
 
-        let rate = parse_vitals_rate(
+        let days = parse_vitals_days(
             &response,
             "userPerceivedCrashRate",
             "userPerceivedCrashRate28dUserWeighted",
         );
 
-        assert_eq!(rate.rate_28d, Some(0.011));
-        let days: Vec<_> = rate
-            .days
-            .iter()
-            .map(|d| (d.date.as_str(), d.rate))
-            .collect();
         assert_eq!(
             days,
             [
-                ("2026-10-17", Some(0.01)),
-                ("2026-10-19", Some(0.02)),
-                ("2026-10-20", Some(0.015))
+                PlayVitalsDay {
+                    date: "2026-10-09".to_string(),
+                    rate: Some(0.01),
+                    rate_28d: None,
+                    users: None,
+                },
+                PlayVitalsDay {
+                    date: "2026-10-19".to_string(),
+                    rate: Some(0.02),
+                    rate_28d: Some(0.011),
+                    users: Some(5400),
+                },
             ]
         );
+    }
+
+    #[test]
+    fn version_rates_read_both_spellings_of_the_version_code() {
+        let row = |dimension: serde_json::Value| {
+            serde_json::json!({
+                "startTime": {"year": 2026, "month": 10, "day": 19},
+                "dimensions": [dimension],
+                "metrics": [
+                    {"metric": "userPerceivedAnrRate7dUserWeighted", "decimalValue": {"value": "0.004"}},
+                    {"metric": "distinctUsers", "decimalValue": {"value": "310"}}
+                ]
+            })
+        };
+        let response = serde_json::json!({"rows": [
+            row(serde_json::json!({"dimension": "versionCode", "int64Value": "145"})),
+            row(serde_json::json!({"dimension": "versionCode", "stringValue": "141"})),
+            row(serde_json::json!({"dimension": "versionCode"})),
+        ]});
+
+        let rates = parse_version_rates(&response, "userPerceivedAnrRate7dUserWeighted");
+
+        let codes: Vec<_> = rates.iter().map(|rate| rate.version_code).collect();
+        assert_eq!(codes, [145, 141]);
+        assert_eq!((rates[0].rate_7d, rates[0].users), (Some(0.004), Some(310)));
     }
 
     #[test]
@@ -1096,6 +1329,8 @@ mod tests {
             "location": "com.example.CheckoutActivity",
             "errorReportCount": "412",
             "distinctUsers": "97",
+            "firstAppVersion": {"versionCode": "141"},
+            "lastAppVersion": {"versionCode": "145"},
             "lastErrorReportTime": "2026-10-21T08:00:00Z",
             "issueUri": "https://play.google.com/console/issue"
         }]});
@@ -1106,6 +1341,8 @@ mod tests {
         assert_eq!(issues[0].reports, 412);
         assert_eq!(issues[0].users, 97);
         assert_eq!(issues[0].kind, "CRASH");
+        assert_eq!(issues[0].first_version_code, Some(141));
+        assert_eq!(issues[0].last_version_code, Some(145));
     }
 
     #[test]

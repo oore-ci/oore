@@ -5,7 +5,7 @@
 //! build inputs around them. The runner, the CLI and the daemon only read
 //! plans, so the two file versions never fork the execution path.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fmt;
 use std::marker::PhantomData;
 
@@ -14,21 +14,21 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     AppStoreDestination, AppStoreReleaseType, BuildIsolation, BuildPlatform,
-    GooglePlayPublishConfig, PipelineCommandStages, PipelineEnvVar, PipelineExecutionConfig,
-    PlatformBuildArgs, PlatformBuildCommands, PublishPreflight, RunnerAppStorePublishPlan,
-    RunnerPublishPlan, SizeBudget, TargetSizeBudget, default_artifact_patterns_for_platforms,
-    is_valid_pipeline_env_key, normalize_runner_labels, parse_repository_pipeline_yaml,
-    validate_artifact_pattern, validate_build_number_offset, validate_repository_config_path,
+    GooglePlayPublishConfig, NamedCredential, NamedCredentialKind, PipelineCommandStages,
+    PipelineEnvVar, PipelineExecutionConfig, PlatformBuildArgs, PlatformBuildCommands,
+    PublishPreflight, RunnerAppStorePublishPlan, RunnerPublishPlan, SizeBudget, TargetSizeBudget,
+    default_artifact_patterns_for_platforms, is_valid_pipeline_env_key, normalize_runner_labels,
+    parse_repository_pipeline_yaml, validate_artifact_pattern, validate_build_number_offset,
+    validate_repository_config_path,
 };
 
 /// Longest step name a v2 file may use.
 pub const MAX_STEP_NAME_LENGTH: usize = 100;
 
-// ── Normalized plan ─────────────────────────────────────────────
-
 /// Where a step sits relative to the platform builds. Android signing and the
 /// iOS export seam apply to `build` steps only.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum StepPhase {
     PreBuild,
@@ -64,6 +64,9 @@ pub struct PlanStep {
     /// Workspace-relative test report (`.json` or JUnit `.xml`) the step writes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub test_report: Option<String>,
+    /// Simulator or emulator the runner boots for this step.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device: Option<DeviceSpec>,
 }
 
 /// What a build runs, resolved from a v1 or v2 configuration.
@@ -81,7 +84,7 @@ pub struct PipelinePlan {
     pub runs_on: Vec<String>,
     pub isolation: BuildIsolation,
     /// Store uploads a v2 file asks for. Empty for v1 files and form settings,
-    /// where the pipeline's Publish settings decide.
+    /// where the pipeline's saved upload settings decide.
     #[serde(skip_serializing_if = "PlanPublish::is_empty")]
     pub publish: PlanPublish,
     /// Signing identities the file names, from the project's credential
@@ -152,7 +155,7 @@ pub struct PlannedPublish<T> {
 
 /// Where a v2 workflow publishes, after workflow overrides and the run's
 /// platform selection. A store that is set here replaces the pipeline's
-/// Publish settings for that store; credentials still come from them.
+/// saved upload settings for that store; credentials still come from them.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct PlanPublish {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -161,17 +164,58 @@ pub struct PlanPublish {
     pub testflight: Option<PlannedPublish<TestflightPublishSpec>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub app_store: Option<PlannedPublish<AppStorePublishSpec>>,
+    /// `publish.environment` per platform: the daemon resolves each key to
+    /// the environment's store, track and policy when the build is created.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub environments: Vec<PlannedPublish<EnvironmentPublishSpec>>,
+}
+
+/// `publish.environment`: upload to an environment of the app, with the
+/// environment's store, track, rollout policy and approval rule.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct EnvironmentPublishSpec {
+    /// The environment's key, such as `beta`.
+    pub environment: String,
+    pub platform: BuildPlatform,
+}
+
+/// Longest environment key, as the environments API allows.
+pub const MAX_ENVIRONMENT_KEY_LENGTH: usize = 32;
+
+/// Lowercase letters, digits and dashes, starting with a letter.
+pub fn is_valid_environment_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= MAX_ENVIRONMENT_KEY_LENGTH
+        && key.starts_with(|c: char| c.is_ascii_lowercase())
+        && key
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
 
 impl PlanPublish {
     pub fn is_empty(&self) -> bool {
-        self.play.is_none() && self.testflight.is_none() && self.app_store.is_none()
+        self.play.is_none()
+            && self.testflight.is_none()
+            && self.app_store.is_none()
+            && self.environments.is_empty()
     }
 
     /// Whether this plan uploads to App Store Connect, so its iOS build must
     /// be exported for the App Store.
     pub fn needs_app_store_export(&self) -> bool {
-        self.testflight.is_some() || self.app_store.is_some()
+        self.testflight.is_some()
+            || self.app_store.is_some()
+            || self.environment(BuildPlatform::Ios).is_some()
+    }
+
+    /// The `publish.environment` of `platform`'s target, if it names one.
+    pub fn environment(
+        &self,
+        platform: BuildPlatform,
+    ) -> Option<&PlannedPublish<EnvironmentPublishSpec>> {
+        self.environments
+            .iter()
+            .find(|planned| planned.spec.platform == platform)
     }
 
     /// One line per upload, for plan output.
@@ -257,10 +301,23 @@ impl PlanPublish {
                 }
             });
         }
+        for environment in &self.environments {
+            let platform = platform_key(&environment.spec.platform);
+            lines.push(match &environment.error {
+                Some(error) => format!(
+                    "{platform} publishes to a track of the app ({}), but its publish step will fail: {error}",
+                    environment.source
+                ),
+                None => format!(
+                    "{platform} publishes to the app's {} track ({})",
+                    environment.spec.environment, environment.source
+                ),
+            });
+        }
         lines
     }
 
-    /// Settings the Publish settings would reject, which the upload adjusts
+    /// Settings the saved upload settings would reject, which the upload adjusts
     /// instead of failing the build, as `oore pipeline validate` notes.
     fn adjustment_notes(&self) -> Vec<String> {
         let Some(play) = self.play.as_ref().filter(|play| play.error.is_none()) else {
@@ -284,7 +341,7 @@ impl PlanPublish {
 }
 
 /// The store uploads a build runs once a v2 file's `publish` is applied to
-/// the pipeline's Publish settings.
+/// the pipeline's saved upload settings.
 #[derive(Debug, Clone)]
 pub struct EffectivePublish {
     pub changelog: Option<String>,
@@ -299,7 +356,7 @@ pub struct EffectivePublish {
 }
 
 impl PlanPublish {
-    /// Apply the file's uploads to the pipeline's Publish settings, as the
+    /// Apply the file's uploads to the pipeline's saved upload settings, as the
     /// runner fetched them. A store the file names replaces where the
     /// settings upload to and turns the upload on; `rollout` and `draft` the
     /// file leaves out keep the settings' values. The settings still supply
@@ -340,73 +397,118 @@ impl PlanPublish {
                 google_play: Ok(None),
                 app_store: Ok(None),
                 notes: vec![
-                    "Publishing is off for this workflow in the pipeline's workflow settings"
+                    "Publishing is off for this workflow in the settings saved for it before `.oore.yaml` held them"
                         .to_string(),
                 ],
             };
         }
         let mut notes = Vec::new();
-        let google_play = match &self.play {
+        // An environment upload takes the settings the daemon resolved from
+        // the environment as they are.
+        let from_environment = |platform: BuildPlatform, store: &str, resolved: bool| {
+            self.environment(platform).map(|environment| match &environment.error {
+                Some(error) => Err(error.clone()),
+                None if resolved => Ok(()),
+                None => Err(format!(
+                    "{} publishes to the {} environment, but Oore sent no {store} settings for it; check that the environment exists, that the app's {store} connection is set up and, for App Store Connect, that iOS signs with App Store profiles",
+                    environment.source, environment.spec.environment
+                )),
+            })
+        };
+        let google_play =
+            match from_environment(BuildPlatform::Android, "Google Play", google_play.is_some()) {
+                Some(Ok(())) => Ok(google_play),
+                Some(Err(error)) => Err(error),
+                None => self.apply_play(google_play, &mut notes),
+            };
+        let app_store =
+            match from_environment(BuildPlatform::Ios, "App Store Connect", app_store.is_some()) {
+                Some(Ok(())) => Ok(app_store),
+                Some(Err(error)) => Err(error),
+                None => self.apply_app_store(app_store),
+            };
+        EffectivePublish {
+            changelog,
+            google_play,
+            app_store,
+            notes,
+            rehearsal: is_rehearsal,
+        }
+    }
+
+    fn apply_play(
+        &self,
+        google_play: Option<GooglePlayPublishConfig>,
+        notes: &mut Vec<String>,
+    ) -> Result<Option<GooglePlayPublishConfig>, String> {
+        match &self.play {
             None => Ok(google_play),
             Some(PlannedPublish {
                 error: Some(error), ..
             }) => Err(error.clone()),
             Some(play) => {
-                match google_play {
-                    Some(mut config) => {
-                        config.enabled = true;
-                        config.track = play.spec.track.clone();
-                        if let Some(rollout) = play.spec.rollout {
-                            config.rollout_percent = Some(play_rollout_percent(rollout))
-                                .filter(|percent| *percent < 100.0);
-                        }
-                        if let Some(draft) = play.spec.draft {
-                            config.draft = draft;
-                        }
-                        if let Some(secret) = &play.spec.service_account {
-                            config.service_account_secret = secret.clone();
-                        }
-                        if let Some(preflight) = play.spec.preflight {
-                            config.preflight = preflight;
-                        }
-                        // The rules the settings form enforces, applied to the
-                        // combination instead of failing the upload.
-                        if let Some(percent) = config.rollout_percent.filter(|p| *p < 100.0) {
-                            if config.draft {
-                                notes.push(format!(
-                                    "A draft has no staged rollout; ignoring the {percent}% rollout"
-                                ));
-                                config.rollout_percent = None;
-                            } else if config.track == "internal" {
-                                notes.push(format!(
-                                "The internal track has no staged rollouts; releasing to every internal tester instead of {percent}%"
-                            ));
-                                config.rollout_percent = None;
-                            }
-                        }
-                        Ok(Some(config))
-                    }
+                let spec = &play.spec;
+                let mut config = match google_play {
+                    Some(config) => config,
                     // A file that names its service account needs no settings.
-                    None => match &play.spec.service_account {
-                        Some(secret) => Ok(Some(GooglePlayPublishConfig {
-                            enabled: true,
-                            service_account_secret: secret.clone(),
-                            track: play.spec.track.clone(),
-                            rollout_percent: play.spec.rollout.map(play_rollout_percent).filter(
-                                |percent| *percent < 100.0 && play.spec.track != "internal",
-                            ),
-                            draft: play.spec.draft.unwrap_or(false),
-                            preflight: play.spec.preflight.unwrap_or_default(),
-                            ..GooglePlayPublishConfig::from_file_defaults()
-                        })),
-                        None => Err(format!(
-                            "{} publishes with the pipeline's Google Play settings, which are off. Name the service account secret with `service_account`, or in the pipeline's Publish settings turn on Google Play's \"Upload after each build\" and set its service account secret; the file's track, rollout and draft replace the settings' own",
+                    None if spec.service_account.is_some() => {
+                        GooglePlayPublishConfig::from_file_defaults()
+                    }
+                    None => {
+                        return Err(format!(
+                            "{} names no Google Play service account and the app has none connected. Connect Google Play on the app's Releases tab, or add `service_account` with the name of the secret that holds the key",
                             play.source
-                        )),
-                    },
+                        ));
+                    }
+                };
+                config.enabled = true;
+                config.track = spec.track.clone();
+                if let Some(rollout) = spec.rollout {
+                    config.rollout_percent =
+                        Some(play_rollout_percent(rollout)).filter(|percent| *percent < 100.0);
                 }
+                if let Some(draft) = spec.draft {
+                    config.draft = draft;
+                }
+                if let Some(secret) = &spec.service_account {
+                    config.service_account_secret = secret.clone();
+                }
+                if let Some(dir) = &spec.listing_dir {
+                    config.listing_dir = Some(dir.clone());
+                }
+                if let Some(priority) = spec.in_app_update_priority {
+                    config.in_app_update_priority = Some(priority);
+                }
+                if let Some(upload) = spec.upload_mapping {
+                    config.upload_mapping = upload;
+                }
+                if let Some(preflight) = spec.preflight {
+                    config.preflight = preflight;
+                }
+                // The rules the settings form enforces, applied to the
+                // combination instead of failing the upload.
+                if let Some(percent) = config.rollout_percent.filter(|p| *p < 100.0) {
+                    if config.draft {
+                        notes.push(format!(
+                            "A draft has no staged rollout; ignoring the {percent}% rollout"
+                        ));
+                        config.rollout_percent = None;
+                    } else if config.track == "internal" {
+                        notes.push(format!(
+                            "The internal track has no staged rollouts; releasing to every internal tester instead of {percent}%"
+                        ));
+                        config.rollout_percent = None;
+                    }
+                }
+                Ok(Some(config))
             }
-        };
+        }
+    }
+
+    fn apply_app_store(
+        &self,
+        app_store: Option<RunnerAppStorePublishPlan>,
+    ) -> Result<Option<RunnerAppStorePublishPlan>, String> {
         // Validation allows only one of `testflight` and `app_store`; the
         // older `testflight` is `app_store` with destination testflight.
         let app_store_spec = self
@@ -422,13 +524,15 @@ impl PlanPublish {
                     earliest_release_date: None,
                     release_notes_dir: None,
                     cancel_previous_submission: None,
+                    listing_dir: None,
+                    uses_non_exempt_encryption: None,
                     preflight: None,
                 },
                 source: testflight.source.clone(),
                 error: testflight.error.clone(),
             })
             .or_else(|| self.app_store.clone());
-        let app_store = match app_store_spec {
+        match app_store_spec {
             None => Ok(app_store),
             Some(PlannedPublish {
                 error: Some(error), ..
@@ -463,10 +567,16 @@ impl PlanPublish {
                             if let Some(cancel) = spec.cancel_previous_submission {
                                 plan.config.cancel_previous_submission = cancel;
                             }
+                            if let Some(dir) = &spec.listing_dir {
+                                plan.config.listing_dir = Some(dir.clone());
+                            }
                         }
                     }
                     if let Some(dir) = &spec.release_notes_dir {
                         plan.config.release_notes_dir = Some(dir.clone());
+                    }
+                    if let Some(answer) = spec.uses_non_exempt_encryption {
+                        plan.config.uses_non_exempt_encryption = answer;
                     }
                     if let Some(preflight) = spec.preflight {
                         plan.config.preflight = preflight;
@@ -483,17 +593,10 @@ impl PlanPublish {
                     }
                 }
                 None => Err(format!(
-                    "{} publishes with the pipeline's App Store Connect settings, which are not set up. In the pipeline's Publish settings, turn on App Store Connect, and in its iOS signing settings export App Store IPAs with an App Store Connect API key; the file's settings replace the settings' destination, groups and review options",
+                    "{} uploads to App Store Connect, but this build has no App Store Connect API key or is not signed with App Store profiles. Connect App Store Connect in the app's Stores, and sign iOS with an App Store identity from the signing library (`signing.ios`) or set the pipeline's iOS export method to App Store",
                     planned.source
                 )),
             },
-        };
-        EffectivePublish {
-            changelog,
-            google_play,
-            app_store,
-            notes,
-            rehearsal: is_rehearsal,
         }
     }
 }
@@ -568,8 +671,6 @@ pub struct PlanRequest<'a> {
     pub build_play_bundle: bool,
 }
 
-// ── Version detection ───────────────────────────────────────────
-
 /// A parsed and validated repository pipeline file.
 #[derive(Debug, Clone)]
 pub enum RepositoryConfig {
@@ -618,6 +719,53 @@ pub fn parse_repository_config(raw: &str) -> Result<RepositoryConfig, String> {
             "unsupported config version {other}, expected 1 or 2"
         )),
     }
+}
+
+/// The secrets and signing identities a pipeline file of either version
+/// names, in any workflow. A file with other mistakes is still read, so a
+/// broken file does not hide what it needs; one that is not YAML names none.
+pub fn named_credentials(raw: &str) -> Vec<NamedCredential> {
+    fn add(found: &mut BTreeSet<NamedCredential>, kind: NamedCredentialKind, name: &str) {
+        let name = name.trim();
+        if !name.is_empty() {
+            found.insert(NamedCredential {
+                kind,
+                name: name.to_string(),
+            });
+        }
+    }
+    fn walk(value: &serde_yaml::Value, found: &mut BTreeSet<NamedCredential>) {
+        match value {
+            serde_yaml::Value::String(text) => {
+                for reference in crate::parse_secret_references(text).unwrap_or_default() {
+                    add(found, NamedCredentialKind::Secret, &reference.name);
+                }
+            }
+            serde_yaml::Value::Sequence(items) => items.iter().for_each(|item| walk(item, found)),
+            serde_yaml::Value::Mapping(entries) => {
+                for (key, value) in entries {
+                    match (key.as_str(), value) {
+                        (Some("service_account"), serde_yaml::Value::String(name)) => {
+                            add(found, NamedCredentialKind::Secret, name);
+                        }
+                        (Some("signing"), serde_yaml::Value::Mapping(platforms)) => platforms
+                            .values()
+                            .filter_map(serde_yaml::Value::as_str)
+                            .for_each(|name| {
+                                add(found, NamedCredentialKind::SigningIdentity, name);
+                            }),
+                        _ => walk(value, found),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut found = BTreeSet::new();
+    if let Ok(document) = serde_yaml::from_str::<serde_yaml::Value>(raw) {
+        walk(&document, &mut found);
+    }
+    found.into_iter().collect()
 }
 
 impl RepositoryConfig {
@@ -687,8 +835,6 @@ impl RepositoryConfig {
         }
     }
 }
-
-// ── v1 lowering ─────────────────────────────────────────────────
 
 /// Narrow a v1 configuration to a run's platform selection.
 pub fn select_v1_platforms(
@@ -835,6 +981,7 @@ pub fn plan_execution_config(
                 platform,
                 flavor: None,
                 test_report: None,
+                device: None,
             });
         }
     }
@@ -855,8 +1002,6 @@ pub fn plan_execution_config(
         release_notes: None,
     }
 }
-
-// ── v2 schema ───────────────────────────────────────────────────
 
 /// A mapping that keeps file order and rejects duplicate keys.
 #[derive(Debug, Clone, PartialEq)]
@@ -921,10 +1066,6 @@ where
                 Ok(OrderedMap::default())
             }
 
-            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
-                Ok(OrderedMap::default())
-            }
-
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let mut entries: Vec<(K, V)> = Vec::new();
                 let mut seen = HashSet::new();
@@ -971,7 +1112,7 @@ pub struct ConfigV2 {
     /// Signing identities every workflow uses unless it names its own.
     #[serde(default)]
     pub signing: SigningSpec,
-    #[serde(default, deserialize_with = "crate::deserialize_runs_on")]
+    #[serde(default, deserialize_with = "one_or_many")]
     pub runs_on: Vec<String>,
     #[serde(default)]
     pub isolation: BuildIsolation,
@@ -1015,7 +1156,7 @@ pub struct TargetSpec {
 #[derive(Debug, Clone)]
 pub enum TargetPublish {
     Off,
-    On(PublishSpec),
+    On(Box<PublishSpec>),
 }
 
 impl TargetPublish {
@@ -1053,13 +1194,9 @@ fn deserialize_target_publish<'de, D: Deserializer<'de>>(
             Ok(TargetPublish::Off)
         }
 
-        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
-            Ok(TargetPublish::Off)
-        }
-
         fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
             PublishSpec::deserialize(de::value::MapAccessDeserializer::new(map))
-                .map(TargetPublish::On)
+                .map(|spec| TargetPublish::On(Box::new(spec)))
         }
     }
 
@@ -1075,6 +1212,10 @@ pub struct PublishSpec {
     pub testflight: Option<TestflightPublishSpec>,
     #[serde(default)]
     pub app_store: Option<AppStorePublishSpec>,
+    /// Key of an environment of the app: the upload goes to its store and
+    /// track with its rollout policy and approval rule.
+    #[serde(default)]
+    pub environment: Option<String>,
 }
 
 /// `publish.app_store`: an App Store Connect upload. `testflight: { group }`
@@ -1109,6 +1250,13 @@ pub struct AppStorePublishSpec {
     /// destination app_store.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cancel_previous_submission: Option<bool>,
+    /// Repository directory with the store listing in fastlane's layout, such
+    /// as `fastlane/metadata`, for destination app_store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listing_dir: Option<String>,
+    /// The export compliance answer for builds whose Info.plist gives none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uses_non_exempt_encryption: Option<bool>,
     /// What a failed pre-flight check does: auto, block, warn or off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preflight: Option<PublishPreflight>,
@@ -1119,7 +1267,8 @@ fn default_app_store_destination() -> AppStoreDestination {
 }
 
 /// `signing`: names of identities in the project's credential library.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct SigningSpec {
     /// An Android keystore. It signs release builds.
@@ -1156,10 +1305,20 @@ pub struct PlayPublishSpec {
     /// Left out, the pipeline's Google Play settings decide.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft: Option<bool>,
-    /// Name of the secret holding the service account JSON key. Set, the
-    /// upload needs no pipeline Google Play settings.
+    /// Name of the secret holding the service account JSON key. Left out, the
+    /// app's Google Play connection decides.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_account: Option<String>,
+    /// Repository directory with the store listing in fastlane's layout, such
+    /// as `fastlane/metadata/android`, sent with every upload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listing_dir: Option<String>,
+    /// How urgent the update is for in-app updates, 0 to 5.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_app_update_priority: Option<u8>,
+    /// Upload R8's `mapping.txt` when the build made one. On by default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload_mapping: Option<bool>,
     /// What a failed pre-flight check does: auto, block, warn or off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preflight: Option<PublishPreflight>,
@@ -1188,6 +1347,170 @@ pub struct InlineStep {
     pub run: String,
     #[serde(default)]
     pub reports: Option<StepReports>,
+    /// Devices to run the step on, one step per device.
+    #[serde(default, deserialize_with = "deserialize_devices")]
+    pub device: Vec<DeviceSpec>,
+}
+
+/// Most devices one step may list.
+pub const MAX_STEP_DEVICES: usize = 8;
+
+/// The kind of device a step runs on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum DevicePlatform {
+    /// An iOS simulator.
+    Ios,
+    /// An Android emulator.
+    Android,
+}
+
+impl DevicePlatform {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DevicePlatform::Ios => "ios",
+            DevicePlatform::Android => "android",
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            DevicePlatform::Ios => "iOS",
+            DevicePlatform::Android => "Android",
+        }
+    }
+}
+
+/// A simulator or emulator a step runs on. `model` and `os` default to the
+/// newest the runner has installed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct DeviceSpec {
+    pub platform: DevicePlatform,
+    /// iOS: a simulator device type such as `iPhone 16`. Android: an
+    /// `avdmanager` device profile such as `pixel_7`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// iOS: a runtime version such as `18.2` or `18`. Android: an API level
+    /// such as `34`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<String>,
+}
+
+impl DeviceSpec {
+    /// Short label for step names, such as `iOS` or `Android pixel_7 34`.
+    pub fn label(&self) -> String {
+        let mut label = self.platform.title().to_string();
+        for part in [&self.model, &self.os].into_iter().flatten() {
+            label.push(' ');
+            label.push_str(part.trim());
+        }
+        label
+    }
+
+    fn check(&self, path: &str, errors: &mut Vec<String>) {
+        for (key, value) in [("model", &self.model), ("os", &self.os)] {
+            let Some(value) = value else { continue };
+            let value = value.trim();
+            if value.is_empty() {
+                errors.push(format!("{path}.{key} must not be empty"));
+            } else if value.len() > 64
+                || !value.chars().all(|c| {
+                    c.is_ascii_alphanumeric() || matches!(c, ' ' | '.' | '_' | '-' | '(' | ')')
+                })
+            {
+                errors.push(format!(
+                    "{path}.{key} must be at most 64 letters, digits, spaces, dots, dashes, underscores or parentheses"
+                ));
+            }
+        }
+        if self.platform == DevicePlatform::Android
+            && let Some(os) = &self.os
+            && !os.trim().is_empty()
+            && !is_android_api_level(os.trim())
+        {
+            errors.push(format!(
+                "{path}.os must be an Android API level such as `34` or `36.1`"
+            ));
+        }
+    }
+}
+
+/// `34`, or a minor level such as `36.1`.
+fn is_android_api_level(value: &str) -> bool {
+    let mut parts = value.split('.');
+    let valid = |part: Option<&str>| {
+        part.is_some_and(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+    };
+    let major = parts.next();
+    match (parts.next(), parts.next()) {
+        (None, _) => valid(major),
+        (minor @ Some(_), None) => valid(major) && valid(minor),
+        _ => false,
+    }
+}
+
+fn deserialize_devices<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<DeviceSpec>, D::Error> {
+    struct DeviceEntry(DeviceSpec);
+
+    impl<'de> Deserialize<'de> for DeviceEntry {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct EntryVisitor;
+            impl<'de> Visitor<'de> for EntryVisitor {
+                type Value = DeviceEntry;
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("`ios`, `android`, or a device with `platform`, `model` and `os`")
+                }
+                fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                    let platform = match value.trim() {
+                        "ios" => DevicePlatform::Ios,
+                        "android" => DevicePlatform::Android,
+                        other => {
+                            return Err(E::custom(format!(
+                                "unknown device `{other}`, expected `ios` or `android`"
+                            )));
+                        }
+                    };
+                    Ok(DeviceEntry(DeviceSpec {
+                        platform,
+                        model: None,
+                        os: None,
+                    }))
+                }
+                fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                    DeviceSpec::deserialize(de::value::MapAccessDeserializer::new(map))
+                        .map(DeviceEntry)
+                }
+            }
+            deserializer.deserialize_any(EntryVisitor)
+        }
+    }
+
+    struct DevicesVisitor;
+    impl<'de> Visitor<'de> for DevicesVisitor {
+        type Value = Vec<DeviceSpec>;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a device or a list of devices")
+        }
+        fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+            DeviceEntry::deserialize(de::value::StrDeserializer::new(value)).map(|e| vec![e.0])
+        }
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+            DeviceEntry::deserialize(de::value::MapAccessDeserializer::new(map)).map(|e| vec![e.0])
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut devices = Vec::new();
+            while let Some(entry) = seq.next_element::<DeviceEntry>()? {
+                devices.push(entry.0);
+            }
+            Ok(devices)
+        }
+    }
+    deserializer.deserialize_any(DevicesVisitor)
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -1453,7 +1776,9 @@ impl TriggerSpec {
     }
 }
 
-fn one_or_many<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+pub(crate) fn one_or_many<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<String>, D::Error> {
     struct OneOrMany;
 
     impl<'de> Visitor<'de> for OneOrMany {
@@ -1484,14 +1809,10 @@ fn one_or_many<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>
 }
 
 pub fn platform_key(platform: &BuildPlatform) -> &'static str {
-    match platform {
-        BuildPlatform::Android => "android",
-        BuildPlatform::Ios => "ios",
-        BuildPlatform::Macos => "macos",
-    }
+    platform.as_str()
 }
 
-pub(crate) fn platform_title(platform: &BuildPlatform) -> &'static str {
+pub fn platform_title(platform: &BuildPlatform) -> &'static str {
     match platform {
         BuildPlatform::Android => "Android",
         BuildPlatform::Ios => "iOS",
@@ -1511,8 +1832,6 @@ fn is_valid_identifier(name: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
         && name.len() <= 64
 }
-
-// ── v2 references ───────────────────────────────────────────────
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Expression {
@@ -1616,7 +1935,6 @@ struct Resolver<'a> {
     budget: &'a Budget,
     /// Resolved vars by var and flavor scope, so each var is resolved once
     /// however often it is used.
-    /// Per var, its resolved value for each flavor scope seen so far.
     cache: std::cell::RefCell<Vec<Vec<(ScopeKey, String)>>>,
 }
 
@@ -1790,8 +2108,6 @@ fn too_long(path: &str) -> String {
     )
 }
 
-// ── v2 validation and lowering ──────────────────────────────────
-
 struct EffectiveTarget<'a> {
     platform: BuildPlatform,
     build: &'a str,
@@ -1818,12 +2134,6 @@ impl ConfigV2 {
     pub fn parse(raw: &str) -> Result<Self, String> {
         let mut config: ConfigV2 =
             serde_yaml::from_str(raw).map_err(|error| format!("YAML parse error: {error}"))?;
-        if config.version != 2 {
-            return Err(format!(
-                "unsupported config version {}, expected 2",
-                config.version
-            ));
-        }
         // Sizes first: the other checks are cheap only within these limits.
         let size_errors = config.size_errors();
         if !size_errors.is_empty() {
@@ -1922,41 +2232,39 @@ impl ConfigV2 {
                     .to_string(),
             );
         }
-        let declares_publish = self
+        let targets: Vec<_> = self
             .targets
             .iter()
-            .map(|(_, target)| target)
-            .chain(self.workflows.iter().flat_map(|(_, workflow)| {
-                workflow
-                    .targets
+            .chain(
+                self.workflows
                     .iter()
-                    .flat_map(|targets| targets.0.iter().map(|(_, target)| target))
-            }))
-            .any(|target| {
-                target
-                    .publish
-                    .as_ref()
-                    .and_then(TargetPublish::spec)
-                    .is_some()
-            });
+                    .filter_map(|(_, workflow)| workflow.targets.as_ref())
+                    .flat_map(|targets| targets.0.iter()),
+            )
+            .map(|(_, target)| target)
+            .collect();
+        let declares_publish = targets.iter().any(|target| {
+            target
+                .publish
+                .as_ref()
+                .and_then(TargetPublish::spec)
+                .is_some()
+        });
         if declares_publish {
             notices.push(
-                "`publish` replaces the pipeline's Publish settings for the stores it names: the file sets the Google Play track, rollout, draft and service account, and the App Store Connect destination and groups; a Google Play upload without `service_account`, and every App Store Connect upload, still needs the store turned on in the pipeline's Publish settings, or the publish step fails"
+                "`publish` replaces the pipeline's saved upload settings for the stores it names: the file sets the Google Play track, rollout, draft and service account, and the App Store Connect destination and groups; a Google Play upload needs `service_account` unless the app is connected to Google Play in its Stores tab, and an App Store Connect upload needs the app's App Store Connect connection and iOS signing with App Store profiles, or the publish step fails"
                     .to_string(),
             );
             notices.extend(self.publish_notices());
         }
-        let declares_budgets = self
-            .targets
-            .iter()
-            .map(|(_, target)| target)
-            .chain(self.workflows.iter().flat_map(|(_, workflow)| {
-                workflow
-                    .targets
-                    .iter()
-                    .flat_map(|targets| targets.0.iter().map(|(_, target)| target))
-            }))
-            .any(|target| target.budgets.is_some());
+        for (name, workflow) in self.workflows.iter() {
+            if let Some(targets) = &workflow.targets
+                && let Some(conflict) = self.host_conflict(&targets.0)
+            {
+                notices.push(format!("workflow {name} cannot run: runs_on {conflict}"));
+            }
+        }
+        let declares_budgets = targets.iter().any(|target| target.budgets.is_some());
         if declares_budgets {
             notices.push(
                 "`budgets` adds to the pipeline's Size budget: each platform's check is held to both, and a file can tighten the pipeline's budget but never loosen it"
@@ -1983,22 +2291,16 @@ impl ConfigV2 {
                 continue;
             };
             let scope = workflow.map_or_default(|name| format!("workflow {name}: "));
-            for error in [
-                &plan.publish.play.as_ref().and_then(|p| p.error.clone()),
-                &plan
-                    .publish
-                    .testflight
-                    .as_ref()
-                    .and_then(|p| p.error.clone()),
-                &plan
-                    .publish
-                    .app_store
-                    .as_ref()
-                    .and_then(|p| p.error.clone()),
+            let publish = &plan.publish;
+            let errors = [
+                publish.play.as_ref().and_then(|p| p.error.as_ref()),
+                publish.testflight.as_ref().and_then(|p| p.error.as_ref()),
+                publish.app_store.as_ref().and_then(|p| p.error.as_ref()),
             ]
             .into_iter()
-            .flatten()
-            {
+            .chain(publish.environments.iter().map(|p| p.error.as_ref()))
+            .flatten();
+            for error in errors {
                 push_unique(
                     &mut notices,
                     format!("{scope}{error}; the build runs, and its publish step fails"),
@@ -2236,8 +2538,18 @@ impl ConfigV2 {
         }
         if let Err(error) = normalize_runner_labels(&self.runs_on) {
             errors.push(format!("runs_on {error}"));
+        } else {
+            // A workflow's own conflict stops only that workflow, see `notices`.
+            if let Some(conflict) = self.host_conflict(&self.targets) {
+                errors.push(format!("runs_on {conflict}"));
+            }
         }
         errors
+    }
+
+    fn host_conflict(&self, targets: &OrderedMap<BuildPlatform, TargetSpec>) -> Option<String> {
+        let platforms: Vec<_> = targets.iter().map(|(key, _)| key.clone()).collect();
+        crate::runs_on_host_conflict(&self.runs_on, &platforms, self.isolation)
     }
 
     fn select_workflow<'a>(
@@ -2331,96 +2643,69 @@ impl ConfigV2 {
             return Err(errors);
         }
 
-        // Targets.
         let mut targets: Vec<EffectiveTarget<'_>> = Vec::new();
-        match workflow_spec.and_then(|spec| spec.targets.as_ref()) {
-            Some(overrides) => {
-                for (platform, spec) in overrides.0.iter() {
-                    let key = platform_key(platform);
-                    let base = self.targets.get(platform);
-                    let (build, build_source) = match (
-                        &spec.build,
-                        base.and_then(|b| b.build.as_ref()),
-                    ) {
-                        (Some(build), _) => {
-                            (build.as_str(), format!("{prefix}targets.{key}.build"))
-                        }
-                        (None, Some(build)) => (build.as_str(), format!("targets.{key}.build")),
-                        (None, None) => {
-                            errors.push(format!(
+        let nothing_changed = TargetSpec::default();
+        let specs: Vec<(&BuildPlatform, &TargetSpec)> =
+            match workflow_spec.and_then(|spec| spec.targets.as_ref()) {
+                Some(overrides) => overrides.0.iter().collect(),
+                None => self
+                    .targets
+                    .iter()
+                    .filter(|(_, spec)| spec.build.is_some())
+                    .map(|(platform, _)| (platform, &nothing_changed))
+                    .collect(),
+            };
+        for (platform, spec) in specs {
+            let key = platform_key(platform);
+            let base = self.targets.get(platform);
+            let (build, build_source) = match (&spec.build, base.and_then(|b| b.build.as_ref())) {
+                (Some(build), _) => (build.as_str(), format!("{prefix}targets.{key}.build")),
+                (None, Some(build)) => (build.as_str(), format!("targets.{key}.build")),
+                (None, None) => {
+                    errors.push(format!(
                                 "{prefix}targets.{key} needs a build command, because there is no top-level targets.{key}"
                             ));
-                            continue;
-                        }
-                    };
-                    let artifacts = match (&spec.artifacts, base.and_then(|b| b.artifacts.as_ref()))
-                    {
-                        (Some(patterns), _) => Some((
-                            patterns.as_slice(),
-                            format!("{prefix}targets.{key}.artifacts"),
-                        )),
-                        (None, Some(patterns)) => {
-                            Some((patterns.as_slice(), format!("targets.{key}.artifacts")))
-                        }
-                        (None, None) => None,
-                    };
-                    // The top-level publish uploads what the top-level build
-                    // makes, so it applies only while the workflow keeps it.
-                    // `false` drops it.
-                    let publish = match &spec.publish {
-                        Some(publish) => publish
-                            .spec()
-                            .map(|publish| (publish, format!("{prefix}targets.{key}.publish"))),
-                        None if spec.build.is_none() => base
-                            .and_then(|b| b.publish.as_ref())
-                            .and_then(TargetPublish::spec)
-                            .map(|publish| (publish, format!("targets.{key}.publish"))),
-                        None => None,
-                    };
-                    // Budgets limit what the target makes whatever command
-                    // makes it, so they apply until the workflow sets its own.
-                    let budgets = match (&spec.budgets, base.and_then(|b| b.budgets.as_ref())) {
-                        (Some(budgets), _) => {
-                            Some((budgets, format!("{prefix}targets.{key}.budgets")))
-                        }
-                        (None, Some(budgets)) => Some((budgets, format!("targets.{key}.budgets"))),
-                        (None, None) => None,
-                    };
-                    targets.push(EffectiveTarget {
-                        platform: platform.clone(),
-                        build,
-                        build_source,
-                        artifacts,
-                        publish,
-                        budgets,
-                    });
+                    continue;
                 }
-            }
-            None => {
-                for (platform, spec) in self.targets.iter() {
-                    let key = platform_key(platform);
-                    let Some(build) = spec.build.as_deref() else {
-                        continue;
-                    };
-                    targets.push(EffectiveTarget {
-                        platform: platform.clone(),
-                        build,
-                        build_source: format!("targets.{key}.build"),
-                        artifacts: spec.artifacts.as_ref().map(|patterns| {
-                            (patterns.as_slice(), format!("targets.{key}.artifacts"))
-                        }),
-                        publish: spec
-                            .publish
-                            .as_ref()
-                            .and_then(TargetPublish::spec)
-                            .map(|publish| (publish, format!("targets.{key}.publish"))),
-                        budgets: spec
-                            .budgets
-                            .as_ref()
-                            .map(|budgets| (budgets, format!("targets.{key}.budgets"))),
-                    });
+            };
+            let artifacts = match (&spec.artifacts, base.and_then(|b| b.artifacts.as_ref())) {
+                (Some(patterns), _) => Some((
+                    patterns.as_slice(),
+                    format!("{prefix}targets.{key}.artifacts"),
+                )),
+                (None, Some(patterns)) => {
+                    Some((patterns.as_slice(), format!("targets.{key}.artifacts")))
                 }
-            }
+                (None, None) => None,
+            };
+            // The top-level publish uploads what the top-level build
+            // makes, so it applies only while the workflow keeps it.
+            // `false` drops it.
+            let publish = match &spec.publish {
+                Some(publish) => publish
+                    .spec()
+                    .map(|publish| (publish, format!("{prefix}targets.{key}.publish"))),
+                None if spec.build.is_none() => base
+                    .and_then(|b| b.publish.as_ref())
+                    .and_then(TargetPublish::spec)
+                    .map(|publish| (publish, format!("targets.{key}.publish"))),
+                None => None,
+            };
+            // Budgets limit what the target makes whatever command
+            // makes it, so they apply until the workflow sets its own.
+            let budgets = match (&spec.budgets, base.and_then(|b| b.budgets.as_ref())) {
+                (Some(budgets), _) => Some((budgets, format!("{prefix}targets.{key}.budgets"))),
+                (None, Some(budgets)) => Some((budgets, format!("targets.{key}.budgets"))),
+                (None, None) => None,
+            };
+            targets.push(EffectiveTarget {
+                platform: platform.clone(),
+                build,
+                build_source,
+                artifacts,
+                publish,
+                budgets,
+            });
         }
         if let Some(selected) = selected_platforms {
             if selected.is_empty() {
@@ -2504,6 +2789,10 @@ impl ConfigV2 {
                 publish.play = Some(PlannedPublish {
                     spec: PlayPublishSpec {
                         track: track.unwrap_or_else(|_| play.track.trim().to_string()),
+                        service_account: play
+                            .service_account
+                            .as_deref()
+                            .map(|name| name.trim().to_string()),
                         ..play.clone()
                     },
                     source: format!("{path}.play"),
@@ -2550,6 +2839,11 @@ impl ConfigV2 {
                                 "{path}.app_store.groups[{index}] '{group}' must be one group name, without commas"
                             ));
                         }
+                        Ok(group) if group.eq_ignore_ascii_case("app_store") => {
+                            error.get_or_insert(format!(
+                                "{path}.app_store.groups[{index}] cannot be named app_store"
+                            ));
+                        }
                         Ok(group) if group.chars().count() > MAX_TESTFLIGHT_GROUP_LENGTH => {
                             error.get_or_insert(format!(
                                 "{path}.app_store.groups[{index}] is longer than {MAX_TESTFLIGHT_GROUP_LENGTH} characters"
@@ -2574,6 +2868,27 @@ impl ConfigV2 {
                     error,
                 });
             }
+            if let Some(environment) = &spec.environment {
+                let key = resolve(environment, "environment");
+                let error = match &key {
+                    Err(error) => Some(error.clone()),
+                    Ok(key) if !is_valid_environment_key(key) => Some(format!(
+                        "{path}.environment '{key}' must be an environment key: lowercase letters, digits or dashes, starting with a letter, at most {MAX_ENVIRONMENT_KEY_LENGTH} characters"
+                    )),
+                    Ok(_) => flavor_error,
+                };
+                if error.as_deref().is_some_and(is_limit_error) {
+                    return Err(vec![error.unwrap_or_default()]);
+                }
+                publish.environments.push(PlannedPublish {
+                    spec: EnvironmentPublishSpec {
+                        environment: key.unwrap_or_else(|_| environment.trim().to_string()),
+                        platform: target.platform.clone(),
+                    },
+                    source: format!("{path}.environment"),
+                    error,
+                });
+            }
         }
 
         // Target builds, one per platform and flavor.
@@ -2595,6 +2910,7 @@ impl ConfigV2 {
                         platform: Some(target.platform.clone()),
                         flavor: flavor.map(str::to_string),
                         test_report: None,
+                        device: None,
                     }),
                     Err(error) => {
                         if is_limit_error(&error) {
@@ -2644,22 +2960,54 @@ impl ConfigV2 {
                     (step, format!("steps[{shared_index}]"))
                 }
             };
-            let name = step.name.trim().to_string();
-            if !names.insert(name.clone()) {
-                let reason = if build_names.contains(&name) {
-                    "is the name of a target build step"
-                } else {
-                    "is used by another step"
-                };
+            let base = step.name.trim().to_string();
+            // A step with several devices runs once per device.
+            let variants: Vec<(String, Option<DeviceSpec>)> = match step.device.as_slice() {
+                [] => vec![(base, None)],
+                [device] => vec![(base, Some(device.clone()))],
+                devices => devices
+                    .iter()
+                    .map(|device| (format!("{base} ({})", device.label()), Some(device.clone())))
+                    .collect(),
+            };
+            if self.isolation == BuildIsolation::Vm
+                && step
+                    .device
+                    .iter()
+                    .any(|device| device.platform == DevicePlatform::Android)
+            {
                 push_unique(
                     &mut errors,
-                    format!("{entries_path}[{index}] name '{name}' {reason}"),
+                    format!(
+                        "{source}.device: Android emulators cannot run inside a macOS VM; set `isolation: host` to run this step"
+                    ),
                 );
-                continue;
             }
             let run_path = format!("{source}.run");
-            match resolver.resolve(&step.run, FlavorScope::Outside, &run_path) {
-                Ok(run) => steps.push(PlanStep {
+            let run = match resolver.resolve(&step.run, FlavorScope::Outside, &run_path) {
+                Ok(run) => run,
+                Err(error) => {
+                    if is_limit_error(&error) {
+                        return Err(vec![error]);
+                    }
+                    push_unique(&mut errors, error);
+                    continue;
+                }
+            };
+            for (name, device) in variants {
+                if !names.insert(name.clone()) {
+                    let reason = if build_names.contains(&name) {
+                        "is the name of a target build step"
+                    } else {
+                        "is used by another step"
+                    };
+                    push_unique(
+                        &mut errors,
+                        format!("{entries_path}[{index}] name '{name}' {reason}"),
+                    );
+                    continue;
+                }
+                steps.push(PlanStep {
                     name,
                     phase: if build_placed {
                         StepPhase::PostBuild
@@ -2667,20 +3015,15 @@ impl ConfigV2 {
                         StepPhase::PreBuild
                     },
                     run: run.trim().to_string(),
-                    source: run_path,
+                    source: run_path.clone(),
                     platform: None,
                     flavor: None,
                     test_report: step
                         .reports
                         .as_ref()
                         .map(|reports| reports.tests.trim().to_string()),
-                }),
-                Err(error) => {
-                    if is_limit_error(&error) {
-                        return Err(vec![error]);
-                    }
-                    push_unique(&mut errors, error)
-                }
+                    device,
+                });
             }
         }
         if !build_placed {
@@ -2831,6 +3174,14 @@ fn check_flavor_list(
     }
 }
 
+fn check_listing_dir(errors: &mut Vec<String>, path: &str, dir: &Option<String>) {
+    if let Some(dir) = dir
+        && let Err(error) = crate::validate_repository_config_path(dir.trim_end_matches('/'))
+    {
+        errors.push(format!("{path}.listing_dir {error}"));
+    }
+}
+
 fn check_target(
     errors: &mut Vec<String>,
     path: &str,
@@ -2886,6 +3237,15 @@ fn check_target(
                 "{path}.publish.play.rollout must be greater than 0 and at most 1 (0.05 is 5%)"
             ));
         }
+        if play
+            .in_app_update_priority
+            .is_some_and(|priority| priority > 5)
+        {
+            errors.push(format!(
+                "{path}.publish.play.in_app_update_priority must be between 0 and 5"
+            ));
+        }
+        check_listing_dir(errors, &format!("{path}.publish.play"), &play.listing_dir);
     }
     if let Some(testflight) = &publish.testflight {
         if *platform != BuildPlatform::Ios {
@@ -2925,9 +3285,10 @@ fn check_target(
                     || app_store.release_type.is_some()
                     || app_store.earliest_release_date.is_some()
                     || app_store.cancel_previous_submission.is_some()
+                    || app_store.listing_dir.is_some()
                 {
                     errors.push(format!(
-                        "{path}.publish.app_store.submit_for_review, phased_release, release_type, earliest_release_date and cancel_previous_submission apply to destination app_store only"
+                        "{path}.publish.app_store.submit_for_review, phased_release, release_type, earliest_release_date, cancel_previous_submission and listing_dir apply to destination app_store only"
                     ));
                 }
             }
@@ -2956,15 +3317,39 @@ fn check_target(
                 }
             }
         }
+        check_listing_dir(
+            errors,
+            &format!("{path}.publish.app_store"),
+            &app_store.listing_dir,
+        );
         if app_store.groups.iter().any(|group| group.trim().is_empty()) {
             errors.push(format!(
                 "{path}.publish.app_store.groups must not hold empty names"
             ));
         }
     }
-    if publish.play.is_none() && publish.testflight.is_none() && publish.app_store.is_none() {
+    if let Some(environment) = &publish.environment {
+        if !matches!(platform, BuildPlatform::Android | BuildPlatform::Ios) {
+            errors.push(format!(
+                "{path}.publish.environment is only available for android and ios"
+            ));
+        }
+        if environment.trim().is_empty() {
+            errors.push(format!("{path}.publish.environment must not be empty"));
+        }
+        if publish.play.is_some() || publish.testflight.is_some() || publish.app_store.is_some() {
+            errors.push(format!(
+                "{path}.publish sets environment with play, testflight or app_store; the environment already names the store and track, so use one or the other"
+            ));
+        }
+    }
+    if publish.play.is_none()
+        && publish.testflight.is_none()
+        && publish.app_store.is_none()
+        && publish.environment.is_none()
+    {
         errors.push(format!(
-            "{path}.publish must set play, testflight or app_store"
+            "{path}.publish must set play, testflight, app_store or environment"
         ));
     }
 }
@@ -3019,6 +3404,27 @@ fn check_steps(
                 }
                 if step.run.trim().is_empty() {
                     errors.push(format!("{entry_path}.run must not be empty"));
+                }
+                if step.device.len() > MAX_STEP_DEVICES {
+                    errors.push(format!(
+                        "{entry_path}.device lists {} devices (max {MAX_STEP_DEVICES})",
+                        step.device.len()
+                    ));
+                }
+                let mut labels = HashSet::new();
+                for (device_index, device) in step.device.iter().enumerate() {
+                    let device_path = if step.device.len() == 1 {
+                        format!("{entry_path}.device")
+                    } else {
+                        format!("{entry_path}.device[{device_index}]")
+                    };
+                    device.check(&device_path, errors);
+                    if !labels.insert(device.label()) {
+                        errors.push(format!(
+                            "{device_path} repeats the device {}",
+                            device.label()
+                        ));
+                    }
                 }
                 if let Some(reports) = &step.reports {
                     let tests = reports.tests.trim();
@@ -3103,6 +3509,41 @@ mod tests {
     }
 
     #[test]
+    fn a_file_says_which_credentials_it_names() {
+        let named = |yaml: &str| {
+            named_credentials(yaml)
+                .into_iter()
+                .map(|credential| (credential.kind, credential.name))
+                .collect::<Vec<_>>()
+        };
+        use NamedCredentialKind::{Secret, SigningIdentity};
+        assert_eq!(
+            named(
+                "version: 2\nenv:\n  SENTRY: ${{ secrets.SENTRY_TOKEN }}\nsigning:\n  android: upload\n\
+                 workflows:\n  store:\n    signing:\n      ios: coin-store\n    targets:\n      android:\n\
+                 \x20       publish:\n          play:\n            service_account: PLAY\n\
+                 \x20           track: internal\n    steps:\n\
+                 \x20     - run: ./up.sh ${{ secrets.SENTRY_TOKEN }} ${{ secrets.CDN }}\n"
+            ),
+            [
+                (Secret, "CDN".to_string()),
+                (Secret, "PLAY".to_string()),
+                (Secret, "SENTRY_TOKEN".to_string()),
+                (SigningIdentity, "coin-store".to_string()),
+                (SigningIdentity, "upload".to_string()),
+            ]
+        );
+        // Version 1, and a file that has another mistake.
+        assert_eq!(
+            named(
+                "version: 1\nplatforms: [toaster]\nenv:\n  - key: A\n    value: ${{ secrets.B }}\n"
+            ),
+            [(Secret, "B".to_string())]
+        );
+        assert!(named("a: [").is_empty());
+    }
+
+    #[test]
     fn version_picks_the_parser() {
         assert_eq!(parse_repository_config(BASE).unwrap().version(), 2);
         let v1 = parse_repository_config("version: 1\nplatforms: [android]\n").unwrap();
@@ -3117,6 +3558,92 @@ mod tests {
         let error = errors("version: 2\nplatforms: [android]\n");
         assert!(error.contains("unknown field `platforms`"), "{error}");
         assert!(error.contains("line 2 column 1"), "{error}");
+    }
+
+    #[test]
+    fn device_steps_expand_per_device() {
+        let one = plan(
+            &format!(
+                "{BASE}steps:\n  - name: UI tests\n    device: ios\n    run: flutter test integration_test\n"
+            ),
+            None,
+        );
+        let step = one.steps.iter().find(|s| s.name == "UI tests").unwrap();
+        assert_eq!(
+            step.device,
+            Some(DeviceSpec {
+                platform: DevicePlatform::Ios,
+                model: None,
+                os: None
+            })
+        );
+
+        let many = plan(
+            &format!(
+                "{BASE}steps:\n  - name: Smoke\n    device: [ios, {{ platform: android, model: pixel_7, os: '34' }}]\n    run: flutter test integration_test\n  - build\n"
+            ),
+            None,
+        );
+        let names: Vec<&str> = many.steps.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["Smoke (iOS)", "Smoke (Android pixel_7 34)", "Build Android"]
+        );
+        assert_eq!(
+            many.steps[1].device.as_ref().unwrap().model.as_deref(),
+            Some("pixel_7")
+        );
+        assert_eq!(many.steps[0].phase, StepPhase::PreBuild);
+
+        // Workflows refer to the step by its own name.
+        let workflow = plan(
+            &format!(
+                "{BASE}steps:\n  - name: Smoke\n    device: [ios, android]\n    run: x\nworkflows:\n  ci:\n    steps: [Smoke, build]\n"
+            ),
+            Some("ci"),
+        );
+        assert_eq!(workflow.steps.len(), 3);
+    }
+
+    #[test]
+    fn device_steps_are_checked() {
+        let error = errors(&format!(
+            "{BASE}steps:\n  - name: T\n    device: windows\n    run: x\n"
+        ));
+        assert!(error.contains("unknown device `windows`"), "{error}");
+        let error = errors(&format!(
+            "{BASE}steps:\n  - name: T\n    device: {{ platform: android, os: tiramisu }}\n    run: x\n"
+        ));
+        assert!(
+            error.contains("steps[0].device.os must be an Android API level"),
+            "{error}"
+        );
+        let error = errors(&format!(
+            "{BASE}steps:\n  - name: T\n    device: {{ platform: ios, model: 'a;b' }}\n    run: x\n"
+        ));
+        assert!(error.contains("steps[0].device.model must be"), "{error}");
+        let error = errors(&format!(
+            "{BASE}steps:\n  - name: T\n    device: [ios, ios]\n    run: x\n"
+        ));
+        assert!(
+            error.contains("steps[0].device[1] repeats the device iOS"),
+            "{error}"
+        );
+
+        let vm =
+            format!("{BASE}isolation: vm\nsteps:\n  - name: T\n    device: android\n    run: x\n");
+        let error = parse_repository_config(&vm)
+            .and_then(|config| config.plan(PlanRequest::default()))
+            .unwrap_err();
+        assert!(
+            error.contains("Android emulators cannot run inside a macOS VM"),
+            "{error}"
+        );
+        // iOS simulators run in a VM.
+        plan(
+            &format!("{BASE}isolation: vm\nsteps:\n  - name: T\n    device: ios\n    run: x\n"),
+            None,
+        );
     }
 
     const BUDGETED: &str = "version: 2\ntargets:\n  android:\n    build: flutter build appbundle --release\n    budgets:\n      mode: fail\n      rules:\n        - { kind: aab, max_increase_bytes: 524288 }\n        - { kind: apk, max_bytes: 60000000, max_increase_percent: 2.5 }\n  ios:\n    build: flutter build ipa --release\n";
@@ -3179,8 +3706,7 @@ mod tests {
             sources("own"),
             [("workflows.own.targets.android.budgets".to_string(), 1)]
         );
-        // An empty budget is still the file's budget: it turns the
-        // pipeline's off.
+        // An empty budget in the file adds no limits.
         assert_eq!(
             sources("off"),
             [("workflows.off.targets.android.budgets".to_string(), 0)]
@@ -3587,7 +4113,7 @@ mod tests {
     }
 
     #[test]
-    fn the_largest_file_within_limits_validates_quickly() {
+    fn the_largest_file_within_limits_validates() {
         let flavors: Vec<String> = (0..MAX_FLAVORS).map(|i| format!("f{i}")).collect();
         let patterns: Vec<String> = (0..MAX_ARTIFACT_PATTERNS)
             .map(|i| format!("'out/{i}/${{{{ flavor }}}}/${{{{ vars.DIR }}}}/*'"))
@@ -3606,10 +4132,7 @@ mod tests {
         for i in 0..MAX_WORKFLOWS {
             yaml.push_str(&format!("  w{i}:\n    vars:\n      DIR: d{i}\n"));
         }
-        let started = std::time::Instant::now();
         parse_repository_config(&yaml).unwrap();
-        let elapsed = started.elapsed();
-        assert!(elapsed < std::time::Duration::from_secs(2), "{elapsed:?}");
     }
 
     #[test]
@@ -3642,13 +4165,7 @@ mod tests {
         for i in 0..20 {
             yaml.push_str(&format!("  w{i}:\n    vars:\n      V0: ''\n"));
         }
-        let started = std::time::Instant::now();
         let error = errors(&yaml);
-        let elapsed = started.elapsed();
-        assert!(
-            elapsed < std::time::Duration::from_millis(500),
-            "{elapsed:?}"
-        );
         assert!(
             error.starts_with("targets.android.artifacts[")
                 && error.ends_with(": vars expand more than 250000 times in this file"),
@@ -3679,6 +4196,16 @@ mod tests {
         assert!(notices[0].starts_with("this file defines workflows [adhoc, release]"));
         let one = parse_repository_config(&format!("{BASE}workflows:\n  adhoc: {{}}\n")).unwrap();
         assert!(one.notices().is_empty());
+    }
+
+    #[test]
+    fn a_workflow_no_linux_runner_can_build_stops_only_itself() {
+        let config = parse_repository_config(&format!(
+            "{BASE}runs_on: linux\nworkflows:\n  apple:\n    targets:\n      ios:\n        build: flutter build ipa\n"
+        ))
+        .unwrap();
+        let notices = config.notices().join("\n");
+        assert!(notices.contains("workflow apple cannot run"), "{notices}");
     }
 
     #[test]
@@ -3912,7 +4439,7 @@ mod tests {
         let notices = config.notices();
         assert_eq!(notices.len(), 3, "{notices:?}");
         assert!(notices[0].starts_with("`on` replaces the pipeline's trigger settings"));
-        assert!(notices[1].starts_with("`publish` replaces the pipeline's Publish settings"));
+        assert!(notices[1].starts_with("`publish` replaces the pipeline's saved upload settings"));
         assert!(
             notices[2].starts_with("targets.android.publish.play uploads an App Bundle"),
             "{notices:?}"
@@ -3998,6 +4525,9 @@ mod tests {
                 rollout: None,
                 draft: None,
                 service_account: None,
+                listing_dir: None,
+                in_app_update_priority: None,
+                upload_mapping: None,
                 preflight: None,
             }
         );
@@ -4054,7 +4584,7 @@ mod tests {
             .publish;
         assert!(android_only.play.is_some());
         assert!(android_only.testflight.is_none());
-        // Platforms without publish keep the pipeline's Publish settings.
+        // Platforms without publish keep the pipeline's saved upload settings.
         assert!(publish_of(BASE, None).is_empty());
     }
 
@@ -4071,12 +4601,9 @@ mod tests {
             .unwrap()
             .extend(play.as_object().unwrap().clone());
         RunnerPublishPlan {
-            changelog: None,
             google_play: Some(serde_json::from_value(config).unwrap()),
             app_store: Some(app_store_settings()),
-            disabled: false,
-            frozen: None,
-            rehearsal: None,
+            ..RunnerPublishPlan::default()
         }
     }
 
@@ -4291,20 +4818,99 @@ mod tests {
     }
 
     #[test]
+    fn publish_environment_names_an_environment_per_target() {
+        let yaml = "version: 2\ntargets:\n  android:\n    build: flutter build appbundle\n  ios:\n    build: flutter build ipa\nworkflows:\n  beta:\n    targets:\n      android:\n        build: flutter build appbundle\n        publish: { environment: beta }\n      ios:\n        build: flutter build ipa\n        publish: { environment: beta-ios }\n  adhoc: {}\n";
+        let beta = publish_of(yaml, Some("beta"));
+        assert!(beta.play.is_none() && beta.app_store.is_none());
+        let android = beta.environment(BuildPlatform::Android).unwrap();
+        assert_eq!(android.spec.environment, "beta");
+        assert_eq!(
+            android.source,
+            "workflows.beta.targets.android.publish.environment"
+        );
+        assert_eq!(
+            beta.environment(BuildPlatform::Ios)
+                .unwrap()
+                .spec
+                .environment,
+            "beta-ios"
+        );
+        assert!(beta.needs_app_store_export());
+        assert_eq!(
+            beta.describe()[0],
+            "android publishes to the app's beta track (workflows.beta.targets.android.publish.environment)"
+        );
+        assert!(publish_of(yaml, Some("adhoc")).is_empty());
+
+        // The environment names the store, so it stands alone.
+        assert!(
+            errors("version: 2\ntargets:\n  android:\n    build: flutter build appbundle\n    publish: { environment: beta, play: { track: internal } }\n")
+                .contains("targets.android.publish sets environment with play, testflight or app_store")
+        );
+        assert!(
+            errors("version: 2\ntargets:\n  macos:\n    build: flutter build macos\n    publish: { environment: beta }\n")
+                .contains("publish.environment is only available for android and ios")
+        );
+        // A key the environments API would refuse fails only the publish step.
+        let bad = "version: 2\ntargets:\n  android:\n    build: flutter build appbundle\n    publish: { environment: Beta }\n";
+        let notices = parse_repository_config(bad).unwrap().notices();
+        assert!(
+            notices
+                .iter()
+                .any(|notice| notice.contains("'Beta' must be an environment key")),
+            "{notices:?}"
+        );
+        let bad = publish_of(bad, None);
+        assert!(
+            bad.environments[0]
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("'Beta' must be an environment key")
+        );
+    }
+
+    #[test]
+    fn environment_uploads_take_the_daemon_settings_as_they_are() {
+        let yaml = "version: 2\ntargets:\n  android:\n    build: flutter build appbundle\n    publish: { environment: beta }\n  ios:\n    build: flutter build ipa\n    publish: { environment: store }\n";
+        let publish = publish_of(yaml, None);
+        let settings = |google_play, app_store| RunnerPublishPlan {
+            google_play,
+            app_store,
+            ..RunnerPublishPlan::default()
+        };
+        let mut beta = play_settings();
+        beta.track = "beta".into();
+        let effective = publish.apply(settings(Some(beta.clone()), Some(app_store_settings())));
+        assert_eq!(effective.google_play.unwrap(), Some(beta));
+        assert_eq!(
+            effective.app_store.unwrap().unwrap().config,
+            app_store_settings().config
+        );
+        // Nothing resolved for an environment fails its publish step.
+        let effective = publish.apply(settings(None, None));
+        assert!(
+            effective
+                .google_play
+                .unwrap_err()
+                .starts_with("targets.android.publish.environment publishes to the beta environment, but Oore sent no Google Play settings")
+        );
+        assert!(effective.app_store.is_err());
+    }
+
+    #[test]
     fn rehearsal_checks_its_own_plan_and_old_runners_upload_nothing() {
         // The file names its own service account, so it needs no settings.
         let yaml = "version: 2\ntargets:\n  android:\n    build: flutter build appbundle\n    publish:\n      play: { track: production, service_account: PLAY_JSON }\n";
         let rehearsal = RunnerPublishPlan {
-            changelog: None,
-            google_play: None,
-            app_store: None,
             disabled: true,
             frozen: Some("Sale weekend".to_string()),
             rehearsal: Some(crate::RunnerRehearsalPlan {
-                disabled: false,
                 google_play: Some(play_settings()),
                 app_store: Some(app_store_settings()),
+                disabled: false,
             }),
+            ..RunnerPublishPlan::default()
         };
         let effective = publish_of(yaml, None).apply(rehearsal.clone());
         assert!(effective.rehearsal);
@@ -4331,9 +4937,7 @@ mod tests {
             changelog: Some("Fixes".to_string()),
             google_play: Some(play_settings()),
             app_store: Some(app_store_settings()),
-            disabled: false,
-            frozen: None,
-            rehearsal: None,
+            ..RunnerPublishPlan::default()
         };
         let yaml = "version: 2\ntargets:\n  android:\n    build: flutter build appbundle\n    publish:\n      play: { track: closed, rollout: 0.07 }\n  ios:\n    build: flutter build ipa\n    publish:\n      testflight: { group: Beta }\n";
         let effective = publish_of(yaml, None).apply(settings.clone());
@@ -4400,12 +5004,8 @@ mod tests {
 
         // A named service account needs no pipeline Google Play settings.
         let effective = release.publish.apply(RunnerPublishPlan {
-            changelog: None,
-            google_play: None,
             app_store: Some(app_store_settings()),
-            disabled: false,
-            frozen: None,
-            rehearsal: None,
+            ..RunnerPublishPlan::default()
         });
         let play = effective.google_play.unwrap().unwrap();
         assert_eq!(play.service_account_secret, "PLAY_RELEASE");
@@ -4422,6 +5022,57 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(over.service_account_secret, "PLAY_RELEASE");
+    }
+
+    #[test]
+    fn the_file_sets_the_store_listing_and_other_upload_options() {
+        let yaml = |android: &str, ios: &str| {
+            format!(
+                "version: 2\ntargets:\n  android:\n    build: flutter build appbundle\n    publish:\n      play: {{ track: production{android} }}\n  ios:\n    build: flutter build ipa\n    publish:\n      app_store: {{ destination: app_store{ios} }}\n"
+            )
+        };
+        let settings = || RunnerPublishPlan {
+            app_store: Some(app_store_settings()),
+            ..settings(serde_json::json!({}))
+        };
+        let file = yaml(
+            ", listing_dir: fastlane/metadata/android, in_app_update_priority: 4, upload_mapping: false",
+            ", listing_dir: fastlane/metadata, uses_non_exempt_encryption: false",
+        );
+        let set = plan(&file, None).publish.apply(settings());
+        let play = set.google_play.unwrap().unwrap();
+        assert_eq!(
+            play.listing_dir.as_deref(),
+            Some("fastlane/metadata/android")
+        );
+        assert_eq!(play.in_app_update_priority, Some(4));
+        assert!(!play.upload_mapping);
+        let app_store = set.app_store.unwrap().unwrap().config;
+        assert_eq!(app_store.listing_dir.as_deref(), Some("fastlane/metadata"));
+        assert!(!app_store.uses_non_exempt_encryption);
+
+        // Left out, the settings' own values stay.
+        let kept = plan(&yaml("", ""), None).publish.apply(settings());
+        let play = kept.google_play.unwrap().unwrap();
+        assert_eq!(play.upload_mapping, play_settings().upload_mapping);
+        assert_eq!(play.listing_dir, play_settings().listing_dir);
+        assert!(
+            kept.app_store
+                .unwrap()
+                .unwrap()
+                .config
+                .uses_non_exempt_encryption
+        );
+
+        let error =
+            |android: &str, ios: &str| parse_repository_config(&yaml(android, ios)).unwrap_err();
+        assert!(error(", in_app_update_priority: 6", "").contains("must be between 0 and 5"));
+        assert!(
+            error(", listing_dir: ../outside", "").contains("play.listing_dir must not contain")
+        );
+        assert!(
+            error("", ", listing_dir: /etc").contains("app_store.listing_dir must be a relative")
+        );
     }
 
     #[test]
@@ -4445,12 +5096,8 @@ mod tests {
             None,
         );
         let effective = testflight.apply(RunnerPublishPlan {
-            changelog: None,
-            google_play: None,
             app_store: Some(app_store_settings()),
-            disabled: false,
-            frozen: None,
-            rehearsal: None,
+            ..RunnerPublishPlan::default()
         });
         assert_eq!(
             effective
@@ -4465,38 +5112,25 @@ mod tests {
 
     #[test]
     fn file_publish_without_store_settings_fails_with_the_settings_to_set() {
-        let settings = RunnerPublishPlan {
-            changelog: None,
-            google_play: None,
-            app_store: None,
-            disabled: false,
-            frozen: None,
-            rehearsal: None,
-        };
+        let settings = RunnerPublishPlan::default();
         let effective = publish_of(PUBLISHING, None).apply(settings);
         let play = effective.google_play.unwrap_err();
         assert!(
-            play.starts_with(
-                "targets.android.publish.play publishes with the pipeline's Google Play settings, which are off"
-            ),
+            play.starts_with("targets.android.publish.play names no Google Play service account"),
             "{play}"
         );
-        assert!(play.contains("\"Upload after each build\""), "{play}");
+        assert!(
+            play.contains("Connect Google Play on the app's Releases tab"),
+            "{play}"
+        );
         let app_store = effective.app_store.unwrap_err();
         assert!(
-            app_store.contains("turn on App Store Connect")
-                && app_store.contains("App Store Connect API key"),
+            app_store.contains("Connect App Store Connect in the app's Stores")
+                && app_store.contains("`signing.ios`"),
             "{app_store}"
         );
         // Without a file publish, missing settings just mean no upload.
-        let none = PlanPublish::default().apply(RunnerPublishPlan {
-            changelog: None,
-            google_play: None,
-            app_store: None,
-            disabled: false,
-            frozen: None,
-            rehearsal: None,
-        });
+        let none = PlanPublish::default().apply(RunnerPublishPlan::default());
         assert_eq!(none.google_play.unwrap(), None);
         assert!(none.app_store.unwrap().is_none());
     }

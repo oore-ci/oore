@@ -32,8 +32,6 @@ pub fn read_aab_manifest(path: &Path) -> anyhow::Result<AabManifest> {
         .with_context(|| format!("failed to parse the manifest in {}", path.display()))
 }
 
-// ── Zip ─────────────────────────────────────────────────────────
-
 fn u16_at(bytes: &[u8], offset: usize) -> anyhow::Result<u16> {
     bytes
         .get(offset..offset + 2)
@@ -117,8 +115,6 @@ fn read_zip_entry(file: &mut File, wanted: &str) -> anyhow::Result<Vec<u8>> {
     }
     bail!("{wanted} not found; is this an Android App Bundle?")
 }
-
-// ── Protobuf ────────────────────────────────────────────────────
 
 enum Value<'a> {
     Varint(u64),

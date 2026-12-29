@@ -11,6 +11,9 @@ on:
     branches: [alpha, beta, stable]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 # Same-repo branches run on the self-hosted oore-linux (x64) and oore-mac
 # (arm64) runners. Fork PRs never reach them: they fall back to GitHub-hosted
 # images so untrusted code cannot touch the persistent hosts.
@@ -27,10 +30,16 @@ jobs:
       frontend: ${{ steps.filter.outputs.frontend }}
       docs: ${{ steps.filter.outputs.docs }}
       rust: ${{ steps.filter.outputs.rust }}
+      installer: ${{ steps.filter.outputs.installer }}
+      installer_macos: ${{ steps.filter.outputs.installer_macos }}
       tooling: ${{ steps.filter.outputs.tooling }}
+      website: ${{ steps.filter.outputs.website }}
+      linux_cli: ${{ steps.filter.outputs.linux_cli }}
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         id: filter
         with:
@@ -42,30 +51,41 @@ jobs:
           base: ${{ github.event.pull_request.base.sha || github.event.before || github.ref }}
           filters: |
             frontend:
-              - 'apps/web/**'
-              - 'apps/docs/public/openapi.json'
+              - 'tools/web.commit'
+              - '.github/workflows/web.yml'
+              - '.github/workflows/release.yml'
+              - 'contracts/openapi.json'
               - 'shared/brand/**'
               - 'tools/check-client-openapi.ts'
               - 'tools/validate-standalone-web.sh'
-              - 'bun.lock'
-              - 'package.json'
-              - 'Makefile'
-              - '.github/workflows/validate.yml'
-            docs:
-              - 'apps/docs/**'
-              - 'apps/web/components.json'
-              - 'apps/site/**'
-              - 'shared/brand/**'
-              - 'shared/media/product/**'
-              - 'tools/sync-install-scripts.sh'
+              - 'tools/web/**'
+              - 'tools/release-signing-key.pub'
+              - 'tools/compile-web-release-launchers.sh'
               - 'bun.lock'
               - 'package.json'
               - '.oxfmtrc.json'
+              - '.oxlintrc.json'
+              - 'Makefile'
+              - '.github/workflows/validate.yml'
+              - '.github/actions/setup-js/**'
+            docs:
+              - '.github/workflows/sync-docs.yml'
+              - 'tools/sync-docs-pin.sh'
+              - 'tools/sync-pin.sh'
+              - 'crates/oore/src/command_tree.rs'
+              - 'crates/oore-contract/src/bin/openapi_export.rs'
+              - 'tools/docs.commit'
+              - 'tools/checkout-docs.sh'
+              - 'contracts/**'
+              - '.github/workflows/docs.yml'
+              - '.github/workflows/release.yml'
               - 'Makefile'
               - '.github/workflows/validate.yml'
             rust:
+              - 'tools/docs.commit'
+              - 'tools/checkout-docs.sh'
+              - 'contracts/**'
               - 'crates/**'
-              - 'apps/docs/public/openapi.json'
               - 'Cargo.toml'
               - 'Cargo.lock'
               - 'rust-toolchain.toml'
@@ -74,6 +94,52 @@ jobs:
               - 'tools/release-smoke.sh'
               - 'Makefile'
               - '.github/workflows/validate.yml'
+              - '.github/actions/setup-rust/**'
+            installer:
+              - 'contracts/openapi.json'
+              - 'crates/oore/**'
+              - 'crates/oore-cli-ui/**'
+              - 'crates/oore-contract/**'
+              - 'crates/oore-google-play/**'
+              - 'crates/oore-ops/**'
+              - 'crates/oore-runner/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'rust-toolchain.toml'
+              - 'scripts/**'
+              - 'tools/install-smoke.sh'
+              - 'Makefile'
+              - '.github/workflows/validate.yml'
+              - '.github/actions/setup-rust/**'
+            installer_macos:
+              - 'scripts/install.sh'
+              - 'scripts/uninstall.sh'
+              - 'tools/install-smoke.sh'
+              - 'tools/install-smoke-vm.sh'
+              - 'crates/oore/src/installer.rs'
+              - 'crates/oore/src/uninstaller.rs'
+              - 'crates/oore/src/managed_services.rs'
+              - 'crates/oore/src/install_lock.rs'
+              - 'crates/oore/src/install_manifest.rs'
+              - 'crates/oore-contract/src/install_root.rs'
+              - 'rust-toolchain.toml'
+              - '.github/actions/setup-rust/**'
+            website:
+              - 'tools/website.commit'
+              - 'tools/website/**'
+              - 'tools/stage-website.sh'
+              - 'tools/sync-install-scripts.sh'
+              - 'tools/release-signing-key.pub'
+              - 'scripts/install.sh'
+              - 'scripts/uninstall.sh'
+              - 'scripts/google-key.sh'
+              - 'docker/compose.yaml'
+              - '.github/workflows/website.yml'
+              - '.github/workflows/release.yml'
+            linux_cli:
+              - 'rust-toolchain.toml'
+              - '.github/workflows/release.yml'
+              - 'tools/check-linux-cli-link.sh'
             tooling:
               - 'scripts/**'
               - 'tools/**'
@@ -89,113 +155,38 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      # Self-hosted runners keep Bun's install cache on disk, so skip the
-      # upload to the Actions cache.
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
-          bun-version: 1.4.4
-          no-cache: ${{ runner.environment == 'self-hosted' }}
-
-      - name: Install dependencies
-        run: bun install --frozen-lockfile
+          persist-credentials: false
+      - uses: ./.github/actions/setup-js
 
       - name: Format check
         run: make format-check
 
-      - name: Lint
-        run: make lint-web
-
-      - name: Test
-        run: make test-web
-
-      - name: Check @oore/client against the OpenAPI spec
-        run: make check-client-openapi
-
-      - name: Build and validate standalone server
-        run: make validate-web-launcher
+      - name: Check the standalone runtime
+        run: make lint-web-runtime test-web-runtime
 
   docs:
-    name: Docs
     needs: changes
-    if: needs.changes.result == 'success' && needs.changes.outputs.docs == 'true'
-    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-latest' || vars.RUNNER_LINUX || 'oore-linux' }}
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      # Self-hosted runners keep Bun's install cache on disk, so skip the
-      # upload to the Actions cache.
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
-        with:
-          bun-version: 1.4.4
-          no-cache: ${{ runner.environment == 'self-hosted' }}
-
-      - name: Install dependencies
-        run: bun install --frozen-lockfile
-
-      - name: Format check
-        if: needs.changes.outputs.frontend != 'true'
-        run: make format-check
-
-      - name: Lint
-        run: make lint-docs lint-site
-
-      - name: Test
-        run: make test-site
-
-      - name: Type check
-        run: make check-docs-types
-
-      - name: Build static output
-        run: make build-docs build-site
+    if: needs.changes.outputs.docs == 'true'
+    uses: ./.github/workflows/docs.yml
+    with:
+      revision: ${{ github.sha }}
 
   rust:
     name: Rust
     needs: changes
-    if: needs.changes.result == 'success' && needs.changes.outputs.rust == 'true'
+    # A push to alpha is the merge of a pull request that ran this on the same
+    # tree, and the release that it starts needs both Macs at this moment.
+    if: needs.changes.result == 'success' && needs.changes.outputs.rust == 'true' && !(github.event_name == 'push' && github.ref == 'refs/heads/alpha')
     runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'macos-latest' || vars.RUNNER_MACOS || 'oore-mac' }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Read pinned Rust toolchain
-        id: rust-toolchain
-        run: echo "channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
-
-      # Self-hosted hosts have no preinstalled toolchain guarantee. Cargo
-      # still reads rust-toolchain.toml, so this only makes sure it exists.
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
-          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+        with:
           components: rustfmt, clippy
-
-      # Self-hosted runners reuse a per-runner target directory outside the
-      # workspace (checkout's clean would delete target/), so they skip the
-      # Actions cache round trip and start from the previous build.
-      - name: Use persistent target directory
-        if: runner.environment == 'self-hosted'
-        run: |
-          target_dir="$HOME/.cache/oore-ci/cargo-target/$RUNNER_NAME"
-          mkdir -p "$target_dir"
-          # Start over once the directory passes 30 GiB.
-          if [ "$(du -sk "$target_dir" | cut -f1)" -gt 31457280 ]; then
-            rm -rf "$target_dir"
-            mkdir -p "$target_dir"
-          fi
-          echo "CARGO_TARGET_DIR=$target_dir" >> "$GITHUB_ENV"
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        if: runner.environment == 'github-hosted'
-        with:
-          cache-bin: false
-          cache-on-failure: true
-
-      # The Makefile caps local builds at 4 jobs; CI uses every core.
-      - name: Use all CPU cores
-        run: echo "CARGO_BUILD_JOBS=$(getconf _NPROCESSORS_ONLN)" >> "$GITHUB_ENV"
 
       - name: Format check
         run: make format-rust-check
@@ -208,18 +199,66 @@ jobs:
 
       # Runs on macOS so the macOS-gated code paths are tested too.
       - name: Test
-        run: make test-rust
+        run: |
+          # Read authored YAML examples from the same pin without running
+          # any external build scripts on the persistent macOS runner.
+          docs="$(mktemp -d)"
+          trap 'rm -rf "$docs"' EXIT
+          bash tools/checkout-docs.sh "$docs/site"
+          OORE_DOCS_CONTENT="$docs/site/content/docs" make test-rust
 
   installer:
-    name: Installer
+    name: Installer (Linux)
     needs: changes
-    if: needs.changes.result == 'success' && needs.changes.outputs.rust == 'true'
-    # The self-hosted Macs run real Oore services, which the bootstrap guard
-    # rightly refuses to install over, so this needs a clean GitHub-hosted Mac.
-    runs-on: macos-latest
+    if: needs.changes.result == 'success' && needs.changes.outputs.installer == 'true'
+    # Linux installer smoke checks install, update, uninstall and the cli-only
+    # guard with no launchd services on the host, so self-hosted oore-linux
+    # runs it without waiting in the GitHub-hosted macos-latest queue.
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-latest' || vars.RUNNER_LINUX || 'oore-linux' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+
+      - name: Install, update and uninstall through the bootstrap scripts
+        run: make smoke-install
+
+  installer_macos:
+    name: Installer (macOS)
+    needs: changes
+    if: needs.changes.result == 'success' && (needs.changes.outputs.installer_macos == 'true' || (github.event_name == 'push' && needs.changes.outputs.installer == 'true'))
+    # Our Macs run real Oore services, which the bootstrap guard rightly refuses
+    # to install over, so there the check runs in a throwaway VM.
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'macos-latest' || vars.RUNNER_MACOS || 'oore-mac' }}
+    timeout-minutes: 30
+    env:
+      OORE_CI_TART_ROOT: /Volumes/Vault/CI/tart
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+
+      - name: Install, update and uninstall through the bootstrap scripts
+        run: |
+          if [[ '${{ runner.environment }}' == self-hosted ]]; then
+            bash tools/install-smoke-vm.sh
+          else
+            make smoke-install
+          fi
+
+  linux_cli:
+    name: Linux CLI toolchain
+    needs: changes
+    if: needs.changes.result == 'success' && needs.changes.outputs.linux_cli == 'true'
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-latest' || vars.RUNNER_LINUX || 'oore-linux' }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Read pinned Rust toolchain
         id: rust-toolchain
@@ -228,14 +267,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: ${{ steps.rust-toolchain.outputs.channel }}
+          targets: x86_64-unknown-linux-musl, aarch64-unknown-linux-musl
 
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          cache-bin: false
-          cache-on-failure: true
-
-      - name: Install, update and uninstall through the bootstrap scripts
-        run: make smoke-install
+      - name: Link both Linux targets with the release's tools
+        run: bash tools/check-linux-cli-link.sh
 
   tooling:
     name: Scripts and workflows
@@ -250,17 +285,9 @@ jobs:
       SHELLCHECK_SHA256: 8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      # Self-hosted runners keep Bun's install cache on disk, so skip the
-      # upload to the Actions cache.
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
-          bun-version: 1.4.4
-          no-cache: ${{ runner.environment == 'self-hosted' }}
-
-      - name: Install dependencies
-        run: bun install --frozen-lockfile
+          persist-credentials: false
+      - uses: ./.github/actions/setup-js
 
       - name: Install actionlint and ShellCheck
         run: |
@@ -281,10 +308,26 @@ jobs:
       - name: Lint workflows and shell scripts, run tool tests
         run: make validate-ci
 
+  website:
+    needs: changes
+    if: needs.changes.outputs.website == 'true'
+    uses: ./.github/workflows/website.yml
+    with:
+      revision: ${{ github.sha }}
+      preview: true
+      rehearse: true
+
+  extracted_web:
+    needs: changes
+    if: needs.changes.outputs.frontend == 'true'
+    uses: ./.github/workflows/web.yml
+    with:
+      revision: ${{ github.sha }}
+
   required:
     name: Required validation
     if: ${{ always() && !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
-    needs: [changes, frontend, docs, rust, installer, tooling]
+    needs: [changes, frontend, docs, rust, installer, installer_macos, linux_cli, tooling, website, extracted_web]
     runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-latest' || vars.RUNNER_LINUX || 'oore-linux' }}
     timeout-minutes: 5
     env:
@@ -293,13 +336,15 @@ jobs:
       DOCS_RESULT: ${{ needs.docs.result }}
       RUST_RESULT: ${{ needs.rust.result }}
       INSTALLER_RESULT: ${{ needs.installer.result }}
+      INSTALLER_MACOS_RESULT: ${{ needs.installer_macos.result }}
+      EXTRACTED_WEB_RESULT: ${{ needs.extracted_web.result }}
+      WEBSITE_RESULT: ${{ needs.website.result }}
       TOOLING_RESULT: ${{ needs.tooling.result }}
+      LINUX_CLI_RESULT: ${{ needs.linux_cli.result }}
     steps:
       - name: Evaluate path-aware validation
         run: |
           test "$CHANGES_RESULT" = success
-          case "$FRONTEND_RESULT" in success|skipped) ;; *) exit 1 ;; esac
-          case "$DOCS_RESULT" in success|skipped) ;; *) exit 1 ;; esac
-          case "$RUST_RESULT" in success|skipped) ;; *) exit 1 ;; esac
-          case "$INSTALLER_RESULT" in success|skipped) ;; *) exit 1 ;; esac
-          case "$TOOLING_RESULT" in success|skipped) ;; *) exit 1 ;; esac
+          for result in "$FRONTEND_RESULT" "$DOCS_RESULT" "$RUST_RESULT" "$INSTALLER_RESULT" "$INSTALLER_MACOS_RESULT" "$TOOLING_RESULT" "$LINUX_CLI_RESULT" "$WEBSITE_RESULT" "$EXTRACTED_WEB_RESULT"; do
+            case "$result" in success|skipped) ;; *) exit 1 ;; esac
+          done

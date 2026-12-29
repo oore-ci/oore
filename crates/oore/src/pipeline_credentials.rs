@@ -1,5 +1,5 @@
 //! The credentials a `.oore.yaml` file names. `oore pipeline plan` prints
-//! them per workflow, and `oore pipeline validate --project` checks them, and
+//! them per workflow, and `oore pipeline validate --app` checks them, and
 //! every `${{ secrets.NAME }}` reference, against the project's signing
 //! library and secrets.
 //!
@@ -11,9 +11,9 @@
 use std::collections::BTreeSet;
 
 use oore_contract::{
-    BuildPlatform, IosExportMethod, ListSecretsResponse, ListSigningIdentitiesResponse,
-    PipelineDetailResponse, PipelinePlan, PlanRequest, RepositoryConfig, SigningIdentity,
-    SigningIdentityKind, parse_secret_references,
+    BuildPlatform, IosExportMethod, ListProjectEnvironmentsResponse, ListSecretsResponse,
+    ListSigningIdentitiesResponse, PipelineDetailResponse, PipelinePlan, PlanRequest, ReleaseStore,
+    RepositoryConfig, SigningIdentity, SigningIdentityKind, parse_secret_references,
 };
 
 use crate::build_commands::{Api, ApiConnectionArgs};
@@ -169,15 +169,23 @@ pub(crate) fn render_credentials(config: &RepositoryConfig, plan: &PipelinePlan)
                 secret.name, secret.field
             ),
             None => format!(
-                "google play: the service account secret in the pipeline's Google Play settings ({} sets no service_account)",
+                "google play: the service account of the app's Google Play connection ({} sets no service_account)",
                 play.source
             ),
         });
     }
     if plan.publish.needs_app_store_export() {
         stores.push(
-            "app store connect: the API key in the pipeline's iOS signing settings".to_string(),
+            "app store connect: the API key of the app's App Store Connect connection".to_string(),
         );
+    }
+    for environment in &plan.publish.environments {
+        stores.push(format!(
+            "{} environment: {} ({}), with its store, track and rollout policy",
+            oore_contract::pipeline_config::platform_key(&environment.spec.platform),
+            environment.spec.environment,
+            environment.source
+        ));
     }
     if !stores.is_empty() {
         out.push_str("  store credentials:\n");
@@ -197,6 +205,9 @@ pub(crate) struct ProjectCredentials {
     pub secrets: BTreeSet<String>,
     pub pipeline_listed: bool,
     pub instance_listed: bool,
+    /// The app's environments by key and store, when the session may list
+    /// them.
+    pub environments: Option<Vec<(String, ReleaseStore)>>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -205,6 +216,7 @@ pub(crate) struct CheckOutcome {
     pub notes: Vec<String>,
     pub identities_checked: usize,
     pub secrets_checked: usize,
+    pub environments_checked: usize,
 }
 
 fn kind_label(kind: SigningIdentityKind) -> &'static str {
@@ -241,7 +253,52 @@ pub(crate) fn check_credentials(
     let mut outcome = CheckOutcome::default();
     let mut identities = BTreeSet::new();
     let mut secrets = BTreeSet::new();
+    let mut environments = BTreeSet::new();
     for plan in plans {
+        // A key that fails the file's own checks is already reported.
+        for planned in plan
+            .publish
+            .environments
+            .iter()
+            .filter(|p| p.error.is_none())
+        {
+            let key = &planned.spec.environment;
+            environments.insert(key.clone());
+            let Some(listed) = &project.environments else {
+                push_once(
+                    &mut outcome.notes,
+                    format!(
+                        "{} names environment '{key}'; this session cannot list the project's environments, so it was not checked",
+                        planned.source
+                    ),
+                );
+                continue;
+            };
+            let expected = match planned.spec.platform {
+                BuildPlatform::Ios => ReleaseStore::AppStore,
+                _ => ReleaseStore::GooglePlay,
+            };
+            match listed.iter().find(|(listed_key, _)| listed_key == key) {
+                None => push_once(
+                    &mut outcome.errors,
+                    format!(
+                        "{} names environment '{key}', which project {project_id} does not have; add it as a track with `oore api create_project_environment`",
+                        planned.source
+                    ),
+                ),
+                Some((_, store)) if *store != expected => push_once(
+                    &mut outcome.errors,
+                    format!(
+                        "{} names environment '{key}', which releases to {}; {} uploads need an environment on {}",
+                        planned.source,
+                        store_label(*store),
+                        oore_contract::pipeline_config::platform_key(&planned.spec.platform),
+                        store_label(expected)
+                    ),
+                ),
+                Some(_) => {}
+            }
+        }
         for named in named_identities(config, plan) {
             identities.insert(named.name.clone());
             let expected = match named.platform {
@@ -256,7 +313,7 @@ pub(crate) fn check_credentials(
                 push_once(
                     &mut outcome.errors,
                     format!(
-                        "{} names signing identity '{}', which project {project_id} does not have; add it under Project settings > Signing",
+                        "{} names signing identity '{}', which project {project_id} does not have; add it under Signing files on the app's Settings tab",
                         named.field, named.name
                     ),
                 );
@@ -332,7 +389,15 @@ pub(crate) fn check_credentials(
     }
     outcome.identities_checked = identities.len();
     outcome.secrets_checked = secrets.len();
+    outcome.environments_checked = environments.len();
     outcome
+}
+
+fn store_label(store: ReleaseStore) -> &'static str {
+    match store {
+        ReleaseStore::AppStore => "the App Store",
+        _ => "Google Play",
+    }
 }
 
 /// Every workflow's plan, for every platform it builds.
@@ -427,25 +492,45 @@ async fn load_project_credentials(
             .extend(instance.secrets.into_iter().map(|secret| secret.name));
         credentials.instance_listed = true;
     }
+    let environments: Option<ListProjectEnvironmentsResponse> = api
+        .send_unless_forbidden(
+            api.client
+                .get(format!("{base}/v1/projects/{project_id}/environments")),
+            "environment listing",
+        )
+        .await?;
+    credentials.environments = environments.map(|listed| {
+        listed
+            .environments
+            .into_iter()
+            .map(|environment| (environment.key, environment.store))
+            .collect()
+    });
     Ok(credentials)
 }
 
-/// `oore pipeline validate --project`: check the file's names through the API.
+/// What a file that passed [`validate_against_project`] was checked for.
+pub(crate) struct ProjectCheck {
+    pub(crate) summary: String,
+    pub(crate) notes: Vec<String>,
+}
+
+/// `oore pipeline validate --app`: check the file's names through the API.
 pub(crate) async fn validate_against_project(
     path: &str,
     config: &RepositoryConfig,
-    project_id: &str,
-    pipeline_id: Option<&str>,
+    app: &str,
+    pipeline: Option<&str>,
     connection: &ApiConnectionArgs,
-) -> anyhow::Result<()> {
-    let project_id = project_id.trim();
-    let pipeline_id = pipeline_id.map(str::trim).filter(|id| !id.is_empty());
-    if project_id.is_empty() {
-        anyhow::bail!("--project must name a project id");
-    }
+) -> anyhow::Result<ProjectCheck> {
     let plans = plan_every_workflow(config)?;
     let api = Api::connect(connection)?;
-    let project = load_project_credentials(&api, project_id, pipeline_id).await?;
+    let project_id = &crate::ops::app_id(&api, app).await?;
+    let pipeline_id = match pipeline {
+        Some(pipeline) => Some(crate::ops::pipeline_id(&api, pipeline, Some(project_id)).await?),
+        None => None,
+    };
+    let project = load_project_credentials(&api, project_id, pipeline_id.as_deref()).await?;
     let outcome = check_credentials(config, &plans, &project, project_id);
     for note in &outcome.notes {
         eprintln!("note: {note}");
@@ -455,18 +540,20 @@ pub(crate) async fn validate_against_project(
     }
     if !outcome.errors.is_empty() {
         anyhow::bail!(
-            "{path} has {} against project {project_id}",
+            "{path} has {} against app {app}",
             match outcome.errors.len() {
                 1 => "1 credential error".to_string(),
                 count => format!("{count} credential errors"),
             }
         );
     }
-    println!(
-        "{path} is valid; checked {} against project {project_id}",
-        checked_summary(&outcome)
-    );
-    Ok(())
+    Ok(ProjectCheck {
+        summary: format!(
+            "{path} is valid; checked {} against app {app}",
+            checked_summary(&outcome)
+        ),
+        notes: outcome.notes,
+    })
 }
 
 fn checked_summary(outcome: &CheckOutcome) -> String {
@@ -474,15 +561,28 @@ fn checked_summary(outcome: &CheckOutcome) -> String {
         1 => format!("1 {one}"),
         _ => format!("{count} {many}"),
     };
-    format!(
-        "{} and {}",
+    let mut parts = vec![
         plural(
             outcome.identities_checked,
             "signing identity",
-            "signing identities"
+            "signing identities",
         ),
-        plural(outcome.secrets_checked, "secret", "secrets")
-    )
+        plural(outcome.secrets_checked, "secret", "secrets"),
+    ];
+    if outcome.environments_checked > 0 {
+        parts.push(plural(
+            outcome.environments_checked,
+            "environment",
+            "environments",
+        ));
+    }
+    match parts.as_slice() {
+        [first, second] => format!("{first} and {second}"),
+        _ => {
+            let last = parts.pop().unwrap_or_default();
+            format!("{}, and {last}", parts.join(", "))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -562,7 +662,7 @@ workflows:
              \x20 ios export: App Store, because the workflow uploads to App Store Connect; identity coin-store must hold App Store profiles\n\
              \x20 store credentials:\n\
              \x20   google play: service account secret PLAY_RELEASE (workflows.release.targets.android.publish.play.service_account)\n\
-             \x20   app store connect: the API key in the pipeline's iOS signing settings\n"
+             \x20   app store connect: the API key of the app's App Store Connect connection\n"
         );
         assert_eq!(
             render_credentials(&config, &plan(&config, "adhoc")),
@@ -590,7 +690,7 @@ workflows:
             "  signing:\n\
              \x20   android: the pipeline's Android signing settings\n\
              \x20 store credentials:\n\
-             \x20   google play: the service account secret in the pipeline's Google Play settings (targets.android.publish.play sets no service_account)\n"
+             \x20   google play: the service account of the app's Google Play connection (targets.android.publish.play sets no service_account)\n"
         );
     }
 
@@ -615,6 +715,7 @@ workflows:
             secrets: BTreeSet::from(["PLAY_RELEASE".to_string()]),
             pipeline_listed: false,
             instance_listed: true,
+            environments: None,
         };
         let outcome = check_credentials(&config, &plans, &project, "proj-1");
         assert_eq!(outcome.errors, Vec::<String>::new());
@@ -649,6 +750,7 @@ workflows:
             secrets: BTreeSet::new(),
             pipeline_listed: true,
             instance_listed: true,
+            environments: None,
         };
         let outcome = check_credentials(&config, &plans, &project, "proj-1");
         assert_eq!(
@@ -656,7 +758,7 @@ workflows:
             vec![
                 // Inherited by both workflows, reported once.
                 "signing.android names 'upload-key', which is an iOS distribution identity; android signing needs an Android keystore identity".to_string(),
-                "workflows.adhoc.signing.ios names signing identity 'coin-adhoc', which project proj-1 does not have; add it under Project settings > Signing".to_string(),
+                "workflows.adhoc.signing.ios names signing identity 'coin-adhoc', which project proj-1 does not have; add it under Signing files on the app's Settings tab".to_string(),
                 "workflow release uploads to App Store Connect, but workflows.release.signing.ios names 'coin-store', which holds ad hoc profiles; use an identity with App Store profiles".to_string(),
                 "workflows.release.targets.android.publish.play.service_account names secret 'PLAY_RELEASE', which is not a project, pipeline or instance secret".to_string(),
             ]
@@ -765,5 +867,56 @@ workflows:
         let plans = plan_every_workflow(&config).unwrap();
         let outcome = check_credentials(&config, &plans, &ProjectCredentials::default(), "p");
         assert_eq!(outcome, CheckOutcome::default());
+    }
+
+    #[test]
+    fn environment_keys_are_checked_against_the_project() {
+        let config = parse_repository_config(
+            "version: 2\ntargets:\n  android:\n    build: flutter build appbundle\n    publish: { environment: beta }\n  ios:\n    build: flutter build ipa\n    publish: { environment: beta }\n",
+        )
+        .unwrap();
+        let plans = plan_every_workflow(&config).unwrap();
+        let rendered = render_credentials(&config, &plans[0]);
+        assert!(
+            rendered.contains("android environment: beta (targets.android.publish.environment)"),
+            "{rendered}"
+        );
+
+        let project = ProjectCredentials {
+            environments: Some(vec![("beta".into(), ReleaseStore::GooglePlay)]),
+            ..ProjectCredentials::default()
+        };
+        let outcome = check_credentials(&config, &plans, &project, "proj-1");
+        assert_eq!(
+            outcome.errors,
+            vec![
+                "targets.ios.publish.environment names environment 'beta', which releases to Google Play; ios uploads need an environment on the App Store"
+                    .to_string()
+            ]
+        );
+        assert_eq!(
+            checked_summary(&outcome),
+            "0 signing identities, 0 secrets, and 1 environment"
+        );
+
+        let missing = check_credentials(
+            &config,
+            &plans,
+            &ProjectCredentials {
+                environments: Some(Vec::new()),
+                ..ProjectCredentials::default()
+            },
+            "proj-1",
+        );
+        assert!(
+            missing.errors[0]
+                .contains("names environment 'beta', which project proj-1 does not have"),
+            "{:?}",
+            missing.errors
+        );
+        // Without the listing, the key is a note.
+        let unlisted = check_credentials(&config, &plans, &ProjectCredentials::default(), "p");
+        assert!(unlisted.errors.is_empty());
+        assert_eq!(unlisted.notes.len(), 2, "{:?}", unlisted.notes);
     }
 }

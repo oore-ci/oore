@@ -6,91 +6,73 @@ use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::{ConnectInfo, Path as AxumPath, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::HeaderMap;
 use oore_contract::{
-    ApiError, BrowseLocalGitDirectoriesResponse, CreateLocalGitIntegrationRequest,
+    BrowseLocalGitDirectoriesResponse, CreateLocalGitIntegrationRequest,
     CreateLocalGitIntegrationResponse, Integration, IntegrationRepository,
     ListIntegrationsResponse, LocalGitDirectoryEntry, LocalGitPathSuggestion, OkResponse,
 };
 use serde::Deserialize;
 use sqlx::Row;
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 use uuid::Uuid;
 
 use super::{delete_integration_records, row_to_integration};
 use crate::AppState;
 use crate::extractors::AuthUser;
 use crate::rbac::check_permission;
-use crate::store::write_audit_log;
-use crate::util::{api_err, now_unix};
+use crate::util::{
+    ApiFailure, ApiResult, bad_request, conflict, forbidden, internal_err, log_internal_err,
+    map_store_error, not_found, now_unix,
+};
 
-type ApiResult<T> = Result<Json<T>, (StatusCode, Json<ApiError>)>;
 const MAX_BROWSE_DIRECTORY_ENTRIES: usize = 300;
 
-pub(crate) fn normalize_repo_path(
-    raw: &str,
-    field: &str,
-) -> Result<PathBuf, (StatusCode, Json<ApiError>)> {
+pub(crate) fn normalize_repo_path(raw: &str, field: &str) -> Result<PathBuf, ApiFailure> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err(api_err(
-            StatusCode::BAD_REQUEST,
-            "invalid_input",
-            format!("{field} is required"),
-        ));
+        return Err(bad_request("invalid_input", format!("{field} is required")));
     }
 
     let candidate = PathBuf::from(trimmed);
     if !candidate.is_absolute() {
-        return Err(api_err(
-            StatusCode::BAD_REQUEST,
+        return Err(bad_request(
             "invalid_input",
             format!("{field} must be an absolute path"),
         ));
     }
 
     std::fs::canonicalize(&candidate).map_err(|_| {
-        api_err(
-            StatusCode::BAD_REQUEST,
+        bad_request(
             "invalid_input",
             format!("{field} does not exist or is not accessible"),
         )
     })
 }
 
-pub(crate) fn assert_git_repo(
-    path: &std::path::Path,
-    field: &str,
-) -> Result<(), (StatusCode, Json<ApiError>)> {
+pub(crate) fn assert_git_repo(path: &std::path::Path, field: &str) -> Result<(), ApiFailure> {
     let path_str = path.to_string_lossy().into_owned();
 
-    let inside = Command::new("git")
+    // Prints one line per question, and either answer is a repository.
+    let output = Command::new("git")
         .args([
             "-C",
             path_str.as_str(),
             "rev-parse",
             "--is-inside-work-tree",
+            "--is-bare-repository",
         ])
         .output();
-    if let Ok(output) = inside
+    if let Ok(output) = output
         && output.status.success()
-        && String::from_utf8_lossy(&output.stdout).trim() == "true"
+        && String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .any(|line| line == "true")
     {
         return Ok(());
     }
 
-    let bare = Command::new("git")
-        .args(["-C", path_str.as_str(), "rev-parse", "--is-bare-repository"])
-        .output();
-    if let Ok(output) = bare
-        && output.status.success()
-        && String::from_utf8_lossy(&output.stdout).trim() == "true"
-    {
-        return Ok(());
-    }
-
-    Err(api_err(
-        StatusCode::BAD_REQUEST,
+    Err(bad_request(
         "invalid_repository",
         format!("{field} is not a valid git repository"),
     ))
@@ -111,7 +93,7 @@ pub(crate) fn resolve_default_branch(path: &std::path::Path) -> Option<String> {
 pub(crate) async fn resolve_branch_commit(
     repo_path: &str,
     branch: &str,
-) -> Result<String, (StatusCode, Json<ApiError>)> {
+) -> Result<super::BranchHead, ApiFailure> {
     let repo_path = repo_path.to_string();
     let branch = branch.to_string();
     tokio::task::spawn_blocking(move || {
@@ -119,54 +101,52 @@ pub(crate) async fn resolve_branch_commit(
             .args([
                 "-C",
                 repo_path.as_str(),
-                "rev-parse",
-                "--verify",
+                "log",
+                "-1",
+                "--format=%H%x1f%s",
                 &format!("refs/heads/{branch}^{{commit}}"),
+                "--",
             ])
             .output()
-            .map_err(|e| {
-                error!(error = %e, "failed to resolve local git branch");
-                api_err(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "git_error",
-                    "Failed to inspect the local repository",
-                )
-            })?;
+            .map_err(log_internal_err(
+                "git_error",
+                "Failed to inspect the local repository",
+            ))?;
         if !output.status.success() {
-            return Err(api_err(
-                StatusCode::BAD_REQUEST,
+            return Err(bad_request(
                 "invalid_ref",
                 format!("Branch '{branch}' was not found in the linked repository"),
             ));
         }
-        String::from_utf8(output.stdout)
-            .ok()
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| {
-                api_err(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "git_error",
-                    "Git returned an invalid commit identifier",
-                )
-            })
+        parse_branch_head(&String::from_utf8_lossy(&output.stdout))
+            .ok_or_else(|| internal_err("git_error", "Git returned an invalid commit identifier"))
     })
     .await
-    .map_err(|e| {
-        error!(error = %e, "local git branch resolution task failed");
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "git_error",
-            "Failed to inspect the local repository",
-        )
-    })?
+    .map_err(log_internal_err(
+        "git_error",
+        "Failed to inspect the local repository",
+    ))?
+}
+
+/// `git log --format=%H%x1f%s` output as a branch head.
+fn parse_branch_head(output: &str) -> Option<super::BranchHead> {
+    let (sha, title) = output.trim_end_matches('\n').split_once('\x1f')?;
+    let sha = sha.trim();
+    if sha.is_empty() {
+        return None;
+    }
+    let title = title.trim();
+    Some(super::BranchHead {
+        sha: sha.to_string(),
+        title: (!title.is_empty()).then(|| title.to_string()),
+    })
 }
 
 pub(crate) async fn compare_commits(
     repo_path: &str,
     base: &str,
     head: &str,
-) -> Result<Vec<super::CommitSummary>, (StatusCode, Json<ApiError>)> {
+) -> Result<Vec<super::CommitSummary>, ApiFailure> {
     let repo_path = repo_path.to_string();
     let range = format!("{base}..{head}");
     tokio::task::spawn_blocking(move || {
@@ -180,17 +160,12 @@ pub(crate) async fn compare_commits(
                 &range,
             ])
             .output()
-            .map_err(|e| {
-                error!(error = %e, "failed to compare local git commits");
-                api_err(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "git_error",
-                    "Failed to compare repository revisions",
-                )
-            })?;
+            .map_err(log_internal_err(
+                "git_error",
+                "Failed to compare repository revisions",
+            ))?;
         if !output.status.success() {
-            return Err(api_err(
-                StatusCode::BAD_REQUEST,
+            return Err(bad_request(
                 "invalid_ref",
                 "The previous or target commit is unavailable",
             ));
@@ -207,29 +182,27 @@ pub(crate) async fn compare_commits(
             .collect())
     })
     .await
-    .map_err(|e| {
-        error!(error = %e, "local git comparison task failed");
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "git_error",
-            "Failed to compare repository revisions",
-        )
-    })?
+    .map_err(log_internal_err(
+        "git_error",
+        "Failed to compare repository revisions",
+    ))?
 }
 
-struct LocalGitRepoInspection {
-    canonical_str: String,
-    default_branch: Option<String>,
-    repo_name: String,
+pub(crate) struct LocalGitRepoInspection {
+    pub canonical_str: String,
+    pub default_branch: Option<String>,
+    pub repo_name: String,
 }
 
-async fn inspect_local_git_repo(
+/// `field` is the request field that errors name.
+pub(crate) async fn inspect_local_git_repo(
     raw_path: &str,
-) -> Result<LocalGitRepoInspection, (StatusCode, Json<ApiError>)> {
+    field: &'static str,
+) -> Result<LocalGitRepoInspection, ApiFailure> {
     let raw_path = raw_path.to_string();
     tokio::task::spawn_blocking(move || {
-        let canonical_path = normalize_repo_path(&raw_path, "repository_path")?;
-        assert_git_repo(&canonical_path, "repository_path")?;
+        let canonical_path = normalize_repo_path(&raw_path, field)?;
+        assert_git_repo(&canonical_path, field)?;
 
         let default_branch = resolve_default_branch(&canonical_path);
         let canonical_str = canonical_path.to_string_lossy().into_owned();
@@ -246,14 +219,71 @@ async fn inspect_local_git_repo(
         })
     })
     .await
-    .map_err(|e| {
-        error!(error = %e, "local git repository inspection task panicked or was cancelled");
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store_error",
-            "Failed to inspect repository_path",
-        )
-    })?
+    .map_err(map_store_error("Failed to inspect the repository"))?
+}
+
+pub(crate) struct LocalGitRegistration {
+    pub integration_id: String,
+    pub installation_id: String,
+    pub repository_id: String,
+    pub created_at: i64,
+}
+
+/// Stores a local repository with an integration and installation of its own.
+pub(crate) async fn register_local_git_repo(
+    pool: &sqlx::SqlitePool,
+    actor_user_id: &str,
+    display_name: &str,
+    inspection: &LocalGitRepoInspection,
+) -> sqlx::Result<LocalGitRegistration> {
+    let now = now_unix();
+    let integration_id = Uuid::new_v4().to_string();
+    let installation_id = Uuid::new_v4().to_string();
+    let repository_id = Uuid::new_v4().to_string();
+
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "INSERT INTO integrations (id, provider, host_url, auth_mode, status, display_name, created_by, created_at, updated_at) \
+         VALUES (?1, 'local_git', 'local://filesystem', 'local_path', 'active', ?2, ?3, ?4, ?4)",
+    )
+    .bind(&integration_id)
+    .bind(display_name)
+    .bind(actor_user_id)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query(
+        "INSERT INTO integration_installations (id, integration_id, external_id, account_name, account_type, permissions, created_at, updated_at) \
+         VALUES (?1, ?2, ?3, 'local', 'filesystem', '{}', ?4, ?4)",
+    )
+    .bind(&installation_id)
+    .bind(&integration_id)
+    .bind(&inspection.canonical_str)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query(
+        "INSERT INTO integration_repositories (id, installation_id, external_id, full_name, default_branch, is_private, html_url, created_at, updated_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, ?7)",
+    )
+    .bind(&repository_id)
+    .bind(&installation_id)
+    .bind(&inspection.canonical_str)
+    .bind(&inspection.repo_name)
+    .bind(&inspection.default_branch)
+    .bind(&inspection.canonical_str)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(LocalGitRegistration {
+        integration_id,
+        installation_id,
+        repository_id,
+        created_at: now,
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -261,35 +291,10 @@ pub struct BrowseLocalGitDirectoriesQuery {
     pub path: Option<String>,
 }
 
-fn canonicalize_directory(raw: &str) -> Result<PathBuf, (StatusCode, Json<ApiError>)> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(api_err(
-            StatusCode::BAD_REQUEST,
-            "invalid_input",
-            "path must not be empty",
-        ));
-    }
-
-    let candidate = PathBuf::from(trimmed);
-    if !candidate.is_absolute() {
-        return Err(api_err(
-            StatusCode::BAD_REQUEST,
-            "invalid_input",
-            "path must be an absolute path",
-        ));
-    }
-
-    let canonical = std::fs::canonicalize(&candidate).map_err(|_| {
-        api_err(
-            StatusCode::BAD_REQUEST,
-            "invalid_input",
-            "path does not exist or is not accessible",
-        )
-    })?;
+fn canonicalize_directory(raw: &str) -> Result<PathBuf, ApiFailure> {
+    let canonical = normalize_repo_path(raw, "path")?;
     if !canonical.is_dir() {
-        return Err(api_err(
-            StatusCode::BAD_REQUEST,
+        return Err(bad_request(
             "invalid_input",
             "path must point to a directory",
         ));
@@ -360,8 +365,7 @@ pub async fn browse_local_git_directories(
             source_ip = %effective_ip,
             "blocked local git directory browsing from non-loopback client"
         );
-        return Err(api_err(
-            StatusCode::FORBIDDEN,
+        return Err(forbidden(
             "loopback_required",
             "Local filesystem browsing is only available from loopback clients",
         ));
@@ -377,11 +381,7 @@ pub async fn browse_local_git_directories(
         };
 
         let read_dir = std::fs::read_dir(&current_path).map_err(|_| {
-            api_err(
-                StatusCode::BAD_REQUEST,
-                "invalid_input",
-                "path does not exist or is not accessible",
-            )
+            bad_request("invalid_input", "path does not exist or is not accessible")
         })?;
 
         let mut directories = Vec::new();
@@ -410,10 +410,6 @@ pub async fn browse_local_git_directories(
                 path: canonical.to_string_lossy().into_owned(),
                 is_git_repository: looks_like_git_repository(&canonical),
             });
-
-            if directories.len() >= MAX_BROWSE_DIRECTORY_ENTRIES {
-                break;
-            }
         }
 
         directories.sort_by(|a, b| {
@@ -421,6 +417,7 @@ pub async fn browse_local_git_directories(
                 .cmp(&a.is_git_repository)
                 .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
         });
+        directories.truncate(MAX_BROWSE_DIRECTORY_ENTRIES);
 
         let current_path_str = current_path.to_string_lossy().into_owned();
         let parent_path = current_path
@@ -437,14 +434,7 @@ pub async fn browse_local_git_directories(
         })
     })
     .await
-    .map_err(|e| {
-        error!(error = %e, "local git directory browsing task panicked or was cancelled");
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store_error",
-            "Failed to browse local filesystem",
-        )
-    })??;
+    .map_err(map_store_error("Failed to browse local filesystem"))??;
 
     Ok(Json(response))
 }
@@ -461,17 +451,14 @@ pub async fn create_local_git_integration(
 
     let pool = state.db.clone();
 
-    let inspection = inspect_local_git_repo(&req.repository_path).await?;
-    let canonical_str = inspection.canonical_str.clone();
-    let default_branch = inspection.default_branch;
-    let repo_name = inspection.repo_name;
+    let inspection = inspect_local_git_repo(&req.repository_path, "repository_path").await?;
     let display_name = req
         .display_name
         .as_ref()
         .map(|value| value.trim())
         .filter(|value| !value.is_empty())
         .map(ToString::to_string)
-        .unwrap_or_else(|| repo_name.clone());
+        .unwrap_or_else(|| inspection.repo_name.clone());
 
     let existing_id: Option<String> = sqlx::query_scalar(
         "SELECT i.id FROM integrations i \
@@ -480,114 +467,44 @@ pub async fn create_local_git_integration(
          WHERE i.provider = 'local_git' AND r.external_id = ?1 \
          LIMIT 1",
     )
-    .bind(&canonical_str)
+    .bind(&inspection.canonical_str)
     .fetch_optional(&pool)
     .await
-    .map_err(|e| {
-        error!(error = %e, "failed to query existing local git integration");
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store_error",
-            "Failed to check existing integrations",
-        )
-    })?;
+    .map_err(map_store_error("Failed to check existing integrations"))?;
     if let Some(integration_id) = existing_id {
-        return Err(api_err(
-            StatusCode::CONFLICT,
+        return Err(conflict(
             "already_exists",
             format!("Repository already connected via integration {integration_id}"),
         ));
     }
 
-    let now = now_unix();
-    let integration_id = Uuid::new_v4().to_string();
-    let installation_id = Uuid::new_v4().to_string();
-    let repository_id = Uuid::new_v4().to_string();
-
-    sqlx::query(
-        "INSERT INTO integrations (id, provider, host_url, auth_mode, status, display_name, created_by, created_at, updated_at) \
-         VALUES (?1, 'local_git', 'local://filesystem', 'local_path', 'active', ?2, ?3, ?4, ?4)",
-    )
-    .bind(&integration_id)
-    .bind(&display_name)
-    .bind(&auth.0.user_id)
-    .bind(now)
-    .execute(&pool)
-    .await
-    .map_err(|e| {
-        error!(error = %e, "failed to create local git integration");
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store_error",
-            "Failed to create integration",
-        )
-    })?;
-
-    sqlx::query(
-        "INSERT INTO integration_installations (id, integration_id, external_id, account_name, account_type, permissions, created_at, updated_at) \
-         VALUES (?1, ?2, ?3, 'local', 'filesystem', '{}', ?4, ?4)",
-    )
-    .bind(&installation_id)
-    .bind(&integration_id)
-    .bind(&canonical_str)
-    .bind(now)
-    .execute(&pool)
-    .await
-    .map_err(|e| {
-        error!(error = %e, "failed to create local git installation");
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store_error",
-            "Failed to create integration installation",
-        )
-    })?;
-
-    sqlx::query(
-        "INSERT INTO integration_repositories (id, installation_id, external_id, full_name, default_branch, is_private, html_url, created_at, updated_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, ?7)",
-    )
-    .bind(&repository_id)
-    .bind(&installation_id)
-    .bind(&canonical_str)
-    .bind(&repo_name)
-    .bind(&default_branch)
-    .bind(&canonical_str)
-    .bind(now)
-    .execute(&pool)
-    .await
-    .map_err(|e| {
-        error!(error = %e, "failed to create local git repository entry");
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store_error",
-            "Failed to register repository",
-        )
-    })?;
-
+    let ids = register_local_git_repo(&pool, &auth.0.user_id, &display_name, &inspection)
+        .await
+        .map_err(map_store_error("Failed to create integration"))?;
     let details = serde_json::json!({
         "provider": "local_git",
-        "repository_path": canonical_str,
+        "repository_path": inspection.canonical_str,
         "created_by": auth.0.email,
     })
     .to_string();
-    let _ = write_audit_log(
+    crate::store::audit_event(
         &pool,
         Some(&auth.0.user_id),
         "integration_created",
         "integration",
-        Some(&integration_id),
+        Some(&ids.integration_id),
         Some(&details),
     )
     .await;
 
     info!(
-        integration_id = %integration_id,
-        repo_name = %repo_name,
+        integration_id = %ids.integration_id,
+        repo_name = %inspection.repo_name,
         "local git integration created"
     );
 
     let integration = Integration {
-        id: integration_id,
+        id: ids.integration_id,
         provider: "local_git".to_string(),
         host_url: "local://filesystem".to_string(),
         auth_mode: "local_path".to_string(),
@@ -598,19 +515,19 @@ pub async fn create_local_git_integration(
         app_id: None,
         app_slug: None,
         created_by: auth.0.user_id,
-        created_at: now,
-        updated_at: now,
+        created_at: ids.created_at,
+        updated_at: ids.created_at,
     };
     let repository = IntegrationRepository {
-        id: repository_id,
-        installation_id,
-        external_id: canonical_str.clone(),
-        full_name: repo_name,
-        default_branch,
+        id: ids.repository_id,
+        installation_id: ids.installation_id,
+        external_id: inspection.canonical_str,
+        full_name: inspection.repo_name,
+        default_branch: inspection.default_branch,
         is_private: true,
         avatar_url: None,
-        created_at: now,
-        updated_at: now,
+        created_at: ids.created_at,
+        updated_at: ids.created_at,
     };
 
     Ok(Json(CreateLocalGitIntegrationResponse {
@@ -634,14 +551,7 @@ pub async fn list_local_git_integrations(
     )
     .fetch_all(&pool)
     .await
-    .map_err(|e| {
-        error!(error = %e, "failed to list local git integrations");
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store_error",
-            "Failed to list integrations",
-        )
-    })?;
+    .map_err(map_store_error("Failed to list integrations"))?;
     let total = i64::try_from(rows.len()).unwrap_or(0);
     let active_total = i64::try_from(
         rows.iter()
@@ -675,32 +585,15 @@ pub async fn delete_local_git_integration(
     .bind(&id)
     .fetch_optional(&pool)
     .await
-    .map_err(|e| {
-        error!(error = %e, "failed to query local git integration");
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store_error",
-            "Failed to query integration",
-        )
-    })?
-    .ok_or_else(|| {
-        api_err(
-            StatusCode::NOT_FOUND,
-            "not_found",
-            "Local git integration not found",
-        )
-    })?;
+    .map_err(map_store_error("Failed to query integration"))?
+    .ok_or_else(|| not_found("not_found", "Local git integration not found"))?;
 
     let display_name: Option<String> = row.get("display_name");
 
-    delete_integration_records(&pool, &id).await.map_err(|e| {
-        error!(error = %e, "failed to delete local git integration");
-        api_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store_error",
-            "Failed to delete integration",
-        )
-    })?;
+    super::refuse_with_active_builds(&pool, &id).await?;
+    delete_integration_records(&pool, &id)
+        .await
+        .map_err(map_store_error("Failed to delete integration"))?;
 
     let details = serde_json::json!({
         "provider": "local_git",
@@ -708,7 +601,7 @@ pub async fn delete_local_git_integration(
         "deleted_by": auth.0.email,
     })
     .to_string();
-    let _ = write_audit_log(
+    crate::store::audit_event(
         &pool,
         Some(&auth.0.user_id),
         "integration_deleted",
@@ -719,4 +612,23 @@ pub async fn delete_local_git_integration(
     .await;
 
     Ok(Json(OkResponse { ok: true }))
+}
+
+#[cfg(test)]
+mod branch_head_tests {
+    use super::parse_branch_head;
+
+    #[test]
+    fn reads_sha_and_subject() {
+        let head = parse_branch_head("abc123\x1ffix: show the head commit\n").unwrap();
+        assert_eq!(head.sha, "abc123");
+        assert_eq!(head.title.as_deref(), Some("fix: show the head commit"));
+    }
+
+    #[test]
+    fn empty_subject_is_none() {
+        let head = parse_branch_head("abc123\x1f\n").unwrap();
+        assert_eq!(head.title, None);
+        assert!(parse_branch_head("\n").is_none());
+    }
 }
