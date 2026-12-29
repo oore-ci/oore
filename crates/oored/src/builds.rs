@@ -1484,7 +1484,7 @@ pub async fn preview_build_changelog(
     )
     .await?;
 
-    let project = sqlx::query("SELECT repository_id, default_branch FROM projects WHERE id = ?1")
+    let project = sqlx::query("SELECT repository_id FROM projects WHERE id = ?1")
         .bind(&project_id)
         .fetch_optional(&pool)
         .await
@@ -1509,8 +1509,10 @@ pub async fn preview_build_changelog(
     }
 
     let commit_sha = crate::util::trim_opt(params.commit_sha);
-    let branch = crate::util::trim_opt(params.branch)
-        .or_else(|| crate::util::trim_opt(project.get::<Option<String>, _>("default_branch")));
+    let default_branch = crate::repository_config_files::default_branch(&pool, &project_id)
+        .await
+        .map_err(map_store_error("Failed to read the default branch"))?;
+    let branch = crate::util::trim_opt(params.branch).or(default_branch);
     // The dialog shows the head commit's subject next to its hash, so read
     // both from the source. Drafted notes list commits oldest first and skip
     // some, so their first line is not the head commit.
@@ -1704,13 +1706,12 @@ pub async fn create_build(
     }
 
     // Verify project exists and has source linkage.
-    let project_row =
-        sqlx::query("SELECT repository_id, default_branch FROM projects WHERE id = ?1")
-            .bind(&project_id)
-            .fetch_optional(&pool)
-            .await
-            .map_err(map_store_error("Failed to fetch project"))?
-            .ok_or_else(|| not_found("not_found", "Project not found"))?;
+    let project_row = sqlx::query("SELECT repository_id FROM projects WHERE id = ?1")
+        .bind(&project_id)
+        .fetch_optional(&pool)
+        .await
+        .map_err(map_store_error("Failed to fetch project"))?
+        .ok_or_else(|| not_found("not_found", "Project not found"))?;
 
     let repository_id: String = project_row
         .get::<Option<String>, _>("repository_id")
@@ -1721,7 +1722,9 @@ pub async fn create_build(
             )
         })?;
 
-    let default_branch = trim_opt(project_row.get::<Option<String>, _>("default_branch"));
+    let default_branch = crate::repository_config_files::default_branch(&pool, &project_id)
+        .await
+        .map_err(map_store_error("Failed to read the default branch"))?;
     let branch =
         requested_branch.or_else(|| commit_sha.is_none().then_some(default_branch).flatten());
     if commit_sha.is_none() && branch.is_none() {
@@ -3321,7 +3324,7 @@ pub async fn create_scheduled_build(
     let row = sqlx::query(
         "SELECT pl.project_id, pl.config_path, pl.execution_config, \
                 pl.concurrency, pl.timeout_minutes, pl.approval_policy, pl.workflow, \
-                p.repository_id, p.default_branch \
+                p.repository_id \
          FROM pipelines pl JOIN projects p ON p.id = pl.project_id \
          WHERE pl.id = ?1 AND pl.enabled = 1",
     )
@@ -3340,8 +3343,11 @@ pub async fn create_scheduled_build(
                 "Project is not linked to a source repository",
             )
         })?;
+    let default_branch = crate::repository_config_files::default_branch(pool, &project_id)
+        .await
+        .map_err(map_store_error("Failed to read the default branch"))?;
     let branch = trim_opt(schedule.branch.clone())
-        .or_else(|| trim_opt(row.get::<Option<String>, _>("default_branch")))
+        .or(default_branch)
         .ok_or_else(|| {
             conflict(
                 "invalid_input",
@@ -4833,5 +4839,23 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(built(&pool, &commit, Revision::tag("v3")).await, ["pl1"]);
+    }
+
+    #[tokio::test]
+    async fn an_app_without_a_branch_builds_the_branch_of_its_repository() {
+        let repo = tempfile::tempdir().unwrap();
+        commit_files(repo.path(), &[(".oore.yaml", Some(V2_FILE))]);
+        let pool = local_pool(repo.path(), false).await;
+        add_pipeline(&pool, "pl1", Some("release"), "{}").await;
+        let schedule = serde_json::from_str(r#"{"cron":"0 3 * * *"}"#).unwrap();
+        let build = create_scheduled_build(&pool, &[0; 32], "pl1", &schedule)
+            .await
+            .unwrap();
+        let branch: String = sqlx::query_scalar("SELECT branch FROM builds WHERE id = ?1")
+            .bind(build)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(branch, "main");
     }
 }

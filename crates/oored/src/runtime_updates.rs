@@ -170,6 +170,13 @@ fn write_json(path: &Path, json: &[u8]) -> anyhow::Result<()> {
 /// `managed_service` starts false; `get_status` fills it from the preflight.
 fn initial_status() -> RuntimeUpdateStatus {
     let managed_service = false;
+    if crate::util::in_container() {
+        return RuntimeUpdateStatus {
+            phase: RuntimeUpdatePhase::Idle,
+            error: None,
+            managed_service,
+        };
+    }
     match update_status_path().and_then(|path| read_persisted_status(&path)) {
         Ok(Some(status)) => RuntimeUpdateStatus {
             managed_service,

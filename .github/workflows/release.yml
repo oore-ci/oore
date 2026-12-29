@@ -1034,15 +1034,17 @@ jobs:
           case "$RELEASE_TAG" in
             *-alpha.*) channel=alpha ;;
             *-beta.*) channel=beta ;;
-            *) channel=latest ;;
+            *) channel=stable ;;
           esac
+          tag="${channel/stable/latest}"
           push() {
             local target="$1" name="ghcr.io/${GITHUB_REPOSITORY_OWNER}/$2" platforms="$3"
             docker buildx build dist/docker --file docker/Dockerfile \
               --target "$target" --platform "$platforms" --push \
+              --build-arg "RELEASE=${RELEASE_TAG#v}" --build-arg "CHANNEL=$channel" \
               --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
               --label "org.opencontainers.image.version=${RELEASE_TAG#v}" \
-              --tag "$name:${RELEASE_TAG#v}" --tag "$name:$channel"
+              --tag "$name:${RELEASE_TAG#v}" --tag "$name:$tag"
           }
           push server oore linux/amd64,linux/arm64
           # Google makes no Android build tools for Linux on Arm.
