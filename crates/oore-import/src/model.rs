@@ -78,6 +78,8 @@ pub struct Step {
     pub run: String,
     /// A `.json` or `.xml` test report the step writes.
     pub test_report: Option<String>,
+    /// The simulator or emulator it runs on, as the value of `device`.
+    pub device: Option<String>,
 }
 
 /// A place in a workflow's step list.
@@ -280,6 +282,36 @@ impl Notes {
             workflows: workflow.map(str::to_string).into_iter().collect(),
             text,
             command,
+        });
+    }
+
+    /// Takes over the notes of a workflow that made it into the file.
+    pub fn merge(&mut self, other: Notes) {
+        for note in other.list {
+            match note.workflows.as_slice() {
+                [] => self.push(note.kind, None, note.text, note.command),
+                names => {
+                    for name in names {
+                        self.push(
+                            note.kind,
+                            Some(name),
+                            note.text.clone(),
+                            note.command.clone(),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Forgets what was said about workflows that are not in the file.
+    pub fn drop_workflows(&mut self, names: &[String]) {
+        self.list.retain_mut(|note| {
+            if note.workflows.is_empty() {
+                return true;
+            }
+            note.workflows.retain(|name| !names.contains(name));
+            !note.workflows.is_empty()
         });
     }
 

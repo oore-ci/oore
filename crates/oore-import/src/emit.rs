@@ -220,6 +220,9 @@ fn steps(out: &mut String, indent: usize, items: &[Item]) {
             Item::Run(step) => {
                 out.push_str(&format!("{pad}  - name: {}\n", scalar(&step.name)));
                 command(out, indent + 4, "run", &step.run);
+                if let Some(device) = &step.device {
+                    out.push_str(&format!("{pad}    device: {device}\n"));
+                }
                 if let Some(report) = &step.test_report {
                     out.push_str(&format!(
                         "{pad}    reports: {{ tests: {} }}\n",

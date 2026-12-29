@@ -60,27 +60,7 @@ pub fn load(dir: &Path) -> anyhow::Result<Repo> {
     if !dir.is_dir() {
         bail!("{} is not a folder", dir.display());
     }
-    let mut repo = Repo::default();
-    for file in oore_import::FILES {
-        match fs::read_to_string(dir.join(file)) {
-            Ok(text) => repo.add(file, text),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            // A folder or a binary file under that name is not a setup.
-            Err(_) => {}
-        }
-    }
-    for folder in oore_import::FOLDERS {
-        let Ok(entries) = fs::read_dir(dir.join(folder)) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if let Ok(text) = fs::read_to_string(entry.path()) {
-                repo.add(format!("{folder}/{name}"), text);
-            }
-        }
-    }
-    Ok(repo)
+    Ok(oore_import::read_folder(dir))
 }
 
 fn publishes(flow: &Flow) -> Vec<String> {

@@ -5,27 +5,10 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use oore_import::{FILES, FOLDERS, Repo, import};
+use oore_import::{Repo, import};
 
 fn load(dir: &Path) -> Repo {
-    let mut repo = Repo::default();
-    for file in FILES {
-        if let Ok(text) = fs::read_to_string(dir.join(file)) {
-            repo.add(file, text);
-        }
-    }
-    for folder in FOLDERS {
-        let Ok(entries) = fs::read_dir(dir.join(folder)) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if let Ok(text) = fs::read_to_string(entry.path()) {
-                repo.add(format!("{folder}/{name}"), text);
-            }
-        }
-    }
-    repo
+    oore_import::read_folder(dir)
 }
 
 fn roots(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {

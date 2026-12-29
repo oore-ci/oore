@@ -240,7 +240,7 @@ impl Fastfile {
         let (read, set) = ruby::env_names(text);
         file.env = read
             .into_iter()
-            .filter(|name| !set.contains(name))
+            .filter(|name| !set.contains(name) && !ci_owned(name))
             .collect();
         for line in &root.lines {
             if let Some(platform) = symbol_after(line.trim(), "default_platform") {
@@ -732,6 +732,25 @@ impl Fastfile {
 }
 
 /// Every Fastfile of the repository.
+/// A variable the old CI set by itself. It is no secret of the app.
+fn ci_owned(name: &str) -> bool {
+    const PREFIXES: [&str; 9] = [
+        "BITRISE_",
+        "BITRISEIO_",
+        "CM_",
+        "FCI_",
+        "GITHUB_",
+        "RUNNER_",
+        "CIRCLE_",
+        "TRAVIS_",
+        "FASTLANE_",
+    ];
+    name == "CI"
+        || name == "HOME"
+        || name == "PWD"
+        || PREFIXES.iter().any(|prefix| name.starts_with(prefix))
+}
+
 pub fn load(repo: &Repo) -> Vec<Fastfile> {
     PLACES
         .iter()

@@ -19,6 +19,10 @@ pub struct RawStep {
     /// The platforms it builds, when the script does not show it: a lane
     /// of fastlane, a step of another CI.
     pub builds: Vec<Platform>,
+    /// The emulator or simulator it ran on, as the value of `device`.
+    pub device: Option<String>,
+    /// Why it cannot run on Oore. It is kept in the file as a comment.
+    pub left: Option<String>,
 }
 
 /// How one CI names things in its scripts.
@@ -59,7 +63,7 @@ fn first_line(script: &str) -> String {
     let line = script
         .lines()
         .map(str::trim)
-        .find(|line| !line.is_empty() && !line.starts_with('#'))
+        .find(|line| !line.is_empty() && !line.starts_with('#') && !line.starts_with("set -"))
         .unwrap_or("Step");
     let mut name: String = line.chars().take(60).collect();
     if name.len() < line.len() {
@@ -256,6 +260,18 @@ pub fn add_steps(flow: &mut Flow, raw: Vec<RawStep>, dialect: &Dialect, notes: &
         if only_comments(&script) {
             continue;
         }
+        if let Some(why) = step.left {
+            flow.items.push(Item::Left {
+                name: if step.name.trim().is_empty() {
+                    first_line(&script)
+                } else {
+                    step.name.trim().to_string()
+                },
+                run: script,
+                why,
+            });
+            continue;
+        }
         let name = if step.name.trim().is_empty() {
             first_line(&script)
         } else {
@@ -266,6 +282,7 @@ pub fn add_steps(flow: &mut Flow, raw: Vec<RawStep>, dialect: &Dialect, notes: &
             .filter(|var| {
                 (dialect.var)(var).is_none()
                     && (dialect.foreign)(var)
+                    && flow.env_value(var).is_none()
                     && dialect.env_file != Some(var.as_str())
             })
             .collect();
@@ -293,7 +310,12 @@ pub fn add_steps(flow: &mut Flow, raw: Vec<RawStep>, dialect: &Dialect, notes: &
                             .chars()
                             .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
                     {
-                        seen.passed.insert(name.to_string());
+                        // Every later step depends on the path, named or not.
+                        seen.passed.insert(if name == "PATH" {
+                            String::new()
+                        } else {
+                            name.to_string()
+                        });
                     }
                 }
             }
@@ -376,6 +398,7 @@ pub fn add_steps(flow: &mut Flow, raw: Vec<RawStep>, dialect: &Dialect, notes: &
                 name,
                 run: script,
                 test_report: step.test_report,
+                device: step.device,
             };
             if built {
                 after_build.push(step);

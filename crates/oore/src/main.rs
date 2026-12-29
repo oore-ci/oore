@@ -201,7 +201,7 @@ enum Commands {
     Doctor(DoctorArgs),
     /// Write a starter .oore.yaml for the Flutter app in a folder
     Init(WithJson<init_command::InitArgs>),
-    /// Write .oore.yaml from a Codemagic setup, and list what is left to do
+    /// Write .oore.yaml from a Codemagic, Bitrise, GitHub Actions or fastlane setup, and list what is left to do
     Import(import_command::ImportArgs),
     /// Validate repository pipeline files and list a pipeline's workflows
     Pipeline(PipelineArgs),

@@ -58,7 +58,7 @@ fn raw_steps(workflow: &Value) -> Vec<RawStep> {
             ignore_failure: bool_at(script, "ignore_failure").unwrap_or(false),
             test_report: report,
             dir: text_at(script, "working_directory").or_else(|| dir.clone()),
-            builds: Vec::new(),
+            ..RawStep::default()
         });
     }
     out
