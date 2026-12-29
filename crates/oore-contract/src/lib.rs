@@ -7015,6 +7015,9 @@ pub struct StoreVersionUse {
     pub days: Vec<String>,
     /// Newest version first.
     pub versions: Vec<VersionUse>,
+    /// How often the whole app crashed, and on what. Absent until it was read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crashes: Option<CrashlyticsCrashes>,
     /// When Crashlytics said this. Absent until it was first read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_at: Option<i64>,
@@ -7048,6 +7051,49 @@ pub struct VersionUse {
     /// up to 10. Absent for versions that are not among the 3 newest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub new_issues: Option<Vec<VersionIssue>>,
+}
+
+/// How often an app crashed on one store, as Crashlytics counts it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct CrashlyticsCrashes {
+    /// The part of its devices it never crashed on in the last 7 days, 0..1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crash_free_users: Option<f64>,
+    /// `crash_free_users` for each of the store's `days`.
+    pub crash_free_days: Vec<Option<f64>>,
+    /// Open crashes and ANRs of the last 7 days in every version, most
+    /// devices first, up to 25.
+    pub issues: Vec<CrashlyticsIssue>,
+}
+
+/// An open crash or ANR of an app, in whichever versions it happens.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct CrashlyticsIssue {
+    pub id: String,
+    /// `crash` or `anr`.
+    pub kind: String,
+    /// Usually the file or method it happened in.
+    pub title: String,
+    /// Usually the error.
+    pub subtitle: String,
+    /// Devices it happened on in the last 7 days.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub devices: Option<i64>,
+    /// Times it happened in the last 7 days.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub events: Option<i64>,
+    /// The oldest and the newest version it was seen in, by name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_at: Option<i64>,
+    /// The issue in the Firebase console.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
 }
 
 /// An older version over the same days, so both rates mean the same.

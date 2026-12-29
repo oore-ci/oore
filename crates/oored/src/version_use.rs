@@ -11,12 +11,13 @@ use axum::Json;
 use axum::extract::{Path, State};
 use chrono::{DateTime, Days, NaiveDate, NaiveTime, Utc};
 use oore_contract::{
-    ProjectVersionUseResponse, ReleaseStore, StoreProblem, StoreVersionUse, VersionComparison,
-    VersionIssue, VersionUse,
+    CrashlyticsCrashes, CrashlyticsIssue, ProjectVersionUseResponse, ReleaseStore, StoreProblem,
+    StoreVersionUse, VersionComparison, VersionIssue, VersionUse,
 };
 use oore_google_play::crashlytics::{
-    Crashlytics, CrashlyticsError, IssueReport, Span, VersionReport,
+    AppReport, Crashlytics, CrashlyticsError, IssueReport, Span, VersionDays, VersionReport,
 };
+use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, SqlitePool};
 use tokio::sync::Notify;
 use tracing::{error, warn};
@@ -41,6 +42,8 @@ const WEEK_DAYS: u64 = 7;
 /// The newest versions, whose crashes are looked into.
 const NEWEST: usize = 3;
 const MAX_ISSUES: usize = 10;
+/// The app's crashes that are kept.
+const TOP_ISSUES: usize = 25;
 
 static MONITOR_WAKE: Notify = Notify::const_new();
 
@@ -127,19 +130,36 @@ async fn claim_due(pool: &SqlitePool, now: i64) -> sqlx::Result<Option<DueApp>> 
     .await
 }
 
-/// The builds Oore released. Crashlytics leaves test builds out of its list
-/// of versions, and these are the ones worth asking for.
-async fn released(pool: &SqlitePool, app: &DueApp) -> sqlx::Result<HashSet<VersionKey>> {
+/// The builds on a store's tracks that Oore knows. Crashlytics leaves test
+/// builds out of its list of versions, and these are the ones worth asking for.
+struct Released {
+    store: ReleaseStore,
+    builds: HashSet<VersionKey>,
+}
+
+impl Released {
+    fn has(&self, (name, build): &VersionKey) -> bool {
+        match self.store {
+            // A code is one build, whatever Play Console calls the release.
+            ReleaseStore::GooglePlay => self.builds.iter().any(|(_, code)| code == build),
+            ReleaseStore::AppStore => self.builds.contains(&(name.clone(), build.clone())),
+        }
+    }
+}
+
+async fn released(pool: &SqlitePool, app: &DueApp) -> sqlx::Result<Released> {
     let rows: Vec<VersionKey> = sqlx::query_as(
-        "SELECT DISTINCT version_name, CAST(version_code AS TEXT) FROM releases \
-         WHERE project_id = ?1 AND store = ?2 \
-           AND version_name IS NOT NULL AND version_code IS NOT NULL",
+        "SELECT DISTINCT COALESCE(version_name, ''), CAST(version_code AS TEXT) FROM releases \
+         WHERE project_id = ?1 AND store = ?2 AND version_code IS NOT NULL",
     )
     .bind(&app.project_id)
     .bind(app.store().to_string())
     .fetch_all(pool)
     .await?;
-    Ok(rows.into_iter().collect())
+    Ok(Released {
+        store: app.store(),
+        builds: rows.into_iter().collect(),
+    })
 }
 
 async fn newest_day(pool: &SqlitePool, app: &DueApp) -> sqlx::Result<Option<NaiveDate>> {
@@ -216,12 +236,12 @@ async fn first_days(
 fn merge(
     in_use: Vec<VersionReport>,
     all: Vec<VersionReport>,
-    released: &HashSet<VersionKey>,
+    released: &Released,
 ) -> Vec<VersionReport> {
     let known: HashSet<VersionKey> = in_use.iter().map(key).collect();
     let tests = all
         .into_iter()
-        .filter(|version| released.contains(&key(version)) && !known.contains(&key(version)));
+        .filter(|version| released.has(&key(version)) && !known.contains(&key(version)));
     let mut versions: Vec<_> = in_use.into_iter().chain(tests).collect();
     versions.sort_by_cached_key(|version| Reverse(age_order(&version.name, &version.build)));
     versions
@@ -271,7 +291,7 @@ fn new_issues(
         .map(|issue| VersionIssue {
             regressed: back.contains(&issue.id),
             id: issue.id,
-            kind: if issue.is_anr { "anr" } else { "crash" }.to_string(),
+            kind: kind(issue.is_anr),
             title: issue.title,
             subtitle: issue.subtitle,
             devices: issue.users,
@@ -283,31 +303,124 @@ fn new_issues(
     new
 }
 
+/// The days of test builds, which are not among the versions people use. Nothing
+/// else needs them, so the read goes on without.
+async fn test_days(crashlytics: &Crashlytics<'_>, span: Span) -> Vec<VersionDays> {
+    crashlytics
+        .all_version_days(span)
+        .await
+        .unwrap_or_else(|error| {
+            warn!(%error, "the days of test builds could not be read");
+            Vec::new()
+        })
+}
+
+fn kept_issue(issue: IssueReport) -> CrashlyticsIssue {
+    CrashlyticsIssue {
+        id: issue.id,
+        kind: kind(issue.is_anr),
+        title: issue.title,
+        subtitle: issue.subtitle,
+        devices: issue.users,
+        events: issue.events,
+        first_version: issue.first_seen_version,
+        last_version: issue.last_seen_version,
+        last_seen_at: issue.last_seen_at.map(|at| at.timestamp()),
+        url: issue.url,
+    }
+}
+
+fn kind(is_anr: bool) -> String {
+    if is_anr { "anr" } else { "crash" }.to_string()
+}
+
+/// The crashes of an app as they are kept: by date, since what a page shows
+/// moves on with the day.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct KeptCrashes {
+    crash_free_users: Option<f64>,
+    days: BTreeMap<NaiveDate, f64>,
+    issues: Vec<CrashlyticsIssue>,
+}
+
+impl KeptCrashes {
+    fn new(
+        week: AppReport,
+        days: &BTreeMap<NaiveDate, AppReport>,
+        mut issues: Vec<IssueReport>,
+    ) -> Self {
+        issues.sort_by_key(|issue| Reverse((issue.users, issue.events)));
+        issues.truncate(TOP_ISSUES);
+        Self {
+            crash_free_users: week.crash_free_users,
+            days: days
+                .iter()
+                .filter_map(|(day, of)| Some((*day, of.crash_free_users?)))
+                .collect(),
+            issues: issues.into_iter().map(kept_issue).collect(),
+        }
+    }
+
+    fn shown(self, days: &[NaiveDate]) -> CrashlyticsCrashes {
+        CrashlyticsCrashes {
+            crash_free_users: self.crash_free_users,
+            crash_free_days: days.iter().map(|day| self.days.get(day).copied()).collect(),
+            issues: self.issues,
+        }
+    }
+}
+
+struct Found {
+    versions: Vec<VersionUse>,
+    crashes: KeptCrashes,
+}
+
 async fn read(
     state: &AppState,
     http: &reqwest::Client,
     app: &DueApp,
     token: &str,
-) -> anyhow::Result<Vec<VersionUse>> {
+) -> anyhow::Result<Found> {
     let crashlytics = Crashlytics::new(http, token, &app.app_id);
     let now = Utc::now();
     let week = last_week(now);
     let unread = unread_days(now, newest_day(&state.db, app).await?);
-    let (in_use, all, version_days, app_days) = tokio::try_join!(
+    let shown = last_days(now, SHOWN_DAYS);
+    let app_span = Span {
+        start: unread.start.min(shown.start),
+        ..unread
+    };
+    let (in_use, all, version_days, app_days, app_week, issues, test_days) = tokio::try_join!(
         crashlytics.versions(week),
         crashlytics.all_versions(week),
         crashlytics.version_days(unread),
-        crashlytics.app_days(unread),
+        crashlytics.app_days(app_span),
+        crashlytics.app(week),
+        crashlytics.top_issues(week),
+        async { Ok(test_days(&crashlytics, shown).await) },
     )?;
-    let mut days: Vec<_> = version_days
+    let released = released(&state.db, app).await?;
+    let versions = merge(in_use, all, &released);
+    let crashes = KeptCrashes::new(app_week, &app_days, issues);
+    // The versions in use come last: they are the ones to keep of the two.
+    let mut days: Vec<_> = test_days
         .into_iter()
         .map(|version| ((version.name, version.build), version.users))
+        .filter(|(key, _)| released.has(key))
+        .chain(
+            version_days
+                .into_iter()
+                .map(|version| ((version.name, version.build), version.users)),
+        )
         .collect();
-    days.push((whole_app(), app_days));
+    let everyone = app_days
+        .into_iter()
+        .filter_map(|(day, of)| Some((day, of.users?)))
+        .collect();
+    days.push((whole_app(), everyone));
     keep_days(&state.db, app, &days).await?;
     let first_days = first_days(&state.db, app).await?;
 
-    let versions = merge(in_use, all, &released(&state.db, app).await?);
     let mut uses = Vec::with_capacity(versions.len());
     for (at, version) in versions.iter().enumerate() {
         let mut of = VersionUse {
@@ -336,7 +449,10 @@ async fn read(
         }
         uses.push(of);
     }
-    Ok(uses)
+    Ok(Found {
+        versions: uses,
+        crashes,
+    })
 }
 
 /// Keep what a read found. A failed one leaves the last numbers and says why
@@ -345,19 +461,24 @@ async fn read(
 async fn record(
     pool: &SqlitePool,
     app: &DueApp,
-    read: Result<Vec<VersionUse>, StoreProblem>,
+    read: Result<Found, StoreProblem>,
     now: i64,
 ) -> sqlx::Result<()> {
-    let (versions, error, problem) = match read {
-        Ok(versions) => (serde_json::to_string(&versions).ok(), None, None),
+    let (versions, crashes, error, problem) = match read {
+        Ok(found) => (
+            serde_json::to_string(&found.versions).ok(),
+            serde_json::to_string(&found.crashes).ok(),
+            None,
+            None,
+        ),
         Err(problem) => {
             let raw = serde_json::to_string(&problem).ok();
-            (None, problem.detail.or(Some(problem.message)), raw)
+            (None, None, problem.detail.or(Some(problem.message)), raw)
         }
     };
     sqlx::query(
         "UPDATE firebase_apps SET versions_json = COALESCE(?1, versions_json), error = ?2, \
-           problem = ?6, reading_since = NULL, checked_at = ?3, \
+           problem = ?6, crashes_json = COALESCE(?7, crashes_json), reading_since = NULL, checked_at = ?3, \
            read_at = CASE WHEN ?2 IS NULL THEN ?3 ELSE read_at END \
          WHERE project_id = ?4 AND app_id = ?5",
     )
@@ -367,6 +488,7 @@ async fn record(
     .bind(&app.project_id)
     .bind(&app.app_id)
     .bind(problem)
+    .bind(crashes)
     .execute(pool)
     .await?;
     Ok(())
@@ -421,6 +543,7 @@ struct KeptApp {
     platform: String,
     app_id: String,
     versions_json: Option<String>,
+    crashes_json: Option<String>,
     error: Option<String>,
     read_at: Option<i64>,
 }
@@ -431,10 +554,17 @@ async fn load_store(
     app: KeptApp,
     today: NaiveDate,
 ) -> anyhow::Result<StoreVersionUse> {
-    let days: Vec<String> = (0..SHOWN_DAYS)
+    let dates: Vec<NaiveDate> = (0..SHOWN_DAYS)
         .rev()
-        .map(|ago| (today - Days::new(ago)).to_string())
+        .map(|ago| today - Days::new(ago))
         .collect();
+    let days: Vec<String> = dates.iter().map(NaiveDate::to_string).collect();
+    let crashes = app
+        .crashes_json
+        .as_deref()
+        .map(serde_json::from_str::<KeptCrashes>)
+        .transpose()?
+        .map(|kept| kept.shown(&dates));
     let rows: Vec<(String, String, String, i64)> = sqlx::query_as(
         "SELECT version_name, build, day, users FROM firebase_days \
          WHERE project_id = ?1 AND app_id = ?2 AND day >= ?3",
@@ -468,6 +598,7 @@ async fn load_store(
         store: store_of(&app.platform),
         days,
         versions,
+        crashes,
         read_at: app.read_at,
         error: app.error,
     })
@@ -479,7 +610,7 @@ async fn load(
     today: NaiveDate,
 ) -> anyhow::Result<ProjectVersionUseResponse> {
     let apps: Vec<KeptApp> = sqlx::query_as(
-        "SELECT platform, app_id, versions_json, error, read_at FROM firebase_apps \
+        "SELECT platform, app_id, versions_json, crashes_json, error, read_at FROM firebase_apps \
          WHERE project_id = ?1 ORDER BY platform",
     )
     .bind(project_id)
@@ -565,7 +696,11 @@ mod tests {
                 version("2.11.0", "145", 4, 1.0),
                 version("2.11.0", "146-debug", 1, 1.0),
             ],
-            &HashSet::from([named("2.11.0", "145"), named("2.10.0", "141")]),
+            &Released {
+                store: ReleaseStore::GooglePlay,
+                // Play Console names a release as it likes.
+                builds: HashSet::from([named("145 (2.11.0)", "145"), named("2.10.0", "141")]),
+            },
         );
         let builds: Vec<_> = found.iter().map(|each| each.build.as_str()).collect();
         assert_eq!(builds, ["145", "141", "140"]);
@@ -592,6 +727,9 @@ mod tests {
             subtitle: String::new(),
             is_anr: id == "anr",
             first_seen_version: Some(first.into()),
+            last_seen_version: None,
+            last_seen_at: None,
+            events: None,
             users: Some(users),
             url: None,
         };
@@ -682,7 +820,20 @@ mod tests {
             devices: Some(55),
             ..VersionUse::default()
         };
-        record(&pool, &app, Ok(vec![own]), 70).await.unwrap();
+        let measured = |crash_free: f64| AppReport {
+            crash_free_users: Some(crash_free),
+            ..AppReport::default()
+        };
+        let crashes = KeptCrashes::new(
+            measured(0.99),
+            &BTreeMap::from([(day("2026-12-23"), measured(0.98))]),
+            Vec::new(),
+        );
+        let found = Found {
+            versions: vec![own],
+            crashes,
+        };
+        record(&pool, &app, Ok(found), 70).await.unwrap();
         let refused = StoreProblem {
             code: oore_contract::StoreProblemCode::ApiOff,
             message: "Crashlytics is off".into(),
@@ -703,6 +854,9 @@ mod tests {
         assert_eq!(ios.days[13], TODAY);
         assert_eq!(ios.versions[0].devices, Some(55));
         assert_eq!(ios.versions[0].shares[11..], [None, Some(0.05), Some(0.1)]);
+        let crashes = ios.crashes.as_ref().unwrap();
+        assert_eq!(crashes.crash_free_users, Some(0.99));
+        assert_eq!(crashes.crash_free_days[11..], [None, Some(0.98), None]);
         assert_eq!(ios.read_at, Some(70));
         assert_eq!(ios.error.as_deref(), Some("The API is off"));
 
