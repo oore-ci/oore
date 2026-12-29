@@ -10,4 +10,4 @@ Connect Firebase, and each build shows its devices, its crash-free share and its
 
 Read the numbers: `[get_project_version_use]`. They never stop a rollout by themselves.
 
-Read the crashes: `[list_crashes]` for one version, `[get_crash]` for a crash with its stack trace, versions and devices. `[explain_crash]` has the AI in **Settings > AI and agents** say why it crashes and how to fix it, once the owner turned on **Explain crashes from Firebase** there. The AI gets the stack trace, counts, versions and devices, never user IDs, custom keys or logs.
+Read the crashes: `[list_crashes]` for one version (with `non_fatal` for the errors the app caught), `[get_crash]` for a crash with its stack trace, versions and devices. `[explain_crash]` has the AI in **Settings > AI and agents** say why it crashes and how to fix it, once the owner turned on **Explain crashes from Firebase** there. The AI gets the stack trace, counts, versions and devices, never user IDs, custom keys or logs.

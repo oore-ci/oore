@@ -7071,14 +7071,18 @@ pub struct CrashlyticsCrashes {
     /// Open crashes and ANRs of the last 7 days in every version, most
     /// devices first, up to 25.
     pub issues: Vec<CrashlyticsIssue>,
+    /// The same of errors the app caught and reported, after which it went
+    /// on. Absent until they were read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub non_fatals: Option<Vec<CrashlyticsIssue>>,
 }
 
-/// An open crash or ANR of an app, in whichever versions it happens.
+/// An open crash, ANR or caught error of an app, in whichever versions it happens.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct CrashlyticsIssue {
     pub id: String,
-    /// `crash` or `anr`.
+    /// `crash`, `anr`, or `non_fatal`: an error the app caught and reported.
     pub kind: String,
     /// Usually the file or method it happened in.
     pub title: String,
@@ -7103,14 +7107,14 @@ pub struct CrashlyticsIssue {
 }
 
 /// `GET /v1/projects/{project_id}/crashes`: the open crashes and ANRs of one
-/// version in the last 7 days, most devices first, up to 100.
+/// version, or its non-fatal errors, in the last 7 days, most devices first, up to 100.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ListCrashesResponse {
     pub crashes: Vec<CrashlyticsIssue>,
 }
 
-/// One crash or ANR of an app: what Crashlytics counts of it, over the last
+/// One crash, ANR or caught error of an app: what Crashlytics counts of it, over the last
 /// 7 days, and its newest reports.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]

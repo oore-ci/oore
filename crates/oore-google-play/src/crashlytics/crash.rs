@@ -1,4 +1,4 @@
-//! One crash or ANR: what Crashlytics says about it, where it happens, and
+//! One crash, ANR or caught error: what Crashlytics says about it, where it happens, and
 //! the reports phones sent, with their stack traces.
 
 use std::collections::BTreeMap;
@@ -7,7 +7,9 @@ use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Deserializer, de::DeserializeOwned};
 use serde_json::Value;
 
-use super::{BY_DAY, Crashlytics, CrashlyticsError, CrashlyticsResult, Span, groups, metrics};
+use super::{
+    BY_DAY, Crashlytics, CrashlyticsError, CrashlyticsResult, Kind, Span, groups, metrics,
+};
 use crate::int64;
 
 /// What a list of reports needs of each. A whole one has every thread.
@@ -139,6 +141,12 @@ answered! {
         /// `DEVELOPER`, `VENDOR`, `RUNTIME`, `PLATFORM` or `SYSTEM`.
         owner: String,
         blamed: bool,
+    }
+}
+
+impl Issue {
+    pub fn kind(&self) -> Kind {
+        Kind::of(&self.error_type)
     }
 }
 
