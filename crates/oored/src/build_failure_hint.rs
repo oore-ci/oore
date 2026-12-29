@@ -1,6 +1,6 @@
 //! The one log line that explains a failed build, with the likely cause in
 //! plain words, found by matching the failed step's log against the
-//! failures Flutter builds commonly hit.
+//! failures app builds commonly hit.
 
 use std::sync::Arc;
 
@@ -28,6 +28,20 @@ struct Pattern {
 }
 
 const PATTERNS: &[Pattern] = &[
+    Pattern {
+        needle: "gradlew: permission denied",
+        category: "gradle",
+        cause: "The repository keeps `gradlew` as a file that cannot run, as Git on Windows does.",
+        fix: Some("Run `git update-index --chmod=+x gradlew` in its folder, commit and push."),
+    },
+    Pattern {
+        needle: "invalid source release: 21",
+        category: "java",
+        cause: "The app needs Java 21, and the build ran with an older one.",
+        fix: Some(
+            "Set `JAVA_HOME` under `env` in `.oore.yaml` to a Java 21 on the runner. Oore's Docker image has one in /opt/java/21.",
+        ),
+    },
     Pattern {
         needle: "no space left on device",
         category: "disk",
@@ -93,6 +107,14 @@ const PATTERNS: &[Pattern] = &[
         ),
     },
     Pattern {
+        needle: "is lower than flutter's minimum supported version",
+        category: "flutter",
+        cause: "The runner's Flutter is newer than this app's Android project allows.",
+        fix: Some(
+            "Pin the Flutter version the app is built with: `flutter: <version>` under `app:` in the pipeline file, or a .fvmrc. Or upgrade the Android project as the line above says.",
+        ),
+    },
+    Pattern {
         needle: "the current dart sdk version is",
         category: "flutter",
         cause: "A package needs a newer Flutter than the runner has.",
@@ -102,7 +124,9 @@ const PATTERNS: &[Pattern] = &[
         needle: "unsupported class file major version",
         category: "gradle",
         cause: "Gradle and the runner's Java version do not fit together.",
-        fix: Some("Use Java 17 on the runner, or upgrade the Gradle wrapper."),
+        fix: Some(
+            "Upgrade the Gradle wrapper (8.5 or newer runs on Java 21), or point JAVA_HOME at an older Java such as 17 under `env:` in the pipeline file.",
+        ),
     },
     Pattern {
         needle: "java heap space",
@@ -364,6 +388,29 @@ mod tests {
         )
         .unwrap();
         assert_eq!((hint.category.as_str(), hint.sequence), ("disk", 3));
+    }
+
+    #[test]
+    fn an_app_older_than_the_runners_flutter_is_told_to_pin_its_version() {
+        // As flutter/samples fails on the newest Flutter.
+        let log = [
+            start("Build Android"),
+            "* What went wrong:".to_string(),
+            "An exception occurred applying plugin request [id: 'dev.flutter.flutter-gradle-plugin', version: '1.0.0']".to_string(),
+            "> Failed to apply plugin 'dev.flutter.flutter-gradle-plugin'.".to_string(),
+            "   > Error: Your project's Gradle version (8.12.0) is lower than Flutter's minimum supported version of 9.3.1. Please upgrade your Gradle version. ".to_string(),
+        ];
+        let hint = find_hint(
+            log.iter().enumerate().map(|(i, l)| (i as i64, l.as_str())),
+            Some("Build Android"),
+        )
+        .unwrap();
+        assert_eq!((hint.category.as_str(), hint.sequence), ("flutter", 4));
+        assert!(
+            hint.fix
+                .unwrap()
+                .contains("`flutter: <version>` under `app:`")
+        );
     }
 
     #[test]

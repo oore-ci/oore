@@ -10,7 +10,9 @@ const GROUPS: &[(&str, &[&str])] = &[
     ("Find your way", &["next", "find", "docs", "commands"]),
     (
         "Apps and pipelines",
-        &["app", "init", "pipeline", "secret", "signing", "store"],
+        &[
+            "app", "init", "import", "pipeline", "secret", "signing", "store",
+        ],
     ),
     ("Builds", &["build", "artifact", "tester"]),
     ("Releases", &["release", "promote", "notes"]),
@@ -53,6 +55,15 @@ const EXAMPLES: &[(&str, &[&str])] = &[
             "oore app add",
             "oore app add zerodha/kite --name Kite",
             "oore app add ~/projects/kite",
+        ],
+    ),
+    (
+        "import",
+        &[
+            "oore import",
+            "oore import --from bitrise --app Kite",
+            "oore import --print",
+            "oore import ~/projects/kite --json",
         ],
     ),
     (

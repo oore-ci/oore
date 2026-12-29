@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 #[cfg(feature = "openapi")]
 use utoipa::ToSchema;
 
+pub mod app_starter;
 #[cfg(feature = "storage")]
 pub mod crypto;
 pub mod data_paths;
@@ -4354,13 +4355,19 @@ pub struct ProjectAppDetection {
     pub reference: String,
     /// The repository has a `pubspec.yaml` that depends on Flutter.
     pub flutter: bool,
-    /// The `name` in `pubspec.yaml`.
+    /// The app's name in `pubspec.yaml`, `package.json` or `settings.gradle`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_name: Option<String>,
     /// Platform folders found, such as `android/` and `ios/`.
     pub platforms: Vec<BuildPlatform>,
     /// Valid Oore config files found, such as `.oore.yaml`.
     pub config_files: Vec<String>,
+    /// What the app is built with. Absent when Oore does not know it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub framework: Option<app_starter::AppFramework>,
+    /// First builds Oore proposes for an app that is not a Flutter one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub starters: Vec<app_starter::AppStarter>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

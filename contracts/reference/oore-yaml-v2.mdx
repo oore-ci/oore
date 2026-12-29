@@ -174,11 +174,12 @@ builds and cannot be reused. Steps before `build` run as pre-build steps and
 steps after it as post-build steps; Android signing and the iOS export
 settings apply only to the target builds.
 
-`reports.tests` names a workspace-relative `.json` (`dart test` or
-`flutter test --machine`) or `.xml` (JUnit) file the step writes. Oore reads it
-after the step, including when the step fails, and shows the results on the
-build's Tests tab. Plain `flutter test` and `dart test` commands are still
-detected without it.
+`reports.tests` names the results a step writes: a workspace-relative `.json`
+(`dart test`, `flutter test --machine`, or the JSON report of Jest or Vitest) or
+`.xml` (JUnit) file, or a pattern such as `modules/**/results/*.xml`. Oore reads
+it after the step, including when the step fails, and shows the results on the
+build's Tests tab. Plain `flutter test`, `dart test`, Jest and Vitest commands
+and Gradle tests [need no `reports`](/reference/config/oore-yaml#test-results).
 
 `device` runs the step on a clean iOS simulator or Android emulator that the
 runner creates before the step and deletes after. It takes `ios`, `android`,

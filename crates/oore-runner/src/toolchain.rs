@@ -212,8 +212,8 @@ async fn check_all() -> Vec<RunnerToolchainCheck> {
             &[],
             Warning,
             Some(os_pick(
-                "Not on the runner's PATH. Builds on this Mac need it; VM builds use the image's.",
-                "Not on the runner's PATH. Builds on this runner need it.",
+                "Not on the runner's PATH. Flutter builds on this Mac need it; VM builds use the image's.",
+                "Not on the runner's PATH. Flutter builds on this runner need it.",
             ).to_string()),
             Some(os_pick(
                 "Install Flutter (https://docs.flutter.dev/get-started/install/macos) and add it to the PATH of the account the runner runs as.",

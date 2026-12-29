@@ -7,6 +7,7 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use futures_util::{StreamExt, TryStreamExt, stream};
+use oore_contract::app_starter::{self, AppFiles, AppFramework, DetectedApp};
 use oore_contract::{
     BuildPlatform, DiscoverRepositoryWorkflowsResponse, PipelineExecutionConfig, PlanRequest,
     ProjectAppDetection, RepositoryConfig, RepositoryWorkflowExecutionPreview,
@@ -1478,6 +1479,50 @@ async fn detect_github_app(
     Ok(((pubspec?, platforms), workflows))
 }
 
+/// The app of a repository without a Flutter one, by the few files that tell.
+async fn find_other_app(
+    pool: &sqlx::SqlitePool,
+    key: &[u8],
+    source: &ProjectSource,
+    reference: &str,
+) -> Result<Option<DetectedApp>, ApiFailure> {
+    let read = async |names: Vec<String>, files: &mut AppFiles| {
+        let texts = futures_util::future::try_join_all(names.iter().map(async |name| {
+            read_repository_file(pool, key, source, name, reference)
+                .await
+                .or_else(unreadable_is_absent)
+        }))
+        .await?;
+        for (name, text) in names.into_iter().zip(texts) {
+            if let Some(text) = text {
+                files.insert(name, text);
+            }
+        }
+        Ok::<_, ApiFailure>(())
+    };
+    let mut files = AppFiles::new();
+    read(app_starter::READ_FILES.map(String::from).into(), &mut files).await?;
+    if files.contains_key("package.json") {
+        let found = futures_util::future::try_join_all(
+            app_starter::PRESENT_FILES
+                .map(|name| repository_file_exists(pool, key, source, name, reference)),
+        )
+        .await?;
+        for (name, _) in app_starter::PRESENT_FILES
+            .iter()
+            .zip(found)
+            .filter(|(_, found)| *found)
+        {
+            files.insert(name.to_string(), String::new());
+        }
+        if let Some(app) = app_starter::detect(&files) {
+            return Ok(Some(app));
+        }
+    }
+    read(app_starter::gradle_module_files(&files), &mut files).await?;
+    Ok(app_starter::detect(&files))
+}
+
 /// `GET /v1/projects/{project_id}/app-detection` — what app the repository
 /// holds, to propose its first pipelines.
 pub async fn detect_project_app(
@@ -1517,6 +1562,17 @@ pub async fn detect_project_app(
         .as_deref()
         .map(read_pubspec)
         .unwrap_or((None, false));
+    let other = if flutter {
+        None
+    } else {
+        find_other_app(&pool, key, &source, &reference).await?
+    };
+    let framework = match &other {
+        Some(app) => Some(app.framework),
+        None => flutter.then_some(AppFramework::Flutter),
+    };
+    let (other_name, starters) =
+        other.map_or_else(Default::default, |app| (app.name, app.starters));
     let (workflows, _) = workflows.unwrap_or_else(|(status, error)| {
         tracing::warn!(%project_id, %status, error = %error.error, "app detection could not read the config files");
         Default::default()
@@ -1530,9 +1586,11 @@ pub async fn detect_project_app(
     Ok(Json(ProjectAppDetection {
         reference,
         flutter,
-        app_name,
+        app_name: other_name.or(app_name),
         platforms,
         config_files,
+        framework,
+        starters,
     }))
 }
 

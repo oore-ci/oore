@@ -5,6 +5,7 @@ members = [
   "crates/oore-contract",
   "crates/oore-fakes",
   "crates/oore-google-play",
+  "crates/oore-import",
   "crates/oore-ops",
   "crates/oore-runner",
   "crates/oored",
@@ -12,7 +13,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.1.55"
+version = "0.1.56"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/oore-ci/oore.build"

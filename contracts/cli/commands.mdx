@@ -274,7 +274,7 @@ Check the host and selected build-platform toolchains.
 
 ## `oore init`
 
-Write a starter .oore.yaml for the Flutter app in a folder.
+Write a starter .oore.yaml for the app in a folder.
 
 | Flag | What it does |
 | --- | --- |
@@ -283,6 +283,19 @@ Write a starter .oore.yaml for the Flutter app in a folder.
 | `--print` | Print the file instead of writing it. |
 | `--agents` | Write instructions for coding agents instead: a marked section in AGENTS.md and a Claude Code skill in .claude/skills/oore/SKILL.md. Running it again updates them in place. |
 | `--json` | Print the result as JSON on stdout; progress goes to stderr. |
+
+## `oore import`
+
+Write .oore.yaml from a Codemagic, Bitrise, GitHub Actions or fastlane setup, and list what is left to do.
+
+| Flag | What it does |
+| --- | --- |
+| `<DIR>` | The app's repository folder. Default `.`. |
+| `--from <FROM>` | The CI to read, when the folder has the setup of more than one. One of `codemagic`, `bitrise`, `github`, `fastlane`. |
+| `--app <APP>` | The app's name in Oore, to put into the commands the report prints. |
+| `--force` | Replace an existing `.oore.yaml`. |
+| `--print` | Print the file instead of writing it. The report goes to stderr. |
+| `--json` | Print `{"source", "read", "written_to", "yaml", "workflows", "todo", "check", "dropped", "builtin", "also_found"}` instead of the report. |
 
 ## `oore pipeline validate`
 

@@ -792,7 +792,7 @@ define_api! {
             delete delete_project "/v1/projects/{project_id}" => "Delete project",
                 params = [project_id],
                 res = [(200, OkResponse, "Project deleted"), e404, err(409, "Project has active builds")];
-            get detect_project_app "/v1/projects/{project_id}/app-detection" => "Detect the app in the repository" | "Reads `pubspec.yaml`, the platform folders and Oore config files on\nthe project's default branch through its source provider, so the web\nUI can propose the app's first pipelines.",
+            get detect_project_app "/v1/projects/{project_id}/app-detection" => "Detect the app in the repository" | "Reads `pubspec.yaml`, `package.json` or the Gradle settings, the\nplatform folders and Oore config files on the project's default\nbranch through its source provider, so the web UI can propose the\napp's first pipelines.",
                 params = [project_id],
                 res = [(200, ProjectAppDetection, "What Oore found in the repository"), err(403, "Read permission required"), err(404, "Project or project source not found"), err(502, "Source provider request failed")];
             put add_project_favorite "/v1/projects/{project_id}/favorite" => "Pin an app" | "Pins the app for the signed-in person: it sorts first in the app\nlist, and its store releases reach their notifications.",

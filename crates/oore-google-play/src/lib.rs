@@ -11,11 +11,13 @@ use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 
 mod aab;
+mod apk;
 pub mod crashlytics;
 pub mod firebase;
 mod pace;
 
 pub use aab::{AabManifest, read_aab_manifest};
+pub use apk::{ApkVersion, read_apk_version};
 pub use pace::Pace;
 
 /// A Google API host, or the stand-in a test named for all of them.

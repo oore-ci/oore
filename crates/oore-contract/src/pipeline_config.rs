@@ -2320,7 +2320,7 @@ impl ConfigV2 {
                 push_unique(
                     &mut notices,
                     format!(
-                        "{scope}{} uploads an App Bundle, but the android build does not run `flutter build appbundle`; Oore runs `build` as written, so the upload fails with `No release App Bundle found` unless the command builds one under build/app/outputs/bundle",
+                        "{scope}{} uploads an App Bundle, but the android build command does not seem to build one, such as `flutter build appbundle` or `./gradlew bundleRelease` does. The upload needs a release .aab that `artifacts` names, and fails without one",
                         play.source
                     ),
                 );
@@ -3432,7 +3432,7 @@ fn check_steps(
                         errors.push(format!("{entry_path}.reports.tests {error}"));
                     } else if !(tests.ends_with(".json") || tests.ends_with(".xml")) {
                         errors.push(format!(
-                            "{entry_path}.reports.tests must be a .json (dart test) or .xml (JUnit) file"
+                            "{entry_path}.reports.tests must end in .json (dart test, Jest) or .xml (JUnit)"
                         ));
                     }
                 }
@@ -3874,7 +3874,7 @@ mod tests {
             "{BASE}steps:\n  - name: T\n    run: x\n    reports: {{ tests: out.txt }}\n"
         ));
         assert!(
-            error.contains(".json (dart test) or .xml (JUnit)"),
+            error.contains(".json (dart test, Jest) or .xml (JUnit)"),
             "{error}"
         );
     }
@@ -4784,7 +4784,7 @@ mod tests {
         let notices = notices(&yaml);
         assert_eq!(notices.len(), 3, "{notices:?}");
         assert!(notices[2].starts_with(
-            "workflow apk: workflows.apk.targets.android.publish.play uploads an App Bundle, but the android build does not run `flutter build appbundle`"
+            "workflow apk: workflows.apk.targets.android.publish.play uploads an App Bundle, but the android build command does not seem to build one"
         ));
     }
 

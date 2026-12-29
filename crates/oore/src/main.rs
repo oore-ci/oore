@@ -60,6 +60,7 @@ mod device_login;
 mod find_command;
 mod help;
 mod here;
+mod import_command;
 mod init_command;
 mod install_lock;
 mod install_manifest;
@@ -198,8 +199,10 @@ enum Commands {
     Config(ConfigArgs),
     /// Check the host and selected build-platform toolchains
     Doctor(DoctorArgs),
-    /// Write a starter .oore.yaml for the Flutter app in a folder
+    /// Write a starter .oore.yaml for the app in a folder
     Init(WithJson<init_command::InitArgs>),
+    /// Write .oore.yaml from a Codemagic, Bitrise, GitHub Actions or fastlane setup, and list what is left to do
+    Import(import_command::ImportArgs),
     /// Validate repository pipeline files and list a pipeline's workflows
     Pipeline(PipelineArgs),
     /// List, start, follow and explain builds
@@ -5434,7 +5437,7 @@ fn run_doctor_checks(args: DoctorArgs) -> anyhow::Result<()> {
     for (name, fallback) in [
         (
             "flutter",
-            "not installed; host builds need it, VM builds use the image's",
+            "not installed; Flutter builds on the host need it, VM builds use the image's",
         ),
         (
             "tart",
@@ -11754,6 +11757,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 })
             }
         }
+        Commands::Import(args) => import_command::handle_import(args),
         Commands::Pipeline(pipeline) => match pipeline.command {
             PipelineSubcommand::Validate(args) => handle_pipeline_validate(args),
             PipelineSubcommand::Plan(args) => handle_pipeline_plan(args),

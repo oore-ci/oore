@@ -229,6 +229,11 @@ pub(crate) async fn load_diagnosis(
     })
     .collect();
 
+    // A line a test printed on its way, such as `OS Error: Connection
+    // refused`, is not why the step stopped: the failed tests below are.
+    let failed = reported_failed.unwrap_or(0).max(failed_tests_total);
+    let hint = hint.filter(|hint| failed == 0 || hint.category != "other");
+
     Ok(Some(BuildDiagnosis {
         build_id: build_id.to_string(),
         build_number,
@@ -328,6 +333,34 @@ mod tests {
         );
         assert!(diagnosis.log_tail_truncated);
         assert!(!diagnosis.log_tail.iter().any(|line| line == "cloned"));
+    }
+
+    #[tokio::test]
+    async fn failed_tests_are_the_cause_not_a_line_they_printed() {
+        let pool = pool().await;
+        let steps = serde_json::json!([
+            { "name": "pre_build-2", "status": "failed", "exit_code": 1, "started_at": 1, "finished_at": 2, "duration_ms": 1 },
+        ])
+        .to_string();
+        let log = [
+            marker("pre_build-2"),
+            "Local sync failed: SocketException: Connection refused (OS Error: Connection refused, errno = 111)".to_string(),
+            "Some tests failed.".to_string(),
+        ];
+        insert_build(&pool, "b3", "failed", &steps, &log).await;
+        let generic = load_diagnosis(&pool, "b3", 5).await.unwrap().unwrap();
+        assert_eq!(generic.hint.unwrap().category, "other");
+
+        sqlx::query(
+            "INSERT INTO build_test_failures (build_id, test_key, step, suite, name, message) \
+             VALUES ('b3', 'k', 'pre_build-2', 'test/sync_test.dart', 'a flood of answers is capped', 'Expected: 3')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let diagnosis = load_diagnosis(&pool, "b3", 5).await.unwrap().unwrap();
+        assert!(diagnosis.hint.is_none());
+        assert_eq!(diagnosis.failed_tests_total, 1);
     }
 
     #[tokio::test]
