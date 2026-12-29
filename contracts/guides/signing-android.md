@@ -3,7 +3,7 @@
 Save the upload keystore in Oore and name it in the pipeline file.
 
 1. Use the keystore the app already ships with. For a new app, make one: `keytool -genkeypair -v -keystore upload-keystore.jks -keyalg RSA -keysize 2048 -validity 10000 -alias upload`. Keep a backup outside Oore.
-2. Save it, on the computer that has the file: `oore signing add --app Kite --name upload-key --keystore upload-keystore.jks --alias upload`. It asks for the passwords, or reads them from `OORE_KEYSTORE_PASSWORD` and `OORE_KEY_PASSWORD`. In the web app: the app's **Settings > Signing and secrets > Add**.
+2. Save it, on the computer that has the file: `oore signing add --app Kite --name upload-key --keystore upload-keystore.jks --alias upload`. It asks for the passwords, or reads them from `OORE_KEYSTORE_PASSWORD` and `OORE_KEY_PASSWORD`. In the web app: the app's **Settings > Signing files > Add signing**.
 3. Name it in the pipeline file:
 
    ```yaml
