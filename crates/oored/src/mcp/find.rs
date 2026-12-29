@@ -320,6 +320,7 @@ mod tests {
             ("how do I sign ios", "signing-ios"),
             ("send notifications to slack", "notifications"),
             ("write .oore.yaml", "pipeline-file"),
+            ("move from bitrise", "switch-ci"),
         ] {
             let names = names(question, 5);
             if !names.iter().any(|name| name == expected) {
