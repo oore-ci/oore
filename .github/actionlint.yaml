@@ -12,3 +12,6 @@ paths:
   .github/workflows/release-train.yml:
     ignore:
       - 'unexpected key "queue" for "concurrency" section'
+  .github/workflows/publish-sites.yml:
+    ignore:
+      - 'unexpected key "queue" for "concurrency" section'

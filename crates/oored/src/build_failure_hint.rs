@@ -1,6 +1,6 @@
 //! The one log line that explains a failed build, with the likely cause in
 //! plain words, found by matching the failed step's log against the
-//! failures Flutter builds commonly hit.
+//! failures app builds commonly hit.
 
 use std::sync::Arc;
 
@@ -28,6 +28,20 @@ struct Pattern {
 }
 
 const PATTERNS: &[Pattern] = &[
+    Pattern {
+        needle: "gradlew: permission denied",
+        category: "gradle",
+        cause: "The repository keeps `gradlew` as a file that cannot run, as Git on Windows does.",
+        fix: Some("Run `git update-index --chmod=+x gradlew` in its folder, commit and push."),
+    },
+    Pattern {
+        needle: "invalid source release: 21",
+        category: "java",
+        cause: "The app needs Java 21, and the build ran with an older one.",
+        fix: Some(
+            "Set `JAVA_HOME` under `env` in `.oore.yaml` to a Java 21 on the runner. Oore's Docker image has one in /opt/java/21.",
+        ),
+    },
     Pattern {
         needle: "no space left on device",
         category: "disk",

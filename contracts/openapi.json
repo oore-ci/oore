@@ -8540,7 +8540,7 @@
           "Projects"
         ],
         "summary": "Detect the app in the repository",
-        "description": "Reads `pubspec.yaml`, the platform folders and Oore config files on\nthe project's default branch through its source provider, so the web\nUI can propose the app's first pipelines.",
+        "description": "Reads `pubspec.yaml`, `package.json` or the Gradle settings, the\nplatform folders and Oore config files on the project's default\nbranch through its source provider, so the web UI can propose the\napp's first pipelines.",
         "operationId": "detect_project_app",
         "parameters": [
           {
@@ -20930,6 +20930,50 @@
           }
         }
       },
+      "AppFramework": {
+        "type": "string",
+        "description": "What an app is built with, as far as its build commands differ.",
+        "enum": [
+          "flutter",
+          "react_native",
+          "expo",
+          "capacitor",
+          "android"
+        ]
+      },
+      "AppStarter": {
+        "type": "object",
+        "description": "A first build that needs no signing.",
+        "required": [
+          "platform",
+          "prepare",
+          "build",
+          "artifacts"
+        ],
+        "properties": {
+          "artifacts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The files the build leaves, as artifact patterns."
+          },
+          "build": {
+            "type": "string",
+            "description": "The command that builds the app."
+          },
+          "platform": {
+            "$ref": "#/components/schemas/BuildPlatform"
+          },
+          "prepare": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/StarterCommand"
+            },
+            "description": "Commands that run before the build, in order."
+          }
+        }
+      },
       "AppStoreConnectKeyResponse": {
         "type": "object",
         "required": [
@@ -30398,7 +30442,7 @@
               "string",
               "null"
             ],
-            "description": "The `name` in `pubspec.yaml`."
+            "description": "The app's name in `pubspec.yaml`, `package.json` or `settings.gradle`."
           },
           "config_files": {
             "type": "array",
@@ -30411,6 +30455,17 @@
             "type": "boolean",
             "description": "The repository has a `pubspec.yaml` that depends on Flutter."
           },
+          "framework": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AppFramework",
+                "description": "What the app is built with. Absent when Oore does not know it."
+              }
+            ]
+          },
           "platforms": {
             "type": "array",
             "items": {
@@ -30421,6 +30476,13 @@
           "reference": {
             "type": "string",
             "description": "The branch or commit Oore read."
+          },
+          "starters": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AppStarter"
+            },
+            "description": "First builds Oore proposes for an app that is not a Flutter one."
           }
         }
       },
@@ -34629,6 +34691,22 @@
           "verification_url_complete": {
             "type": "string",
             "description": "The same page with the code filled in."
+          }
+        }
+      },
+      "StarterCommand": {
+        "type": "object",
+        "description": "A command with the name logs and checks show.",
+        "required": [
+          "name",
+          "run"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "run": {
+            "type": "string"
           }
         }
       },

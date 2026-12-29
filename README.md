@@ -5,7 +5,7 @@
   </picture>
 </p>
 
-<p align="center">Self-hosted, Flutter-first mobile CI and internal app distribution platform.</p>
+<p align="center">Self-hosted mobile CI and internal app distribution platform.</p>
 
 <p align="center">
   <a href="https://docs.oore.build">Documentation</a>
@@ -23,9 +23,13 @@
 
 > **Alpha** — APIs, configuration formats, and CLI flags can change before the stable release.
 
+<p align="center">
+  <a href="https://oore.build/#tour"><img src="shared/media/product/intro-video.jpg" alt="Watch the 47-second tour of Oore: a push starts a build, a tester installs it, and it rolls out to the stores" width="800" /></a>
+</p>
+
 ## Overview
 
-Oore builds Flutter apps on Macs you control and ships them to testers, Google Play, and the App Store. Builds, signing keys, and artifacts stay on your own hardware. It runs Android, iOS, and macOS builds on a macOS host.
+Oore builds mobile apps on machines you control and ships them to testers, Google Play, and the App Store. Builds, signing keys, and artifacts stay on your own hardware. Flutter apps build for Android, iOS, and macOS; React Native, Expo, Capacitor, and Kotlin apps build for Android. Android builds run on Linux or a Mac, iOS and macOS builds on a Mac. Without a Mac, [run Oore in Docker](https://docs.oore.build/start/docker).
 
 Oore has three parts:
 
@@ -168,7 +172,8 @@ shared/media/            Product screenshots used by the README
 [Oore Docs](https://github.com/oore-ci/oore-docs) hosts the Astro and
 Fumadocs source. Run `make setup-docs` and `make dev-docs` to preview it
 with the current core contracts. The release bot proposes validated docs
-updates in one rolling PR. Releases build the commit pinned in `tools/docs.commit`. See the [contributor guide](CONTRIBUTING.md#building-documentation)
+updates in one rolling PR for `tools/docs.commit`, which core CI and channel previews build. The live
+site does not wait for that pin: see [Website](#website). See the [contributor guide](CONTRIBUTING.md#building-documentation)
 for local checkouts and reference generation.
 
 ## Product UI
@@ -198,10 +203,10 @@ and every web bundle. The installed launcher in `bin/oore-web` still resolves
 ## Website
 
 The [oore.build source](https://github.com/oore-ci/oore-website) lives separately.
-To ship a website change, update `tools/website.commit` to the full reviewed
-commit SHA after site CI passes. Alpha and beta preview their own pins.
-Production uses the latest published stable tag's pin, including when a
-prerelease refreshes the installers. Older tags build their bundled site.
+Merging to its `main` puts the change live a few minutes later, with no Oore
+release. The **Publish sites** workflow here does that for the website
+and the docs. The site repository starts it once the commit has passed CI,
+with the `PUBLISH_SITES_TOKEN` secret. You can also dispatch it yourself. To take a change back, revert it on `main`.
 Core owns the Pages worker, headers and installer endpoints.
 
 ## Releases
@@ -211,7 +216,7 @@ Releases are published via GitHub Actions.
 - A merge to `alpha` creates a `vX.Y.Z-alpha.N` prerelease.
 - A merge to `beta` creates a `vX.Y.Z-beta.N` prerelease.
 - A merge to `stable` creates a `vX.Y.Z` release.
-- A tag builds macOS artifacts, deploys the public sites, and publishes a GitHub release.
+- A tag builds macOS artifacts, deploys the hosted app, demo and installer, and publishes a GitHub release.
 
 The release workflow requires two protected secrets:
 

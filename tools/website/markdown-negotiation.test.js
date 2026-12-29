@@ -80,3 +80,19 @@ describe('Markdown content negotiation', () => {
     expect(await response.text()).toBe('')
   })
 })
+
+test('caches published files only, never a missing one', async () => {
+  const fetchPath = (path, status) =>
+    worker.fetch(new Request(`https://oore.build${path}`), {
+      ASSETS: { fetch: () => new Response(null, { status }) },
+    })
+  for (const path of ['/media/new.mp4', '/product/new.png', '/_astro/new.js']) {
+    const missing = await fetchPath(path, 404)
+    expect(missing.status).toBe(404)
+    expect(missing.headers.get('cache-control')).toBe('no-store')
+    const found = await fetchPath(path, 200)
+    expect(found.headers.get('cache-control')).toContain('max-age=')
+    const unchanged = await fetchPath(path, 304)
+    expect(unchanged.headers.get('cache-control')).toContain('max-age=')
+  }
+})

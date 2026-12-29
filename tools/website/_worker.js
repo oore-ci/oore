@@ -43,7 +43,10 @@ function withSiteHeaders(response, url) {
   for (const [name, value] of Object.entries(SECURITY_HEADERS)) {
     headers.set(name, value)
   }
-  if (SCRIPTS.has(url.pathname)) {
+  // A file asked for before it is published must not stay missing in a cache.
+  if (!response.ok && response.status !== 304) {
+    headers.set('cache-control', 'no-store')
+  } else if (SCRIPTS.has(url.pathname)) {
     headers.set('cache-control', 'no-store')
     headers.set('content-type', 'text/plain; charset=utf-8')
   } else if (url.pathname === '/' || url.pathname === '/index.html') {

@@ -45,3 +45,43 @@ test('website staging reserves routing and pins the installer to the core key', 
     rmSync(dist, { recursive: true, force: true })
   }
 })
+
+test('publishing between releases keeps the live installer, and refuses a page in its place', async () => {
+  const dist = mkdtempSync(join(tmpdir(), 'oore-website-'))
+  let missing = ''
+  const server = Bun.serve({
+    port: 0,
+    hostname: '127.0.0.1',
+    fetch: (request) => {
+      const name = new URL(request.url).pathname.slice(1)
+      return new Response(
+        name === missing ? '<!DOCTYPE html>' : `# live ${name}\n`,
+      )
+    },
+  })
+  const stage = () =>
+    Bun.spawn(['bash', 'tools/stage-website.sh', dist, '--live-installer'], {
+      env: {
+        ...process.env,
+        NO_PROXY: '127.0.0.1',
+        no_proxy: '127.0.0.1',
+        OORE_SITE_ORIGIN: `http://127.0.0.1:${server.port}`,
+      },
+    }).exited
+  const names = ['install', 'uninstall', 'google-key', 'compose.yaml']
+  try {
+    writeFileSync(join(dist, 'index.html'), 'site')
+    expect(await stage()).toBe(0)
+    for (const name of names) {
+      expect(readFileSync(join(dist, name), 'utf8')).toBe(`# live ${name}\n`)
+      rmSync(join(dist, name))
+    }
+    rmSync(join(dist, '_worker.js'))
+    rmSync(join(dist, '_headers'))
+    missing = 'google-key'
+    expect(await stage()).not.toBe(0)
+  } finally {
+    await server.stop(true)
+    rmSync(dist, { recursive: true, force: true })
+  }
+})

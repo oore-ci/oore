@@ -577,8 +577,9 @@ fn workspace_in_script(share: &str, workspace: &str) -> String {
 /// does not change, and tool state and build intermediates the host never
 /// reads. Steps run in the guest, so only artifacts, archives, test reports and
 /// signing inputs need to reach the host, and these directories hold most of a
-/// build's files. The others are anchored at the workspace root.
-const WORKSPACE_OUT_EXCLUDES: [&str; 10] = [
+/// build's files. `build/intermediates/` is any Gradle module's; the others are
+/// anchored at the workspace root.
+const WORKSPACE_OUT_EXCLUDES: [&str; 11] = [
     ".git",
     "/.dart_tool/",
     "/android/.gradle/",
@@ -586,6 +587,7 @@ const WORKSPACE_OUT_EXCLUDES: [&str; 10] = [
     "/ios/Pods/",
     "/ios/.symlinks/",
     "/build/*/intermediates/",
+    "build/intermediates/",
     "/build/*/tmp/",
     "/build/*/kotlin/",
     "/build/ios/XCBuildData/",
@@ -2106,6 +2108,7 @@ mod tests {
             "build/app/tmp/kotlin-classes/x.class",
             "build/app/kotlin/compileReleaseKotlin/x",
             "build/firebase_core/intermediates/x",
+            "app/build/intermediates/dex/x.dex",
             "build/ios/XCBuildData/build.db",
         ];
         for rel in kept.iter().chain(&skipped) {

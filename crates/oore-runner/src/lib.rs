@@ -37,6 +37,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt};
 use zeroize::Zeroize;
 
 mod analyzer;
+mod android_outputs;
 mod app_store_preflight;
 mod app_store_upload;
 mod caches;
@@ -890,38 +891,37 @@ fn android_signing_prepared_marker(source: &str, variant: AndroidSigningBuildTyp
     )
 }
 
-fn is_android_flutter_build_command(command: &str) -> bool {
-    let trimmed = command.trim_start();
-    trimmed.starts_with("flutter build apk") || trimmed.starts_with("flutter build appbundle")
+/// The managed keys of a build, by build type.
+#[derive(Debug, Default)]
+struct AndroidSigningKeys {
+    debug: Option<AndroidSigningInputs>,
+    release: Option<AndroidSigningInputs>,
 }
 
-fn android_signing_variant_for_command(command: &str) -> Option<AndroidSigningBuildType> {
-    is_android_flutter_build_command(command).then(|| {
-        if command.contains("--debug") {
-            AndroidSigningBuildType::Debug
-        } else {
-            AndroidSigningBuildType::Release
-        }
-    })
-}
+impl AndroidSigningKeys {
+    fn from_response(response: &RunnerAndroidSigningResponse) -> anyhow::Result<Self> {
+        let inputs = |profile: &Option<RunnerAndroidSigningProfile>| {
+            profile
+                .as_ref()
+                .map(signing_inputs_from_runner_profile)
+                .transpose()
+        };
+        Ok(Self {
+            debug: inputs(&response.debug)?,
+            release: inputs(&response.release)?,
+        })
+    }
 
-fn determine_android_signing_variant(
-    build_commands: &[String],
-) -> anyhow::Result<Option<AndroidSigningBuildType>> {
-    let mut current: Option<AndroidSigningBuildType> = None;
-    for variant in build_commands
-        .iter()
-        .filter_map(|cmd| android_signing_variant_for_command(cmd))
-    {
-        match current {
-            None => current = Some(variant),
-            Some(existing) if existing == variant => {}
-            Some(_) => anyhow::bail!(
-                "mixed Android build variants detected in one build (debug and release). Use one variant per pipeline run."
-            ),
+    fn get(&self, build_type: AndroidSigningBuildType) -> Option<&AndroidSigningInputs> {
+        match build_type {
+            AndroidSigningBuildType::Debug => self.debug.as_ref(),
+            AndroidSigningBuildType::Release => self.release.as_ref(),
         }
     }
-    Ok(current)
+
+    fn is_empty(&self) -> bool {
+        self.debug.is_none() && self.release.is_none()
+    }
 }
 
 fn signing_inputs_from_runner_profile(
@@ -949,16 +949,6 @@ fn zeroize_ios_signing_bundle(bundle: &mut RunnerIosSigningBundle) {
     }
 }
 
-fn select_runner_signing_profile(
-    response: &RunnerAndroidSigningResponse,
-    variant: AndroidSigningBuildType,
-) -> Option<&RunnerAndroidSigningProfile> {
-    match variant {
-        AndroidSigningBuildType::Debug => response.debug.as_ref(),
-        AndroidSigningBuildType::Release => response.release.as_ref(),
-    }
-}
-
 struct PrivateSigningDirectory {
     path: PathBuf,
 }
@@ -971,14 +961,10 @@ impl Drop for PrivateSigningDirectory {
     }
 }
 
-fn android_artifact_extension(command: &str) -> Option<&'static str> {
-    if !is_android_flutter_build_command(command) {
-        None
-    } else if command.split_whitespace().any(|part| part == "appbundle") {
-        Some("aab")
-    } else {
-        Some("apk")
-    }
+fn package_extension(path: &Path) -> &str {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or_default()
 }
 
 #[derive(Debug, Clone)]
@@ -1217,22 +1203,35 @@ fn scrub_managed_runner_env(command: &mut tokio::process::Command) {
     command.env_remove(RUNNER_SERVICE_ACK_PATH_ENV);
 }
 
+/// The files to sign, by the build type whose key signs them. A command that
+/// packages an app and leaves nothing to sign fails the build: the app would
+/// otherwise go out unsigned, or signed with a key nobody chose.
 fn android_artifacts_for_signing(
     workspace: &Path,
-    extension: &str,
-) -> anyhow::Result<Vec<PathBuf>> {
-    let outputs = workspace.join("build/app/outputs");
-    let mut artifacts: Vec<_> = walk_artifact_candidates(&outputs)
-        .into_iter()
-        .filter(|path| path.extension().and_then(|value| value.to_str()) == Some(extension))
-        .collect();
-    artifacts.sort();
+    patterns: &[String],
+    build_commands: &[&str],
+) -> anyhow::Result<Vec<(AndroidSigningBuildType, Vec<PathBuf>)>> {
+    let packages = android_outputs::packages(workspace, patterns);
+    let build_types = build_commands
+        .iter()
+        .map(|command| android_outputs::command_build_type(command))
+        .collect::<Vec<_>>();
     anyhow::ensure!(
-        !artifacts.is_empty(),
-        "no .{extension} artifact was produced under {}",
-        outputs.display()
+        !packages.is_empty() || build_types.iter().all(Option::is_none),
+        "This build has an Android signing key, but made no .apk or .aab file to sign. The android target's artifacts name the files Oore signs, such as app/build/outputs/bundle/release/*.aab. They are now: {}",
+        patterns.join(", ")
     );
-    Ok(artifacts)
+    let debug_commands = !build_types.is_empty()
+        && build_types
+            .iter()
+            .all(|build_type| *build_type == Some(AndroidSigningBuildType::Debug));
+    let (debug, release) = packages.into_iter().partition(|path| {
+        android_outputs::output_build_type(path, debug_commands) == AndroidSigningBuildType::Debug
+    });
+    Ok(vec![
+        (AndroidSigningBuildType::Release, release),
+        (AndroidSigningBuildType::Debug, debug),
+    ])
 }
 
 /// What the `android-sign` step did: Gradle normally signs with the managed
@@ -1313,10 +1312,10 @@ fn managed_certificate_sha256(
 fn signed_with_managed_key(
     toolchain: &AndroidSigningToolchain,
     artifact: &Path,
-    extension: &str,
     managed_sha256: &str,
     inputs: &AndroidSigningInputs,
 ) -> bool {
+    let extension = package_extension(artifact);
     let artifact = artifact.display().to_string();
     if extension == "apk" {
         run_android_signer_command(
@@ -1348,15 +1347,11 @@ fn signed_with_managed_key(
 }
 
 fn sign_android_artifacts(
-    workspace: &Path,
     signing_workspace: &Path,
-    command: &str,
+    artifacts: Vec<PathBuf>,
     inputs: &AndroidSigningInputs,
     toolchain: &AndroidSigningToolchain,
 ) -> anyhow::Result<AndroidSigningReport> {
-    let extension = android_artifact_extension(command)
-        .ok_or_else(|| anyhow::anyhow!("unsupported Android signing command"))?;
-    let artifacts = android_artifacts_for_signing(workspace, extension)?;
     let signing_dir = create_private_workspace_in(signing_workspace, "android-signer")?;
     let _cleanup = PrivateSigningDirectory {
         path: signing_dir.clone(),
@@ -1369,12 +1364,14 @@ fn sign_android_artifacts(
     let key_pass = format!("env:{ANDROID_SIGNER_KEY_PASSWORD_ENV}");
     let mut resigned = 0;
     for (index, artifact) in artifacts.iter().enumerate() {
-        if managed_sha256.as_deref().is_some_and(|digest| {
-            signed_with_managed_key(toolchain, artifact, extension, digest, inputs)
-        }) {
+        if managed_sha256
+            .as_deref()
+            .is_some_and(|digest| signed_with_managed_key(toolchain, artifact, digest, inputs))
+        {
             continue;
         }
         resigned += 1;
+        let extension = package_extension(artifact);
         let signed_artifact = signing_dir.join(format!("signed-{index}.{extension}"));
         let signed_str = signed_artifact.display().to_string();
         let artifact_str = artifact.display().to_string();
@@ -1527,11 +1524,7 @@ fn check_host_flutter(requested: &str, found: Result<String, String>) -> Result<
 /// agent's channel and writes the keystore only to a private directory on the
 /// VM's own disk, never to the shared workspace. Its last line of stdout is
 /// `oore-resigned=<count>`.
-fn android_vm_signing_script(
-    guest_artifacts: &[String],
-    extension: &str,
-    inputs: &AndroidSigningInputs,
-) -> String {
+fn android_vm_signing_script(guest_artifacts: &[String], inputs: &AndroidSigningInputs) -> String {
     use tart::shell_quote as q;
     let keystore = base64::engine::general_purpose::STANDARD.encode(&inputs.keystore_bytes);
     let alias = q(&inputs.key_alias);
@@ -1552,6 +1545,7 @@ resigned=0
         key = q(&inputs.key_password),
     );
     for (index, artifact) in guest_artifacts.iter().enumerate() {
+        let extension = package_extension(Path::new(artifact));
         let artifact = q(artifact);
         let signed = format!("\"$dir/signed-{index}.{extension}\"");
         // Gradle normally signed with the managed key already; anything else
@@ -1611,7 +1605,7 @@ fn parse_vm_resigned_count(stdout: &str) -> Option<usize> {
 /// properties, the ones fastlane passes as `-P` flags and Android Studio uses
 /// for "Generate signed bundle". They override the app's own signingConfig,
 /// so no Gradle change is needed and no keys have to be committed. They go in
-/// the workspace's `android/gradle.properties` for the build step only: a
+/// the workspace's the project's `gradle.properties` for the build step only: a
 /// project `gradle.properties` reaches every module without argv or env,
 /// whereas `ORG_GRADLE_PROJECT_android.injected...` would not, since `gradlew`
 /// runs under `/bin/sh`, which drops variable names that contain dots.
@@ -1653,12 +1647,23 @@ fn escape_properties_value(value: &str) -> String {
     escaped
 }
 
-/// The Gradle project of a Flutter app, if the workspace has a real one.
+/// The files that mark the root of a Gradle build.
+const GRADLE_SETTINGS_FILES: [&str; 2] = ["settings.gradle", "settings.gradle.kts"];
+
+/// The workspace's Gradle project, if it has a real one: the root of a native
+/// app, or the `android` folder of a Flutter, React Native or Capacitor app.
 /// A symlinked `android` folder or `gradle.properties` is skipped, so the
 /// runner never writes credentials through a link out of the workspace;
 /// the `android-sign` step then signs after the build instead.
 fn gradle_properties_for_injection(workspace: &Path) -> Option<PathBuf> {
-    let android = workspace.join("android");
+    let native = GRADLE_SETTINGS_FILES
+        .iter()
+        .any(|name| workspace.join(name).is_file());
+    let android = if native {
+        workspace.to_path_buf()
+    } else {
+        workspace.join("android")
+    };
     if !fs::symlink_metadata(&android).is_ok_and(|meta| meta.is_dir()) {
         return None;
     }
@@ -1672,7 +1677,7 @@ fn gradle_properties_for_injection(workspace: &Path) -> Option<PathBuf> {
 }
 
 /// Host side of the Gradle signing hand-off: the keystore sits in a private
-/// directory outside the workspace, and `android/gradle.properties` gets its
+/// directory outside the workspace, and the project's `gradle.properties` gets its
 /// original content back when this is dropped, right after the build step.
 struct GradleSigningInjection {
     properties_path: PathBuf,
@@ -1736,13 +1741,12 @@ impl Drop for GradleSigningInjection {
 
 /// The VM side of [`GradleSigningInjection`]: writes the keystore to a
 /// private directory on the guest's own disk, keeps a copy of the guest's
-/// `android/gradle.properties` there, and appends the injected properties.
+/// the project's `gradle.properties` there, and appends the injected properties.
 /// Prints the directory, or nothing when the workspace has no plain Gradle
 /// project to inject into.
 fn vm_gradle_signing_apply_script(guest_workspace: &str, inputs: &AndroidSigningInputs) -> String {
     use tart::shell_quote as q;
     let keystore = base64::engine::general_purpose::STANDARD.encode(&inputs.keystore_bytes);
-    let android = format!("{guest_workspace}/android");
     let block = gradle_injected_signing_properties("@KEYSTORE@", inputs);
     let (before, after) = block
         .split_once("@KEYSTORE@")
@@ -1750,7 +1754,8 @@ fn vm_gradle_signing_apply_script(guest_workspace: &str, inputs: &AndroidSigning
     format!(
         r#"set -e
 umask 077
-android={android}
+android={guest}
+if [ ! -f "$android/{gradle}" ] && [ ! -f "$android/{kotlin}" ]; then android="$android/android"; fi
 props="$android/gradle.properties"
 if [ -L "$android" ] || [ ! -d "$android" ] || [ -L "$props" ] || {{ [ -e "$props" ] && [ ! -f "$props" ]; }}; then
   exit 0
@@ -1759,24 +1764,26 @@ dir="$(mktemp -d)"
 printf %s {keystore} | base64 --decode > "$dir/keystore.jks"
 if [ -f "$props" ]; then cp -p "$props" "$dir/gradle.properties.orig"; fi
 {{ printf %s {before}; printf %s "$dir/keystore.jks"; printf %s {after}; }} >> "$props"
+printf %s "$props" > "$dir/properties-path"
 printf '%s\n' "$dir"
 "#,
-        android = q(&android),
+        guest = q(guest_workspace),
+        gradle = GRADLE_SETTINGS_FILES[0],
+        kotlin = GRADLE_SETTINGS_FILES[1],
         keystore = q(&keystore),
         before = q(before),
         after = q(after),
     )
 }
 
-fn vm_gradle_signing_restore_script(guest_workspace: &str, dir: &str) -> String {
+fn vm_gradle_signing_restore_script(dir: &str) -> String {
     use tart::shell_quote as q;
     format!(
-        r#"props={props}
-dir={dir}
+        r#"dir={dir}
+props="$(cat "$dir/properties-path")"
 if [ -f "$dir/gradle.properties.orig" ]; then cp -p "$dir/gradle.properties.orig" "$props"; else rm -f "$props"; fi
 rm -rf "$dir"
 "#,
-        props = q(&format!("{guest_workspace}/android/gradle.properties")),
         dir = q(dir),
     )
 }
@@ -1810,11 +1817,11 @@ async fn apply_vm_gradle_signing(
 
 async fn restore_vm_gradle_signing(vm: &tart::TartVm, dir: &str) -> anyhow::Result<()> {
     let output = vm
-        .run_script(&vm_gradle_signing_restore_script(vm.guest_workspace(), dir))
+        .run_script(&vm_gradle_signing_restore_script(dir))
         .await?;
     anyhow::ensure!(
         output.status.success(),
-        "failed to restore android/gradle.properties in the VM ({}): {}",
+        "failed to restore gradle.properties in the VM ({}): {}",
         output.status,
         String::from_utf8_lossy(&output.stderr).trim()
     );
@@ -1824,12 +1831,9 @@ async fn restore_vm_gradle_signing(vm: &tart::TartVm, dir: &str) -> anyhow::Resu
 async fn sign_android_artifacts_in_vm(
     vm: &tart::TartVm,
     workspace: &Path,
-    command: &str,
+    artifacts: Vec<PathBuf>,
     inputs: &AndroidSigningInputs,
 ) -> anyhow::Result<AndroidSigningReport> {
-    let extension = android_artifact_extension(command)
-        .ok_or_else(|| anyhow::anyhow!("unsupported Android signing command"))?;
-    let artifacts = android_artifacts_for_signing(workspace, extension)?;
     let guest_artifacts = artifacts
         .iter()
         .map(|artifact| {
@@ -1839,7 +1843,7 @@ async fn sign_android_artifacts_in_vm(
             Ok(format!("{}/{}", vm.guest_workspace(), relative.display()))
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
-    let mut script = android_vm_signing_script(&guest_artifacts, extension, inputs);
+    let mut script = android_vm_signing_script(&guest_artifacts, inputs);
     let output = vm.run_script(&script).await;
     script.zeroize();
     let output = output?;
@@ -1856,6 +1860,58 @@ async fn sign_android_artifacts_in_vm(
         artifacts,
         resigned,
     })
+}
+
+/// What the Android commands of a build left to sign.
+struct AndroidBuildOutputs<'a> {
+    workspace: &'a Path,
+    patterns: &'a [String],
+    commands: &'a [&'a str],
+}
+
+/// The `android-sign` step: checks, and signs where Gradle did not, every
+/// Android file the build made. Returns its log lines.
+async fn sign_android_build(
+    keys: &AndroidSigningKeys,
+    outputs: AndroidBuildOutputs<'_>,
+    vm: Option<&tart::TartVm>,
+    signing_workspace: &Path,
+    toolchain: &AndroidSigningToolchain,
+) -> anyhow::Result<Vec<String>> {
+    let AndroidBuildOutputs {
+        workspace,
+        patterns,
+        commands,
+    } = outputs;
+    let mut lines = Vec::new();
+    for (build_type, artifacts) in android_artifacts_for_signing(workspace, patterns, commands)? {
+        if artifacts.is_empty() {
+            continue;
+        }
+        let Some(inputs) = keys.get(build_type) else {
+            let name = match build_type {
+                AndroidSigningBuildType::Debug => "debug",
+                AndroidSigningBuildType::Release => "release",
+            };
+            lines.push(format!(
+                "[oore-signing] Left {} {name} Android file(s) as built: no {name} key is set",
+                artifacts.len()
+            ));
+            continue;
+        };
+        let report = match vm {
+            Some(vm) => sign_android_artifacts_in_vm(vm, workspace, artifacts, inputs).await?,
+            None => sign_android_artifacts(signing_workspace, artifacts, inputs, toolchain)?,
+        };
+        lines.push(report.log_line());
+    }
+    if lines.is_empty() {
+        lines.push(
+            "[oore-signing] Found no .apk or .aab to sign in the android target's artifacts"
+                .to_string(),
+        );
+    }
+    Ok(lines)
 }
 
 #[derive(Debug, Clone)]
@@ -3160,18 +3216,21 @@ fn reconcile_stale_workspaces_with(
             if metadata.uid() != uid {
                 continue;
             }
-            anyhow::ensure!(
-                metadata.is_dir() && is_private_owned(&metadata, uid),
-                "runner workspace {} is not a private directory",
-                workspace.display()
-            );
         }
-        #[cfg(not(unix))]
+        // A process that outlived its build, such as a Gradle daemon, can make
+        // the deleted folder again with ordinary permissions. Only this account
+        // can write in the private parent, so it is removed like any other.
         anyhow::ensure!(
             metadata.is_dir(),
             "runner workspace {} is not a directory",
             workspace.display()
         );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&workspace, fs::Permissions::from_mode(0o700))?;
+        }
 
         if let Some(journal) = open_ios_cleanup_journal(&workspace)? {
             reconcile_journal(&workspace, &journal.journal)?;
@@ -4679,7 +4738,15 @@ fn resolve_execution_plan(
         fallback = select_v1_platforms(fallback, &selected).map_err(anyhow::Error::msg)?;
     }
     let fallback_flutter = fallback.flutter_version.clone();
-    let plan = plan_execution_config(&fallback, true, build_play_bundle);
+    let mut plan = plan_execution_config(&fallback, true, build_play_bundle);
+    // Settings that build another kind of app: `flutter pub get` is the only
+    // step left that Oore adds, and it would fail.
+    let own_builds = !plan
+        .steps_in(StepPhase::Build)
+        .any(|step| step.source == "default");
+    if own_builds && !workspace.join("pubspec.yaml").exists() {
+        plan.steps.retain(|step| step.source != "default");
+    }
     Ok(ResolvedExecutionPlan::from_plan(
         plan,
         fvmrc_version,
@@ -5165,6 +5232,7 @@ async fn execute_step_retry(
         log_seq,
         PublishInputs {
             workspace,
+            artifact_patterns: &[],
             signing_workspace,
             secrets: &secrets,
             signed_ipa_path: ipa.as_ref().map(|(path, _)| path.as_path()),
@@ -5485,49 +5553,32 @@ async fn execute_build_steps(
     )
     .await;
 
-    let mut signing_source: Option<&str> = None;
-    let mut signing_variant: Option<AndroidSigningBuildType> = None;
-    let mut signing_inputs: Option<AndroidSigningInputs> = None;
     let build_commands: Vec<String> = execution_plan
         .steps
         .iter()
         .filter(|step| step.phase == StepPhase::Build)
         .map(|step| step.run.clone())
         .collect();
-    match determine_android_signing_variant(&build_commands) {
-        Ok(Some(variant)) => {
-            signing_variant = Some(variant);
-            match rjob
-                .fetch_signed::<RunnerAndroidSigningResponse>("android-signing", "Android signing")
-                .await
-            {
-                Ok(server_profiles) => {
-                    if let Some(profile) = select_runner_signing_profile(&server_profiles, variant)
-                    {
-                        match signing_inputs_from_runner_profile(profile) {
-                            Ok(inputs) => {
-                                signing_inputs = Some(inputs);
-                                signing_source = Some("pipeline_profile");
-                                println!(
-                                    "Reserved Android signing profile for Gradle-injected signing ({variant:?})"
-                                );
-                            }
-                            Err(e) => return (steps, Err(e)),
-                        }
-                    }
-                }
-                Err(e) => {
-                    return (
-                        steps,
-                        Err(anyhow::anyhow!(
-                            "Failed to load Android signing profile for this build: {e}"
-                        )),
-                    );
-                }
-            }
-        }
-        Ok(None) => {}
-        Err(e) => return (steps, Err(e)),
+    let android_commands: Vec<&str> = execution_plan
+        .steps
+        .iter()
+        .filter(|step| android_outputs::builds_android(step, &execution_plan.platforms))
+        .map(|step| step.run.as_str())
+        .collect();
+    let mut android_steps_left = android_commands.len();
+    let mut android_keys = AndroidSigningKeys::default();
+    if !android_commands.is_empty() {
+        android_keys = match rjob
+            .fetch_signed::<RunnerAndroidSigningResponse>("android-signing", "Android signing")
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!("Failed to load Android signing profile for this build: {error}")
+            })
+            .and_then(|response| AndroidSigningKeys::from_response(&response))
+        {
+            Ok(keys) => keys,
+            Err(error) => return (steps, Err(error)),
+        };
     }
 
     if !ios_signing_checked_before_checkout
@@ -5611,11 +5662,17 @@ async fn execute_build_steps(
         caches::add_gradle_build_cache(&mut step_env, inherited);
     }
 
-    if let (Some(source), Some(variant), Some(_)) =
-        (signing_source, signing_variant, &signing_inputs)
-    {
-        rjob.stdout(log_seq, &android_signing_prepared_marker(source, variant))
+    for build_type in [
+        AndroidSigningBuildType::Debug,
+        AndroidSigningBuildType::Release,
+    ] {
+        if android_keys.get(build_type).is_some() {
+            rjob.stdout(
+                log_seq,
+                &android_signing_prepared_marker("pipeline_profile", build_type),
+            )
             .await;
+        }
     }
 
     // Flutter expects dart-defines to be materialized in a file. When pipeline
@@ -5666,17 +5723,33 @@ async fn execute_build_steps(
                 rjob.stdout(log_seq, &line).await;
             }
             let started = now_unix();
-            let found = host_flutter_version(&workspace, &step_env).await;
-            let check = check_host_flutter(&execution_plan.flutter_version, found);
+            // Another kind of app has nothing to do with the runner's Flutter,
+            // which some runners fetch only when it is first called.
+            let uses_flutter = execution_plan
+                .flutter_version
+                .starts_with(|c: char| c.is_ascii_digit())
+                || workspace.join("pubspec.yaml").exists()
+                || execution_plan
+                    .steps
+                    .iter()
+                    .any(|step| step.run.contains("flutter"));
+            let check = if uses_flutter {
+                let found = host_flutter_version(&workspace, &step_env).await;
+                check_host_flutter(&execution_plan.flutter_version, found)
+            } else {
+                Ok(String::new())
+            };
             let message = match &check {
                 Ok(message) | Err(message) => message.clone(),
             };
-            rjob.log(
-                log_seq,
-                if check.is_ok() { "stdout" } else { "stderr" },
-                &message,
-            )
-            .await;
+            if !message.is_empty() {
+                rjob.log(
+                    log_seq,
+                    if check.is_ok() { "stdout" } else { "stderr" },
+                    &message,
+                )
+                .await;
+            }
             if check.is_err() {
                 steps.push(finished_step(
                     "flutter-version",
@@ -5861,9 +5934,11 @@ async fn execute_build_steps(
             // android-sign step after it only checks, or signs as a fallback.
             let mut host_gradle_signing = None;
             let mut vm_gradle_signing = None;
-            if stage_name == "build"
-                && android_artifact_extension(command).is_some()
-                && let Some(inputs) = signing_inputs.as_ref()
+            let android_step =
+                android_outputs::builds_android(plan_step, &execution_plan.platforms);
+            if android_step
+                && let Some(inputs) = android_outputs::command_build_type(command)
+                    .and_then(|build_type| android_keys.get(build_type))
             {
                 let applied = match &vm {
                     Some(vm) => apply_vm_gradle_signing(&vm.vm, inputs).await.map(|dir| {
@@ -5878,10 +5953,10 @@ async fn execute_build_steps(
                 };
                 let line = match applied {
                     Ok(true) => {
-                        "[oore-signing] Gradle signs this build with the managed keystore (injected through android/gradle.properties for this step)"
+                        "[oore-signing] Gradle signs this build with the managed keystore (injected through gradle.properties for this step)"
                     }
                     Ok(false) => {
-                        "[oore-signing] No android/ Gradle project at the workspace root; the android-sign step signs after the build"
+                        "[oore-signing] No Gradle project at the workspace root or in android/; the android-sign step signs after the build"
                     }
                     Err(error) => return (steps, Err(error)),
                 };
@@ -5904,7 +5979,7 @@ async fn execute_build_steps(
                 Err(e) => return (steps, Err(e)),
             };
             let step_status = rjob.run_streamed(child, log_seq, &authority).await;
-            // Put android/gradle.properties back before anything copies or
+            // Put gradle.properties back before anything copies or
             // reads the workspace.
             drop(host_gradle_signing);
             if let (Some(vm), Some(dir)) = (vm, vm_gradle_signing.as_deref())
@@ -6047,10 +6122,9 @@ Install the required tooling on the runner, set isolation: vm, or override build
             if let Some(error) = sync_error {
                 return (steps, Err(error));
             }
-            if stage_name == "build"
-                && android_artifact_extension(command).is_some()
-                && let Some(inputs) = signing_inputs.as_ref()
-            {
+            // After the last Android command, every file is there to sign.
+            android_steps_left -= usize::from(android_step);
+            if android_step && android_steps_left == 0 && !android_keys.is_empty() {
                 let signing_step_name = "android-sign";
                 let signing_started = now_unix();
                 rjob.stdout(
@@ -6061,18 +6135,18 @@ Install the required tooling on the runner, set isolation: vm, or override build
                     ),
                 )
                 .await;
-                let signing_result = match &vm {
-                    Some(vm) => {
-                        sign_android_artifacts_in_vm(&vm.vm, &workspace, command, inputs).await
-                    }
-                    None => sign_android_artifacts(
-                        &workspace,
-                        &signing_workspace,
-                        command,
-                        inputs,
-                        &android_signing_toolchain,
-                    ),
-                };
+                let signing_result = sign_android_build(
+                    &android_keys,
+                    AndroidBuildOutputs {
+                        workspace: &workspace,
+                        patterns: &execution_plan.artifact_patterns,
+                        commands: &android_commands,
+                    },
+                    vm.map(|vm| &vm.vm),
+                    &signing_workspace,
+                    &android_signing_toolchain,
+                )
+                .await;
                 let signing_succeeded = signing_result.is_ok();
                 steps.push(finished_step(
                     signing_step_name,
@@ -6082,7 +6156,11 @@ Install the required tooling on the runner, set isolation: vm, or override build
                     now_unix(),
                 ));
                 match signing_result {
-                    Ok(report) => rjob.stdout(log_seq, &report.log_line()).await,
+                    Ok(lines) => {
+                        for line in lines {
+                            rjob.stdout(log_seq, &line).await;
+                        }
+                    }
                     Err(error) => {
                         rjob.stderr(log_seq, &format!("[oore-signing] {error:#}"))
                             .await;
@@ -6228,7 +6306,7 @@ Install the required tooling on the runner, set isolation: vm, or override build
             }
         }
         if stage_name == "build" {
-            signing_inputs.take();
+            android_keys = AndroidSigningKeys::default();
             if let Some(mut bundle) = ios_signing_bundle.take() {
                 zeroize_ios_signing_bundle(&mut bundle);
             }
@@ -6283,9 +6361,24 @@ Install the required tooling on the runner, set isolation: vm, or override build
         &execution_plan.publish,
     ));
     if let Err(error) = artifact_result {
+        // The step logs nothing else, so its log is the reason it failed.
+        for (stream, line) in [
+            (
+                "stdout",
+                step_start_marker("artifacts", "Collect the files the workflow names"),
+            ),
+            ("stderr", format!("[oore-artifacts] {error:#}")),
+            ("stdout", step_end_marker("artifacts", "failed", Some(1))),
+        ] {
+            rjob.log(log_seq, stream, &line).await;
+        }
         return (steps, Err(error));
     }
-    if let Some((name, code)) = built_app_version(&workspace, ios_artifact_metadata.as_ref()) {
+    if let Some((name, code)) = built_app_version(
+        &workspace,
+        &execution_plan.artifact_patterns,
+        ios_artifact_metadata.as_ref(),
+    ) {
         report_build_identity(
             rjob,
             &oore_contract::ReportBuildIdentityRequest {
@@ -6304,6 +6397,7 @@ Install the required tooling on the runner, set isolation: vm, or override build
         log_seq,
         PublishInputs {
             workspace: &workspace,
+            artifact_patterns: &execution_plan.artifact_patterns,
             signing_workspace: &signing_workspace,
             secrets: &secrets,
             signed_ipa_path: signed_ipa_path.as_deref(),
@@ -6342,6 +6436,8 @@ fn artifacts_step_result(
 /// What the store uploads read: the build's outputs and the job's secrets.
 struct PublishInputs<'a> {
     workspace: &'a Path,
+    /// The files the workflow names, among them the App Bundle to upload.
+    artifact_patterns: &'a [String],
     signing_workspace: &'a Path,
     secrets: &'a std::collections::BTreeMap<String, String>,
     signed_ipa_path: Option<&'a Path>,
@@ -6387,6 +6483,7 @@ const REHEARSE_APP_STORE_STEP: &str = "rehearse-app-store";
 
 struct RehearsalInputs<'a> {
     workspace: &'a Path,
+    artifact_patterns: &'a [String],
     signing_workspace: &'a Path,
     secrets: &'a std::collections::BTreeMap<String, String>,
     signed_ipa_path: Option<&'a Path>,
@@ -6485,6 +6582,7 @@ async fn run_rehearsal_steps(
 ) -> anyhow::Result<()> {
     let RehearsalInputs {
         workspace,
+        artifact_patterns,
         signing_workspace,
         secrets,
         signed_ipa_path,
@@ -6543,7 +6641,10 @@ async fn run_rehearsal_steps(
                 Ok(Some(play)) => {
                     publish::rehearse_google_play(
                         rjob.client,
-                        workspace,
+                        android_outputs::BuildFiles {
+                            workspace,
+                            artifact_patterns,
+                        },
                         secrets,
                         plan.changelog.as_deref(),
                         play,
@@ -6754,6 +6855,7 @@ async fn run_publish_steps(
 ) -> anyhow::Result<()> {
     let PublishInputs {
         workspace,
+        artifact_patterns,
         signing_workspace,
         secrets,
         signed_ipa_path,
@@ -6784,6 +6886,7 @@ async fn run_publish_steps(
             steps,
             RehearsalInputs {
                 workspace,
+                artifact_patterns,
                 signing_workspace,
                 secrets,
                 signed_ipa_path,
@@ -6846,7 +6949,10 @@ async fn run_publish_steps(
         let mut lines = Vec::new();
         let result = publish::publish_to_google_play(
             rjob.client,
-            workspace,
+            android_outputs::BuildFiles {
+                workspace,
+                artifact_patterns,
+            },
             secrets,
             publish_plan.changelog.as_deref(),
             play,
@@ -8818,6 +8924,28 @@ fn app_bundle_metadata(path: &Path) -> serde_json::Value {
     })
 }
 
+/// The apps a build made that no artifact pattern names, for its error.
+fn unnamed_apps_hint(workspace: &Path) -> String {
+    let mut apps: Vec<String> = walk_artifact_candidates(workspace)
+        .iter()
+        .filter(|path| matches!(package_extension(path), "apk" | "aab" | "ipa"))
+        .filter_map(|path| path.strip_prefix(workspace).ok()?.to_str())
+        .filter(|path| {
+            !path
+                .split('/')
+                .any(|part| part == "intermediates" || part == "node_modules")
+        })
+        .map(str::to_string)
+        .collect();
+    apps.sort();
+    apps.truncate(5);
+    if apps.is_empty() {
+        String::new()
+    } else {
+        format!(". The build made {}", apps.join(", "))
+    }
+}
+
 async fn scan_and_upload_artifacts(
     workspace: &std::path::Path,
     rjob: RunnerJob<'_>,
@@ -8842,6 +8970,11 @@ async fn scan_and_upload_artifacts(
         if !artifact_patterns
             .iter()
             .any(|pattern| artifact_pattern_matches(pattern, &relative))
+            // Signing leaves these out too, so they would go out unsigned.
+            || (android_outputs::is_unfinished_package(&relative)
+                && !artifact_patterns
+                    .iter()
+                    .any(|pattern| pattern.contains("intermediates")))
             || !seen.insert(relative)
         {
             continue;
@@ -8891,8 +9024,9 @@ async fn scan_and_upload_artifacts(
 
     if artifacts.is_empty() {
         anyhow::bail!(
-            "artifact patterns matched no files: {}",
-            artifact_patterns.join(", ")
+            "artifact patterns matched no files: {}{}",
+            artifact_patterns.join(", "),
+            unnamed_apps_hint(workspace)
         );
     }
 
@@ -9119,9 +9253,10 @@ fn parse_head_commit_identity(raw: &str) -> oore_contract::ReportBuildIdentityRe
 /// Bundle's manifest, else the signed IPA's Info.plist.
 fn built_app_version(
     workspace: &Path,
+    artifact_patterns: &[String],
     ios_artifact_metadata: Option<&serde_json::Value>,
 ) -> Option<(Option<String>, i64)> {
-    if let Ok(manifest) = publish::find_bundle(workspace)
+    if let Ok(manifest) = android_outputs::find_bundle(workspace, artifact_patterns)
         .and_then(|bundle| oore_google_play::read_aab_manifest(&bundle))
         && manifest.version_code > 0
     {
@@ -9538,6 +9673,30 @@ mod tests {
     }
 
     #[test]
+    fn settings_for_another_framework_get_no_flutter_step() {
+        let workspace = TempDir::new("oore-other-framework");
+        let snapshot = json!({ "ui_execution_config": {
+            "platforms": ["android"],
+            "commands": { "pre_build": ["npm ci"], "build": [], "post_build": [] },
+            "platform_commands": { "android": "cd android && ./gradlew app:assembleRelease" },
+            "artifact_patterns": ["android/app/build/outputs/apk/**/*.apk"],
+        }});
+        let steps = || {
+            let plan = resolve_execution_plan(workspace.path(), &snapshot, false).unwrap();
+            plan.steps
+                .iter()
+                .map(|step| step.run.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            steps(),
+            ["npm ci", "cd android && ./gradlew app:assembleRelease"]
+        );
+        workspace.write("pubspec.yaml", "name: a\n");
+        assert_eq!(steps()[0], "flutter pub get");
+    }
+
+    #[test]
     fn v2_files_run_named_steps_through_the_same_plan() {
         let workspace = TempDir::new("oore-v2-plan-test");
         workspace.write(
@@ -9853,7 +10012,6 @@ mod tests {
                 "/Users/admin/oore-workspace/build/app/outputs/flutter-apk/app-release.apk"
                     .to_string(),
             ],
-            "apk",
             &inputs,
         );
         assert!(
@@ -9866,7 +10024,6 @@ mod tests {
 
         let bundle = super::android_vm_signing_script(
             &["/w/build/app/outputs/bundle/release/app-release.aab".to_string()],
-            "aab",
             &inputs,
         );
         assert!(bundle.contains("jarsigner -keystore \"$dir/keystore.jks\""));
@@ -10370,14 +10527,8 @@ mod secret_tests {
             key_alias: "upload".into(),
             key_password: "store-secret".into(),
         };
-        let report = sign_android_artifacts(
-            &root.join("workspace"),
-            root.path(),
-            "flutter build appbundle --release",
-            &inputs,
-            &toolchain,
-        )
-        .unwrap();
+        let report =
+            sign_android_artifacts(root.path(), vec![bundle.clone()], &inputs, &toolchain).unwrap();
         assert_eq!(
             report,
             AndroidSigningReport {
@@ -10389,21 +10540,15 @@ mod secret_tests {
 
         // Signed with the managed key already, as Gradle does with the
         // injected properties: checked, not signed again.
-        let report = sign_android_artifacts(
-            &root.join("workspace"),
-            root.path(),
-            "flutter build appbundle --release",
-            &inputs,
-            &toolchain,
-        )
-        .unwrap();
+        let report =
+            sign_android_artifacts(root.path(), vec![bundle.clone()], &inputs, &toolchain).unwrap();
         assert_eq!(report.resigned, 0);
         assert_eq!(fs::read(&bundle).unwrap(), signed_once);
 
         // The VM script makes the same check with the guest's tools.
         #[cfg(unix)]
         {
-            let script = android_vm_signing_script(&[bundle.display().to_string()], "aab", &inputs);
+            let script = android_vm_signing_script(&[bundle.display().to_string()], &inputs);
             let output = Command::new("/bin/sh")
                 .arg("-c")
                 .arg(&script)
@@ -10992,8 +11137,16 @@ mod workspace_cleanup_tests {
         assert!(files(&next).is_empty());
 
         // A runner that stopped here deletes the output at its next start.
+        // So it does a workspace that an outliving Gradle daemon made again.
+        fs::create_dir(&workspace).unwrap_or_default();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&workspace, fs::Permissions::from_mode(0o755)).unwrap();
+        }
         reconcile_stale_workspaces_with(root.path(), |_, _| Ok(())).unwrap();
         assert!(!output.path.exists());
+        assert!(!workspace.exists());
         drop(output);
         assert_eq!(files(elsewhere.path()), ["kept.key"]);
     }
@@ -11258,6 +11411,7 @@ mod file_publish_tests {
             &mut log_seq,
             PublishInputs {
                 workspace: dir,
+                artifact_patterns: &[],
                 signing_workspace: dir,
                 secrets: &Default::default(),
                 signed_ipa_path: None,
@@ -11540,7 +11694,7 @@ mod gradle_signing_tests {
 
         let restore = Command::new("/bin/sh")
             .arg("-c")
-            .arg(vm_gradle_signing_restore_script(&guest, &dir))
+            .arg(vm_gradle_signing_restore_script(&dir))
             .output()
             .unwrap();
         assert!(restore.status.success(), "{restore:?}");
@@ -11619,11 +11773,11 @@ mod built_app_version_tests {
             "ios_app": {"version": "2.5.1", "build_number": "12"}
         });
         assert_eq!(
-            built_app_version(&workspace, Some(&metadata)),
+            built_app_version(&workspace, &[], Some(&metadata)),
             Some((Some("2.5.1".to_string()), 12))
         );
-        assert_eq!(built_app_version(&workspace, None), None);
+        assert_eq!(built_app_version(&workspace, &[], None), None);
         let unnumbered = serde_json::json!({"ios_app": {"version": "2.5.1", "build_number": "x"}});
-        assert_eq!(built_app_version(&workspace, Some(&unnumbered)), None);
+        assert_eq!(built_app_version(&workspace, &[], Some(&unnumbered)), None);
     }
 }

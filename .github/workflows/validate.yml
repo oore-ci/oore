@@ -125,7 +125,7 @@ jobs:
               - 'rust-toolchain.toml'
               - '.github/actions/setup-rust/**'
             website:
-              - 'tools/website.commit'
+              - 'tools/site-revision.sh'
               - 'tools/website/**'
               - 'tools/stage-website.sh'
               - 'tools/sync-install-scripts.sh'
@@ -135,6 +135,7 @@ jobs:
               - 'scripts/google-key.sh'
               - 'docker/compose.yaml'
               - '.github/workflows/website.yml'
+              - '.github/workflows/publish-sites.yml'
               - '.github/workflows/release.yml'
             linux_cli:
               - 'rust-toolchain.toml'
@@ -313,9 +314,7 @@ jobs:
     if: needs.changes.outputs.website == 'true'
     uses: ./.github/workflows/website.yml
     with:
-      revision: ${{ github.sha }}
-      preview: true
-      rehearse: true
+      rehearse: ${{ github.sha }}
 
   extracted_web:
     needs: changes
