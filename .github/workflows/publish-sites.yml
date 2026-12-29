@@ -22,6 +22,10 @@ concurrency:
 
 env:
   CLOUDFLARE_ACCOUNT_ID: bf288a8d0e450c22157076593bc1f6be
+  # The same production deployments as the public domains, which answer 403
+  # to GitHub's runners.
+  OORE_SITE_ORIGIN: https://oore.pages.dev
+  OORE_DOCS_ORIGIN: https://oore-docs.pages.dev
 
 jobs:
   check:
@@ -45,16 +49,18 @@ jobs:
         run: |
           set -euo pipefail
           # Empty when the site has no such file yet: it then gets published.
+          # A site that cannot be read stops the run instead.
           live() {
-            curl -fsSL --retry 3 --max-time 30 "https://$1/version.json?run=$GITHUB_RUN_ID" |
-              jq -r '[.commit, .contracts // empty] | join(" ")' 2>/dev/null || true
+            local body
+            body="$(curl -fsSL --retry 3 --max-time 30 "$1/version.json?run=$GITHUB_RUN_ID")" || return 1
+            jq -r '[.commit, .contracts // empty] | join(" ")' <<<"$body" 2>/dev/null || true
           }
           website="$(bash tools/site-revision.sh website)"
           docs="$(bash tools/site-revision.sh docs)"
           # The API, CLI and pipeline reference pages come from core.
           contracts="$(git rev-parse HEAD:contracts)"
-          live_website="$(live oore.build)"
-          live_docs="$(live docs.oore.build)"
+          live_website="$(live "$OORE_SITE_ORIGIN")"
+          live_docs="$(live "$OORE_DOCS_ORIGIN")"
           echo "website: main $website, live ${live_website:-unknown}"
           echo "docs: main $docs $contracts, live ${live_docs:-unknown}"
           {
