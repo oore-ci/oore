@@ -4,6 +4,7 @@ members = [
   "crates/oore-cli-ui",
   "crates/oore-contract",
   "crates/oore-google-play",
+  "crates/oore-import",
   "crates/oore-ops",
   "crates/oore-runner",
   "crates/oored",

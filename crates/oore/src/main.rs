@@ -60,6 +60,7 @@ mod device_login;
 mod find_command;
 mod help;
 mod here;
+mod import_command;
 mod init_command;
 mod install_lock;
 mod install_manifest;
@@ -200,6 +201,8 @@ enum Commands {
     Doctor(DoctorArgs),
     /// Write a starter .oore.yaml for the Flutter app in a folder
     Init(WithJson<init_command::InitArgs>),
+    /// Write .oore.yaml from a Codemagic setup, and list what is left to do
+    Import(import_command::ImportArgs),
     /// Validate repository pipeline files and list a pipeline's workflows
     Pipeline(PipelineArgs),
     /// List, start, follow and explain builds
@@ -11754,6 +11757,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 })
             }
         }
+        Commands::Import(args) => import_command::handle_import(args),
         Commands::Pipeline(pipeline) => match pipeline.command {
             PipelineSubcommand::Validate(args) => handle_pipeline_validate(args),
             PipelineSubcommand::Plan(args) => handle_pipeline_plan(args),

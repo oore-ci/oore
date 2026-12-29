@@ -2458,6 +2458,7 @@ dependencies = [
  "libc",
  "oore-cli-ui",
  "oore-contract",
+ "oore-import",
  "oore-ops",
  "oore-runner",
  "rand 0.8.7",
@@ -2516,6 +2517,15 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "oore-import"
+version = "0.1.55"
+dependencies = [
+ "oore-contract",
+ "serde",
+ "serde_yaml",
 ]
 
 [[package]]
