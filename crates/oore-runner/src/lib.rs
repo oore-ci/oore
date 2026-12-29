@@ -368,8 +368,20 @@ fn prepare_runner_workspace_root() -> anyhow::Result<PathBuf> {
     fs::canonicalize(&path).context("failed to resolve runner workspace root")
 }
 
+/// The shell that runs a pipeline's commands. On a Mac `/bin/sh` is bash.
+/// On most Linux systems it is dash, which stops at `[[`, `source` and
+/// arrays, so the same file would build on one runner and not the other.
+fn repository_shell() -> &'static str {
+    const BASH: &str = "/bin/bash";
+    if cfg!(target_os = "linux") && Path::new(BASH).exists() {
+        BASH
+    } else {
+        "/bin/sh"
+    }
+}
+
 fn repository_shell_command(script: &str, workspace: &Path) -> tokio::process::Command {
-    let mut command = tokio::process::Command::new("/bin/sh");
+    let mut command = tokio::process::Command::new(repository_shell());
     command
         .args(["-c", script])
         .current_dir(workspace)
@@ -378,6 +390,22 @@ fn repository_shell_command(script: &str, workspace: &Path) -> tokio::process::C
         // the script started, not just the shell.
         .process_group(0);
     command
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod shell_tests {
+    use super::repository_shell_command;
+
+    #[tokio::test]
+    async fn a_linux_runner_runs_what_a_mac_runner_does() {
+        let dir = std::env::temp_dir();
+        let script = "[[ a == a ]] && list=(one two) && test \"${list[1]}\" = two";
+        let status = repository_shell_command(script, &dir)
+            .status()
+            .await
+            .unwrap();
+        assert!(status.success());
+    }
 }
 
 /// Stops a step: SIGTERM to its process group, then SIGKILL to whatever is

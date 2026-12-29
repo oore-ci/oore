@@ -221,10 +221,10 @@ fn environment(workflow: &Value, flow: &mut Flow, notes: &mut Notes) -> Vec<Stri
     }
     if !pins.is_empty() {
         notes.add(
-            NoteKind::Check,
+            NoteKind::Todo,
             Some(&name),
             format!(
-                "Codemagic installed {}. An Oore build uses what the runner has, so install those versions there.",
+                "Install {} on the runner. Codemagic installed those versions for each build; an Oore build uses what the runner has.",
                 pins.join(", ")
             ),
         );
