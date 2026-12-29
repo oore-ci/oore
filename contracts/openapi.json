@@ -8839,7 +8839,7 @@
           "App Stores"
         ],
         "summary": "List the crashes of a version",
-        "description": "The open crashes and ANRs Crashlytics counted in one version in the last 7 days, most devices first. Asks Crashlytics each time. Crashes of all versions are in `GET /v1/projects/{project_id}/version-use`. Requires project read access.",
+        "description": "The open crashes and ANRs Crashlytics counted in one version in the last 7 days, most devices first. With `non_fatal=true`, the errors the app caught and reported instead. Asks Crashlytics each time. Crashes of all versions are in `GET /v1/projects/{project_id}/version-use`. Requires project read access.",
         "operationId": "list_crashes",
         "parameters": [
           {
@@ -8867,6 +8867,15 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "name": "non_fatal",
+            "in": "query",
+            "description": "List non-fatal errors instead of crashes and ANRs",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           }
         ],
@@ -8925,7 +8934,7 @@
           "App Stores"
         ],
         "summary": "Get a crash",
-        "description": "One crash or ANR: how often it happened each day, in which versions, on which devices and systems, its newest reports and the stack trace of the newest one. Asks Crashlytics each time. Requires project read access.",
+        "description": "One crash, ANR or non-fatal error: how often it happened each day, in which versions, on which devices and systems, its newest reports and the stack trace of the newest one. Asks Crashlytics each time. Requires project read access.",
         "operationId": "get_crash",
         "parameters": [
           {
@@ -24391,7 +24400,7 @@
       },
       "CrashReport": {
         "type": "object",
-        "description": "One crash or ANR of an app: what Crashlytics counts of it, over the last\n7 days, and its newest reports.",
+        "description": "One crash, ANR or caught error of an app: what Crashlytics counts of it, over the last\n7 days, and its newest reports.",
         "required": [
           "issue",
           "state",
@@ -24576,12 +24585,22 @@
               "$ref": "#/components/schemas/CrashlyticsIssue"
             },
             "description": "Open crashes and ANRs of the last 7 days in every version, most\ndevices first, up to 25."
+          },
+          "non_fatals": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/CrashlyticsIssue"
+            },
+            "description": "The same of errors the app caught and reported, after which it went\non. Absent until they were read."
           }
         }
       },
       "CrashlyticsIssue": {
         "type": "object",
-        "description": "An open crash or ANR of an app, in whichever versions it happens.",
+        "description": "An open crash, ANR or caught error of an app, in whichever versions it happens.",
         "required": [
           "id",
           "kind",
@@ -24617,7 +24636,7 @@
           },
           "kind": {
             "type": "string",
-            "description": "`crash` or `anr`."
+            "description": "`crash`, `anr`, or `non_fatal`: an error the app caught and reported."
           },
           "last_seen_at": {
             "type": [
@@ -28229,7 +28248,7 @@
       },
       "ListCrashesResponse": {
         "type": "object",
-        "description": "`GET /v1/projects/{project_id}/crashes`: the open crashes and ANRs of one\nversion in the last 7 days, most devices first, up to 100.",
+        "description": "`GET /v1/projects/{project_id}/crashes`: the open crashes and ANRs of one\nversion, or its non-fatal errors, in the last 7 days, most devices first, up to 100.",
         "required": [
           "crashes"
         ],

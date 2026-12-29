@@ -15,7 +15,7 @@ use oore_contract::{
     StoreVersionUse, VersionComparison, VersionIssue, VersionUse,
 };
 use oore_google_play::crashlytics::{
-    AppReport, Crashlytics, CrashlyticsError, IssueReport, Span, VersionDays, VersionReport,
+    AppReport, Crashlytics, CrashlyticsError, IssueReport, Listed, Span, VersionDays, VersionReport,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, SqlitePool};
@@ -291,7 +291,7 @@ fn new_issues(
         .map(|issue| VersionIssue {
             regressed: back.contains(&issue.id),
             id: issue.id,
-            kind: kind(issue.is_anr),
+            kind: issue.kind.as_str().to_string(),
             title: issue.title,
             subtitle: issue.subtitle,
             devices: issue.users,
@@ -315,10 +315,20 @@ async fn test_days(crashlytics: &Crashlytics<'_>, span: Span) -> Vec<VersionDays
         })
 }
 
+/// The errors the app caught. Nothing else needs them, so the read goes on
+/// without.
+async fn non_fatals(crashlytics: &Crashlytics<'_>, span: Span) -> Option<Vec<IssueReport>> {
+    crashlytics
+        .top_issues(span, Listed::NonFatals)
+        .await
+        .inspect_err(|error| warn!(%error, "the non-fatal errors could not be read"))
+        .ok()
+}
+
 pub(crate) fn kept_issue(issue: IssueReport) -> CrashlyticsIssue {
     CrashlyticsIssue {
         id: issue.id,
-        kind: kind(issue.is_anr),
+        kind: issue.kind.as_str().to_string(),
         title: issue.title,
         subtitle: issue.subtitle,
         devices: issue.users,
@@ -330,10 +340,6 @@ pub(crate) fn kept_issue(issue: IssueReport) -> CrashlyticsIssue {
     }
 }
 
-fn kind(is_anr: bool) -> String {
-    if is_anr { "anr" } else { "crash" }.to_string()
-}
-
 /// The crashes of an app as they are kept: by date, since what a page shows
 /// moves on with the day.
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -341,23 +347,32 @@ struct KeptCrashes {
     crash_free_users: Option<f64>,
     days: BTreeMap<NaiveDate, f64>,
     issues: Vec<CrashlyticsIssue>,
+    /// Absent in what an older Oore kept, and when Crashlytics did not say.
+    non_fatals: Option<Vec<CrashlyticsIssue>>,
+}
+
+/// The ones most devices have.
+fn most_met(mut issues: Vec<IssueReport>) -> Vec<CrashlyticsIssue> {
+    issues.sort_by_key(|issue| Reverse((issue.users, issue.events)));
+    issues.truncate(TOP_ISSUES);
+    issues.into_iter().map(kept_issue).collect()
 }
 
 impl KeptCrashes {
     fn new(
         week: AppReport,
         days: &BTreeMap<NaiveDate, AppReport>,
-        mut issues: Vec<IssueReport>,
+        issues: Vec<IssueReport>,
+        non_fatals: Option<Vec<IssueReport>>,
     ) -> Self {
-        issues.sort_by_key(|issue| Reverse((issue.users, issue.events)));
-        issues.truncate(TOP_ISSUES);
         Self {
             crash_free_users: week.crash_free_users,
             days: days
                 .iter()
                 .filter_map(|(day, of)| Some((*day, of.crash_free_users?)))
                 .collect(),
-            issues: issues.into_iter().map(kept_issue).collect(),
+            issues: most_met(issues),
+            non_fatals: non_fatals.map(most_met),
         }
     }
 
@@ -366,6 +381,7 @@ impl KeptCrashes {
             crash_free_users: self.crash_free_users,
             crash_free_days: days.iter().map(|day| self.days.get(day).copied()).collect(),
             issues: self.issues,
+            non_fatals: self.non_fatals,
         }
     }
 }
@@ -390,18 +406,19 @@ async fn read(
         start: unread.start.min(shown.start),
         ..unread
     };
-    let (in_use, all, version_days, app_days, app_week, issues, test_days) = tokio::try_join!(
+    let (in_use, all, version_days, app_days, app_week, issues, non_fatals, test_days) = tokio::try_join!(
         crashlytics.versions(week),
         crashlytics.all_versions(week),
         crashlytics.version_days(unread),
         crashlytics.app_days(app_span),
         crashlytics.app(week),
-        crashlytics.top_issues(week),
+        crashlytics.top_issues(week, Listed::CrashesAndAnrs),
+        async { Ok(non_fatals(&crashlytics, week).await) },
         async { Ok(test_days(&crashlytics, shown).await) },
     )?;
     let released = released(&state.db, app).await?;
     let versions = merge(in_use, all, &released);
-    let crashes = KeptCrashes::new(app_week, &app_days, issues);
+    let crashes = KeptCrashes::new(app_week, &app_days, issues, non_fatals);
     // The versions in use come last: they are the ones to keep of the two.
     let mut days: Vec<_> = test_days
         .into_iter()
@@ -433,8 +450,8 @@ async fn read(
         if at < NEWEST {
             let name = format!("{} ({})", version.name, version.build);
             let (issues, returned) = tokio::try_join!(
-                crashlytics.issues(week, &name, false),
-                crashlytics.issues(week, &name, true),
+                crashlytics.issues(week, &name, Listed::CrashesAndAnrs, false),
+                crashlytics.issues(week, &name, Listed::CrashesAndAnrs, true),
             )?;
             of.new_issues = Some(new_issues(version, issues, returned));
             // A version out for two days compares with two days of another.
@@ -643,6 +660,8 @@ pub async fn get_project_version_use(
 
 #[cfg(test)]
 mod tests {
+    use oore_google_play::crashlytics::Kind;
+
     use super::*;
 
     const TODAY: &str = "2026-12-24";
@@ -719,19 +738,27 @@ mod tests {
         assert_eq!(comparison(&versions[3], &versions), None);
     }
 
-    #[test]
-    fn only_issues_first_seen_or_back_in_the_version_are_new_to_it() {
-        let issue = |id: &str, first: &str, users: i64| IssueReport {
+    fn issue(id: &str, kind: Kind) -> IssueReport {
+        IssueReport {
             id: id.into(),
             title: String::new(),
             subtitle: String::new(),
-            is_anr: id == "anr",
-            first_seen_version: Some(first.into()),
+            kind,
+            first_seen_version: None,
             last_seen_version: None,
             last_seen_at: None,
             events: None,
-            users: Some(users),
+            users: None,
             url: None,
+        }
+    }
+
+    #[test]
+    fn only_issues_first_seen_or_back_in_the_version_are_new_to_it() {
+        let issue = |id: &str, first: &str, users: i64| IssueReport {
+            first_seen_version: Some(first.into()),
+            users: Some(users),
+            ..issue(id, if id == "anr" { Kind::Anr } else { Kind::Crash })
         };
         let new = new_issues(
             &version("2.4.0", "141", 1, 1.0),
@@ -828,6 +855,7 @@ mod tests {
             measured(0.99),
             &BTreeMap::from([(day("2026-12-23"), measured(0.98))]),
             Vec::new(),
+            Some(vec![issue("caught", Kind::NonFatal)]),
         );
         let found = Found {
             versions: vec![own],
@@ -857,6 +885,8 @@ mod tests {
         let crashes = ios.crashes.as_ref().unwrap();
         assert_eq!(crashes.crash_free_users, Some(0.99));
         assert_eq!(crashes.crash_free_days[11..], [None, Some(0.98), None]);
+        assert_eq!(crashes.issues, []);
+        assert_eq!(crashes.non_fatals.as_ref().unwrap()[0].kind, "non_fatal");
         assert_eq!(ios.read_at, Some(70));
         assert_eq!(ios.error.as_deref(), Some("The API is off"));
 
