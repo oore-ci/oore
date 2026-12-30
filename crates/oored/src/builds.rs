@@ -510,8 +510,10 @@ async fn settle_for_linux(
         .filter(|platform| **platform != BuildPlatform::Android)
         .map(oore_contract::pipeline_config::platform_title)
         .collect();
+    // Also when the pipeline knows of Android alone: the file at this commit
+    // may have gained an iOS target since, and the runner would refuse it.
+    snapshot["selected_platforms"] = serde_json::json!([BuildPlatform::Android]);
     if !left_out.is_empty() {
-        snapshot["selected_platforms"] = serde_json::json!([BuildPlatform::Android]);
         snapshot["platform_note"] = serde_json::json!(format!(
             "Android only: {} needs a Mac runner, and none is connected. Add one in Settings > Runners to build it",
             left_out.join(" and ")
@@ -3514,6 +3516,18 @@ mod tests {
         // Asked for Android alone: nothing was left out.
         let snapshot = settle(&both, Some("android")).await;
         assert_eq!(snapshot["runs_on"], serde_json::json!(["linux"]));
+        assert!(snapshot.get("platform_note").is_none());
+
+        // The pipeline knows of Android alone, and its file may ask for more.
+        let android = PipelineExecutionConfig {
+            platforms: vec![BuildPlatform::Android],
+            ..Default::default()
+        };
+        let snapshot = settle(&android, None).await;
+        assert_eq!(
+            snapshot["selected_platforms"],
+            serde_json::json!(["android"])
+        );
         assert!(snapshot.get("platform_note").is_none());
 
         // Nothing here builds on Linux, and a named machine is the user's choice.

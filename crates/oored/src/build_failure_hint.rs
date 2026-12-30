@@ -148,6 +148,30 @@ const PATTERNS: &[Pattern] = &[
         ),
     },
     Pattern {
+        needle: "or higher to enable null safety",
+        category: "flutter",
+        cause: "The app is from before Dart's null safety, and the runner's Flutter no longer builds such apps.",
+        fix: Some(
+            "Pin the Flutter the app was last built with (2.x or older): `flutter: <version>` under `app:` in the pipeline file, or a .fvmrc.",
+        ),
+    },
+    Pattern {
+        needle: "signingconfigdata.storefile' specifies file",
+        category: "signing",
+        cause: "The app's Gradle file signs this build with a keystore that is not in the repository.",
+        fix: Some(
+            "Add an Android keystore to the pipeline in Oore, which then signs the build, or make the Gradle file skip signing when its key file is missing.",
+        ),
+    },
+    Pattern {
+        needle: "gradle build daemon disappeared unexpectedly",
+        category: "gradle",
+        cause: "Gradle was killed mid-build, most often because the runner ran out of memory.",
+        fix: Some(
+            "Run fewer builds at once on the runner or give it more memory. A large `-Xmx` in android/gradle.properties can ask for more than the runner has.",
+        ),
+    },
+    Pattern {
         needle: "java heap space",
         category: "gradle",
         cause: "Gradle ran out of memory.",
@@ -554,6 +578,31 @@ mod tests {
             "lib/auth.dart:6:6: Error: Error when reading 'lib/auth.freezed.dart': No such file or directory",
         ]);
         assert!(hint.fix.unwrap().contains("build_runner"));
+    }
+
+    #[test]
+    fn an_app_that_signs_with_a_key_it_does_not_ship_is_told_so() {
+        // As miru fails: its debug build signs with the release key.
+        let hint = hint_of(&[
+            "* What went wrong:",
+            "A problem was found with the configuration of task ':app:packageDebug' (type 'PackageApplication').",
+            "  - In plugin 'com.android.internal.version-check' type 'com.android.build.gradle.tasks.PackageApplication' property 'signingConfigData.signingConfigData.storeFile' specifies file '/w/android/app/key.jks' which doesn't exist.",
+        ]);
+        assert_eq!(hint.category, "signing");
+
+        // As FlutterDouBan fails on today's Flutter.
+        let hint = hint_of(&[
+            r#"The lower bound of "sdk: '>=2.1.0 <3.0.0'" must be 2.12.0'"#,
+            "or higher to enable null safety.",
+        ]);
+        assert!(hint.cause.contains("null safety"));
+
+        // As localsend fails on a runner with too little memory.
+        let hint = hint_of(&[
+            "* What went wrong:",
+            "Gradle build daemon disappeared unexpectedly (it may have been killed or may have crashed)",
+        ]);
+        assert!(hint.cause.contains("out of memory"));
     }
 
     #[test]
