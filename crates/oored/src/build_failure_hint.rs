@@ -101,6 +101,15 @@ const PATTERNS: &[Pattern] = &[
         cause: "pod install failed.",
         fix: Some("Run `pod install --repo-update` in ios/ locally to see the full error."),
     },
+    // Before "version solving failed": pub ends this line with it too.
+    Pattern {
+        needle: "from path which doesn't exist",
+        category: "flutter",
+        cause: "A package the app takes from a folder is not in the checkout.",
+        fix: Some(
+            "If the folder is a Git submodule, check that the runner can read its repository. Otherwise commit the folder, or add a step that fetches it.",
+        ),
+    },
     Pattern {
         needle: "version solving failed",
         category: "dart",
@@ -171,6 +180,23 @@ const PATTERNS: &[Pattern] = &[
             "Run fewer builds at once on the runner or give it more memory. A large `-Xmx` in android/gradle.properties can ask for more than the runner has.",
         ),
     },
+    // After the generated-code patterns above: those name the better fix.
+    Pattern {
+        needle: "error: error when reading '",
+        category: "dart",
+        cause: "The app imports a file that is not in the repository, often a settings or keys file that Git ignores.",
+        fix: Some(
+            "Add a step before the build that writes the file, with its values kept as secrets in Oore.",
+        ),
+    },
+    Pattern {
+        needle: "null cannot be cast to non-null type kotlin.string",
+        category: "gradle",
+        cause: "The app's Gradle file reads a value that is not there, most often from android/key.properties, which the repository does not ship.",
+        fix: Some(
+            "Make the Gradle file sign only when key.properties exists, and add the keystore to the pipeline in Oore, which then signs the build.",
+        ),
+    },
     Pattern {
         needle: "java heap space",
         category: "gradle",
@@ -195,30 +221,6 @@ const PATTERNS: &[Pattern] = &[
         category: "gradle",
         cause: "An Android SDK license has not been accepted on the runner.",
         fix: Some("Run `flutter doctor --android-licenses` on the runner."),
-    },
-    Pattern {
-        needle: ".g.dart': no such file or directory",
-        category: "dart",
-        cause: "The app needs code that build_runner generates, and no step generated it.",
-        fix: Some(
-            "Add a step before the build: `dart run build_runner build --delete-conflicting-outputs`.",
-        ),
-    },
-    Pattern {
-        needle: ".freezed.dart': no such file or directory",
-        category: "dart",
-        cause: "The app needs code that build_runner generates, and no step generated it.",
-        fix: Some(
-            "Add a step before the build: `dart run build_runner build --delete-conflicting-outputs`.",
-        ),
-    },
-    Pattern {
-        needle: "java heap space",
-        category: "gradle",
-        cause: "Gradle ran out of memory.",
-        fix: Some(
-            "Raise the limit in android/gradle.properties, for example `org.gradle.jvmargs=-Xmx4g`.",
-        ),
     },
     Pattern {
         needle: "status code 429",
@@ -578,6 +580,12 @@ mod tests {
             "lib/auth.dart:6:6: Error: Error when reading 'lib/auth.freezed.dart': No such file or directory",
         ]);
         assert!(hint.fix.unwrap().contains("build_runner"));
+
+        // As GitJournal fails: lib/.env.dart is for each developer to write.
+        let hint = hint_of(&[
+            "lib/error_reporting.dart:12:8: Error: Error when reading 'lib/.env.dart': No such file or directory",
+        ]);
+        assert!(hint.cause.contains("not in the repository"));
     }
 
     #[test]
@@ -596,6 +604,19 @@ mod tests {
             "or higher to enable null safety.",
         ]);
         assert!(hint.cause.contains("null safety"));
+
+        // As ollama-app fails: it casts keystoreProperties["keyAlias"].
+        let hint = hint_of(&[
+            "* What went wrong:",
+            "null cannot be cast to non-null type kotlin.String",
+        ]);
+        assert!(hint.cause.contains("key.properties"));
+
+        // As harmonoid fails without its submodule.
+        let hint = hint_of(&[
+            r#"Because harmonoid depends on taglib from path which doesn't exist (could not find package taglib at "external/taglib/taglib"), version solving failed."#,
+        ]);
+        assert!(hint.fix.unwrap().contains("submodule"));
 
         // As localsend fails on a runner with too little memory.
         let hint = hint_of(&[
