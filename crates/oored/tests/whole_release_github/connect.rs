@@ -418,7 +418,10 @@ async fn webhooks_about_the_installation_are_followed_without_a_sync() {
         (accounts().await == ["acme", "mona"]).then_some(())
     })
     .await;
-    assert_eq!(repositories().await, ["acme/app", "mona/notes"]);
+    wait_for("Oore to list the new installation's repository", || async {
+        (repositories().await == ["acme/app", "mona/notes"]).then_some(())
+    })
+    .await;
 
     // The first account uninstalls the app: its installation and its
     // repositories go, and the app made from one has no source any more.

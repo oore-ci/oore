@@ -185,8 +185,9 @@ async fn a_token_of_a_reporter_builds_and_is_refused_the_status_once() {
     // stopped asking about the first: no status, and no try after try.
     let requests = &lab.gitlab.served.shared.requests;
     let posts_for = |sha: &str| requests.matching("POST", &format!("*/statuses/{sha}"));
-    wait_for("the refusal for the second commit", || async {
-        (!posts_for(&second_sha).is_empty()).then_some(())
+    // Reports are sent beside the build, so neither commit's comes first.
+    wait_for("the refusals for both commits", || async {
+        (!posts_for(&second_sha).is_empty() && !posts_for(&first_sha).is_empty()).then_some(())
     })
     .await;
     let first_posts = posts_for(&first_sha);
