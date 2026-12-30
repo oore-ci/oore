@@ -91,6 +91,28 @@ impl AppStarter {
     }
 }
 
+/// The command name [`DetectedApp::in_folder`] looks for.
+const INSTALL_PACKAGES: &str = "Install packages";
+
+/// Lock files of the JavaScript package managers.
+pub const LOCK_FILES: [&str; 6] = [
+    "package-lock.json",
+    "npm-shrinkwrap.json",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+    "bun.lock",
+    "bun.lockb",
+];
+
+/// The folders above `folder`, nearest first, down to the repository's own,
+/// which is the empty path.
+pub fn folders_above(folder: &str) -> impl Iterator<Item = &str> {
+    std::iter::successors(Some(folder.trim_matches('/')), |folder| {
+        (!folder.is_empty()).then(|| folder.rsplit_once('/').map_or("", |(above, _)| above))
+    })
+    .skip(1)
+}
+
 /// Texts of repository files by path. A file that is there but was not read,
 /// such as a lock file, has an empty text.
 pub type AppFiles = BTreeMap<String, String>;
@@ -121,6 +143,48 @@ pub struct DetectedApp {
     pub framework: AppFramework,
     pub name: Option<String>,
     pub starters: Vec<AppStarter>,
+}
+
+impl DetectedApp {
+    /// Whether the app is a JavaScript one with no lock file of its own. In
+    /// a monorepo that file, and so the packages of every app, belong to a
+    /// folder above.
+    pub fn is_unlocked(&self, files: &AppFiles) -> bool {
+        files.contains_key("package.json")
+            && !LOCK_FILES.iter().any(|name| files.contains_key(*name))
+    }
+
+    /// The same app in `folder` of its repository. `workspace` is the nearest
+    /// folder above with a lock file and its files, for an app that
+    /// [has none](Self::is_unlocked).
+    pub fn in_folder(mut self, folder: &str, workspace: Option<(&str, &AppFiles)>) -> Self {
+        self.starters = self
+            .starters
+            .into_iter()
+            .map(|starter| starter.in_folder(folder))
+            .collect();
+        let Some((above, files)) = workspace else {
+            return self;
+        };
+        let package = files
+            .get("package.json")
+            .and_then(|text| serde_json::from_str(text).ok())
+            .unwrap_or_default();
+        let install = install_command(files, &package);
+        for command in self
+            .starters
+            .iter_mut()
+            .flat_map(|starter| &mut starter.prepare)
+            .filter(|command| command.name == INSTALL_PACKAGES)
+        {
+            command.run = if above.is_empty() {
+                install.to_string()
+            } else {
+                format!("cd {} && {install}", shell_word(above))
+            };
+        }
+        self
+    }
 }
 
 /// The build files of the Gradle modules in `files`' settings, which
@@ -272,10 +336,7 @@ fn detect_javascript(files: &AppFiles) -> Option<DetectedApp> {
     let has_android = ["android/app/build.gradle", "android/app/build.gradle.kts"]
         .iter()
         .any(|name| files.contains_key(*name));
-    let mut prepare = vec![command(
-        "Install packages",
-        install_command(files, &package),
-    )];
+    let mut prepare = vec![command(INSTALL_PACKAGES, install_command(files, &package))];
     // What `npm init` writes always fails.
     if script("test").is_some_and(|test| !test.contains("no test specified")) {
         prepare.push(command("Tests", "npm test"));
@@ -550,5 +611,52 @@ mod tests {
             )])),
             None
         );
+    }
+
+    #[test]
+    fn a_monorepo_installs_its_packages_where_the_lock_file_is() {
+        let files = AppFiles::from([
+            (
+                "package.json".to_string(),
+                r#"{"dependencies":{"react-native":"0.84"},"scripts":{"test":"jest"}}"#.to_string(),
+            ),
+            ("android/app/build.gradle".to_string(), String::new()),
+        ]);
+        let app = detect(&files).unwrap();
+        assert!(app.is_unlocked(&files));
+        let workspace = AppFiles::from([
+            (
+                "package.json".to_string(),
+                r#"{"packageManager":"yarn@4.9.2"}"#.to_string(),
+            ),
+            ("yarn.lock".to_string(), String::new()),
+        ]);
+        let runs = |app: DetectedApp| {
+            app.starters[0]
+                .prepare
+                .iter()
+                .map(|command| command.run.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            runs(app.clone().in_folder("apps/mobile", Some(("", &workspace)))),
+            ["yarn install --immutable", "cd apps/mobile && npm test"]
+        );
+        assert_eq!(
+            runs(
+                app.clone()
+                    .in_folder("js/apps/mobile", Some(("js", &workspace)))
+            )[0],
+            "cd js && yarn install --immutable"
+        );
+        assert_eq!(
+            runs(app.in_folder("mobile", None))[0],
+            "cd mobile && npm install"
+        );
+        assert_eq!(
+            folders_above("js/apps/mobile").collect::<Vec<_>>(),
+            ["js/apps", "js", ""]
+        );
+        assert_eq!(folders_above("").count(), 0);
     }
 }
