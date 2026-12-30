@@ -98,11 +98,20 @@ async fn a_revoked_key_is_reported_as_not_accepted_on_the_test_and_on_the_app() 
     assert_eq!(tested["problem"]["fix_url"], KEYS_PAGE);
 
     // The app's page shows the same, from the test and from the next read.
-    let stores = stage.owner.stores(&stage.app).await;
+    // A read of the app's numbers that started with the connection may
+    // still be going, and the page shows no problem until it ends.
+    let mut stores = stage.owner.stores(&stage.app).await;
+    for _ in 0..100 {
+        if stores["app_store"]["status"]["problem"]["code"] == "key_invalid" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        stores = stage.owner.stores(&stage.app).await;
+    }
     assert_eq!(stores["app_store"]["last_check"]["ok"], false);
     assert_eq!(
-        stores["app_store"]["status"]["problem"]["code"],
-        "key_invalid"
+        stores["app_store"]["status"]["problem"]["code"], "key_invalid",
+        "{stores:#}"
     );
 
     let synced = stage.owner.sync_stores(&stage.app).await;

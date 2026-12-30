@@ -277,7 +277,7 @@ async fn keep(
     repository_id: &str,
     seen: Result<Seen, String>,
 ) -> Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let same: bool = sqlx::query_scalar(
         "SELECT COUNT(*) > 0 FROM projects WHERE id = ?1 AND repository_id = ?2",
     )
