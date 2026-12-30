@@ -726,8 +726,9 @@ pub async fn test_project_google_play_connection(
         .build()
         .map_err(|e| store_error("Failed to start the Google Play check", e))?;
     let outcome = crate::pipeline_publish::check_play_credentials(
+        &state.db,
         &http,
-        crate::pipeline_publish::PLAY_API_BASE,
+        &oore_google_play::play_api_base(),
         &name,
         service_account.as_ref().map(|value| value.as_str()),
         package_name.as_deref(),

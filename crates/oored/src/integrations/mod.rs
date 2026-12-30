@@ -679,7 +679,7 @@ pub(crate) async fn delete_integration_records(
     pool: &sqlx::SqlitePool,
     id: &str,
 ) -> Result<bool, sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let repository_ids = sqlx::query_scalar::<_, String>(
         "SELECT r.id FROM integration_repositories r \
          JOIN integration_installations i ON i.id = r.installation_id \

@@ -263,7 +263,15 @@ impl ReleaseError {
             ReleaseError::Conflict(message) => conflict("invalid_release_state", message),
             ReleaseError::Store(error) => {
                 warn!(error = %error, "store rejected release change");
-                bad_gateway("store_rejected", store_rejection_message(&error))
+                let mut failure = bad_gateway("store_rejected", store_rejection_message(&error));
+                // Google asked to wait: the same request may pass later.
+                if error
+                    .downcast_ref::<oore_google_play::PlayApiError>()
+                    .is_some_and(|refused| refused.status.as_u16() == 429)
+                {
+                    failure.1.0.retryable = Some(true);
+                }
+                failure
             }
             ReleaseError::Db(error) => {
                 error!(error = %error, "release store error");
@@ -338,6 +346,10 @@ impl NewRelease {
         }
     }
 }
+
+/// Why a rollout change Play Console holds shows as blocked.
+const HELD_CHANGE_REASON: &str = "Play Console holds this rollout change until someone sends it for review. \
+     Open Publishing overview in Play Console and press Send for review, then mark it sent here.";
 
 /// A requested state or fraction change.
 pub struct ReleaseChange {
@@ -494,6 +506,17 @@ pub(crate) fn allowed_actions(
             ReleaseAction::Complete,
         ),
         (manage && awaiting, ReleaseAction::Approve),
+        // Google Play: read the track and the crash rate now, not at the
+        // rollout monitor's next pass.
+        (
+            operate
+                && release.store == ReleaseStore::GooglePlay
+                && matches!(
+                    state,
+                    ReleaseState::Rolling | ReleaseState::Paused | ReleaseState::Halted
+                ),
+            ReleaseAction::Retry,
+        ),
         // Re-read the store now: anything the monitor is still waiting on.
         (
             operate
@@ -506,8 +529,12 @@ pub(crate) fn allowed_actions(
                     )),
             ReleaseAction::Retry,
         ),
+        // Apple takes the request only for a version it holds for the developer.
         (
-            manage && app_store && state == ReleaseState::Approved,
+            manage
+                && app_store
+                && state == ReleaseState::Approved
+                && release.store_status.as_deref() == Some("PENDING_DEVELOPER_RELEASE"),
             ReleaseAction::ReleaseNow,
         ),
         (
@@ -1054,6 +1081,7 @@ pub async fn transition_release(
     }
     let reason = clean_reason(reason);
 
+    let mut held = false;
     if !change.from_store
         && let Some(store_change) = store_change(from, to, to_fraction)
     {
@@ -1061,11 +1089,19 @@ pub async fn transition_release(
             Some(min_day) => StoreChange::CompletePhasedEarly { min_day },
             None => store_change,
         };
-        deps.store
-            .apply(&current, store_change)
-            .await
-            .map_err(ReleaseError::Store)?;
+        match deps.store.apply(&current, store_change).await {
+            Ok(()) => {}
+            Err(error) if error.is::<crate::release_store::HeldForReview>() => held = true,
+            Err(error) => return Err(ReleaseError::Store(error)),
+        }
     }
+    // Play took the change and holds it: users get it once someone sends it
+    // for review, so it is recorded as an upload Play holds is, not as made.
+    let (to, reason) = if held {
+        (ReleaseState::Blocked, Some(HELD_CHANGE_REASON.to_string()))
+    } else {
+        (to, reason)
+    };
 
     let now = now_unix();
     let mut next = current.clone();
@@ -1358,17 +1394,56 @@ pub(crate) async fn run_rollout_tick(
     now: i64,
     batch: i64,
 ) -> anyhow::Result<()> {
+    run_rollout_pass(deps, now, batch, None).await
+}
+
+/// "Check the store again now" for a Google Play release: reads it from Play
+/// and checks its crash rate at once instead of at the monitor's next pass.
+/// A breach halts the rollout as the monitor does; no rollout step is taken.
+pub(crate) async fn check_play_release_now(
+    deps: ReleaseDeps<'_>,
+    release: &Release,
+    actor: &ReleaseActor,
+    now: i64,
+) -> Result<Release, ReleaseError> {
+    let synced = sync_release_with_store(deps, release, now)
+        .await
+        .map_err(ReleaseError::Store)?;
+    run_rollout_pass(deps, now, 1, Some(&release.id))
+        .await
+        .map_err(ReleaseError::Db)?;
+    audit(
+        deps.pool,
+        "release_retried",
+        &release.id,
+        actor,
+        serde_json::json!({ "actor_email": actor.email(), "state": synced.state }),
+    )
+    .await;
+    load_release(deps.pool, &release.id).await
+}
+
+/// The monitor's pass. With `only`, it is the health check of that one
+/// release, already synced by the caller: made now whenever the last one
+/// was, and without the due step.
+async fn run_rollout_pass(
+    deps: ReleaseDeps<'_>,
+    now: i64,
+    batch: i64,
+    only: Option<&str>,
+) -> anyhow::Result<()> {
     // Due steps first, then the releases checked longest ago, so releases
     // that only need a sync never crowd out a due step.
     let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "{RELEASE_SELECT} WHERE r.state IN ('rolling', 'paused', 'halted') \
-         AND r.store = 'google_play' \
+         AND r.store = 'google_play' AND (?3 IS NULL OR r.id = ?3) \
          ORDER BY CASE WHEN r.state = 'rolling' AND r.next_step_at <= ?2 THEN 0 ELSE 1 END, \
          COALESCE(r.store_checked_at, 0) \
          LIMIT ?1"
     )))
     .bind(batch)
     .bind(now)
+    .bind(only)
     .fetch_all(deps.pool)
     .await?;
 
@@ -1386,7 +1461,10 @@ pub(crate) async fn run_rollout_tick(
             && release.next_step_at.is_some_and(|at| at <= now);
 
         // Always check before a step, so a discarded release is never re-added.
-        if step_due || store_checked_at.is_none_or(|at| now - at >= HEALTH_CHECK_INTERVAL_SECS) {
+        if only.is_none()
+            && (step_due
+                || store_checked_at.is_none_or(|at| now - at >= HEALTH_CHECK_INTERVAL_SECS))
+        {
             match sync_release_with_store(deps, &release, now).await {
                 Ok(synced)
                     if synced.state != release.state
@@ -1409,7 +1487,8 @@ pub(crate) async fn run_rollout_tick(
 
         let mut health_error: Option<String> = row.get("health_error");
         if let Some(threshold) = release.policy.crash_rate_threshold
-            && checked_at.is_none_or(|at| now - at >= HEALTH_CHECK_INTERVAL_SECS)
+            && (only.is_some()
+                || checked_at.is_none_or(|at| now - at >= HEALTH_CHECK_INTERVAL_SECS))
         {
             match deps.store.crash_rate(&release).await {
                 Ok(rate) => {
@@ -1494,7 +1573,11 @@ pub(crate) async fn run_rollout_tick(
             continue;
         }
 
-        if !release.next_step_at.is_some_and(|at| at <= now) || release.awaiting_approval {
+        // A check someone asked for never raises a rollout.
+        if only.is_some()
+            || !release.next_step_at.is_some_and(|at| at <= now)
+            || release.awaiting_approval
+        {
             continue;
         }
         // A freeze holds scheduled steps too; the step is taken once lifted.
@@ -1875,6 +1958,13 @@ pub async fn release_action(
     }
 
     let deps = ReleaseDeps::from(&*state);
+    if action == ReleaseAction::Retry && current.store == ReleaseStore::GooglePlay {
+        let mut release = check_play_release_now(deps, &current, &user_actor(&auth), now_unix())
+            .await
+            .map_err(ReleaseError::into_api)?;
+        set_allowed_actions(&role, &mut release);
+        return Ok(Json(release));
+    }
     // Act on the release as the store has it, not as Oore last saw it.
     let current = if current.store == ReleaseStore::GooglePlay && !current.state.is_terminal() {
         match sync_release_with_store(deps, &current, now_unix()).await {
@@ -2221,6 +2311,8 @@ pub(crate) mod tests {
         pub(crate) promote_fails: Mutex<bool>,
         crash_rate: Mutex<Option<f64>>,
         apply_fails: Mutex<bool>,
+        /// Play takes each change and holds it for a manual review.
+        apply_held: Mutex<bool>,
         crash_rate_fails: Mutex<bool>,
         observed: Mutex<Option<StoreObservation>>,
         /// When set, the next `apply` signals `entered`, then waits for this before recording.
@@ -2253,6 +2345,9 @@ pub(crate) mod tests {
                     gate.notified().await;
                 }
                 self.changes.lock().unwrap().push(change);
+                if *self.apply_held.lock().unwrap() {
+                    return Err(crate::release_store::HeldForReview.into());
+                }
                 Ok(())
             })
         }
@@ -2801,7 +2896,8 @@ pub(crate) mod tests {
             [
                 ReleaseAction::Pause,
                 ReleaseAction::Halt,
-                ReleaseAction::Approve
+                ReleaseAction::Approve,
+                ReleaseAction::Retry
             ]
         );
         let blocked = ctx
@@ -3064,7 +3160,7 @@ pub(crate) mod tests {
         };
         use ReleaseAction::{
             AttachSchedule, Complete, DetachSchedule, Halt, MarkRejected, MarkSentForReview, Pause,
-            Raise, Resume,
+            Raise, Resume, Retry,
         };
         let viewer = EffectiveProjectRole::Member(ProjectRole::Viewer);
         let developer = EffectiveProjectRole::Member(ProjectRole::Developer);
@@ -3104,23 +3200,24 @@ pub(crate) mod tests {
         for (role, rel, expected) in [
             (&viewer, &release, vec![]),
             (&EffectiveProjectRole::None, &release, vec![]),
-            (&developer, &release, vec![Pause, Halt]),
+            // Whoever may halt a Play rollout may ask for a check of it now.
+            (&developer, &release, vec![Pause, Halt, Retry]),
             (
                 &admin,
                 &release,
-                vec![Raise, Pause, Halt, Complete, DetachSchedule],
+                vec![Raise, Pause, Halt, Complete, Retry, DetachSchedule],
             ),
             (
                 &admin,
                 &manual,
-                vec![Raise, Pause, Halt, Complete, AttachSchedule],
+                vec![Raise, Pause, Halt, Complete, Retry, AttachSchedule],
             ),
             (&admin, &held, vec![MarkSentForReview, MarkRejected]),
-            (&developer, &halted, vec![]),
-            (&admin, &halted, vec![Resume]),
+            (&developer, &halted, vec![Retry]),
+            (&admin, &halted, vec![Resume, Retry]),
             (&admin, &app_store, vec![Pause, Complete]),
             (&admin, &app_store_paused, vec![Resume, Complete]),
-            (&admin, &draft, vec![Resume, Complete]),
+            (&admin, &draft, vec![Resume, Complete, Retry]),
         ] {
             assert_eq!(allowed_actions(role, rel), expected);
         }
@@ -3153,5 +3250,101 @@ pub(crate) mod tests {
             .validate()
             .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn a_check_someone_asked_for_halts_on_a_breach_and_never_takes_a_due_step() {
+        let ctx = ReleaseCtx::new().await;
+        let policy = ReleasePolicy {
+            crash_rate_threshold: Some(0.02),
+            ..ReleasePolicy::default()
+        };
+        let release = ctx.create(new_release("production", policy)).await;
+        let due = release.next_step_at.unwrap();
+
+        // The step is due and the crash rate is fine: the check raises nothing.
+        *ctx.store.crash_rate.lock().unwrap() = Some(0.0);
+        let checked = check_play_release_now(ctx.deps(), &release, &user(), due)
+            .await
+            .unwrap();
+        assert_eq!(
+            (checked.state, checked.rollout_fraction, checked.crash_rate),
+            (ReleaseState::Rolling, 0.01, Some(0.0))
+        );
+        assert!(ctx.changes().is_empty());
+
+        // Asked again a second later, it reads the crash rate again, and a
+        // breach halts the rollout as the monitor's own pass does.
+        *ctx.store.crash_rate.lock().unwrap() = Some(0.03);
+        let checked = check_play_release_now(ctx.deps(), &checked, &user(), due + 1)
+            .await
+            .unwrap();
+        assert_eq!(
+            (checked.state, checked.rollout_fraction, checked.health),
+            (ReleaseState::Halted, 0.01, ReleaseHealth::Breached)
+        );
+        assert_eq!(ctx.changes(), [StoreChange::Halt]);
+        assert!(
+            ctx.history_reason(&release.id, "halted")
+                .await
+                .unwrap()
+                .contains("crash rate")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_check_someone_asked_for_records_what_play_console_changed() {
+        let ctx = ReleaseCtx::new().await;
+        let release = ctx
+            .create(new_release("production", ReleasePolicy::default()))
+            .await;
+        *ctx.store.observed.lock().unwrap() = Some(StoreObservation::Rolling { fraction: 0.5 });
+
+        let checked = check_play_release_now(ctx.deps(), &release, &user(), 10)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            (checked.state, checked.rollout_fraction),
+            (ReleaseState::Rolling, 0.5)
+        );
+        assert!(ctx.changes().is_empty(), "nothing is sent to the store");
+    }
+
+    #[tokio::test]
+    async fn a_rollout_change_play_holds_for_review_is_recorded_as_blocked_and_a_held_halt_as_halted()
+     {
+        let ctx = ReleaseCtx::new().await;
+        let release = ctx
+            .create(new_release("production", ReleasePolicy::default()))
+            .await;
+        *ctx.store.apply_held.lock().unwrap() = true;
+
+        let held = ctx
+            .transition(
+                &release.id,
+                ReleaseChange {
+                    to_fraction: Some(0.05),
+                    ..ReleaseChange::new(ReleaseState::Rolling, "release_raised")
+                },
+                Some("looks good"),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            (held.state, held.rollout_fraction, held.next_step_at),
+            (ReleaseState::Blocked, 0.05, None)
+        );
+        assert!(
+            ctx.history_reason(&release.id, "blocked")
+                .await
+                .unwrap()
+                .contains("Send for review")
+        );
+        // The monitor leaves a blocked release alone, however late it is.
+        ctx.tick(i64::MAX / 2).await;
+        assert_eq!(ctx.changes(), [StoreChange::Rollout { fraction: 0.05 }]);
+        assert_eq!(ctx.load(&release.id).await.state, ReleaseState::Blocked);
     }
 }

@@ -30,7 +30,6 @@ use crate::app_store_connect::{AppStoreConnect, AscApi, AscError, AscListedVersi
 use crate::app_store_publish;
 use crate::extractors::AuthUser;
 use crate::google_tokens;
-use crate::pipeline_publish::PLAY_API_BASE;
 use crate::project_rbac::{
     ProjectPermission, check_project_permission, resolve_effective_project_role,
 };
@@ -291,7 +290,11 @@ async fn adopt(deps: ReleaseDeps<'_>, app: &KnownApp, found: Found) -> anyhow::R
             destination: AppStoreDestination::AppStore,
             ..AppStorePublishConfig::default()
         })?;
-        let stage = if found.state == ReleaseState::Complete {
+        // A found phased release is live too, and is followed as one.
+        let stage = if matches!(
+            found.state,
+            ReleaseState::Complete | ReleaseState::Rolling | ReleaseState::Paused
+        ) {
             "live"
         } else {
             "review"
@@ -373,7 +376,7 @@ async fn read_play(
     let tracks = play_tracks(
         &state.db,
         http,
-        PLAY_API_BASE,
+        &oore_google_play::play_api_base(),
         &service_account,
         &app.app_identifier,
     )
@@ -437,7 +440,7 @@ async fn read_app_store(
         anyhow::Error::new(error)
     };
     let asc = AppStoreConnect::new(http, &creds);
-    let app_id = match app.asc_app_id {
+    let app_id = match app.asc_app_id.clone() {
         Some(id) => id,
         None => asc
             .find_app_id(&app.app_identifier)
@@ -454,7 +457,28 @@ async fn read_app_store(
         .list_versions(&app_id, ASC_VERSIONS)
         .await
         .map_err(failed)?;
-    Ok((Some(app_id), app_store_found(&versions)))
+    let mut found = app_store_found(&versions);
+    // A live version may still be in its phased release. Read it once, when
+    // the version is new to Oore, so that it is not recorded as out to all.
+    for live in &mut found {
+        let Some(version_id) = &live.asc_version_id else {
+            continue;
+        };
+        if live.state != ReleaseState::Complete || already_known(&state.db, &app, live).await? {
+            continue;
+        }
+        let phased = asc.phased_release(version_id).await.map_err(failed)?;
+        let (state, fraction, reason) = app_store_publish::live_outcome(
+            phased.as_ref().map(|phased| phased.state.as_str()),
+            phased.as_ref().and_then(|phased| phased.current_day_number),
+        );
+        if state != ReleaseState::Complete {
+            live.state = state;
+            live.fraction = fraction;
+            live.reason = format!("Found live on the App Store. {reason}");
+        }
+    }
+    Ok((Some(app_id), found))
 }
 
 /// Runs `read` for a few `apps` at a time, each within `limit`, and

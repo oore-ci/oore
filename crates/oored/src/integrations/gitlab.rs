@@ -182,6 +182,14 @@ struct GitLabPersonalTokenMetadata {
     scopes: Vec<String>,
 }
 
+impl GitLabPersonalTokenMetadata {
+    /// Whether the token's scopes let Oore list projects and check code out.
+    fn reads_projects_and_code(&self) -> bool {
+        let has = |scope: &str| self.scopes.iter().any(|s| s == "api" || s == scope);
+        has("read_api") && has("read_repository")
+    }
+}
+
 #[derive(Deserialize)]
 struct GitLabTokenResponse {
     access_token: String,
@@ -315,10 +323,52 @@ async fn expiry_warning_is_open(
     .await
 }
 
+/// The credential a request to GitLab was sent with, for looking again when
+/// GitLab answers it with 401.
+#[derive(Clone, Copy)]
+pub(crate) struct Sent<'a> {
+    pub encryption_key: &'a [u8],
+    pub token: &'a str,
+}
+
+/// Whether GitLab refuses the token itself. A 401 can come from one endpoint
+/// or from something in front of GitLab, so GitLab says to ask `GET /user`
+/// with the same token
+/// (<https://docs.gitlab.com/api/rest/troubleshooting/#status-code-401>).
+/// Only a 401 there too counts.
+async fn gitlab_refuses_token(
+    pool: &sqlx::SqlitePool,
+    integration_id: &str,
+    auth_mode: &str,
+    token: &str,
+) -> anyhow::Result<bool> {
+    let host_url: String = sqlx::query_scalar("SELECT host_url FROM integrations WHERE id = ?1")
+        .bind(integration_id)
+        .fetch_one(pool)
+        .await?;
+    let Ok(origin) = normalize_gitlab_host_url(&host_url) else {
+        return Ok(false);
+    };
+    let client = super::scm_http_client().map_err(anyhow::Error::msg)?;
+    let request = with_gitlab_auth(
+        client.get(format!("{origin}/api/v4/user")),
+        auth_mode,
+        token,
+    );
+    Ok(match request.send().await {
+        Ok(response) => response.status() == reqwest::StatusCode::UNAUTHORIZED,
+        Err(error) => {
+            warn!(%error, integration_id, "could not confirm a 401 from GitLab");
+            false
+        }
+    })
+}
+
 async fn classify_authenticated_gitlab_response(
     pool: &sqlx::SqlitePool,
     integration_id: &str,
     auth_mode: &str,
+    sent: Sent<'_>,
     status: reqwest::StatusCode,
 ) -> anyhow::Result<Option<&'static str>> {
     if status.is_success() {
@@ -332,6 +382,29 @@ async fn classify_authenticated_gitlab_response(
     // A 403 is about one project or scope; the credential itself is fine.
     if status != reqwest::StatusCode::UNAUTHORIZED {
         return Ok(None);
+    }
+    if !gitlab_refuses_token(pool, integration_id, auth_mode, sent.token).await? {
+        warn!(
+            integration_id,
+            "GitLab answered 401 to one request and still takes the credential"
+        );
+        return Ok(None);
+    }
+    if auth_mode == "oauth_app" {
+        // Oore renews by its own clock, and GitLab may have ended the access
+        // token sooner. One renewal, unless another request made it already.
+        match renew_oauth_access_token(pool, sent.encryption_key, integration_id, Some(sent.token))
+            .await
+        {
+            Ok(()) => return Ok(None),
+            Err(error) if refresh_may_work_later(&error) => {
+                warn!(%error, integration_id, "GitLab OAuth credential not refreshed; will retry");
+                return Ok(None);
+            }
+            Err(error) => {
+                error!(%error, integration_id, "failed to refresh GitLab OAuth credential");
+            }
+        }
     }
     let expires_at: Option<i64> = sqlx::query_scalar(
         "SELECT expires_at FROM integration_credentials \
@@ -350,13 +423,20 @@ async fn send_and_classify(
     pool: &sqlx::SqlitePool,
     integration_id: &str,
     auth_mode: &str,
+    sent: Sent<'_>,
     request: reqwest::RequestBuilder,
     on_err: impl FnOnce(reqwest::Error) -> ApiFailure,
 ) -> Result<reqwest::Response, ApiFailure> {
     let response = request.send().await.map_err(on_err)?;
-    classify_authenticated_gitlab_response(pool, integration_id, auth_mode, response.status())
-        .await
-        .map_err(map_store_error("Failed to store source health"))?;
+    classify_authenticated_gitlab_response(
+        pool,
+        integration_id,
+        auth_mode,
+        sent,
+        response.status(),
+    )
+    .await
+    .map_err(map_store_error("Failed to store source health"))?;
     Ok(response)
 }
 
@@ -619,7 +699,8 @@ pub(crate) async fn access_token(
     let expires_at: Option<i64> = row.get("expires_at");
     if auth_mode == "oauth_app"
         && expires_at.is_none_or(|expiry| expiry <= now_unix() + 60)
-        && let Err(error) = renew_oauth_access_token(pool, encryption_key, integration_id).await
+        && let Err(error) =
+            renew_oauth_access_token(pool, encryption_key, integration_id, None).await
     {
         if refresh_may_work_later(&error) {
             warn!(%error, integration_id, "GitLab OAuth credential not refreshed; will retry");
@@ -664,16 +745,22 @@ pub(crate) async fn access_token(
 /// Refreshes to the end even if the caller goes away, such as a request whose
 /// browser left: GitLab has then replaced the refresh token, and the new pair
 /// must be stored.
+///
+/// With `refused`, the access token GitLab answered 401, the token is renewed
+/// whatever its expiry says, unless it has been replaced since.
 async fn renew_oauth_access_token(
     pool: &sqlx::SqlitePool,
     encryption_key: &[u8],
     integration_id: &str,
+    refused: Option<&str>,
 ) -> anyhow::Result<()> {
     let pool = pool.clone();
     let encryption_key = Zeroizing::new(encryption_key.to_vec());
     let integration_id = integration_id.to_string();
+    let refused = refused.map(|token| Zeroizing::new(token.to_string()));
     tokio::spawn(async move {
-        refresh_oauth_access_token(&pool, &encryption_key, &integration_id).await
+        let refused = refused.as_ref().map(|token| token.as_str());
+        refresh_oauth_access_token(&pool, &encryption_key, &integration_id, refused).await
     })
     .await
     .context("GitLab OAuth refresh stopped")?
@@ -683,20 +770,30 @@ async fn refresh_oauth_access_token(
     pool: &sqlx::SqlitePool,
     encryption_key: &[u8],
     integration_id: &str,
+    refused: Option<&str>,
 ) -> anyhow::Result<()> {
     let lock = oauth_refresh_lock(integration_id).await;
     let _guard = lock.lock().await;
     let row = sqlx::query(
-        "SELECT i.host_url, c.expires_at FROM integrations i \
+        "SELECT i.host_url, c.expires_at, c.encrypted_value FROM integrations i \
          JOIN integration_credentials c ON c.integration_id = i.id \
          WHERE i.id = ?1 AND i.auth_mode = 'oauth_app' AND c.credential_type = 'access_token'",
     )
     .bind(integration_id)
     .fetch_one(pool)
     .await?;
-    let expires_at: Option<i64> = row.get("expires_at");
-    if expires_at.is_some_and(|expiry| expiry > now_unix() + 60) {
-        return Ok(());
+    if let Some(refused) = refused {
+        // A refresh token works once. If the saved access token is no longer
+        // the refused one, another request has renewed the pair.
+        let saved = crypto::decrypt(&row.get::<String, _>("encrypted_value"), encryption_key)?;
+        if saved != refused {
+            return Ok(());
+        }
+    } else {
+        let expires_at: Option<i64> = row.get("expires_at");
+        if expires_at.is_some_and(|expiry| expiry > now_unix() + 60) {
+            return Ok(());
+        }
     }
     let host_url = normalize_gitlab_host_url(&row.get::<String, _>("host_url"))
         .map_err(|_| anyhow::anyhow!("GitLab host is invalid"))?;
@@ -736,7 +833,7 @@ async fn refresh_oauth_access_token(
     let encrypted_refresh = crypto::encrypt(replacement_refresh, encryption_key)?;
     let now = now_unix();
     let expires_at = tokens.expires_in.map(|seconds| now + seconds);
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let access = sqlx::query(
         "UPDATE integration_credentials SET encrypted_value = ?1, expires_at = ?2, updated_at = ?3 \
          WHERE integration_id = ?4 AND credential_type = 'access_token'",
@@ -775,12 +872,15 @@ pub(crate) async fn fetch_repository_avatar(
     avatar_url: &str,
 ) -> Result<(String, Vec<u8>), ApiFailure> {
     let host_origin = normalize_gitlab_host_url(host_url)?;
-    let parsed_avatar_url = url::Url::parse(avatar_url).map_err(|_| {
-        bad_gateway(
-            "gitlab_avatar_invalid",
-            "GitLab returned an invalid repository avatar URL",
-        )
-    })?;
+    // GitLab may give a namespace's avatar as a path on its own host.
+    let parsed_avatar_url = url::Url::parse(&host_origin)
+        .and_then(|host| host.join(avatar_url))
+        .map_err(|_| {
+            bad_gateway(
+                "gitlab_avatar_invalid",
+                "GitLab returned an invalid repository avatar URL",
+            )
+        })?;
     if !matches!(parsed_avatar_url.scheme(), "http" | "https")
         || parsed_avatar_url.host_str().is_none()
         || !parsed_avatar_url.username().is_empty()
@@ -822,6 +922,10 @@ pub(crate) async fn fetch_repository_avatar(
         pool,
         integration_id,
         auth_mode,
+        Sent {
+            encryption_key,
+            token: &token,
+        },
         request,
         log_bad_gateway(
             "gitlab_avatar_unavailable",
@@ -829,6 +933,10 @@ pub(crate) async fn fetch_repository_avatar(
         ),
     )
     .await?;
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        // The project or group has no avatar (any more).
+        return Err(not_found("not_found", "GitLab repository avatar not found"));
+    }
     if !response.status().is_success() {
         error!(status = %response.status(), "GitLab repository avatar request failed");
         return Err(bad_gateway(
@@ -904,6 +1012,10 @@ pub(crate) async fn resolve_branch_commit(
         pool,
         integration_id,
         auth_mode,
+        Sent {
+            encryption_key,
+            token: &token,
+        },
         request,
         log_bad_gateway("gitlab_api_error", "Failed to resolve the GitLab branch"),
     )
@@ -1011,8 +1123,13 @@ pub(crate) struct CommitStatus<'a> {
     pub description: &'a str,
 }
 
-/// Set a commit status. Needs a credential with the `api` scope; GitLab
-/// refuses read-only tokens with 403.
+/// The longest `ref` and `target_url` GitLab takes for a commit status
+/// (<https://docs.gitlab.com/api/commits/#set-commit-pipeline-status>).
+const MAX_COMMIT_STATUS_FIELD_CHARS: usize = 255;
+
+/// Set a commit status. Needs a credential with the `api` scope whose user
+/// has at least the Developer role in the project; GitLab answers 403
+/// without either (<https://docs.gitlab.com/user/permissions/>).
 pub(crate) async fn set_commit_status(
     pool: &sqlx::SqlitePool,
     encryption_key: &[u8],
@@ -1033,10 +1150,15 @@ pub(crate) async fn set_commit_status(
         "name": status.name,
         "description": status.description,
     });
-    if let Some(git_ref) = status.git_ref {
+    // GitLab refuses the whole status when either of these is too long, and
+    // neither means anything cut short. Without them the commit still gets
+    // its status: GitLab picks a ref that holds the commit, and the status
+    // has no link.
+    let fits = |value: &&str| value.chars().count() <= MAX_COMMIT_STATUS_FIELD_CHARS;
+    if let Some(git_ref) = status.git_ref.filter(fits) {
         body["ref"] = git_ref.into();
     }
-    if let Some(target_url) = status.target_url {
+    if let Some(target_url) = status.target_url.filter(fits) {
         body["target_url"] = target_url.into();
     }
     let response = with_gitlab_auth(
@@ -1058,7 +1180,12 @@ pub(crate) async fn set_commit_status(
         .headers()
         .get("retry-after")
         .and_then(|value| value.to_str().ok()?.trim().parse().ok());
-    classify_authenticated_gitlab_response(pool, integration_id, auth_mode, http_status).await?;
+    let sent = Sent {
+        encryption_key,
+        token: &token,
+    };
+    classify_authenticated_gitlab_response(pool, integration_id, auth_mode, sent, http_status)
+        .await?;
     if http_status.is_success() {
         return Ok(());
     }
@@ -1070,10 +1197,15 @@ pub(crate) async fn set_commit_status(
         return Ok(());
     }
     if http_status == reqwest::StatusCode::FORBIDDEN {
-        return Err(crate::commit_checks::Refused(
-            "GitLab refused the commit status; the source credential needs the api scope",
-        )
-        .into());
+        // GitLab names a missing scope in its answer. Any other 403 is about
+        // what the credential's user may do in the project.
+        let why = if message.contains("insufficient_scope") {
+            "GitLab refused the commit status; the source credential needs the api scope"
+        } else {
+            "GitLab refused the commit status; the source credential's user needs at least \
+             the Developer role in the project, and the credential the api scope"
+        };
+        return Err(crate::commit_checks::Refused(why).into());
     }
     if http_status == reqwest::StatusCode::TOO_MANY_REQUESTS {
         return Err(crate::commit_checks::RateLimited { wait_secs }.into());
@@ -1120,6 +1252,10 @@ pub(crate) async fn compare_commits(
         pool,
         integration_id,
         auth_mode,
+        Sent {
+            encryption_key,
+            token: &token,
+        },
         request,
         log_bad_gateway("gitlab_api_error", "Failed to compare repository revisions"),
     )
@@ -1267,6 +1403,7 @@ pub(crate) async fn perform_sync_installations(
             GitLabProjectSyncAuth {
                 token: &token,
                 mode: &auth_mode,
+                encryption_key,
             },
             now,
         )
@@ -1320,6 +1457,27 @@ pub async fn gitlab_start(
 
     let (display_name, username) = match &credentials {
         GitLabCredentials::PersonalToken { access_token } => {
+            // The same checks as for a token that replaces this one. A
+            // token GitLab refuses or cannot describe (before 15.5) goes on
+            // to `GET /user`, whose answer decides as before.
+            if let Ok(metadata) = probe_personal_token(&host_url, access_token).await {
+                let expires_at = personal_token_expiry(metadata.expires_at.as_deref());
+                if metadata.revoked
+                    || !metadata.active
+                    || expires_at.is_some_and(|expiry| expiry <= now_unix())
+                {
+                    return Err(bad_request(
+                        "gitlab_auth_failed",
+                        "The GitLab access token is not active",
+                    ));
+                }
+                if !metadata.reads_projects_and_code() {
+                    return Err(bad_request(
+                        "gitlab_scope_missing",
+                        "The token needs read_api and read_repository access",
+                    ));
+                }
+            }
             let resp = client
                 .get(format!("{api_base}/user"))
                 .header("PRIVATE-TOKEN", access_token.as_str())
@@ -1399,7 +1557,7 @@ pub async fn gitlab_start(
     };
 
     let mut tx = pool
-        .begin()
+        .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(map_store_error("Failed to create integration"))?;
     sqlx::query(
@@ -1475,6 +1633,7 @@ pub async fn gitlab_start(
                 GitLabProjectSyncAuth {
                     token: access_token,
                     mode: "personal_token",
+                    encryption_key: &state.encryption_key,
                 },
                 now,
             )
@@ -1554,6 +1713,7 @@ pub async fn gitlab_start(
 struct GitLabProjectSyncAuth<'a> {
     token: &'a str,
     mode: &'a str,
+    encryption_key: &'a [u8],
 }
 
 async fn sync_gitlab_projects(
@@ -1568,6 +1728,7 @@ async fn sync_gitlab_projects(
     let GitLabProjectSyncAuth {
         token,
         mode: auth_mode,
+        encryption_key,
     } = auth;
     let host_url = normalize_gitlab_host_url(host_url)?;
     let api_base = format!("{host_url}/api/v4");
@@ -1585,7 +1746,18 @@ async fn sync_gitlab_projects(
 
     #[derive(Deserialize)]
     struct GitLabNamespace {
+        kind: Option<String>,
         avatar_url: Option<String>,
+    }
+    impl GitLabNamespace {
+        /// The avatar Oore can show for the namespace's projects. GitLab's
+        /// API serves a group's avatar (`GET /groups/:id/avatar`) and has
+        /// nothing that serves a user's.
+        fn shown_avatar(&self) -> Option<&String> {
+            self.avatar_url
+                .as_ref()
+                .filter(|_| self.kind.as_deref() != Some("user"))
+        }
     }
 
     let mut projects = Vec::new();
@@ -1602,6 +1774,10 @@ async fn sync_gitlab_projects(
             pool,
             integration_id,
             auth_mode,
+            Sent {
+                encryption_key,
+                token,
+            },
             req_builder,
             log_bad_gateway("gitlab_api_error", "Failed to list GitLab projects"),
         )
@@ -1630,7 +1806,7 @@ async fn sync_gitlab_projects(
     }
 
     let mut tx = pool
-        .begin()
+        .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(map_store_error("Failed to sync projects"))?;
 
@@ -1654,7 +1830,7 @@ async fn sync_gitlab_projects(
             project
                 .avatar_url
                 .as_ref()
-                .or_else(|| project.namespace.as_ref().and_then(|ns| ns.avatar_url.as_ref())),
+                .or_else(|| project.namespace.as_ref().and_then(|ns| ns.shown_avatar())),
         )
         .bind(now)
         .execute(&mut *tx)
@@ -1864,6 +2040,10 @@ pub async fn proxy_git_checkout(
         pool,
         &integration_id,
         &auth_mode,
+        Sent {
+            encryption_key: &state.encryption_key,
+            token: &token,
+        },
         request,
         log_bad_gateway("gitlab_checkout_failed", "GitLab checkout failed"),
     )
@@ -1990,15 +2170,7 @@ pub async fn replace_personal_token(
             "The new GitLab access token is not active",
         ));
     }
-    let has_api_scope = metadata
-        .scopes
-        .iter()
-        .any(|s| matches!(s.as_str(), "api" | "read_api"));
-    let has_repository_scope = metadata
-        .scopes
-        .iter()
-        .any(|s| matches!(s.as_str(), "api" | "read_repository"));
-    if !has_api_scope || !has_repository_scope {
+    if !metadata.reads_projects_and_code() {
         return Err(bad_request(
             "gitlab_scope_missing",
             "The new token needs read_api and read_repository access",
@@ -2037,7 +2209,7 @@ pub async fn replace_personal_token(
         "Failed to encrypt the new access token",
     )?;
     let mut tx = pool
-        .begin()
+        .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(map_store_error("Failed to replace the GitLab access token"))?;
     let replaced = sqlx::query(
@@ -2186,7 +2358,7 @@ pub async fn gitlab_authorize(
     register_pending_oauth_state(&state_token, &req.integration_id, &auth.0.user_id).await;
 
     let authorize_url = format!(
-        "{}/oauth/authorize?client_id={}&redirect_uri={}&response_type=code&state={}&scope=read_api+read_repository",
+        "{}/oauth/authorize?client_id={}&redirect_uri={}&response_type=code&state={}&scope=api+read_repository",
         host_url,
         urlencoding::encode(client_id),
         urlencoding::encode(&callback_url),
@@ -2482,7 +2654,7 @@ async fn exchange_gitlab_code(
     let expires_at = tokens.expires_in.map(|seconds| now + seconds);
 
     let mut tx = pool
-        .begin()
+        .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(|e| format!("Failed to start OAuth credential transaction: {e}"))?;
     upsert_credential(
@@ -2557,6 +2729,7 @@ async fn exchange_gitlab_code(
         GitLabProjectSyncAuth {
             token: &tokens.access_token,
             mode: "oauth_app",
+            encryption_key,
         },
         now,
     )

@@ -14,7 +14,14 @@ use crate::{google_error_message, int64};
 
 pub mod crash;
 
-const BASE: &str = "https://firebasecrashlytics.googleapis.com/v1alpha";
+/// Where the Crashlytics API answers.
+fn base() -> &'static str {
+    static BASE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    BASE.get_or_init(|| {
+        let origin = crate::google_origin("https://firebasecrashlytics.googleapis.com");
+        format!("{origin}/v1alpha")
+    })
+}
 pub const CRASHLYTICS_SCOPE: &str = "https://www.googleapis.com/auth/cloud-platform";
 /// The most groups Crashlytics answers with at once.
 const PAGE: &str = "100";
@@ -256,7 +263,14 @@ fn refusal(status: reqwest::StatusCode, body: &str, project: &str) -> Crashlytic
         403 if api_off => CrashlyticsError::ApiOff {
             project: off_in(&reason).unwrap_or(project).to_string(),
         },
-        401 | 403 => CrashlyticsError::NotAllowed(reason),
+        // A 401 is about who asks, not about what they may read: the key
+        // was deleted, the account disabled, or the token is no longer good.
+        // A role would not help.
+        401 => CrashlyticsError::Refused(format!(
+            "Google did not accept the service account's sign-in (401). Its key may have been \
+             deleted or the account disabled in Google Cloud; store a new key if so. Google says: {reason}"
+        )),
+        403 => CrashlyticsError::NotAllowed(reason),
         404 => CrashlyticsError::NoSuchApp,
         408 | 429 | 500..=599 => CrashlyticsError::Unavailable(format!("{status}: {reason}")),
         _ => CrashlyticsError::Refused(reason),
@@ -269,7 +283,7 @@ impl<'a> Crashlytics<'a> {
             http,
             token,
             app_id,
-            base: BASE,
+            base: base(),
         }
     }
 
@@ -693,6 +707,11 @@ mod tests {
                 "Requested entity was not found.",
                 "no app with this ID",
             ),
+            (
+                "401 Unauthorized",
+                "Request had invalid authentication credentials.",
+                "did not accept the service account's sign-in (401)",
+            ),
         ];
         for (status, reason, expected) in cases {
             let (base, _) = answer(status, json!({"error": {"message": reason}})).await;
@@ -700,6 +719,12 @@ mod tests {
             let error = app(&http, &base).versions(span()).await.unwrap_err();
             assert!(error.to_string().contains(expected), "{error}");
             assert!(!error.is_transient());
+            // Only a missing permission is answered with the role to give.
+            assert_eq!(
+                error.to_string().contains("Viewer role"),
+                reason.contains("permission"),
+                "{error}"
+            );
         }
         let (base, _) = answer("503 Service Unavailable", json!({})).await;
         let http = reqwest::Client::new();

@@ -30,6 +30,11 @@ impl AscError {
         self.1
     }
 
+    /// Whether App Store Connect answered 404.
+    fn is_not_found(&self) -> bool {
+        self.0.contains(" failed (404 ")
+    }
+
     /// Whether App Store Connect turned the call down with a 429.
     pub fn is_rate_limited(&self) -> bool {
         self.0.contains(" failed (429 ")
@@ -383,6 +388,22 @@ impl<'a> AppStoreConnect<'a> {
         })
     }
 
+    /// Reads the one resource a relationship points to, or `None` when there
+    /// is none. Apple says so either with `data: null` or with a 404, which
+    /// its reference lists for these paths.
+    async fn get_to_one(
+        &self,
+        scope: &str,
+        path: &str,
+        query: &[(&str, &str)],
+    ) -> AscResult<Option<Resource>> {
+        match self.get::<OptionalEnvelope>(scope, path, query).await {
+            Ok(envelope) => Ok(envelope.data),
+            Err(error) if error.is_not_found() => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     async fn post(&self, scope: &str, path: &str, body: Value) -> AscResult<Option<Resource>> {
         let body = self
             .send(
@@ -573,14 +594,14 @@ impl<'a> AppStoreConnect<'a> {
 
     /// The id of the build attached to the version, if any.
     pub async fn version_build_id(&self, version_id: &str) -> AscResult<Option<String>> {
-        let build: OptionalEnvelope = self
-            .get(
+        let build = self
+            .get_to_one(
                 "App Store version build lookup",
                 &format!("/v1/appStoreVersions/{version_id}/build"),
                 &[("fields[builds]", "version")],
             )
             .await?;
-        Ok(build.data.map(|build| build.id))
+        Ok(build.map(|build| build.id))
     }
 
     /// Releases an approved version that waits for the developer
@@ -706,28 +727,27 @@ impl<'a> AppStoreConnect<'a> {
         let Some(info) = info else {
             return Ok(Vec::new());
         };
-        let declaration: OptionalEnvelope = self
-            .get(
+        let declaration = self
+            .get_to_one(
                 "Age rating lookup",
                 &format!("/v1/appInfos/{}/ageRatingDeclaration", info.id),
                 &[],
             )
             .await?;
         Ok(declaration
-            .data
             .map_or_default(|declaration| unanswered_age_rating_questions(&declaration.attributes)))
     }
 
     /// The review contact fields the version leaves empty.
     pub async fn review_detail_gaps(&self, version_id: &str) -> AscResult<Vec<String>> {
-        let detail: OptionalEnvelope = self
-            .get(
+        let detail = self
+            .get_to_one(
                 "App Review details lookup",
                 &format!("/v1/appStoreVersions/{version_id}/appStoreReviewDetail"),
                 &[],
             )
             .await?;
-        let Some(detail) = detail.data else {
+        let Some(detail) = detail else {
             return Ok(vec!["App Review contact information".to_string()]);
         };
         Ok([
@@ -881,14 +901,14 @@ impl AscApi for AppStoreConnect<'_> {
     }
 
     async fn phased_release(&self, version_id: &str) -> AscResult<Option<AscPhasedRelease>> {
-        let phased: OptionalEnvelope = self
-            .get(
+        let phased = self
+            .get_to_one(
                 "Phased release lookup",
                 &format!("/v1/appStoreVersions/{version_id}/appStoreVersionPhasedRelease"),
                 &[],
             )
             .await?;
-        Ok(phased.data.map(|phased| AscPhasedRelease {
+        Ok(phased.map(|phased| AscPhasedRelease {
             state: attr_str(&phased, "phasedReleaseState").unwrap_or_default(),
             current_day_number: phased
                 .attributes
@@ -942,8 +962,8 @@ impl AscApi for AppStoreConnect<'_> {
     }
 
     async fn beta_detail(&self, build_id: &str) -> AscResult<AscBetaDetail> {
-        let detail: OptionalEnvelope = self
-            .get(
+        let detail = self
+            .get_to_one(
                 "TestFlight state lookup",
                 &format!("/v1/builds/{build_id}/buildBetaDetail"),
                 &[(
@@ -952,7 +972,7 @@ impl AscApi for AppStoreConnect<'_> {
                 )],
             )
             .await?;
-        Ok(detail.data.map_or_default(|detail| AscBetaDetail {
+        Ok(detail.map_or_default(|detail| AscBetaDetail {
             internal: attr_str(&detail, "internalBuildState"),
             external: attr_str(&detail, "externalBuildState"),
         }))
