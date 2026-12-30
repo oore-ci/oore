@@ -4059,6 +4059,16 @@ async fn execute_claimed_job(
     .await;
     *finished_build = cache_observation.map(|observation| (observation, result.is_ok()));
 
+    // A build that stops outside a step says why in its log, where people
+    // look: a step that failed has already said so there.
+    if let Err(error) = &result
+        && error.downcast_ref::<BuildTerminated>().is_none()
+        && steps.last().is_none_or(|step| step.status != "failed")
+    {
+        rjob.stderr(&mut log_seq, &format!("==> The build stopped: {error:#}"))
+            .await;
+    }
+
     let final_report = match &result {
         Ok(()) => Some(StatusReport {
             status: "succeeded",
