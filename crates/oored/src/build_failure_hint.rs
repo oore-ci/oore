@@ -28,7 +28,11 @@ struct Pattern {
 }
 
 /// Lines Gradle prints above the real cause: a later known line replaces one.
-const OPENING_NEEDLES: &[&str] = &["could not resolve all"];
+const OPENING_NEEDLES: &[&str] = &[
+    "could not resolve all",
+    // pub prints it above every SDK complaint, null safety among them.
+    "the current dart sdk version is",
+];
 
 const PATTERNS: &[Pattern] = &[
     Pattern {
@@ -617,6 +621,15 @@ mod tests {
             r#"Because harmonoid depends on taglib from path which doesn't exist (could not find package taglib at "external/taglib/taglib"), version solving failed."#,
         ]);
         assert!(hint.fix.unwrap().contains("submodule"));
+
+        // As flutter_ui_challenges fails: pub names the SDK first.
+        let hint = hint_of(&[
+            "The current Dart SDK version is 3.14.4.",
+            r#"The lower bound of "sdk: '>=2.0.0-dev.68.0 <3.0.0'" must be 2.12.0 or higher to enable null safety."#,
+        ]);
+        assert!(hint.cause.contains("null safety"));
+        let hint = hint_of(&["The current Dart SDK version is 3.12.2."]);
+        assert!(hint.cause.contains("newer Flutter"));
 
         // As localsend fails on a runner with too little memory.
         let hint = hint_of(&[
