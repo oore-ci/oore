@@ -27,7 +27,8 @@ fn var(name: &str) -> Option<&'static str> {
         "GITHUB_RUN_ID" => "$BUILD_ID",
         "GITHUB_WORKSPACE" => ROOT,
         "RUNNER_TEMP" => "${TMPDIR:-/tmp}",
-        "GITHUB_STEP_SUMMARY" => "/dev/null",
+        // Step outputs and summaries have no reader on Oore.
+        "GITHUB_STEP_SUMMARY" | "GITHUB_OUTPUT" => "/dev/null",
         _ => return None,
     })
 }
@@ -639,6 +640,19 @@ impl Reader<'_> {
             {
                 left.get_or_insert("It is a PowerShell or cmd script.".to_string());
             }
+            // GitHub stops a script at its first failing command. A shell
+            // run by Oore goes on and reports only the last one.
+            let commands = script
+                .lines()
+                .filter(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'))
+                .count();
+            if commands > 1
+                && !script
+                    .lines()
+                    .any(|line| line.trim_start().starts_with("set -e"))
+            {
+                script = format!("set -e\n{script}");
+            }
             let mut exports = Vec::new();
             for (key, value) in get(step, "env").map(entries).unwrap_or_default() {
                 let Some(raw) = text(value) else { continue };
@@ -872,6 +886,13 @@ const APP_WORDS: [&str; 12] = [
     "expo ",
 ];
 
+fn installs_a_tool(line: &str) -> bool {
+    let mut words = line.split_whitespace();
+    matches!(words.next(), Some("npm" | "yarn" | "pnpm"))
+        && matches!(words.next(), Some("i" | "install" | "add"))
+        && words.any(|word| !word.starts_with('-'))
+}
+
 /// `on:` reads as the YAML 1.1 boolean `true` in some parsers.
 fn on_of(workflow: &Value) -> Option<&Value> {
     get(workflow, "on").or_else(|| {
@@ -1039,8 +1060,17 @@ pub fn import(repo: &Repo, notes: &mut Notes) -> Result<(Vec<Flow>, Vec<String>)
                 }
                 all
             };
-            let about_app =
-                !flow.targets.is_empty() || APP_WORDS.iter().any(|word| all.contains(word));
+            // Installing one named package serves a script of the workflow,
+            // such as a labeller. It says nothing about the app.
+            let about_app = !flow.targets.is_empty()
+                || all
+                    .lines()
+                    .filter(|line| !installs_a_tool(line))
+                    .any(|line| {
+                        APP_WORDS
+                            .iter()
+                            .any(|word| format!("{line} ").contains(word))
+                    });
             if !about_app {
                 // A linter of pull request titles, a docs deploy: not this app's build.
                 continue;
@@ -1049,9 +1079,9 @@ pub fn import(repo: &Repo, notes: &mut Notes) -> Result<(Vec<Flow>, Vec<String>)
             if !out.pins.is_empty() {
                 let pins: Vec<&str> = out.pins.iter().map(String::as_str).collect();
                 flow_notes.add(
-                    NoteKind::Check,
+                    NoteKind::Todo,
                     Some(&key),
-                    format!("GitHub installed {} for it. An Oore build uses what the runner has, so install those versions there.", assemble::join_and(&pins)),
+                    format!("Install {} on the runner. GitHub installed those versions for each build; an Oore build uses what the runner has.", assemble::join_and(&pins)),
                 );
             }
             if !out.unknown.is_empty() {
