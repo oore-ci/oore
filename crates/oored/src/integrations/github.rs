@@ -618,7 +618,7 @@ async fn exchange_and_store(
     let pool = state.db.clone();
     // The source and its credentials together, or neither.
     let mut tx = pool
-        .begin()
+        .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(|e| format!("Failed to create integration: {e}"))?;
     sqlx::query(
@@ -1996,7 +1996,7 @@ async fn sync_installation_repos_with_token(
     }
 
     let mut tx = pool
-        .begin()
+        .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(map_store_error("Failed to sync repositories"))?;
 

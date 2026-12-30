@@ -109,11 +109,11 @@ async fn connected() -> (GitLab, Oore, Api, Source, u64, u64, String) {
 async fn consent_on_gitlab_connects_the_source_and_its_projects_build() {
     let (gitlab, oore, owner, source, ada, project, first) = connected().await;
 
-    // Oore asked for what it needs to read, and no more.
+    // Oore asks for `api`, which a commit status needs, and for the code.
     let consent_page = authorize_url(&owner, &source).await;
     assert!(consent_page.starts_with(&format!("{}/oauth/authorize?", gitlab.url())));
     assert!(
-        consent_page.contains("scope=read_api+read_repository"),
+        consent_page.contains("scope=api+read_repository"),
         "{consent_page}"
     );
     assert!(consent_page.contains("response_type=code"));
@@ -147,16 +147,11 @@ async fn consent_on_gitlab_connects_the_source_and_its_projects_build() {
     assert_eq!(lab.owner.artifacts(&build.id).await.len(), 1);
 }
 
-/// Oore asks for `read_api read_repository`. Setting a commit status is a
-/// write, which GitLab allows a token with `api` only
-/// (<https://docs.gitlab.com/api/oauth2/#authorization-code-flow>,
-/// <https://docs.gitlab.com/integration/oauth_provider/#view-all-authorized-applications>):
-/// a source connected with OAuth never shows a build on GitLab. Asking for
-/// `api` changes what users consent to, so the owner decides.
+/// Setting a commit status is a write, which GitLab allows a token with
+/// `api` only (<https://docs.gitlab.com/api/commits/#set-commit-pipeline-status>,
+/// <https://docs.gitlab.com/api/oauth2/#authorization-code-flow>), so Oore
+/// asks for it when someone connects with OAuth.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "not fixed: the OAuth scope read_api+read_repository cannot post commit statuses \
-            (integrations/gitlab.rs gitlab_authorize); \
-            https://docs.gitlab.com/api/commits/#set-commit-pipeline-status"]
 async fn a_source_connected_with_oauth_shows_its_builds_on_gitlab() {
     let (gitlab, oore, owner, source, ada, project, first) = connected().await;
     let lab = Linked::link(
@@ -180,39 +175,6 @@ async fn a_source_connected_with_oauth_shows_its_builds_on_gitlab() {
     .await;
     assert_eq!(lab.status_posts(), [201], "GitLab took the status");
     assert_eq!(lab.shown(&sha).len(), 1);
-}
-
-/// What the test above shows today: GitLab refuses, Oore asks once and
-/// the source stays healthy.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn gitlab_refuses_the_status_of_an_oauth_source_and_oore_asks_once() {
-    let (gitlab, oore, owner, source, ada, project, first) = connected().await;
-    let lab = Linked::link(
-        gitlab,
-        oore,
-        owner,
-        source,
-        String::new(),
-        ada,
-        project,
-        first,
-    )
-    .await;
-
-    let (first_sha, _) = lab.build_a_push("One").await;
-    let (second_sha, _) = lab.build_a_push("Two").await;
-
-    let requests = &lab.gitlab.served.shared.requests;
-    let posts_for = |sha: &str| requests.matching("POST", &format!("*/statuses/{sha}"));
-    wait_for("the refusal for the second commit", || async {
-        (!posts_for(&second_sha).is_empty()).then_some(())
-    })
-    .await;
-    let first_posts = posts_for(&first_sha);
-    assert!((1..=3).contains(&first_posts.len()), "{first_posts:?}");
-    assert!(first_posts.iter().all(|asked| asked.status == 403));
-    assert!(lab.shown(&first_sha).is_empty());
-    assert_eq!(lab.owner.source(&lab.source).await["status"], "active");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

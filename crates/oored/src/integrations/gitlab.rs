@@ -833,7 +833,7 @@ async fn refresh_oauth_access_token(
     let encrypted_refresh = crypto::encrypt(replacement_refresh, encryption_key)?;
     let now = now_unix();
     let expires_at = tokens.expires_in.map(|seconds| now + seconds);
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let access = sqlx::query(
         "UPDATE integration_credentials SET encrypted_value = ?1, expires_at = ?2, updated_at = ?3 \
          WHERE integration_id = ?4 AND credential_type = 'access_token'",
@@ -1557,7 +1557,7 @@ pub async fn gitlab_start(
     };
 
     let mut tx = pool
-        .begin()
+        .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(map_store_error("Failed to create integration"))?;
     sqlx::query(
@@ -1806,7 +1806,7 @@ async fn sync_gitlab_projects(
     }
 
     let mut tx = pool
-        .begin()
+        .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(map_store_error("Failed to sync projects"))?;
 
@@ -2209,7 +2209,7 @@ pub async fn replace_personal_token(
         "Failed to encrypt the new access token",
     )?;
     let mut tx = pool
-        .begin()
+        .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(map_store_error("Failed to replace the GitLab access token"))?;
     let replaced = sqlx::query(
@@ -2358,7 +2358,7 @@ pub async fn gitlab_authorize(
     register_pending_oauth_state(&state_token, &req.integration_id, &auth.0.user_id).await;
 
     let authorize_url = format!(
-        "{}/oauth/authorize?client_id={}&redirect_uri={}&response_type=code&state={}&scope=read_api+read_repository",
+        "{}/oauth/authorize?client_id={}&redirect_uri={}&response_type=code&state={}&scope=api+read_repository",
         host_url,
         urlencoding::encode(client_id),
         urlencoding::encode(&callback_url),
@@ -2654,7 +2654,7 @@ async fn exchange_gitlab_code(
     let expires_at = tokens.expires_in.map(|seconds| now + seconds);
 
     let mut tx = pool
-        .begin()
+        .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(|e| format!("Failed to start OAuth credential transaction: {e}"))?;
     upsert_credential(
