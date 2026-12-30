@@ -247,7 +247,7 @@ async fn a_secret_that_is_not_a_service_account_key_fails_before_google_is_asked
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_check_opens_no_edit_while_a_build_is_uploading_the_app() {
     // Long enough for the check to happen while Google holds the upload.
-    const UPLOAD_TAKES: Duration = Duration::from_secs(3);
+    const UPLOAD_TAKES: Duration = Duration::from_secs(8);
     let google = Google::start().await;
     google_knows_the_app(&google);
     let setup = oore_with_a_release_pipeline(&google, "track: internal").await;
