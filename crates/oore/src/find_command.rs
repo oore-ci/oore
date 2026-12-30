@@ -244,6 +244,7 @@ mod tests {
             ("send a build to testers", "oore build share"),
             ("download the apk", "oore artifact download"),
             ("nightly builds", "oore docs pipeline-file"),
+            ("move from codemagic", "oore docs switch-ci"),
             ("run a build", "oore build run"),
             ("restart a build", "oore build rerun"),
             ("publish to production", "oore docs releases"),

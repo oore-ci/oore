@@ -476,15 +476,20 @@ fn create_config_snapshot(
 }
 
 /// A build that asked for no machine waits for a Mac, which never comes where
-/// every builder runs Linux. There it goes to Linux when it can build there.
+/// every builder runs Linux. There it goes to Linux with what Linux builds,
+/// Android, and the snapshot's `platform_note` says what was left out. A
+/// Flutter app with an `ios` folder builds on a Linux-only Oore this way.
 async fn settle_for_linux(
     pool: &sqlx::SqlitePool,
     snapshot: &mut serde_json::Value,
     config: &PipelineExecutionConfig,
 ) -> sqlx::Result<()> {
-    let only_android = config.platforms == [BuildPlatform::Android];
+    let selected: Option<Vec<BuildPlatform>> = snapshot
+        .get("selected_platforms")
+        .and_then(|value| serde_json::from_value(value.clone()).ok());
+    let platforms = selected.as_deref().unwrap_or(&config.platforms);
     if !config.runs_on.is_empty()
-        || !only_android
+        || !platforms.contains(&BuildPlatform::Android)
         || oore_contract::needs_macos_host(&[], config.isolation)
     {
         return Ok(());
@@ -496,10 +501,33 @@ async fn settle_for_linux(
     )
     .fetch_one(pool)
     .await?;
-    if macs == 0 && linux > 0 {
-        snapshot["runs_on"] = serde_json::json!(["linux"]);
+    if macs > 0 || linux == 0 {
+        return Ok(());
+    }
+    snapshot["runs_on"] = serde_json::json!(["linux"]);
+    let left_out: Vec<&str> = platforms
+        .iter()
+        .filter(|platform| **platform != BuildPlatform::Android)
+        .map(oore_contract::pipeline_config::platform_title)
+        .collect();
+    // Also when the pipeline knows of Android alone: the file at this commit
+    // may have gained an iOS target since, and the runner would refuse it.
+    snapshot["selected_platforms"] = serde_json::json!([BuildPlatform::Android]);
+    if !left_out.is_empty() {
+        snapshot["platform_note"] = serde_json::json!(format!(
+            "Android only: {} needs a Mac runner, and none is connected. Add one in Settings > Runners to build it",
+            left_out.join(" and ")
+        ));
     }
     Ok(())
+}
+
+/// What `settle_for_linux` left out of a build, for its first event.
+fn with_platform_note(reason: &str, snapshot: &serde_json::Value) -> String {
+    match snapshot.get("platform_note").and_then(|note| note.as_str()) {
+        Some(note) => format!("{reason}. {note}"),
+        None => reason.to_string(),
+    }
 }
 
 /// Record the pipeline's v2 workflow, which the runner plans. Pipelines
@@ -1890,7 +1918,7 @@ pub async fn create_build(
         &build_id,
         Some(&auth.0.email),
         Some(&auth.0.user_id),
-        "build created",
+        &with_platform_note("build created", &config_snapshot),
         approval_required,
         now,
     )
@@ -2660,6 +2688,20 @@ pub async fn rerun_build(
     Ok((StatusCode::CREATED, Json(RerunBuildResponse { build })))
 }
 
+/// Who asked for a build to run again.
+pub(crate) enum RerunBy<'a> {
+    Person(&'a AuthUser),
+    /// Someone pressed "Re-run" on Oore's check on GitHub. Anyone who may
+    /// write to the repository can, with no account in Oore, so this build
+    /// publishes nothing: it only says again whether the commit builds.
+    CommitCheck {
+        /// The GitHub login that pressed it.
+        actor: Option<&'a str>,
+        /// The delivery, which starts a build at most once.
+        webhook_id: &'a str,
+    },
+}
+
 /// Queue a new build from a finished one. With `retry_steps`, the new build
 /// only runs those steps against the source build's stored artifacts.
 pub(crate) async fn queue_rerun(
@@ -2669,7 +2711,33 @@ pub(crate) async fn queue_rerun(
     retry_steps: Option<Vec<String>>,
     send: Option<&crate::build_send::Sending>,
 ) -> Result<Build, ApiFailure> {
-    let pool = &state.db;
+    queue_rerun_by(
+        &state.db,
+        &state.encryption_key,
+        RerunBy::Person(auth),
+        build_id,
+        retry_steps,
+        send,
+    )
+    .await
+}
+
+pub(crate) async fn queue_rerun_by(
+    pool: &sqlx::SqlitePool,
+    encryption_key: &[u8],
+    by: RerunBy<'_>,
+    build_id: String,
+    retry_steps: Option<Vec<String>>,
+    send: Option<&crate::build_send::Sending>,
+) -> Result<Build, ApiFailure> {
+    let (actor, actor_user_id, webhook_id) = match &by {
+        RerunBy::Person(auth) => (
+            Some(auth.0.email.as_str()),
+            Some(auth.0.user_id.as_str()),
+            None,
+        ),
+        RerunBy::CommitCheck { actor, webhook_id } => (*actor, None, Some(*webhook_id)),
+    };
 
     let source_row = sqlx::query(
         "SELECT id, project_id, pipeline_id, build_number, status, \
@@ -2695,13 +2763,15 @@ pub(crate) async fn queue_rerun(
     let pipeline_id: String = source_row.get("pipeline_id");
     let source_build_number: i64 = source_row.get("build_number");
 
-    crate::project_rbac::require_project_access(
-        pool,
-        &auth.0,
-        &project_id,
-        ProjectPermission::TriggerBuild,
-    )
-    .await?;
+    if let RerunBy::Person(auth) = &by {
+        crate::project_rbac::require_project_access(
+            pool,
+            &auth.0,
+            &project_id,
+            ProjectPermission::TriggerBuild,
+        )
+        .await?;
+    }
 
     // A rerun must remain bound to the exact source an Owner/Admin currently
     // trusts for this project. Legacy snapshots can be upgraded only when
@@ -2774,6 +2844,9 @@ pub(crate) async fn queue_rerun(
     if let Some(send) = send {
         send.write_to(&mut config_snapshot);
     }
+    if matches!(by, RerunBy::CommitCheck { .. }) {
+        crate::build_send::publish_nothing(&mut config_snapshot);
+    }
     // A rerun follows the pipeline's current timeout and approval policy. A
     // build that was gated stays gated, whatever event started it.
     let pipeline_row =
@@ -2836,16 +2909,20 @@ pub(crate) async fn queue_rerun(
             build_id: &new_build_id,
             project_id: &project_id,
             pipeline_id: &pipeline_id,
-            actor: Some(&auth.0.email),
+            actor,
             event_type: Some(event_type),
             trigger_ref: trigger_ref.as_deref(),
             commit_sha: commit_sha.as_deref(),
             branch: branch.as_deref(),
             changelog: changelog.as_deref(),
             config_snapshot: &config_snapshot_str,
-            webhook_id: None,
+            webhook_id,
             now,
-            trigger_type: "manual",
+            trigger_type: if webhook_id.is_some() {
+                "webhook"
+            } else {
+                "manual"
+            },
             source_build_id: Some(&build_id),
             cancel_previous: false,
             approval_required,
@@ -2885,14 +2962,17 @@ pub(crate) async fn queue_rerun(
             steps.join(", "),
             source_build_number
         ),
+        None if webhook_id.is_some() => format!(
+            "re-run of build #{source_build_number} from its check on GitHub, publishing nothing"
+        ),
         None => format!("re-run of build #{}", source_build_number),
     };
     record_initial_event_and_notify(
         pool,
-        &state.encryption_key,
+        encryption_key,
         &new_build_id,
-        Some(&auth.0.email),
-        Some(&auth.0.user_id),
+        actor,
+        actor_user_id,
         &base_reason,
         approval_required,
         now,
@@ -2903,15 +2983,15 @@ pub(crate) async fn queue_rerun(
         "project_id": project_id,
         "pipeline_id": pipeline_id,
         "build_number": build.build_number,
-        "trigger_type": "manual",
+        "trigger_type": if webhook_id.is_some() { "webhook" } else { "manual" },
         "source_build_id": build_id,
         "retry_steps": retry_steps,
-        "created_by": auth.0.email,
+        "created_by": actor,
     })
     .to_string();
     crate::store::audit_event(
         pool,
-        Some(&auth.0.user_id),
+        actor_user_id,
         if retry_steps.is_some() {
             "build_step_retry"
         } else {
@@ -3289,7 +3369,7 @@ pub async fn trigger_build_from_webhook(
                     &build_id,
                     actor,
                     None,
-                    &format!("webhook: {event_type}"),
+                    &with_platform_note(&format!("webhook: {event_type}"), &config_snapshot),
                     approval_required,
                     now,
                 )
@@ -3444,6 +3524,74 @@ pub async fn create_scheduled_build(
 mod tests {
     use super::*;
     use crate::repository_config_files::tests::{commit_files, local_pool};
+
+    #[tokio::test]
+    async fn an_oore_with_only_linux_builders_builds_android_and_says_what_it_left_out() {
+        let pool = pool("{}", "{}", 30).await;
+        let both = PipelineExecutionConfig {
+            platforms: vec![BuildPlatform::Android, BuildPlatform::Ios],
+            ..Default::default()
+        };
+        let settle = async |config: &PipelineExecutionConfig, selected: Option<&str>| {
+            let mut snapshot = serde_json::json!({ "runs_on": build_scheduling_labels(config) });
+            if let Some(selected) = selected {
+                snapshot["selected_platforms"] = serde_json::json!([selected]);
+            }
+            settle_for_linux(&pool, &mut snapshot, config)
+                .await
+                .unwrap();
+            snapshot
+        };
+
+        // A Mac is connected: the build waits for it, as before.
+        let snapshot = settle(&both, None).await;
+        assert_eq!(snapshot["runs_on"], serde_json::json!(["macos"]));
+        assert!(snapshot.get("platform_note").is_none());
+
+        exec(&pool, "UPDATE runners SET labels = '[\"linux\"]'").await;
+        let snapshot = settle(&both, None).await;
+        assert_eq!(snapshot["runs_on"], serde_json::json!(["linux"]));
+        assert_eq!(
+            snapshot["selected_platforms"],
+            serde_json::json!(["android"])
+        );
+        let note = snapshot["platform_note"].as_str().unwrap();
+        assert!(
+            note.starts_with("Android only: iOS needs a Mac runner"),
+            "{note}"
+        );
+        assert_eq!(
+            with_platform_note("build created", &snapshot),
+            format!("build created. {note}")
+        );
+
+        // Asked for Android alone: nothing was left out.
+        let snapshot = settle(&both, Some("android")).await;
+        assert_eq!(snapshot["runs_on"], serde_json::json!(["linux"]));
+        assert!(snapshot.get("platform_note").is_none());
+
+        // The pipeline knows of Android alone, and its file may ask for more.
+        let android = PipelineExecutionConfig {
+            platforms: vec![BuildPlatform::Android],
+            ..Default::default()
+        };
+        let snapshot = settle(&android, None).await;
+        assert_eq!(
+            snapshot["selected_platforms"],
+            serde_json::json!(["android"])
+        );
+        assert!(snapshot.get("platform_note").is_none());
+
+        // Nothing here builds on Linux, and a named machine is the user's choice.
+        let snapshot = settle(&both, Some("ios")).await;
+        assert_eq!(snapshot["runs_on"], serde_json::json!(["macos"]));
+        let labelled = PipelineExecutionConfig {
+            runs_on: vec!["release".to_string()],
+            ..both.clone()
+        };
+        let snapshot = settle(&labelled, None).await;
+        assert!(snapshot.get("selected_platforms").is_none());
+    }
 
     async fn exec(pool: &sqlx::SqlitePool, sql: &str) {
         sqlx::query(sqlx::AssertSqlSafe(sql.to_string()))

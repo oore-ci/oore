@@ -22,6 +22,7 @@ pub mod pipeline_export;
 pub mod pipeline_import;
 pub mod pipeline_migrate;
 pub mod runtime_update_preflight;
+pub mod service_urls;
 #[cfg(feature = "storage")]
 pub mod storage;
 

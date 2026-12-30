@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use anyhow::{Context, bail};
 use oore_contract::{PUBLISH_PLAY_STEP, Release};
-use oore_google_play::{PlayEdits, ReleaseStatus, TrackRelease};
+use oore_google_play::{CommitOutcome, PlayEdits, ReleaseStatus, TrackRelease, TrackState};
 use sqlx::SqlitePool;
 use zeroize::Zeroizing;
 
@@ -140,6 +140,33 @@ pub(crate) fn release_record_lock(
     crate::environments::keyed_lock(format!("release-record\n{project_id}\n{store}"))
 }
 
+/// Play took a rollout change only with `changesNotSentForReview=true`: it
+/// waits in Play Console, and users get it once someone sends it for review.
+#[derive(Debug)]
+pub struct HeldForReview;
+
+impl std::fmt::Display for HeldForReview {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Play Console holds this change until someone sends it for review")
+    }
+}
+
+impl std::error::Error for HeldForReview {}
+
+/// A track as Play has it now, read in an edit of its own that is deleted
+/// afterwards and never committed.
+async fn read_track(
+    http: &reqwest::Client,
+    token: &str,
+    package_name: &str,
+    track: &str,
+) -> anyhow::Result<TrackState> {
+    let edits = PlayEdits::insert(http, token, package_name).await?;
+    let state = edits.get_track(track).await;
+    let _ = edits.delete().await;
+    state
+}
+
 impl PlayReleaseStoreClient {
     pub fn new(pool: SqlitePool, encryption_key: Zeroizing<Vec<u8>>) -> anyhow::Result<Self> {
         let http = reqwest::Client::builder()
@@ -197,14 +224,21 @@ impl PlayReleaseStoreClient {
         let lock = play_edit_lock(&target.package_name);
         let _edit = lock.lock().await;
         let edits = PlayEdits::insert(&self.http, &token, &target.package_name).await?;
-        apply_on_edit(
+        let track = oore_google_play::play_track_name(&release.track);
+        let outcome = apply_on_edit(
             &edits,
-            &oore_google_play::play_track_name(&release.track),
+            &track,
             target.version_code,
             release.rollout_fraction,
             change,
+            read_track(&self.http, &token, &target.package_name, &track),
         )
-        .await
+        .await?;
+        // A halt is recorded either way: Oore stops driving the rollout.
+        if outcome == CommitOutcome::HeldForReview && change != StoreChange::Halt {
+            return Err(HeldForReview.into());
+        }
+        Ok(())
     }
 
     /// Assign the source release's version code to another track in one
@@ -219,15 +253,17 @@ impl PlayReleaseStoreClient {
         let lock = play_edit_lock(&play.package_name);
         let _edit = lock.lock().await;
         let edits = PlayEdits::insert(&self.http, &token, &play.package_name).await?;
+        let to_track = oore_google_play::play_track_name(target.track);
         promote_on_edit(
             &edits,
             &oore_google_play::play_track_name(&source.track),
-            &oore_google_play::play_track_name(target.track),
+            &to_track,
             play.version_code,
             target.fraction,
             target
                 .release_notes
                 .map(|notes| (notes, play.notes_language.as_str())),
+            read_track(&self.http, &token, &play.package_name, &to_track),
         )
         .await
     }
@@ -269,16 +305,18 @@ impl PlayReleaseStoreClient {
 }
 
 /// Make `change` to the release holding `version_code` on `track` in the
-/// open edit, then commit it.
+/// open edit, then commit it. `reread` reads the track again when the
+/// commit's answer is lost.
 async fn apply_on_edit(
     edits: &PlayEdits<'_>,
     track: &str,
     version_code: i64,
     rollout_fraction: f64,
     change: StoreChange,
-) -> anyhow::Result<()> {
+    reread: impl Future<Output = anyhow::Result<TrackState>>,
+) -> anyhow::Result<CommitOutcome> {
     let (status, fraction) = match change {
-        StoreChange::Pause => return Ok(()),
+        StoreChange::Pause => return Ok(CommitOutcome::SentForReview),
         StoreChange::Rollout { fraction } | StoreChange::Resume { fraction } if fraction >= 1.0 => {
             (ReleaseStatus::Completed, None)
         }
@@ -319,7 +357,26 @@ async fn apply_on_edit(
         edits.update_track(track, &track_release).await
     }
     .await;
-    commit_or_discard(edits, staged).await
+    let landed = async { Ok(shows(&reread.await?, version_code, status, fraction)) };
+    commit_or_discard(edits, staged, landed).await
+}
+
+/// Whether the track holds `version_code` with this status and fraction.
+fn shows(
+    track: &TrackState,
+    version_code: i64,
+    status: ReleaseStatus,
+    fraction: Option<f64>,
+) -> bool {
+    track.releases.iter().any(|release| {
+        release.version_codes.contains(&version_code)
+            && release.status == status
+            && match (release.user_fraction, fraction) {
+                (Some(has), Some(asked)) => (has - asked).abs() < 1e-9,
+                (None, None) => true,
+                _ => false,
+            }
+    })
 }
 
 /// Put `version_code` on `to_track` in the open edit, with the name, notes
@@ -332,17 +389,19 @@ async fn promote_on_edit(
     fraction: Option<f64>,
     // The version's notes and the Play language to send them under.
     notes: Option<(&oore_contract::VersionReleaseNotes, &str)>,
+    // Reads `to_track` again when the commit's answer is lost.
+    reread: impl Future<Output = anyhow::Result<TrackState>>,
 ) -> anyhow::Result<()> {
+    let (status, user_fraction) = match fraction {
+        Some(fraction) if fraction < 1.0 => (ReleaseStatus::InProgress, Some(fraction)),
+        _ => (ReleaseStatus::Completed, None),
+    };
     let staged = async {
         let from = edits.get_track(from_track).await?;
         let template = from
             .releases
             .into_iter()
             .find(|release| release.version_codes.contains(&version_code));
-        let (status, user_fraction) = match fraction {
-            Some(fraction) if fraction < 1.0 => (ReleaseStatus::InProgress, Some(fraction)),
-            _ => (ReleaseStatus::Completed, None),
-        };
         let release = TrackRelease {
             name: template.as_ref().and_then(|release| release.name.clone()),
             version_codes: vec![version_code],
@@ -365,27 +424,52 @@ async fn promote_on_edit(
         edits.update_track(to_track, &release).await
     }
     .await;
-    commit_or_discard(edits, staged).await
+    let landed = async { Ok(shows(&reread.await?, version_code, status, user_fraction)) };
+    commit_or_discard(edits, staged, landed).await?;
+    Ok(())
 }
 
 /// Commit the edit once its changes are staged. When staging or the commit
 /// fails, delete the edit: an open edit would get in the way of the next one.
+///
+/// A commit whose answer is lost may have gone through. It is never sent
+/// again; `landed` reads the track and says whether it shows the change.
 async fn commit_or_discard(
     edits: &PlayEdits<'_>,
     staged: anyhow::Result<()>,
-) -> anyhow::Result<()> {
-    let result = match staged {
-        Ok(()) => edits.commit().await.map(|outcome| {
-            if outcome == oore_google_play::CommitOutcome::HeldForReview {
-                tracing::warn!("Play Console holds this change until someone sends it for review");
+    landed: impl Future<Output = anyhow::Result<bool>>,
+) -> anyhow::Result<CommitOutcome> {
+    let error = match staged {
+        Ok(()) => match edits.commit().await {
+            Ok(outcome) => {
+                if outcome == CommitOutcome::HeldForReview {
+                    tracing::warn!(
+                        "Play Console holds this change until someone sends it for review"
+                    );
+                }
+                return Ok(outcome);
             }
-        }),
-        Err(error) => Err(error),
+            // Google answered with a refusal: the change was surely not made.
+            Err(error) if oore_google_play::is_play_rejection(&error) => error,
+            Err(error) => match landed.await {
+                Ok(true) => {
+                    tracing::info!(
+                        "Google Play's answer to the commit was lost, and the track shows the change"
+                    );
+                    return Ok(CommitOutcome::SentForReview);
+                }
+                Ok(false) => error.context(
+                    "Google Play's answer to the commit was lost, and the track does not show the change",
+                ),
+                Err(unread) => error.context(format!(
+                    "Google Play's answer to the commit was lost, and the track could not be read to see whether the change was made ({unread:#}); check the store again before trying again"
+                )),
+            },
+        },
+        Err(error) => error,
     };
-    if result.is_err() {
-        let _ = edits.delete().await;
-    }
-    result
+    let _ = edits.delete().await;
+    Err(error)
 }
 
 /// Whether `change` makes sense for a release Play currently shows as `current`.
@@ -480,8 +564,9 @@ mod tests {
         }
     }
 
-    /// Serves `replies` (status, body) in turn, one per connection. Returns
-    /// the request lines.
+    /// Serves `replies` (status, body) in turn, one per connection; status 0
+    /// reads the request and hangs up without an answer. Returns the request
+    /// lines.
     async fn mock_play(
         replies: Vec<(u16, &'static str)>,
     ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
@@ -500,6 +585,9 @@ mod tests {
                 let read = socket.read(&mut buf).await.unwrap();
                 let head = String::from_utf8_lossy(&buf[..read]).to_string();
                 seen.push(head.lines().next().unwrap_or_default().to_string());
+                if status == 0 {
+                    continue;
+                }
                 let response = format!(
                     "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                     body.len()
@@ -525,6 +613,103 @@ mod tests {
         r#"{"error":{"code":400,"message":"Track type does not support staged rollouts."}}"#,
     );
     const DELETED: (u16, &str) = (204, "");
+    const LOST: (u16, &str) = (0, "");
+    const RAISED: (u16, &str) = (
+        200,
+        r#"{"track":"production","releases":[{"versionCodes":["22"],"status":"inProgress","userFraction":0.2}]}"#,
+    );
+
+    /// The track is not read again where the commit is answered or not sent.
+    async fn unread() -> anyhow::Result<TrackState> {
+        bail!("the track was not expected to be read again")
+    }
+
+    /// Raises version 22 to 20% against `replies`, the commit's answer
+    /// lost, with the track read again in an edit of its own.
+    async fn raise_with_a_lost_commit_answer(
+        replies: Vec<(u16, &'static str)>,
+    ) -> (anyhow::Result<CommitOutcome>, Vec<String>) {
+        let http = reqwest::Client::new();
+        let (base, server) = mock_play(replies).await;
+        let edits = PlayEdits::insert_at(&http, &base, &base, "token", "com.example")
+            .await
+            .unwrap();
+        let reread = async {
+            let second = PlayEdits::insert_at(&http, &base, &base, "token", "com.example").await?;
+            let track = second.get_track("production").await;
+            let _ = second.delete().await;
+            track
+        };
+        let result = apply_on_edit(
+            &edits,
+            "production",
+            22,
+            0.1,
+            StoreChange::Rollout { fraction: 0.2 },
+            reread,
+        )
+        .await;
+        (result, server.await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_lost_commit_answer_with_the_change_on_the_track_is_a_change_made() {
+        let (result, seen) = raise_with_a_lost_commit_answer(vec![
+            OPEN_EDIT,
+            PRODUCTION,
+            (200, "{}"),
+            LOST,
+            OPEN_EDIT,
+            RAISED,
+            DELETED,
+        ])
+        .await;
+        assert_eq!(result.unwrap(), CommitOutcome::SentForReview);
+        let commits = seen.iter().filter(|line| line.starts_with(COMMIT)).count();
+        assert_eq!(commits, 1, "{seen:?}");
+        // The committed edit is gone at Google; only the read's own is deleted.
+        assert_eq!(seen.len(), 7, "{seen:?}");
+    }
+
+    #[tokio::test]
+    async fn a_lost_commit_answer_without_the_change_on_the_track_is_an_error_and_not_sent_again() {
+        let (result, seen) = raise_with_a_lost_commit_answer(vec![
+            OPEN_EDIT,
+            PRODUCTION,
+            (200, "{}"),
+            LOST,
+            OPEN_EDIT,
+            PRODUCTION,
+            DELETED,
+            DELETED,
+        ])
+        .await;
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(
+            error.contains("the track does not show the change"),
+            "{error}"
+        );
+        let commits = seen.iter().filter(|line| line.starts_with(COMMIT)).count();
+        assert_eq!(commits, 1, "{seen:?}");
+        assert!(seen[7].starts_with(DELETE), "{seen:?}");
+    }
+
+    #[tokio::test]
+    async fn a_lost_commit_answer_with_an_unreadable_track_says_the_outcome_is_unknown() {
+        let (result, seen) = raise_with_a_lost_commit_answer(vec![
+            OPEN_EDIT,
+            PRODUCTION,
+            (200, "{}"),
+            LOST,
+            (403, r#"{"error":{"code":403,"message":"no"}}"#),
+            DELETED,
+        ])
+        .await;
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(error.contains("could not be read"), "{error}");
+        let commits = seen.iter().filter(|line| line.starts_with(COMMIT)).count();
+        assert_eq!(commits, 1, "{seen:?}");
+    }
     const UPDATE: &str = "PUT /com.example/edits/e1/tracks/";
     const COMMIT: &str = "POST /com.example/edits/e1:commit ";
     const DELETE: &str = "DELETE /com.example/edits/e1 ";
@@ -544,7 +729,7 @@ mod tests {
     async fn a_refused_promotion_deletes_the_edit() {
         let http = reqwest::Client::new();
         let (edits, server) = open_edit(&http, vec![OPEN_EDIT, INTERNAL, REFUSED, DELETED]).await;
-        let error = promote_on_edit(&edits, "internal", "alpha", 22, Some(0.1), None)
+        let error = promote_on_edit(&edits, "internal", "alpha", 22, Some(0.1), None, unread())
             .await
             .unwrap_err();
         assert!(
@@ -562,9 +747,17 @@ mod tests {
         let http = reqwest::Client::new();
         let (edits, server) =
             open_edit(&http, vec![OPEN_EDIT, INTERNAL, (200, "{}"), (200, "{}")]).await;
-        promote_on_edit(&edits, "internal", "production", 22, Some(0.1), None)
-            .await
-            .unwrap();
+        promote_on_edit(
+            &edits,
+            "internal",
+            "production",
+            22,
+            Some(0.1),
+            None,
+            unread(),
+        )
+        .await
+        .unwrap();
         let seen = server.await.unwrap();
         assert!(seen[3].starts_with(COMMIT), "{seen:?}");
         assert!(!seen.iter().any(|line| line.starts_with(DELETE)));
@@ -580,6 +773,7 @@ mod tests {
             22,
             0.1,
             StoreChange::Rollout { fraction: 0.2 },
+            unread(),
         )
         .await
         .unwrap_err();
@@ -596,9 +790,16 @@ mod tests {
     async fn a_release_gone_from_play_deletes_the_edit_without_changing_it() {
         let http = reqwest::Client::new();
         let (edits, server) = open_edit(&http, vec![OPEN_EDIT, PRODUCTION, DELETED]).await;
-        let error = apply_on_edit(&edits, "production", 99, 0.1, StoreChange::Complete)
-            .await
-            .unwrap_err();
+        let error = apply_on_edit(
+            &edits,
+            "production",
+            99,
+            0.1,
+            StoreChange::Complete,
+            unread(),
+        )
+        .await
+        .unwrap_err();
         assert!(
             error
                 .to_string()

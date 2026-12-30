@@ -11,25 +11,46 @@ use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 
 mod aab;
+mod apk;
 pub mod crashlytics;
 pub mod firebase;
 mod pace;
 
 pub use aab::{AabManifest, read_aab_manifest};
+pub use apk::{ApkVersion, read_apk_version};
 pub use pace::Pace;
 
-const API_BASE: &str = "https://androidpublisher.googleapis.com/androidpublisher/v3/applications";
-const UPLOAD_BASE: &str =
-    "https://androidpublisher.googleapis.com/upload/androidpublisher/v3/applications";
+/// A Google API host, or the stand-in a test named for all of them.
+pub(crate) fn google_origin(real: &'static str) -> &'static str {
+    oore_contract::service_urls::Service::GoogleApis.origin(real)
+}
+
+/// Where the Android Publisher API takes edits.
+pub fn play_api_base() -> String {
+    let origin = google_origin("https://androidpublisher.googleapis.com");
+    format!("{origin}/androidpublisher/v3/applications")
+}
+
+fn play_upload_base() -> String {
+    let origin = google_origin("https://androidpublisher.googleapis.com");
+    format!("{origin}/upload/androidpublisher/v3/applications")
+}
+
+fn reporting_base() -> String {
+    let origin = google_origin("https://playdeveloperreporting.googleapis.com");
+    format!("{origin}/v1beta1/apps")
+}
+
+fn default_token_uri() -> String {
+    format!("{}/token", google_origin("https://oauth2.googleapis.com"))
+}
 /// Scope for the Android Publisher API (edits, tracks, uploads).
 pub const PUBLISHER_SCOPE: &str = "https://www.googleapis.com/auth/androidpublisher";
 /// Scope for the Play Developer Reporting API (vitals such as crash rate).
 pub const REPORTING_SCOPE: &str = "https://www.googleapis.com/auth/playdeveloperreporting";
-const REPORTING_BASE: &str = "https://playdeveloperreporting.googleapis.com/v1beta1/apps";
 /// Reporting API daily metrics are bucketed in Pacific time.
 const REPORTING_TIME_ZONE: &str = "America/Los_Angeles";
 const CRASH_RATE_LOOKBACK_DAYS: i64 = 7;
-const DEFAULT_TOKEN_URI: &str = "https://oauth2.googleapis.com/token";
 
 /// Attempts for a Play call that fails with 429 or a 5xx, which Google
 /// documents as retryable.
@@ -156,7 +177,8 @@ pub async fn request_access_token(
     scope: &str,
 ) -> anyhow::Result<AccessToken> {
     let key: ServiceAccountKey = serde_json::from_str(service_account_json).context(NOT_A_KEY)?;
-    let token_uri = key.token_uri.as_deref().unwrap_or(DEFAULT_TOKEN_URI);
+    let default_token_uri = default_token_uri();
+    let token_uri = key.token_uri.as_deref().unwrap_or(&default_token_uri);
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     let claims = JwtClaims {
         iss: &key.client_email,
@@ -531,7 +553,14 @@ impl<'a> PlayEdits<'a> {
         token: &str,
         package_name: &str,
     ) -> anyhow::Result<Self> {
-        Self::insert_at(http, API_BASE, UPLOAD_BASE, token, package_name).await
+        Self::insert_at(
+            http,
+            &play_api_base(),
+            &play_upload_base(),
+            token,
+            package_name,
+        )
+        .await
     }
 
     /// [`PlayEdits::insert`] against other API hosts, for tests.
@@ -826,7 +855,8 @@ pub async fn crash_rate(
     let start = end.days_before(CRASH_RATE_LOOKBACK_DAYS)?;
     let response: serde_json::Value = play_json(
         http.post(format!(
-            "{REPORTING_BASE}/{package_name}/crashRateMetricSet:query"
+            "{}/{package_name}/crashRateMetricSet:query",
+            reporting_base()
         ))
         .bearer_auth(reporting_token)
         .json(&serde_json::json!({
@@ -853,8 +883,13 @@ fn latest_crash_rate(response: &serde_json::Value, version_code: i64) -> Option<
         .filter(|row| {
             row["dimensions"].as_array().is_some_and(|dimensions| {
                 dimensions.iter().any(|dimension| {
+                    // An int64 dimension, which Google sends as text in
+                    // `int64Value`. `stringValue` is read too, in case.
+                    let value = &dimension["int64Value"];
                     dimension["dimension"] == "versionCode"
-                        && dimension["stringValue"].as_str() == Some(&code)
+                        && (value.as_str() == Some(&code)
+                            || value.as_i64() == Some(version_code)
+                            || dimension["stringValue"].as_str() == Some(&code))
                 })
             })
         })
@@ -919,7 +954,7 @@ async fn latest_daily_date(
     action: &str,
 ) -> anyhow::Result<Option<ReportingDate>> {
     let response: serde_json::Value = play_json(
-        http.get(format!("{REPORTING_BASE}/{package_name}/{metric_set}"))
+        http.get(format!("{}/{package_name}/{metric_set}", reporting_base()))
             .bearer_auth(reporting_token),
         action,
     )
@@ -965,7 +1000,8 @@ pub async fn app_vitals_rate(
     pace.turn().await;
     let response: serde_json::Value = play_json(
         http.post(format!(
-            "{REPORTING_BASE}/{package_name}/{metric_set}:query"
+            "{}/{package_name}/{metric_set}:query",
+            reporting_base()
         ))
         .bearer_auth(reporting_token)
         .json(&serde_json::json!({
@@ -1004,7 +1040,8 @@ pub async fn version_vitals_rates(
     pace.turn().await;
     let response: serde_json::Value = play_json(
         http.post(format!(
-            "{REPORTING_BASE}/{package_name}/{metric_set}:query"
+            "{}/{package_name}/{metric_set}:query",
+            reporting_base()
         ))
         .bearer_auth(reporting_token)
         .json(&serde_json::json!({
@@ -1154,7 +1191,8 @@ pub async fn top_error_issues(
     pace.turn().await;
     let response: serde_json::Value = play_json(
         http.get(format!(
-            "{REPORTING_BASE}/{package_name}/errorIssues:search"
+            "{}/{package_name}/errorIssues:search",
+            reporting_base()
         ))
         .query(&query)
         .bearer_auth(reporting_token),
@@ -1197,13 +1235,13 @@ mod tests {
             token: "token".to_string(),
             package_name: "com.example".to_string(),
             edit_id: "e1".to_string(),
-            api_base: API_BASE.to_string(),
-            upload_base: UPLOAD_BASE.to_string(),
+            api_base: play_api_base(),
+            upload_base: play_upload_base(),
         };
         let request = edits.commit_request(false).build().unwrap();
         assert_eq!(
             request.url().as_str(),
-            format!("{API_BASE}/com.example/edits/e1:commit")
+            format!("{}/com.example/edits/e1:commit", play_api_base())
         );
         let body = request.body().and_then(|body| body.as_bytes()).unwrap();
         assert_eq!(body, b"{}");

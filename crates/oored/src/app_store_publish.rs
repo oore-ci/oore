@@ -17,6 +17,7 @@ use oore_contract::{
 };
 use serde_json::Value;
 use sqlx::{FromRow, SqlitePool};
+use tokio::sync::Notify;
 use tracing::{error, info, warn};
 
 use crate::AppState;
@@ -43,6 +44,13 @@ const MAX_LOCALE_LEN: usize = 16;
 /// App Store Connect limits both "What to Test" and "What's New" to 4000 characters.
 const MAX_WHATS_NEW_CHARS: usize = 4000;
 const MONITOR_INTERVAL: Duration = Duration::from_secs(60);
+/// Wakes the monitor for a release that was just made due: a new upload, or
+/// a release control that asks for Apple to be read again.
+static MONITOR_WAKE: Notify = Notify::const_new();
+/// The least time between two monitor passes, so that wakes in a row (someone
+/// pressing "retry" again and again) cannot make the monitor read Apple in a
+/// loop. A pass still reads only the releases that are due.
+const MONITOR_WAKE_GAP: Duration = Duration::from_secs(1);
 /// Apple usually lists an upload within minutes, but takes hours on bad
 /// days; give up after six.
 const BUILD_DISCOVERY_TIMEOUT_SECS: i64 = 6 * 60 * 60;
@@ -329,7 +337,25 @@ async fn job_config(
                 && IosExportMethod::from_stored(&signing.export_method) == IosExportMethod::AppStore
         }),
     };
+    let app_store_export = app_store_export || (job.file_upload && app_store_stand_in_is_set());
     Ok(app_store_export.then_some((config, signing)))
+}
+
+/// Whether this daemon is inside a whole-release test: App Store Connect is
+/// replaced by a stand-in on this machine. Only then does a build whose file
+/// names an App Store upload get its upload plan without iOS signing set up
+/// for an App Store export, which takes a Mac; the test's runner uploads a
+/// stand-in IPA with it.
+///
+/// It cannot matter in production: [`Service::stand_in`] is `Some` only for a
+/// plain `http://` loopback address in the daemon's environment, and the key
+/// in such a plan is used against that address, never against Apple.
+///
+/// [`Service::stand_in`]: oore_contract::service_urls::Service::stand_in
+fn app_store_stand_in_is_set() -> bool {
+    oore_contract::service_urls::Service::AppStoreConnect
+        .stand_in()
+        .is_some()
 }
 
 /// The App Store part of the runner's publish plan, or `None` when the job
@@ -561,6 +587,7 @@ pub(crate) async fn record_upload(
     )
     .await?;
     tx.commit().await?;
+    MONITOR_WAKE.notify_one();
 
     let release = releases::finish_create(deps, created, &ReleaseActor::System).await;
     info!(
@@ -800,7 +827,10 @@ fn submission_from(state: &str, build_id: Option<&str>, attached: Option<&str>) 
 }
 
 /// Release state implied by a live version's phased release.
-fn live_outcome(phased_state: Option<&str>, day: Option<i64>) -> (ReleaseState, f64, &'static str) {
+pub(crate) fn live_outcome(
+    phased_state: Option<&str>,
+    day: Option<i64>,
+) -> (ReleaseState, f64, &'static str) {
     match phased_state {
         Some("ACTIVE") => (
             ReleaseState::Rolling,
@@ -1232,6 +1262,23 @@ async fn distribute_app_store(
             id
         }
     };
+    // Apple may already have this build's version in review: an earlier try
+    // submitted it and the answer was lost on the way. Apple refuses every
+    // change to such a version, so the steps below would fail for good.
+    let version_state = asc.version_state(&version_id).await?;
+    if matches!(version_state.as_str(), "WAITING_FOR_REVIEW" | "IN_REVIEW")
+        && asc.version_build_id(&version_id).await?.as_deref() == Some(build_id)
+    {
+        step.stage = Some(Stage::Review);
+        step.next_poll_in = POLL_REVIEW_SECS;
+        step.store_status = Some(version_state);
+        step.transition = Some((
+            ReleaseState::InReview,
+            None,
+            format!("Submitted version {version} for App Store review"),
+        ));
+        return Ok(step);
+    }
     asc.attach_build_to_version(&version_id, build_id).await?;
 
     let mut notes_warning = None;
@@ -1369,6 +1416,15 @@ async fn apply_step(deps: ReleaseDeps<'_>, link: &LinkRow, step: Step) -> anyhow
         if let Some(project_id) = project_id {
             store_readiness::forget_refusals(deps.pool, &project_id, &link.bundle_id).await?;
         }
+    }
+    // Apple's status first: what the release offers depends on it, and a
+    // page that loads the release on its change of state must see both.
+    if let Some(status) = &step.store_status {
+        sqlx::query("UPDATE app_store_release_links SET store_status = ?1 WHERE release_id = ?2")
+            .bind(status)
+            .bind(&link.release_id)
+            .execute(deps.pool)
+            .await?;
     }
     if let Some((target, target_fraction, reason)) = transition
         && !state_matches(
@@ -1519,7 +1575,15 @@ async fn try_record_poll_error(
     let release = releases::load_release(deps.pool, release_id)
         .await
         .map_err(|error| anyhow::anyhow!("{error:?}"))?;
-    let reason: String = if refusal {
+    // A key Apple no longer accepts reads as it does on the app's Stores page.
+    let problem = crate::store_problem::explain(
+        "App Store Connect",
+        None,
+        &anyhow::Error::new(AscError(message.to_string(), refusal)),
+    );
+    let reason: String = if problem.code == oore_contract::StoreProblemCode::KeyInvalid {
+        format!("{}: {message}", problem.message)
+    } else if refusal {
         format!("App Store Connect refused the request: {message}")
     } else {
         format!("App Store Connect has kept failing for over an hour; last error: {message}")
@@ -1767,13 +1831,26 @@ pub(crate) fn app_store_http_client() -> reqwest::Client {
         .expect("failed to build the App Store Connect HTTP client")
 }
 
+/// Waits until the monitor should pass again: on its timer, or as soon as
+/// `wake` says a release was made due, but not within [`MONITOR_WAKE_GAP`] of
+/// the start of the last pass.
+async fn next_monitor_pass(wake: &Notify, last_started: tokio::time::Instant) {
+    tokio::select! {
+        () = tokio::time::sleep(MONITOR_INTERVAL) => {}
+        () = wake.notified() => {
+            tokio::time::sleep_until(last_started + MONITOR_WAKE_GAP).await;
+        }
+    }
+}
+
 pub fn start_release_monitor(state: Arc<AppState>) {
     tokio::spawn(async move {
         let client = app_store_http_client();
         loop {
+            let started = tokio::time::Instant::now();
             poll_releases(&state, &client).await;
             crate::testflight_usage::refresh_due(&state, &client).await;
-            tokio::time::sleep(MONITOR_INTERVAL).await;
+            next_monitor_pass(&MONITOR_WAKE, started).await;
         }
     });
 }
@@ -1869,6 +1946,7 @@ impl AppStoreReleaseClient {
         .bind(now_unix())
         .execute(&self.pool)
         .await?;
+        MONITOR_WAKE.notify_one();
         Ok(())
     }
 
@@ -1954,6 +2032,7 @@ impl AppStoreReleaseClient {
             .bind(&release.id)
             .execute(&self.pool)
             .await?;
+        MONITOR_WAKE.notify_one();
         Ok(())
     }
 
@@ -2897,6 +2976,83 @@ mod tests {
                 "{raw}"
             );
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wakes_in_a_row_make_one_early_pass_and_not_before_the_gap() {
+        let wake = Notify::new();
+        for _ in 0..5 {
+            wake.notify_one();
+        }
+        let started = tokio::time::Instant::now();
+        next_monitor_pass(&wake, started).await;
+        assert_eq!(started.elapsed(), MONITOR_WAKE_GAP);
+        // The wakes are used up: the next pass is the timer's.
+        let started = tokio::time::Instant::now();
+        next_monitor_pass(&wake, started).await;
+        assert_eq!(started.elapsed(), MONITOR_INTERVAL);
+    }
+
+    /// The answer to "submit for review" was lost: Apple has the version in
+    /// review with this build, and the next try records that and changes
+    /// nothing. With another build attached it goes on as before.
+    #[tokio::test]
+    async fn a_version_already_in_review_with_this_build_is_recorded_not_changed() {
+        let config = AppStorePublishConfig {
+            submit_for_review: true,
+            ..AppStorePublishConfig::default()
+        };
+        let in_review = |attached: &str| {
+            let asc = FakeAsc::default();
+            *asc.version.lock().unwrap() = Some(AscVersion {
+                id: "created".into(),
+                version_string: Some("1.2.0".into()),
+                state: Some("WAITING_FOR_REVIEW".into()),
+            });
+            *asc.attached.lock().unwrap() = Some(attached.into());
+            asc
+        };
+
+        let asc = in_review("build1");
+        let step = distribute_app_store(
+            &asc,
+            "app1",
+            "build1",
+            "1.2.0",
+            None,
+            &config,
+            Step::wait(0),
+        )
+        .await
+        .unwrap();
+        assert_eq!(asc.changes(), vec!["create version 1.2.0"]);
+        assert_eq!(step.stage, Some(Stage::Review));
+        assert_eq!(step.store_status.as_deref(), Some("WAITING_FOR_REVIEW"));
+        assert_eq!(
+            step.transition,
+            Some((
+                ReleaseState::InReview,
+                None,
+                "Submitted version 1.2.0 for App Store review".to_string()
+            ))
+        );
+
+        let asc = in_review("another");
+        distribute_app_store(
+            &asc,
+            "app1",
+            "build1",
+            "1.2.0",
+            None,
+            &config,
+            Step::wait(0),
+        )
+        .await
+        .unwrap();
+        assert!(
+            asc.changes()
+                .contains(&"attach build1 to created".to_string())
+        );
     }
 
     #[test]

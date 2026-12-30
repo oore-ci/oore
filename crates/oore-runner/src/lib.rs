@@ -368,8 +368,20 @@ fn prepare_runner_workspace_root() -> anyhow::Result<PathBuf> {
     fs::canonicalize(&path).context("failed to resolve runner workspace root")
 }
 
+/// The shell that runs a pipeline's commands. On a Mac `/bin/sh` is bash.
+/// On most Linux systems it is dash, which stops at `[[`, `source` and
+/// arrays, so the same file would build on one runner and not the other.
+fn repository_shell() -> &'static str {
+    const BASH: &str = "/bin/bash";
+    if cfg!(target_os = "linux") && Path::new(BASH).exists() {
+        BASH
+    } else {
+        "/bin/sh"
+    }
+}
+
 fn repository_shell_command(script: &str, workspace: &Path) -> tokio::process::Command {
-    let mut command = tokio::process::Command::new("/bin/sh");
+    let mut command = tokio::process::Command::new(repository_shell());
     command
         .args(["-c", script])
         .current_dir(workspace)
@@ -378,6 +390,22 @@ fn repository_shell_command(script: &str, workspace: &Path) -> tokio::process::C
         // the script started, not just the shell.
         .process_group(0);
     command
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod shell_tests {
+    use super::repository_shell_command;
+
+    #[tokio::test]
+    async fn a_linux_runner_runs_what_a_mac_runner_does() {
+        let dir = std::env::temp_dir();
+        let script = "[[ a == a ]] && list=(one two) && test \"${list[1]}\" = two";
+        let status = repository_shell_command(script, &dir)
+            .status()
+            .await
+            .unwrap();
+        assert!(status.success());
+    }
 }
 
 /// Stops a step: SIGTERM to its process group, then SIGKILL to whatever is
@@ -1504,7 +1532,7 @@ fn check_host_flutter(requested: &str, found: Result<String, String>) -> Result<
             "Host build: using the runner's Flutter {found}, matching the requested {requested}"
         )),
         (true, Ok(found)) => Err(format!(
-            "Host build needs Flutter {pinned}, but the runner's flutter is {found}. Install {pinned} on the runner host (see Runner prerequisites in the docs) or set isolation: vm"
+            "Host build needs Flutter {pinned}, but the runner's flutter is {found}. Install {pinned} on the runner host (see Runner prerequisites in the docs), pin {found} in .fvmrc or under app.flutter in the pipeline file, or set isolation: vm"
         )),
         (true, Err(reason)) => Err(format!(
             "Host build needs Flutter {pinned}, but {reason}. Install {pinned} on the runner host (see Runner prerequisites in the docs) or set isolation: vm"
@@ -2994,7 +3022,19 @@ fn normalize_stage_command_for_execution(
         && let Some(define_file) = dart_define_file
         && is_flutter_build_command(&normalized)
     {
-        normalized = with_dart_define_file(&normalized, define_file)?;
+        // The file is at the top of the workspace, where the step starts. A
+        // step that goes to the app's folder first, as in a monorepo, would
+        // look for it there.
+        let moves = normalized
+            .split(|c: char| c.is_whitespace() || "(;&|".contains(c))
+            .any(|word| matches!(word, "cd" | "pushd"));
+        normalized = if moves {
+            let from_top = format!("\"$oore_top\"/{define_file}");
+            let edited = with_dart_define_file(&normalized, &from_top)?;
+            format!("oore_top=\"$PWD\"; {edited}")
+        } else {
+            with_dart_define_file(&normalized, define_file)?
+        };
     }
     let mut ios_applied = false;
     if stage_name == "build"
@@ -4019,6 +4059,16 @@ async fn execute_claimed_job(
     .await;
     *finished_build = cache_observation.map(|observation| (observation, result.is_ok()));
 
+    // A build that stops outside a step says why in its log, where people
+    // look: a step that failed has already said so there.
+    if let Err(error) = &result
+        && error.downcast_ref::<BuildTerminated>().is_none()
+        && steps.last().is_none_or(|step| step.status != "failed")
+    {
+        rjob.stderr(&mut log_seq, &format!("==> The build stopped: {error:#}"))
+            .await;
+    }
+
     let final_report = match &result {
         Ok(()) => Some(StatusReport {
             status: "succeeded",
@@ -4629,6 +4679,72 @@ fn require_runner_labels(
         missing.join(", ")
     );
     Ok(())
+}
+
+/// Whether this runner is inside a whole-release test: App Store Connect is
+/// replaced by a stand-in on this machine. Only then may a build without a
+/// Mac and without signing reach the upload step, with a text file a test
+/// wrote in place of a signed IPA, so that the runner's own preflight,
+/// `xcrun altool` call and report are tested.
+///
+/// It cannot matter in production: [`Service::stand_in`] is `Some` only for a
+/// plain `http://` loopback address in the runner's environment, which no
+/// installation sets, and the file taken is text that is no IPA to Apple.
+///
+/// [`Service::stand_in`]: oore_contract::service_urls::Service::stand_in
+fn app_store_stand_in_is_set() -> bool {
+    oore_contract::service_urls::Service::AppStoreConnect
+        .stand_in()
+        .is_some()
+}
+
+/// The one collected `.ipa` a whole-release test's build wrote for the
+/// stand-in `altool`, with what a signing runner would attach to it. The file
+/// is text: a first line `stand-in IPA`, then `bundle_id=`, `version=` and
+/// `build_number=` lines. Only called when [`app_store_stand_in_is_set`].
+fn stand_in_signed_ipa(
+    workspace: &Path,
+    artifact_patterns: &[String],
+) -> Option<(PathBuf, serde_json::Value)> {
+    let mut found = walk_artifact_candidates(workspace)
+        .into_iter()
+        .filter(|path| path.extension().is_some_and(|extension| extension == "ipa"))
+        .filter(|path| {
+            path.strip_prefix(workspace)
+                .ok()
+                .and_then(Path::to_str)
+                .is_some_and(|relative| {
+                    artifact_patterns
+                        .iter()
+                        .any(|pattern| artifact_pattern_matches(pattern, relative))
+                })
+        })
+        .filter_map(|path| {
+            // A real IPA is a zip archive, far larger and not text.
+            let small = fs::metadata(&path).is_ok_and(|file| file.len() <= 4096);
+            let text = small.then(|| fs::read_to_string(&path).ok()).flatten()?;
+            let mut lines = text.lines();
+            (lines.next() == Some("stand-in IPA")).then_some(())?;
+            let field = |name: &str| {
+                text.lines()
+                    .find_map(|line| line.strip_prefix(name)?.strip_prefix('='))
+                    .map(str::to_string)
+            };
+            let metadata = serde_json::json!({
+                "ios_app": {
+                    "bundle_identifier": field("bundle_id")?,
+                    "version": field("version")?,
+                    "build_number": field("build_number")?,
+                },
+                "ios_signing": {
+                    "source": "stand_in",
+                    "effective_export_method": "app-store-connect",
+                },
+            });
+            Some((path, metadata))
+        });
+    let only = found.next()?;
+    found.next().is_none().then_some(only)
 }
 
 /// Runners on Linux build Android on the host. Stop before any command runs
@@ -5491,13 +5607,23 @@ async fn execute_build_steps(
     };
     let execution_plan = match resolve_execution_plan(&workspace, snapshot, build_play_bundle)
         .and_then(|plan| {
-            require_host_can_build(std::env::consts::OS, &plan.platforms, plan.isolation)?;
+            // A whole-release test builds its stand-in IPA on any host.
+            let os = if app_store_stand_in_is_set() {
+                "macos"
+            } else {
+                std::env::consts::OS
+            };
+            require_host_can_build(os, &plan.platforms, plan.isolation)?;
             Ok(plan)
         })
         .and_then(|plan| apply_secret_references(plan, &secrets))
     {
         Ok(plan) => plan,
-        Err(e) => return (steps, Err(e)),
+        Err(e) => {
+            // No step runs, so the log would end after the checkout.
+            rjob.stderr(log_seq, &format!("[oore-plan] {e:#}")).await;
+            return (steps, Err(e));
+        }
     };
     *file_size_budgets = Some(execution_plan.size_budgets.clone());
     let version_code =
@@ -5644,6 +5770,14 @@ async fn execute_build_steps(
             step_env.push((key.to_string(), value.clone()));
         }
     }
+    // A runner whose `flutter` fetches versions, as the Docker image's does,
+    // reads the pinned one from here. Before pipeline env, which may differ.
+    if execution_plan.flutter_version != DEFAULT_FLUTTER_VERSION {
+        step_env.push((
+            "FLUTTER_VERSION".to_string(),
+            execution_plan.flutter_version.clone(),
+        ));
+    }
     for pair in &execution_plan.env {
         step_env.push((pair.key.clone(), pair.value.clone()));
     }
@@ -5713,6 +5847,14 @@ async fn execute_build_steps(
         Some(define_file.to_string())
     };
 
+    // The daemon left a platform out, for example iOS where no Mac is connected.
+    if let Some(note) = job
+        .config_snapshot
+        .get("platform_note")
+        .and_then(|note| note.as_str())
+    {
+        rjob.stdout(log_seq, note).await;
+    }
     let vm = match execution_plan.isolation {
         BuildIsolation::Host => {
             // A VM build reports its DerivedData once the VM restored it.
@@ -5873,6 +6015,7 @@ async fn execute_build_steps(
     let mut report_path_prefixes = vec![workspace.clone()];
     report_path_prefixes.extend(guest_workspace);
 
+    let mut sent_test_reports = test_reports::SentReports::default();
     let mut ios_signing_command_applied = false;
     let ios_signing_expected = ios_signing_bundle.is_some();
     let mut ios_artifact_metadata: Option<serde_json::Value> = None;
@@ -5912,6 +6055,11 @@ async fn execute_build_steps(
             };
             let normalized_command = test_reports::with_test_file_reporter(
                 &normalized_command,
+                &step_test_reports_dir.join(format!("{step_stem}.json")),
+            );
+            let normalized_command = test_reports::with_script_test_reporter(
+                &normalized_command,
+                &workspace,
                 &step_test_reports_dir.join(format!("{step_stem}.json")),
             );
             let command_preview = render_command_preview(&normalized_command, &step_env);
@@ -6025,7 +6173,7 @@ async fn execute_build_steps(
             };
             if let Some(report) = plan_step.test_report.as_deref()
                 && let Err(error) =
-                    copy_declared_test_report(&workspace, report, &test_reports_dir, &step_name)
+                    copy_declared_test_reports(&workspace, report, &test_reports_dir, &step_name)
             {
                 rjob.stderr(log_seq, &format!("[oore-tests] {error}")).await;
             }
@@ -6033,6 +6181,7 @@ async fn execute_build_steps(
                 rjob,
                 log_seq,
                 &test_reports_dir,
+                &mut sent_test_reports,
                 &report_path_prefixes,
                 &step_name,
                 plan_step
@@ -6344,6 +6493,14 @@ Install the required tooling on the runner, set isolation: vm, or override build
                 "iOS signing bundle was provided, but no Flutter iOS build command was executed"
             )),
         );
+    }
+    if signed_ipa_path.is_none()
+        && app_store_stand_in_is_set()
+        && let Some((path, metadata)) =
+            stand_in_signed_ipa(&workspace, &execution_plan.artifact_patterns)
+    {
+        signed_ipa_path = Some(path);
+        ios_artifact_metadata = Some(metadata);
     }
 
     let artifacts_started = now_unix();
@@ -7799,13 +7956,50 @@ async fn upload_device_capture(
     rjob.stdout(log_seq, &line).await;
 }
 
-/// Copy the report a v2 step declares in `reports.tests` into the reports
-/// directory the runner reads after every step.
+/// Copy the reports a v2 step declares in `reports.tests`, a file or a
+/// pattern, into the reports directory the runner reads after every step.
+fn copy_declared_test_reports(
+    workspace: &Path,
+    report: &str,
+    reports_dir: &Path,
+    step_name: &str,
+) -> Result<(), String> {
+    let stem = format!("{}-declared", report_file_stem(step_name));
+    if !report.contains(['*', '?']) {
+        return copy_declared_test_report(workspace, report, reports_dir, step_name, &stem);
+    }
+    let files: Vec<String> = walk_artifact_candidates(workspace)
+        .iter()
+        .filter_map(|path| path.strip_prefix(workspace).ok()?.to_str())
+        .filter(|path| artifact_pattern_matches(report, path))
+        .map(str::to_string)
+        .collect();
+    if files.is_empty() {
+        return Err(format!(
+            "step '{step_name}' declares reports.tests {report}, but no file matches it"
+        ));
+    }
+    let failed: Vec<String> = files
+        .iter()
+        .enumerate()
+        .filter_map(|(index, file)| {
+            let stem = format!("{stem}-{index}");
+            copy_declared_test_report(workspace, file, reports_dir, step_name, &stem).err()
+        })
+        .collect();
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(failed.join("; "))
+    }
+}
+
 fn copy_declared_test_report(
     workspace: &Path,
     report: &str,
     reports_dir: &Path,
     step_name: &str,
+    stem: &str,
 ) -> Result<(), String> {
     let source = workspace.join(report);
     if !source.is_file() {
@@ -7837,10 +8031,7 @@ fn copy_declared_test_report(
             "could not read reports.tests {report}: the reports directory is a link"
         ));
     }
-    let target = reports_dir.join(format!(
-        "{}-declared.{extension}",
-        report_file_stem(step_name)
-    ));
+    let target = reports_dir.join(format!("{stem}.{extension}"));
     // The step may have left a link at the target. Remove it and create a new
     // file, so the copy never writes through it.
     fs::create_dir_all(reports_dir)
@@ -7866,15 +8057,25 @@ async fn report_step_tests(
     rjob: RunnerJob<'_>,
     log_seq: &mut BuildLogCursor,
     reports_dir: &Path,
+    sent: &mut test_reports::SentReports,
     workspaces: &[PathBuf],
     step_name: &str,
     device: Option<String>,
 ) {
     let masker = &log_seq.masker;
-    let (report, unreadable) =
-        test_reports::collect_test_reports(reports_dir, workspaces, step_name, |text| {
-            masker.mask(text)
-        });
+    // The first one is the workspace on this machine.
+    let gradle_reports = workspaces
+        .first()
+        .map(|workspace| test_reports::gradle_reports(workspace))
+        .unwrap_or_default();
+    let (report, unreadable) = test_reports::collect_test_reports(
+        reports_dir,
+        workspaces,
+        step_name,
+        &gradle_reports,
+        sent,
+        |text| masker.mask(text),
+    );
     for file in unreadable {
         let line = format!(
             "[oore-tests] Could not read {file}: it is not a complete JSON or JUnit report under {} MiB",
@@ -9250,7 +9451,8 @@ fn parse_head_commit_identity(raw: &str) -> oore_contract::ReportBuildIdentityRe
 }
 
 /// The version name and number the built app carries: the release App
-/// Bundle's manifest, else the signed IPA's Info.plist.
+/// Bundle's manifest, else the signed IPA's Info.plist, else the APKs, when
+/// they all carry the same one.
 fn built_app_version(
     workspace: &Path,
     artifact_patterns: &[String],
@@ -9262,7 +9464,26 @@ fn built_app_version(
     {
         return Some((manifest.version_name, manifest.version_code));
     }
-    let app = ios_artifact_metadata?.get("ios_app")?;
+    ios_artifact_metadata
+        .and_then(built_ios_version)
+        .or_else(|| built_apk_version(workspace, artifact_patterns))
+}
+
+fn built_apk_version(
+    workspace: &Path,
+    artifact_patterns: &[String],
+) -> Option<(Option<String>, i64)> {
+    let mut versions = android_outputs::packages(workspace, artifact_patterns)
+        .into_iter()
+        .filter(|path| package_extension(path) == "apk")
+        .map(|path| oore_google_play::read_apk_version(&path).ok());
+    let version = versions.next()??;
+    (version.code > 0 && versions.all(|other| other.as_ref() == Some(&version)))
+        .then_some((version.name, version.code))
+}
+
+fn built_ios_version(metadata: &serde_json::Value) -> Option<(Option<String>, i64)> {
+    let app = metadata.get("ios_app")?;
     let code = app
         .get("build_number")?
         .as_str()?
@@ -9764,7 +9985,7 @@ mod tests {
         let reports = workspace.join(super::test_reports::TEST_REPORTS_SUBDIR);
         workspace.write("build/tests.json", "{}");
 
-        super::copy_declared_test_report(
+        super::copy_declared_test_reports(
             workspace.path(),
             "build/tests.json",
             &reports,
@@ -9773,7 +9994,7 @@ mod tests {
         .unwrap();
         assert!(reports.join("Unit-tests-declared.json").is_file());
 
-        let error = super::copy_declared_test_report(
+        let error = super::copy_declared_test_reports(
             workspace.path(),
             "build/missing.xml",
             &reports,
@@ -9782,15 +10003,35 @@ mod tests {
         .unwrap_err();
         assert!(error.contains("was not written"), "{error}");
 
+        workspace.write("a/test-results/TEST-A.xml", "<testsuite/>");
+        workspace.write("b/test-results/TEST-B.xml", "<testsuite/>");
+        super::copy_declared_test_reports(
+            workspace.path(),
+            "**/test-results/*.xml",
+            &reports,
+            "All",
+        )
+        .unwrap();
+        assert!(reports.join("All-declared-0.xml").is_file());
+        assert!(reports.join("All-declared-1.xml").is_file());
+        let error =
+            super::copy_declared_test_reports(workspace.path(), "none/*.xml", &reports, "All")
+                .unwrap_err();
+        assert!(error.contains("no file matches it"), "{error}");
+
         // Oversized reports are skipped, not copied. A sparse file keeps the
         // test cheap.
         std::fs::File::create(workspace.join("build/huge.json"))
             .unwrap()
             .set_len(super::test_reports::MAX_REPORT_FILE_BYTES + 1)
             .unwrap();
-        let error =
-            super::copy_declared_test_report(workspace.path(), "build/huge.json", &reports, "Huge")
-                .unwrap_err();
+        let error = super::copy_declared_test_reports(
+            workspace.path(),
+            "build/huge.json",
+            &reports,
+            "Huge",
+        )
+        .unwrap_err();
         assert!(
             error.contains("larger than 64 MiB and is skipped"),
             "{error}"
@@ -9811,7 +10052,7 @@ mod tests {
         let outside = TempDir::new("oore-declared-report-outside");
         let victim = outside.write("victim.json", "original");
         let copy = |workspace: &TempDir| {
-            super::copy_declared_test_report(
+            super::copy_declared_test_reports(
                 workspace.path(),
                 "tests.json",
                 &workspace.join(super::test_reports::TEST_REPORTS_SUBDIR),
@@ -9845,12 +10086,14 @@ mod tests {
             symlink(outside.join(to), &link).unwrap();
             let reports = workspace.join(super::test_reports::TEST_REPORTS_SUBDIR);
             let result =
-                super::copy_declared_test_report(workspace.path(), "tests.json", &reports, "Unit");
+                super::copy_declared_test_reports(workspace.path(), "tests.json", &reports, "Unit");
             assert!(result.is_err(), "copied through {}", link.display());
             super::test_reports::collect_test_reports(
                 &reports,
                 &[workspace.path().to_path_buf()],
                 "Unit",
+                &[],
+                &mut super::test_reports::SentReports::default(),
                 str::to_string,
             );
             assert!(kept.exists(), "removed through {}", link.display());
@@ -10051,6 +10294,42 @@ mod tests {
     }
 
     #[test]
+    fn a_stand_in_ipa_is_taken_only_when_it_is_the_one_collected_and_says_so() {
+        let patterns = ["build/ios/ipa/*.ipa".to_string()];
+        let text = "stand-in IPA\nbundle_id=com.shop\nversion=1.2.0\nbuild_number=7\n";
+        let workspace = TempDir::new("oore-stand-in-ipa");
+        workspace.write("build/ios/ipa/Runner.ipa", text);
+        workspace.write("elsewhere/Other.ipa", text);
+        let (path, metadata) =
+            super::stand_in_signed_ipa(workspace.path(), &patterns).expect("the stand-in IPA");
+        assert_eq!(path, workspace.join("build/ios/ipa/Runner.ipa"));
+        assert_eq!(
+            metadata,
+            json!({
+                "ios_app": {
+                    "bundle_identifier": "com.shop",
+                    "version": "1.2.0",
+                    "build_number": "7",
+                },
+                "ios_signing": {
+                    "source": "stand_in",
+                    "effective_export_method": "app-store-connect",
+                },
+            })
+        );
+
+        // A second one, or a file that does not say it is a stand-in.
+        workspace.write("build/ios/ipa/Second.ipa", text);
+        assert!(super::stand_in_signed_ipa(workspace.path(), &patterns).is_none());
+        let workspace = TempDir::new("oore-real-ipa");
+        workspace.write(
+            "build/ios/ipa/Runner.ipa",
+            "PK\u{3}\u{4}bundle_id=com.shop\n",
+        );
+        assert!(super::stand_in_signed_ipa(workspace.path(), &patterns).is_none());
+    }
+
+    #[test]
     fn os_release_names_the_distribution() {
         let release = parse_os_release(
             "PRETTY_NAME=\"Ubuntu 24.04.5 LTS\"\nNAME=\"Ubuntu\"\nVERSION_ID=\"24.04\"\nID=ubuntu\nID_LIKE=debian\n",
@@ -10167,9 +10446,17 @@ mod tests {
                 "flutter build apk {define} && flutter build appbundle > log.txt 2>&1 {define} # both"
             )
         );
+        // A step that changes folder still finds the file at the top.
+        let from_top = "--dart-define-from-file=\"$oore_top\"/d.env";
         assert_eq!(
             run("(cd app && flutter build apk)\necho 'done; ok'\n", None),
-            format!("(cd app && flutter build apk {define})\necho 'done; ok'\n")
+            format!(
+                "oore_top=\"$PWD\"; (cd app && flutter build apk {from_top})\necho 'done; ok'\n"
+            )
+        );
+        assert_eq!(
+            run("cd apps/mobile && flutter build apk --debug", None),
+            format!("oore_top=\"$PWD\"; cd apps/mobile && flutter build apk --debug {from_top}")
         );
         // A signed iOS build keeps the commands around it.
         assert_eq!(
@@ -11779,5 +12066,26 @@ mod built_app_version_tests {
         assert_eq!(built_app_version(&workspace, &[], None), None);
         let unnumbered = serde_json::json!({"ios_app": {"version": "2.5.1", "build_number": "x"}});
         assert_eq!(built_app_version(&workspace, &[], Some(&unnumbered)), None);
+    }
+
+    #[test]
+    fn apks_give_the_version_when_they_agree() {
+        let workspace = crate::test_support::TempDir::new("oore-built-apk-version");
+        let apk = include_bytes!("../../oore-google-play/testdata/manifest-only.apk");
+        let patterns = ["app/build/outputs/**/*.apk".to_string()];
+        for variant in ["free", "paid"] {
+            workspace.write(format!("app/build/outputs/apk/{variant}/app.apk"), "");
+            std::fs::write(
+                workspace.join(format!("app/build/outputs/apk/{variant}/app.apk")),
+                apk,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            built_app_version(workspace.path(), &patterns, None),
+            Some((Some("4.2.0".to_string()), 4_210_007))
+        );
+        workspace.write("app/build/outputs/apk/other/app.apk", "not an app");
+        assert_eq!(built_app_version(workspace.path(), &patterns, None), None);
     }
 }
