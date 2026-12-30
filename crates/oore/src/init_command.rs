@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
 use clap::Args;
-use oore_contract::app_starter::{self, AppFiles, AppFramework, AppStarter};
+use oore_contract::app_starter::{self, AppFiles, AppFramework, AppStarter, DetectedApp};
 use oore_contract::{BuildPlatform, parse_repository_config};
 
 #[derive(Debug, Args)]
@@ -103,15 +103,6 @@ fn handle_agents(args: &InitArgs) -> anyhow::Result<()> {
     );
     println!("Commit both so every agent working in this repository finds them.");
     Ok(())
-}
-
-/// What `oore init` found in the folder.
-#[derive(Debug, PartialEq, Eq)]
-pub struct DetectedApp {
-    pub name: Option<String>,
-    pub framework: AppFramework,
-    /// One target each, in order.
-    pub starters: Vec<AppStarter>,
 }
 
 /// Files whose presence says a platform folder holds a buildable app; the
@@ -236,11 +227,7 @@ pub fn detect(dir: &Path) -> anyhow::Result<DetectedApp> {
             app.framework.title()
         );
     }
-    Ok(DetectedApp {
-        name: app.name,
-        framework: app.framework,
-        starters: app.starters,
-    })
+    Ok(app)
 }
 
 /// Folders that hold what an app is built from or into, never another app.
@@ -660,11 +647,25 @@ pub fn handle_init(args: InitArgs) -> anyhow::Result<()> {
             );
         }
     }
-    app.starters = app
-        .starters
-        .into_iter()
-        .map(|starter| starter.in_folder(&folder))
-        .collect();
+    // The packages of a JavaScript monorepo belong to the folder with the
+    // lock file, often the top one.
+    let own_files = app_files(&app_dir);
+    let workspace = app
+        .is_unlocked(&own_files)
+        .then(|| {
+            app_starter::folders_above(&folder).find_map(|above| {
+                let files = app_files(&root.join(above));
+                app_starter::LOCK_FILES
+                    .iter()
+                    .any(|name| files.contains_key(*name))
+                    .then_some((above, files))
+            })
+        })
+        .flatten();
+    app = app.in_folder(
+        &folder,
+        workspace.as_ref().map(|(above, files)| (*above, files)),
+    );
     let platforms = app
         .starters
         .iter()

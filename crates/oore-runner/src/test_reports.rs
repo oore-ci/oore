@@ -33,10 +33,39 @@ const TEST_COMMANDS: [&[&str]; 4] = [
     &["fvm", "dart", "test"],
 ];
 
+/// The folder a command goes to first and the rest of it: Oore's own steps for
+/// an app below the top of its repository are `cd apps/shop && flutter test`.
+fn after_folder(command: &str) -> (Option<&str>, &str) {
+    command
+        .trim_start()
+        .strip_prefix("cd ")
+        .and_then(|rest| rest.split_once(" && "))
+        .map(|(folder, rest)| (folder.trim().trim_matches(['\'', '"']), rest))
+        .filter(|(folder, _)| {
+            !folder
+                .chars()
+                .any(|c| c.is_whitespace() || "$`\\;|&<>()*?~'\"".contains(c))
+        })
+        .map_or((None, command), |(folder, rest)| (Some(folder), rest))
+}
+
+/// Add the reporter `add` picks to the command that follows a `cd`.
+fn in_its_folder(command: &str, add: impl FnOnce(Option<&str>, &str) -> String) -> String {
+    let (folder, rest) = after_folder(command);
+    let start = &command[..command.len() - rest.len()];
+    format!("{start}{}", add(folder, rest))
+}
+
 /// Add a JSON file reporter to a plain `flutter test` or `dart test` command.
 /// Compound shell commands and commands that already pick a file reporter
 /// are left alone; they can write reports to `$OORE_TEST_REPORTS_DIR`.
 pub(crate) fn with_test_file_reporter(command: &str, report_path: &Path) -> String {
+    in_its_folder(command, |_, command| {
+        with_dart_reporter(command, report_path)
+    })
+}
+
+fn with_dart_reporter(command: &str, report_path: &Path) -> String {
     let is_compound = SHELL_SYNTAX.iter().any(|token| command.contains(token));
     let args: Vec<&str> = command.split_whitespace().collect();
     let is_test = TEST_COMMANDS.iter().any(|prefix| args.starts_with(prefix));
@@ -55,13 +84,21 @@ pub(crate) fn with_test_file_reporter(command: &str, report_path: &Path) -> Stri
 const SHELL_SYNTAX: [&str; 11] = ["&&", "||", ";", "|", ">", "<", "`", "$(", "\n", "&", "#"];
 
 /// Add the JSON reporter to a plain command that runs Jest or Vitest, itself
-/// or through a script of the root `package.json`. Both print what they
-/// always print. Anything less certain is left alone.
+/// or through a script of the `package.json` where it runs. Both print what
+/// they always print. Anything less certain is left alone.
 pub(crate) fn with_script_test_reporter(
     command: &str,
     workspace: &Path,
     report_path: &Path,
 ) -> String {
+    in_its_folder(command, |folder, command| {
+        let folder =
+            folder.map_or_else(|| workspace.to_path_buf(), |folder| workspace.join(folder));
+        with_javascript_reporter(command, &folder, report_path)
+    })
+}
+
+fn with_javascript_reporter(command: &str, workspace: &Path, report_path: &Path) -> String {
     let unchanged = || command.to_string();
     let args: Vec<&str> = command.split_whitespace().collect();
     // The script a package manager runs, and whether npm needs `--` before
@@ -772,6 +809,10 @@ mod tests {
             with_test_file_reporter("dart test test/unit", path),
             "dart test test/unit '--file-reporter=json:/tmp/reports/build-2.json'"
         );
+        assert_eq!(
+            with_test_file_reporter("cd 'apps/shop' && flutter test", path),
+            "cd 'apps/shop' && flutter test '--file-reporter=json:/tmp/reports/build-2.json'"
+        );
         for unchanged in [
             "fvm flutter build apk",
             "fvm flutter test && echo done",
@@ -880,7 +921,18 @@ mod tests {
         ] {
             assert_eq!(run(command), expected);
         }
+        workspace.write(
+            "apps/shop/package.json",
+            r#"{"scripts":{"test":"vitest run"}}"#,
+        );
+        assert_eq!(
+            run("cd apps/shop && npm test"),
+            format!("cd apps/shop && npm test -- {vitest}")
+        );
         for unchanged in [
+            "cd apps/shop && npm test && npm run lint",
+            "cd apps/none && npm test",
+            "cd $APP && npm test",
             "npm ci",
             "npm run lint",
             "npm run all",
