@@ -339,9 +339,9 @@ async fn an_access_token_gitlab_ended_early_is_renewed_once_and_the_source_stays
         .clock
         .advance(Duration::from_secs(3 * 3600));
 
-    // The request that meets the 401 fails, and says GitLab's answer.
+    // The request that meets the 401 is sent again with the renewed token.
     let (status, answer) = owner.sync(&source).await;
-    assert_eq!(status, 502, "{answer}");
+    assert_eq!(status, 200, "{answer}");
     assert_eq!(renewals(), [200], "one renewal");
     assert_eq!(owner.source(&source).await["status"], "active");
     assert!(owner.incidents().await.is_empty());

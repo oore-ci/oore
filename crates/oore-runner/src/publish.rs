@@ -13,7 +13,7 @@ use oore_contract::{
 use oore_google_play::{
     CommitOutcome, Listing, LocalizedText, MAX_FULL_DESCRIPTION_CHARS, MAX_RELEASE_NOTES_CHARS,
     MAX_SHORT_DESCRIPTION_CHARS, MAX_TITLE_CHARS, PlayEdits, ReleaseStatus, TrackRelease,
-    access_token, is_play_rejection, play_track_name, read_aab_manifest,
+    access_token, is_play_rejection, outcome_if_committed, play_track_name, read_aab_manifest,
 };
 
 use crate::android_outputs::{BuildFiles, find_bundle, mapping_for_bundle};
@@ -256,7 +256,13 @@ async fn stage_and_commit<T>(
         Err(error) => error,
     };
     if !is_play_rejection(&error) && landed.await.unwrap_or(false) {
-        return Ok((staged, Committed::ReplyLost));
+        return Ok((
+            staged,
+            match outcome_if_committed(&error) {
+                CommitOutcome::HeldForReview => Committed::HeldForReview,
+                CommitOutcome::SentForReview => Committed::ReplyLost,
+            },
+        ));
     }
     let _ = edits.delete().await;
     Err(error)
@@ -931,6 +937,26 @@ mod tests {
         assert_eq!(result.unwrap(), (42, Committed::ReplyLost));
         assert_eq!(seen.len(), 2, "{seen:?}");
         assert!(seen[1].starts_with(COMMIT), "{seen:?}");
+    }
+
+    #[tokio::test]
+    async fn a_lost_reply_to_the_commit_play_holds_is_a_held_release() {
+        let (result, seen) = run_stage_and_commit(
+            vec![
+                OPEN_EDIT,
+                (
+                    400,
+                    r#"{"error":{"message":"Please set the query parameter changesNotSentForReview to true."}}"#,
+                ),
+                (0, ""),
+            ],
+            async { anyhow::Ok(42) },
+            std::future::pending(),
+            Ok(()),
+            true,
+        )
+        .await;
+        assert_eq!(result.unwrap(), (42, Committed::HeldForReview), "{seen:?}");
     }
 
     #[tokio::test]

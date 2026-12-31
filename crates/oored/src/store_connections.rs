@@ -4,9 +4,9 @@
 //! account secret or stored App Store Connect key, and the package or bundle
 //! ID. Its pipelines then only pick a track. A pipeline can still keep its own
 //! credentials (a named Play secret, or `upload_with_signing_key` for App
-//! Store Connect). Those are listed as overrides, for Google Play also while
-//! the app has no connection: that is how `oore pipeline validate` knows they
-//! can upload. Without a connection, pipelines keep working with their own
+//! Store Connect). Those are listed as overrides, also while the app has no
+//! connection: that is how `oore pipeline validate` knows they can
+//! upload. Without a connection, pipelines keep working with their own
 //! settings as before.
 
 use std::sync::Arc;
@@ -184,27 +184,33 @@ async fn overrides(
             },
         )
         .collect();
-    if app_store {
-        let rows: Vec<(String, String)> = sqlx::query_as(
-            "SELECT p.id, p.name \
-             FROM pipeline_publish_targets t JOIN pipelines p ON p.id = t.pipeline_id \
-             WHERE p.project_id = ?1 AND t.store = 'app_store' AND json_valid(t.config) \
-               AND COALESCE(json_extract(t.config, '$.upload_with_signing_key'), 0) = 1 \
-             ORDER BY p.name, p.id",
-        )
-        .bind(project_id)
-        .fetch_all(pool)
-        .await?;
-        found.extend(
-            rows.into_iter()
-                .map(|(pipeline_id, pipeline_name)| ProjectStoreOverride {
-                    pipeline_id,
-                    pipeline_name,
-                    store: PublishStore::AppStore,
-                    detail: "Uses the key in its iOS signing".to_string(),
-                }),
-        );
-    }
+    // Without a connection, any key in a pipeline's iOS signing uploads.
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT p.id, p.name FROM pipelines p \
+         WHERE p.project_id = ?1 AND CASE WHEN ?2 THEN EXISTS ( \
+             SELECT 1 FROM pipeline_publish_targets t \
+             WHERE t.pipeline_id = p.id AND t.store = 'app_store' AND json_valid(t.config) \
+               AND COALESCE(json_extract(t.config, '$.upload_with_signing_key'), 0) = 1) \
+           ELSE EXISTS ( \
+             SELECT 1 FROM pipeline_ios_signing_settings s \
+             WHERE s.pipeline_id = p.id \
+               AND (s.shared_api_key_id IS NOT NULL OR s.api_private_key_encrypted IS NOT NULL)) \
+           END \
+         ORDER BY p.name, p.id",
+    )
+    .bind(project_id)
+    .bind(app_store)
+    .fetch_all(pool)
+    .await?;
+    found.extend(
+        rows.into_iter()
+            .map(|(pipeline_id, pipeline_name)| ProjectStoreOverride {
+                pipeline_id,
+                pipeline_name,
+                store: PublishStore::AppStore,
+                detail: "Uses the key in its iOS signing".to_string(),
+            }),
+    );
     Ok(found)
 }
 
