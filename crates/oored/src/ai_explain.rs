@@ -367,6 +367,42 @@ fn last4(key: &str) -> String {
     chars[chars.len().saturating_sub(4)..].iter().collect()
 }
 
+async fn save_settings(
+    pool: &SqlitePool,
+    settings: &StoredSettings,
+    user_id: &str,
+    now: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO ai_settings (id, enabled, auto_explain, provider, model, base_url, \
+           api_key_encrypted, api_key_last4, auto_explain_since, updated_by, updated_at, \
+           explain_crashes) \
+         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
+         ON CONFLICT(id) DO UPDATE SET enabled = excluded.enabled, \
+           auto_explain = excluded.auto_explain, provider = excluded.provider, \
+           model = excluded.model, base_url = excluded.base_url, \
+           api_key_encrypted = excluded.api_key_encrypted, \
+           api_key_last4 = excluded.api_key_last4, \
+           auto_explain_since = excluded.auto_explain_since, \
+           updated_by = excluded.updated_by, updated_at = excluded.updated_at, \
+           explain_crashes = excluded.explain_crashes",
+    )
+    .bind(settings.enabled)
+    .bind(settings.auto_explain)
+    .bind(settings.provider.as_str())
+    .bind(&settings.model)
+    .bind(&settings.base_url)
+    .bind(&settings.api_key_encrypted)
+    .bind(&settings.api_key_last4)
+    .bind(settings.auto_explain_since)
+    .bind(user_id)
+    .bind(now)
+    .bind(settings.explain_crashes)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// `PUT /v1/settings/ai`
 pub async fn update_ai_settings(
     State(state): State<Arc<AppState>>,
@@ -459,34 +495,9 @@ pub async fn update_ai_settings(
     if settings.enabled && settings.auto_explain && !was_auto {
         settings.auto_explain_since = Some(now);
     }
-    sqlx::query(
-        "INSERT INTO ai_settings (id, enabled, explain_crashes, auto_explain, provider, model, base_url, \
-           api_key_encrypted, api_key_last4, auto_explain_since, updated_by, updated_at, \
-           explain_crashes) \
-         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
-         ON CONFLICT(id) DO UPDATE SET enabled = excluded.enabled, \
-           auto_explain = excluded.auto_explain, provider = excluded.provider, \
-           model = excluded.model, base_url = excluded.base_url, \
-           api_key_encrypted = excluded.api_key_encrypted, \
-           api_key_last4 = excluded.api_key_last4, \
-           auto_explain_since = excluded.auto_explain_since, \
-           updated_by = excluded.updated_by, updated_at = excluded.updated_at, \
-           explain_crashes = excluded.explain_crashes",
-    )
-    .bind(settings.enabled)
-    .bind(settings.auto_explain)
-    .bind(settings.provider.as_str())
-    .bind(&settings.model)
-    .bind(&settings.base_url)
-    .bind(&settings.api_key_encrypted)
-    .bind(&settings.api_key_last4)
-    .bind(settings.auto_explain_since)
-    .bind(&auth.0.user_id)
-    .bind(now)
-    .bind(settings.explain_crashes)
-    .execute(&state.db)
-    .await
-    .map_err(store_error("Failed to save AI settings"))?;
+    save_settings(&state.db, &settings, &auth.0.user_id, now)
+        .await
+        .map_err(store_error("Failed to save AI settings"))?;
     settings.updated_at = Some(now);
 
     let action = match (was_enabled, settings.enabled) {
@@ -1736,6 +1747,24 @@ mod tests {
             Ok(Started::Existing(existing)) => existing,
             Err(_) => panic!("start failed"),
         }
+    }
+
+    #[tokio::test]
+    async fn settings_are_saved_and_changed() {
+        let pool = pool().await;
+        let mut settings = load_settings(&pool).await.unwrap();
+        settings.model = "m".to_string();
+        settings.explain_crashes = true;
+        save_settings(&pool, &settings, "u1", 1).await.unwrap();
+        let saved = load_settings(&pool).await.unwrap();
+        assert_eq!(saved.model, "m");
+        assert!(saved.explain_crashes && !saved.auto_explain);
+
+        settings.explain_crashes = false;
+        settings.auto_explain = true;
+        save_settings(&pool, &settings, "u1", 2).await.unwrap();
+        let saved = load_settings(&pool).await.unwrap();
+        assert!(!saved.explain_crashes && saved.auto_explain);
     }
 
     #[tokio::test]
