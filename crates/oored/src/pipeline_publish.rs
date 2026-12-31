@@ -18,10 +18,6 @@ use crate::releases::{
 use crate::runners::{RunnerAuth, require_active_job_signing_grant};
 use crate::util::{ApiResult, internal_err, store_error};
 
-/// Why a version Play Console holds shows as blocked.
-pub(crate) const HELD_UPLOAD_REASON: &str = "Uploaded, but Play Console holds the change until someone sends it for review. \
-     Open Publishing overview in Play Console and press Send for review, then mark it sent here.";
-
 pub(crate) const PLAY_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The pipeline's Google Play settings as uploads use them: an empty service
@@ -627,7 +623,9 @@ pub(crate) async fn record_play_release(
         ),
     };
     let reason = if result.held_for_review {
-        HELD_UPLOAD_REASON
+        "Uploaded, but Play Console holds the change until someone sends it for review. \
+         Open Publishing overview in Play Console and press Send for review, then mark it \
+         sent here."
     } else {
         "uploaded by the runner"
     };

@@ -264,7 +264,8 @@ pub struct OperatorRequestEnvelope {
     pub request: OperatorRequest,
 }
 
-/// Closed capability document for daemon-managed local runners.
+/// Closed capability document for daemon-managed local runners. The CLI picks
+/// these fields by name in `managed_runner_capabilities`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ManagedRunnerCapabilities {
@@ -6014,10 +6015,6 @@ pub struct GooglePlayPublishConfig {
     /// `fastlane/metadata/android`. Sent with every upload.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub listing_dir: Option<String>,
-    /// Upload the listing's pictures too. Only `.oore.yaml` turns it on, in
-    /// the runner, so it is never sent or stored.
-    #[serde(skip)]
-    pub screenshots: bool,
     /// Upload R8/ProGuard `mapping.txt` when the build produced one.
     #[serde(default = "default_true")]
     pub upload_mapping: bool,
@@ -6079,7 +6076,6 @@ impl GooglePlayPublishConfig {
             release_notes_locale: default_release_notes_locale(),
             release_notes_dir: None,
             listing_dir: None,
-            screenshots: false,
             upload_mapping: true,
             in_app_update_priority: None,
             rollout_policy: None,
@@ -7491,11 +7487,6 @@ pub struct AppStoreReleaseNote {
     pub whats_new: String,
 }
 
-/// The `kind` in the metadata of the build artifact that carries App Store
-/// screenshots from the runner to the daemon: a tar file with
-/// `<language>/<ScreenshotDisplayType>/<file>` entries in store order.
-pub const APP_STORE_SCREENSHOTS_KIND: &str = "app_store_screenshots";
-
 /// One language of an App Store listing, read from the repository. Absent
 /// fields are left as they are in App Store Connect.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -7563,10 +7554,6 @@ pub struct AppStorePublishConfig {
     /// `fastlane/metadata`. Each submitted version gets it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub listing_dir: Option<String>,
-    /// Upload the listing's pictures too. Only `.oore.yaml` turns it on, in
-    /// the runner, so it is never sent or stored.
-    #[serde(skip)]
-    pub screenshots: bool,
     /// The listing the runner read from `listing_dir` for this upload.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub listing: Vec<AppStoreListing>,
@@ -10589,7 +10576,6 @@ pub(crate) mod publish_test_helpers {
             release_notes_locale: "en-US".to_string(),
             release_notes_dir: None,
             listing_dir: None,
-            screenshots: false,
             upload_mapping: true,
             in_app_update_priority: None,
             rollout_policy: None,
@@ -10614,7 +10600,6 @@ pub(crate) mod publish_test_helpers {
             earliest_release_date: None,
             release_notes_dir: None,
             listing_dir: None,
-            screenshots: false,
             listing: Vec::new(),
             cancel_previous_submission: false,
             preflight: PublishPreflight::default(),

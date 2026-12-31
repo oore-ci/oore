@@ -64,23 +64,6 @@ impl Repo {
     }
 }
 
-/// A PNG picture of one grey shade.
-#[allow(dead_code, reason = "only the targets of the two stores use it")]
-pub fn picture(width: u32, height: u32, shade: u8, transparent: bool) -> Vec<u8> {
-    let pixel = image::Rgba([shade, shade, shade, 255]);
-    let picture = image::DynamicImage::from(image::RgbaImage::from_pixel(width, height, pixel));
-    let mut bytes = std::io::Cursor::new(Vec::new());
-    if transparent {
-        picture.write_to(&mut bytes, image::ImageFormat::Png)
-    } else {
-        picture
-            .to_rgb8()
-            .write_to(&mut bytes, image::ImageFormat::Png)
-    }
-    .expect("write a picture");
-    bytes.into_inner()
-}
-
 /// A `.oore.yaml` (version 2) whose Android build is `script`, a shell
 /// script, and whose artifacts are the files matching `artifacts`. `publish`
 /// is the YAML of the target's `publish`, or empty.

@@ -660,7 +660,8 @@ async fn link_person_by_email(
     let row = sqlx::query(
         "SELECT id, email, role, status FROM users \
          WHERE lower(email) = lower(?1) AND kind = 'person' \
-           AND (status = 'invited' OR (status = 'active' AND oidc_subject IN (?2, ?3)))",
+           AND (status = 'invited' OR (status = 'active' AND oidc_subject IN (?2, ?3))) \
+         ORDER BY (email = ?1) DESC, created_at, id LIMIT 1",
     )
     .bind(email)
     .bind(local_subject_for_email(email))
@@ -1302,6 +1303,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn of_two_accounts_with_one_email_the_same_one_is_always_linked() {
+        // Invitations used to allow a second spelling of an address.
+        for (email, expected) in [
+            // Spelled the same, though not the oldest.
+            ("Dev@example.com", "same"),
+            // Otherwise the oldest, then the first id.
+            ("dev@example.com", "a-old"),
+        ] {
+            let pool = crate::store::test_db::pool_with_sql(&[
+                "INSERT INTO users (id, email, oidc_subject, role, status, created_at, updated_at) \
+                 VALUES ('young', 'DEV@example.com', 'pending-young', 'developer', 'invited', 9, 0), \
+                        ('b-old', 'dEv@example.com', 'pending-b', 'developer', 'invited', 1, 0), \
+                        ('a-old', 'deV@example.com', 'pending-a', 'developer', 'invited', 1, 0), \
+                        ('same', 'Dev@example.com', 'pending-same', 'developer', 'invited', 5, 0)",
+            ])
+            .await;
+            let linked = link_person_by_email(&pool, email, "sub-1", None)
+                .await
+                .unwrap();
+            assert_eq!(linked.unwrap().0, expected, "{email}");
+        }
+    }
+
+    #[tokio::test]
     async fn the_identity_provider_signs_people_in_only_while_it_is_the_access_method() {
         let pool = crate::store::test_db::pool().await;
         for (runtime_mode, remote_auth_mode, allowed) in [
@@ -1325,5 +1350,109 @@ mod tests {
                 "{runtime_mode} {remote_auth_mode}"
             );
         }
+    }
+
+    const MINUTE: i64 = 60;
+
+    fn source(last: u8) -> IpAddr {
+        IpAddr::from([203, 0, 113, last])
+    }
+
+    fn pending(created_at: i64) -> PendingAuth {
+        PendingAuth {
+            pkce_verifier: PkceCodeVerifier::new("verifier".into()),
+            nonce: Nonce::new("nonce".into()),
+            redirect_uri: String::new(),
+            created_at,
+            setup: None,
+        }
+    }
+
+    #[test]
+    fn a_started_sign_in_is_kept_for_ten_minutes() {
+        let mut store = PendingAuthStore::default();
+        store.reserve_public("a".into(), source(1), 0).unwrap();
+        store.commit_public("a", "kept".into(), pending(1)).unwrap();
+        store.reserve_public("b".into(), source(1), 0).unwrap();
+        store
+            .commit_public("b", "ended".into(), pending(0))
+            .unwrap();
+        store.reserve_public("slow".into(), source(1), 0).unwrap();
+        // Only a place that was reserved, and only once, becomes a sign-in.
+        assert_eq!(
+            store.commit_public("a", "again".into(), pending(1)),
+            Err(OidcAdmissionError::ReservationExpired)
+        );
+
+        // The next start clears out what is ten minutes old.
+        store
+            .reserve_public("c".into(), source(1), 10 * MINUTE)
+            .unwrap();
+        assert!(store.remove("ended").is_none());
+        assert!(store.remove("again").is_none());
+        assert!(store.remove("kept").is_some());
+        assert!(store.remove("kept").is_none());
+        assert_eq!(
+            store.commit_public("slow", "slow".into(), pending(10 * MINUTE)),
+            Err(OidcAdmissionError::ReservationExpired)
+        );
+    }
+
+    #[test]
+    fn sign_ins_are_limited_per_minute_for_one_address_and_for_all() {
+        let mut store = PendingAuthStore::default();
+        let mut start = |address: u8, now: i64| {
+            let id = Uuid::new_v4().to_string();
+            store.reserve_public(id, source(address), now)
+        };
+        for address in 1..=6 {
+            for _ in 0..20 {
+                start(address, 0).unwrap();
+            }
+            if address == 1 {
+                assert_eq!(start(1, 59), Err(OidcAdmissionError::SourceRate));
+            }
+        }
+        assert_eq!(start(7, 59), Err(OidcAdmissionError::GlobalRate));
+        assert_eq!(start(1, MINUTE), Ok(()));
+        assert_eq!(start(7, MINUTE), Ok(()));
+    }
+
+    #[test]
+    fn at_most_a_thousand_sign_ins_wait_at_once() {
+        let mut store = PendingAuthStore::default();
+        // A hundred a minute for ten minutes, half of them still starting.
+        for i in 0..1000_i64 {
+            let id = i.to_string();
+            let now = i / 100 * MINUTE;
+            store
+                .reserve_public(id.clone(), source((i % 100) as u8), now)
+                .unwrap();
+            if i % 2 == 0 {
+                store
+                    .commit_public(&id, format!("state-{i}"), pending(now))
+                    .unwrap();
+            }
+        }
+        // Within the ten minutes of all of them, and past the last minute.
+        let now = 10 * MINUTE - 1;
+        assert_eq!(
+            store.reserve_public("one more".into(), source(1), now),
+            Err(OidcAdmissionError::Capacity)
+        );
+        assert_eq!(
+            store.insert_setup("setup".into(), pending(now), now),
+            Err(OidcAdmissionError::Capacity)
+        );
+        // One that fails to start gives its place back.
+        store.cancel_public("999");
+        assert_eq!(
+            store.insert_setup("setup".into(), pending(now), now),
+            Ok(())
+        );
+        assert_eq!(
+            store.insert_setup("another".into(), pending(now), now),
+            Err(OidcAdmissionError::Capacity)
+        );
     }
 }

@@ -30,7 +30,7 @@ fn next_ipa() -> Ipa {
 
 /// A `.oore.yaml` whose iOS build writes the stand-in IPA and publishes as
 /// `publish` says: the YAML of the target's `publish`.
-pub fn pipeline_that_builds(ipa: &Ipa, publish: &str) -> String {
+fn pipeline_that_builds(ipa: &Ipa, publish: &str) -> String {
     let lines: Vec<String> = stand_in_ipa(ipa)
         .lines()
         .map(|line| format!("'{line}'"))
@@ -60,30 +60,19 @@ async fn runner_for_ios(oore: &Oore, owner: &Api) -> Runner {
 /// 1.1.0 (7) from a repository with en-US release notes, and a real runner
 /// that has the stand-in `xcrun`.
 async fn with_a_real_runner(publish: &str) -> Stage {
-    with_files_a_real_runner_and_key(publish, &[NOTES], Role::Admin).await
+    with_a_real_runner_and_key(publish, Role::Admin).await
 }
 
-/// The same, with a key of `role`.
 async fn with_a_real_runner_and_key(publish: &str, role: Role) -> Stage {
-    with_files_a_real_runner_and_key(publish, &[NOTES], role).await
-}
-
-/// The same, with `files` in the repository beside its `.oore.yaml`.
-pub async fn with_files_and_a_real_runner(publish: &str, files: &[(&str, &[u8])]) -> Stage {
-    with_files_a_real_runner_and_key(publish, files, Role::Admin).await
-}
-
-const NOTES: (&str, &[u8]) = ("notes/en-US.txt", b"Faster sync.\n");
-
-async fn with_files_a_real_runner_and_key(
-    publish: &str,
-    files: &[(&str, &[u8])],
-    role: Role,
-) -> Stage {
     let file = pipeline_that_builds(&next_ipa(), publish);
-    let mut all: Vec<(&str, &[u8])> = vec![(".oore.yaml", file.as_bytes())];
-    all.extend(files);
-    let stage = Stage::start_with_files(&all, role).await;
+    let stage = Stage::start_with_files(
+        &[
+            (".oore.yaml", file.as_bytes()),
+            ("notes/en-US.txt", b"Faster sync.\n"),
+        ],
+        role,
+    )
+    .await;
     stage.apple.add_live_version(&stage.apple_app, "1.0.0", "1");
     let runner = runner_for_ios(&stage.oore, &stage.owner).await;
     write_fake_xcrun(&runner.tools_dir, &stage.apple);
@@ -91,28 +80,28 @@ async fn with_files_a_real_runner_and_key(
 }
 
 /// Runs the pipeline to its end.
-pub async fn build(stage: &Stage) -> Build {
+async fn build(stage: &Stage) -> Build {
     let build = stage.owner.start_build(&stage.app, &stage.pipeline).await;
     stage.owner.wait_for_build_to_end(&build.id).await
 }
 
-pub async fn log_of(stage: &Stage, build: &Build) -> String {
+async fn log_of(stage: &Stage, build: &Build) -> String {
     stage.owner.build_log(&build.id).await.join("\n")
 }
 
 /// The one release Oore recorded for a build.
-pub async fn release_of(stage: &Stage, build: &Build) -> Value {
+async fn release_of(stage: &Stage, build: &Build) -> Value {
     let releases = stage.owner.releases_of_build(&build.id).await;
     assert_eq!(releases.len(), 1, "one release for the build: {releases:?}");
     releases[0].clone()
 }
 
-pub fn left_processing(release: &Value) -> bool {
+fn left_processing(release: &Value) -> bool {
     release["state"] != "processing"
 }
 
 /// How often the runner ran `altool --upload-app` and reached Apple.
-pub fn uploads(stage: &Stage) -> usize {
+fn uploads(stage: &Stage) -> usize {
     stage
         .apple
         .served

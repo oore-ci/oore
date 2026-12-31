@@ -38,8 +38,6 @@ pub struct Stage {
     pub pipeline: Pipeline,
     /// Oore's id of the stored App Store Connect key.
     pub stored_key: String,
-    /// The app's repository.
-    pub repo: Repo,
 }
 
 impl Stage {
@@ -77,7 +75,6 @@ impl Stage {
             app,
             pipeline,
             stored_key,
-            repo,
         }
     }
 

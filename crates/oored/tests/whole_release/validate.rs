@@ -206,7 +206,10 @@ async fn a_pipeline_that_picks_no_workflow_gets_the_verdict_of_its_build() {
     let pipeline = owner.create_pipeline(&app, "main", ".oore.yaml").await;
     let path = format!("/v1/pipelines/{}/workflow-settings/only", pipeline.id);
     owner
-        .put(&path, json!({ "android_identity_id": key }))
+        .put(
+            &path,
+            json!({ "android_identity_id": key, "approval_required": true }),
+        )
         .await;
     let file = repo.path.join(".oore.yaml");
     let args = ["pipeline", "validate", file.to_str().unwrap(), "--app"];
@@ -217,6 +220,7 @@ async fn a_pipeline_that_picks_no_workflow_gets_the_verdict_of_its_build() {
     let builds = format!("/v1/projects/{}/builds", app.id);
     let (status, answer) = owner.send(Method::POST, &builds, Some(&start)).await;
     assert_eq!(status, 201, "{answer}");
+    assert_eq!(answer["build"]["approval"]["state"], "pending", "{answer}");
     assert!(output.status.success());
 }
 

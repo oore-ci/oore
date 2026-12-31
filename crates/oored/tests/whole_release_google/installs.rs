@@ -278,4 +278,9 @@ async fn the_cli_adds_only_the_bucket_to_a_connected_app() {
     assert_eq!(after["reports_bucket"], BUCKET, "{saved}");
     assert_eq!(after["credential_id"], before["credential_id"], "{after}");
     assert_eq!(after["package_name"], PACKAGE, "{after}");
+    let audit = setup.owner.get("/v1/audit-logs").await;
+    assert!(
+        audit.to_string().contains(BUCKET),
+        "the audit log names the bucket: {audit}"
+    );
 }

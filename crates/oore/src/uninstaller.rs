@@ -1860,8 +1860,7 @@ mod tests {
             fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).unwrap();
         }
         let cli = root.join("bin/oore");
-        fs::write(&cli, "#!/bin/sh\n").unwrap();
-        fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::sys_util::write_script(&cli, "#!/bin/sh\n");
         (temporary, root)
     }
 

@@ -6479,6 +6479,21 @@ fn sqlite_integrity_check(path: &Path) -> anyhow::Result<()> {
     })
 }
 
+/// Fails when the database was made with another key: the daemon would refuse
+/// to start on the pair. A database without a key check value passes.
+fn ensure_backup_key_matches(database: &Path, key: &Path) -> anyhow::Result<()> {
+    let key = fs::read(key).context("failed to read backup key")?;
+    run_sqlite_task(database, "ro", "SQLite snapshot", |pool| async move {
+        if let Some(check) = load_encryption_key_check(&pool).await? {
+            anyhow::ensure!(
+                key_check_matches(&check, &key),
+                "the encryption key does not match the database, so oored could not start with them"
+            );
+        }
+        Ok(())
+    })
+}
+
 fn unpack_backup(input: &Path, destination: &Path) -> anyhow::Result<BackupManifest> {
     let file = fs::File::open(input)
         .with_context(|| format!("failed to open backup {}", input.display()))?;
@@ -6591,6 +6606,8 @@ fn unpack_backup(input: &Path, destination: &Path) -> anyhow::Result<BackupManif
     }
     let database = destination.join(BACKUP_DATABASE_FILE);
     sqlite_integrity_check(&database)?;
+    ensure_backup_key_matches(&database, &destination.join(BACKUP_KEY_FILE))
+        .context("the backup cannot be restored")?;
     if archive_has_runner {
         let config =
             validate_private_staged_runner_config(&destination.join(BACKUP_MANAGED_RUNNER_FILE))?;
@@ -6634,6 +6651,8 @@ fn create_backup_archive_in_stage(
     let staged_key = stage.join(BACKUP_KEY_FILE);
     fs::copy(key, &staged_key).context("failed to copy encryption key into backup")?;
     set_private_permissions(&staged_key)?;
+    ensure_backup_key_matches(&snapshot, &staged_key)
+        .with_context(|| format!("cannot back up with encryption key {}", key.display()))?;
 
     let mut archive_has_runner = false;
     if let Some(managed_runner) = managed_runner.as_ref() {
@@ -12786,6 +12805,115 @@ mod tests {
             let log = sqlite_sidecar_path(&database, "-wal");
             assert!(restore(&backup, &database, &log).is_err());
             assert!(files_in(&state) == before);
+        })
+        .await;
+    }
+
+    /// Stores in `database` that its secrets are encrypted with `key`.
+    async fn check_key_with(database: &Path, key: &[u8]) {
+        let check = encrypt(
+            oore_contract::data_paths::ENCRYPTION_KEY_CHECK_PLAINTEXT,
+            key,
+        )
+        .unwrap();
+        let pool = SqlitePoolOptions::new()
+            .connect_with(SqliteConnectOptions::new().filename(database))
+            .await
+            .unwrap();
+        sqlx::raw_sql(
+            "CREATE TABLE IF NOT EXISTS encryption_key_check \
+             (id INTEGER PRIMARY KEY, check_ciphertext TEXT NOT NULL, created_at INTEGER NOT NULL); \
+             DELETE FROM encryption_key_check",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO encryption_key_check VALUES (1, ?1, 0)")
+            .bind(check)
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_backup_is_made_only_with_the_key_of_the_database() {
+        let (dir, database, key) = backup_fixture().await;
+        let backups = dir.path().join("backups");
+        let backup = backups.join("b.tar.gz");
+        let create = async || {
+            let (database, key, backup) = (database.clone(), key.clone(), backup.clone());
+            in_background(move || create_backup_archive(&database, &key, &backup)).await
+        };
+
+        check_key_with(&database, &[9u8; 32]).await;
+        let refused = create().await.expect_err("the key of another database");
+        assert!(
+            format!("{refused:#}").contains("does not match"),
+            "{refused:#}"
+        );
+        assert_eq!(files_in(&backups), BTreeMap::new());
+
+        // The key the database was made with, then a database from before the
+        // daemon stored a check.
+        check_key_with(&database, &[7u8; 32]).await;
+        for prepare in [
+            "SELECT 1",
+            "DELETE FROM encryption_key_check",
+            "DROP TABLE encryption_key_check",
+        ] {
+            query::<i64>(&database, prepare).await;
+            create().await.unwrap();
+            let archive = backup.clone();
+            in_background(move || {
+                let stage = tempfile::tempdir().unwrap();
+                unpack_backup(&archive, stage.path()).unwrap();
+            })
+            .await;
+            fs::remove_file(&backup).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_backup_with_the_key_of_another_database_is_never_restored() {
+        let (dir, backup, state) = backup_and_later_state().await;
+        // Made before backups were checked for this: whole, by its manifest.
+        let stage = dir.path().join("stage");
+        fs::create_dir(&stage).unwrap();
+        let mut manifest = {
+            let (backup, stage) = (backup.clone(), stage.clone());
+            in_background(move || unpack_backup(&backup, &stage).unwrap()).await
+        };
+        check_key_with(&stage.join(BACKUP_DATABASE_FILE), &[9u8; 32]).await;
+        in_background(move || {
+            manifest.files.insert(
+                BACKUP_DATABASE_FILE.to_string(),
+                sha256_file(&stage.join(BACKUP_DATABASE_FILE)).unwrap(),
+            );
+            fs::write(
+                stage.join(BACKUP_MANIFEST_FILE),
+                serde_json::to_vec(&manifest).unwrap(),
+            )
+            .unwrap();
+            let mismatched = dir.path().join("mismatched.tar.gz");
+            let names = [BACKUP_DATABASE_FILE, BACKUP_KEY_FILE, BACKUP_MANIFEST_FILE];
+            write_backup_archive(&stage, &names, &mismatched).unwrap();
+
+            let before = files_in(&state);
+            let restored = restore_verified_backup(
+                &mismatched,
+                &state.join("oore.db"),
+                &state.join("encryption.key"),
+            );
+            let verified = backup_verify(BackupVerifyArgs {
+                input: mismatched,
+                json: false,
+            });
+            assert!(files_in(&state) == before, "the current state was replaced");
+            for refused in [restored.map(|_| ()), verified] {
+                let error = refused.expect_err("a backup the daemon cannot start on");
+                assert!(format!("{error:#}").contains("does not match"), "{error:#}");
+            }
         })
         .await;
     }

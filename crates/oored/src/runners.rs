@@ -1069,10 +1069,6 @@ pub async fn claim_job(
         wake.as_mut().enable();
         let job = {
             let _turn = CLAIM_TURN.lock().await;
-            // Builds this runner cannot take must not stop it.
-            if let Err(error) = crate::builds::settle_waiting_builds(pool, &runner_id).await {
-                warn!(%error, runner_id, "could not look for builds that wait for a Mac");
-            }
             claim_next_build(pool, &runner_id, &req.active_build_ids).await?
         };
         if let Some(job) = job.as_ref().filter(|_| !hold.is_zero()) {

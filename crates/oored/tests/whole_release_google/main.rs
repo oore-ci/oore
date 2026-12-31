@@ -19,7 +19,6 @@ mod common;
 mod connect;
 mod crashlytics;
 mod installs;
-mod pictures;
 mod queue;
 mod rollout;
 mod vitals;

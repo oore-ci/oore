@@ -5,7 +5,6 @@
 use std::collections::BTreeSet;
 use std::io::Write as _;
 
-use anyhow::Context as _;
 use clap::{Args, Subcommand, ValueEnum};
 use oore_contract::{
     ApiTokenSummary, CreateApiTokenResponse, CurrentToken, ListApiTokensResponse,
@@ -500,7 +499,29 @@ fn rotated_body(
     Ok(body)
 }
 
+/// Whether standard output goes nowhere. Rust opens the null device in place
+/// of a closed one.
+fn output_is_dropped() -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsFd as _;
+        use std::os::unix::fs::MetadataExt as _;
+        let out = std::io::stdout().as_fd().try_clone_to_owned();
+        let out = out.and_then(|fd| std::fs::File::from(fd).metadata());
+        let null = std::fs::metadata("/dev/null");
+        matches!((out, null), (Ok(out), Ok(null)) if null.rdev() != 0 && out.rdev() == null.rdev())
+    }
+    #[cfg(not(unix))]
+    false
+}
+
 async fn rotate(args: TokenRotateArgs) -> anyhow::Result<()> {
+    if output_is_dropped() {
+        return Err(CliError::usage(
+            "the new token is shown once, on standard output, which goes nowhere here",
+        )
+        .into());
+    }
     let id = args.token_id.trim();
     let api = Api::connect(&args.connection)?;
     let url = api_url(&api, &["api-tokens"])?;
@@ -565,13 +586,21 @@ async fn rotate(args: TokenRotateArgs) -> anyhow::Result<()> {
         Some(&body),
         "token create",
     )
-    .await.map_err(|error| {
+    .await
+    .map_err(|error| {
         // Sent, but the answer got lost: the token may be there.
-        let described = crate::cli_contract::describe_failure(&error);
-        if described.code == "daemon_unreachable" && described.retryable.is_none() {
-            return error.context(
-                "the old token still works, but a new one that nobody has may exist: look with `oore token list`",
-            );
+        let lost = crate::cli_contract::describe_failure(&error);
+        if lost.code == "daemon_unreachable" && lost.retryable.is_none() {
+            return CliError::new(
+                exit::FAILED,
+                "new_token_unknown",
+                format!(
+                    "the old token still works, but a new one that nobody has may exist: {}",
+                    lost.message
+                ),
+            )
+            .with_hint("Look with `oore token list` and revoke it before you rotate again.")
+            .into();
         }
         error
     })?;
@@ -609,9 +638,15 @@ async fn rotate(args: TokenRotateArgs) -> anyhow::Result<()> {
         return Ok(());
     }
     let url = api_url(&api, &["api-tokens", id])?;
-    call(&api, reqwest::Method::DELETE, url, None, "token revoke")
-        .await
-        .context("the new token was made, but the old one may still work")?;
+    let revoked = call(&api, reqwest::Method::DELETE, url, None, "token revoke").await;
+    if let Err(error) = revoked {
+        let why = crate::cli_contract::describe_failure(&error).message;
+        let message = format!("the new token was made, but the old one may still work: {why}");
+        // Rotating again would make one more token.
+        let error = CliError::new(exit::FAILED, "old_token_not_revoked", message);
+        let hint = format!("Do not rotate again. End the old one with `oore token revoke {id}`.");
+        return Err(error.with_hint(hint).into());
+    }
     note(&format!("Revoked the old token {id}."));
     Ok(())
 }

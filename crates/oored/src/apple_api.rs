@@ -223,41 +223,6 @@ fn certificate_limit_error(body: &str) -> ApiFailure {
     )
 }
 
-/// How far this server's clock may be ahead of or behind Apple's before Apple
-/// refuses its tokens: they are dated a minute back and last 15 minutes.
-const CLOCK_AHEAD_SECS: i64 = 60;
-const CLOCK_BEHIND_SECS: i64 = 15 * 60;
-
-/// How a refusal starts to say that the clock is the reason.
-pub(crate) const CLOCK_IS_OFF: &str = "This server's clock is ";
-
-/// Why Apple refused a token that is right but for this server's clock. Apple
-/// answers that as it does a wrong key.
-pub(crate) fn clock_hint(
-    status: reqwest::StatusCode,
-    headers: &reqwest::header::HeaderMap,
-    now: i64,
-) -> Option<String> {
-    if status != reqwest::StatusCode::UNAUTHORIZED {
-        return None;
-    }
-    let date = headers.get(reqwest::header::DATE)?.to_str().ok()?;
-    let apples = chrono::DateTime::parse_from_rfc2822(date).ok()?.timestamp();
-    let ahead = now - apples;
-    let way = if ahead > CLOCK_AHEAD_SECS {
-        "ahead"
-    } else if -ahead >= CLOCK_BEHIND_SECS {
-        "behind"
-    } else {
-        return None;
-    };
-    let minutes = ahead.abs() / 60;
-    let unit = if minutes == 1 { "minute" } else { "minutes" };
-    Some(format!(
-        "{CLOCK_IS_OFF}{minutes} {unit} {way}, so Apple does not take its sign-in. Set the clock to update by itself, then try again."
-    ))
-}
-
 async fn send(
     request: reqwest::RequestBuilder,
     jwt: &str,
@@ -276,13 +241,8 @@ async fn read<T: DeserializeOwned>(
 ) -> Result<T, ApiFailure> {
     let status = response.status();
     if !status.is_success() {
-        let clock = clock_hint(status, response.headers(), now_unix());
         let body = response.text().await.unwrap_or_default();
-        let (code, mut error) = map_upstream_error(scope, status, &body);
-        if let Some(clock) = clock {
-            error.0.error = format!("{}\n{clock}", error.0.error);
-        }
-        return Err((code, error));
+        return Err(map_upstream_error(scope, status, &body));
     }
     response.json().await.map_err(|e| {
         error!(error = %e, scope, "failed to read the App Store Connect response");
@@ -333,17 +293,25 @@ pub async fn register_device(
     creds: &AppleApiCredentials,
     udid: &str,
     name: &str,
+    platform: &str,
 ) -> Result<AppleDevice, ApiFailure> {
     let jwt = generate_app_store_connect_jwt(creds)?;
+    let normalized_platform = match platform.to_ascii_uppercase().as_str() {
+        "IOS" => "IOS",
+        "IPADOS" => "IPADOS",
+        "TVOS" => "TVOS",
+        "WATCHOS" => "WATCHOS",
+        "VISIONOS" => "VISIONOS",
+        _ => "IOS",
+    };
+
     let body = serde_json::json!({
         "data": {
             "type": "devices",
             "attributes": {
                 "name": name,
                 "udid": udid,
-                // Also for an iPad. Apple takes IOS, MAC_OS and UNIVERSAL
-                // (https://developer.apple.com/documentation/appstoreconnectapi/bundleidplatform).
-                "platform": "IOS",
+                "platform": normalized_platform,
             }
         }
     });
@@ -366,8 +334,7 @@ pub async fn list_bundle_ids(
     let mut req = client.get(endpoint("/v1/bundleIds")).query(&[
         ("limit", "200"),
         ("fields[bundleIds]", "identifier,name,platform"),
-        // Apps that run on both an iPhone and a Mac have a universal one.
-        ("filter[platform]", "IOS,UNIVERSAL"),
+        ("filter[platform]", "IOS"),
     ]);
 
     if !bundle_identifiers.is_empty() {
@@ -586,33 +553,6 @@ mod apple_error_tests {
         assert_eq!(
             parse_apple_error(body),
             "NOT_AUTHORIZED: Provide a properly configured and signed bearer token"
-        );
-    }
-
-    #[test]
-    fn a_refused_token_names_the_clock_only_when_it_is_off() {
-        let mut headers = reqwest::header::HeaderMap::new();
-        headers.insert("date", "Thu, 31 Dec 2026 12:00:00 GMT".parse().unwrap());
-        let apples = 1_798_718_400;
-        let hint = |status, off| super::clock_hint(status, &headers, apples + off);
-        let refused = reqwest::StatusCode::UNAUTHORIZED;
-        for close in [0, 60, -60, -899] {
-            assert_eq!(hint(refused, close), None, "{close}");
-        }
-        assert!(
-            hint(refused, 600)
-                .unwrap()
-                .starts_with("This server's clock is 10 minutes ahead")
-        );
-        assert!(
-            hint(refused, -3600)
-                .unwrap()
-                .starts_with("This server's clock is 60 minutes behind")
-        );
-        assert_eq!(hint(reqwest::StatusCode::FORBIDDEN, 3600), None);
-        assert_eq!(
-            super::clock_hint(refused, &Default::default(), apples),
-            None
         );
     }
 }

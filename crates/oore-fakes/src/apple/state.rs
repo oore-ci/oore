@@ -1,6 +1,6 @@
 //! Everything one Apple stand-in knows, behind one lock.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
 use serde_json::Value;
 
@@ -56,12 +56,6 @@ pub struct State {
     pub knobs: Knobs,
     /// Planted reasons, by app id.
     pub blocks: HashMap<String, Vec<Block>>,
-    /// The parts of each reserved screenshot that arrived, by its id.
-    pub parts: HashMap<String, BTreeMap<usize, Vec<u8>>>,
-    /// File names whose processing fails, with Apple's reason.
-    pub bad_screenshots: HashMap<String, String>,
-    /// The stand-in's own address, for the upload addresses it hands out.
-    pub origin: String,
     /// TestFlight counts, by build id.
     pub usage: HashMap<String, Value>,
     /// Power and performance metrics, by app or build id.

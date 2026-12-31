@@ -26,7 +26,6 @@ mod keys;
 mod monitor;
 mod real_upload;
 mod runner;
-mod screenshots;
 mod stage;
 mod upload;
 mod xcrun;

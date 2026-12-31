@@ -35,7 +35,8 @@ const MONITOR_BATCH_SIZE: i64 = 100;
 const RETENTION_BATCH_SIZE: usize = 100;
 const RETENTION_RUN_BUDGET_SECS: u64 = 30;
 const RETENTION_BACKLOG_RETRY_SECS: i64 = 60;
-const TERMINAL_BUILD_STATUSES: [&str; 4] = ["succeeded", "failed", "canceled", "timed_out"];
+pub(crate) const TERMINAL_BUILD_STATUSES: [&str; 4] =
+    ["succeeded", "failed", "canceled", "timed_out"];
 
 /// Whether release `r` keeps its build: still in progress, or the newest
 /// complete release on its store track, which is the version users get.
@@ -736,7 +737,7 @@ async fn collect_retention_candidates(
                 pool,
                 project_id,
                 &eligible,
-                now - max_age_days * 86400,
+                now.saturating_sub(max_age_days.saturating_mul(86400)),
                 RETENTION_BATCH_SIZE,
             )
             .await?,
@@ -1858,6 +1859,47 @@ mod tests {
                     [row("b1", "running", None), row("b2", "queued", None)],
                     "{limit} limit, {target} cleanup"
                 );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_age_limit_no_build_can_reach_deletes_nothing() {
+        // Stored before the API refused such numbers. The second is the first
+        // whose cutoff wraps around into the future.
+        for days in [i64::MAX, 106_751_991_188_120, 36_501] {
+            for table in ["retention_policy", "project_retention_overrides"] {
+                let (daemon, storage, dir) = two_apps().await;
+                let instance_days = if table == "retention_policy" {
+                    days
+                } else {
+                    30
+                };
+                sqlx::query(
+                    "INSERT INTO retention_policy (id, enabled, max_age_days, cleanup_target, \
+                     created_at, updated_at) VALUES (1, 1, ?1, 'full', 0, 0)",
+                )
+                .bind(instance_days)
+                .execute(&daemon.pool)
+                .await
+                .unwrap();
+                if table == "project_retention_overrides" {
+                    sqlx::query(
+                        "INSERT INTO project_retention_overrides (project_id, max_age_days, \
+                         created_at, updated_at) VALUES ('p1', ?1, 0, 0), ('p2', ?1, 0, 0)",
+                    )
+                    .bind(days)
+                    .execute(&daemon.pool)
+                    .await
+                    .unwrap();
+                }
+                run_retention_cleanup(&daemon.pool, &storage).await.unwrap();
+                let builds: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM builds")
+                    .fetch_one(&daemon.pool)
+                    .await
+                    .unwrap();
+                assert_eq!(builds, 8, "{table} {days}");
+                assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 8);
             }
         }
     }

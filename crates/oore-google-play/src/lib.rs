@@ -3,13 +3,12 @@
 //! Covers service account authentication and the Edits flow: insert an edit,
 //! upload a bundle and its deobfuscation file, set a track release, commit.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 mod aab;
 mod apk;
@@ -302,16 +301,6 @@ pub struct Listing {
     pub video: Option<String>,
 }
 
-/// The pictures of one type in one language, in the order Play shows them.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ListingImages {
-    pub language: String,
-    /// Play's `AppImageType`, such as `phoneScreenshots`.
-    pub image_type: &'static str,
-    /// Each file with its media type.
-    pub files: Vec<(PathBuf, &'static str)>,
-}
-
 /// Longest listing fields Play takes.
 pub const MAX_TITLE_CHARS: usize = 30;
 pub const MAX_SHORT_DESCRIPTION_CHARS: usize = 80;
@@ -413,25 +402,6 @@ impl std::error::Error for PlayApiError {}
 /// take effect, rather than the request or its reply getting lost.
 pub fn is_play_rejection(error: &anyhow::Error) -> bool {
     error.downcast_ref::<PlayApiError>().is_some()
-}
-
-/// Marks a commit that asked Play to hold the changes and got no answer.
-#[derive(Debug)]
-struct HeldCommitFailed;
-
-impl std::fmt::Display for HeldCommitFailed {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Google Play did not answer the commit that holds the changes for review")
-    }
-}
-
-/// What a commit that failed with `error` did if it went through after all.
-pub fn outcome_if_committed(error: &anyhow::Error) -> CommitOutcome {
-    if error.is::<HeldCommitFailed>() {
-        CommitOutcome::HeldForReview
-    } else {
-        CommitOutcome::SentForReview
-    }
 }
 
 fn is_retryable_status(status: reqwest::StatusCode) -> bool {
@@ -643,7 +613,6 @@ impl<'a> PlayEdits<'a> {
         &self,
         url: &str,
         path: &Path,
-        media_type: &str,
         action: &str,
     ) -> anyhow::Result<T> {
         let mut attempt = 1;
@@ -653,7 +622,7 @@ impl<'a> PlayEdits<'a> {
                 .post(url)
                 .timeout(upload_time_limit(length))
                 .bearer_auth(&self.token)
-                .header("content-type", media_type)
+                .header("content-type", "application/octet-stream")
                 .header("content-length", length)
                 .body(body);
             match play_json(request, action).await {
@@ -679,12 +648,7 @@ impl<'a> PlayEdits<'a> {
             version_code: i64,
         }
         let bundle: Bundle = self
-            .upload_file(
-                &self.upload("/bundles"),
-                path,
-                "application/octet-stream",
-                "upload the bundle",
-            )
+            .upload_file(&self.upload("/bundles"), path, "upload the bundle")
             .await?;
         Ok(bundle.version_code)
     }
@@ -695,7 +659,6 @@ impl<'a> PlayEdits<'a> {
             .upload_file(
                 &self.upload(&format!("/apks/{version_code}/deobfuscationFiles/proguard")),
                 path,
-                "application/octet-stream",
                 "upload mapping.txt",
             )
             .await?;
@@ -725,84 +688,6 @@ impl<'a> PlayEdits<'a> {
         Ok(())
     }
 
-    /// The SHA-256 of each picture of one type in one language, in order.
-    /// Empty too when Play has no listing in that language.
-    async fn image_hashes(&self, path: &str) -> anyhow::Result<Vec<String>> {
-        #[derive(Deserialize)]
-        struct Image {
-            #[serde(default)]
-            sha256: String,
-        }
-        #[derive(Default, Deserialize)]
-        struct Images {
-            #[serde(default)]
-            images: Vec<Image>,
-        }
-        let listed: anyhow::Result<Images> = play_json(
-            self.http.get(self.api(path)).bearer_auth(&self.token),
-            "list the store pictures",
-        )
-        .await;
-        match listed {
-            Ok(images) => Ok(images.images.into_iter().map(|i| i.sha256).collect()),
-            Err(error)
-                if error
-                    .downcast_ref::<PlayApiError>()
-                    .is_some_and(|error| error.status == reqwest::StatusCode::NOT_FOUND) =>
-            {
-                Ok(Vec::new())
-            }
-            Err(error) => Err(error),
-        }
-    }
-
-    /// Replaces the pictures of one type in one language with `images`.
-    /// Returns `false` when Play already shows exactly these.
-    pub async fn replace_images(&self, images: &ListingImages) -> anyhow::Result<bool> {
-        let ListingImages {
-            language,
-            image_type,
-            files,
-        } = images;
-        let path = format!("/listings/{language}/{image_type}");
-        let mut wanted = Vec::with_capacity(files.len());
-        for (file, _) in files {
-            let bytes = tokio::fs::read(file)
-                .await
-                .with_context(|| format!("failed to read {}", file.display()))?;
-            wanted.push(hex::encode(Sha256::digest(&bytes)));
-        }
-        if self.image_hashes(&path).await? == wanted {
-            return Ok(false);
-        }
-        let _: serde_json::Value = play_json(
-            self.http.delete(self.api(&path)).bearer_auth(&self.token),
-            "remove the old store pictures",
-        )
-        .await?;
-        for (file, media_type) in files {
-            let _: serde_json::Value = self
-                .upload_file(
-                    &self.upload(&path),
-                    file,
-                    media_type,
-                    "upload a store picture",
-                )
-                .await
-                .with_context(|| format!("{} was not uploaded", file.display()))?;
-        }
-        // Play answers an upload for a language it has no listing in as if
-        // it had worked, and keeps nothing.
-        let kept = self.image_hashes(&path).await?.len();
-        if kept != files.len() {
-            bail!(
-                "Google Play kept {kept} of {} {image_type} for {language}. Check that the app has a store listing in that language, or add its title.txt, short_description.txt and full_description.txt.",
-                files.len()
-            );
-        }
-        Ok(true)
-    }
-
     /// Replace the track's releases with `release`.
     pub async fn update_track(&self, track: &str, release: &TrackRelease) -> anyhow::Result<()> {
         let _: serde_json::Value = play_json(
@@ -826,17 +711,13 @@ impl<'a> PlayEdits<'a> {
     ///
     /// On an error the edit stays open for the caller to delete. An error
     /// for which [`is_play_rejection`] is false may hide a commit that went
-    /// through, with the outcome [`outcome_if_committed`] gives.
+    /// through.
     pub async fn commit(&self) -> anyhow::Result<CommitOutcome> {
         match play_json::<serde_json::Value>(self.commit_request(false), "commit the edit").await {
             Ok(_) => Ok(CommitOutcome::SentForReview),
             Err(error) if wants_changes_not_sent_for_review(&error.to_string()) => {
-                let _: serde_json::Value = play_json(self.commit_request(true), "commit the edit")
-                    .await
-                    .map_err(|error| match is_play_rejection(&error) {
-                        true => error,
-                        false => error.context(HeldCommitFailed),
-                    })?;
+                let _: serde_json::Value =
+                    play_json(self.commit_request(true), "commit the edit").await?;
                 Ok(CommitOutcome::HeldForReview)
             }
             Err(error) => Err(error),

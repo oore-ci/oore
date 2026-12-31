@@ -8,7 +8,6 @@ mod app_icon;
 pub mod app_store_connect;
 pub mod app_store_connect_keys;
 pub mod app_store_publish;
-mod app_store_screenshots;
 pub mod apple_api;
 pub mod approval_requests;
 pub mod artifact_install;
@@ -87,6 +86,8 @@ pub mod sample_app;
 pub mod scheduler;
 pub mod secrets;
 pub mod session;
+#[cfg(test)]
+mod sign_in_tests;
 pub mod signing_adoption;
 pub mod signing_expiry;
 pub mod signing_identities;

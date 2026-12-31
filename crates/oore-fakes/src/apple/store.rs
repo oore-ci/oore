@@ -106,14 +106,6 @@ pub fn link(kind: &str, name: &str) -> Option<(&'static str, Link)> {
             ("appStoreReviewDetails", back_one("appStoreVersion"))
         }
         ("appStoreVersionLocalizations", "appStoreVersion") => ("appStoreVersions", One),
-        ("appStoreVersionLocalizations", "appScreenshotSets") => {
-            ("appScreenshotSets", back("appStoreVersionLocalization"))
-        }
-        ("appScreenshotSets", "appStoreVersionLocalization") => {
-            ("appStoreVersionLocalizations", One)
-        }
-        ("appScreenshotSets", "appScreenshots") => ("appScreenshots", back("appScreenshotSet")),
-        ("appScreenshots", "appScreenshotSet") => ("appScreenshotSets", One),
         ("appStoreReviewDetails", "appStoreVersion") => ("appStoreVersions", One),
         ("appStoreVersionPhasedReleases", "appStoreVersion") => ("appStoreVersions", One),
         ("reviewSubmissions", "app") => ("apps", One),

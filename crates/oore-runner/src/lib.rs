@@ -48,7 +48,6 @@ mod log_upload;
 mod metrics;
 mod publish;
 mod repository_notes;
-mod store_images;
 mod tart;
 mod test_reports;
 mod toolchain;
@@ -5247,8 +5246,7 @@ async fn execute_step_retry(
     // When the build took a retried upload's destination from `.oore.yaml`,
     // the file at the build's commit decides it again; retrying without it
     // could upload to the settings' track instead of the file's. Otherwise
-    // only release notes or a store listing kept in the repository need the
-    // source.
+    // only release notes kept in the repository need the source.
     let publish_from_file = job
         .config_snapshot
         .get(oore_contract::RETRY_PUBLISH_FROM_FILE)
@@ -5258,15 +5256,7 @@ async fn execute_step_retry(
         || (retry_steps.iter().any(|step| step == PUBLISH_PLAY_STEP)
             && publish_plan.google_play.as_ref().is_some_and(|play| {
                 play.release_notes == oore_contract::GooglePlayReleaseNotesSource::RepoFiles
-                    || play.listing_dir.is_some()
-            }))
-        || (retry_steps
-            .iter()
-            .any(|step| step == PUBLISH_APP_STORE_STEP)
-            && publish_plan
-                .app_store
-                .as_ref()
-                .is_some_and(|app_store| app_store.config.listing_dir.is_some()));
+            }));
     if needs_source {
         run_checkout(job, rjob, None, log_seq, workspace, authority, steps).await?;
     }
@@ -6707,13 +6697,6 @@ async fn rehearse_app_store(
             format!("{error:#}"),
         ));
     }
-    if let Err(error) = app_store_screenshots(workspace, &plan.config) {
-        checks.push(rehearsal_block(
-            "asc_listing",
-            "App Store Connect would refuse the screenshots",
-            format!("{error:#}"),
-        ));
-    }
     let key_dir = signing_workspace.join(".oore").join("asc-keys");
     checks.push(
         match app_store_upload::validate_ipa(ipa, &plan.credentials, &key_dir).await {
@@ -6838,7 +6821,7 @@ async fn run_rehearsal_steps(
                     if let Some(metadata) = ios_artifact_metadata
                         && signed_ipa_path.is_some()
                     {
-                        let (findings, skipped, _) =
+                        let (findings, skipped) =
                             app_store_number_preflight(rjob, workspace, metadata).await;
                         number_checks.extend(findings.into_iter().map(|finding| RehearsalCheck {
                             code: finding.code.to_string(),
@@ -7115,24 +7098,6 @@ async fn run_publish_steps(
         }
         Err(_) => None,
     };
-    // A screenshot Apple would refuse stops the build before Google Play has
-    // the Android half of the release.
-    if google_play.is_some()
-        && runs(PUBLISH_APP_STORE_STEP)
-        && built(BuildPlatform::Ios)
-        && let Ok(Some(app_store)) = &publish_plan.app_store
-        && let Err(error) = app_store_screenshots(workspace, &app_store.config)
-    {
-        return Err(fail_publish_step(
-            rjob,
-            log_seq,
-            steps,
-            (PUBLISH_APP_STORE_STEP, APP_STORE_TITLE),
-            format!("{error:#}"),
-            file_publish.testflight.is_some(),
-        )
-        .await);
-    }
     if let Some(play) = google_play.as_ref() {
         let step_name = PUBLISH_PLAY_STEP;
         let started = now_unix();
@@ -7213,13 +7178,12 @@ async fn run_publish_steps(
             (Some(ipa), Some(metadata)) => 'upload: {
                 let key_dir = signing_workspace.join(".oore").join("asc-keys");
                 let mut findings = app_store_upload::preflight_findings(workspace);
-                let check_number =
-                    app_store.config.preflight != oore_contract::PublishPreflight::Off;
-                let (number_findings, skipped, number_was_free) = if check_number {
-                    app_store_number_preflight(rjob, workspace, metadata).await
-                } else {
-                    (Vec::new(), None, false)
-                };
+                let (number_findings, skipped) =
+                    if app_store.config.preflight == oore_contract::PublishPreflight::Off {
+                        (Vec::new(), None)
+                    } else {
+                        app_store_number_preflight(rjob, workspace, metadata).await
+                    };
                 findings.extend(number_findings.into_iter().map(|finding| finding.detail));
                 if let Some(skipped) = skipped {
                     rjob.stdout(
@@ -7254,20 +7218,6 @@ async fn run_publish_steps(
                     },
                     None => None,
                 };
-                let build_number = metadata
-                    .pointer("/ios_app/build_number")
-                    .and_then(serde_json::Value::as_str);
-                if let Err(error) = send_app_store_screenshots(
-                    rjob,
-                    log_seq,
-                    workspace,
-                    signing_workspace,
-                    &app_store.config,
-                )
-                .await
-                {
-                    break 'upload Err(error.context("failed to send the App Store screenshots"));
-                }
                 // Once altool starts, Apple may get the build; don't start
                 // it for a build that has already stopped.
                 match rjob.check_active(authority).await {
@@ -7275,7 +7225,7 @@ async fn run_publish_steps(
                         "The build stopped before the App Store Connect upload started; nothing was uploaded",
                     )),
                     Ok(()) => tokio::select! {
-                        uploaded = app_store_upload::upload_ipa(ipa, build_number, number_was_free, &app_store.credentials, &key_dir) => {
+                        uploaded = app_store_upload::upload_ipa(ipa, &app_store.credentials, &key_dir) => {
                             uploaded.and_then(|message| {
                                 app_store_upload::publish_result(metadata, &app_store.config, release_notes)
                                     .map(|result| (message, RunnerPublishResult { listing, ..result }))
@@ -7314,63 +7264,6 @@ async fn run_publish_steps(
         .await?;
     }
 
-    Ok(())
-}
-
-/// The repository's screenshots for an App Store upload, checked. Empty
-/// unless the file turns `screenshots` on for an upload to the App Store.
-fn app_store_screenshots(
-    workspace: &Path,
-    config: &oore_contract::AppStorePublishConfig,
-) -> anyhow::Result<Vec<store_images::AppStoreScreenshot>> {
-    if !config.screenshots || config.destination != oore_contract::AppStoreDestination::AppStore {
-        return Ok(Vec::new());
-    }
-    let dir = config
-        .listing_dir
-        .as_deref()
-        .context("`screenshots` needs `listing_dir`, the folder with the store listing")?;
-    store_images::read_app_store_screenshots(workspace, dir)
-}
-
-/// Stores the repository's App Store screenshots with the build, for the
-/// daemon to set on the version before it asks for review: the version may
-/// not exist yet, and Apple takes minutes to process the upload.
-async fn send_app_store_screenshots(
-    rjob: RunnerJob<'_>,
-    log_seq: &mut BuildLogCursor,
-    workspace: &Path,
-    signing_workspace: &Path,
-    config: &oore_contract::AppStorePublishConfig,
-) -> anyhow::Result<()> {
-    let shots = app_store_screenshots(workspace, config)?;
-    if shots.is_empty() {
-        return Ok(());
-    }
-    let archive = signing_workspace
-        .join(".oore")
-        .join(store_images::APP_STORE_ARCHIVE_NAME);
-    store_images::pack_app_store_screenshots(&shots, &archive)?;
-    upload_artifact_file(
-        rjob,
-        &archive,
-        "generic",
-        store_images::APP_STORE_ARCHIVE_NAME,
-        serde_json::json!({ "kind": oore_contract::APP_STORE_SCREENSHOTS_KIND }),
-    )
-    .await?;
-    for set in shots.chunk_by(|a, b| (&a.locale, a.display_type) == (&b.locale, b.display_type)) {
-        rjob.stdout(
-            log_seq,
-            &format!(
-                "[oore-publish] {} for {} ({}) go with the version when Oore prepares it for review",
-                set[0].display_type,
-                set[0].locale,
-                set.len()
-            ),
-        )
-        .await;
-    }
     Ok(())
 }
 
@@ -7915,16 +7808,11 @@ async fn push_shared_image(
 /// IPA's own number, then what App Store Connect already has, read through
 /// the daemon with the pipeline's key. Returns the findings and, when App
 /// Store Connect could not be read, a note saying those checks were skipped.
-/// Last, whether App Store Connect was read and does not have the number.
 async fn app_store_number_preflight(
     rjob: RunnerJob<'_>,
     workspace: &Path,
     metadata: &serde_json::Value,
-) -> (
-    Vec<app_store_preflight::NumberFinding>,
-    Option<String>,
-    bool,
-) {
+) -> (Vec<app_store_preflight::NumberFinding>, Option<String>) {
     let app = &metadata["ios_app"];
     let field = |key: &str| app[key].as_str().unwrap_or_default().trim().to_string();
     let (bundle_id, version, build_number) = (
@@ -7935,7 +7823,7 @@ async fn app_store_number_preflight(
     let source = app_store_preflight::build_number_source(workspace, &build_number);
     let mut findings = app_store_preflight::local_findings(source, &version, &build_number);
     if bundle_id.is_empty() || version.is_empty() || !findings.is_empty() {
-        return (findings, None, false);
+        return (findings, None);
     }
     let read = async {
         let resp = rjob
@@ -7963,7 +7851,6 @@ async fn app_store_number_preflight(
                 Some(format!(
                     "Could not check App Store Connect for {version} ({build_number}): {error:#}"
                 )),
-                false,
             );
         }
     };
@@ -7973,7 +7860,6 @@ async fn app_store_number_preflight(
             Some(format!(
                 "Could not check App Store Connect for {version} ({build_number}): {reason}"
             )),
-            false,
         );
     }
     findings.extend(app_store_preflight::store_findings(
@@ -7982,8 +7868,7 @@ async fn app_store_number_preflight(
         &build_number,
         &store,
     ));
-    let free = store.app_found && findings.is_empty();
-    (findings, None, free)
+    (findings, None)
 }
 
 /// Waits between attempts to record a store upload: about two minutes in all,
@@ -9717,11 +9602,33 @@ pub(crate) mod test_support {
 
         #[cfg(unix)]
         pub(crate) fn write_exec(&self, rel: impl AsRef<Path>, content: &str) -> PathBuf {
-            use std::os::unix::fs::PermissionsExt;
-            let path = self.write(rel, content);
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let path = self.0.join(rel);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            write_script(&path, content);
             path
         }
+    }
+
+    /// Writes an executable script through a child process. Written from here,
+    /// the file is open for writing in this process for a moment, and a test on
+    /// another thread that starts a program in that moment hands the open file to
+    /// it. Running the script then fails with "Text file busy".
+    pub(crate) fn write_script(path: &std::path::Path, body: &str) {
+        use std::io::Write as _;
+        let mut writer = std::process::Command::new("/bin/sh")
+            .args(["-c", "cat > \"$0\" && chmod 755 \"$0\""])
+            .arg(path)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .expect("start a shell to write the script");
+        let mut stdin = writer.stdin.take().expect("the shell's input");
+        stdin
+            .write_all(body.as_bytes())
+            .expect("send the script to the shell");
+        drop(stdin);
+        assert!(writer.wait().expect("wait for the shell").success());
     }
 
     impl Drop for TempDir {
@@ -9758,11 +9665,52 @@ pub(crate) mod test_support {
         }
     }
 
-    pub(crate) fn unreachable_url() -> String {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        drop(listener);
-        url
+    /// The address of a backend that refuses every connection. It holds its
+    /// port for as long as it lives: a port that was only free once goes to
+    /// the next server that asks for one, of this or of another test process,
+    /// and that server then gets the requests meant to fail.
+    pub(crate) struct UnreachableUrl {
+        url: String,
+        _port: tokio::net::TcpSocket,
+    }
+
+    impl std::ops::Deref for UnreachableUrl {
+        type Target = str;
+
+        fn deref(&self) -> &str {
+            &self.url
+        }
+    }
+
+    pub(crate) fn unreachable_url() -> UnreachableUrl {
+        // Bound, but not listening.
+        let port = tokio::net::TcpSocket::new_v4().unwrap();
+        port.bind(([127, 0, 0, 1], 0).into()).unwrap();
+        UnreachableUrl {
+            url: format!("http://{}", port.local_addr().unwrap()),
+            _port: port,
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_url_refuses_connections_and_keeps_its_port() {
+        let url = unreachable_url();
+        let address = url.strip_prefix("http://").unwrap();
+        for _ in 0..2 {
+            // Linux refuses the connection. macOS reports that it timed out,
+            // and does so at once.
+            let refused = tokio::net::TcpStream::connect(address).await.unwrap_err();
+            assert!(
+                matches!(
+                    refused.kind(),
+                    std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::TimedOut
+                ),
+                "{refused:?}"
+            );
+            // No server can take the port and answer in its place.
+            let taken = TcpListener::bind(address).await.unwrap_err();
+            assert_eq!(taken.kind(), std::io::ErrorKind::AddrInUse);
+        }
     }
 
     pub(crate) struct CapturedRequest {
@@ -10624,6 +10572,36 @@ mod tests {
     }
 
     #[test]
+    fn a_step_that_changes_folder_gives_flutter_the_variables_file() {
+        let workspace = TempDir::new("oore-define-file");
+        workspace.write("d.env", "API=live\n");
+        workspace.write("apps/mobile/pubspec.yaml", "name: app\n");
+        // Reads the file it is given, as Flutter does, from where it runs.
+        workspace.write_exec(
+            "bin/flutter",
+            "#!/bin/sh\nfor arg; do case $arg in --dart-define-from-file=*) cat \"${arg#*=}\";; esac; done\n",
+        );
+        let path = format!("{}:/usr/bin:/bin", workspace.join("bin").display());
+        for step in [
+            "flutter build apk",
+            "cd apps/mobile && flutter build apk --debug",
+            "(cd apps/mobile && flutter build apk)\nflutter build appbundle >/dev/null",
+            "cd apps\ncd mobile\nflutter build apk",
+        ] {
+            let (command, _) =
+                super::normalize_stage_command_for_execution("build", step, Some("d.env"), None)
+                    .unwrap();
+            let output = std::process::Command::new(super::repository_shell())
+                .args(["-c", &command])
+                .current_dir(workspace.path())
+                .env("PATH", &path)
+                .output()
+                .unwrap();
+            assert_eq!(output.stdout, b"API=live\n", "{step}: {output:?}");
+        }
+    }
+
+    #[test]
     fn a_contradicting_export_method_fails_instead_of_being_dropped() {
         let adapted = super::adapt_ios_command_for_signing(
             "flutter build ipa --release --export-method app-store",
@@ -11154,6 +11132,43 @@ mod build_lifecycle_tests {
         let both = end_of_build(6, 1).await;
         assert!(both.contains('s'), "{both}");
         assert!(both.ends_with("LS"), "{both}");
+    }
+
+    #[tokio::test]
+    async fn a_build_that_stops_outside_a_step_says_why_in_its_log() {
+        let (url, server) = test_support::mock_http(|_, request| {
+            let body = if request.line.contains("/secrets ") {
+                r#"{"secrets":[]}"#
+            } else {
+                r#"{"status":"running"}"#
+            };
+            Some((200, body.to_string()))
+        })
+        .await;
+        // The project has no repository, so the checkout step never starts.
+        let job = test_support::claimed_job("b1", serde_json::json!({}), None);
+        let config = test_config(&url);
+        let client = runner_http_client().unwrap();
+        execute_claimed_job(&job, &client, &url, &config, None, &mut None)
+            .await
+            .unwrap();
+
+        let requests = server.await;
+        let result = requests
+            .iter()
+            .rfind(|request| request.line.contains("/status "))
+            .unwrap();
+        let result: serde_json::Value = serde_json::from_str(&result.body).unwrap();
+        assert_eq!(result["status"], "failed");
+        assert_eq!(result["steps"], serde_json::json!([]));
+        let reason = result["error_message"].as_str().unwrap();
+        assert!(!reason.is_empty());
+        assert!(
+            requests
+                .iter()
+                .any(|request| request.line.contains("/logs ") && request.body.contains(reason)),
+            "the log does not say: {reason}"
+        );
     }
 
     #[tokio::test]
