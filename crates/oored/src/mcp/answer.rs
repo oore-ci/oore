@@ -139,7 +139,7 @@ impl From<OpError> for ToolError {
             status: error.status,
             hint: hint.map(|hint| oore_ops::name_operations(&hint, |meta| meta.tool.to_string())),
             retryable: error.retryable,
-            needs_ability: None,
+            needs_ability: error.needs_ability,
             approval: error.approval,
         }
     }

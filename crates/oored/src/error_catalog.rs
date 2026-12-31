@@ -514,13 +514,14 @@ pub(crate) fn advice_for(code: &str) -> Option<&'static CodeAdvice> {
 const REFUSALS: &[&str] = &["permission_denied", "insufficient_role", "forbidden"];
 
 const APPS_HINT: &str = "Check the ID. This token is limited to chosen apps, and the others answer not found too. \
-     A person sees which in Settings > API tokens.";
+     `oore whoami` lists the apps it reaches.";
 
 /// What to do when the role is enough and the token is not.
 pub(crate) fn ability_hint(ability: TokenAbility) -> String {
     format!(
         "Your role allows this, but the token does not have the {} ability. Ask a person for a \
-         token that does: `oore token create --ability {}`, or Settings > API tokens.",
+         token that does: `oore token create --ability {}`, or Settings > API tokens. \
+         `oore whoami` shows what this one may do.",
         ability.as_str(),
         ability.as_str().replace('_', "-"),
     )
@@ -564,6 +565,7 @@ pub async fn enrich_api_errors(request: Request, next: Next) -> Response {
     let advice = advice_for(&error.code);
     match parts.extensions.get::<TokenLimit>() {
         Some(TokenLimit::Ability(ability)) if REFUSALS.contains(&error.code.as_str()) => {
+            error.needs_ability = Some(*ability);
             error.hint = Some(ability_hint(*ability));
         }
         Some(TokenLimit::Apps) if error.code == "not_found" && error.hint.is_none() => {

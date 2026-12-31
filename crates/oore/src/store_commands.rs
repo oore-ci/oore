@@ -162,6 +162,12 @@ pub(crate) struct StoreConnectArgs {
     #[arg(long, value_name = "PACKAGE")]
     package: Option<String>,
 
+    /// Google Play: the bucket with the account's monthly reports, as "Copy
+    /// Cloud Storage URI" in Play Console gives it. Oore reads the devices
+    /// that have each version installed from it. "" forgets a saved one.
+    #[arg(long, value_name = "URI")]
+    reports_bucket: Option<String>,
+
     /// Firebase: the Android app's ID, such as 1:123:android:abc.
     #[arg(long, value_name = "ID")]
     android_app_id: Option<String>,
@@ -490,12 +496,7 @@ fn connection_rows(stores: &Value, firebase: &Value) -> Vec<Vec<String>> {
 async fn status(args: StoreStatusArgs) -> anyhow::Result<()> {
     let api = Api::connect(&args.connection)?;
     let app = app(&api, args.app.as_deref()).await?;
-    let stores = get(
-        &api,
-        api_url(&api, &["projects", &app.id, "stores"])?,
-        "store connections",
-    )
-    .await?;
+    let stores = stores(&api, &app.id).await?;
     let firebase = get(
         &api,
         StoreKind::Firebase.url(&api, &app.id)?,
@@ -673,34 +674,49 @@ async fn connect(args: StoreConnectArgs) -> anyhow::Result<()> {
                 .into(),
         );
     }
+    if args.reports_bucket.is_some() && args.store != StoreKind::GooglePlay {
+        return Err(CliError::usage("--reports-bucket is for google-play only").into());
+    }
     let api = Api::connect(&args.connection)?;
     let app = app(&api, args.app.as_deref()).await?;
+    // What the app has now: a change of one thing leaves the rest as it is.
+    let connected = match args.store {
+        StoreKind::Firebase => Value::Null,
+        StoreKind::AppStore => stores(&api, &app.id).await?["app_store"].take(),
+        StoreKind::GooglePlay => stores(&api, &app.id).await?["google_play"].take(),
+    };
+    let only_reports = args.reports_bucket.is_some()
+        && args.key.is_none()
+        && args.account.is_none()
+        && connected.is_object();
     let key = match &args.key {
         Some(path) => save_key(&api, &args, path, &app.id).await?,
+        // Another key would be another account, which nobody asked for.
+        None if only_reports => connected["credential_id"]
+            .as_str()
+            .ok_or_else(|| {
+                CliError::usage(format!("The key that {} used is gone", app.name)).with_hint(
+                    "Name the account to use now with --account, or a new file with --key.",
+                )
+            })?
+            .into(),
         None => pick_key(
             args.store,
             args.account.as_deref(),
             credentials(&api, &app.id).await?,
         )?,
     };
-    let package = match &args.package {
-        Some(package) => json!(package),
-        None if args.store == StoreKind::Firebase => Value::Null,
-        // A new key for a connected app leaves the rest as it is.
-        None => {
-            let url = api_url(&api, &["projects", &app.id, "stores"])?;
-            let stores = get(&api, url, "store connections").await?;
-            match args.store {
-                StoreKind::AppStore => stores["app_store"]["bundle_id"].clone(),
-                _ => stores["google_play"]["package_name"].clone(),
-            }
-        }
+    let package = match (&args.package, args.store) {
+        (Some(package), _) => json!(package),
+        (None, StoreKind::Firebase) => Value::Null,
+        (None, StoreKind::AppStore) => connected["bundle_id"].clone(),
+        (None, StoreKind::GooglePlay) => connected["package_name"].clone(),
     };
     let body = match args.store {
         StoreKind::GooglePlay => json!({
             "credential_id": key,
             "package_name": package,
-            "turn_on_uploads": true,
+            "turn_on_uploads": !only_reports,
         }),
         StoreKind::AppStore => json!({"app_store_connect_key_id": key, "bundle_id": package}),
         StoreKind::Firebase => json!({
@@ -709,6 +725,10 @@ async fn connect(args: StoreConnectArgs) -> anyhow::Result<()> {
             "ios_app_id": args.ios_app_id,
         }),
     };
+    let mut body = body;
+    if let Some(bucket) = &args.reports_bucket {
+        body["reports_bucket"] = json!(bucket);
+    }
     let url = args.store.url(&api, &app.id)?;
     let saved = call(
         &api,
@@ -744,6 +764,12 @@ async fn connect(args: StoreConnectArgs) -> anyhow::Result<()> {
         );
     }
     Ok(())
+}
+
+/// The store connections of an app.
+async fn stores(api: &Api, app_id: &str) -> anyhow::Result<Value> {
+    let url = api_url(api, &["projects", app_id, "stores"])?;
+    get(api, url, "store connections").await
 }
 
 /// What the store says against the connection just saved, in one line.
