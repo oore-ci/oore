@@ -44,6 +44,31 @@ fn reporting_base() -> String {
     format!("{origin}/v1beta1/apps")
 }
 
+static TEST_TOKEN_URIS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// For tests in other crates that stand in for Google's token endpoint on a
+/// port of their own. No key, setting or request reaches this.
+#[doc(hidden)]
+pub fn trust_token_uri_for_tests(token_uri: &str) {
+    if let Ok(mut trusted) = TEST_TOKEN_URIS.lock() {
+        trusted.push(token_uri.to_string());
+    }
+}
+
+/// Whether a key's `token_uri` is one of Google's token endpoints.
+fn is_google_token_uri(token_uri: &str, default_token_uri: &str) -> bool {
+    token_uri == default_token_uri
+        || TEST_TOKEN_URIS
+            .lock()
+            .is_ok_and(|trusted| trusted.iter().any(|uri| uri == token_uri))
+        || matches!(
+            token_uri,
+            "https://oauth2.googleapis.com/token"
+                | "https://accounts.google.com/o/oauth2/token"
+                | "https://www.googleapis.com/oauth2/v4/token"
+        )
+}
+
 fn default_token_uri() -> String {
     format!("{}/token", google_origin("https://oauth2.googleapis.com"))
 }
@@ -182,6 +207,11 @@ pub async fn request_access_token(
     let key: ServiceAccountKey = serde_json::from_str(service_account_json).context(NOT_A_KEY)?;
     let default_token_uri = default_token_uri();
     let token_uri = key.token_uri.as_deref().unwrap_or(&default_token_uri);
+    // The signed request goes only to Google.
+    anyhow::ensure!(
+        is_google_token_uri(token_uri, &default_token_uri),
+        InvalidKey("the service account token_uri is not Google's token endpoint")
+    );
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     let claims = JwtClaims {
         iss: &key.client_email,
@@ -1708,5 +1738,42 @@ mod tests {
             assert_eq!(upload.body_len, size);
         }
         let _ = tokio::fs::remove_file(&path).await;
+    }
+}
+
+#[cfg(test)]
+mod token_uri_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_key_names_googles_token_endpoint() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let elsewhere = format!("http://{}/token", listener.local_addr().unwrap());
+        for token_uri in [elsewhere.as_str(), "http://oauth2.googleapis.com/token"] {
+            let key = serde_json::json!({
+                "client_email": "a@b.iam.gserviceaccount.com",
+                "private_key": "not read before the address is checked",
+                "token_uri": token_uri,
+            });
+            let error = request_access_token(&reqwest::Client::new(), &key.to_string(), "s")
+                .await
+                .err()
+                .expect("the key is refused");
+            assert!(
+                error.to_string().contains("token_uri is not Google's"),
+                "{token_uri}: {error:#}"
+            );
+        }
+        // Nothing connected.
+        let connected =
+            tokio::time::timeout(std::time::Duration::from_millis(200), listener.accept()).await;
+        assert!(connected.is_err());
+
+        let default = default_token_uri();
+        assert!(is_google_token_uri(&default, &default));
+        assert!(is_google_token_uri(
+            "https://accounts.google.com/o/oauth2/token",
+            &default
+        ));
     }
 }

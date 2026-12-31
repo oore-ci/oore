@@ -115,7 +115,7 @@ pub(crate) async fn require_project(
 }
 
 /// An Android application ID such as `com.example.app`.
-fn valid_package(package: &str) -> bool {
+pub(crate) fn valid_package(package: &str) -> bool {
     package.len() <= 255
         && package.split('.').count() >= 2
         && package.split('.').all(|part| {

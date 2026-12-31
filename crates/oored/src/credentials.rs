@@ -485,6 +485,9 @@ pub async fn list_instance_credentials(
     Query(query): Query<InstanceCredentialsQuery>,
 ) -> ApiResult<ListCredentialsResponse> {
     check_permission(&state.enforcer, &auth.0.role, "instance_settings", "read").await?;
+    if query.apps && crate::session::current_project_limit().is_some() {
+        return Err(crate::rbac::limited_to_apps());
+    }
     let holder = if query.apps {
         Holder::Everyone
     } else {

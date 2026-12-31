@@ -949,3 +949,60 @@ async fn changes_need_a_managing_token_and_a_labelled_operation() {
         assert!(text.contains(expected), "{text}");
     }
 }
+
+#[tokio::test]
+async fn a_freeze_of_every_app_needs_a_token_that_manages_releases_everywhere() {
+    let d = daemon().await;
+    sqlx::query("UPDATE users SET role = 'admin' WHERE id = 'dev'")
+        .execute(&d.pool)
+        .await
+        .unwrap();
+    let client = reqwest::Client::new();
+    let url = format!("{}/v1/release-freezes", d.base);
+    let set = async |token: &str| {
+        let body = json!({"reason": "Holiday"});
+        let request = client.put(&url).bearer_auth(token).json(&body);
+        request.send().await.unwrap()
+    };
+    let token = async |limits: Value| -> String {
+        let mut body = json!({"name": "agent", "role": "admin"});
+        for (key, value) in limits.as_object().unwrap() {
+            body[key] = value.clone();
+        }
+        let request = client.post(format!("{}/v1/api-tokens", d.base));
+        let made = request
+            .bearer_auth(&d.dev)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        let made: Value = made.json().await.unwrap();
+        made["token"].as_str().unwrap().to_string()
+    };
+    let reader = token(json!({"abilities": ["read"]})).await;
+    let one_app = token(json!({"abilities": ["release_manage"], "project_ids": ["p1"]})).await;
+    let gated = json!({"abilities": ["release_manage"], "approval_abilities": ["release_manage"]});
+    let gated = token(gated).await;
+    let manager = token(json!({"abilities": ["release_manage"]})).await;
+
+    assert_eq!(set(&reader).await.status(), 403);
+    assert_eq!(set(&one_app).await.status(), 403);
+    assert_eq!(set(&gated).await.status(), 202);
+    let count = "SELECT COUNT(*) FROM release_freezes";
+    let count: i64 = sqlx::query_scalar(count).fetch_one(&d.pool).await.unwrap();
+    assert_eq!(count, 0);
+
+    let made: Value = set(&manager).await.json().await.unwrap();
+    let one = format!("{url}/{}", made["id"].as_str().unwrap());
+    for (who, status) in [
+        (&reader, 403),
+        (&one_app, 403),
+        (&gated, 202),
+        (&manager, 204),
+    ] {
+        let lifted = client.delete(&one).bearer_auth(who).send().await.unwrap();
+        assert_eq!(lifted.status(), status);
+    }
+    // A person's own session is not limited by any of it.
+    assert_eq!(set(&d.dev).await.status(), 200);
+}

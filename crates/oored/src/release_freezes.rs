@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::extractors::AuthUser;
-use crate::project_rbac::{ProjectPermission, require_project_permission};
+use crate::project_rbac::{EffectiveProjectRole, ProjectPermission, require_project_permission};
 use crate::releases::project_role;
 use crate::util::{
     ApiFailure, ApiResult, bad_request, conflict, forbidden, map_store_error as store_err,
@@ -82,6 +82,24 @@ fn is_instance_admin(auth: &AuthUser) -> bool {
     auth.0.role == "owner" || auth.0.role == "admin"
 }
 
+/// A freeze of every app is for owners and admins. A token also needs the
+/// ability to manage releases, and must reach every app.
+fn require_instance_release_manager(auth: &AuthUser, refusal: &str) -> Result<(), ApiFailure> {
+    if !is_instance_admin(auth) {
+        return Err(forbidden("forbidden", refusal));
+    }
+    if (auth.0.token.as_deref()).is_some_and(|grant| !grant.project_ids.is_empty()) {
+        return Err(forbidden(
+            "token_scope",
+            "This token reaches only some apps, and this is about every app",
+        ));
+    }
+    require_project_permission(
+        &EffectiveProjectRole::InstanceAdmin,
+        ProjectPermission::ManageReleases,
+    )
+}
+
 /// `GET /v1/release-freezes` — the instance freeze and the freezes of apps
 /// the caller can see.
 pub async fn list_release_freezes(
@@ -138,13 +156,10 @@ pub async fn set_release_freeze(
             require_project_permission(&role, ProjectPermission::ManageReleases)?;
             crate::project_rbac::require_project_exists(&state.db, project_id).await?;
         }
-        None if !is_instance_admin(&auth) => {
-            return Err(forbidden(
-                "forbidden",
-                "Only an instance owner or admin can freeze every app",
-            ));
-        }
-        None => {}
+        None => require_instance_release_manager(
+            &auth,
+            "Only an instance owner or admin can freeze every app",
+        )?,
     }
     let scope = request
         .project_id
@@ -210,13 +225,10 @@ pub async fn delete_release_freeze(
                 .map_err(|_| not_found("not_found", "Freeze not found"))?;
             require_project_permission(&role, ProjectPermission::ManageReleases)?;
         }
-        None if !is_instance_admin(&auth) => {
-            return Err(forbidden(
-                "forbidden",
-                "Only an instance owner or admin can lift a freeze of every app",
-            ));
-        }
-        None => {}
+        None => require_instance_release_manager(
+            &auth,
+            "Only an instance owner or admin can lift a freeze of every app",
+        )?,
     }
     sqlx::query("DELETE FROM release_freezes WHERE id = ?1")
         .bind(&freeze_id)

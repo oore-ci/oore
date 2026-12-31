@@ -1428,7 +1428,7 @@ pub async fn discover_repository_workflows(
     // provider 404s. Resolve only the empty result so the latter stays a normal
     // empty discovery response while invalid refs get an actionable error.
     if workflows.is_empty() && source.provider != ScmProvider::LocalGit {
-        crate::integrations::resolve_branch_commit(
+        crate::integrations::resolve_revision_commit(
             &pool,
             &state.encryption_key,
             &source.repository_id,

@@ -996,3 +996,224 @@ async fn a_pipelines_own_signing_and_upload_routes_stay_gone() {
     let (status, _) = get(&daemon, owner, "/v1/pipelines/pl1/publish/readiness").await;
     assert_eq!(status, 200);
 }
+
+#[tokio::test]
+async fn a_token_limited_to_apps_changes_nothing_that_reaches_every_app() {
+    let daemon = daemon().await;
+    let token = one_app_token(&daemon).await;
+    sqlx::query(
+        "INSERT INTO users (id, email, oidc_subject, role, created_at, updated_at) \
+         VALUES ('admin2', 'admin2@example.com', 'admin2', 'admin', 0, 0)",
+    )
+    .execute(&daemon.pool)
+    .await
+    .unwrap();
+    let colleague = daemon.inner.session("admin2").await;
+    let (_, other) = daemon
+        .inner
+        .request(
+            "POST",
+            Some(&colleague),
+            "/v1/api-tokens",
+            Some(serde_json::json!({ "name": "other", "role": "admin" })),
+        )
+        .await;
+    let other_id = other["id"].as_str().expect("a token id").to_string();
+    let runner = serde_json::json!({ "name": "mine", "labels": [], "capabilities": {} });
+    let person = serde_json::json!({ "email": "new@example.com", "role": "admin" });
+    let secret = serde_json::json!({ "name": "SHARED", "value": "x" });
+    let group = serde_json::json!({ "name": "QA", "member_user_ids": [] });
+    let revoke = format!("/v1/api-tokens/{other_id}");
+    // Its own person's token for every app reaches further than it does.
+    let (_, wide) = daemon
+        .inner
+        .request(
+            "POST",
+            Some(&daemon.owner),
+            "/v1/api-tokens",
+            Some(serde_json::json!({ "name": "wide", "role": "owner" })),
+        )
+        .await;
+    let revoke_wider = format!(
+        "/v1/api-tokens/{}",
+        wide["id"].as_str().expect("a token id")
+    );
+    let value = serde_json::json!({ "value": "x" });
+    let role = serde_json::json!({ "role": "viewer" });
+    let (_, preferences) = get(
+        &daemon,
+        Some(&token),
+        "/v1/users/me/notification-preferences",
+    )
+    .await;
+    for (method, path, body) in [
+        ("PUT", "/v1/secrets/SHARED", Some(value)),
+        ("PATCH", "/v1/users/admin2/role", Some(role)),
+        ("DELETE", "/v1/users/admin2", None),
+        ("DELETE", revoke_wider.as_str(), None),
+        (
+            "PUT",
+            "/v1/users/me/notification-preferences",
+            Some(preferences["preferences"].clone()),
+        ),
+        ("POST", "/v1/runners/register", Some(runner.clone())),
+        ("POST", "/v1/runners/invites", Some(runner)),
+        ("POST", "/v1/users/invite", Some(person)),
+        ("POST", "/v1/secrets", Some(secret)),
+        ("POST", "/v1/tester-groups", Some(group)),
+        ("POST", "/v1/system/update", None),
+        ("GET", "/v1/credentials?apps=true", None),
+        ("DELETE", revoke.as_str(), None),
+    ] {
+        let (status, error) = daemon.inner.request(method, Some(&token), path, body).await;
+        assert_eq!(status, 403, "{method} {path}: {error}");
+    }
+    let runners: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM runners")
+        .fetch_one(&daemon.pool)
+        .await
+        .unwrap();
+    assert_eq!(runners, 0);
+    // Its own app, and reading, still work.
+    for path in ["/v1/projects/p1", "/v1/runners", "/v1/pipelines/pl1"] {
+        let (status, body) = get(&daemon, Some(&token), path).await;
+        assert_eq!(status, 200, "{path}: {body}");
+    }
+}
+
+#[tokio::test]
+async fn taking_away_a_runner_that_built_ends_its_token() {
+    let daemon = daemon().await;
+    let runner = serde_json::json!({ "name": "mac", "labels": [], "capabilities": {} });
+    let (status, registered) = daemon
+        .inner
+        .request(
+            "POST",
+            Some(&daemon.owner),
+            "/v1/runners/register",
+            Some(runner),
+        )
+        .await;
+    assert_eq!(status, 200, "{registered}");
+    let id = registered["runner"]["id"].as_str().unwrap().to_string();
+    let token = registered["token"].as_str().unwrap().to_string();
+    let heartbeat = async || {
+        daemon
+            .inner
+            .request(
+                "POST",
+                Some(&token),
+                &format!("/v1/runners/{id}/heartbeat"),
+                Some(serde_json::json!({})),
+            )
+            .await
+            .0
+    };
+    assert_ne!(heartbeat().await, 401);
+    sqlx::query("UPDATE builds SET runner_id = ?1 WHERE id = 'b1'")
+        .bind(&id)
+        .execute(&daemon.pool)
+        .await
+        .unwrap();
+
+    let (status, refused) = daemon
+        .inner
+        .request(
+            "DELETE",
+            Some(&daemon.owner),
+            &format!("/v1/runners/{id}"),
+            None,
+        )
+        .await;
+    assert_eq!(
+        (status, &refused["code"]),
+        (409, &"runner_has_builds".into())
+    );
+    assert_eq!(heartbeat().await, 401);
+}
+
+#[tokio::test]
+async fn a_read_only_token_changes_none_of_its_persons_own_settings() {
+    let daemon = daemon().await;
+    let body = serde_json::json!({ "name": "reader", "role": "admin", "abilities": ["read"] });
+    let (status, created) = daemon
+        .inner
+        .request("POST", Some(&daemon.owner), "/v1/api-tokens", Some(body))
+        .await;
+    assert_eq!(status, 200, "{created}");
+    let token = created["token"].as_str().unwrap().to_string();
+    let (_, preferences) = get(
+        &daemon,
+        Some(&token),
+        "/v1/users/me/notification-preferences",
+    )
+    .await;
+    let subscription = serde_json::json!({
+        "endpoint": "https://fcm.googleapis.com/fcm/send/abc",
+        "p256dh": "BAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "auth": "AAAAAAAAAAAAAAAAAAAAAA",
+    });
+    for (method, path, body) in [
+        (
+            "PUT",
+            "/v1/users/me/notification-preferences",
+            Some(preferences["preferences"].clone()),
+        ),
+        ("POST", "/v1/users/me/digest/send", None),
+        ("POST", "/v1/web-push/subscriptions", Some(subscription)),
+        ("POST", "/v1/web-push/test", None),
+        ("PUT", "/v1/projects/p1/favorite", None),
+        ("DELETE", "/v1/projects/p1/favorite", None),
+    ] {
+        let (status, error) = daemon.inner.request(method, Some(&token), path, body).await;
+        assert_eq!(status, 403, "{method} {path}: {error}");
+    }
+    let subscriptions: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM web_push_subscriptions")
+        .fetch_one(&daemon.pool)
+        .await
+        .unwrap();
+    assert_eq!(subscriptions, 0);
+}
+
+#[tokio::test]
+async fn a_release_names_only_its_own_app_in_the_store() {
+    let daemon = daemon().await;
+    for statement in [
+        "UPDATE builds SET status = 'succeeded' WHERE id = 'b1'",
+        "INSERT INTO project_store_connections (id, project_id, store, service_account_secret, app_identifier, created_at, updated_at) \
+         VALUES ('c1', 'p1', 'google_play', 'PLAY_KEY', 'com.kite.app', 0, 0)",
+    ] {
+        sqlx::query(statement).execute(&daemon.pool).await.unwrap();
+    }
+    let create = async |package: &str, track: &str| {
+        let body = serde_json::json!({
+            "build_id": "b1", "store": "google_play", "track": track,
+            "package_name": package, "version_code": 3, "state": "paused",
+        });
+        daemon
+            .inner
+            .request("POST", Some(&daemon.owner), "/v1/releases", Some(body))
+            .await
+    };
+    for (package, track) in [
+        ("com.coin.app", "internal"),
+        ("not a package", "internal"),
+        ("com.kite.app", "not/a/track"),
+    ] {
+        let (status, answer) = create(package, track).await;
+        assert_eq!(status, 400, "{package} {track}: {answer}");
+    }
+    let (status, answer) = create("com.kite.app", "internal").await;
+    assert_eq!(status, 200, "{answer}");
+
+    // With no package known for the app, the caller names none.
+    sqlx::query("UPDATE project_store_connections SET app_identifier = NULL")
+        .execute(&daemon.pool)
+        .await
+        .unwrap();
+    assert_eq!(create("com.coin.app", "internal").await.0, 400);
+    sqlx::query("DELETE FROM project_store_connections")
+        .execute(&daemon.pool)
+        .await
+        .unwrap();
+    assert_eq!(create("com.coin.app", "internal").await.0, 400);
+}
