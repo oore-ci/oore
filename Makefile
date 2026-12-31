@@ -7,7 +7,7 @@
 	fix format format-check format-rust format-rust-check \
 	gen-cli-reference gen-docs-reference gen-error-codes gen-openapi install-actionlint install-local \
 	lint lint-docs lint-rust lint-rust-full lint-web lint-web-runtime \
-	package-release-assets preview-docs preview-web \
+	package-release-assets perf-compare perf-instance preview-docs preview-web \
 	register-runner release-smoke run-daemon run-runner setup-token setup-web setup-docs sync-docs-reference \
 	rust-target-size clean-rust-debug-dry-run clean-rust-debug \
 	check-client-openapi smoke-install \
@@ -287,6 +287,13 @@ format-rust:
 
 format-rust-check:
 	cargo fmt --check
+
+# Synthetic instances and side-by-side timing: see tools/perf/README.md.
+perf-instance:
+	tools/perf/instance.sh "$(DIR)" "$(SIZE)" $(OORED)
+
+perf-compare:
+	python3 tools/perf/compare.py "$(OLD)" "$(NEW)" "$(DB)" $(RUNS)
 
 lint-rust:
 	cargo clippy --workspace --locked -- -D warnings
