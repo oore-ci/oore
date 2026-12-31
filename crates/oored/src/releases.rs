@@ -875,7 +875,7 @@ pub async fn create_release(
     actor: &ReleaseActor,
     reason: Option<&str>,
 ) -> Result<Release, ReleaseError> {
-    let mut tx = deps.pool.begin().await?;
+    let mut tx = deps.pool.begin_with("BEGIN IMMEDIATE").await?;
     let created = insert_release(&mut tx, input, actor, reason).await?;
     tx.commit().await?;
     Ok(finish_create(deps, created, actor).await)

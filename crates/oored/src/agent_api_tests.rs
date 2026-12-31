@@ -1217,3 +1217,28 @@ async fn a_release_names_only_its_own_app_in_the_store() {
         .unwrap();
     assert_eq!(create("com.coin.app", "internal").await.0, 400);
 }
+
+#[tokio::test]
+async fn releases_made_at_the_same_time_are_all_saved() {
+    let daemon = daemon().await;
+    for statement in [
+        "UPDATE builds SET status = 'succeeded' WHERE id = 'b1'",
+        "INSERT INTO project_store_connections (id, project_id, store, service_account_secret, app_identifier, created_at, updated_at) \
+         VALUES ('c1', 'p1', 'google_play', 'PLAY_KEY', 'com.kite.app', 0, 0)",
+    ] {
+        sqlx::query(statement).execute(&daemon.pool).await.unwrap();
+    }
+    let made = futures_util::future::join_all((1..=30).map(|version| {
+        let body = serde_json::json!({
+            "build_id": "b1", "store": "google_play", "track": "internal",
+            "package_name": "com.kite.app", "version_code": version, "state": "paused",
+        });
+        daemon
+            .inner
+            .request("POST", Some(&daemon.owner), "/v1/releases", Some(body))
+    }))
+    .await;
+    for (status, answer) in made {
+        assert_eq!(status, 200, "{answer}");
+    }
+}
