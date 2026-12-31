@@ -9840,6 +9840,9 @@ pub(crate) mod test_support {
 }
 
 #[cfg(test)]
+mod ios_signing_tests;
+
+#[cfg(test)]
 mod ios_signing_lock_tests {
     #[test]
     fn ios_signing_waits_for_the_signing_build_before_it() {
