@@ -12,6 +12,7 @@ use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region};
 use aws_sdk_s3::presigning::PresigningConfig;
 use axum::body::{Body, Bytes};
 use oore_contract::{ArtifactStorageProvider, ArtifactStorageSettings, ArtifactStorageSource};
+use sha2::{Digest, Sha256};
 use sqlx::Row;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc};
@@ -32,6 +33,14 @@ pub struct StorageConfig {
     pub region: String,
     pub access_key_id: String,
     pub secret_access_key: String,
+}
+
+/// What storage says about a file. A part it cannot tell is `None`.
+#[derive(Debug, Default)]
+pub struct StoredFile {
+    pub size: Option<i64>,
+    /// In lower-case hex.
+    pub sha256: Option<String>,
 }
 
 #[derive(Clone)]
@@ -214,6 +223,41 @@ impl StorageClient {
         let mut file = file.into_std().await;
         std::io::Seek::rewind(&mut file)?;
         Ok(Some(file))
+    }
+
+    /// Asks for an object's size. S3 does not know the SHA-256 of what was sent
+    /// to a signed address, so the checksum stays unread.
+    pub async fn stored_file(&self, key: &str) -> anyhow::Result<Option<StoredFile>> {
+        let answer = self
+            .client
+            .head_object()
+            .bucket(&self.bucket)
+            .key(key)
+            .send()
+            .await;
+        match answer {
+            Ok(object) => Ok(Some(StoredFile {
+                size: object.content_length(),
+                sha256: None,
+            })),
+            Err(error)
+                if error
+                    .raw_response()
+                    .is_some_and(|answer| answer.status().as_u16() == 404) =>
+            {
+                Ok(None)
+            }
+            // The account may be allowed to write and not to look.
+            Err(error)
+                if error
+                    .raw_response()
+                    .is_some_and(|answer| answer.status().as_u16() == 403) =>
+            {
+                warn!(%key, "S3 does not let Oore check an upload; taking the runner's word");
+                Ok(Some(StoredFile::default()))
+            }
+            Err(error) => Err(error).with_context(|| format!("failed to look up S3 object: {key}")),
+        }
     }
 
     pub async fn delete_object(&self, key: &str) -> Result<(), anyhow::Error> {
@@ -414,9 +458,10 @@ pub struct LocalStorageClient {
     download_slots: Arc<DownloadSlots>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum LocalUploadOutcome {
-    Stored,
+    /// Holds the key the file is stored under.
+    Stored(String),
     InvalidToken,
     TooLarge,
 }
@@ -561,8 +606,8 @@ impl LocalStorageClient {
             .open(&temp_path)
             .await
             .with_context(|| format!("failed to create upload file: {}", temp_path.display()))?;
-        let result = Self::write_upload(file, &temp_path, &path, body, max_bytes).await;
-        if !matches!(result, Ok(LocalUploadOutcome::Stored)) {
+        let result = Self::write_upload(file, &temp_path, &path, entry.key, body, max_bytes).await;
+        if !matches!(result, Ok(LocalUploadOutcome::Stored(_))) {
             match tokio::fs::remove_file(&temp_path).await {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -587,6 +632,7 @@ impl LocalStorageClient {
         mut file: tokio::fs::File,
         temp_path: &Path,
         path: &Path,
+        key: String,
         body: Body,
         max_bytes: usize,
     ) -> anyhow::Result<LocalUploadOutcome> {
@@ -616,7 +662,7 @@ impl LocalStorageClient {
             )
         })?;
 
-        Ok(LocalUploadOutcome::Stored)
+        Ok(LocalUploadOutcome::Stored(key))
     }
 
     pub async fn handle_download(
@@ -713,6 +759,36 @@ impl LocalStorageClient {
             .await
             .with_context(|| format!("failed to read {}", path.display()))?;
         Ok((bytes.len() <= max_bytes).then_some(bytes))
+    }
+
+    /// Reads a file's size and, when asked, its SHA-256.
+    pub async fn stored_file(
+        &self,
+        key: &str,
+        with_sha256: bool,
+    ) -> anyhow::Result<Option<StoredFile>> {
+        let path = self.full_path_for_key(key)?;
+        tokio::task::spawn_blocking(move || {
+            let mut file = match std::fs::File::open(&path) {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(error),
+            };
+            let size = file.metadata()?.len();
+            let sha256 = if with_sha256 {
+                let mut hasher = Sha256::new();
+                std::io::copy(&mut file, &mut hasher)?;
+                Some(hex::encode(hasher.finalize()))
+            } else {
+                None
+            };
+            Ok(Some(StoredFile {
+                size: i64::try_from(size).ok(),
+                sha256,
+            }))
+        })
+        .await?
+        .with_context(|| format!("failed to read stored file: {key}"))
     }
 
     pub async fn delete_file(&self, key: &str) -> Result<(), anyhow::Error> {
@@ -974,6 +1050,20 @@ impl StorageBackend {
 
     /// Delete an object. Fails while storage is off, so callers keep the record
     /// of a file that still exists.
+    /// What is stored under `key`, or `None` for nothing. `with_sha256` reads
+    /// the whole file, which only local storage can do here.
+    pub async fn stored_file(
+        &self,
+        key: &str,
+        with_sha256: bool,
+    ) -> anyhow::Result<Option<StoredFile>> {
+        match self {
+            Self::Disabled => anyhow::bail!("artifact storage is not configured"),
+            Self::S3(client) => client.stored_file(key).await,
+            Self::Local(client) => client.stored_file(key, with_sha256).await,
+        }
+    }
+
     pub async fn delete_object(&self, key: &str) -> Result<(), anyhow::Error> {
         match self {
             Self::Disabled => anyhow::bail!("artifact storage is not configured"),
@@ -1169,4 +1259,34 @@ pub async fn load_backend(
             StorageBackend::Disabled
         }
     }
+}
+
+#[tokio::test]
+async fn s3_says_whether_an_upload_is_there_and_how_large() {
+    use axum::http::StatusCode;
+    let app = axum::Router::new().fallback(|request: axum::extract::Request| async move {
+        assert_eq!(request.method(), "HEAD");
+        match request.uri().path() {
+            "/files/there" => (StatusCode::OK, [("content-length", "7")]),
+            "/files/hidden" => (StatusCode::FORBIDDEN, [("content-length", "0")]),
+            _ => (StatusCode::NOT_FOUND, [("content-length", "0")]),
+        }
+    });
+    let port = crate::store::test_db::serve(app).await;
+    let client = StorageClient::new(StorageConfig {
+        provider: ArtifactStorageProvider::S3,
+        endpoint: Some(format!("http://127.0.0.1:{port}")),
+        bucket: "files".to_string(),
+        region: "auto".to_string(),
+        access_key_id: "id".to_string(),
+        secret_access_key: "secret".to_string(),
+    })
+    .unwrap();
+
+    let there = client.stored_file("there").await.unwrap().unwrap();
+    assert_eq!(there.size, Some(7));
+    assert!(client.stored_file("gone").await.unwrap().is_none());
+    // Not allowed to look is not the same as not there.
+    let hidden = client.stored_file("hidden").await.unwrap().unwrap();
+    assert_eq!(hidden.size, None);
 }
