@@ -537,7 +537,7 @@ async fn list_users(args: UserListArgs) -> anyhow::Result<()> {
 }
 
 /// What to do next when the invitation itself did not go through.
-fn explain_invite(error: anyhow::Error, email: &str, apps: &[String]) -> anyhow::Error {
+fn explain_invite(error: anyhow::Error, email: &str, args: &InviteArgs) -> anyhow::Error {
     match error.downcast::<CliError>() {
         Ok(refused) if refused.code == "email_exists" => refused
             .with_hint(
@@ -545,12 +545,16 @@ fn explain_invite(error: anyhow::Error, email: &str, apps: &[String]) -> anyhow:
                  `oore user set-role`, or let them back in with `oore user enable`.",
             )
             .into(),
-        Ok(held) if held.code == "waiting_for_approval" && !apps.is_empty() => {
+        Ok(held) if held.code == "waiting_for_approval" && !args.apps.is_empty() => {
             let hint = format!(
                 "Only the invitation waits. Once a person approves it, add {email} to {} with \
                  `oore app member add`. With --wait this command does both.",
-                apps.join(", ")
+                args.apps.join(", ")
             );
+            // Without --json only what is waiting was said.
+            if !args.json {
+                eprintln!("{hint}");
+            }
             held.with_hint(hint).into()
         }
         Ok(other) => other.into(),
@@ -579,7 +583,7 @@ async fn invite(args: InviteArgs) -> anyhow::Result<()> {
     let body = json!({ "email": email, "role": args.role.as_str() });
     let url = api_url(&api, &["users", "invite"])?;
     let invited = call(&api, Method::POST, url, Some(&body), "invitation").await;
-    let invited = invited.map_err(|error| explain_invite(error, &email, &args.apps))?;
+    let invited = invited.map_err(|error| explain_invite(error, &email, &args))?;
     let user = decode::<InviteUserResponse>(&invited, "invitation")?.user;
 
     let role = AppRole::usual_for(args.role.as_str());
