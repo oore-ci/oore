@@ -387,3 +387,17 @@ fn approving_needs_a_person_at_a_terminal() {
     let yes = oore(&["approval", "approve", "a1", "--yes"], &[]);
     assert_eq!(yes.status.code(), Some(64), "{yes:?}");
 }
+
+#[test]
+fn an_empty_or_missing_value_is_a_usage_error() {
+    let envs = [("OORE_URL", "http://127.0.0.1:9"), ("OORE_TOKEN", "t")];
+    for args in [
+        &["notes", "set", "--app", "Kite", "--version", "1.0.0"][..],
+        &["secret", "set", "KEY", "--app", "Kite"],
+        &["token", "create", "--name", " "],
+        &["tester", "group", "create", "--name", ""],
+    ] {
+        let output = oore(args, &envs);
+        assert_eq!(output.status.code(), Some(64), "{args:?} {output:?}");
+    }
+}

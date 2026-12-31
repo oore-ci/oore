@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 
 use crate::admin_api::{self, api_url, call, confirm, decode, format_time, get, print_json};
 use crate::build_commands::{Api, ApiConnectionArgs};
+use crate::cli_contract::{CliError, check_usage};
 
 const KEYSTORE_PASSWORD_ENV: &str = "OORE_KEYSTORE_PASSWORD";
 const KEY_PASSWORD_ENV: &str = "OORE_KEY_PASSWORD";
@@ -196,11 +197,10 @@ impl PipedPasswords {
     /// Refuse lines no password used, so none is dropped silently.
     fn finish(self) -> anyhow::Result<()> {
         let unused = self.0.unwrap_or_default();
-        anyhow::ensure!(
+        check_usage(
             unused.iter().all(String::is_empty),
-            "standard input has more passwords than this command uses"
-        );
-        Ok(())
+            "standard input has more passwords than this command uses",
+        )
     }
 }
 
@@ -235,14 +235,17 @@ fn password(
     match (piped.next()?, fallback) {
         (Some(value), _) => Ok(value),
         (None, Some(fallback)) => Ok(fallback.to_string()),
-        (None, None) => anyhow::bail!("{prompt}: set {env} or pipe it on standard input"),
+        (None, None) => {
+            let message = format!("{prompt}: set {env} or pipe it on standard input");
+            Err(CliError::usage(message).into())
+        }
     }
 }
 
 fn file_input(path: &Path) -> anyhow::Result<(String, String)> {
     let bytes =
         std::fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
-    anyhow::ensure!(!bytes.is_empty(), "{} is empty", path.display());
+    check_usage(!bytes.is_empty(), format!("{} is empty", path.display()))?;
     let name = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -253,7 +256,7 @@ fn file_input(path: &Path) -> anyhow::Result<(String, String)> {
 
 fn add_request(args: &SigningAddArgs) -> anyhow::Result<Value> {
     let name = args.name.trim();
-    anyhow::ensure!(!name.is_empty(), "--name must not be empty");
+    check_usage(!name.is_empty(), "--name must not be empty")?;
     let mut piped = PipedPasswords::default();
     if let Some(keystore) = &args.keystore {
         let alias = args
