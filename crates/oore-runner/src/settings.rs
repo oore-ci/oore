@@ -26,6 +26,10 @@ pub const SETTINGS_KEYS: &[(&str, &str)] = &[
         "OORE_RUNNER_SOURCE_CACHE_DAYS",
         "Days the runner keeps an app's source after its last build; 0 keeps none",
     ),
+    (
+        "OORE_RUNNER_REQUIRE_VM",
+        "Set to 1 to refuse builds that would run on the host instead of in a VM",
+    ),
     ("OORE_TART_BIN", "Path to the tart binary"),
     ("OORE_TART_IMAGE", "VM image to clone for each build"),
     (

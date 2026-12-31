@@ -1543,6 +1543,8 @@ async fn process_webhook_event(
 }
 
 #[cfg(test)]
+mod intake_tests;
+#[cfg(test)]
 mod tests {
     use super::*;
 

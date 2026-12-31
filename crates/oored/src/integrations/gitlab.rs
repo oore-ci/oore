@@ -2874,4 +2874,6 @@ async fn exchange_gitlab_code(
 }
 
 #[cfg(test)]
+mod sync_tests;
+#[cfg(test)]
 mod tests;

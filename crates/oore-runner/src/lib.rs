@@ -4747,6 +4747,25 @@ fn stand_in_signed_ipa(
     found.next().is_none().then_some(only)
 }
 
+const REQUIRE_VM_ENV: &str = "OORE_RUNNER_REQUIRE_VM";
+
+/// Whether this runner's owner allows builds only in a VM.
+fn runner_requires_vm() -> bool {
+    std::env::var(REQUIRE_VM_ENV).is_ok_and(|value| matches!(value.trim(), "1" | "true" | "yes"))
+}
+
+/// A build on the host runs as the runner's own account, with its keychain,
+/// caches and token in reach. The repository's file chooses the isolation, so
+/// a runner that must not run code that way says so itself. Checked before
+/// any command of the build runs.
+fn require_allowed_isolation(requires_vm: bool, isolation: BuildIsolation) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !requires_vm || isolation == BuildIsolation::Vm,
+        "This runner runs builds only in a VM ({REQUIRE_VM_ENV} is set), and this build asks for isolation: host. Set isolation: vm in the pipeline file, or run it on a runner that allows host builds"
+    );
+    Ok(())
+}
+
 /// Runners on Linux build Android on the host. Stop before any command runs
 /// when the plan needs a Mac, which the scheduler prevents unless a
 /// repository file asks for more than the pipeline does.
@@ -5614,6 +5633,7 @@ async fn execute_build_steps(
                 std::env::consts::OS
             };
             require_host_can_build(os, &plan.platforms, plan.isolation)?;
+            require_allowed_isolation(runner_requires_vm(), plan.isolation)?;
             Ok(plan)
         })
         .and_then(|plan| apply_secret_references(plan, &secrets))
@@ -9832,6 +9852,9 @@ pub(crate) mod test_support {
 }
 
 #[cfg(test)]
+mod ios_signing_tests;
+
+#[cfg(test)]
 mod ios_signing_lock_tests {
     #[test]
     fn ios_signing_waits_for_the_signing_build_before_it() {
@@ -10353,6 +10376,13 @@ mod tests {
     fn linux_runners_refuse_builds_that_need_a_mac() {
         let android = [BuildPlatform::Android];
         assert!(require_host_can_build("linux", &android, BuildIsolation::Host).is_ok());
+        // A runner whose owner allows only VM builds refuses the rest.
+        assert!(super::require_allowed_isolation(false, BuildIsolation::Host).is_ok());
+        assert!(super::require_allowed_isolation(true, BuildIsolation::Vm).is_ok());
+        let error = super::require_allowed_isolation(true, BuildIsolation::Host)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("OORE_RUNNER_REQUIRE_VM"), "{error}");
         assert!(require_host_can_build("macos", &[BuildPlatform::Ios], BuildIsolation::Vm).is_ok());
         let error = require_host_can_build(
             "linux",

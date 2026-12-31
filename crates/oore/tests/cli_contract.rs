@@ -457,3 +457,19 @@ fn approving_needs_a_person_at_a_terminal() {
     let yes = oore(&["approval", "approve", "a1", "--yes"], &[]);
     assert_eq!(yes.status.code(), Some(64), "{yes:?}");
 }
+
+/// The new token is shown once, so nothing is made when nobody can see it.
+#[test]
+#[cfg(unix)]
+fn a_token_is_not_rotated_into_nowhere() {
+    let status = Command::new(env!("CARGO_BIN_EXE_oore"))
+        .args(["token", "rotate", "t1", "--yes"])
+        .env("OORE_URL", "http://127.0.0.1:9")
+        .env("OORE_TOKEN", "t")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(64));
+}
