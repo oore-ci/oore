@@ -1641,6 +1641,13 @@ async fn workflow_binding(
     workflow: Option<&str>,
     selected_platforms: Option<&[BuildPlatform]>,
 ) -> Result<crate::signing_identities::WorkflowBinding, String> {
+    // A file's only workflow runs without being named; its settings, such as
+    // the approval gate, hold all the same.
+    let only = file.map(|config| config.workflow_names());
+    let workflow = workflow.or(match only.as_deref() {
+        Some([only]) => Some(*only),
+        _ => None,
+    });
     let plan = file.and_then(|config| {
         config
             .plan(oore_contract::PlanRequest {
