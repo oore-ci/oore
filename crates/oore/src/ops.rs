@@ -155,6 +155,9 @@ fn from_cli(error: anyhow::Error) -> OpError {
         status: described.status,
         hint: described.hint,
         retryable: described.retryable,
+        needs_ability: described
+            .needs_ability
+            .and_then(|ability| ability.parse().ok()),
         cause: Some(error),
         ..OpError::new(described.code, described.message)
     }
@@ -184,6 +187,9 @@ pub(crate) fn into_cli(error: OpError) -> anyhow::Error {
         };
         let mut cli = CliError::new(exit, error.code, error.message);
         cli.retryable = error.retryable;
+        cli.needs_ability = error
+            .needs_ability
+            .map(|ability| ability.as_str().to_string());
         cli.hint = error.hint.map(|hint| {
             oore_ops::name_operations(&hint, |meta| match meta.command.shell() {
                 Some(command) => format!("`{command}`"),

@@ -4747,6 +4747,25 @@ fn stand_in_signed_ipa(
     found.next().is_none().then_some(only)
 }
 
+const REQUIRE_VM_ENV: &str = "OORE_RUNNER_REQUIRE_VM";
+
+/// Whether this runner's owner allows builds only in a VM.
+fn runner_requires_vm() -> bool {
+    std::env::var(REQUIRE_VM_ENV).is_ok_and(|value| matches!(value.trim(), "1" | "true" | "yes"))
+}
+
+/// A build on the host runs as the runner's own account, with its keychain,
+/// caches and token in reach. The repository's file chooses the isolation, so
+/// a runner that must not run code that way says so itself. Checked before
+/// any command of the build runs.
+fn require_allowed_isolation(requires_vm: bool, isolation: BuildIsolation) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !requires_vm || isolation == BuildIsolation::Vm,
+        "This runner runs builds only in a VM ({REQUIRE_VM_ENV} is set), and this build asks for isolation: host. Set isolation: vm in the pipeline file, or run it on a runner that allows host builds"
+    );
+    Ok(())
+}
+
 /// Runners on Linux build Android on the host. Stop before any command runs
 /// when the plan needs a Mac, which the scheduler prevents unless a
 /// repository file asks for more than the pipeline does.
@@ -5614,6 +5633,7 @@ async fn execute_build_steps(
                 std::env::consts::OS
             };
             require_host_can_build(os, &plan.platforms, plan.isolation)?;
+            require_allowed_isolation(runner_requires_vm(), plan.isolation)?;
             Ok(plan)
         })
         .and_then(|plan| apply_secret_references(plan, &secrets))
@@ -9602,11 +9622,33 @@ pub(crate) mod test_support {
 
         #[cfg(unix)]
         pub(crate) fn write_exec(&self, rel: impl AsRef<Path>, content: &str) -> PathBuf {
-            use std::os::unix::fs::PermissionsExt;
-            let path = self.write(rel, content);
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let path = self.0.join(rel);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            write_script(&path, content);
             path
         }
+    }
+
+    /// Writes an executable script through a child process. Written from here,
+    /// the file is open for writing in this process for a moment, and a test on
+    /// another thread that starts a program in that moment hands the open file to
+    /// it. Running the script then fails with "Text file busy".
+    pub(crate) fn write_script(path: &std::path::Path, body: &str) {
+        use std::io::Write as _;
+        let mut writer = std::process::Command::new("/bin/sh")
+            .args(["-c", "cat > \"$0\" && chmod 755 \"$0\""])
+            .arg(path)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .expect("start a shell to write the script");
+        let mut stdin = writer.stdin.take().expect("the shell's input");
+        stdin
+            .write_all(body.as_bytes())
+            .expect("send the script to the shell");
+        drop(stdin);
+        assert!(writer.wait().expect("wait for the shell").success());
     }
 
     impl Drop for TempDir {
@@ -9643,11 +9685,52 @@ pub(crate) mod test_support {
         }
     }
 
-    pub(crate) fn unreachable_url() -> String {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        drop(listener);
-        url
+    /// The address of a backend that refuses every connection. It holds its
+    /// port for as long as it lives: a port that was only free once goes to
+    /// the next server that asks for one, of this or of another test process,
+    /// and that server then gets the requests meant to fail.
+    pub(crate) struct UnreachableUrl {
+        url: String,
+        _port: tokio::net::TcpSocket,
+    }
+
+    impl std::ops::Deref for UnreachableUrl {
+        type Target = str;
+
+        fn deref(&self) -> &str {
+            &self.url
+        }
+    }
+
+    pub(crate) fn unreachable_url() -> UnreachableUrl {
+        // Bound, but not listening.
+        let port = tokio::net::TcpSocket::new_v4().unwrap();
+        port.bind(([127, 0, 0, 1], 0).into()).unwrap();
+        UnreachableUrl {
+            url: format!("http://{}", port.local_addr().unwrap()),
+            _port: port,
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_url_refuses_connections_and_keeps_its_port() {
+        let url = unreachable_url();
+        let address = url.strip_prefix("http://").unwrap();
+        for _ in 0..2 {
+            // Linux refuses the connection. macOS reports that it timed out,
+            // and does so at once.
+            let refused = tokio::net::TcpStream::connect(address).await.unwrap_err();
+            assert!(
+                matches!(
+                    refused.kind(),
+                    std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::TimedOut
+                ),
+                "{refused:?}"
+            );
+            // No server can take the port and answer in its place.
+            let taken = TcpListener::bind(address).await.unwrap_err();
+            assert_eq!(taken.kind(), std::io::ErrorKind::AddrInUse);
+        }
     }
 
     pub(crate) struct CapturedRequest {
@@ -9755,6 +9838,9 @@ pub(crate) mod test_support {
         false
     }
 }
+
+#[cfg(test)]
+mod ios_signing_tests;
 
 #[cfg(test)]
 mod ios_signing_lock_tests {
@@ -10278,6 +10364,13 @@ mod tests {
     fn linux_runners_refuse_builds_that_need_a_mac() {
         let android = [BuildPlatform::Android];
         assert!(require_host_can_build("linux", &android, BuildIsolation::Host).is_ok());
+        // A runner whose owner allows only VM builds refuses the rest.
+        assert!(super::require_allowed_isolation(false, BuildIsolation::Host).is_ok());
+        assert!(super::require_allowed_isolation(true, BuildIsolation::Vm).is_ok());
+        let error = super::require_allowed_isolation(true, BuildIsolation::Host)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("OORE_RUNNER_REQUIRE_VM"), "{error}");
         assert!(require_host_can_build("macos", &[BuildPlatform::Ios], BuildIsolation::Vm).is_ok());
         let error = require_host_can_build(
             "linux",
@@ -10506,6 +10599,36 @@ mod tests {
             run("flutter build apk --name=a\\\\", None),
             format!("flutter build apk --name=a\\\\ {define}")
         );
+    }
+
+    #[test]
+    fn a_step_that_changes_folder_gives_flutter_the_variables_file() {
+        let workspace = TempDir::new("oore-define-file");
+        workspace.write("d.env", "API=live\n");
+        workspace.write("apps/mobile/pubspec.yaml", "name: app\n");
+        // Reads the file it is given, as Flutter does, from where it runs.
+        workspace.write_exec(
+            "bin/flutter",
+            "#!/bin/sh\nfor arg; do case $arg in --dart-define-from-file=*) cat \"${arg#*=}\";; esac; done\n",
+        );
+        let path = format!("{}:/usr/bin:/bin", workspace.join("bin").display());
+        for step in [
+            "flutter build apk",
+            "cd apps/mobile && flutter build apk --debug",
+            "(cd apps/mobile && flutter build apk)\nflutter build appbundle >/dev/null",
+            "cd apps\ncd mobile\nflutter build apk",
+        ] {
+            let (command, _) =
+                super::normalize_stage_command_for_execution("build", step, Some("d.env"), None)
+                    .unwrap();
+            let output = std::process::Command::new(super::repository_shell())
+                .args(["-c", &command])
+                .current_dir(workspace.path())
+                .env("PATH", &path)
+                .output()
+                .unwrap();
+            assert_eq!(output.stdout, b"API=live\n", "{step}: {output:?}");
+        }
     }
 
     #[test]
@@ -11039,6 +11162,43 @@ mod build_lifecycle_tests {
         let both = end_of_build(6, 1).await;
         assert!(both.contains('s'), "{both}");
         assert!(both.ends_with("LS"), "{both}");
+    }
+
+    #[tokio::test]
+    async fn a_build_that_stops_outside_a_step_says_why_in_its_log() {
+        let (url, server) = test_support::mock_http(|_, request| {
+            let body = if request.line.contains("/secrets ") {
+                r#"{"secrets":[]}"#
+            } else {
+                r#"{"status":"running"}"#
+            };
+            Some((200, body.to_string()))
+        })
+        .await;
+        // The project has no repository, so the checkout step never starts.
+        let job = test_support::claimed_job("b1", serde_json::json!({}), None);
+        let config = test_config(&url);
+        let client = runner_http_client().unwrap();
+        execute_claimed_job(&job, &client, &url, &config, None, &mut None)
+            .await
+            .unwrap();
+
+        let requests = server.await;
+        let result = requests
+            .iter()
+            .rfind(|request| request.line.contains("/status "))
+            .unwrap();
+        let result: serde_json::Value = serde_json::from_str(&result.body).unwrap();
+        assert_eq!(result["status"], "failed");
+        assert_eq!(result["steps"], serde_json::json!([]));
+        let reason = result["error_message"].as_str().unwrap();
+        assert!(!reason.is_empty());
+        assert!(
+            requests
+                .iter()
+                .any(|request| request.line.contains("/logs ") && request.body.contains(reason)),
+            "the log does not say: {reason}"
+        );
     }
 
     #[tokio::test]

@@ -1041,12 +1041,10 @@ mod tests {
     fn fake_xcrun(dir: &Path, script: &str) -> PathBuf {
         fs::create_dir_all(dir).unwrap();
         let path = dir.join("xcrun");
-        fs::write(
+        crate::test_support::write_script(
             &path,
-            format!("#!/bin/sh\ncd \"$(dirname \"$0\")\"\n{script}\n"),
-        )
-        .unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            &format!("#!/bin/sh\ncd \"$(dirname \"$0\")\"\n{script}\n"),
+        );
         path
     }
 

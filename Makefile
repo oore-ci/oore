@@ -7,11 +7,11 @@
 	fix format format-check format-rust format-rust-check \
 	gen-cli-reference gen-docs-reference gen-error-codes gen-openapi install-actionlint install-local \
 	lint lint-docs lint-rust lint-rust-full lint-web lint-web-runtime \
-	package-release-assets preview-docs preview-web \
+	package-release-assets perf-compare perf-instance preview-docs preview-web \
 	register-runner release-smoke run-daemon run-runner setup-token setup-web setup-docs sync-docs-reference \
 	rust-target-size clean-rust-debug-dry-run clean-rust-debug \
 	check-client-openapi smoke-install \
-	test-deployment-headers test-docs test-rust test-tools test-whole-release test-web test-web-runtime \
+	test-deployment-headers test-docs test-rust flake-hunt test-tools test-whole-release test-web test-web-runtime \
 	validate validate-ci validate-docs validate-frontend validate-rust \
 	validate-shell validate-web-dist validate-web-launcher validate-workflows
 
@@ -236,6 +236,11 @@ test-rust:
 	# The MCP tests again, through `oore mcp`, with what was just built.
 	OORE_BRIDGE="$(abspath $(or $(CARGO_TARGET_DIR),target))/debug/oore" cargo test --workspace --locked --lib --bins --tests mcp::tests
 
+# The suite many times, several copies at once, to find tests that fail
+# only under load. `make flake-hunt ROUNDS=16 COPIES=8`.
+flake-hunt:
+	tools/flake-hunt.sh $(or $(ROUNDS),16) $(or $(COPIES),8)
+
 # Whole releases on the real daemon and runner, against the stand-ins of
 # crates/oore-fakes. `test-rust` runs only the quick first set.
 test-whole-release:
@@ -287,6 +292,13 @@ format-rust:
 
 format-rust-check:
 	cargo fmt --check
+
+# Synthetic instances and side-by-side timing: see tools/perf/README.md.
+perf-instance:
+	tools/perf/instance.sh "$(DIR)" "$(SIZE)" $(OORED)
+
+perf-compare:
+	python3 tools/perf/compare.py "$(OLD)" "$(NEW)" "$(DB)" $(RUNS)
 
 lint-rust:
 	cargo clippy --workspace --locked -- -D warnings

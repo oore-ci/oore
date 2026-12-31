@@ -4,10 +4,10 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use oore_contract::{
-    CreateServiceAccountRequest, CreateServiceAccountResponse, InviteUserRequest,
-    InviteUserResponse, ListUserProjectsResponse, ListUsersResponse, OkResponse, ProjectRole,
-    ReEnableUserResponse, UpdateUserRoleRequest, UpdateUserRoleResponse, User, UserKind,
-    UserProfileResponse, UserProject,
+    CreateServiceAccountRequest, CreateServiceAccountResponse, CurrentToken, CurrentTokenApp,
+    InviteUserRequest, InviteUserResponse, ListUserProjectsResponse, ListUsersResponse, OkResponse,
+    ProjectRole, ReEnableUserResponse, SignedInWith, UpdateUserRoleRequest, UpdateUserRoleResponse,
+    User, UserKind, UserProfileResponse, UserProject,
 };
 use serde::Deserialize;
 use sqlx::{QueryBuilder, Row, Sqlite};
@@ -16,9 +16,11 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::extractors::AuthUser;
-use crate::project_rbac::effective_member_role;
+use crate::project_rbac::{
+    EffectiveProjectRole, effective_member_role, resolve_effective_project_role,
+};
 use crate::rbac::check_permission;
-use crate::session::AuthSource;
+use crate::session::{AuthSource, SessionInfo, TokenGrant};
 use crate::util::{
     ApiFailure, ApiResult, bad_request, conflict, forbidden, internal_err, map_store_error,
     not_found, now_unix,
@@ -72,7 +74,67 @@ pub async fn get_me(
     auth: AuthUser,
 ) -> ApiResult<UserProfileResponse> {
     let user = fetch_user_by_id(&state, &auth.0.user_id).await?;
-    Ok(Json(UserProfileResponse { user }))
+    let token = match auth.0.token.as_deref() {
+        Some(grant) => Some(describe_token(&state, &auth.0, grant).await?),
+        None => None,
+    };
+    Ok(Json(UserProfileResponse {
+        user,
+        signed_in_with: Some(match token {
+            Some(_) => SignedInWith::ApiToken,
+            None => SignedInWith::Session,
+        }),
+        token,
+    }))
+}
+
+/// What the caller's token may do, for the caller.
+async fn describe_token(
+    state: &AppState,
+    session: &SessionInfo,
+    grant: &TokenGrant,
+) -> Result<CurrentToken, ApiFailure> {
+    let mut apps = Vec::with_capacity(grant.project_ids.len());
+    for id in &grant.project_ids {
+        let role = resolve_effective_project_role(
+            &state.db,
+            &session.user_id,
+            &session.role,
+            id,
+            &session.auth_source,
+        )
+        .await?;
+        let name = match role {
+            EffectiveProjectRole::None => None,
+            _ => sqlx::query_scalar("SELECT name FROM projects WHERE id = ?1")
+                .bind(id)
+                .fetch_optional(&state.db)
+                .await
+                .map_err(map_store_error("Failed to read the token's apps"))?,
+        };
+        apps.push(CurrentTokenApp {
+            id: id.clone(),
+            name,
+        });
+    }
+    // A role that never gets an ability cannot use it from a token either.
+    let role = oore_contract::TokenAbility::implied_by_role(&session.role);
+    let usable = |held: &[oore_contract::TokenAbility]| {
+        let held = held.iter().copied();
+        held.filter(|ability| role.contains(ability)).collect()
+    };
+    Ok(CurrentToken {
+        id: grant.id.clone(),
+        name: grant.name.clone(),
+        role: session.role.clone(),
+        abilities: usable(&grant.abilities),
+        abilities_chosen: grant.abilities_chosen,
+        approval_abilities: usable(&grant.approval_abilities),
+        apps,
+        // `validate_api_token_hash` stands in the largest number for never.
+        expires_at: Some(session.expires_at).filter(|at| *at != i64::MAX),
+        mcp_only: grant.mcp_only,
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -313,7 +375,8 @@ pub async fn invite_user(
 ) -> Result<(StatusCode, Json<InviteUserResponse>), ApiFailure> {
     check_permission(&state.enforcer, &auth.0.role, "users", "invite").await?;
 
-    if req.email.is_empty() || !req.email.contains('@') || req.email.len() > 256 {
+    let email = req.email.trim();
+    if email.is_empty() || !email.contains('@') || email.len() > 256 {
         return Err(bad_request("invalid_email", "Invalid email address"));
     }
 
@@ -327,39 +390,36 @@ pub async fn invite_user(
 
     let pool = &state.db;
 
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE email = ?1")
-        .bind(&req.email)
-        .fetch_one(pool)
-        .await
-        .map_err(map_store_error("Failed to check user"))?;
-
-    if count > 0 {
-        return Err(conflict(
-            "email_exists",
-            "A user with this email already exists",
-        ));
-    }
-
     let user_id = Uuid::new_v4().to_string();
     let now = now_unix();
 
-    sqlx::query(
+    // Sign-in matches an email whatever its case, so one address is one
+    // account. Checked by the insert itself: two invitations at the same
+    // moment cannot both find the address free.
+    let invited = sqlx::query(
         "INSERT INTO users (id, email, oidc_subject, display_name, role, status, invited_by, created_at, updated_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, 'invited', ?6, ?7, ?7)",
+         SELECT ?1, ?2, ?3, ?4, ?5, 'invited', ?6, ?7, ?7 \
+         WHERE NOT EXISTS (SELECT 1 FROM users WHERE lower(email) = lower(?2))",
     )
     .bind(&user_id)
-    .bind(&req.email)
+    .bind(email)
     .bind(format!("pending-{user_id}")) // placeholder oidc_subject until first login
-    .bind(&req.email)
+    .bind(email)
     .bind(role)
     .bind(&auth.0.user_id)
     .bind(now)
     .execute(pool)
     .await
     .map_err(map_store_error("Failed to create user"))?;
+    if invited.rows_affected() == 0 {
+        return Err(conflict(
+            "email_exists",
+            "A user with this email already exists",
+        ));
+    }
 
     let details = serde_json::json!({
-        "email": req.email,
+        "email": email,
         "role": role,
         "invited_by": auth.0.email,
     })
@@ -374,11 +434,11 @@ pub async fn invite_user(
     )
     .await;
 
-    info!(email = %req.email, role = %role, invited_by = %auth.0.email, "user invited");
+    info!(email = %email, role = %role, invited_by = %auth.0.email, "user invited");
 
     let user = User {
         id: user_id,
-        email: req.email,
+        email: email.to_string(),
         display_name: None,
         role: role.to_string(),
         status: "invited".to_string(),
@@ -868,5 +928,307 @@ mod service_account_tests {
             )
             .await;
         assert_eq!(status, 201);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    struct Daemon(crate::store::test_db::TestDaemon);
+
+    impl std::ops::Deref for Daemon {
+        type Target = crate::store::test_db::TestDaemon;
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+
+    impl Daemon {
+        async fn send(&self, method: &str, token: &str, path: &str, body: Value) -> (u16, Value) {
+            self.request(method, Some(token), path, Some(body)).await
+        }
+
+        async fn set_role(&self, token: &str, user_id: &str, role: &str) -> (u16, Value) {
+            let path = format!("/v1/users/{user_id}/role");
+            self.send("PATCH", token, &path, json!({ "role": role }))
+                .await
+        }
+
+        async fn invite(&self, token: &str, email: &str, role: &str) -> (u16, Value) {
+            let body = json!({ "email": email, "role": role });
+            self.send("POST", token, "/v1/users/invite", body).await
+        }
+
+        /// Everyone, as `id/role/status`, or the email for someone invited here.
+        async fn users(&self) -> Vec<String> {
+            sqlx::query_scalar(
+                "SELECT CASE WHEN length(id) > 3 THEN email ELSE id END || '/' || role || '/' || status \
+                 FROM users ORDER BY created_at, id",
+            )
+            .fetch_all(&self.pool)
+            .await
+            .unwrap()
+        }
+    }
+
+    async fn daemon() -> Daemon {
+        Daemon(
+            crate::store::test_db::TestDaemon::start_with_setup(
+                &[
+                    "INSERT INTO users (id, email, oidc_subject, role, status, created_at, updated_at) \
+                     VALUES ('own', 'own@example.com', 'own', 'owner', 'active', 1, 0), \
+                            ('adm', 'adm@example.com', 'adm', 'admin', 'active', 2, 0), \
+                            ('ad2', 'ad2@example.com', 'ad2', 'admin', 'active', 3, 0), \
+                            ('dev', 'dev@example.com', 'dev', 'developer', 'active', 4, 0), \
+                            ('tst', 'tst@example.com', 'tst', 'qa_viewer', 'active', 5, 0), \
+                            ('new', 'new@example.com', 'pending-new', 'developer', 'invited', 6, 0)",
+                ],
+                Some(None),
+            )
+            .await,
+        )
+    }
+
+    #[tokio::test]
+    async fn nobody_gives_a_role_above_their_own() {
+        let d = daemon().await;
+        let owner = d.session("own").await;
+        let admin = d.session("adm").await;
+        let manage = json!({"name": "a", "role": "admin", "abilities": ["read", "manage"]});
+        let (_, admin_token) = d.send("POST", &owner, "/v1/api-tokens", manage).await;
+        let build = json!({"name": "b", "role": "owner", "abilities": ["read", "build"]});
+        let (_, build_token) = d.send("POST", &owner, "/v1/api-tokens", build).await;
+        let before = d.users().await;
+
+        for (who, token, roles) in [
+            ("a developer", d.session("dev").await, &["qa_viewer"][..]),
+            ("a tester", d.session("tst").await, &["qa_viewer"]),
+            ("an admin", admin.clone(), &["admin", "owner"]),
+            (
+                "an owner's admin token",
+                admin_token["token"].as_str().unwrap().to_string(),
+                &["admin", "owner"],
+            ),
+            (
+                "an owner's token that may not manage",
+                build_token["token"].as_str().unwrap().to_string(),
+                &["qa_viewer"],
+            ),
+            // There is one owner.
+            ("the owner", owner.clone(), &["owner"]),
+        ] {
+            for role in roles {
+                let expected = if *role == "owner" { 400 } else { 403 };
+                let (status, answer) = d.invite(&token, "x@example.com", role).await;
+                assert_eq!(status, expected, "{who} invites {role}: {answer}");
+                for target in ["dev", "tst"] {
+                    let (status, answer) = d.set_role(&token, target, role).await;
+                    assert_eq!(status, expected, "{who} makes {target} {role}: {answer}");
+                }
+            }
+        }
+        assert_eq!(d.users().await, before);
+
+        // What each may give.
+        let (status, invited) = d.invite(&admin, "a@example.com", "developer").await;
+        assert_eq!(status, 201, "{invited}");
+        assert_eq!(invited["user"]["status"], "invited");
+        assert_eq!(d.invite(&owner, "o@example.com", "admin").await.0, 201);
+        assert_eq!(d.set_role(&admin, "tst", "developer").await.0, 200);
+        assert_eq!(d.set_role(&owner, "dev", "admin").await.0, 200);
+        let mut after = d.users().await;
+        after.sort();
+        assert_eq!(
+            after,
+            [
+                "a@example.com/developer/invited",
+                "ad2/admin/active",
+                "adm/admin/active",
+                "dev/admin/active",
+                "new/developer/invited",
+                "o@example.com/admin/invited",
+                "own/owner/active",
+                "tst/developer/active",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_admin_cannot_touch_an_admin_and_nobody_the_owner() {
+        let d = daemon().await;
+        let owner = d.session("own").await;
+        let admin = d.session("adm").await;
+        let before = d.users().await;
+        for (who, token, target) in [
+            ("an admin", &admin, "own"),
+            ("an admin", &admin, "ad2"),
+            // Nor step down, which only the owner can undo.
+            ("an admin", &admin, "adm"),
+            ("the owner", &owner, "own"),
+        ] {
+            for role in ["developer", "qa_viewer"] {
+                let (status, answer) = d.set_role(token, target, role).await;
+                assert_eq!(status, 403, "{who} makes {target} {role}: {answer}");
+            }
+            let path = format!("/v1/users/{target}");
+            let (status, answer) = d.send("DELETE", token, &path, Value::Null).await;
+            // Nobody disables their own account.
+            let expected = if target == "ad2" || (target == "own" && who == "an admin") {
+                403
+            } else {
+                400
+            };
+            assert_eq!(status, expected, "{who} disables {target}: {answer}");
+        }
+        assert_eq!(d.users().await, before);
+
+        // The owner may do to an admin what an admin may not.
+        assert_eq!(
+            d.send("DELETE", &owner, "/v1/users/ad2", Value::Null)
+                .await
+                .0,
+            200
+        );
+        let enable = "/v1/users/ad2/enable";
+        assert_eq!(d.send("POST", &admin, enable, Value::Null).await.0, 403);
+        assert!(d.users().await.contains(&"ad2/admin/disabled".to_string()));
+        assert_eq!(d.send("POST", &owner, enable, Value::Null).await.0, 200);
+        assert_eq!(d.set_role(&owner, "ad2", "developer").await.0, 200);
+        assert!(
+            d.users()
+                .await
+                .contains(&"ad2/developer/active".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn an_invitation_never_changes_an_account_that_exists() {
+        let d = daemon().await;
+        let owner = d.session("own").await;
+        let before = d.users().await;
+        for email in [
+            "dev@example.com",
+            "new@example.com",
+            "DEV@example.com",
+            " dev@example.com ",
+            "\tNew@Example.com\n",
+        ] {
+            let (status, answer) = d.invite(&owner, email, "admin").await;
+            assert_eq!(status, 409, "{answer}");
+            assert_eq!(answer["code"], "email_exists");
+        }
+        for email in ["", "  ", "not-an-address"] {
+            let (status, answer) = d.invite(&owner, email, "developer").await;
+            assert_eq!(status, 400, "{answer}");
+            assert_eq!(answer["code"], "invalid_email");
+        }
+        assert_eq!(d.users().await, before);
+
+        // A new address keeps its capitals, but not the space around it.
+        let (status, answer) = d.invite(&owner, " Mina@Example.com ", "developer").await;
+        assert_eq!(status, 201, "{answer}");
+        assert_eq!(answer["user"]["email"], "Mina@Example.com");
+        let stored: String = sqlx::query_scalar(
+            "SELECT email FROM users WHERE oidc_subject = 'pending-' || id AND id != 'new'",
+        )
+        .fetch_one(&d.pool)
+        .await
+        .unwrap();
+        assert_eq!(stored, "Mina@Example.com");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_invitations_at_once_make_one_account() {
+        let d = daemon().await;
+        let owner = d.session("own").await;
+        for round in 0..10 {
+            let lower = format!("pair{round}@example.com");
+            let upper = format!("PAIR{round}@example.com");
+            let (one, two) = tokio::join!(
+                d.invite(&owner, &lower, "developer"),
+                d.invite(&owner, &upper, "developer"),
+            );
+            let mut answers = [one.0, two.0];
+            answers.sort_unstable();
+            assert_eq!(answers, [201, 409], "round {round}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_demoted_admin_loses_admin_rights_at_once_but_stays_signed_in() {
+        let d = daemon().await;
+        let admin = d.session("adm").await;
+        let (status, token) = d
+            .send(
+                "POST",
+                &admin,
+                "/v1/api-tokens",
+                json!({"name": "ops", "role": "admin", "abilities": ["read", "manage"]}),
+            )
+            .await;
+        assert_eq!(status, 200, "{token}");
+        let credentials = [admin, token["token"].as_str().unwrap().to_string()];
+        for credential in &credentials {
+            assert_eq!(d.get(credential, "/v1/users").await.0, 200);
+        }
+
+        let owner = d.session("own").await;
+        assert_eq!(d.set_role(&owner, "adm", "developer").await.0, 200);
+
+        for credential in &credentials {
+            assert_eq!(d.get(credential, "/v1/users").await.0, 403);
+            assert_eq!(
+                d.invite(credential, "x@example.com", "qa_viewer").await.0,
+                403
+            );
+            let (status, me) = d.get(credential, "/v1/users/me").await;
+            assert_eq!(status, 200, "{me}");
+            assert_eq!(me["user"]["role"], "developer");
+        }
+    }
+
+    #[tokio::test]
+    async fn disabling_a_person_ends_their_sign_ins_for_good() {
+        let d = daemon().await;
+        let admin = d.session("adm").await;
+        let session = d.session("dev").await;
+        let (status, token) = d
+            .send("POST", &session, "/v1/api-tokens", json!({"name": "ci"}))
+            .await;
+        assert_eq!(status, 200, "{token}");
+        let credentials = [session, token["token"].as_str().unwrap().to_string()];
+        for credential in &credentials {
+            assert_eq!(d.get(credential, "/v1/users/me").await.0, 200);
+        }
+
+        let disable = async |id: &str| {
+            let path = format!("/v1/users/{id}");
+            d.send("DELETE", &admin, &path, Value::Null).await.0
+        };
+        let enable = async |id: &str| {
+            let path = format!("/v1/users/{id}/enable");
+            d.send("POST", &admin, &path, Value::Null).await
+        };
+        assert_eq!(disable("dev").await, 200);
+        for credential in &credentials {
+            assert_eq!(d.get(credential, "/v1/users/me").await.0, 401);
+        }
+
+        // Restored, they sign in again: what they had stays revoked.
+        let (status, restored) = enable("dev").await;
+        assert_eq!(status, 200, "{restored}");
+        assert_eq!(restored["user"]["status"], "active");
+        for credential in &credentials {
+            assert_eq!(d.get(credential, "/v1/users/me").await.0, 401);
+        }
+        let fresh = d.session("dev").await;
+        assert_eq!(d.get(&fresh, "/v1/users/me").await.0, 200);
+        // Nobody else was signed out.
+        assert_eq!(d.get(&admin, "/v1/users/me").await.0, 200);
+
+        // Someone who never signed in goes back to invited.
+        assert_eq!(disable("new").await, 200);
+        assert_eq!(enable("new").await.1["user"]["status"], "invited");
     }
 }

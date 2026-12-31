@@ -716,6 +716,8 @@ pub async fn get_job_secrets(
 
 #[cfg(test)]
 mod tests {
+    use serde_json::{Value, json};
+
     use super::*;
 
     async fn pool() -> SqlitePool {
@@ -1037,5 +1039,580 @@ mod tests {
                 .as_deref(),
             Some("ok")
         );
+    }
+
+    /// A daemon with two apps (`p1` with `pl1` and `pl2`, `p2` with `pl3`),
+    /// the runners `mac` and `mini`, and people of every role. A person's id
+    /// and a runner's token are their names.
+    struct Daemon(crate::store::test_db::TestDaemon);
+
+    impl std::ops::Deref for Daemon {
+        type Target = crate::store::test_db::TestDaemon;
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+
+    async fn daemon() -> Daemon {
+        let daemon = crate::store::test_db::TestDaemon::start_with_setup(
+            &[
+                "INSERT INTO users (id, email, oidc_subject, role, created_at, updated_at) \
+                 SELECT value, value || '@example.com', value, \
+                    CASE value WHEN 'owner' THEN 'owner' WHEN 'admin' THEN 'admin' \
+                               WHEN 'tester' THEN 'qa_viewer' ELSE 'developer' END, 0, 0 \
+                 FROM json_each('[\"owner\",\"admin\",\"maintainer\",\"developer\",\"viewer\",\"tester\",\"outsider\"]')",
+                "INSERT INTO integrations (id, provider, auth_mode, created_by, created_at, updated_at) \
+                 VALUES ('i1', 'local_git', 'local_path', 'owner', 0, 0)",
+                "INSERT INTO integration_installations (id, integration_id, external_id, account_name, created_at, updated_at) \
+                 VALUES ('inst1', 'i1', '1', 'acme', 0, 0)",
+                "INSERT INTO integration_repositories (id, installation_id, external_id, full_name, html_url, created_at, updated_at) \
+                 VALUES ('repo1', 'inst1', '1', 'acme/app', 'file:///oore-no-such-repository', 0, 0)",
+                "INSERT INTO projects (id, name, created_by, repository_id, created_at, updated_at) \
+                 VALUES ('p1', 'Kite', 'owner', 'repo1', 0, 0), ('p2', 'Coin', 'owner', 'repo1', 0, 0)",
+                "INSERT INTO project_members (id, project_id, user_id, role, created_by, created_at, updated_at) \
+                 VALUES ('m1', 'p1', 'maintainer', 'maintainer', 'owner', 0, 0), \
+                        ('m2', 'p1', 'developer', 'developer', 'owner', 0, 0), \
+                        ('m3', 'p1', 'viewer', 'viewer', 'owner', 0, 0), \
+                        ('m4', 'p1', 'tester', 'maintainer', 'owner', 0, 0), \
+                        ('m5', 'p2', 'outsider', 'maintainer', 'owner', 0, 0)",
+                "INSERT INTO pipelines (id, project_id, name, created_at, updated_at) \
+                 VALUES ('pl1', 'p1', 'Android', 0, 0), ('pl2', 'p1', 'Beta', 0, 0), \
+                        ('pl3', 'p2', 'Other app', 0, 0)",
+            ],
+            Some(None),
+        )
+        .await;
+        for runner in ["mac", "mini"] {
+            sqlx::query(
+                "INSERT INTO runners (id, name, token_hash, status, capabilities, labels, \
+                    max_concurrent_builds, created_at, updated_at) \
+                 VALUES (?1, ?1, ?2, 'online', '{}', '[]', 2, 0, 0)",
+            )
+            .bind(runner)
+            .bind(crate::token::hash_token(runner))
+            .execute(&daemon.pool)
+            .await
+            .unwrap();
+        }
+        Daemon(daemon)
+    }
+
+    /// Where the secrets of the instance, the app `p1` and its pipeline `pl1`
+    /// are managed.
+    const PLACES: [&str; 3] = [
+        "/v1/secrets",
+        "/v1/projects/p1/secrets",
+        "/v1/pipelines/pl1/secrets",
+    ];
+
+    impl Daemon {
+        async fn put_secret(&self, token: &str, place: &str, name: &str, value: &str) {
+            let body = json!({ "name": name, "value": value });
+            let (status, answer) = self.request("POST", Some(token), place, Some(body)).await;
+            assert_eq!(status, 201, "{place} {name}: {answer}");
+        }
+
+        async fn names(&self, token: &str, place: &str) -> Vec<String> {
+            let (status, answer) = self.get(token, place).await;
+            assert_eq!(status, 200, "{place}: {answer}");
+            let secrets = answer["secrets"].as_array().unwrap();
+            secrets
+                .iter()
+                .map(|secret| secret["name"].as_str().unwrap().to_string())
+                .collect()
+        }
+
+        /// Everything stored about secrets, to tell that a refusal changed
+        /// nothing.
+        async fn stored(&self) -> Vec<(String, String, String)> {
+            sqlx::query_as("SELECT id, name, value_encrypted FROM secrets ORDER BY id")
+                .fetch_all(&self.pool)
+                .await
+                .unwrap()
+        }
+
+        /// Queues a build of `pipeline` and has `runner` claim it, while it
+        /// goes on with the builds in `active`. Returns the job's grant.
+        async fn claim(
+            &self,
+            runner: &str,
+            build: &str,
+            pipeline: &str,
+            active: &[&str],
+        ) -> String {
+            sqlx::query(
+                "INSERT INTO builds (id, project_id, pipeline_id, build_number, trigger_type, \
+                    config_snapshot, queued_at, created_at, updated_at, status) \
+                 VALUES (?1, (SELECT project_id FROM pipelines WHERE id = ?2), ?2, \
+                    (SELECT COUNT(*) + 1 FROM builds), 'manual', '{\"repository_id\":\"repo1\"}', \
+                    0, 0, 0, 'queued')",
+            )
+            .bind(build)
+            .bind(pipeline)
+            .execute(&self.pool)
+            .await
+            .unwrap();
+            let body = json!({
+                "protocol_version": oore_contract::RUNNER_PROTOCOL_VERSION,
+                "active_build_ids": active,
+            });
+            let path = format!("/v1/runners/{runner}/claim");
+            let (status, answer) = self.request("POST", Some(runner), &path, Some(body)).await;
+            assert_eq!(status, 200, "{answer}");
+            assert_eq!(answer["job"]["build_id"], build, "{answer}");
+            answer["job"]["signing_token"].as_str().unwrap().to_string()
+        }
+
+        /// A request for a job's secrets, as a runner sends it.
+        async fn job_secrets(
+            &self,
+            token: Option<&str>,
+            runner: &str,
+            build: &str,
+            grant: Option<&str>,
+        ) -> (u16, Value) {
+            let mut request = self.client.get(format!(
+                "{}/v1/runners/{runner}/jobs/{build}/secrets",
+                self.base
+            ));
+            if let Some(token) = token {
+                request = request.bearer_auth(token);
+            }
+            if let Some(grant) = grant {
+                request = request.header("x-oore-signing-token", grant);
+            }
+            let response = request.send().await.unwrap();
+            let status = response.status().as_u16();
+            (status, response.json().await.unwrap_or(Value::Null))
+        }
+
+        /// What `runner` gets for the build it holds: name, value and scope.
+        async fn delivered(&self, runner: &str, build: &str, grant: &str) -> Vec<[String; 3]> {
+            let (status, answer) = self
+                .job_secrets(Some(runner), runner, build, Some(grant))
+                .await;
+            assert_eq!(status, 200, "{answer}");
+            let text = |value: &Value| value.as_str().unwrap().to_string();
+            let mut secrets: Vec<[String; 3]> = answer["secrets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| [text(&s["name"]), text(&s["value"]), text(&s["scope"])])
+                .collect();
+            secrets.sort();
+            secrets
+        }
+    }
+
+    #[tokio::test]
+    async fn a_build_gets_the_narrowest_secret_of_each_name_and_later_builds_the_changes() {
+        let d = daemon().await;
+        let owner = &d.session("owner").await;
+        let [instance, app, pipeline] = PLACES;
+        for (place, name, value) in [
+            (instance, "TOKEN", "token-instance"),
+            (instance, "SHARED", "shared-instance"),
+            (app, "TOKEN", "token-app"),
+            (app, "SHARED", "shared-app"),
+            (app, "GONE", "gone-app"),
+            (pipeline, "TOKEN", "token-pipeline"),
+            (instance, "ORG", "org-instance"),
+            ("/v1/pipelines/pl2/secrets", "SIBLING", "other-pipeline"),
+            ("/v1/projects/p2/secrets", "FOREIGN", "other-app"),
+            ("/v1/projects/p2/secrets", "ORG", "other-app"),
+        ] {
+            d.put_secret(owner, place, name, value).await;
+        }
+
+        let grant = d.claim("mac", "b1", "pl1", &[]).await;
+        assert_eq!(
+            d.delivered("mac", "b1", &grant).await,
+            [
+                ["GONE", "gone-app", "project"],
+                ["ORG", "org-instance", "instance"],
+                ["SHARED", "shared-app", "project"],
+                ["TOKEN", "token-pipeline", "pipeline"],
+            ]
+        );
+        // A build of the other app has nothing of this one's.
+        let grant = d.claim("mini", "b2", "pl3", &[]).await;
+        assert_eq!(
+            d.delivered("mini", "b2", &grant).await,
+            [
+                ["FOREIGN", "other-app", "project"],
+                ["ORG", "other-app", "project"],
+                ["SHARED", "shared-instance", "instance"],
+                ["TOKEN", "token-instance", "instance"],
+            ]
+        );
+
+        // Changed, removed for good, and removed so that a wider one shows.
+        for (method, path, body) in [
+            (
+                "PUT",
+                format!("{instance}/ORG"),
+                Some(json!({ "value": "org-new" })),
+            ),
+            (
+                "PUT",
+                format!("{pipeline}/TOKEN"),
+                Some(json!({ "value": "token-new" })),
+            ),
+            ("DELETE", format!("{app}/GONE"), None),
+            ("DELETE", format!("{app}/SHARED"), None),
+        ] {
+            let (status, answer) = d.request(method, Some(owner), &path, body).await;
+            assert_eq!(status, 200, "{method} {path}: {answer}");
+        }
+        let grant = d.claim("mac", "b3", "pl1", &["b1"]).await;
+        assert_eq!(
+            d.delivered("mac", "b3", &grant).await,
+            [
+                ["ORG", "org-new", "instance"],
+                ["SHARED", "shared-instance", "instance"],
+                ["TOKEN", "token-new", "pipeline"],
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_runner_gets_no_secrets_of_a_build_it_does_not_hold() {
+        let d = daemon().await;
+        let owner = &d.session("owner").await;
+        d.put_secret(owner, PLACES[1], "TOKEN", "hunter2").await;
+        let first = &d.claim("mac", "b1", "pl1", &[]).await;
+        let second = &d.claim("mac", "b2", "pl1", &["b1"]).await;
+        let theirs = &d.claim("mini", "b3", "pl1", &[]).await;
+        sqlx::query(
+            "INSERT INTO builds (id, project_id, pipeline_id, build_number, trigger_type, \
+                config_snapshot, queued_at, created_at, updated_at, status) \
+             VALUES ('waiting', 'p1', 'pl1', 9, 'manual', '{}', 0, 0, 0, 'queued')",
+        )
+        .execute(&d.pool)
+        .await
+        .unwrap();
+        assert_eq!(d.delivered("mac", "b1", first).await.len(), 1);
+
+        let (mac, mini) = (Some("mac"), Some("mini"));
+        for (token, runner, build, grant, expected, code) in [
+            // Another runner, as itself or in this one's name.
+            (mini, "mini", "b1", Some(first), 403, "runner_mismatch"),
+            (mini, "mac", "b1", Some(first), 403, "runner_mismatch"),
+            (mac, "mac", "b3", Some(theirs), 403, "runner_mismatch"),
+            // This runner, without the grant it got with this very job.
+            (mac, "mac", "b1", None, 401, "signing_grant_required"),
+            (mac, "mac", "b1", Some(second), 401, "invalid_signing_grant"),
+            (mac, "mac", "waiting", Some(first), 409, "job_not_active"),
+            (mac, "mac", "nope", Some(first), 404, "not_found"),
+            // Nobody else, not even the owner.
+            (None, "mac", "b1", Some(first), 401, "missing_auth"),
+            (Some(owner), "mac", "b1", Some(first), 401, "invalid_token"),
+        ] {
+            let (status, answer) = d
+                .job_secrets(token, runner, build, grant.map(|g| &**g))
+                .await;
+            let case = format!("{token:?} {runner} {build}: {answer}");
+            assert_eq!(status, expected, "{case}");
+            assert_eq!(answer["code"], code, "{case}");
+            assert!(!case.contains("hunter2"), "{case}");
+        }
+
+        // The build ends: one by itself, one because a person cancels it.
+        for state in ["running", "succeeded"] {
+            let (status, answer) = d
+                .request(
+                    "POST",
+                    mac,
+                    "/v1/runners/mac/jobs/b1/status",
+                    Some(json!({ "status": state })),
+                )
+                .await;
+            assert_eq!(status, 200, "{answer}");
+            if state == "running" {
+                assert_eq!(d.delivered("mac", "b1", first).await.len(), 1);
+            }
+        }
+        let (status, answer) = d
+            .request("POST", Some(owner), "/v1/builds/b2/cancel", None)
+            .await;
+        assert_eq!(status, 200, "{answer}");
+        for (build, grant) in [("b1", first), ("b2", second)] {
+            let (status, answer) = d.job_secrets(mac, "mac", build, Some(grant)).await;
+            assert_eq!((status, &answer["code"]), (409, &json!("job_not_active")));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_play_account_shadowed_by_name_reaches_the_build_under_its_own_name() {
+        let d = daemon().await;
+        let owner = &d.session("owner").await;
+        d.put_secret(owner, "/v1/projects/p2/secrets", "PLAY", "foreign")
+            .await;
+        d.put_secret(owner, PLACES[0], "PLAY", "shared").await;
+        d.put_secret(owner, PLACES[2], "PLAY", "own").await;
+        let id = async |place: &str| {
+            let (_, answer) = d.get(owner, place).await;
+            answer["secrets"][0]["id"].as_str().unwrap().to_string()
+        };
+        let connect = async |account: String| {
+            let body = json!({ "credential_id": account });
+            let path = "/v1/projects/p1/stores/google-play";
+            d.request("PUT", Some(owner), path, Some(body)).await
+        };
+
+        // Another app's account cannot be picked, so no build gets it.
+        let (status, answer) = connect(id("/v1/projects/p2/secrets").await).await;
+        assert_eq!(
+            (status, &answer["code"]),
+            (400, &json!("invalid_credential"))
+        );
+        let (status, answer) = connect(id(PLACES[0]).await).await;
+        assert_eq!(status, 200, "{answer}");
+
+        let grant = d.claim("mac", "b1", "pl1", &[]).await;
+        assert_eq!(
+            d.delivered("mac", "b1", &grant).await,
+            [
+                [APP_PLAY_ACCOUNT, "shared", "project"],
+                ["PLAY", "own", "pipeline"],
+            ]
+        );
+        // The app's other pipeline has nothing in the way of the name.
+        let grant = d.claim("mini", "b2", "pl2", &[]).await;
+        assert_eq!(
+            d.delivered("mini", "b2", &grant).await,
+            [["PLAY", "shared", "instance"]]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_secret_is_write_only_and_its_changes_are_audited_without_the_value() {
+        let d = daemon().await;
+        let owner = &d.session("owner").await;
+        let (first, second) = ("s3cr3t-first", "s3cr3t-second");
+        for (place, resource, resource_id) in [
+            (PLACES[0], "instance", None),
+            (PLACES[1], "project", Some("p1")),
+            (PLACES[2], "pipeline", Some("pl1")),
+        ] {
+            let path = &format!("{place}/TOKEN");
+            let mut answers = Vec::new();
+            for (method, path, value, expected) in [
+                ("POST", place, Some(first), 201),
+                ("GET", place, None, 200),
+                ("PUT", path, Some(second), 200),
+                ("GET", place, None, 200),
+            ] {
+                let body = value.map(|value| match method {
+                    "POST" => json!({ "name": "TOKEN", "value": value }),
+                    _ => json!({ "value": value }),
+                });
+                let (status, answer) = d.request(method, Some(owner), path, body).await;
+                assert_eq!(status, expected, "{method} {path}: {answer}");
+                assert!(answer.to_string().contains("\"TOKEN\""), "{answer}");
+                answers.push(answer.to_string());
+                for (_, _, encrypted) in d.stored().await {
+                    assert!(!encrypted.contains("s3cr3t"));
+                    let value = crypto::decrypt(&encrypted, &[7u8; 32]).unwrap();
+                    assert!([first, second].contains(&value.as_str()));
+                }
+            }
+            let (status, _) = d.request("DELETE", Some(owner), path, None).await;
+            assert_eq!(status, 200);
+            assert!(d.stored().await.is_empty());
+
+            type Entry = (Option<String>, String, String, Option<String>, String);
+            let audited: Vec<Entry> = sqlx::query_as(
+                "SELECT actor_id, action, resource_type, resource_id, details FROM audit_logs \
+                 WHERE action LIKE 'secret_%' AND resource_type = ?1 ORDER BY rowid",
+            )
+            .bind(resource)
+            .fetch_all(&d.pool)
+            .await
+            .unwrap();
+            let actions: Vec<&str> = audited.iter().map(|entry| entry.1.as_str()).collect();
+            assert_eq!(
+                actions,
+                ["secret_created", "secret_rotated", "secret_deleted"]
+            );
+            for (actor, _, _, id, details) in audited {
+                assert_eq!(actor.as_deref(), Some("owner"));
+                assert_eq!(id.as_deref(), resource_id);
+                assert!(details.contains("TOKEN"), "{details}");
+                answers.push(details);
+            }
+            for text in answers {
+                assert!(!text.contains("s3cr3t"), "{text}");
+                // Not even the sealed value leaves the database.
+                assert!(!text.contains("value"), "{text}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn who_may_list_and_change_secrets_follows_the_role_at_each_level() {
+        let d = daemon().await;
+        let owner = &d.session("owner").await;
+        for place in PLACES {
+            d.put_secret(owner, place, "KEPT", "kept").await;
+        }
+        // Who, and what they are answered on the instance and on the app and
+        // its pipelines: for a read, and for a change (`None` when it works).
+        type Rights = (u16, Option<u16>);
+        let people: [(&str, Rights, Rights); 7] = [
+            ("owner", (200, None), (200, None)),
+            ("admin", (200, None), (200, None)),
+            ("maintainer", (403, Some(403)), (200, None)),
+            ("developer", (403, Some(403)), (200, None)),
+            ("viewer", (403, Some(403)), (200, Some(403))),
+            ("tester", (403, Some(403)), (200, Some(403))),
+            ("outsider", (403, Some(403)), (404, Some(404))),
+        ];
+        for (person, on_instance, on_app) in people {
+            let token = d.session(person).await;
+            for (place, (read, change)) in PLACES.into_iter().zip([on_instance, on_app, on_app]) {
+                let kept = d.stored().await;
+                let (status, answer) = d.get(&token, place).await;
+                assert_eq!(status, read, "{person} lists {place}: {answer}");
+                assert_eq!(status == 200, answer.to_string().contains("KEPT"));
+                // Someone who may change secrets works on one of their own.
+                let name = if change.is_some() { "KEPT" } else { "MINE" };
+                for (method, path, body, works) in [
+                    (
+                        "POST",
+                        place.to_string(),
+                        Some(json!({ "name": "MINE", "value": "x" })),
+                        201,
+                    ),
+                    (
+                        "PUT",
+                        format!("{place}/{name}"),
+                        Some(json!({ "value": "y" })),
+                        200,
+                    ),
+                    ("DELETE", format!("{place}/{name}"), None, 200),
+                ] {
+                    let (status, answer) = d.request(method, Some(&token), &path, body).await;
+                    let expected = change.unwrap_or(works);
+                    assert_eq!(status, expected, "{person} {method} {path}: {answer}");
+                }
+                assert_eq!(d.stored().await, kept, "{person} {place}");
+            }
+        }
+        for place in PLACES {
+            assert_eq!(d.request("GET", None, place, None).await.0, 401);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_api_token_needs_the_manage_ability_and_the_app() {
+        let d = daemon().await;
+        let admin = &d.session("admin").await;
+        for place in PLACES {
+            d.put_secret(admin, place, "KEPT", "kept").await;
+        }
+        let kept = d.stored().await;
+        let token = async |abilities: Value, project: &str| {
+            let body = json!({
+                "name": "ci", "role": "admin", "abilities": abilities, "project_ids": [project],
+            });
+            let (status, created) = d
+                .request("POST", Some(admin), "/v1/api-tokens", Some(body))
+                .await;
+            assert_eq!(status, 200, "{created}");
+            created["token"].as_str().unwrap().to_string()
+        };
+        let other_app = token(json!(["manage"]), "p2").await;
+        let builder = token(json!(["read", "build"]), "p1").await;
+        for (token, read, change) in [(other_app, 404, 404), (builder, 200, 403)] {
+            for place in &PLACES[1..] {
+                assert_eq!(d.get(&token, place).await.0, read, "{place}");
+                for (method, path, body) in [
+                    (
+                        "POST",
+                        place.to_string(),
+                        Some(json!({ "name": "NEW", "value": "x" })),
+                    ),
+                    (
+                        "PUT",
+                        format!("{place}/KEPT"),
+                        Some(json!({ "value": "y" })),
+                    ),
+                    ("DELETE", format!("{place}/KEPT"), None),
+                ] {
+                    let (status, answer) = d.request(method, Some(&token), &path, body).await;
+                    assert_eq!(status, change, "{method} {path}: {answer}");
+                }
+            }
+        }
+        assert_eq!(d.stored().await, kept);
+        let manager = token(json!(["manage"]), "p1").await;
+        for place in &PLACES[1..] {
+            d.put_secret(&manager, place, "NEW", "x").await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_secret_that_cannot_be_used_is_refused_and_the_stored_ones_stay() {
+        let d = daemon().await;
+        let owner = &d.session("owner").await;
+        let [instance, app, pipeline] = PLACES;
+        d.put_secret(owner, app, "TOKEN", "first").await;
+        let kept = d.stored().await;
+
+        let largest = "x".repeat(MAX_SECRET_VALUE_BYTES);
+        let too_large = format!("{largest}x");
+        for name in ["", " ", "1A", "A-B", "A B", "A=B", "É", &"A".repeat(129)] {
+            let body = json!({ "name": name, "value": "x" });
+            let (status, answer) = d.request("POST", Some(owner), app, Some(body)).await;
+            assert_eq!(status, 400, "{name:?}: {answer}");
+        }
+        for value in ["", &too_large] {
+            for (method, path, body) in [
+                (
+                    "POST",
+                    app.to_string(),
+                    json!({ "name": "OTHER", "value": value }),
+                ),
+                ("PUT", format!("{app}/TOKEN"), json!({ "value": value })),
+            ] {
+                let (status, answer) = d.request(method, Some(owner), &path, Some(body)).await;
+                let bytes = value.len();
+                assert_eq!(status, 400, "{method} {bytes} bytes: {answer}");
+                assert_eq!(answer["code"], "invalid_input", "{answer}");
+            }
+        }
+        // A second secret of a name does not replace the first.
+        let again = json!({ "name": " TOKEN ", "value": "second" });
+        let (status, answer) = d.request("POST", Some(owner), app, Some(again)).await;
+        assert_eq!((status, &answer["code"]), (409, &json!("secret_exists")));
+        // A name is changed only where it is stored.
+        for place in [
+            instance,
+            pipeline,
+            "/v1/projects/p2/secrets",
+            "/v1/projects/nope/secrets",
+        ] {
+            let path = format!("{place}/TOKEN");
+            let body = Some(json!({ "value": "second" }));
+            assert_eq!(
+                d.request("PUT", Some(owner), &path, body).await.0,
+                404,
+                "{path}"
+            );
+            assert_eq!(
+                d.request("DELETE", Some(owner), &path, None).await.0,
+                404,
+                "{path}"
+            );
+        }
+        assert_eq!(d.stored().await, kept);
+
+        d.put_secret(owner, pipeline, "TOKEN", &largest).await;
+        let longest = "A".repeat(128);
+        d.put_secret(owner, app, &longest, "x").await;
+        assert_eq!(d.names(owner, app).await, [longest.as_str(), "TOKEN"]);
+        let grant = d.claim("mac", "b1", "pl1", &[]).await;
+        assert_eq!(d.delivered("mac", "b1", &grant).await[1][1], largest);
     }
 }
