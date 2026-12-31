@@ -3160,15 +3160,32 @@ async fn pipeline_file_at(
     commit_sha: &str,
 ) -> Result<Option<RepositoryConfig>, String> {
     use crate::repository_workflows::{PipelineFile, commit_is_served, load_pipeline_file};
-    match load_pipeline_file(
-        pool,
-        encryption_key,
-        project_id,
-        config_path,
-        Some(commit_sha),
-    )
-    .await
-    {
+    let read = async || {
+        load_pipeline_file(
+            pool,
+            encryption_key,
+            project_id,
+            config_path,
+            Some(commit_sha),
+        )
+        .await
+    };
+    let mut file = read().await;
+    if !matches!(
+        file,
+        Err(_)
+            | Ok(Some(
+                PipelineFile::Parsed { .. } | PipelineFile::Invalid { .. }
+            ))
+    ) {
+        match commit_is_served(pool, encryption_key, project_id, config_path, commit_sha).await {
+            // Once more, as the commit may have arrived since the first look.
+            Ok(true) => file = read().await,
+            Ok(false) => return Err(format!("the source does not serve commit {commit_sha}")),
+            Err((status, body)) => return Err(format!("{status}: {}", body.0.error)),
+        }
+    }
+    match file {
         Ok(Some(PipelineFile::Parsed { config, .. })) => Ok(Some(*config)),
         Ok(Some(PipelineFile::Invalid { path, error })) => {
             info!(
@@ -3179,14 +3196,7 @@ async fn pipeline_file_at(
             );
             Ok(None)
         }
-        Ok(_) => {
-            match commit_is_served(pool, encryption_key, project_id, config_path, commit_sha).await
-            {
-                Ok(true) => Ok(None),
-                Ok(false) => Err(format!("the source does not serve commit {commit_sha}")),
-                Err((status, body)) => Err(format!("{status}: {}", body.0.error)),
-            }
-        }
+        Ok(_) => Ok(None),
         // Too large, or not text: a retry would read the same. The build says
         // what is wrong with the file.
         Err(error) if crate::repository_workflows::file_is_unreadable(&error) => Ok(None),

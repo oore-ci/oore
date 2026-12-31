@@ -1290,8 +1290,9 @@ struct WaitingPushes {
     repository: String,
     /// Tried again every few minutes.
     waiting: bool,
-    /// Not tried again. One stays in sight until a newer push to the same ref
-    /// is done, it is redelivered, or some days have passed.
+    /// Not tried again, or for a few last minutes after a redelivery. One stays
+    /// in sight until it or a newer push to the same ref is done. After some
+    /// days, the repository's next webhook clears it.
     given_up: bool,
 }
 
@@ -1331,8 +1332,9 @@ async fn try_refresh_waiting_push_incident(
                 COALESCE(json_extract(mine.payload, '$.repository.full_name'), \
                          json_extract(mine.payload, '$.project.path_with_namespace'), '') AS repository, \
                 EXISTS (SELECT 1 FROM ours WHERE waits AND status = 'received' \
-                        AND processing_attempts >= ?4) AS waiting, \
-                EXISTS (SELECT 1 FROM ours lost WHERE lost.waits AND lost.status = 'failed' \
+                        AND received_at > ?5 AND processing_attempts >= ?4) AS waiting, \
+                EXISTS (SELECT 1 FROM ours lost WHERE lost.waits \
+                        AND (lost.status = 'failed' OR lost.received_at <= ?5) \
                         AND lost.received_at > ?3 AND NOT EXISTS ( \
                             SELECT 1 FROM integration_webhooks newer \
                             WHERE newer.integration_id = lost.integration_id \
@@ -1349,6 +1351,7 @@ async fn try_refresh_waiting_push_incident(
     .bind(SOURCE_UNAVAILABLE)
     .bind(now_unix() - GIVEN_UP_SHOWN_SECS)
     .bind(MAX_WEBHOOK_PROCESSING_ATTEMPTS - 1)
+    .bind(now_unix() - SOURCE_RETRY_WINDOW_SECS)
     .fetch_optional(pool)
     .await?;
     let Some(pushes) = pushes else {
@@ -2036,6 +2039,21 @@ mod tests {
         assert_eq!(webhook_status(&pool, "wh1").await, "failed");
         let told = waiting_push(&pool).await;
         assert!(told[0].contains("stopped trying"), "{told:?}");
+
+        // Redelivered too early: what is shown stays true.
+        assert!(is_duplicate_delivery(&pool, "i1", "wh1").await.unwrap());
+        for _ in 0..MAX_WEBHOOK_PROCESSING_ATTEMPTS {
+            sqlx::query("UPDATE integration_webhooks SET next_attempt_at = 0")
+                .execute(&pool)
+                .await
+                .unwrap();
+            assert_eq!(claim(&pool).await, Ok("wh1".into()));
+            let error = SourceUnavailable("GitHub returned 502".into()).into();
+            record_webhook_processing_error(&pool, "wh1", &error)
+                .await
+                .unwrap();
+            assert_eq!(waiting_push(&pool).await, told);
+        }
 
         assert!(is_duplicate_delivery(&pool, "i1", "wh1").await.unwrap());
         assert_eq!(claim(&pool).await, Ok("wh1".into()));
