@@ -1360,7 +1360,7 @@ async fn try_refresh_waiting_push_incident(
     let integration_id = &pushes.integration_id;
     let key = format!("waiting-push:{integration_id}:{}", pushes.repository_id);
     let repair = if pushes.waiting {
-        "Oore cannot read the pipeline file. It tries again every 5 minutes for a day, then builds. To build now, start the build by hand"
+        "Oore cannot read the pipeline file. It tries again every 5 minutes for a day, and builds once it can. To build now, start the build by hand"
     } else if !pushes.given_up {
         return incidents::resolve_incident(pool, &key).await;
     } else if pushes.provider == "gitlab" {

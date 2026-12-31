@@ -289,9 +289,12 @@ async fn insert_runner(
     .bind(serde_json::to_string(&labels).unwrap_or_else(|_| "[]".to_string()))
     .bind(registered_by)
     .bind(now)
-    .execute(connection)
+    .execute(&mut *connection)
     .await
     .map_err(map_store_error("Failed to register runner"))?;
+    crate::builds::let_a_mac_decide(connection)
+        .await
+        .map_err(map_store_error("Failed to update waiting builds"))?;
 
     let runner = Runner {
         id: runner_id,
