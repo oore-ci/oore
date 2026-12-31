@@ -433,6 +433,10 @@ impl Drop for Oore {
 
 /// Waits until the daemon answers `/readyz`, which it does once its database
 /// and key are loaded. `false` if the process ended first.
+///
+/// Another test's daemon can take the port in between and answer in its place.
+/// So an answer counts only once this one's log says that it is about to bind
+/// the port, and it is still running a moment later.
 async fn daemon_is_ready(daemon: &mut Proc, url: &str) -> bool {
     let api = Api::new(url, None);
     let started = Instant::now();
@@ -440,8 +444,11 @@ async fn daemon_is_ready(daemon: &mut Proc, url: &str) -> bool {
         if daemon.has_exited() {
             return false;
         }
-        if api.is_ready().await {
-            return true;
+        let binding =
+            fs::read_to_string(&daemon.log).is_ok_and(|log| log.contains("starting oored daemon"));
+        if binding && api.is_ready().await {
+            tokio::time::sleep(POLL).await;
+            return !daemon.has_exited();
         }
         assert!(
             started.elapsed() < DEADLINE,
