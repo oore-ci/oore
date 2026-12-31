@@ -560,4 +560,24 @@ impl<'a> Demo<'a> {
         })
         .await
     }
+
+    /// Waits until Oore has nothing left to report about a build. GitHub shows
+    /// a check a moment before Oore has noted that it is there.
+    pub async fn wait_until_done_reporting(&self, build_id: &str) {
+        let database = self.oore.data_dir().join("oore.db");
+        let database = sqlx::SqlitePool::connect(&format!("sqlite://{}", database.display()))
+            .await
+            .unwrap();
+        wait_for("Oore to finish reporting the build", || async {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT scm_reported_status IS status FROM builds WHERE id = ?1",
+            )
+            .bind(build_id)
+            .fetch_one(&database)
+            .await
+            .unwrap()
+            .then_some(())
+        })
+        .await;
+    }
 }

@@ -250,22 +250,7 @@ async fn an_installation_without_the_checks_permission_costs_the_check_and_not_t
     // file with, and again for a new one. Then Oore gives the report up.
     // A slow machine reports the running build too, so wait until it is done
     // with this one: the owner's yes must not find a report still to send.
-    let database = format!(
-        "sqlite://{}",
-        demo.oore.data_dir().join("oore.db").display()
-    );
-    let database = sqlx::SqlitePool::connect(&database).await.unwrap();
-    wait_for("Oore to give the report up", || async {
-        sqlx::query_scalar::<_, bool>(
-            "SELECT scm_reported_status IS status FROM builds WHERE id = ?1",
-        )
-        .bind(&build.id)
-        .fetch_one(&database)
-        .await
-        .unwrap()
-        .then_some(())
-    })
-    .await;
+    demo.wait_until_done_reporting(&build.id).await;
     let refused = refusals(&github);
     assert!(
         refused.len() >= 2 && refused.iter().all(|status| *status == 403),
