@@ -3573,7 +3573,8 @@ pub async fn trigger_build_from_webhook(
                         now,
                         trigger_type: "webhook",
                         source_build_id: None,
-                        cancel_previous: pipeline.concurrency.cancel_previous,
+                        // What runs now may be newer than a late push.
+                        cancel_previous: pipeline.concurrency.cancel_previous && !late,
                         approval_required,
                     },
                 )
@@ -4160,10 +4161,11 @@ mod tests {
         let webhook_id = format!("wh-{delivery}");
         sqlx::query(
             "INSERT INTO integration_webhooks (id, integration_id, provider_delivery_id, event_type, payload, received_at) \
-             VALUES (?1, 'i1', ?2, 'push', '{}', 0)",
+             VALUES (?1, 'i1', ?2, 'push', '{}', ?3)",
         )
         .bind(&webhook_id)
         .bind(delivery)
+        .bind(now_unix())
         .execute(pool)
         .await
         .unwrap();
@@ -4248,7 +4250,7 @@ mod tests {
             .fetch_one(&pool)
             .await
             .unwrap();
-        assert!(builds == 1 || other == "queued", "{other}");
+        assert_eq!(other, "queued", "a late push cancels nothing");
         builds == 1
     }
 

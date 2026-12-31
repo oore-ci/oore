@@ -223,13 +223,16 @@ pub async fn register_runner(
 ) -> ApiResult<RegisterRunnerResponse> {
     check_permission(&state.enforcer, &auth.0.role, "runners", "write").await?;
     let new = NewRunner::check(req)?;
-    let mut connection = state
+    let mut transaction = state
         .db
-        .acquire()
+        .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(map_store_error("Failed to register runner"))?;
-    let answer = insert_runner(&mut connection, new, &auth.0.user_id).await?;
-    drop(connection);
+    let answer = insert_runner(&mut transaction, new, &auth.0.user_id).await?;
+    transaction
+        .commit()
+        .await
+        .map_err(map_store_error("Failed to register runner"))?;
     audit_registered(&state.db, &answer.runner, &auth.0.user_id, None).await;
     Ok(Json(answer))
 }
