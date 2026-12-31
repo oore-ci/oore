@@ -25,6 +25,7 @@ use crate::app_store_connect::{
     AppStoreConnect, AscApi, AscBetaDetail, AscError, BuildProcessing,
     CANCELED_PREVIOUS_SUBMISSION, phased_release_fraction, version_is_editable,
 };
+use crate::app_store_screenshots::{self, Screenshots};
 use crate::apple_api::AppleApiCredentials;
 use crate::crypto;
 use crate::phased_release;
@@ -993,7 +994,27 @@ fn gave_up_discovery(link: &LinkRow, now: i64) -> Option<Step> {
     })
 }
 
-async fn advance(asc: &AppStoreConnect<'_>, link: &LinkRow) -> Result<Step, AscError> {
+/// Sets the build's screenshots on the App Store version. Returns whether
+/// the version can go on to get its build. A version that cannot be edited
+/// is left to the next steps, which say why.
+async fn set_screenshots(
+    asc: &AppStoreConnect<'_>,
+    version_id: &str,
+    screenshots: &Screenshots,
+) -> Result<bool, AscError> {
+    let state = asc.version_state(version_id).await?;
+    if !(version_is_editable(&state) || state == "READY_FOR_REVIEW") {
+        return Ok(true);
+    }
+    let progress = app_store_screenshots::sync(asc, version_id, screenshots).await?;
+    Ok(progress == app_store_screenshots::Progress::Done)
+}
+
+async fn advance(
+    asc: &AppStoreConnect<'_>,
+    link: &LinkRow,
+    screenshots: Option<&Screenshots>,
+) -> Result<Step, AscError> {
     let config: AppStorePublishConfig = serde_json::from_str(&link.config).unwrap_or_default();
     let mut step = Step::wait(POLL_PROCESSING_SECS);
 
@@ -1056,12 +1077,25 @@ async fn advance(asc: &AppStoreConnect<'_>, link: &LinkRow) -> Result<Step, AscE
                     distribute_testflight(asc, &app_id, &build_id, &beta, &config, step).await
                 }
                 AppStoreDestination::AppStore => {
+                    let mut version_id = link.asc_version_id.clone();
+                    if let Some(screenshots) = screenshots {
+                        let id = match version_id {
+                            Some(id) => id,
+                            None => asc.find_or_create_version(&app_id, &link.version).await?,
+                        };
+                        step.asc_version_id = Some(id.clone());
+                        if !set_screenshots(asc, &id, screenshots).await? {
+                            step.next_poll_in = 1;
+                            return Ok(step);
+                        }
+                        version_id = Some(id);
+                    }
                     distribute_app_store(
                         asc,
                         &app_id,
                         &build_id,
                         &link.version,
-                        link.asc_version_id.clone(),
+                        version_id,
                         &config,
                         step,
                     )
@@ -1743,6 +1777,17 @@ async fn consider_early_completion(
     }
 }
 
+/// The build's screenshots, once its release is about to get a version.
+async fn screenshots_to_set(
+    state: &AppState,
+    link: &LinkRow,
+) -> Result<Option<Screenshots>, AscError> {
+    if Stage::parse(&link.stage) != Stage::Distribute {
+        return Ok(None);
+    }
+    app_store_screenshots::of_release(state, &link.release_id).await
+}
+
 /// One monitor pass over every due `app_store` release.
 pub(crate) async fn poll_releases(state: &AppState, client: &reqwest::Client) {
     let links = match due_links(&state.db).await {
@@ -1770,7 +1815,11 @@ pub(crate) async fn poll_releases(state: &AppState, client: &reqwest::Client) {
         // Distribute right after processing finishes rather than a minute later.
         let mut current = link;
         for _ in 0..2 {
-            match advance(&asc, &current).await {
+            let advanced = match screenshots_to_set(state, &current).await {
+                Ok(screenshots) => advance(&asc, &current, screenshots.as_ref()).await,
+                Err(error) => Err(error),
+            };
+            match advanced {
                 Ok(step) => {
                     let immediate = step.next_poll_in == 0;
                     let next_stage = step.stage;

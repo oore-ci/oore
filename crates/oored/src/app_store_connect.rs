@@ -2,11 +2,17 @@
 //! hand it to TestFlight or an App Store version, submit it for review and
 //! drive Apple's phased release. Provisioning calls live in `apple_api`.
 
+use std::time::Duration;
+
 use oore_contract::TestflightUsage;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::apple_api::{self, AppleApiCredentials};
+
+/// How long one part of an uploaded file may take, longer than the client's
+/// limit for an API call.
+const UPLOAD_PART_TIME_LIMIT: Duration = Duration::from_secs(300);
 
 /// A failed App Store Connect call, worded for release history. The flag
 /// says whether Apple refused the request (a 4xx answer such as a 409 for a
@@ -52,10 +58,10 @@ impl std::error::Error for AscError {}
 pub(crate) type AscResult<T> = Result<T, AscError>;
 
 #[derive(Debug, Deserialize)]
-struct Resource {
-    id: String,
+pub(crate) struct Resource {
+    pub(crate) id: String,
     #[serde(default)]
-    attributes: Value,
+    pub(crate) attributes: Value,
 }
 
 #[derive(Debug, Deserialize)]
@@ -370,7 +376,7 @@ impl<'a> AppStoreConnect<'a> {
         Ok((!body.trim().is_empty()).then_some(body))
     }
 
-    async fn get<T: for<'de> Deserialize<'de>>(
+    pub(crate) async fn get<T: for<'de> Deserialize<'de>>(
         &self,
         scope: &str,
         path: &str,
@@ -416,7 +422,7 @@ impl<'a> AppStoreConnect<'a> {
             .map(|envelope| envelope.data))
     }
 
-    async fn delete(&self, scope: &str, path: &str) -> AscResult<()> {
+    pub(crate) async fn delete(&self, scope: &str, path: &str) -> AscResult<()> {
         self.send(scope, self.client.delete(apple_api::endpoint(path)))
             .await
             .map(|_| ())
@@ -431,7 +437,7 @@ impl<'a> AppStoreConnect<'a> {
         .map(|_| ())
     }
 
-    async fn patch_attributes(
+    pub(crate) async fn patch_attributes(
         &self,
         scope: &str,
         kind: &str,
@@ -579,17 +585,91 @@ impl<'a> AppStoreConnect<'a> {
                 .await;
         }
         attributes["locale"] = json!(locale);
+        self.create(
+            &format!("{scope} creation"),
+            kind,
+            attributes,
+            (relationship, parent_type, parent_id),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// Creates a resource under its parent (its relationship name, type and
+    /// id) and returns it.
+    pub(crate) async fn create(
+        &self,
+        scope: &str,
+        kind: &str,
+        attributes: Value,
+        (relationship, parent_type, parent_id): (&str, &str, &str),
+    ) -> AscResult<Resource> {
         let relationships =
             json!({ relationship: { "data": { "type": parent_type, "id": parent_id } } });
         self.post(
-            &format!("{scope} creation"),
+            scope,
             &format!("/v1/{kind}"),
             json!({
                 "data": { "type": kind, "attributes": attributes, "relationships": relationships }
             }),
         )
-        .await
-        .map(|_| ())
+        .await?
+        .ok_or_else(|| AscError::new(format!("{scope} returned no {kind}")))
+    }
+
+    /// The languages of a version, each with its localization's id.
+    pub(crate) async fn version_localizations(
+        &self,
+        version_id: &str,
+    ) -> AscResult<Vec<(String, String)>> {
+        let localizations: ListEnvelope = self
+            .get(
+                "App Store localization lookup",
+                &format!("/v1/appStoreVersions/{version_id}/appStoreVersionLocalizations"),
+                &[
+                    ("fields[appStoreVersionLocalizations]", "locale"),
+                    ("limit", "200"),
+                ],
+            )
+            .await?;
+        Ok(localizations
+            .data
+            .into_iter()
+            .filter_map(|one| Some((attr_str(&one, "locale")?, one.id)))
+            .collect())
+    }
+
+    /// Sends one part of a file where App Store Connect said to. That is
+    /// another service, which must not see the API's token.
+    pub(crate) async fn send_part(
+        &self,
+        method: &str,
+        url: &str,
+        headers: impl Iterator<Item = (String, String)>,
+        bytes: Vec<u8>,
+    ) -> AscResult<()> {
+        const SCOPE: &str = "Screenshot upload";
+        let method = reqwest::Method::from_bytes(method.as_bytes())
+            .map_err(|_| AscError::new(format!("{SCOPE} has an unknown method")))?;
+        let mut request = self
+            .client
+            .request(method, url)
+            .timeout(UPLOAD_PART_TIME_LIMIT)
+            .body(bytes);
+        for (name, value) in headers {
+            request = request.header(name, value);
+        }
+        // The address lets anyone write the file, so it stays out of errors.
+        let response = request
+            .send()
+            .await
+            .map_err(|error| AscError::new(format!("{SCOPE} failed: {}", error.without_url())))?;
+        let status = response.status();
+        if status.is_success() {
+            Ok(())
+        } else {
+            Err(AscError::new(format!("{SCOPE} failed ({status})")))
+        }
     }
 
     /// The id of the build attached to the version, if any.
