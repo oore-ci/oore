@@ -51,6 +51,8 @@ pub mod local_recovery;
 pub mod logs;
 pub mod mcp;
 pub mod meta;
+#[cfg(test)]
+mod migration_tests;
 pub mod notification_channels;
 pub mod notification_dispatch;
 pub mod observability;
@@ -63,6 +65,7 @@ pub mod pipeline_publish;
 pub mod pipeline_schedules;
 pub mod pipeline_signing;
 pub mod pipelines;
+mod play_installs;
 pub mod project_logos;
 pub mod project_members;
 pub mod project_rbac;
@@ -84,6 +87,8 @@ pub mod sample_app;
 pub mod scheduler;
 pub mod secrets;
 pub mod session;
+#[cfg(test)]
+mod sign_in_tests;
 pub mod signing_adoption;
 pub mod signing_expiry;
 pub mod signing_identities;

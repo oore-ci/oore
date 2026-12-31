@@ -248,10 +248,29 @@ async fn an_installation_without_the_checks_permission_costs_the_check_and_not_t
     demo.owner.wait_for_build_to_succeed(&build.id).await;
     // GitHub refuses the check run for the token Oore read the pipeline
     // file with, and again for a new one. Then Oore gives the report up.
-    wait_for("GitHub to refuse the check run twice", || async {
-        (refusals(&github) == [403, 403]).then_some(())
+    // A slow machine reports the running build too, so wait until it is done
+    // with this one: the owner's yes must not find a report still to send.
+    let database = format!(
+        "sqlite://{}",
+        demo.oore.data_dir().join("oore.db").display()
+    );
+    let database = sqlx::SqlitePool::connect(&database).await.unwrap();
+    wait_for("Oore to give the report up", || async {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT scm_reported_status IS status FROM builds WHERE id = ?1",
+        )
+        .bind(&build.id)
+        .fetch_one(&database)
+        .await
+        .unwrap()
+        .then_some(())
     })
     .await;
+    let refused = refusals(&github);
+    assert!(
+        refused.len() >= 2 && refused.iter().all(|status| *status == 403),
+        "{refused:?}"
+    );
 
     // The owner accepts, and the next build's check lands.
     let accepted = github.set_installation_permissions(
@@ -269,7 +288,7 @@ async fn an_installation_without_the_checks_permission_costs_the_check_and_not_t
     demo.owner.wait_for_build_to_succeed(&next_build.id).await;
     demo.wait_for_conclusion(&next.sha, "success").await;
     assert!(demo.check_runs(&pushed.sha).is_empty());
-    assert_eq!(refusals(&github), [403, 403], "Oore did not ask again");
+    assert_eq!(refusals(&github), refused, "Oore did not ask again");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

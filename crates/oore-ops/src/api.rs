@@ -100,6 +100,10 @@ pub struct OpError {
     pub code: String,
     pub message: String,
     pub hint: Option<String>,
+    /// Whether the same call may work later. `None` when nobody said.
+    pub retryable: Option<bool>,
+    /// The ability the caller's token would need.
+    pub needs_ability: Option<oore_contract::TokenAbility>,
     /// The call waits for a person: the API answered 202 with this approval
     /// request ("ask a person first").
     pub approval: Option<Value>,
@@ -114,6 +118,8 @@ impl OpError {
             code: code.into(),
             message: message.into(),
             hint: None,
+            retryable: None,
+            needs_ability: None,
             approval: None,
             cause: None,
         }

@@ -173,7 +173,9 @@ async fn a_source_connected_with_oauth_shows_its_builds_on_gitlab() {
         (!lab.status_posts().is_empty()).then_some(())
     })
     .await;
-    assert_eq!(lab.status_posts(), [201], "GitLab took the status");
+    // A quick build may post "running" as well as its result, or only that.
+    let posts = lab.status_posts();
+    assert!(posts.iter().all(|post| *post == 201), "{posts:?}");
     assert_eq!(lab.shown(&sha).len(), 1);
 }
 

@@ -198,7 +198,7 @@ pub(crate) async fn fetch_build_events(
     build_id: &str,
 ) -> Result<Vec<BuildEvent>, ApiFailure> {
     let event_rows =
-        sqlx::query("SELECT * FROM build_events WHERE build_id = ?1 ORDER BY created_at ASC")
+        sqlx::query("SELECT * FROM build_events WHERE build_id = ?1 ORDER BY created_at, rowid")
             .bind(build_id)
             .fetch_all(pool)
             .await
@@ -657,36 +657,19 @@ async fn snapshot_for_unattended_build(
     (config_snapshot, approval_required)
 }
 
-/// Record the initial queued event and announce pending approval if needed.
-#[allow(clippy::too_many_arguments)]
-async fn record_initial_event_and_notify(
+/// Announces a build that was just queued: to its approvers when it waits
+/// for approval, and to runners that hold a claim.
+async fn announce_queued_build(
     pool: &sqlx::SqlitePool,
     encryption_key: &[u8],
     build_id: &str,
-    actor: Option<&str>,
     actor_user_id: Option<&str>,
-    reason: &str,
     approval_required: bool,
-    now: i64,
-) -> Result<(), ApiFailure> {
-    let event_reason = initial_event_reason(reason, approval_required);
-    record_build_event(
-        pool,
-        build_id,
-        None,
-        "queued",
-        actor,
-        Some(&event_reason),
-        now,
-    )
-    .await
-    .map_err(map_store_error("Failed to record build event"))?;
+) {
     if approval_required {
         announce_pending_approval(pool, encryption_key, build_id, actor_user_id).await;
     }
-    // Only now, so the build's first event comes before the claim's.
     crate::runners::wake_held_claims();
-    Ok(())
 }
 
 /// Audit and notify that a new build is waiting for approval.
@@ -822,6 +805,8 @@ struct BuildInsertBinds<'a> {
     cancel_previous: bool,
     /// Hold the build for a maintainer's approval before runners see it.
     approval_required: bool,
+    /// Why the build was queued, for its first event.
+    queued_reason: &'a str,
 }
 
 async fn execute_build_insert(
@@ -876,6 +861,18 @@ async fn execute_build_insert(
         tx.rollback().await?;
         return Ok(false);
     }
+    // With the build, so a runner that claims it at once cannot put its
+    // events before this one, and a build is never without it.
+    record_build_event(
+        &mut *tx,
+        b.build_id,
+        None,
+        "queued",
+        b.actor,
+        Some(&initial_event_reason(b.queued_reason, b.approval_required)),
+        b.now,
+    )
+    .await?;
 
     if let Some(webhook_id) = b.webhook_id {
         let claim = sqlx::query(
@@ -1052,11 +1049,40 @@ fn invalid_input(message: &str) -> ApiFailure {
 fn push_viewer_scope(viewer: Option<&str>, conditions: &mut Vec<String>, binds: &mut Vec<String>) {
     if let Some(user_id) = viewer {
         binds.push(user_id.to_string());
-        conditions.push(format!(
-            "EXISTS (SELECT 1 FROM project_members pm WHERE pm.project_id = builds.project_id AND pm.user_id = ?{})",
-            binds.len()
-        ));
+        conditions.push(format!("{VIEWER_SCOPE_PER_BUILD}{})", binds.len()));
     }
+}
+
+/// The member check asked once per build: right for a page, which stops after
+/// a few rows of an index in date order.
+const VIEWER_SCOPE_PER_BUILD: &str = "EXISTS (SELECT 1 FROM project_members pm \
+     WHERE pm.project_id = builds.project_id AND pm.user_id = ?";
+
+/// The same builds, found from the viewer's apps: right for a query that
+/// reads every matching build, such as a count. For a page it is slower.
+const VIEWER_SCOPE_BY_APP: &str = "builds.project_id IN \
+     (SELECT pm.project_id FROM project_members pm WHERE pm.user_id = ?";
+
+/// `conditions` for a query that reads every matching build, when nothing
+/// but `plain` narrows them. With another filter SQLite starts from that
+/// filter's index, and the per-build check is the faster one: a count by
+/// date took twice as long from the apps.
+fn whole_set_conditions(conditions: &[String], plain: &[&str]) -> Vec<String> {
+    let only_scope = conditions.iter().all(|condition| {
+        condition.starts_with(VIEWER_SCOPE_PER_BUILD) || plain.contains(&condition.as_str())
+    });
+    if !only_scope {
+        return conditions.to_vec();
+    }
+    conditions
+        .iter()
+        .map(
+            |condition| match condition.strip_prefix(VIEWER_SCOPE_PER_BUILD) {
+                Some(bind) => format!("{VIEWER_SCOPE_BY_APP}{bind}"),
+                None => condition.clone(),
+            },
+        )
+        .collect()
 }
 
 fn push_eq_filter(
@@ -1884,6 +1910,7 @@ pub async fn create_build(
             source_build_id: None,
             cancel_previous: pipeline.concurrency.cancel_previous,
             approval_required,
+            queued_reason: &with_platform_note("build created", &config_snapshot),
         },
     )
     .await?;
@@ -1919,17 +1946,14 @@ pub async fn create_build(
     )
     .await;
 
-    record_initial_event_and_notify(
+    announce_queued_build(
         &pool,
         &state.encryption_key,
         &build_id,
-        Some(&auth.0.email),
         Some(&auth.0.user_id),
-        &with_platform_note("build created", &config_snapshot),
         approval_required,
-        now,
     )
-    .await?;
+    .await;
 
     info!(
         build_id = %build_id,
@@ -1977,7 +2001,10 @@ pub async fn list_builds(
 
     let where_clause = where_sql(&conditions);
 
-    let count_query = format!("SELECT COUNT(*) FROM builds {where_clause}");
+    let count_query = format!(
+        "SELECT COUNT(*) FROM builds {}",
+        where_sql(&whole_set_conditions(&conditions, &[PAGE_INDEX_CONDITION]))
+    );
     let mut page_binds = bind_values.clone();
     let merged = merged_status_page(
         &params,
@@ -2021,6 +2048,8 @@ pub struct ListBuildActorsQuery {
     pub limit: Option<i64>,
 }
 
+const ACTOR_IS_KNOWN: &str = "builds.trigger_actor IS NOT NULL";
+
 /// Distinct actors of the builds `viewer` can see, most recently active first.
 async fn query_build_actors(
     pool: &sqlx::SqlitePool,
@@ -2032,7 +2061,7 @@ async fn query_build_actors(
         return Err(invalid_input("limit must be greater than zero"));
     }
     let limit = limit.min(200);
-    let mut conditions = vec!["builds.trigger_actor IS NOT NULL".to_string()];
+    let mut conditions = vec![ACTOR_IS_KNOWN.to_string()];
     let mut binds = Vec::new();
     push_viewer_scope(viewer, &mut conditions, &mut binds);
     // An API token limited to chosen apps lists only their people.
@@ -2059,7 +2088,7 @@ async fn query_build_actors(
         "SELECT builds.trigger_actor FROM builds WHERE {} \
          GROUP BY builds.trigger_actor \
          ORDER BY MAX(builds.created_at) DESC, builds.trigger_actor LIMIT ?{}",
-        conditions.join(" AND "),
+        whole_set_conditions(&conditions, &[ACTOR_IS_KNOWN]).join(" AND "),
         binds.len() + 1
     );
     let mut query = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql));
@@ -2368,7 +2397,11 @@ pub(crate) async fn build_retention(
     let expires_at = (policy.enabled && !kept && !kept_by_release && !kept_by_status)
         .then_some(policy.max_age_days)
         .flatten()
-        .map(|days| row.get::<i64, _>("finished_at") + days * 86_400);
+        // A date out of range is never reached, as without a limit.
+        .and_then(|days| {
+            row.get::<i64, _>("finished_at")
+                .checked_add(days.checked_mul(86_400)?)
+        });
     Ok(Some(oore_contract::BuildRetention {
         kept,
         kept_by_release,
@@ -2909,6 +2942,20 @@ pub(crate) async fn queue_rerun_by(
     let now = now_unix();
     let new_build_id = Uuid::new_v4().to_string();
 
+    let base_reason = match &retry_steps {
+        Some(_) if let Some(send) = send => {
+            format!("{} from build #{source_build_number}", send.says())
+        }
+        Some(steps) => format!(
+            "retry of {} from build #{}",
+            steps.join(", "),
+            source_build_number
+        ),
+        None if webhook_id.is_some() => format!(
+            "re-run of build #{source_build_number} from its check on GitHub, publishing nothing"
+        ),
+        None => format!("re-run of build #{}", source_build_number),
+    };
     // Insert new build (skip concurrency policy — explicit user action)
     let inserted = insert_build_with_retry(
         pool,
@@ -2933,6 +2980,7 @@ pub(crate) async fn queue_rerun_by(
             source_build_id: Some(&build_id),
             cancel_previous: false,
             approval_required,
+            queued_reason: &base_reason,
         },
     )
     .await?;
@@ -2960,31 +3008,14 @@ pub(crate) async fn queue_rerun_by(
     build.runner_policy_block_reason =
         runner_policy_block_reason_for_project(pool, &project_id).await?;
 
-    let base_reason = match &retry_steps {
-        Some(_) if let Some(send) = send => {
-            format!("{} from build #{source_build_number}", send.says())
-        }
-        Some(steps) => format!(
-            "retry of {} from build #{}",
-            steps.join(", "),
-            source_build_number
-        ),
-        None if webhook_id.is_some() => format!(
-            "re-run of build #{source_build_number} from its check on GitHub, publishing nothing"
-        ),
-        None => format!("re-run of build #{}", source_build_number),
-    };
-    record_initial_event_and_notify(
+    announce_queued_build(
         pool,
         encryption_key,
         &new_build_id,
-        actor,
         actor_user_id,
-        &base_reason,
         approval_required,
-        now,
     )
-    .await?;
+    .await;
 
     let details = serde_json::json!({
         "project_id": project_id,
@@ -3356,6 +3387,10 @@ pub async fn trigger_build_from_webhook(
                         source_build_id: None,
                         cancel_previous: pipeline.concurrency.cancel_previous,
                         approval_required,
+                        queued_reason: &with_platform_note(
+                            &format!("webhook: {event_type}"),
+                            &config_snapshot,
+                        ),
                     },
                 )
                 .await?;
@@ -3370,17 +3405,8 @@ pub async fn trigger_build_from_webhook(
 
                 let mut build = load_build_row(pool, &build_id).await?;
                 build.runner_policy_block_reason = runner_policy_block_reason;
-                record_initial_event_and_notify(
-                    pool,
-                    encryption_key,
-                    &build_id,
-                    actor,
-                    None,
-                    &with_platform_note(&format!("webhook: {event_type}"), &config_snapshot),
-                    approval_required,
-                    now,
-                )
-                .await?;
+                announce_queued_build(pool, encryption_key, &build_id, None, approval_required)
+                    .await;
 
                 info!(
                     build_id = %build_id,
@@ -3503,6 +3529,7 @@ pub async fn create_scheduled_build(
             source_build_id: None,
             cancel_previous: pipeline.concurrency.cancel_previous,
             approval_required,
+            queued_reason: "scheduled",
         },
     )
     .await?;
@@ -3513,17 +3540,7 @@ pub async fn create_scheduled_build(
         ));
     }
 
-    record_initial_event_and_notify(
-        pool,
-        encryption_key,
-        &build_id,
-        Some(&actor),
-        None,
-        "scheduled",
-        approval_required,
-        now,
-    )
-    .await?;
+    announce_queued_build(pool, encryption_key, &build_id, None, approval_required).await;
     Ok(build_id)
 }
 
@@ -3960,6 +3977,21 @@ mod tests {
             source_build_id: Some(&source.id),
             cancel_previous: false,
             approval_required: false,
+            queued_reason: "retry of publish-play",
+        };
+        // A build's first event is stored with it: a runner can claim the
+        // build the moment it is there, and its events come after this one.
+        let first_events = |build_id: &'static str| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_as::<_, (String, Option<String>, Option<String>)>(
+                    "SELECT to_status, actor, reason FROM build_events WHERE build_id = ?1",
+                )
+                .bind(build_id)
+                .fetch_all(&pool)
+                .await
+                .unwrap()
+            }
         };
 
         assert!(
@@ -3967,11 +3999,20 @@ mod tests {
                 .await
                 .unwrap()
         );
+        assert_eq!(
+            first_events("retry1").await,
+            [(
+                "queued".to_string(),
+                Some("lead@example.com".to_string()),
+                Some("retry of publish-play".to_string())
+            )]
+        );
         assert!(
             !execute_build_insert(&pool, &insert("retry2"))
                 .await
                 .unwrap()
         );
+        assert!(first_events("retry2").await.is_empty());
         assert_eq!(
             crate::step_retry::active_retry(&pool, &source.id, &["publish-app-store".to_string()])
                 .await
@@ -4076,6 +4117,35 @@ mod tests {
                 .await
                 .unwrap();
         assert!(requested_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn an_age_limit_beyond_any_date_shows_no_removal_date() {
+        let pool = default_pool().await;
+        for statement in [
+            "INSERT INTO builds (id, project_id, pipeline_id, build_number, status, trigger_type, \
+             queued_at, finished_at, created_at, updated_at) \
+             VALUES ('b1', 'p1', 'pl1', 1, 'succeeded', 'manual', 0, 100, 0, 0)",
+            "INSERT INTO retention_policy (id, enabled, max_age_days, cleanup_target, created_at, updated_at) \
+             VALUES (1, 1, 30, 'full', 0, 0)",
+        ] {
+            exec(&pool, statement).await;
+        }
+        let removed_at = async || {
+            build_retention(&pool, "b1")
+                .await
+                .unwrap()
+                .unwrap()
+                .expires_at
+        };
+        assert_eq!(removed_at().await, Some(100 + 30 * 86_400));
+        // Stored before the API refused such a number.
+        exec(
+            &pool,
+            "UPDATE retention_policy SET max_age_days = 9223372036854775807",
+        )
+        .await;
+        assert_eq!(removed_at().await, None);
     }
 
     #[tokio::test]

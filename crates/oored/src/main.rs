@@ -171,6 +171,9 @@ async fn run_server(args: RunArgs) -> anyhow::Result<()> {
     info!(listen = %addr, "starting oored daemon");
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
+    // Only a daemon that holds the port says this, so whoever started it can
+    // tell its answers from those of another daemon on a port it lost.
+    info!(listen = %listener.local_addr()?, "oored is listening");
     let mut loopback_task = None;
     if let Some(loopback_addr) = loopback_companion_addr(addr) {
         let loopback_listener = tokio::net::TcpListener::bind(loopback_addr)

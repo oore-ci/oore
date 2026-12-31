@@ -3257,7 +3257,9 @@ fn check_target(
             ));
         }
         check_listing_dir(errors, &format!("{path}.publish.play"), &play.listing_dir);
-        if play.screenshots && (play.track.trim() != "production" || play.draft == Some(true)) {
+        // The runner checks a track that comes from a variable.
+        let public = play.track.trim() == "production" || play.track.contains("${{");
+        if play.screenshots && (!public || play.draft == Some(true)) {
             errors.push(format!(
                 "{path}.publish.play.screenshots needs track production without draft: Google Play has one store listing for all tracks, so a test upload would change the public pictures"
             ));
@@ -5090,6 +5092,15 @@ mod tests {
         assert!(error(", in_app_update_priority: 6", "").contains("must be between 0 and 5"));
         let public_only = "screenshots needs track production without draft";
         assert!(error(", screenshots: true, draft: true", "").contains(public_only));
+        let variable = file
+            .replace("track: production", "track: '${{ vars.TRACK }}'")
+            .replace("targets:", "vars: { TRACK: production }\ntargets:");
+        let play = plan(&variable, None).publish.apply(settings()).google_play;
+        let play = play.unwrap().unwrap();
+        assert_eq!(
+            (play.track.as_str(), play.screenshots),
+            ("production", true)
+        );
         let internal = file.replace("track: production", "track: internal");
         assert!(
             parse_repository_config(&internal)
