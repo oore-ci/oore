@@ -441,6 +441,6 @@ fn play_screenshots_stay_in_the_file() {
             .iter()
             .any(|item| item.contains("screenshots"))
     };
-    assert!(refused(import("{ track: internal, screenshots: true }")));
+    assert!(refused(import("{ track: production, screenshots: true }")));
     assert!(!refused(import("{ track: internal }")));
 }

@@ -63,7 +63,7 @@ async fn the_store_shows_the_repositorys_pictures_and_keeps_the_rest() {
     google_knows_the_app(&google);
     let setup = oore_with_a_release_pipeline(
         &google,
-        &format!("track: internal, listing_dir: {DIR}, screenshots: true"),
+        &format!("track: production, listing_dir: {DIR}, screenshots: true"),
     )
     .await;
     let (one, two, three) = (phone(1), phone(2), phone(3));
@@ -136,7 +136,7 @@ async fn the_store_shows_the_repositorys_pictures_and_keeps_the_rest() {
 async fn a_pipeline_that_does_not_ask_leaves_the_stores_pictures_alone() {
     let google = Google::start().await;
     google_knows_the_app(&google);
-    let text_only = format!("track: internal, listing_dir: {DIR}");
+    let text_only = format!("track: production, listing_dir: {DIR}");
     let setup =
         oore_with_a_release_pipeline(&google, &format!("{text_only}, screenshots: true")).await;
     let title = format!("{DIR}/en-US/title.txt");

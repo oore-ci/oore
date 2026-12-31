@@ -168,7 +168,7 @@
               "type": "string"
             },
             "screenshots": {
-              "description": "`true` replaces the store's screenshots, icon and graphics with the pictures under `images` in `listing_dir`. Left out, the store's pictures stay as they are.",
+              "description": "`true` replaces the store's screenshots, icon and graphics with the pictures under `images` in `listing_dir`, for `track: production` without `draft`. Left out, the store's pictures stay as they are.",
               "type": "boolean"
             },
             "in_app_update_priority": {

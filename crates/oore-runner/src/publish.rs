@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-use anyhow::{Context, bail};
+use anyhow::{Context, bail, ensure};
 use oore_contract::{
     GooglePlayPublishConfig, GooglePlayReleaseNotesSource, PublishPreflight, PublishStore,
     ReadinessLevel, RehearsalCheck, RunnerPublishResult,
@@ -136,6 +136,12 @@ fn listing_images(
     if !config.screenshots {
         return Ok(PlayImages::default());
     }
+    // The file cannot say otherwise, but the saved settings can make it a
+    // draft.
+    ensure!(
+        play_track_name(&config.track) == "production" && !config.draft,
+        "`screenshots` needs a release to production that is not a draft: Google Play has one store listing for all tracks, so this upload would change the public pictures"
+    );
     let dir = config
         .listing_dir
         .as_deref()
@@ -950,5 +956,19 @@ mod tests {
         .to_string();
         assert!(error.contains("PLAY_SERVICE_ACCOUNT"), "{error}");
         fs::remove_dir_all(&root).ok();
+    }
+
+    /// The saved settings can make the file's production release a draft.
+    #[test]
+    fn a_draft_never_brings_pictures() {
+        let config = GooglePlayPublishConfig {
+            track: "production".to_string(),
+            draft: true,
+            screenshots: true,
+            listing_dir: Some("m".to_string()),
+            ..config()
+        };
+        let error = listing_images(Path::new("."), &config).err().unwrap();
+        assert!(error.to_string().contains("not a draft"), "{error}");
     }
 }

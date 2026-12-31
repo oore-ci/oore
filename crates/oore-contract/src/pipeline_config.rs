@@ -1321,7 +1321,7 @@ pub struct PlayPublishSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub listing_dir: Option<String>,
     /// Replace the store's screenshots, icon and graphics with those under
-    /// `images` in `listing_dir`.
+    /// `images` in `listing_dir`, with a release to production.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub screenshots: bool,
     /// How urgent the update is for in-app updates, 0 to 5.
@@ -3257,6 +3257,11 @@ fn check_target(
             ));
         }
         check_listing_dir(errors, &format!("{path}.publish.play"), &play.listing_dir);
+        if play.screenshots && (play.track.trim() != "production" || play.draft == Some(true)) {
+            errors.push(format!(
+                "{path}.publish.play.screenshots needs track production without draft: Google Play has one store listing for all tracks, so a test upload would change the public pictures"
+            ));
+        }
     }
     if let Some(testflight) = &publish.testflight {
         if *platform != BuildPlatform::Ios {
@@ -5083,6 +5088,14 @@ mod tests {
         let error =
             |android: &str, ios: &str| parse_repository_config(&yaml(android, ios)).unwrap_err();
         assert!(error(", in_app_update_priority: 6", "").contains("must be between 0 and 5"));
+        let public_only = "screenshots needs track production without draft";
+        assert!(error(", screenshots: true, draft: true", "").contains(public_only));
+        let internal = file.replace("track: production", "track: internal");
+        assert!(
+            parse_repository_config(&internal)
+                .unwrap_err()
+                .contains(public_only)
+        );
         assert!(
             error(", listing_dir: ../outside", "").contains("play.listing_dir must not contain")
         );
