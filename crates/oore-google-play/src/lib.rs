@@ -768,7 +768,10 @@ impl<'a> PlayEdits<'a> {
                     "upload a store picture",
                 )
                 .await
-                .with_context(|| format!("{} was not uploaded", file.display()))?;
+                .with_context(|| {
+                    let name = file.file_name().unwrap_or_default().display();
+                    format!("{image_type} {name} for {language} was not uploaded")
+                })?;
         }
         // Play answers an upload for a language it has no listing in as if
         // it had worked, and keeps nothing.

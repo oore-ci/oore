@@ -3,9 +3,11 @@
 //! and checked before anything goes to a store, so a picture the store would
 //! refuse stops the upload instead of a release in review.
 
+use std::cell::Cell;
 use std::fs;
-use std::io::{Read, Seek};
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, bail, ensure};
 use image::{ImageDecoder, ImageFormat, ImageReader};
@@ -23,21 +25,49 @@ const MOST_LANGUAGES: usize = 100;
 /// More than ten pictures for every display Apple has.
 const MOST_IN_A_FOLDER: usize = 250;
 
+/// The most that one build's pictures may take together.
+const MOST_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const COPIES_PREFIX: &str = "oore-pictures-";
+/// Older than any upload: what a runner that was killed left behind.
+const STALE_COPIES: Duration = Duration::from_hours(24);
+
 /// The repository a build's pictures are read from, and where the checked
 /// copies go that are sent. A picture is opened once: what was checked is
 /// what the store gets.
 struct Source {
     root: PathBuf,
     copies: TempDir,
+    copied: Cell<u64>,
+    count: Cell<usize>,
+}
+
+fn remove_stale_copies(dir: &Path) {
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let stale = entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(COPIES_PREFIX)
+            && entry
+                .metadata()
+                .and_then(|found| found.modified())
+                .is_ok_and(|at| at.elapsed().is_ok_and(|age| age > STALE_COPIES));
+        if stale && let Err(error) = fs::remove_dir_all(entry.path()) {
+            eprintln!(
+                "Warning: could not remove {}: {error}",
+                entry.path().display()
+            );
+        }
+    }
 }
 
 impl Source {
     fn new(workspace: &Path) -> anyhow::Result<Self> {
+        remove_stale_copies(&std::env::temp_dir());
         Ok(Self {
             root: workspace.canonicalize()?,
-            copies: tempfile::Builder::new()
-                .prefix("oore-pictures-")
-                .tempdir()?,
+            copies: tempfile::Builder::new().prefix(COPIES_PREFIX).tempdir()?,
+            copied: Cell::new(0),
+            count: Cell::new(0),
         })
     }
 
@@ -75,13 +105,12 @@ impl Source {
     /// Copies `path` and returns the copy, open at its start.
     fn copy(&self, path: &Path) -> anyhow::Result<(PathBuf, fs::File, u64)> {
         let mut limited = self.open(path)?.take(MOST_BYTES + 1);
-        let (mut to, copy) = tempfile::Builder::new()
-            .suffix(&format!(
-                "-{}",
-                path.file_name().unwrap_or_default().to_string_lossy()
-            ))
-            .tempfile_in(self.copies.path())?
-            .into_parts();
+        // A folder for each: names repeat from language to language.
+        let folder = self.copies.path().join(self.count.get().to_string());
+        self.count.update(|count| count + 1);
+        fs::create_dir(&folder)?;
+        let copy = folder.join(path.file_name().unwrap_or_default());
+        let mut to = fs::File::create_new(&copy)?;
         let bytes = std::io::copy(&mut limited, &mut to)
             .with_context(|| format!("failed to read {}", path.display()))?;
         ensure!(
@@ -90,9 +119,15 @@ impl Source {
             path.display(),
             MOST_BYTES / (1024 * 1024)
         );
-        to.rewind()?;
-        // The folder deletes it.
-        Ok((copy.keep()?, to, bytes))
+        self.copied.update(|copied| copied + bytes);
+        ensure!(
+            self.copied.get() <= MOST_TOTAL_BYTES,
+            "the store pictures are larger than {} GB together",
+            MOST_TOTAL_BYTES / (1024 * 1024 * 1024)
+        );
+        drop(to);
+        let file = fs::File::open(&copy)?;
+        Ok((copy, file, bytes))
     }
 }
 
@@ -181,17 +216,17 @@ fn picture_paths(source: &Source, dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
         if !path.is_dir() && is_picture_name(&path) {
             paths.push(path);
         }
-        ensure!(
-            paths.len() <= MOST_IN_A_FOLDER,
-            "{} has more than {MOST_IN_A_FOLDER} pictures",
-            dir.display()
-        );
     }
     let framed: Vec<String> = paths
         .iter()
         .filter_map(|path| stem(path).strip_suffix("_framed").map(str::to_string))
         .collect();
     paths.retain(|path| !framed.contains(&stem(path)));
+    ensure!(
+        paths.len() <= MOST_IN_A_FOLDER,
+        "{} has more than {MOST_IN_A_FOLDER} pictures",
+        dir.display()
+    );
     paths.sort();
     Ok(paths)
 }
@@ -557,17 +592,14 @@ mod tests {
         fs::create_dir_all(root.join("m/de-DE/images/wearScreenshots")).unwrap();
 
         let found = read_play_images(root, "m").unwrap();
-        let named: Vec<(&str, &str, Vec<String>)> = found
+        let named: Vec<(&str, &str, Vec<&str>)> = found
             .sets
             .iter()
             .map(|set| {
                 let files = set
                     .files
                     .iter()
-                    .map(|(copy, _)| {
-                        let name = copy.file_name().unwrap().to_str().unwrap();
-                        name.split_once('-').unwrap().1.to_string()
-                    })
+                    .map(|(copy, _)| copy.file_name().unwrap().to_str().unwrap())
                     .collect();
                 (set.language.as_str(), set.image_type, files)
             })
@@ -575,12 +607,8 @@ mod tests {
         assert_eq!(
             named,
             [
-                (
-                    "en-US",
-                    "phoneScreenshots",
-                    vec!["1_framed.png".to_string(), "2.png".to_string()]
-                ),
-                ("en-US", "icon", vec!["icon.png".to_string()]),
+                ("en-US", "phoneScreenshots", vec!["1_framed.png", "2.png"]),
+                ("en-US", "icon", vec!["icon.png"]),
             ]
         );
     }
@@ -715,6 +743,26 @@ mod tests {
         assert!(error.contains("m/<language>/images"), "{error}");
         let error = read_app_store_screenshots(root, "m").err().unwrap();
         assert!(error.to_string().contains("screenshots/<language>"));
+    }
+
+    #[test]
+    fn what_a_killed_runner_left_is_removed_after_a_day() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, hours) in [
+            ("oore-pictures-old", 25),
+            ("oore-pictures-new", 1),
+            ("other", 25),
+        ] {
+            let path = dir.path().join(name);
+            fs::create_dir(&path).unwrap();
+            fs::write(path.join("1.png"), "").unwrap();
+            let at = std::time::SystemTime::now() - Duration::from_hours(hours);
+            fs::File::open(&path).unwrap().set_modified(at).unwrap();
+        }
+        remove_stale_copies(dir.path());
+        assert!(!dir.path().join("oore-pictures-old").exists());
+        assert!(dir.path().join("oore-pictures-new").exists());
+        assert!(dir.path().join("other").exists());
     }
 
     #[test]
