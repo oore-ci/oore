@@ -48,6 +48,7 @@ mod log_upload;
 mod metrics;
 mod publish;
 mod repository_notes;
+mod store_images;
 mod tart;
 mod test_reports;
 mod toolchain;
@@ -2168,7 +2169,24 @@ fn cleanup_ios_signing_state(journal: &IosCleanupJournal) -> anyhow::Result<()> 
         }
     }
 
-    if journal.keychain_path.exists() {
+    // Only the keychain file the runner made, in its own folder, is deleted
+    // here. Whatever else lies there goes with the workspace.
+    let plain = |path: &Path, folder: bool| {
+        fs::symlink_metadata(path).is_ok_and(|metadata| {
+            if folder {
+                metadata.is_dir()
+            } else {
+                metadata.is_file()
+            }
+        })
+    };
+    let signing_dir = journal.keychain_path.parent();
+    let is_keychain = plain(&journal.keychain_path, false)
+        && signing_dir.is_some_and(|dir| plain(dir, true))
+        && signing_dir
+            .and_then(Path::parent)
+            .is_some_and(|dir| plain(dir, true));
+    if is_keychain {
         if let Err(error) = run_security(["delete-keychain", &keychain_path]) {
             errors.push(format!("failed to delete build keychain: {error:#}"));
         }
@@ -2486,6 +2504,27 @@ fn install_ios_signing_bundle(
     }
 }
 
+/// A folder itself, not a link to one. A walk through a build's output
+/// follows no links.
+fn is_folder_not_link(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
+}
+
+/// Refuses a path in the workspace that passes through a link, at any level
+/// below the workspace itself.
+fn ensure_no_link_below(workspace: &Path, path: &Path) -> anyhow::Result<()> {
+    let mut current = workspace.to_path_buf();
+    for part in path.strip_prefix(workspace)?.components() {
+        current.push(part);
+        anyhow::ensure!(
+            !fs::symlink_metadata(&current)?.file_type().is_symlink(),
+            "{} is a link, so what the build left there is not signed",
+            current.display()
+        );
+    }
+    Ok(())
+}
+
 fn collect_paths_with_extension(
     root: &Path,
     extension: &str,
@@ -2495,7 +2534,7 @@ fn collect_paths_with_extension(
         .map_err(|error| anyhow::anyhow!("failed to inspect {}: {error}", root.display()))?
     {
         let path = entry?.path();
-        if path.is_dir() {
+        if is_folder_not_link(&path) {
             if matches!(
                 path.file_name().and_then(|value| value.to_str()),
                 Some(".git" | ".dart_tool" | "Pods")
@@ -2531,7 +2570,8 @@ fn find_direct_path_with_extension(root: &Path, extension: &str) -> anyhow::Resu
         .filter_map(Result::ok)
         .map(|entry| entry.path())
         .find(|path| {
-            path.is_dir() && path.extension().and_then(|value| value.to_str()) == Some(extension)
+            is_folder_not_link(path)
+                && path.extension().and_then(|value| value.to_str()) == Some(extension)
         })
         .ok_or_else(|| {
             anyhow::anyhow!(
@@ -2600,7 +2640,10 @@ fn profile_path_for_bundle<'a>(
         .find(|(candidate, _)| candidate == bundle_id)
         .map(|(_, path)| path.as_path())
         .ok_or_else(|| {
-            anyhow::anyhow!("no stored provisioning profile matches bundle ID {bundle_id}")
+            anyhow::anyhow!(
+                "no valid provisioning profile matches bundle ID {bundle_id}; \
+                 add one to the app's signing library, or replace one that expired"
+            )
         })
 }
 
@@ -2686,6 +2729,7 @@ async fn read_ios_project_settings(
         .map(|app| app.join("ios"))
         .context("the archive is not in a Flutter build directory")?;
     let project = find_direct_path_with_extension(&ios_dir, "xcodeproj")?;
+    ensure_no_link_below(workspace, &project)?;
     let scheme = read_apple_bundle_value(&archive, "SchemeName").unwrap_or_default();
     let script = ios_entitlements::settings_script(
         ios_dir.strip_prefix(workspace)?,
@@ -2744,12 +2788,14 @@ fn collect_nested_code(root: &Path, output: &mut Vec<PathBuf>) -> anyhow::Result
     {
         let path = entry?.path();
         let ext = path.extension().and_then(|value| value.to_str());
-        if path.is_dir() {
+        if is_folder_not_link(&path) {
             collect_nested_code(&path, output)?;
             if matches!(ext, Some("framework" | "xpc")) {
                 output.push(path);
             }
-        } else if ext == Some("dylib") {
+        } else if ext == Some("dylib")
+            && fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_file())
+        {
             output.push(path);
         }
     }
@@ -2773,7 +2819,9 @@ fn provision_and_sign_bundle(
 ) -> anyhow::Result<String> {
     let bundle_id = read_apple_bundle_identifier(bundle)?;
     let profile = profile_path_for_bundle(materialization, &bundle_id)?;
-    fs::copy(profile, bundle.join("embedded.mobileprovision"))
+    let embedded = bundle.join("embedded.mobileprovision");
+    remove_file_if_exists(&embedded)
+        .and_then(|()| fs::copy(profile, &embedded))
         .map_err(|error| anyhow::anyhow!("failed to embed profile for {bundle_id}: {error}"))?;
     let entitlements_path = entitlements_dir.join(format!(
         "{}.plist",
@@ -2795,6 +2843,7 @@ fn manually_sign_ios_archive(
 ) -> anyhow::Result<SignedIosArchive> {
     let archive = find_newest_path_with_extension(workspace, "xcarchive")?;
     let app = find_direct_path_with_extension(&archive.join("Products/Applications"), "app")?;
+    ensure_no_link_below(workspace, &app)?;
     let entitlements_dir = materialization.signing_dir.join("entitlements");
     fs::create_dir_all(&entitlements_dir)?;
 
@@ -3083,14 +3132,22 @@ fn open_dir_no_follow(path: &Path) -> std::io::Result<fs::File> {
         .open(path)
 }
 
+/// Opens `name` in `parent`, which must be neither a link nor, unless it is
+/// a file, something to wait for: a named pipe opens at once.
 #[cfg(unix)]
-fn openat_no_follow(parent: &fs::File, name: &str, directory: bool) -> std::io::Result<fs::File> {
+fn openat_no_follow(
+    parent: &fs::File,
+    name: impl AsRef<std::ffi::OsStr>,
+    directory: bool,
+) -> std::io::Result<fs::File> {
     use std::ffi::CString;
     use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
 
-    let name = CString::new(name).expect("static path component");
+    let name = CString::new(name.as_ref().as_bytes())?;
     let flags = libc::O_RDONLY
         | libc::O_CLOEXEC
+        | libc::O_NONBLOCK
         | libc::O_NOFOLLOW
         | if directory { libc::O_DIRECTORY } else { 0 };
     // SAFETY: The parent descriptor is live, and `name` is a valid C string.
@@ -3102,6 +3159,277 @@ fn openat_no_follow(parent: &fs::File, name: &str, directory: bool) -> std::io::
         Ok(unsafe { fs::File::from_raw_fd(descriptor) })
     }
 }
+
+/// Reads a file a build left in its workspace, at most `limit` bytes of it,
+/// and deletes it when `remove` is set. No part of the path is followed
+/// through a link: every folder is opened from the one before.
+/// Returns nothing for a link, a pipe, a folder or a file over the limit.
+#[cfg(unix)]
+pub(crate) fn take_workspace_file(
+    workspace: &Path,
+    relative: &str,
+    limit: u64,
+    remove: bool,
+) -> Option<Vec<u8>> {
+    use std::os::fd::AsRawFd;
+
+    let (folders, name) = match relative.rsplit_once('/') {
+        Some((folders, name)) => (folders, name),
+        None => ("", relative),
+    };
+    if relative.split('/').any(|part| part == "..") {
+        return None;
+    }
+    let mut directory = open_dir_no_follow(workspace).ok()?;
+    for folder in folders.split('/').filter(|folder| !folder.is_empty()) {
+        directory = openat_no_follow(&directory, folder, true).ok()?;
+    }
+    let read = || {
+        let file = openat_no_follow(&directory, name, false).ok()?;
+        if !file.metadata().ok()?.is_file() {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        file.take(limit + 1).read_to_end(&mut bytes).ok()?;
+        (bytes.len() as u64 <= limit).then_some(bytes)
+    };
+    let bytes = read();
+    if remove && let Ok(name) = std::ffi::CString::new(name) {
+        // Removes the name in the folder that was opened.
+        // SAFETY: The directory descriptor is live, and `name` is a valid C string.
+        unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), 0) };
+    }
+    bytes
+}
+
+#[cfg(not(unix))]
+pub(crate) fn take_workspace_file(
+    workspace: &Path,
+    relative: &str,
+    limit: u64,
+    remove: bool,
+) -> Option<Vec<u8>> {
+    let path = workspace.join(relative);
+    let read = || {
+        let metadata = fs::symlink_metadata(&path).ok()?;
+        if !metadata.is_file() || metadata.len() > limit {
+            return None;
+        }
+        let resolved = path.canonicalize().ok()?;
+        if !resolved.starts_with(workspace.canonicalize().ok()?) {
+            return None;
+        }
+        fs::read(resolved).ok()
+    };
+    let bytes = read();
+    if remove {
+        let _ = fs::remove_file(&path);
+    }
+    bytes
+}
+
+/// Deletes a folder a build may have filled, whatever it holds: folders with
+/// no permissions, links (deleted, never followed) and trees deeper than a
+/// path or the stack can hold. It keeps one folder open at a time, lists each
+/// folder once, and climbs back through `..`, checking it is the folder it
+/// came down from. What cannot be deleted, or was added after its folder was
+/// listed, is left and reported; the rest still goes.
+#[cfg(unix)]
+fn remove_tree(path: &Path) -> std::io::Result<()> {
+    use std::ffi::{CStr, CString};
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+
+    /// Every name in the folder, other than `.` and `..`.
+    fn list(directory: &fs::File) -> std::io::Result<Vec<CString>> {
+        // SAFETY: a copy of a live descriptor; `fdopendir` owns it on success.
+        let copy = unsafe { libc::fcntl(directory.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+        if copy < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `copy` is a live descriptor.
+        let stream = unsafe { libc::fdopendir(copy) };
+        if stream.is_null() {
+            let error = std::io::Error::last_os_error();
+            // SAFETY: `fdopendir` failed, so the copy is still ours to close.
+            unsafe { libc::close(copy) };
+            return Err(error);
+        }
+        let mut names = Vec::new();
+        loop {
+            // SAFETY: `stream` is live until `closedir`; the entry is copied
+            // before the next call.
+            let entry = unsafe { libc::readdir(stream) };
+            if entry.is_null() {
+                break;
+            }
+            // SAFETY: `d_name` is a C string inside the live entry.
+            let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+            if name.to_bytes() != b"." && name.to_bytes() != b".." {
+                names.push(name.to_owned());
+            }
+        }
+        // SAFETY: `stream` came from `fdopendir` and is closed once.
+        unsafe { libc::closedir(stream) };
+        Ok(names)
+    }
+    fn open_at(directory: &fs::File, name: &CStr, flags: libc::c_int) -> std::io::Result<fs::File> {
+        let flags = flags | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_DIRECTORY;
+        // SAFETY: The descriptor is live, and `name` is a valid C string.
+        let descriptor = unsafe { libc::openat(directory.as_raw_fd(), name.as_ptr(), flags) };
+        if descriptor < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `openat` returned a new descriptor, which this `File` now owns.
+        Ok(unsafe { fs::File::from_raw_fd(descriptor) })
+    }
+    /// Opens a folder in `directory` to list and empty it. A link is refused,
+    /// and no mode is ever changed through one.
+    fn open_folder(directory: &fs::File, name: &CStr) -> std::io::Result<fs::File> {
+        let folder = match open_at(directory, name, libc::O_RDONLY) {
+            Ok(folder) => folder,
+            Err(error) if error.kind() == ErrorKind::PermissionDenied => {
+                // No permissions at all. Linux opens the folder itself without
+                // reading it and changes the mode of what it opened.
+                #[cfg(target_os = "linux")]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let handle = open_at(directory, name, libc::O_PATH)?;
+                    fs::set_permissions(
+                        format!("/proc/self/fd/{}", handle.as_raw_fd()),
+                        fs::Permissions::from_mode(0o700),
+                    )?;
+                }
+                #[cfg(not(target_os = "linux"))]
+                // SAFETY: The descriptor is live, and `name` is a valid C string.
+                unsafe {
+                    libc::fchmodat(
+                        directory.as_raw_fd(),
+                        name.as_ptr(),
+                        0o700,
+                        libc::AT_SYMLINK_NOFOLLOW,
+                    );
+                }
+                open_at(directory, name, libc::O_RDONLY)?
+            }
+            Err(error) => return Err(error),
+        };
+        // Another volume mounted in the tree is not the build's to empty.
+        if folder.metadata()?.dev() != directory.metadata()?.dev() {
+            return Err(std::io::Error::other("a folder on another volume"));
+        }
+        // SAFETY: The descriptor is live. A failure shows when its entries stay.
+        unsafe { libc::fchmod(folder.as_raw_fd(), 0o700) };
+        Ok(folder)
+    }
+    fn unlink_at(directory: &fs::File, name: &CStr, folder: bool) -> std::io::Result<()> {
+        let flags = if folder { libc::AT_REMOVEDIR } else { 0 };
+        // SAFETY: The descriptor is live, and `name` is a valid C string.
+        if unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), flags) } == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+    /// A folder above the one being emptied: what it is, the names still to
+    /// delete in it, and the name of the folder below.
+    struct Above {
+        device: u64,
+        inode: u64,
+        pending: Vec<CString>,
+        below: CString,
+    }
+
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if !metadata.is_dir() {
+        return fs::remove_file(path);
+    }
+    let _ = fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o700));
+    let mut current = open_dir_no_follow(path)?;
+    let mut pending = list(&current)?;
+    let mut above: Vec<Above> = Vec::new();
+    let mut first_error = None;
+    loop {
+        let Some(name) = pending.pop() else {
+            let Some(level) = above.pop() else {
+                break;
+            };
+            let parent = open_at(&current, c"..", libc::O_RDONLY)?;
+            let metadata = parent.metadata()?;
+            if (metadata.dev(), metadata.ino()) != (level.device, level.inode) {
+                return Err(std::io::Error::other(
+                    "a folder moved while its workspace was being deleted",
+                ));
+            }
+            current = parent;
+            pending = level.pending;
+            if let Err(error) = unlink_at(&current, &level.below, true) {
+                first_error.get_or_insert(error);
+            }
+            continue;
+        };
+        if unlink_at(&current, &name, false).is_ok() || unlink_at(&current, &name, true).is_ok() {
+            continue;
+        }
+        // A folder that is not empty, or something that cannot be deleted.
+        let entered = open_folder(&current, &name).and_then(|folder| {
+            let names = list(&folder)?;
+            Ok((folder, names))
+        });
+        match entered {
+            Ok((folder, names)) => {
+                let metadata = current.metadata()?;
+                above.push(Above {
+                    device: metadata.dev(),
+                    inode: metadata.ino(),
+                    pending: std::mem::replace(&mut pending, names),
+                    below: name,
+                });
+                current = folder;
+            }
+            Err(error) => {
+                first_error.get_or_insert(error);
+            }
+        }
+    }
+    drop(current);
+    if let Some(error) = first_error {
+        return Err(error);
+    }
+    let name = CString::new(path.as_os_str().as_bytes()).map_err(|_| ErrorKind::InvalidInput)?;
+    // SAFETY: `name` is a valid C string.
+    if unsafe { libc::rmdir(name.as_ptr()) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(unix))]
+fn remove_tree(path: &Path) -> std::io::Result<()> {
+    match fs::remove_dir_all(path) {
+        Err(error) if error.kind() != ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
+
+/// Marks a workspace as the one the runner keeps signing state in. It lies
+/// beside the workspaces.
+fn signing_marker(workspace: &Path) -> Option<PathBuf> {
+    let name = workspace.file_name()?.to_str()?;
+    Some(
+        workspace
+            .parent()?
+            .join(format!("{SIGNING_MARKER_PREFIX}{name}")),
+    )
+}
+
+const SIGNING_MARKER_PREFIX: &str = ".signing-";
 
 struct OpenIosCleanupJournal {
     journal: IosCleanupJournal,
@@ -3245,11 +3573,23 @@ fn reconcile_stale_workspaces_with(
     for entry in entries {
         let entry = entry?;
         let file_name = entry.file_name();
-        if !file_name.to_str().is_some_and(is_runner_workspace_name) {
+        let Some(file_name) = file_name.to_str() else {
+            continue;
+        };
+        if let Some(marked) = file_name.strip_prefix(SIGNING_MARKER_PREFIX) {
+            // A marker whose workspace is gone marks nothing.
+            if !parent.join(marked).exists() {
+                let _ = fs::remove_file(entry.path());
+            }
+            continue;
+        }
+        if !is_runner_workspace_name(file_name) {
             continue;
         }
         let workspace = entry.path();
-        let metadata = fs::symlink_metadata(&workspace)?;
+        let Ok(metadata) = fs::symlink_metadata(&workspace) else {
+            continue;
+        };
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
@@ -3260,28 +3600,50 @@ fn reconcile_stale_workspaces_with(
         // A process that outlived its build, such as a Gradle daemon, can make
         // the deleted folder again with ordinary permissions. Only this account
         // can write in the private parent, so it is removed like any other.
-        anyhow::ensure!(
-            metadata.is_dir(),
-            "runner workspace {} is not a directory",
-            workspace.display()
-        );
+        let marker = signing_marker(&workspace);
+        let is_signing = metadata.is_dir()
+            && marker.as_ref().is_some_and(|marker| {
+                fs::symlink_metadata(marker).is_ok_and(|metadata| metadata.is_file())
+            });
 
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&workspace, fs::Permissions::from_mode(0o700))?;
+        // Only the signing workspace has a cleanup journal of the runner's.
+        // What cannot be deleted is reported and tried again at the next pass.
+        if is_signing {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&workspace, fs::Permissions::from_mode(0o700))?;
+            }
+            match open_ios_cleanup_journal(&workspace) {
+                Ok(Some(journal)) => {
+                    if let Err(error) = validate_ios_cleanup_journal(&workspace, &journal.journal) {
+                        eprintln!(
+                            "Warning: ignoring an iOS cleanup journal in {} that the runner did not write: {error:#}",
+                            workspace.display()
+                        );
+                    } else {
+                        reconcile_journal(&workspace, &journal.journal)?;
+                        journal.remove()?;
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => eprintln!(
+                    "Warning: ignoring an unreadable iOS cleanup journal in {}: {error:#}",
+                    workspace.display()
+                ),
+            }
         }
-
-        if let Some(journal) = open_ios_cleanup_journal(&workspace)? {
-            reconcile_journal(&workspace, &journal.journal)?;
-            journal.remove()?;
-        }
-        fs::remove_dir_all(&workspace).with_context(|| {
-            format!(
-                "failed to remove stale runner workspace {}",
+        match remove_tree(&workspace) {
+            Ok(()) => {
+                if let Some(marker) = marker {
+                    let _ = remove_file_if_exists(&marker);
+                }
+            }
+            Err(error) => eprintln!(
+                "Warning: failed to remove stale runner workspace {}: {error}",
                 workspace.display()
-            )
-        })?;
+            ),
+        }
     }
     Ok(())
 }
@@ -3289,8 +3651,7 @@ fn reconcile_stale_workspaces_with(
 fn reconcile_stale_runner_mutations() -> anyhow::Result<()> {
     // ponytail: one process per runner account; add a process lease if replicas become supported.
     let runner_root = prepare_runner_workspace_root()?;
-    reconcile_stale_workspaces_with(&runner_root, |workspace, journal| {
-        validate_ios_cleanup_journal(workspace, journal)?;
+    reconcile_stale_workspaces_with(&runner_root, |_, journal| {
         cleanup_ios_signing_state(journal)
     })
 }
@@ -4185,6 +4546,9 @@ fn remove_possible_secrets(dir: &Path) -> std::io::Result<()> {
 /// Deletes a build's workspace when dropped.
 struct WorkspaceCleanup {
     path: PathBuf,
+    /// Whether this is the signing workspace, which stays while its journal
+    /// says the keychain is still to be cleaned up.
+    signing: bool,
 }
 
 impl WorkspaceCleanup {
@@ -4194,11 +4558,12 @@ impl WorkspaceCleanup {
     /// The output waits in a workspace of its own, so the runner deletes it at
     /// the next start if it stops before.
     fn delete_all_but_output(self, runner_id: &str) -> Option<WorkspaceCleanup> {
-        if self.path.join(IOS_CLEANUP_JOURNAL).exists() {
+        if self.signing && self.path.join(IOS_CLEANUP_JOURNAL).exists() {
             return None;
         }
         let output = WorkspaceCleanup {
             path: create_private_workspace_in(self.path.parent()?, runner_id).ok()?,
+            signing: false,
         };
         try_mark_no_spotlight_index(&output.path);
         let mut moved = 0;
@@ -4230,20 +4595,25 @@ impl WorkspaceCleanup {
 
 impl Drop for WorkspaceCleanup {
     fn drop(&mut self) {
-        if self.path.join(IOS_CLEANUP_JOURNAL).exists() {
+        if self.signing && self.path.join(IOS_CLEANUP_JOURNAL).exists() {
             eprintln!(
                 "Warning: retaining workspace {} for iOS signing reconciliation",
                 self.path.display()
             );
             return;
         }
-        if self.path.exists()
-            && let Err(e) = fs::remove_dir_all(&self.path)
-        {
-            eprintln!(
+        match remove_tree(&self.path) {
+            Ok(()) => {
+                if self.signing
+                    && let Some(marker) = signing_marker(&self.path)
+                {
+                    let _ = remove_file_if_exists(&marker);
+                }
+            }
+            Err(e) => eprintln!(
                 "Warning: failed to clean up workspace {}: {e}",
                 self.path.display()
-            );
+            ),
         }
     }
 }
@@ -4529,8 +4899,12 @@ fn read_fvmrc_version(workspace: &Path) -> anyhow::Result<Option<String>> {
 
 /// The version name from `pubspec.yaml` (`version: 1.4.0+12` gives `1.4.0`),
 /// when the workspace root has one.
+/// The most the runner reads of a settings file in a build's workspace.
+const WORKSPACE_CONFIG_LIMIT: u64 = 1024 * 1024;
+
 fn read_pubspec_version_name(workspace: &Path) -> Option<String> {
-    pubspec_version_name(&fs::read_to_string(workspace.join("pubspec.yaml")).ok()?)
+    let raw = take_workspace_file(workspace, "pubspec.yaml", WORKSPACE_CONFIG_LIMIT, false)?;
+    pubspec_version_name(&String::from_utf8(raw).ok()?)
 }
 
 fn pubspec_version_name(raw: &str) -> Option<String> {
@@ -5117,8 +5491,6 @@ async fn execute_build(
         file_size_budgets,
     )
     .await;
-    let build_output =
-        cleanup.and_then(|cleanup| cleanup.delete_all_but_output(&rjob.config.runner_id));
     // A build that ended before its last step still has its VM. A canceled
     // or timed-out build may have stopped tools mid-write, so its caches are
     // not saved.
@@ -5129,6 +5501,9 @@ async fn execute_build(
             .is_some_and(|error| error.downcast_ref::<BuildTerminated>().is_some());
         shutdown_build_vm(vm, !terminated, false, rjob, log_seq).await;
     }
+    // Only once the VM is gone, so that nothing changes meanwhile.
+    let build_output =
+        cleanup.and_then(|cleanup| cleanup.delete_all_but_output(&rjob.config.runner_id));
     // Error text reaches the build record and the runner log, so mask it too.
     let result = result.map_err(|error| {
         if error.downcast_ref::<BuildTerminated>().is_some() {
@@ -5265,7 +5640,8 @@ async fn execute_step_retry(
     // When the build took a retried upload's destination from `.oore.yaml`,
     // the file at the build's commit decides it again; retrying without it
     // could upload to the settings' track instead of the file's. Otherwise
-    // only release notes kept in the repository need the source.
+    // only release notes or a store listing kept in the repository need the
+    // source.
     let publish_from_file = job
         .config_snapshot
         .get(oore_contract::RETRY_PUBLISH_FROM_FILE)
@@ -5275,7 +5651,15 @@ async fn execute_step_retry(
         || (retry_steps.iter().any(|step| step == PUBLISH_PLAY_STEP)
             && publish_plan.google_play.as_ref().is_some_and(|play| {
                 play.release_notes == oore_contract::GooglePlayReleaseNotesSource::RepoFiles
-            }));
+                    || play.listing_dir.is_some()
+            }))
+        || (retry_steps
+            .iter()
+            .any(|step| step == PUBLISH_APP_STORE_STEP)
+            && publish_plan
+                .app_store
+                .as_ref()
+                .is_some_and(|app_store| app_store.config.listing_dir.is_some()));
     if needs_source {
         run_checkout(job, rjob, None, log_seq, workspace, authority, steps).await?;
     }
@@ -5532,6 +5916,7 @@ async fn execute_build_steps(
     try_mark_no_spotlight_index(&workspace);
     *cleanup = Some(WorkspaceCleanup {
         path: workspace.clone(),
+        signing: false,
     });
     let signing_workspace =
         match create_private_workspace_in(&runner_workspace_root, &rjob.config.runner_id) {
@@ -5539,8 +5924,14 @@ async fn execute_build_steps(
             Err(error) => return (vec![], Err(error.into())),
         };
     try_mark_no_spotlight_index(&signing_workspace);
+    if let Some(marker) = signing_marker(&signing_workspace)
+        && let Err(error) = write_private_atomic(&marker, &marker.with_extension("tmp"), b"", true)
+    {
+        return (vec![], Err(error.into()));
+    }
     let _signing_cleanup = WorkspaceCleanup {
         path: signing_workspace.clone(),
+        signing: true,
     };
     let authority = Arc::new(BuildAuthorityState::default());
 
@@ -6717,6 +7108,13 @@ async fn rehearse_app_store(
             format!("{error:#}"),
         ));
     }
+    if let Err(error) = app_store_screenshots(workspace, &plan.config) {
+        checks.push(rehearsal_block(
+            "asc_listing",
+            "App Store Connect would refuse the screenshots",
+            format!("{error:#}"),
+        ));
+    }
     let key_dir = signing_workspace.join(".oore").join("asc-keys");
     checks.push(
         match app_store_upload::validate_ipa(ipa, &plan.credentials, &key_dir).await {
@@ -6841,7 +7239,7 @@ async fn run_rehearsal_steps(
                     if let Some(metadata) = ios_artifact_metadata
                         && signed_ipa_path.is_some()
                     {
-                        let (findings, skipped) =
+                        let (findings, skipped, _) =
                             app_store_number_preflight(rjob, workspace, metadata).await;
                         number_checks.extend(findings.into_iter().map(|finding| RehearsalCheck {
                             code: finding.code.to_string(),
@@ -7118,6 +7516,24 @@ async fn run_publish_steps(
         }
         Err(_) => None,
     };
+    // A screenshot Apple would refuse stops the build before Google Play has
+    // the Android half of the release.
+    if google_play.is_some()
+        && runs(PUBLISH_APP_STORE_STEP)
+        && built(BuildPlatform::Ios)
+        && let Ok(Some(app_store)) = &publish_plan.app_store
+        && let Err(error) = app_store_screenshots(workspace, &app_store.config)
+    {
+        return Err(fail_publish_step(
+            rjob,
+            log_seq,
+            steps,
+            (PUBLISH_APP_STORE_STEP, APP_STORE_TITLE),
+            format!("{error:#}"),
+            file_publish.testflight.is_some(),
+        )
+        .await);
+    }
     if let Some(play) = google_play.as_ref() {
         let step_name = PUBLISH_PLAY_STEP;
         let started = now_unix();
@@ -7198,12 +7614,13 @@ async fn run_publish_steps(
             (Some(ipa), Some(metadata)) => 'upload: {
                 let key_dir = signing_workspace.join(".oore").join("asc-keys");
                 let mut findings = app_store_upload::preflight_findings(workspace);
-                let (number_findings, skipped) =
-                    if app_store.config.preflight == oore_contract::PublishPreflight::Off {
-                        (Vec::new(), None)
-                    } else {
-                        app_store_number_preflight(rjob, workspace, metadata).await
-                    };
+                let check_number =
+                    app_store.config.preflight != oore_contract::PublishPreflight::Off;
+                let (number_findings, skipped, number_was_free) = if check_number {
+                    app_store_number_preflight(rjob, workspace, metadata).await
+                } else {
+                    (Vec::new(), None, false)
+                };
                 findings.extend(number_findings.into_iter().map(|finding| finding.detail));
                 if let Some(skipped) = skipped {
                     rjob.stdout(
@@ -7238,6 +7655,20 @@ async fn run_publish_steps(
                     },
                     None => None,
                 };
+                let build_number = metadata
+                    .pointer("/ios_app/build_number")
+                    .and_then(serde_json::Value::as_str);
+                if let Err(error) = send_app_store_screenshots(
+                    rjob,
+                    log_seq,
+                    workspace,
+                    signing_workspace,
+                    &app_store.config,
+                )
+                .await
+                {
+                    break 'upload Err(error.context("failed to send the App Store screenshots"));
+                }
                 // Once altool starts, Apple may get the build; don't start
                 // it for a build that has already stopped.
                 match rjob.check_active(authority).await {
@@ -7245,7 +7676,7 @@ async fn run_publish_steps(
                         "The build stopped before the App Store Connect upload started; nothing was uploaded",
                     )),
                     Ok(()) => tokio::select! {
-                        uploaded = app_store_upload::upload_ipa(ipa, &app_store.credentials, &key_dir) => {
+                        uploaded = app_store_upload::upload_ipa(ipa, build_number, number_was_free, &app_store.credentials, &key_dir) => {
                             uploaded.and_then(|message| {
                                 app_store_upload::publish_result(metadata, &app_store.config, release_notes)
                                     .map(|result| (message, RunnerPublishResult { listing, ..result }))
@@ -7284,6 +7715,63 @@ async fn run_publish_steps(
         .await?;
     }
 
+    Ok(())
+}
+
+/// The repository's screenshots for an App Store upload, checked. `None`
+/// unless the file turns `screenshots` on for an upload to the App Store.
+fn app_store_screenshots(
+    workspace: &Path,
+    config: &oore_contract::AppStorePublishConfig,
+) -> anyhow::Result<Option<store_images::AppStoreScreenshots>> {
+    if !config.screenshots || config.destination != oore_contract::AppStoreDestination::AppStore {
+        return Ok(None);
+    }
+    let dir = config
+        .listing_dir
+        .as_deref()
+        .context("`screenshots` needs `listing_dir`, the folder with the store listing")?;
+    store_images::read_app_store_screenshots(workspace, dir).map(Some)
+}
+
+/// Stores the repository's App Store screenshots with the build, for the
+/// daemon to set on the version before it asks for review: the version may
+/// not exist yet, and Apple takes minutes to process the upload.
+async fn send_app_store_screenshots(
+    rjob: RunnerJob<'_>,
+    log_seq: &mut BuildLogCursor,
+    workspace: &Path,
+    signing_workspace: &Path,
+    config: &oore_contract::AppStorePublishConfig,
+) -> anyhow::Result<()> {
+    let Some(found) = app_store_screenshots(workspace, config)? else {
+        return Ok(());
+    };
+    let shots = &found.shots;
+    let archive = signing_workspace
+        .join(".oore")
+        .join(store_images::APP_STORE_ARCHIVE_NAME);
+    store_images::pack_app_store_screenshots(&found, &archive)?;
+    upload_artifact_file(
+        rjob,
+        &archive,
+        "generic",
+        store_images::APP_STORE_ARCHIVE_NAME,
+        serde_json::json!({ "kind": oore_contract::APP_STORE_SCREENSHOTS_KIND }),
+    )
+    .await?;
+    for set in shots.chunk_by(|a, b| (&a.locale, a.display_type) == (&b.locale, b.display_type)) {
+        rjob.stdout(
+            log_seq,
+            &format!(
+                "[oore-publish] {} for {} ({}) go with the version when Oore prepares it for review",
+                set[0].display_type,
+                set[0].locale,
+                set.len()
+            ),
+        )
+        .await;
+    }
     Ok(())
 }
 
@@ -7394,12 +7882,20 @@ fn read_vm_image_config(
     workspace: &Path,
 ) -> anyhow::Result<Option<(String, oore_contract::VmImageConfig)>> {
     let path = workspace.join(oore_contract::VM_IMAGE_CONFIG_PATH);
-    let raw = match fs::read_to_string(&path) {
-        Ok(raw) => raw,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(error).with_context(|| format!("failed to read {}", path.display()));
-        }
+    // The file has to be the repository's own, not a link.
+    let read = take_workspace_file(
+        workspace,
+        oore_contract::VM_IMAGE_CONFIG_PATH,
+        WORKSPACE_CONFIG_LIMIT,
+        false,
+    );
+    let raw = match read.map(String::from_utf8) {
+        Some(Ok(raw)) => raw,
+        None if fs::symlink_metadata(&path).is_err() => return Ok(None),
+        _ => anyhow::bail!(
+            "failed to read {}: it must be a text file of at most 1 MB in the repository, not a link",
+            path.display()
+        ),
     };
     let config = oore_contract::parse_vm_image_yaml(&raw)
         .map_err(|error| anyhow::anyhow!("Invalid {}: {error}", path.display()))?;
@@ -7828,11 +8324,16 @@ async fn push_shared_image(
 /// IPA's own number, then what App Store Connect already has, read through
 /// the daemon with the pipeline's key. Returns the findings and, when App
 /// Store Connect could not be read, a note saying those checks were skipped.
+/// Last, whether App Store Connect was read and does not have the number.
 async fn app_store_number_preflight(
     rjob: RunnerJob<'_>,
     workspace: &Path,
     metadata: &serde_json::Value,
-) -> (Vec<app_store_preflight::NumberFinding>, Option<String>) {
+) -> (
+    Vec<app_store_preflight::NumberFinding>,
+    Option<String>,
+    bool,
+) {
     let app = &metadata["ios_app"];
     let field = |key: &str| app[key].as_str().unwrap_or_default().trim().to_string();
     let (bundle_id, version, build_number) = (
@@ -7843,7 +8344,7 @@ async fn app_store_number_preflight(
     let source = app_store_preflight::build_number_source(workspace, &build_number);
     let mut findings = app_store_preflight::local_findings(source, &version, &build_number);
     if bundle_id.is_empty() || version.is_empty() || !findings.is_empty() {
-        return (findings, None);
+        return (findings, None, false);
     }
     let read = async {
         let resp = rjob
@@ -7871,6 +8372,7 @@ async fn app_store_number_preflight(
                 Some(format!(
                     "Could not check App Store Connect for {version} ({build_number}): {error:#}"
                 )),
+                false,
             );
         }
     };
@@ -7880,6 +8382,7 @@ async fn app_store_number_preflight(
             Some(format!(
                 "Could not check App Store Connect for {version} ({build_number}): {reason}"
             )),
+            false,
         );
     }
     findings.extend(app_store_preflight::store_findings(
@@ -7888,7 +8391,8 @@ async fn app_store_number_preflight(
         &build_number,
         &store,
     ));
-    (findings, None)
+    let free = store.app_found && findings.is_empty();
+    (findings, None, free)
 }
 
 /// Waits between attempts to record a store upload: about two minutes in all,
@@ -7933,19 +8437,8 @@ async fn remove_leftover_device(workspace: &Path, step_stem: &str) {
     let _ = tokio::time::timeout(Duration::from_secs(60), command.status()).await;
 }
 
-/// The capture a device step saved. The step controls the workspace, so a
-/// link, or a path that leaves the workspace, is refused: the runner would
-/// upload one of its own files.
-fn device_capture_path(workspace: &Path, file_name: &str) -> Option<PathBuf> {
-    let path = workspace.join(devices::CAPTURES_SUBDIR).join(file_name);
-    if !fs::symlink_metadata(&path).ok()?.is_file() {
-        return None;
-    }
-    let resolved = path.canonicalize().ok()?;
-    resolved
-        .starts_with(workspace.canonicalize().ok()?)
-        .then_some(resolved)
-}
+/// The largest failure screenshot the runner uploads.
+const DEVICE_CAPTURE_LIMIT: u64 = 64 * 1024 * 1024;
 
 /// Uploads the screenshot a failed device step saved, as a build artifact,
 /// since the build stops before the artifacts step.
@@ -7956,9 +8449,25 @@ async fn upload_device_capture(
     step_stem: &str,
 ) {
     let file_name = format!("{step_stem}.png");
-    let Some(path) = device_capture_path(workspace, &file_name) else {
+    // The upload reads a copy, which the build no longer changes.
+    let relative = format!("{}/{file_name}", devices::CAPTURES_SUBDIR);
+    let Some(bytes) = take_workspace_file(workspace, &relative, DEVICE_CAPTURE_LIMIT, true) else {
         return;
     };
+    let Some(copy) = workspace
+        .parent()
+        .and_then(|parent| create_private_workspace_in(parent, &rjob.config.runner_id).ok())
+        .map(|path| WorkspaceCleanup {
+            path,
+            signing: false,
+        })
+    else {
+        return;
+    };
+    let path = copy.path.join(&file_name);
+    if fs::write(&path, bytes).is_err() {
+        return;
+    }
     let name = format!("device-failure-{file_name}");
     let line = match upload_artifact_file(
         rjob,
@@ -7972,7 +8481,7 @@ async fn upload_device_capture(
         Ok(()) => format!("[oore-device] Uploaded the failure screenshot as the artifact {name}"),
         Err(error) => format!("[oore-device] Could not upload the failure screenshot: {error:#}"),
     };
-    let _ = fs::remove_file(&path);
+    drop(copy);
     rjob.stdout(log_seq, &line).await;
 }
 
@@ -8022,26 +8531,24 @@ fn copy_declared_test_report(
     stem: &str,
 ) -> Result<(), String> {
     let source = workspace.join(report);
-    if !source.is_file() {
+    if fs::symlink_metadata(&source).is_err() {
         return Err(format!(
             "step '{step_name}' declares reports.tests {report}, but the file was not written"
         ));
     }
-    let resolved = match (source.canonicalize(), workspace.canonicalize()) {
-        (Ok(s), Ok(w)) if s.starts_with(&w) => s,
-        _ => {
-            return Err(format!(
-                "step '{step_name}' declares reports.tests {report}, which resolves outside the workspace"
-            ));
-        }
-    };
-    // The collector skips larger reports anyway; do not copy them first.
-    if fs::metadata(&resolved).map_or(0, |meta| meta.len()) > test_reports::MAX_REPORT_FILE_BYTES {
+    // The report is read once, with no link followed. The collector skips
+    // larger reports anyway.
+    let Some(bytes) = take_workspace_file(
+        workspace,
+        report,
+        test_reports::MAX_REPORT_FILE_BYTES,
+        false,
+    ) else {
         return Err(format!(
-            "step '{step_name}' declares reports.tests {report}, which is larger than {} MiB and is skipped",
+            "step '{step_name}' declares reports.tests {report}, which is a link, leaves the workspace or is larger than {} MiB, and is skipped",
             test_reports::MAX_REPORT_FILE_BYTES / (1024 * 1024)
         ));
-    }
+    };
     let extension = source
         .extension()
         .and_then(|ext| ext.to_str())
@@ -8060,12 +8567,11 @@ fn copy_declared_test_report(
             _ => Ok(()),
         })
         .and_then(|_| {
-            let mut from = fs::File::open(&resolved)?;
             let mut to = OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&target)?;
-            std::io::copy(&mut from, &mut to)
+            to.write_all(&bytes)
         })
         .map(|_| ())
         .map_err(|error| format!("could not read reports.tests {report}: {error}"))
@@ -9207,9 +9713,12 @@ async fn scan_and_upload_artifacts(
                 .and_then(|name| name.to_str())
                 .unwrap_or("app.app");
             // A device and a simulator bundle can share a name.
-            let package_dir = workspace
-                .join(".oore-artifacts")
-                .join(artifacts.len().to_string());
+            let packages = workspace.join(".oore-artifacts");
+            // The packages stay in the workspace.
+            if fs::symlink_metadata(&packages).is_ok() && !is_folder_not_link(&packages) {
+                fs::remove_file(&packages)?;
+            }
+            let package_dir = packages.join(artifacts.len().to_string());
             fs::create_dir_all(&package_dir)?;
             let package_path = package_dir.join(format!("{bundle_name}.zip"));
             let status = tokio::process::Command::new("ditto")
@@ -10119,7 +10628,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(
-            error.contains("larger than 64 MiB and is skipped"),
+            error.contains("larger than 64 MiB, and is skipped"),
             "{error}"
         );
         assert!(!reports.join("Huge-declared.json").exists());
@@ -10196,21 +10705,25 @@ mod tests {
         let workspace = TempDir::new("oore-capture-ws");
         let captures = workspace.join(super::devices::CAPTURES_SUBDIR);
         workspace.write(".oore/device-captures/ok.png", "png");
-        assert!(super::device_capture_path(workspace.path(), "ok.png").is_some());
+        let take = |name: &str| {
+            super::take_workspace_file(
+                workspace.path(),
+                &format!("{}/{name}", super::devices::CAPTURES_SUBDIR),
+                1024,
+                true,
+            )
+        };
+        assert_eq!(take("ok.png").as_deref(), Some(&b"png"[..]));
+        workspace.write(".oore/device-captures/big.png", "x".repeat(1025));
+        assert_eq!(take("big.png"), None, "over the limit");
 
         symlink(&secret, captures.join("ui.png")).unwrap();
-        assert_eq!(
-            super::device_capture_path(workspace.path(), "ui.png"),
-            None,
-            "linked file"
-        );
+        assert_eq!(take("ui.png"), None, "linked file");
+        assert!(secret.exists(), "only the link goes");
         std::fs::remove_dir_all(&captures).unwrap();
         symlink(outside.path(), &captures).unwrap();
-        assert_eq!(
-            super::device_capture_path(workspace.path(), "ui.png"),
-            None,
-            "linked directory"
-        );
+        assert_eq!(take("ui.png"), None, "linked directory");
+        assert!(secret.exists(), "nothing outside is deleted");
     }
 
     #[cfg(unix)]
@@ -11566,6 +12079,7 @@ mod workspace_cleanup_tests {
 
         let cleanup = WorkspaceCleanup {
             path: workspace.clone(),
+            signing: false,
         };
         let output = cleanup.delete_all_but_output("r1").unwrap();
         assert_eq!(
@@ -11603,7 +12117,11 @@ mod workspace_cleanup_tests {
         let root = TempDir::new("oore-workspace-drop");
         let path = create_project_workspace_in(root.path(), "r1", "p1").unwrap();
         write(&path, "build/a.class");
-        let output = WorkspaceCleanup { path }.delete_all_but_output("r1");
+        let output = WorkspaceCleanup {
+            path,
+            signing: false,
+        }
+        .delete_all_but_output("r1");
         assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
         drop(output);
         assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
@@ -11612,10 +12130,13 @@ mod workspace_cleanup_tests {
     #[test]
     fn a_workspace_with_a_signing_journal_stays_whole() {
         let root = TempDir::new("oore-workspace-journal");
-        let path = create_project_workspace_in(root.path(), "r1", "p1").unwrap();
+        let path = create_private_workspace_in(root.path(), "r1").unwrap();
         write(&path, IOS_CLEANUP_JOURNAL);
         write(&path, "build/a.class");
-        let cleanup = WorkspaceCleanup { path: path.clone() };
+        let cleanup = WorkspaceCleanup {
+            path: path.clone(),
+            signing: true,
+        };
         assert!(cleanup.delete_all_but_output("r1").is_none());
         assert_eq!(files(&path).len(), 2);
     }

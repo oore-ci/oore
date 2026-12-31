@@ -684,7 +684,11 @@ pub async fn download_local_artifact(
         .map(|range| format!("bytes {}-{}/{size}", range.start, range.end - 1));
     let range = range.unwrap_or(0..size);
     let length = range.end - range.start;
-    let disposition = format!("attachment; filename=\"{}\"", payload.file_name);
+    // Quotes and backslashes in a name are escaped.
+    let disposition = format!(
+        "attachment; filename=\"{}\"",
+        payload.file_name.replace(['"', '\\'], "_")
+    );
     let body = payload
         .into_body(range)
         .await

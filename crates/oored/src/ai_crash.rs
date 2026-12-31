@@ -424,10 +424,11 @@ pub async fn explain_crash(
         .fetch_one(&state.db)
         .await
         .map_err(map_store_error(failed))?;
-    let crash = Source::open(&state, &key.project_id, query.store)
-        .await?
-        .crash(&key.crash_id, None)
-        .await?;
+    let crash_id = key.crash_id.as_str();
+    let crash = Source::ask(&state, &key.project_id, query.store, |source| async move {
+        source.crash(crash_id, None).await
+    })
+    .await?;
     let Some(stack) = crash.stack_trace.clone() else {
         return Err(conflict(
             "crash_without_trace",

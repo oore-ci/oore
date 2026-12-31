@@ -104,6 +104,7 @@ pub(crate) async fn resolve_branch_commit(
                 "log",
                 "-1",
                 "--format=%H%x1f%s",
+                "--end-of-options",
                 &format!("refs/heads/{branch}^{{commit}}"),
                 "--",
             ])

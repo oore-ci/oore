@@ -139,7 +139,7 @@ pub(crate) const CATALOG: &[CodeAdvice] = &[
     advice(
         "permission_denied",
         false,
-        "Your role in this app does not allow this. Ask an app maintainer or an instance admin for access.",
+        "Your role does not allow this. For something in an app, a maintainer does it signed in (their API tokens cannot); otherwise ask the owner or an admin.",
     ),
     advice(
         "insufficient_role",
@@ -376,6 +376,11 @@ pub(crate) const CATALOG: &[CodeAdvice] = &[
         "publish_secret_missing",
         false,
         "Add the store credential the pipeline's publish step names, then try again.",
+    ),
+    advice(
+        "signing_expired",
+        false,
+        "Replace the expired certificate or profile, then run the build again.",
     ),
     advice(
         "signing_identity_missing",

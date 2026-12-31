@@ -173,6 +173,14 @@ impl fmt::Display for CliError {
 
 impl std::error::Error for CliError {}
 
+/// A usage error with `message` unless what was passed is `fine`.
+pub(crate) fn check_usage(fine: bool, message: impl Into<String>) -> anyhow::Result<()> {
+    if fine {
+        return Ok(());
+    }
+    Err(CliError::usage(message).into())
+}
+
 /// The exit code for a failed HTTP answer.
 pub(crate) fn exit_for_status(status: u16) -> u8 {
     match status {

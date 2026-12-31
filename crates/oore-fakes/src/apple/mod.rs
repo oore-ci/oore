@@ -21,6 +21,7 @@ mod errors;
 mod provisioning;
 mod release;
 mod render;
+mod screenshots;
 mod spec;
 mod state;
 mod store;
@@ -34,7 +35,7 @@ use axum::body::Bytes;
 use axum::extract::{Query, State as Held};
 use axum::http::{HeaderMap, HeaderValue, Method, Uri};
 use axum::response::{IntoResponse, Response};
-use axum::routing::post;
+use axum::routing::{post, put};
 use serde_json::{Map, Value, json};
 
 use crate::common::{Served, Shared, bearer, header_text, json as answer, serve};
@@ -86,6 +87,10 @@ impl Apple {
         let router = Router::new()
             .route("/stand-in/altool/upload", post(altool::upload))
             .route("/stand-in/altool/validate", post(altool::validate))
+            .route(
+                "/stand-in/screenshots/{id}/{part}",
+                put(screenshots::receive),
+            )
             .fallback(dispatch)
             .with_state(core);
         Self {
@@ -104,6 +109,7 @@ impl Apple {
         let now = self.now();
         release::tick(&mut state.db, now);
         testflight::tick(&mut state.db, now);
+        screenshots::tick(&mut state, now);
         state
     }
 
@@ -570,6 +576,29 @@ impl Apple {
             .and_then(|known| known.str("whatsNew").map(str::to_string))
     }
 
+    /// The version's screenshots of one display type in a language, in the
+    /// order shown: each file name with its `assetDeliveryState`.
+    pub fn screenshots(
+        &self,
+        version_id: &str,
+        locale: &str,
+        display_type: &str,
+    ) -> Vec<(String, String)> {
+        screenshots::shown(&self.locked().db, version_id, locale, display_type)
+    }
+
+    /// Makes Apple's processing of every screenshot with this file name
+    /// fail, or work again with no reason.
+    pub fn fail_screenshot(&self, file_name: &str, reason: Option<&str>) {
+        let mut state = self.locked();
+        match reason {
+            Some(reason) => state
+                .bad_screenshots
+                .insert(file_name.to_string(), reason.to_string()),
+            None => state.bad_screenshots.remove(file_name),
+        };
+    }
+
     /// The version's phased release, as [`Apple::resource`] gives it.
     pub fn phased_release(&self, version_id: &str) -> Option<Value> {
         self.locked()
@@ -648,6 +677,8 @@ async fn dispatch(
     let mut state = core.state.lock().unwrap();
     release::tick(&mut state.db, now);
     testflight::tick(&mut state.db, now);
+    screenshots::tick(&mut state, now);
+    state.origin.clone_from(&origin);
     let caller = match state.keys.verify(
         bearer(&headers).as_deref(),
         now,
@@ -860,6 +891,14 @@ fn change(
             release::update_localization(state, id, entity)
         }
         "DELETE /v1/appStoreVersionLocalizations/{id}" => release::delete_localization(state, id),
+        "POST /v1/appScreenshotSets" => screenshots::create_set(state, entity),
+        "DELETE /v1/appScreenshotSets/{id}" => screenshots::delete_set(state, id),
+        "PATCH /v1/appScreenshotSets/{id}/relationships/appScreenshots" => {
+            screenshots::reorder(state, id, linked)
+        }
+        "POST /v1/appScreenshots" => screenshots::create(state, entity),
+        "PATCH /v1/appScreenshots/{id}" => screenshots::update(state, now, id, entity),
+        "DELETE /v1/appScreenshots/{id}" => screenshots::delete(state, id),
         "POST /v1/appStoreReviewDetails" => release::create_review_detail(state, entity),
         "PATCH /v1/appStoreReviewDetails/{id}" => release::update_review_detail(state, id, entity),
         "POST /v1/appStoreVersionPhasedReleases" => release::create_phased(state, entity),
