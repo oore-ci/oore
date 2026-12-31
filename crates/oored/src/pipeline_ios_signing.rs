@@ -2084,6 +2084,8 @@ pub(crate) async fn job_ios_signing(
 }
 
 #[cfg(test)]
+mod job_tests;
+#[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -2093,9 +2095,15 @@ mod tests {
     const KEY: [u8; 32] = [7u8; 32];
 
     /// A self-signed certificate and key as a .p12, like one Apple issues.
-    fn test_p12(serial: &str) -> (Vec<u8>, String) {
+    pub(super) fn test_p12(serial: &str) -> (Vec<u8>, String) {
+        p12_with_life(serial, "30")
+    }
+
+    /// `test_p12`, valid for `days`: with 0 it has expired by the time it is read.
+    fn p12_with_life(serial: &str, days: &str) -> (Vec<u8>, String) {
         let dir = tempfile::tempdir().unwrap();
         let key = dir.path().join("key.pem");
+        let request = dir.path().join("request.pem");
         let cert = dir.path().join("cert.pem");
         let p12 = dir.path().join("cert.p12");
         let run = |args: &[&str]| {
@@ -2104,18 +2112,28 @@ mod tests {
         };
         run(&[
             "req",
-            "-x509",
+            "-new",
             "-newkey",
             "rsa:2048",
             "-nodes",
-            "-days",
-            "30",
             "-subj",
             "/CN=iPhone Distribution: Test",
-            "-set_serial",
-            &format!("0x{serial}"),
             "-keyout",
             key.to_str().unwrap(),
+            "-out",
+            request.to_str().unwrap(),
+        ]);
+        run(&[
+            "x509",
+            "-req",
+            "-in",
+            request.to_str().unwrap(),
+            "-signkey",
+            key.to_str().unwrap(),
+            "-days",
+            days,
+            "-set_serial",
+            &format!("0x{serial}"),
             "-out",
             cert.to_str().unwrap(),
         ]);
@@ -2207,7 +2225,10 @@ mod tests {
 
     impl FakeTeam {
         async fn new(serial: &str) -> Self {
-            let (p12, password) = test_p12(serial);
+            Self::issuing(test_p12(serial), serial).await
+        }
+
+        async fn issuing((p12, password): (Vec<u8>, String), serial: &str) -> Self {
             let metadata = parse_p12_metadata(p12.clone(), password.clone())
                 .await
                 .unwrap();
@@ -2378,6 +2399,40 @@ mod tests {
         team.issued.lock().unwrap().clear();
         obtain(&pool, "pl3", "shared-issuer", &team).await;
         assert_eq!(team.created.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn an_expired_certificate_of_the_team_is_not_reused() {
+        let pool = ios_pool().await;
+        insert_signing(&pool, &KEY, "pl1", Some("team")).await;
+        insert_signing(&pool, &KEY, "pl2", Some("team")).await;
+        // Apple still lists it.
+        let team = FakeTeam::issuing(p12_with_life("E1E2E3", "0"), "E1E2E3").await;
+        obtain(&pool, "pl1", "shared-issuer", &team).await;
+        obtain(&pool, "pl2", "shared-issuer", &team).await;
+        assert_eq!(team.created.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn only_an_expired_certificate_that_oore_made_is_thrown_away() {
+        let inspect = async |mode, (p12, password): (Vec<u8>, String)| {
+            let mut warnings = Vec::new();
+            let p12 = Some(encode_b64(&p12));
+            let kept = inspect_stored_p12("pl1", mode, p12, Some(password), &mut warnings)
+                .await
+                .unwrap()
+                .p12_base64
+                .is_some();
+            (kept, warnings.join("\n"))
+        };
+        let (kept, warnings) = inspect(IosSigningMode::Api, p12_with_life("E4E5E6", "0")).await;
+        assert!(!kept);
+        assert!(warnings.contains("has expired"), "{warnings}");
+        let (kept, _) = inspect(IosSigningMode::Api, test_p12("E4E5E6")).await;
+        assert!(kept);
+        // Nobody but the owner can bring back one they uploaded.
+        let (kept, _) = inspect(IosSigningMode::Hybrid, p12_with_life("E4E5E6", "0")).await;
+        assert!(kept);
     }
 
     #[test]
