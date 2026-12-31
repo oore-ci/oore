@@ -741,6 +741,9 @@ mod tests {
         assert_eq!(config.track, "internal");
         assert_eq!(config.package_name.as_deref(), Some("com.example.app"));
         assert_eq!(updated_at, 7);
+        let planned = job_google_play(&pool, "b1", "pl1").await.unwrap().unwrap();
+        assert_eq!(planned.service_account_secret, "PLAY");
+        assert_eq!(planned.track, "internal");
     }
 
     #[tokio::test]

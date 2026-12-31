@@ -1995,7 +1995,7 @@ pub(crate) async fn job_ios_signing(
         .clone()
         .ok_or_else(|| missing("iOS signing is enabled but team_id is missing"))?;
     let p12_filename = settings.p12_filename.clone().ok_or_else(|| {
-        missing("iOS signing is enabled but p12 filename is missing (run iOS signing sync)")
+        missing("iOS signing is enabled but p12 filename is missing; name an identity under `signing` in the workflow file")
     })?;
     let p12_base64 = decrypt_secret(
         settings.p12_encrypted.as_deref(),
@@ -2003,7 +2003,7 @@ pub(crate) async fn job_ios_signing(
         "Failed to load iOS certificate",
     )?
     .ok_or_else(|| {
-        missing("iOS signing is enabled but p12 payload is missing (run iOS signing sync)")
+        missing("iOS signing is enabled but p12 payload is missing; name an identity under `signing` in the workflow file")
     })?;
     let p12_password = decrypt_secret(
         settings.p12_password_encrypted.as_deref(),
@@ -2011,16 +2011,16 @@ pub(crate) async fn job_ios_signing(
         "Failed to load iOS certificate password",
     )?
     .ok_or_else(|| {
-        missing("iOS signing is enabled but p12 password is missing (run iOS signing sync)")
+        missing("iOS signing is enabled but p12 password is missing; name an identity under `signing` in the workflow file")
     })?;
 
     let p12_bytes = decode_b64(&p12_base64).map_err(log_internal_err(
         "incomplete_signing_profile",
-        "Stored iOS signing certificate payload is invalid; run iOS signing sync",
+        "Stored iOS signing certificate payload is invalid; name an identity under `signing` in the workflow file",
     ))?;
     parse_p12_metadata(p12_bytes, p12_password.clone())
         .await
-        .map_err(log_internal_err("incomplete_signing_profile", "Stored iOS signing certificate password does not match certificate payload; run iOS signing sync"))?;
+        .map_err(log_internal_err("incomplete_signing_profile", "Stored iOS signing certificate password does not match certificate payload; name an identity under `signing` in the workflow file"))?;
 
     let active_bundle_ids: HashSet<String> = parse_bundle_ids(&settings.bundle_ids_json)
         .into_iter()
@@ -2285,6 +2285,54 @@ mod tests {
             .unwrap();
         insert_shared_key(&pool, &KEY, "team").await;
         pool
+    }
+
+    /// Nothing can change these settings any more, but a pipeline saved with
+    /// them keeps signing its builds.
+    #[tokio::test]
+    async fn a_pipeline_saved_with_files_from_apple_still_signs_its_builds() {
+        let pool = ios_pool().await;
+        sqlx::raw_sql(
+            "CREATE TABLE IF NOT EXISTS builds (id TEXT PRIMARY KEY, config_snapshot TEXT); \
+             INSERT INTO builds (id, config_snapshot) VALUES ('b1', '{}');",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        insert_signing(&pool, &KEY, "pl1", None).await;
+        let (p12, password) = test_p12("77");
+        let p12 = base64::engine::general_purpose::STANDARD.encode(p12);
+        let enc = |value: &str| crypto::encrypt(value, &KEY).unwrap();
+        sqlx::query(
+            "UPDATE pipeline_ios_signing_settings SET team_id = 'TEAM123456', \
+             bundle_ids_json = '[\"com.coin\"]', p12_filename = 'dist.p12', \
+             p12_encrypted = ?1, p12_password_encrypted = ?2 WHERE pipeline_id = 'pl1'",
+        )
+        .bind(enc(&p12))
+        .bind(enc(&password))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO pipeline_ios_provisioning_profiles \
+             (id, pipeline_id, bundle_id, profile_filename, profile_encrypted, created_at, updated_at) \
+             VALUES ('pp1', 'pl1', 'com.coin', 'coin.mobileprovision', ?1, 0, 0)",
+        )
+        .bind(enc("UFJPRg=="))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let bundle = job_ios_signing(&pool, &KEY, "pl1", "b1")
+            .await
+            .unwrap()
+            .bundle
+            .expect("the build gets the pipeline's own files");
+        assert_eq!(bundle.mode, IosSigningMode::Api);
+        assert_eq!(bundle.team_id, "TEAM123456");
+        assert_eq!(bundle.p12_base64, p12);
+        assert_eq!(bundle.provisioning_profiles.len(), 1);
+        assert_eq!(bundle.provisioning_profiles[0].profile_base64, "UFJPRg==");
     }
 
     #[tokio::test]

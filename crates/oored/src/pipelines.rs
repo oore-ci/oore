@@ -604,7 +604,6 @@ fn row_to_pipeline(row: &sqlx::sqlite::SqliteRow) -> Pipeline {
         project_id: row.get("project_id"),
         name: row.get("name"),
         config_path: row.get("config_path"),
-        config_path_explicit: true,
         execution_config,
         trigger_config,
         concurrency,
@@ -698,7 +697,6 @@ pub async fn create_pipeline(
     let concurrency = req.concurrency.unwrap_or_default();
     refuse_errors("invalid_concurrency", &validate_concurrency(&concurrency))?;
 
-    // `config_path_explicit` is deprecated and ignored: the path is the file.
     let config_path = req
         .config_path
         .unwrap_or_else(|| ".oore.yaml".to_string())
@@ -785,7 +783,6 @@ pub async fn create_pipeline(
         project_id,
         name: name.to_string(),
         config_path,
-        config_path_explicit: true,
         execution_config,
         trigger_config,
         concurrency,
@@ -1264,7 +1261,6 @@ pub async fn update_pipeline(
         pipeline.name = trimmed.to_string();
     }
 
-    // `config_path_explicit` is deprecated and ignored: the path is the file.
     if let Some(config_path) = req.config_path {
         pipeline.config_path = config_path.trim().to_string();
     }

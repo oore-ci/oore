@@ -5205,10 +5205,6 @@ pub struct Pipeline {
     /// The repository file this pipeline builds from. When it is
     /// `.oore.yaml` and missing, a legacy `.oore.yml` is read instead.
     pub config_path: String,
-    /// Deprecated: always true. `config_path` always names the file.
-    #[serde(default = "default_true")]
-    #[cfg_attr(feature = "openapi", schema(required = true, deprecated))]
-    pub config_path_explicit: bool,
     #[serde(default)]
     #[cfg_attr(feature = "openapi", schema(required = true))]
     pub execution_config: PipelineExecutionConfig,
@@ -5256,10 +5252,6 @@ pub struct CreatePipelineRequest {
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub config_path: Option<String>,
-    /// Deprecated and ignored: `config_path` always names the file.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "openapi", schema(deprecated))]
-    pub config_path_explicit: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub execution_config: Option<PipelineExecutionConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -5284,10 +5276,6 @@ pub struct UpdatePipelineRequest {
     pub name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub config_path: Option<String>,
-    /// Deprecated and ignored: `config_path` always names the file.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "openapi", schema(deprecated))]
-    pub config_path_explicit: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub execution_config: Option<PipelineExecutionConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -5354,10 +5342,6 @@ pub struct ListAllPipelinesResponse {
 pub struct ValidatePipelineRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub config_path: Option<String>,
-    /// Deprecated and ignored: `config_path` always names the file.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "openapi", schema(deprecated))]
-    pub config_path_explicit: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub execution_config: Option<PipelineExecutionConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]

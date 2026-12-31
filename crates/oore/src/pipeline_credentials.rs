@@ -204,6 +204,8 @@ pub(crate) struct ProjectCredentials {
     /// instance's when the session may list them.
     pub secrets: BTreeSet<String>,
     pub pipeline_listed: bool,
+    /// The workflow the named pipeline picks. `None` when it runs them all.
+    pub pipeline_workflow: Option<String>,
     pub instance_listed: bool,
     /// The app's environments by key and store, when the session may list
     /// them.
@@ -410,16 +412,21 @@ pub(crate) fn plan_every_workflow(config: &RepositoryConfig) -> anyhow::Result<V
     };
     workflows
         .into_iter()
-        .map(|workflow| {
-            config
-                .plan(PlanRequest {
-                    workflow,
-                    selected_platforms: None,
-                    build_play_bundle: false,
-                })
-                .map_err(anyhow::Error::msg)
-        })
+        .map(|workflow| plan_workflow(config, workflow))
         .collect()
+}
+
+fn plan_workflow(
+    config: &RepositoryConfig,
+    workflow: Option<&str>,
+) -> anyhow::Result<PipelinePlan> {
+    config
+        .plan(PlanRequest {
+            workflow,
+            selected_platforms: None,
+            build_play_bundle: false,
+        })
+        .map_err(anyhow::Error::msg)
 }
 
 async fn load_project_credentials(
@@ -479,6 +486,7 @@ async fn load_project_credentials(
                 .map(|secret| secret.name),
         );
         credentials.pipeline_listed = true;
+        credentials.pipeline_workflow = detail.pipeline.workflow;
     }
     let instance: Option<ListSecretsResponse> = api
         .send_unless_forbidden(
@@ -523,7 +531,7 @@ pub(crate) async fn validate_against_project(
     pipeline: Option<&str>,
     connection: &ApiConnectionArgs,
 ) -> anyhow::Result<ProjectCheck> {
-    let plans = plan_every_workflow(config)?;
+    let mut plans = plan_every_workflow(config)?;
     let api = Api::connect(connection)?;
     let project_id = &crate::ops::app_id(&api, app).await?;
     let pipeline_id = match pipeline {
@@ -531,6 +539,11 @@ pub(crate) async fn validate_against_project(
         None => None,
     };
     let project = load_project_credentials(&api, project_id, pipeline_id.as_deref()).await?;
+    // The file's other workflows may name secrets of the pipelines that run
+    // them, which this one neither has nor needs.
+    if let Some(workflow) = project.pipeline_workflow.as_deref() {
+        plans = vec![plan_workflow(config, Some(workflow))?];
+    }
     let outcome = check_credentials(config, &plans, &project, project_id);
     for note in &outcome.notes {
         eprintln!("note: {note}");
@@ -714,6 +727,7 @@ workflows:
             ],
             secrets: BTreeSet::from(["PLAY_RELEASE".to_string()]),
             pipeline_listed: false,
+            pipeline_workflow: None,
             instance_listed: true,
             environments: None,
         };
@@ -749,6 +763,7 @@ workflows:
             ],
             secrets: BTreeSet::new(),
             pipeline_listed: true,
+            pipeline_workflow: None,
             instance_listed: true,
             environments: None,
         };
@@ -812,6 +827,7 @@ workflows:
         let project = ProjectCredentials {
             secrets: BTreeSet::from(["SENTRY_DSN".to_string(), "API_TOKEN".to_string()]),
             pipeline_listed: true,
+            pipeline_workflow: None,
             instance_listed: true,
             ..ProjectCredentials::default()
         };
