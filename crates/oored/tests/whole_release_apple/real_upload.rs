@@ -60,15 +60,32 @@ async fn runner_for_ios(oore: &Oore, owner: &Api) -> Runner {
 /// 1.1.0 (7) from a repository with en-US release notes, and a real runner
 /// that has the stand-in `xcrun`.
 async fn with_a_real_runner(publish: &str) -> Stage {
-    with_files_and_a_real_runner(publish, &[("notes/en-US.txt", b"Faster sync.\n")]).await
+    with_a_real_runner_and_key(publish, Role::Admin).await
+}
+
+async fn with_a_real_runner_and_key(publish: &str, role: Role) -> Stage {
+    start(
+        publish,
+        &[(
+            "notes/en-US.txt",
+            b"Faster sync.
+",
+        )],
+        role,
+    )
+    .await
 }
 
 /// The same, with `files` in the repository beside its `.oore.yaml`.
 pub async fn with_files_and_a_real_runner(publish: &str, files: &[(&str, &[u8])]) -> Stage {
+    start(publish, files, Role::Admin).await
+}
+
+async fn start(publish: &str, files: &[(&str, &[u8])], role: Role) -> Stage {
     let file = pipeline_that_builds(&next_ipa(), publish);
     let mut all: Vec<(&str, &[u8])> = vec![(".oore.yaml", file.as_bytes())];
     all.extend(files);
-    let stage = Stage::start_with_files(&all, Role::Admin).await;
+    let stage = Stage::start_with_files(&all, role).await;
     stage.apple.add_live_version(&stage.apple_app, "1.0.0", "1");
     let runner = runner_for_ios(&stage.oore, &stage.owner).await;
     write_fake_xcrun(&runner.tools_dir, &stage.apple);
@@ -188,6 +205,55 @@ async fn the_runner_uploads_for_testflight_and_the_group_gets_the_build() {
         .resource("builds", &at_apple)
         .expect("the build");
     assert_eq!(build["relationships"]["betaGroups"], json!([group]));
+}
+
+/// The two `publish` blocks and the key role that the docs' "Deliver to
+/// TestFlight and the App Store" gives the reader. The second one also names
+/// the notes, which Apple wants for an update of a live app, as the guide says.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_publish_blocks_of_the_testflight_guide_work_with_an_app_manager_key() {
+    let testflight = async {
+        let stage = with_a_real_runner_and_key(
+            "{ app_store: { destination: testflight, groups: [Internal QA] } }",
+            Role::AppManager,
+        )
+        .await;
+        let group = stage
+            .apple
+            .add_beta_group(&stage.apple_app, "Internal QA", true, false);
+        let ended = build(&stage).await;
+        assert_eq!(ended.status, "succeeded", "{}", ended.json);
+        let release = release_of(&stage, &ended).await;
+        assert_eq!(release["state"], "processing");
+        let at_apple = stage.build_at_apple(&next_ipa());
+        stage.apple.finish_processing(&at_apple, Processed::Valid);
+        let detail = stage
+            .follow(id(&release), "in TestFlight", left_processing)
+            .await;
+        assert_eq!(detail["release"]["state"], "complete", "{detail}");
+        let build = stage
+            .apple
+            .resource("builds", &at_apple)
+            .expect("the build");
+        assert_eq!(build["relationships"]["betaGroups"], json!([group]));
+    };
+    let app_store = async {
+        let stage = with_a_real_runner_and_key(
+            "{ app_store: { destination: app_store, submit_for_review: true, release_notes_dir: notes } }",
+            Role::AppManager,
+        )
+        .await;
+        let ended = build(&stage).await;
+        assert_eq!(ended.status, "succeeded", "{}", ended.json);
+        let release = release_of(&stage, &ended).await;
+        let at_apple = stage.build_at_apple(&next_ipa());
+        stage.apple.finish_processing(&at_apple, Processed::Valid);
+        let detail = stage
+            .follow(id(&release), "submitted", left_processing)
+            .await;
+        assert_eq!(detail["release"]["state"], "in_review", "{detail}");
+    };
+    tokio::join!(testflight, app_store);
 }
 
 /// Apple already has 1.1.0 (7). With the pre-flight off, altool is the one

@@ -4,8 +4,10 @@
 //! account secret or stored App Store Connect key, and the package or bundle
 //! ID. Its pipelines then only pick a track. A pipeline can still keep its own
 //! credentials (a named Play secret, or `upload_with_signing_key` for App
-//! Store Connect); those are listed as overrides. Without a connection,
-//! pipelines keep working with their own settings as before.
+//! Store Connect). Those are listed as overrides, for Google Play also while
+//! the app has no connection: that is how `oore pipeline validate` knows they
+//! can upload. Without a connection, pipelines keep working with their own
+//! settings as before.
 
 use std::sync::Arc;
 
@@ -155,34 +157,32 @@ async fn key_fingerprint(pool: &SqlitePool, key_id: &str) -> sqlx::Result<Option
 async fn overrides(
     pool: &SqlitePool,
     project_id: &str,
-    play: Option<&str>,
+    app_secret: &str,
     app_store: bool,
 ) -> sqlx::Result<Vec<ProjectStoreOverride>> {
-    let mut found = Vec::new();
-    if let Some(app_secret) = play {
-        let rows: Vec<(String, String, String)> = sqlx::query_as(
-            "SELECT p.id, p.name, trim(json_extract(t.config, '$.service_account_secret')) \
-             FROM pipeline_publish_targets t JOIN pipelines p ON p.id = t.pipeline_id \
-             WHERE p.project_id = ?1 AND t.store = 'google_play' AND json_valid(t.config) \
-               AND trim(COALESCE(json_extract(t.config, '$.service_account_secret'), '')) \
-                   NOT IN ('', ?2) \
-             ORDER BY p.name, p.id",
+    let rows: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT p.id, p.name, trim(json_extract(t.config, '$.service_account_secret')) \
+         FROM pipeline_publish_targets t JOIN pipelines p ON p.id = t.pipeline_id \
+         WHERE p.project_id = ?1 AND t.store = 'google_play' AND json_valid(t.config) \
+           AND trim(COALESCE(json_extract(t.config, '$.service_account_secret'), '')) \
+               NOT IN ('', ?2) \
+         ORDER BY p.name, p.id",
+    )
+    .bind(project_id)
+    .bind(app_secret)
+    .fetch_all(pool)
+    .await?;
+    let mut found: Vec<_> = rows
+        .into_iter()
+        .map(
+            |(pipeline_id, pipeline_name, secret)| ProjectStoreOverride {
+                pipeline_id,
+                pipeline_name,
+                store: PublishStore::GooglePlay,
+                detail: format!("Uses the secret {secret}"),
+            },
         )
-        .bind(project_id)
-        .bind(app_secret)
-        .fetch_all(pool)
-        .await?;
-        found.extend(
-            rows.into_iter().map(
-                |(pipeline_id, pipeline_name, secret)| ProjectStoreOverride {
-                    pipeline_id,
-                    pipeline_name,
-                    store: PublishStore::GooglePlay,
-                    detail: format!("Uses the secret {secret}"),
-                },
-            ),
-        );
-    }
+        .collect();
     if app_store {
         let rows: Vec<(String, String)> = sqlx::query_as(
             "SELECT p.id, p.name \
@@ -291,7 +291,8 @@ async fn stores_response(
             .as_ref()
             .map(|connection: &ProjectGooglePlayConnection| {
                 connection.service_account_secret.as_str()
-            }),
+            })
+            .unwrap_or_default(),
         app_store.is_some(),
     )
     .await?;

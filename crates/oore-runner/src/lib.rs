@@ -52,7 +52,7 @@ mod store_images;
 mod tart;
 mod test_reports;
 mod toolchain;
-pub use toolchain::android_sdk_root;
+pub use toolchain::{android_sdk_root, version_line};
 
 use ios_entitlements::{Entitlements, ProjectSettings};
 use log_upload::{LogUpload, LogWriter};
