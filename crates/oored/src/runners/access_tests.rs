@@ -114,8 +114,13 @@ async fn a_runner_that_builds_name_or_oore_manages_is_not_removed() {
     let has_builds = (409, "runner_has_builds".to_string());
 
     assert_eq!(remove("mac").await, has_builds);
-    // The history of the ended build still says which runner ran it.
-    w.finish_build("mac", "b1", "succeeded").await;
+    // It stays in the list, but it is taken away: its token stops working.
+    let build = "/v1/runners/mac/jobs/b1/status";
+    let ended = json!({ "status": "succeeded" });
+    assert_eq!(w.send("POST", "mac", build, ended).await.0, 401);
+    // The history of an ended build still says which runner ran it.
+    w.exec("UPDATE builds SET status = 'succeeded' WHERE id = 'b1'")
+        .await;
     assert_eq!(remove("mac").await, has_builds);
     assert_eq!(
         remove("own").await,
