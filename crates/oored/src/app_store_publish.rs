@@ -22,8 +22,8 @@ use tracing::{error, info, warn};
 
 use crate::AppState;
 use crate::app_store_connect::{
-    AppStoreConnect, AscApi, AscBetaDetail, AscError, BuildProcessing,
-    CANCELED_PREVIOUS_SUBMISSION, phased_release_fraction, version_is_editable,
+    AppStoreConnect, AscApi, AscBetaDetail, AscError, BuildProcessing, phased_release_fraction,
+    version_is_editable,
 };
 use crate::apple_api::AppleApiCredentials;
 use crate::crypto;
@@ -959,6 +959,10 @@ struct Step {
     store_status: Option<String>,
     /// Apple's phased release state and day, when this pass read them.
     phased: Option<(Option<String>, Option<i64>)>,
+    /// Whether to go on without notes and store listings that Apple could not
+    /// take now. A short outage only delays them; a long one must not hold
+    /// the release for good.
+    may_skip_texts: bool,
 }
 
 impl Step {
@@ -1051,6 +1055,7 @@ async fn advance(asc: &AppStoreConnect<'_>, link: &LinkRow) -> Result<Step, AscE
                 }
                 BetaReadiness::Failed(reason) => return Ok(step.fail(reason)),
             }
+            step.may_skip_texts = failing_long(link.failing_since, now_unix());
             match config.destination {
                 AppStoreDestination::Testflight => {
                     distribute_testflight(asc, &app_id, &build_id, &beta, &config, step).await
@@ -1169,6 +1174,11 @@ async fn follow_review(
     Ok(step)
 }
 
+/// Whether polls have failed for so long that a release says so.
+fn failing_long(failing_since: Option<i64>, now: i64) -> bool {
+    failing_since.is_some_and(|since| now - since >= BLOCK_AFTER_FAILING_SECS)
+}
+
 async fn distribute_testflight(
     asc: &impl AscApi,
     app_id: &str,
@@ -1183,6 +1193,9 @@ async fn distribute_testflight(
             .set_beta_whats_new(build_id, &note.locale, &note.whats_new)
             .await
         {
+            if !step.may_skip_texts && error.is_not_about_the_request() {
+                return Err(error);
+            }
             warn!(%error, locale = %note.locale, "failed to set TestFlight notes");
             notes_warning = Some(error.0);
         }
@@ -1288,6 +1301,9 @@ async fn distribute_app_store(
             .set_version_whats_new(&version_id, &note.locale, &note.whats_new)
             .await
         {
+            if !step.may_skip_texts && error.is_not_about_the_request() {
+                return Err(error);
+            }
             warn!(%error, locale = %note.locale, "failed to set App Store notes");
             notes_warning = Some(error.0);
         }
@@ -1297,6 +1313,9 @@ async fn distribute_app_store(
     let mut listing_warning = None;
     for listing in &config.listing {
         if let Err(error) = asc.set_version_listing(&version_id, listing).await {
+            if !step.may_skip_texts && error.is_not_about_the_request() {
+                return Err(error);
+            }
             warn!(%error, locale = %listing.locale, "failed to set the App Store listing");
             listing_warning = Some(error.0);
         }
@@ -1565,8 +1584,7 @@ async fn try_record_poll_error(
     let Some((failing_since, notified_error)) = row else {
         return Ok(());
     };
-    let failing_long = failing_since.is_some_and(|since| now - since >= BLOCK_AFTER_FAILING_SECS);
-    if !refusal && !failing_long {
+    if !refusal && !failing_long(failing_since, now) {
         return Ok(());
     }
     if notified_error.as_deref() == Some(message) {
@@ -1911,19 +1929,8 @@ impl AppStoreReleaseClient {
             match action {
                 releases::StoreAction::ReleaseNow => asc.release_version(&version_id).await,
                 releases::StoreAction::Resubmit => {
-                    let cancel_previous = config.cancel_previous_submission;
-                    match asc
-                        .submit_for_review(&app_id, &version_id, cancel_previous)
+                    asc.resubmit(&app_id, &version_id, config.cancel_previous_submission)
                         .await
-                    {
-                        // The other submission is out of the way; nothing
-                        // was submitted yet.
-                        Err(error) if error.0 == CANCELED_PREVIOUS_SUBMISSION => {
-                            asc.submit_for_review(&app_id, &version_id, cancel_previous)
-                                .await
-                        }
-                        result => result,
-                    }
                 }
                 releases::StoreAction::PullFromReview => {
                     asc.cancel_review(&app_id, &version_id).await
@@ -2024,7 +2031,7 @@ impl AppStoreReleaseClient {
         if phased.state == target || phased.state == "COMPLETE" {
             return Ok(());
         }
-        asc.set_phased_release_state(&phased.id, target)
+        phased_release::set_state(&asc, &version_id, &phased.id, target)
             .await
             .map_err(asc_failed)?;
         sqlx::query("UPDATE app_store_release_links SET next_poll_at = ?1 WHERE release_id = ?2")
@@ -2308,6 +2315,11 @@ pub(crate) async fn promote_with(
         ..AppStorePublishConfig::default()
     };
     let mut asc_version_id = None;
+    // No monitor tries a promotion again, and a missing note must not fail it.
+    let step = Step {
+        may_skip_texts: true,
+        ..Step::default()
+    };
     let step = if target.track == APP_STORE_TRACK {
         let version_id = promotion_version(asc, &app_id, &link.version).await?;
         ensure_version_free(
@@ -2327,13 +2339,13 @@ pub(crate) async fn promote_with(
             &link.version,
             Some(version_id),
             &config,
-            Step::wait(0),
+            step,
         )
         .await
     } else {
         config.destination = AppStoreDestination::Testflight;
         config.testflight_groups = track_groups(target.track);
-        distribute_testflight(asc, &app_id, &build_id, &beta, &config, Step::wait(0)).await
+        distribute_testflight(asc, &app_id, &build_id, &beta, &config, step).await
     }
     .map_err(asc_failed)?;
 
@@ -2993,6 +3005,48 @@ mod tests {
         assert_eq!(started.elapsed(), MONITOR_INTERVAL);
     }
 
+    #[tokio::test]
+    async fn notes_wait_for_apple_for_an_hour_and_a_refused_note_holds_nothing_up() {
+        let config = AppStorePublishConfig {
+            testflight_groups: vec!["QA".into()],
+            release_notes: vec![AppStoreReleaseNote {
+                locale: "en-US".into(),
+                whats_new: "Faster sync".into(),
+            }],
+            ..AppStorePublishConfig::default()
+        };
+        let beta = AscBetaDetail::default();
+        let distribute = async |error: AscError, may_skip_texts: bool| {
+            let asc = FakeAsc::default();
+            *asc.notes_error.lock().unwrap() = Some(error);
+            let step = Step {
+                may_skip_texts,
+                ..Step::default()
+            };
+            let step = distribute_testflight(&asc, "app1", "build1", &beta, &config, step).await;
+            (step.map(|step| step.transition.unwrap().2), asc.changes())
+        };
+        let outage = AscError::new("TestFlight notes creation failed (503): down");
+        let key = AscError::refused("TestFlight notes creation failed (401 Unauthorized): no");
+        for error in [outage.clone(), key] {
+            let (step, changes) = distribute(error.clone(), false).await;
+            assert_eq!(step, Err(error));
+            assert!(changes.is_empty(), "nothing goes out without its notes");
+        }
+        let refused = AscError::refused("TestFlight notes creation failed (409): too long");
+        for (error, may_skip_texts) in [(outage, true), (refused, false)] {
+            let (step, changes) = distribute(error, may_skip_texts).await;
+            assert!(step.unwrap().contains("(notes not set: "));
+            assert_eq!(changes, ["add build1 to g-qa"]);
+        }
+        assert!(!failing_long(None, 5000));
+        assert!(!failing_long(
+            Some(5000 - BLOCK_AFTER_FAILING_SECS + 1),
+            5000
+        ));
+        assert!(failing_long(Some(5000 - BLOCK_AFTER_FAILING_SECS), 5000));
+    }
+
     /// The answer to "submit for review" was lost: Apple has the version in
     /// review with this build, and the next try records that and changes
     /// nothing. With another build attached it goes on as before.
@@ -3307,6 +3361,7 @@ mod tests {
 
     #[derive(Default)]
     struct FakeAsc {
+        notes_error: Mutex<Option<AscError>>,
         calls: Mutex<Vec<String>>,
         beta: Mutex<AscBetaDetail>,
         version: Mutex<Option<AscVersion>>,
@@ -3359,6 +3414,9 @@ mod tests {
             Ok(self.beta.lock().unwrap().clone())
         }
         async fn set_beta_whats_new(&self, build_id: &str, locale: &str, _: &str) -> AscResult<()> {
+            if let Some(error) = self.notes_error.lock().unwrap().clone() {
+                return Err(error);
+            }
             self.record(format!("beta notes {build_id} {locale}"));
             Ok(())
         }
@@ -3415,6 +3473,9 @@ mod tests {
             locale: &str,
             _: &str,
         ) -> AscResult<()> {
+            if let Some(error) = self.notes_error.lock().unwrap().clone() {
+                return Err(error);
+            }
             self.record(format!("version notes {version_id} {locale}"));
             Ok(())
         }
@@ -3877,6 +3938,31 @@ mod tests {
             reason.contains("Submit it in App Store Connect"),
             "{reason}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_promotion_goes_on_without_notes_apple_could_not_take_now() {
+        let ctx = PromoCtx::new().await;
+        let (role, actor) = maintainer();
+        ctx.upload().await;
+        for sql in [
+            "UPDATE builds SET version_name = '1.2.0' WHERE id = 'b1'",
+            "INSERT INTO version_release_notes (project_id, version_name, text, source, updated_at) \
+             SELECT project_id, '1.2.0', 'Faster sync', 'manual', 0 FROM builds WHERE id = 'b1'",
+        ] {
+            sqlx::query(sql).execute(&ctx.pool).await.unwrap();
+        }
+        let production = ctx
+            .create_env(&actor, "production", "app_store", false, vec![1.0], false)
+            .await;
+        *ctx.store.asc.notes_error.lock().unwrap() =
+            Some(AscError::new("App Store notes failed (503): down"));
+        let promotion = ctx
+            .promote(&role, &actor, "b1", &production.id)
+            .await
+            .unwrap();
+        let reason = history_reason(&ctx.pool, &promotion.release_id.unwrap()).await;
+        assert!(reason.contains("(notes not set: "), "{reason}");
     }
 
     #[tokio::test]

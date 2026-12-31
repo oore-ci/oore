@@ -21,4 +21,5 @@ mod crashlytics;
 mod installs;
 mod queue;
 mod rollout;
+mod sweep;
 mod vitals;

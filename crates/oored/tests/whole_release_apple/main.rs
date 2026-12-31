@@ -27,5 +27,6 @@ mod monitor;
 mod real_upload;
 mod runner;
 mod stage;
+mod sweep;
 mod upload;
 mod xcrun;
