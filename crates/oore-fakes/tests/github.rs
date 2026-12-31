@@ -66,6 +66,13 @@ impl World {
         self.github.served.shared.clock.now()
     }
 
+    /// Whether the stand-in read `time` off its clock at some moment since
+    /// `asked`, which the test read before it asked. The clock ticks, so a
+    /// test cannot compare with a second reading of its own.
+    fn told_the_time(&self, asked: i64, time: i64) -> bool {
+        (asked..=self.now()).contains(&time)
+    }
+
     /// A JWT for the app, issued `issued` and expiring `expires` seconds
     /// from now.
     fn jwt(&self, issued: i64, expires: i64) -> String {
@@ -178,11 +185,12 @@ async fn an_app_proves_itself_with_a_jwt_of_at_most_ten_minutes() {
         .shared
         .clock
         .advance(Duration::from_secs(541));
+    let asked = world.now();
     let late = world.as_app("GET", "/app", &jwt).await;
     assert_eq!(late.status(), 401);
     // The `Date` header tells GitHub's time, for a caller whose clock is off.
     let date = chrono::DateTime::parse_from_rfc2822(header(&late, "date")).unwrap();
-    assert_eq!(date.timestamp(), world.now());
+    assert!(world.told_the_time(asked, date.timestamp()), "{date}");
 
     // An installation on an enterprise has an account without a login.
     world.github.enterprise("acme-corp");
@@ -261,11 +269,16 @@ async fn a_manifest_code_registers_the_app_once_within_an_hour() {
 async fn an_installation_token_lives_one_hour_and_dies_with_the_installation() {
     let world = World::start().await;
     let path = format!("/app/installations/{}/access_tokens", world.installation);
+    let asked = world.now();
     let created = world.as_app("POST", &path, &world.jwt(-60, 540)).await;
     assert_eq!(created.status(), 201);
     let created = json_of(created).await;
     let expires_at = chrono::DateTime::parse_from_rfc3339(created["expires_at"].as_str().unwrap());
-    assert_eq!(expires_at.unwrap().timestamp(), world.now() + 3600);
+    let expires_at = expires_at.unwrap().timestamp();
+    assert!(
+        world.told_the_time(asked, expires_at - 3600),
+        "{expires_at}"
+    );
     assert_eq!(created["permissions"]["checks"], "write");
     let token = created["token"].as_str().unwrap();
 
@@ -532,13 +545,14 @@ async fn the_primary_rate_limit_refuses_until_its_reset() {
     let world = World::start().await;
     let token = world.token().await;
 
+    let asked = world.now();
     let counted = world.get(&token, "/repos/acme/app").await;
     assert_eq!(header(&counted, "x-ratelimit-limit"), "5000");
     assert_eq!(header(&counted, "x-ratelimit-remaining"), "4999");
     assert_eq!(header(&counted, "x-ratelimit-used"), "1");
     assert_eq!(header(&counted, "x-ratelimit-resource"), "core");
     let reset: i64 = header(&counted, "x-ratelimit-reset").parse().unwrap();
-    assert_eq!(reset, world.now() + 3600);
+    assert!(world.told_the_time(asked, reset - 3600), "{reset}");
 
     // An unchanged answer is a 304 and costs nothing.
     let etag = header(&counted, "etag").to_string();
@@ -553,16 +567,15 @@ async fn the_primary_rate_limit_refuses_until_its_reset() {
     assert_eq!(unchanged.status(), 304);
     assert_eq!(header(&unchanged, "x-ratelimit-used"), "1");
 
+    let asked = world.now();
     world
         .github
         .exhaust_rate_limit(world.installation, Duration::from_secs(120));
     let limited = world.get(&token, "/repos/acme/app").await;
     assert_eq!(limited.status(), 403);
     assert_eq!(header(&limited, "x-ratelimit-remaining"), "0");
-    assert_eq!(
-        header(&limited, "x-ratelimit-reset"),
-        (world.now() + 120).to_string()
-    );
+    let reset: i64 = header(&limited, "x-ratelimit-reset").parse().unwrap();
+    assert!(world.told_the_time(asked, reset - 120), "{reset}");
     assert!(limited.headers().get("retry-after").is_none());
     let body = json_of(limited).await;
     assert!(
