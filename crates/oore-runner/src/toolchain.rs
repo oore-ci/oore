@@ -62,7 +62,10 @@ pub fn version_line(program: &std::ffi::OsStr, output: &str) -> Option<String> {
     if program == "flutter" {
         // On its first run Flutter downloads the Dart SDK and prints that progress first.
         return lines
-            .find(|line| line.starts_with("Flutter "))
+            .find(|line| {
+                line.strip_prefix("Flutter ")
+                    .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+            })
             .map(str::to_string);
     }
     lines
@@ -339,7 +342,7 @@ mod tests {
 
     #[test]
     fn flutter_version_is_read_past_its_first_run_download() {
-        let output = "  % Total    % Received % Xferd\n100  214M  100  214M\nFlutter 3.47.7 • channel stable\nEngine\n";
+        let output = "  % Total    % Received % Xferd\n100  214M  100  214M\nFlutter assets will be downloaded from a mirror.\nFlutter 3.47.7 • channel stable\nEngine\n";
         assert_eq!(
             version_line("flutter".as_ref(), output).as_deref(),
             Some("Flutter 3.47.7 • channel stable")
