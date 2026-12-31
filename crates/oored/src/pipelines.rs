@@ -1407,16 +1407,10 @@ pub async fn delete_pipeline(
     auth: AuthUser,
     Path(pipeline_id): Path<String>,
 ) -> ApiResult<OkResponse> {
-    check_permission(&state.enforcer, &auth.0.role, "pipelines", "delete").await?;
-
     let pool = &state.db;
-    require_pipeline_project_permission(
-        pool,
-        &auth.0,
-        &pipeline_id,
-        ProjectPermission::ManagePipelines,
-    )
-    .await?;
+    // Like deleting the app: a developer edits pipelines but does not delete them.
+    require_pipeline_project_permission(pool, &auth.0, &pipeline_id, ProjectPermission::Delete)
+        .await?;
     let DeletedPipelineFiles {
         artifact_paths,
         screenshot_keys,

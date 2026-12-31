@@ -163,14 +163,59 @@ async fn a_deleted_pipeline_leaves_the_builds_and_files_of_the_apps_other_pipeli
 }
 
 #[tokio::test]
-async fn only_an_apps_maintainers_and_admins_delete_it() {
+async fn an_app_or_pipeline_is_not_deleted_while_a_release_of_it_is_in_progress() {
+    let w = world().await;
+    w.finish_with_output("mac", "b1", "kite.apk").await;
+    w.finish_with_output("mini", "b2", "coin.apk").await;
+    w.exec(RELEASES).await;
+    let set_state = async |state: &str| {
+        sqlx::query("UPDATE releases SET state = ?1 WHERE id = 'r1'")
+            .bind(state)
+            .execute(&w.pool)
+            .await
+            .unwrap();
+    };
+    let before = w.kept().await;
+    for state in ["in_review", "rolling", "blocked"] {
+        set_state(state).await;
+        for path in ["/v1/projects/p1", "/v1/pipelines/pl1"] {
+            for who in ["lead", "owner"] {
+                let (status, refused) = w.delete(who, path).await;
+                assert_eq!(
+                    (status, &refused["code"]),
+                    (409, &json!("releases_in_progress")),
+                    "{path} by {who} with a {state} release: {refused}"
+                );
+            }
+        }
+    }
+    assert_eq!(w.kept().await, before);
+    assert_eq!(w.stored(), ["coin.apk", "kite.apk"]);
+
+    // Halted, nothing goes on in the store. The rollout of the other app,
+    // which is still rolling, does not count.
+    set_state("halted").await;
+    let (status, answer) = w.delete("lead", "/v1/projects/p1").await;
+    assert_eq!(status, 200, "{answer}");
+}
+
+#[tokio::test]
+async fn only_an_apps_maintainers_and_admins_delete_it_or_its_pipelines() {
     let w = world().await;
     w.finish_with_output("mac", "b1", "kite.apk").await;
     let before = w.kept().await;
-    for (who, expected) in [("dev", 403), ("other", 404)] {
-        let (status, answer) = w.delete(who, "/v1/projects/p1").await;
-        assert_eq!(status, expected, "{who}: {answer}");
+    for path in ["/v1/projects/p1", "/v1/pipelines/pl1"] {
+        for (who, expected) in [("dev", 403), ("other", 404)] {
+            let (status, answer) = w.delete(who, path).await;
+            assert_eq!(status, expected, "{path} by {who}: {answer}");
+        }
     }
     assert_eq!(w.kept().await, before);
     assert_eq!(w.stored(), ["kite.apk"]);
+
+    for path in ["/v1/pipelines/pl1", "/v1/projects/p1"] {
+        let (status, answer) = w.delete("lead", path).await;
+        assert_eq!(status, 200, "{path}: {answer}");
+    }
+    assert!(w.stored().is_empty());
 }
