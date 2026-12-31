@@ -15,7 +15,8 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::environments::forget_approver;
 use crate::extractors::AuthUser;
-use crate::project_rbac::ProjectPermission;
+use crate::project_rbac::{ProjectPermission, effective_member_role};
+use crate::session::AuthSource;
 use crate::util::{
     ApiFailure, ApiResult, bad_request, conflict, internal_err, map_store_error, not_found,
     now_unix,
@@ -237,6 +238,37 @@ pub async fn add_project_member(
     ))
 }
 
+/// Whether `user_id` is the only maintainer of the project who can act as one.
+/// A disabled person cannot sign in, a tester is a viewer everywhere, and a
+/// service account acts with API tokens, which are developers at most.
+async fn is_last_maintainer(
+    connection: &mut sqlx::SqliteConnection,
+    project_id: &str,
+    user_id: &str,
+) -> sqlx::Result<bool> {
+    let maintainers: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT u.id, u.role, u.kind FROM project_members pm JOIN users u ON u.id = pm.user_id \
+         WHERE pm.project_id = ?1 AND pm.role = 'maintainer' AND u.status IN ('active', 'invited')",
+    )
+    .bind(project_id)
+    .fetch_all(connection)
+    .await?;
+    let mut acting = maintainers
+        .iter()
+        .filter(|(_, instance_role, kind)| {
+            let source = if kind == "service" {
+                AuthSource::ApiToken
+            } else {
+                AuthSource::Session
+            };
+            matches!(instance_role.as_str(), "owner" | "admin")
+                || effective_member_role(ProjectRole::Maintainer, instance_role, &source)
+                    == ProjectRole::Maintainer
+        })
+        .map(|(id, ..)| id);
+    Ok(acting.next().is_some_and(|id| id == user_id) && acting.next().is_none())
+}
+
 /// `PATCH /v1/projects/{project_id}/members/{user_id}` — update a member's role.
 pub async fn update_project_member(
     State(state): State<Arc<AppState>>,
@@ -275,32 +307,15 @@ pub async fn update_project_member(
         .map_err(map_store_error("Failed to update project member"))?;
 
     // Prevent demoting the last maintainer — would leave project unmanageable
-    if req.role != ProjectRole::Maintainer {
-        let current_role: Option<String> = sqlx::query_scalar(
-            "SELECT role FROM project_members WHERE project_id = ?1 AND user_id = ?2",
-        )
-        .bind(&project_id)
-        .bind(&user_id)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(map_store_error("Failed to check member role"))?;
-
-        if current_role.as_deref() == Some("maintainer") {
-            let maintainer_count: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM project_members WHERE project_id = ?1 AND role = 'maintainer'",
-            )
-            .bind(&project_id)
-            .fetch_one(&mut *tx)
+    if req.role != ProjectRole::Maintainer
+        && is_last_maintainer(&mut tx, &project_id, &user_id)
             .await
-            .map_err(map_store_error("Failed to count the maintainers"))?;
-
-            if maintainer_count <= 1 {
-                return Err(conflict(
-                    "last_maintainer",
-                    "Cannot demote the last maintainer — project would become unmanageable",
-                ));
-            }
-        }
+            .map_err(map_store_error("Failed to count the maintainers"))?
+    {
+        return Err(conflict(
+            "last_maintainer",
+            "Cannot demote the last maintainer — project would become unmanageable",
+        ));
     }
 
     let result = sqlx::query(
@@ -393,30 +408,14 @@ pub async fn remove_project_member(
         .map_err(remove_failed)?;
 
     // Prevent removing the last maintainer — would leave project unmanageable
-    let target_role: Option<String> = sqlx::query_scalar(
-        "SELECT role FROM project_members WHERE project_id = ?1 AND user_id = ?2",
-    )
-    .bind(&project_id)
-    .bind(&user_id)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(map_store_error("Failed to check member role"))?;
-
-    if target_role.as_deref() == Some("maintainer") {
-        let maintainer_count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM project_members WHERE project_id = ?1 AND role = 'maintainer'",
-        )
-        .bind(&project_id)
-        .fetch_one(&mut *tx)
+    if is_last_maintainer(&mut tx, &project_id, &user_id)
         .await
-        .map_err(map_store_error("Failed to count the maintainers"))?;
-
-        if maintainer_count <= 1 {
-            return Err(conflict(
-                "last_maintainer",
-                "Cannot remove the last maintainer — project would become unmanageable",
-            ));
-        }
+        .map_err(map_store_error("Failed to count the maintainers"))?
+    {
+        return Err(conflict(
+            "last_maintainer",
+            "Cannot remove the last maintainer — project would become unmanageable",
+        ));
     }
 
     let result = sqlx::query("DELETE FROM project_members WHERE project_id = ?1 AND user_id = ?2")
@@ -764,6 +763,73 @@ mod tests {
                 "p2/out/maintainer"
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn a_maintainer_who_cannot_act_does_not_count_as_one() {
+        for (who, statement, stands_in) in [
+            // Older data can hold a tester with a higher app role.
+            (
+                "a tester",
+                "UPDATE users SET role = 'qa_viewer' WHERE id = 'dev'",
+                false,
+            ),
+            (
+                "a disabled person",
+                "UPDATE users SET status = 'disabled' WHERE id = 'dev'",
+                false,
+            ),
+            // It signs in with API tokens only, which never manage members.
+            (
+                "a service account",
+                "UPDATE users SET kind = 'service' WHERE id = 'dev'",
+                false,
+            ),
+            (
+                "an invited person",
+                "UPDATE users SET status = 'invited' WHERE id = 'dev'",
+                true,
+            ),
+            (
+                "someone now an admin",
+                "UPDATE users SET role = 'admin' WHERE id = 'dev'",
+                true,
+            ),
+        ] {
+            for (method, body) in [
+                ("PATCH", json!({"role": "developer"})),
+                ("DELETE", Value::Null),
+            ] {
+                let d = daemon().await;
+                for statement in [
+                    "UPDATE project_members SET role = 'maintainer' WHERE id = 'm2'",
+                    statement,
+                ] {
+                    sqlx::query(statement).execute(&d.pool).await.unwrap();
+                }
+                let owner = d.session("own").await;
+                let before = d.members().await;
+                let mai = format!("{MEMBERS}/mai");
+                let (status, answer) = d.send(method, &owner, &mai, body.clone()).await;
+                if stands_in {
+                    assert_eq!(status, 200, "{method} beside {who}: {answer}");
+                    continue;
+                }
+                assert_eq!(status, 409, "{method} beside {who}: {answer}");
+                assert_eq!(answer["code"], "last_maintainer");
+                assert_eq!(d.members().await, before);
+
+                // The one who cannot act can go: the app keeps its maintainer.
+                let dev = format!("{MEMBERS}/dev");
+                let viewer = json!({"role": "viewer"});
+                assert_eq!(d.send("PATCH", &owner, &dev, viewer).await.0, 200, "{who}");
+                assert_eq!(
+                    d.send("DELETE", &owner, &dev, Value::Null).await.0,
+                    200,
+                    "{who}"
+                );
+            }
+        }
     }
 
     #[tokio::test]
