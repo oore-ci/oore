@@ -19,6 +19,9 @@ use crate::util::{ApiFailure, ApiResult, bad_request, log_internal_err, now_unix
 
 const RETENTION_PERMISSION_RESOURCE: &str = "instance_settings";
 
+/// 100 years. No build is that old, so a larger number is a mistake.
+const MAX_RETENTION_DAYS: i64 = 36_500;
+
 fn default_policy() -> RetentionPolicy {
     RetentionPolicy {
         enabled: false,
@@ -50,6 +53,17 @@ fn validate_retention_limits(
             return Err(bad_request(
                 "validation_error",
                 format!("{field} must be at least 1"),
+            ));
+        }
+    }
+    for (field, value) in [
+        ("max_age_days", max_age_days),
+        ("artifact_ttl_days", artifact_ttl_days),
+    ] {
+        if value.is_some_and(|value| value > MAX_RETENTION_DAYS) {
+            return Err(bad_request(
+                "validation_error",
+                format!("{field} must be at most {MAX_RETENTION_DAYS}"),
             ));
         }
     }
@@ -543,6 +557,23 @@ mod tests {
                 }
             }
         }
+        // Later than any build could be from: no limit at all by mistake.
+        for field in ["max_age_days", "artifact_ttl_days"] {
+            for (days, accepted) in [(36_500, 200), (36_501, 400), (i64::MAX, 400)] {
+                let mut instance = instance_policy(50);
+                instance[field] = json!(days);
+                let app = json!({ field: days });
+                for (path, body) in [(INSTANCE, instance), (APP, app)] {
+                    let (status, answer) = call(&daemon, "admin", "PUT", path, Some(body)).await;
+                    assert_eq!(status, accepted, "{path} {field}={days}: {answer}");
+                    if accepted == 400 {
+                        assert_eq!(answer["code"], "validation_error");
+                    }
+                }
+            }
+        }
+        call(&daemon, "admin", "DELETE", APP, None).await;
+        call(&daemon, "admin", "PUT", INSTANCE, Some(instance_policy(50))).await;
         // The cleanup would run without a pause.
         let mut tight = instance_policy(50);
         tight["cleanup_interval_secs"] = json!(0);

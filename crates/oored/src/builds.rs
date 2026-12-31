@@ -2356,7 +2356,11 @@ pub(crate) async fn build_retention(
     let expires_at = (policy.enabled && !kept && !kept_by_release && !kept_by_status)
         .then_some(policy.max_age_days)
         .flatten()
-        .map(|days| row.get::<i64, _>("finished_at") + days * 86_400);
+        // A date out of range is never reached, as without a limit.
+        .and_then(|days| {
+            row.get::<i64, _>("finished_at")
+                .checked_add(days.checked_mul(86_400)?)
+        });
     Ok(Some(oore_contract::BuildRetention {
         kept,
         kept_by_release,
@@ -4072,6 +4076,35 @@ mod tests {
                 .await
                 .unwrap();
         assert!(requested_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn an_age_limit_beyond_any_date_shows_no_removal_date() {
+        let pool = default_pool().await;
+        for statement in [
+            "INSERT INTO builds (id, project_id, pipeline_id, build_number, status, trigger_type, \
+             queued_at, finished_at, created_at, updated_at) \
+             VALUES ('b1', 'p1', 'pl1', 1, 'succeeded', 'manual', 0, 100, 0, 0)",
+            "INSERT INTO retention_policy (id, enabled, max_age_days, cleanup_target, created_at, updated_at) \
+             VALUES (1, 1, 30, 'full', 0, 0)",
+        ] {
+            exec(&pool, statement).await;
+        }
+        let removed_at = async || {
+            build_retention(&pool, "b1")
+                .await
+                .unwrap()
+                .unwrap()
+                .expires_at
+        };
+        assert_eq!(removed_at().await, Some(100 + 30 * 86_400));
+        // Stored before the API refused such a number.
+        exec(
+            &pool,
+            "UPDATE retention_policy SET max_age_days = 9223372036854775807",
+        )
+        .await;
+        assert_eq!(removed_at().await, None);
     }
 
     #[tokio::test]
