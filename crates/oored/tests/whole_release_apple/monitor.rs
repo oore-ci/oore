@@ -840,3 +840,36 @@ async fn a_promoted_testflight_build_is_submitted() {
     assert!(status.is_success(), "{status}: {answer}");
     assert_eq!(stage.apple.submissions(&stage.apple_app).len(), 1);
 }
+
+/// Oore submitted the version, and its database took everything but the
+/// release's next stage. Pulled from review then, the version stays out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_version_pulled_before_its_stage_was_stored_is_not_submitted_again() {
+    let (stage, runner) = with_live_app(MANUAL).await;
+    let database = format!(
+        "sqlite://{}",
+        stage.oore.data_dir().join("oore.db").display()
+    );
+    let database = sqlx::SqlitePool::connect(&database).await.unwrap();
+    let refuse = "CREATE TRIGGER refuse BEFORE UPDATE OF stage ON app_store_release_links \
+                  WHEN OLD.stage = 'distribute' AND NEW.stage = 'review' \
+                  BEGIN SELECT RAISE(ABORT, 'busy'); END";
+    sqlx::query(refuse).execute(&database).await.unwrap();
+    let release = uploaded_and_processed(&stage, &runner, &next_ipa()).await;
+    let in_review = |release: &Value| release["state"] == "in_review";
+    stage.follow(id(&release), "submitted", in_review).await;
+    sqlx::query("DROP TRIGGER refuse")
+        .execute(&database)
+        .await
+        .unwrap();
+
+    stage
+        .owner
+        .release_action(id(&release), "pull_from_review")
+        .await;
+    let out = |release: &Value| release["state"] == "rejected";
+    stage.follow(id(&release), "pulled", out).await;
+    let version = stage.apple.find_version(&stage.apple_app, "1.1.0").unwrap();
+    assert_eq!(stage.apple.version_state(&version), "DEVELOPER_REJECTED");
+    only_submission(&stage);
+}
