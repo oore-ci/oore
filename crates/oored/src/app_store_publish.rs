@@ -963,6 +963,9 @@ struct Step {
     /// take now. A short outage only delays them; a long one must not hold
     /// the release for good.
     may_skip_texts: bool,
+    /// Apple's IDs of the builds of this version that Oore released after this
+    /// one. One of them on the version stays there.
+    newer_builds: Vec<String>,
 }
 
 impl Step {
@@ -997,7 +1000,35 @@ fn gave_up_discovery(link: &LinkRow, now: i64) -> Option<Step> {
     })
 }
 
-async fn advance(asc: &AppStoreConnect<'_>, link: &LinkRow) -> Result<Step, AscError> {
+/// Apple's IDs of the builds of `link`'s version that Oore released after it.
+async fn newer_builds(pool: &SqlitePool, link: &LinkRow) -> sqlx::Result<Vec<String>> {
+    sqlx::query_scalar(
+        "SELECT newer.asc_build_id FROM app_store_release_links newer
+         JOIN app_store_release_links this ON this.release_id = ?1
+         WHERE newer.bundle_id = this.bundle_id AND newer.version = this.version
+           AND newer.asc_build_id <> this.asc_build_id
+           AND (newer.created_at, newer.rowid) > (this.created_at, this.rowid)",
+    )
+    .bind(&link.release_id)
+    .fetch_all(pool)
+    .await
+}
+
+fn superseded(mut step: Step, version: &str) -> Step {
+    step.stage = Some(Stage::Done);
+    step.transition = Some((
+        ReleaseState::Complete,
+        Some(1.0),
+        format!("Superseded: another build is attached to version {version} now"),
+    ));
+    step
+}
+
+async fn advance(
+    pool: &SqlitePool,
+    asc: &AppStoreConnect<'_>,
+    link: &LinkRow,
+) -> Result<Step, AscError> {
     let config: AppStorePublishConfig = serde_json::from_str(&link.config).unwrap_or_default();
     let mut step = Step::wait(POLL_PROCESSING_SECS);
 
@@ -1061,6 +1092,9 @@ async fn advance(asc: &AppStoreConnect<'_>, link: &LinkRow) -> Result<Step, AscE
                     distribute_testflight(asc, &app_id, &build_id, &beta, &config, step).await
                 }
                 AppStoreDestination::AppStore => {
+                    step.newer_builds = newer_builds(pool, link)
+                        .await
+                        .map_err(|error| AscError::new(error.to_string()))?;
                     distribute_app_store(
                         asc,
                         &app_id,
@@ -1128,16 +1162,7 @@ async fn follow_review(
             .await?
             .is_some_and(|attached| attached != *build_id)
     {
-        step.stage = Some(Stage::Done);
-        step.transition = Some((
-            ReleaseState::Complete,
-            Some(1.0),
-            format!(
-                "Superseded: another build is attached to version {} now",
-                link.version
-            ),
-        ));
-        return Ok(step);
+        return Ok(superseded(step, &link.version));
     }
     let mut version_state = asc.version_state(&version_id).await?;
     // Oore submits the version itself: a version still waiting for a
@@ -1278,9 +1303,17 @@ async fn distribute_app_store(
     // Apple may already have this build's version in review: an earlier try
     // submitted it and the answer was lost on the way. Apple refuses every
     // change to such a version, so the steps below would fail for good.
+    let attached = asc.version_build_id(&version_id).await?;
+    // This release may have failed for a while, and a newer one got through.
+    if attached
+        .as_ref()
+        .is_some_and(|attached| step.newer_builds.contains(attached))
+    {
+        return Ok(superseded(step, version));
+    }
     let version_state = asc.version_state(&version_id).await?;
     if matches!(version_state.as_str(), "WAITING_FOR_REVIEW" | "IN_REVIEW")
-        && asc.version_build_id(&version_id).await?.as_deref() == Some(build_id)
+        && attached.as_deref() == Some(build_id)
     {
         step.stage = Some(Stage::Review);
         step.next_poll_in = POLL_REVIEW_SECS;
@@ -1788,7 +1821,7 @@ pub(crate) async fn poll_releases(state: &AppState, client: &reqwest::Client) {
         // Distribute right after processing finishes rather than a minute later.
         let mut current = link;
         for _ in 0..2 {
-            match advance(&asc, &current).await {
+            match advance(&state.db, &asc, &current).await {
                 Ok(step) => {
                     let immediate = step.next_poll_in == 0;
                     let next_stage = step.stage;

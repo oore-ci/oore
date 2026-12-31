@@ -136,7 +136,7 @@ pub(crate) fn explain(store: &str, account: Option<String>, error: &anyhow::Erro
     } else if error.downcast_ref::<InvalidKey>().is_some() {
         problem(Code::KeyInvalid, "This is not a Google service account key")
     } else if let Some(refused) = error.downcast_ref::<TokenRefused>() {
-        if refused.status.is_server_error() {
+        if refused.status.is_server_error() || refused.status == StatusCode::TOO_MANY_REQUESTS {
             retried("Google")
         } else {
             problem(Code::KeyInvalid, "Google did not accept this account's key")
@@ -273,6 +273,15 @@ mod tests {
             Some("https://console.developers.google.com/apis/api/x/overview?project=1")
         );
         assert_eq!(play(503, "busy").code, Code::Unavailable);
+        for (status, code) in [
+            (StatusCode::BAD_REQUEST, Code::KeyInvalid),
+            (StatusCode::TOO_MANY_REQUESTS, Code::Unavailable),
+            (StatusCode::BAD_GATEWAY, Code::Unavailable),
+        ] {
+            let message = "no token".into();
+            let refused = anyhow::Error::new(TokenRefused { status, message });
+            assert_eq!(explain("Google Play", None, &refused).code, code);
+        }
 
         let role = explain_crashlytics(
             "1:42:ios:ab",

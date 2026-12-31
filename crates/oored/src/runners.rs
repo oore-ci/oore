@@ -533,9 +533,15 @@ pub async fn runner_heartbeat(
     }
     update.push(" WHERE id = ").push_bind(&runner_id);
 
+    // A Mac's labels and its decision land together, or the next heartbeat
+    // would no longer see that it has yet to decide.
+    let mut transaction = pool
+        .begin()
+        .await
+        .map_err(crate::util::map_store_error("Failed to update runner"))?;
     let result = update
         .build()
-        .execute(pool)
+        .execute(&mut *transaction)
         .await
         .map_err(crate::util::map_store_error("Failed to update runner"))?;
 
@@ -545,12 +551,16 @@ pub async fn runner_heartbeat(
 
     // The runner Oore starts itself says what it is only here.
     if now_a_mac {
-        async { crate::builds::let_a_mac_decide(&mut *pool.acquire().await?).await }
+        crate::builds::let_a_mac_decide(&mut transaction)
             .await
             .map_err(crate::util::map_store_error(
                 "Failed to update waiting builds",
             ))?;
     }
+    transaction
+        .commit()
+        .await
+        .map_err(crate::util::map_store_error("Failed to update runner"))?;
 
     // A runner reports the purge request it last completed; clear it unless a
     // newer request arrived since.
@@ -1949,18 +1959,26 @@ mod tests {
             .execute(&daemon.pool)
             .await
             .unwrap();
-            let (status, answer) = daemon
-                .request(
-                    "POST",
-                    Some(id),
-                    &format!("/v1/runners/{id}/heartbeat"),
-                    Some(serde_json::json!({
-                        "status": "online",
-                        "capabilities": { "os": os, "arch": "aarch64" },
-                    })),
-                )
-                .await;
-            assert_eq!(status, 200, "{answer}");
+            let heartbeat = async || {
+                let path = format!("/v1/runners/{id}/heartbeat");
+                let body = serde_json::json!({
+                    "status": "online",
+                    "capabilities": { "os": os, "arch": "aarch64" },
+                });
+                daemon.request("POST", Some(id), &path, Some(body)).await.0
+            };
+            // A Mac that could not decide at first does so the next time.
+            if !waits {
+                let refuse = "CREATE TRIGGER refuse BEFORE UPDATE ON builds \
+                              BEGIN SELECT RAISE(ABORT, 'no'); END";
+                sqlx::query(refuse).execute(&daemon.pool).await.unwrap();
+                assert_eq!(heartbeat().await, 500);
+                sqlx::query("DROP TRIGGER refuse")
+                    .execute(&daemon.pool)
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(heartbeat().await, 200);
             let flagged: bool = sqlx::query_scalar(
                 "SELECT json_extract(config_snapshot, '$.queued_without_runners') IS NOT NULL FROM builds",
             )
