@@ -588,6 +588,52 @@ async fn parse_p12_metadata(
     .map_err(|e| anyhow::anyhow!("parse_p12_metadata task panicked: {e}"))?
 }
 
+/// When the last distribution certificate of the p12 ends. One exported after
+/// a renewal can hold the old certificate next to the new one, and Apple's own
+/// certificates too, which the runner tells apart by name as well.
+async fn last_certificate_end(
+    p12_bytes: Vec<u8>,
+    p12_password: String,
+) -> anyhow::Result<Option<i64>> {
+    tokio::task::spawn_blocking(move || {
+        const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
+        let scratch = SigningScratch::new()?;
+        let (cert_path, _) = extract_p12_parts(&scratch, &p12_bytes, &p12_password, false)?;
+        let certificates = fs::read_to_string(cert_path)?;
+        let mut last = None;
+        for certificate in certificates.split(BEGIN).skip(1) {
+            let path = scratch.write_secret(
+                "one.pem",
+                format!("{BEGIN}{certificate}"),
+                "temporary certificate",
+            )?;
+            let output = run_openssl_ok(
+                &[
+                    "x509",
+                    "-in",
+                    &path.to_string_lossy(),
+                    "-noout",
+                    "-subject",
+                    "-enddate",
+                ],
+                "failed to execute openssl x509",
+                "failed to inspect p12 certificate end",
+            )?;
+            let output = String::from_utf8_lossy(&output);
+            let line = |name: &str| output.lines().find_map(|line| line.strip_prefix(name));
+            if !line("subject=").is_some_and(|subject| subject.contains("Distribution")) {
+                continue;
+            }
+            let end = line("notAfter=")
+                .and_then(parse_openssl_time)
+                .ok_or_else(|| anyhow::anyhow!("the p12 certificate names no end"))?;
+            last = last.max(Some(end));
+        }
+        Ok(last)
+    })
+    .await?
+}
+
 /// Imports the p12 into a scratch keychain and checks that it yields a signing
 /// identity. The keychain calls run in-process so neither the p12 password nor
 /// the keychain password ever appears on a process command line.
@@ -1987,42 +2033,39 @@ fn profiles_expired(expired: &[(String, i64)], fix: &str) -> ApiFailure {
     )
 }
 
-/// A library identity's files, checked as a pipeline's own are: an expired
-/// certificate, or no profile left that is valid, fails the build, and an
-/// expired profile next to a valid one is left out. The dates come from the
-/// files and not from what was stored about them. A file that cannot be read
-/// here is the runner's to judge.
+/// Fails the build when its certificate has expired or no profile is left that
+/// is valid, and leaves out an expired profile next to a valid one. The dates
+/// come from the files: `stored_ends`, by bundle ID, counts only for a profile
+/// that cannot be read here.
 async fn without_expired_files(
     mut bundle: RunnerIosSigningBundle,
+    stored_ends: &HashMap<String, i64>,
+    fix: &str,
 ) -> Result<RunnerIosSigningBundle, ApiFailure> {
     let now = now_unix();
     if let Ok(p12) = decode_b64(&bundle.p12_base64)
-        && let Ok(Some(end)) = inspect_p12(p12, bundle.p12_password.clone()).await
+        && let Ok(Some(end)) = last_certificate_end(p12, bundle.p12_password.clone()).await
         && end <= now
     {
-        return Err(certificate_expired(
-            &bundle.p12_filename,
-            end,
-            REPLACE_IN_LIBRARY,
-        ));
+        return Err(certificate_expired(&bundle.p12_filename, end, fix));
     }
     let mut expired = Vec::new();
     let mut valid = Vec::new();
     for profile in bundle.provisioning_profiles {
-        let end = match decode_b64(&profile.profile_base64) {
+        let read = match decode_b64(&profile.profile_base64) {
             Ok(bytes) => parse_provisioning_profile(bytes)
                 .await
                 .ok()
                 .and_then(|parsed| parsed.expires_at),
             Err(_) => None,
         };
-        match end {
+        match read.or_else(|| stored_ends.get(&profile.bundle_id).copied()) {
             Some(end) if end <= now => expired.push((profile.bundle_id, end)),
             _ => valid.push(profile),
         }
     }
     if valid.is_empty() && !expired.is_empty() {
-        return Err(profiles_expired(&expired, REPLACE_IN_LIBRARY));
+        return Err(profiles_expired(&expired, fix));
     }
     bundle.provisioning_profiles = valid;
     Ok(bundle)
@@ -2042,7 +2085,7 @@ pub(crate) async fn job_ios_signing(
         crate::signing_identities::job_ios_bundle(pool, encryption_key, job_id).await?
     {
         return Ok(RunnerIosSigningResponse {
-            bundle: Some(without_expired_files(bundle).await?),
+            bundle: Some(without_expired_files(bundle, &HashMap::new(), REPLACE_IN_LIBRARY).await?),
         });
     }
 
@@ -2062,7 +2105,7 @@ pub(crate) async fn job_ios_signing(
             crate::signing_identities::pipeline_ios_bundle(pool, encryption_key, identity_id)
                 .await?;
         return Ok(RunnerIosSigningResponse {
-            bundle: Some(without_expired_files(bundle).await?),
+            bundle: Some(without_expired_files(bundle, &HashMap::new(), REPLACE_IN_LIBRARY).await?),
         });
     }
 
@@ -2095,44 +2138,29 @@ pub(crate) async fn job_ios_signing(
         "incomplete_signing_profile",
         "Stored iOS signing certificate payload is invalid; name an identity under `signing` in the workflow file",
     ))?;
-    let certificate = parse_p12_metadata(p12_bytes, p12_password.clone())
+    parse_p12_metadata(p12_bytes, p12_password.clone())
         .await
         .map_err(log_internal_err("incomplete_signing_profile", "Stored iOS signing certificate password does not match certificate payload; name an identity under `signing` in the workflow file"))?;
-    let now = now_unix();
-    if let Some(expired_at) = certificate.expires_at.filter(|end| *end <= now) {
-        return Err(certificate_expired(
-            &p12_filename,
-            expired_at,
-            USE_AN_IDENTITY,
-        ));
-    }
 
     let active_bundle_ids: HashSet<String> = parse_bundle_ids(&settings.bundle_ids_json)
         .into_iter()
         .collect();
-    let mut expired = Vec::new();
     let profile_rows: Vec<_> = load_ios_profiles(pool, pipeline_id)
         .await
         .map_err(map_store_error("Failed to load iOS provisioning profiles"))?
         .into_iter()
         .filter(|row| active_bundle_ids.contains(&row.bundle_id))
-        .filter(|row| match row.expires_at {
-            Some(expires_at) if expires_at <= now => {
-                expired.push((row.bundle_id.clone(), expires_at));
-                false
-            }
-            _ => true,
-        })
         .collect();
-    if profile_rows.is_empty() && !expired.is_empty() {
-        return Err(profiles_expired(&expired, USE_AN_IDENTITY));
-    }
     if profile_rows.is_empty() {
         return Err(missing(
             "iOS signing is enabled but no provisioning profiles are configured",
         ));
     }
 
+    let stored_ends: HashMap<String, i64> = profile_rows
+        .iter()
+        .filter_map(|row| Some((row.bundle_id.clone(), row.expires_at?)))
+        .collect();
     let mut provisioning_profiles = Vec::with_capacity(profile_rows.len());
     for row in profile_rows {
         let profile_filename = row.profile_filename.unwrap_or_else(|| {
@@ -2161,17 +2189,18 @@ pub(crate) async fn job_ios_signing(
         });
     }
 
+    let bundle = RunnerIosSigningBundle {
+        enabled: true,
+        mode: parse_mode(&settings.mode),
+        team_id,
+        export_method: IosExportMethod::from_stored(&settings.export_method),
+        p12_filename,
+        p12_base64,
+        p12_password,
+        provisioning_profiles,
+    };
     Ok(RunnerIosSigningResponse {
-        bundle: Some(RunnerIosSigningBundle {
-            enabled: true,
-            mode: parse_mode(&settings.mode),
-            team_id,
-            export_method: IosExportMethod::from_stored(&settings.export_method),
-            p12_filename,
-            p12_base64,
-            p12_password,
-            provisioning_profiles,
-        }),
+        bundle: Some(without_expired_files(bundle, &stored_ends, USE_AN_IDENTITY).await?),
     })
 }
 

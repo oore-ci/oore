@@ -80,11 +80,11 @@ const PATTERNS: &[Pattern] = &[
         ),
     },
     Pattern {
-        needle: "profile that is still valid",
+        needle: "no valid provisioning profile matches bundle id",
         category: "signing",
-        cause: "The app has no provisioning profile that is still valid.",
+        cause: "One of the app's bundle IDs has no valid provisioning profile.",
         fix: Some(
-            "Make a new profile on Apple's developer site and replace the old one on the app's Settings tab.",
+            "Add a profile for the bundle ID the log names on the app's Settings tab. An app extension needs its own.",
         ),
     },
     Pattern {

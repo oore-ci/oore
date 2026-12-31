@@ -2601,8 +2601,8 @@ fn profile_path_for_bundle<'a>(
         .map(|(_, path)| path.as_path())
         .ok_or_else(|| {
             anyhow::anyhow!(
-                "no provisioning profile that is still valid matches bundle ID {bundle_id}; \
-                 add one to the app's signing library, or replace the expired one"
+                "no valid provisioning profile matches bundle ID {bundle_id}; \
+                 add one to the app's signing library, or replace one that expired"
             )
         })
 }

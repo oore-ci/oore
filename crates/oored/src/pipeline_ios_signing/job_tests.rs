@@ -315,3 +315,76 @@ async fn a_wrong_stored_date_does_not_stop_a_build_whose_files_are_valid() {
         assert_eq!(profiles(&pool).await.unwrap(), ["com.example.kite"]);
     }
 }
+
+#[tokio::test]
+async fn a_pipelines_own_profile_counts_by_the_date_in_the_file() {
+    let pool = signed_pipeline().await;
+    for (bundle_id, end, stored) in [
+        ("com.example.kite", VALID, Some(LONG_AGO)),
+        ("com.example.kite.widget", EXPIRED, None),
+    ] {
+        sqlx::query(
+            "UPDATE pipeline_ios_provisioning_profiles SET profile_encrypted = ?1, expires_at = ?2 WHERE id = ?3",
+        )
+        .bind(seal(&encode_b64(&profile(bundle_id, end))))
+        .bind(stored)
+        .bind(bundle_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    assert_eq!(profiles(&pool).await.unwrap(), ["com.example.kite"]);
+}
+
+/// A Keychain export after a renewal holds both certificates.
+#[tokio::test]
+async fn an_old_certificate_next_to_its_renewal_does_not_stop_a_build() {
+    let dir = tempfile::tempdir().unwrap();
+    let openssl = |args: &str| {
+        let output = Command::new("openssl")
+            .current_dir(dir.path())
+            .args(args.split(' '))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    };
+    let (old, password) = expired_p12("ABCDEF");
+    fs::write(dir.path().join("old.p12"), old).unwrap();
+    openssl(&format!(
+        "pkcs12 -in old.p12 -nocerts -nodes -passin pass:{password} -out key.pem"
+    ));
+    openssl(&format!(
+        "pkcs12 -in old.p12 -nokeys -passin pass:{password} -out old.pem"
+    ));
+    let certificate = |name: &str, file: &str| {
+        openssl(&format!(
+            "req -new -x509 -days 30 -subj /CN={name} -key key.pem -out {file}"
+        ));
+    };
+    certificate("Apple_Distribution", "new.pem");
+    certificate("Apple_Authority", "authority.pem");
+    let read = |name: &str| fs::read_to_string(dir.path().join(name)).unwrap();
+    for (first, second, signs) in [
+        ("old.pem", "new.pem", true),
+        ("new.pem", "old.pem", true),
+        ("old.pem", "authority.pem", false),
+    ] {
+        fs::write(
+            dir.path().join("both.pem"),
+            format!("{}\n{}", read(first), read(second)),
+        )
+        .unwrap();
+        openssl("pkcs12 -export -inkey key.pem -in both.pem -out both.p12 -passout pass:both");
+        let p12 = fs::read(dir.path().join("both.p12")).unwrap();
+        let pool = signed_pipeline().await;
+        library_identity(
+            &pool,
+            (p12, "both".into()),
+            &[("com.example.kite", VALID)],
+            LONG_AGO,
+        )
+        .await;
+        sqlx::query(PICKS[0]).execute(&pool).await.unwrap();
+        assert_eq!(profiles(&pool).await.is_ok(), signs, "{first} {second}");
+    }
+}
