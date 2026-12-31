@@ -1923,6 +1923,8 @@ fn checked_file_size_budgets(
 }
 
 #[cfg(test)]
+mod access_tests;
+#[cfg(test)]
 mod held_claim_tests;
 #[cfg(test)]
 mod tests {
