@@ -133,6 +133,32 @@ async fn installed_devices_show_per_version_once_the_app_names_its_reports_bucke
         assert_eq!(app["installs"]["problem"]["code"], "other", "{app}");
     }
 
+    let good = [(first, 42, 390), (first, 41, 10)];
+    write(&google, &good);
+    // Neither does last month's file without its rows.
+    let last = end.format("%Y%m").to_string();
+    google.storage.put_installs(BUCKET, PACKAGE, &last, HEADER);
+    connect(&setup.owner, &setup.app, json!({})).await;
+    let app = play_app(&setup).await;
+    assert_eq!(
+        app["installs"]["days"].as_array().unwrap().len(),
+        3,
+        "{app}"
+    );
+    assert_eq!(app["installs"]["problem"]["code"], "other", "{app}");
+    // With both back, all is well again.
+    write(
+        &google,
+        &[
+            (end - Days::new(1), 41, 400),
+            (end, 41, 300),
+            (end, 42, 100),
+        ],
+    );
+    connect(&setup.owner, &setup.app, json!({})).await;
+    let app = play_app(&setup).await;
+    assert!(app["installs"].get("problem").is_none(), "{app}");
+
     // Without the bucket there is nothing to show.
     connect(&setup.owner, &setup.app, json!({ "reports_bucket": "" })).await;
     let app = play_app(&setup).await;

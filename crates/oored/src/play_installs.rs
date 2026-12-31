@@ -6,7 +6,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap};
 use std::time::Duration;
 
-use chrono::Utc;
+use chrono::{Months, NaiveDate, Utc};
 use oore_contract::{StoreInstalls, StoreProblem, StoreProblemCode, StoreVersionInstalls};
 use oore_google_play::InstallDays;
 use sqlx::SqlitePool;
@@ -174,16 +174,26 @@ async fn unclear_package(pool: &SqlitePool, project_id: &str) -> sqlx::Result<bo
     .await
 }
 
-/// What to keep: the read, unless it ends before the last one did. Then a file
+/// What to keep: the read, unless it lost a day the last one had. Then a file
 /// went missing or lost its rows, and the last numbers are the better ones.
-fn newer(found: StoreInstalls, last: &StoreInstalls) -> anyhow::Result<StoreInstalls> {
-    // Days are ISO dates, which sort as text.
-    match (found.days.last(), last.days.last()) {
-        (Some(end), Some(known)) if end < known => {
-            anyhow::bail!("the install reports now end on {end}, and ended on {known} before")
-        }
-        _ => Ok(found),
+/// The files a read opens on `today` start with the month before.
+fn newer(
+    found: StoreInstalls,
+    last: &StoreInstalls,
+    today: NaiveDate,
+) -> anyhow::Result<StoreInstalls> {
+    let from = (today - Months::new(1)).format("%Y-%m-01").to_string();
+    // Days are ISO dates, which sort as text. Older ones than the first shown
+    // may only have made room for new ones.
+    let full = found.days.len() >= SHOWN_DAYS;
+    let lost =
+        last.days.iter().rev().find(|day| {
+            **day >= from && !found.days.contains(day) && !(full && **day < found.days[0])
+        });
+    if let Some(day) = lost {
+        anyhow::bail!("the install reports no longer have {day}, which they had before");
     }
+    Ok(found)
 }
 
 /// Reads an app's reports and keeps the result. A failed read keeps the last
@@ -222,7 +232,7 @@ pub(crate) async fn refresh(
                     READ_LIMIT.as_secs()
                 ))
             });
-        let found = match read.and_then(|found| newer(found, &last)) {
+        let found = match read.and_then(|found| newer(found, &last, Utc::now().date_naive())) {
             Ok(found) => found,
             Err(error) => {
                 warn!(%error, project_id, app = %package, "Google Play install reports could not be read");
@@ -290,6 +300,33 @@ mod tests {
         assert_eq!(new.shares.last(), Some(&Some(0.25)));
         assert!(new.shares[..13].iter().all(Option::is_none));
         assert_eq!(summary(&InstallDays::new(), &names).days.len(), 0);
+    }
+
+    #[test]
+    fn a_read_that_lost_a_day_does_not_replace_the_last_one() {
+        let of = |days: &[&str]| StoreInstalls {
+            days: days.iter().map(|day| day.to_string()).collect(),
+            ..StoreInstalls::default()
+        };
+        let keeps = |last: &[&str], found: &[&str], today: &str| {
+            newer(of(found), &of(last), today.parse().unwrap()).is_ok()
+        };
+        let both = ["2026-11-30", "2026-12-01"];
+        assert!(keeps(
+            &both,
+            &["2026-11-30", "2026-12-01", "2026-12-02"],
+            "2026-12-05"
+        ));
+        assert!(keeps(&both, &both, "2026-12-05"));
+        assert!(!keeps(&both, &["2026-11-30"], "2026-12-05"));
+        assert!(!keeps(&both, &["2026-12-01"], "2026-12-05"));
+        // November's file is no longer opened in January.
+        assert!(keeps(&both, &["2026-12-01"], "2027-01-31"));
+        // Fourteen newer days push the old ones out.
+        let days: Vec<String> = (2..=15).map(|day| format!("2026-12-{day:02}")).collect();
+        let days: Vec<&str> = days.iter().map(String::as_str).collect();
+        assert!(keeps(&both, &days, "2026-12-18"));
+        assert!(!keeps(&["2026-12-16"], &days, "2026-12-18"));
     }
 
     #[tokio::test]

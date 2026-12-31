@@ -131,7 +131,17 @@ async fn month(
             Err(error) => return Err(error),
         }
     };
-    parse(&decode(&bytes))
+    let days = parse(&decode(&bytes))?;
+    let other = days
+        .keys()
+        .find(|of| (of.year(), of.month()) != (day.year(), day.month()));
+    if let Some(other) = other {
+        anyhow::bail!(
+            "the install report of {} has the day {other}",
+            day.format("%Y-%m")
+        );
+    }
+    Ok(days)
 }
 
 fn may_pass(error: &anyhow::Error) -> bool {
@@ -243,13 +253,18 @@ fn parse(text: &str) -> anyhow::Result<InstallDays> {
         let cells = cells(line);
         let cell = |at: usize| cells.get(at).map(String::as_str).unwrap_or_default();
         // A row without a version code is Google's sum of the rest.
-        let Ok(code) = cell(version).parse::<i64>() else {
+        if cell(version).is_empty() {
             continue;
-        };
-        let (Ok(day), Some(devices)) = (cell(date).parse(), count(cell(installed))) else {
+        }
+        let (Some(code), Ok(day), Some(devices)) = (
+            count(cell(version)),
+            cell(date).parse(),
+            count(cell(installed)),
+        ) else {
             anyhow::bail!(
-                "the install report has a row Oore cannot read: date \"{}\", version {code}, devices \"{}\"",
+                "the install report has a row Oore cannot read: date \"{}\", version \"{}\", devices \"{}\"",
                 cell(date).chars().take(40).collect::<String>(),
+                cell(version).chars().take(40).collect::<String>(),
                 cell(installed).chars().take(40).collect::<String>()
             );
         };
@@ -307,6 +322,7 @@ mod tests {
         );
         for row in [
             "12/01/2026,70,1",
+            "2026-12-01,70.0,5",
             "2026-12-01,70,-5",
             "2026-12-01,70,",
             "2026-12-01,70,9223372036854775807",
