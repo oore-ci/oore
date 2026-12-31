@@ -166,9 +166,19 @@ async fn the_store_shows_the_repositorys_screenshots_and_keeps_the_rest() {
     assert_eq!(shown(&stage, "1.3.0", "en-US"), ["2.png", "3.png"]);
     assert_eq!(shown(&stage, "1.3.0", "de-DE"), ["1.png"]);
 
+    // One more in front, and the kept ones change places.
+    let moved = stage.repo.path.join(DIR).join("en-US");
+    fs::rename(moved.join("2.png"), moved.join("4.png")).unwrap();
+    let before = reserved(&stage);
+    let ipa = commit(&stage, "1.4.0", "10", &[("en-US/0.png", shot(9))]);
+    let release = upload(&stage, &ipa).await;
+    finish(&release).await;
+    assert_eq!(shown(&stage, "1.4.0", "en-US"), ["0.png", "3.png", "2.png"]);
+    assert_eq!(reserved(&stage), before + 1, "only the new one is sent");
+
     let sent = uploads(&stage);
     let clear = picture(640, 960, 4, true);
-    commit(&stage, "1.4.0", "10", &[("en-US/4.png", clear)]);
+    commit(&stage, "1.5.0", "11", &[("en-US/4.png", clear)]);
     let failed = build(&stage).await;
     assert_eq!(failed.step("publish-app-store").as_deref(), Some("failed"));
     let log = log_of(&stage, &failed).await;
@@ -207,7 +217,7 @@ async fn screenshots_that_broke_halfway_are_finished_before_the_review() {
 
     reaches_review(&stage, &release).await;
     assert_eq!(shown(&stage, "1.1.0", "en-US"), ["1.png", "2.png", "3.png"]);
-    assert_eq!(reserved(&stage), 4, "the first one was kept");
+    assert_eq!(reserved(&stage), 5, "the first one was kept");
 }
 
 /// Apple refuses a screenshot while processing it. The release says which
@@ -234,4 +244,39 @@ async fn a_screenshot_apple_cannot_process_holds_the_release_and_says_why() {
     stage.owner.release_action(id(&release), "retry").await;
     reaches_review(&stage, &release).await;
     assert_eq!(shown(&stage, "1.1.0", "en-US"), ["1.png", "2.png"]);
+}
+
+/// Apple rejected build 7. Build 8 brings two new screenshots and Apple
+/// cannot process one. Submitting build 7 again would review the version with
+/// half of them, so it must not get through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_older_build_cannot_go_to_review_with_half_the_new_screenshots() {
+    let stage = stage_with(&[("en-US/1.png", shot(1)), ("en-US/2.png", shot(2))]).await;
+    let older = upload(&stage, &Ipa::new(BUNDLE_ID, "1.1.0", "7")).await;
+    reaches_review(&stage, &older).await;
+    let submissions = stage.apple.submissions(&stage.apple_app);
+    let submission = submissions[0]["id"].as_str().unwrap();
+    let reasons = vec!["Guideline 2.1".to_string()];
+    stage.apple.review(submission, Review::Reject { reasons });
+    stage
+        .follow(id(&older), "rejected", |release| {
+            release["state"] == "rejected"
+        })
+        .await;
+
+    stage.apple.fail_screenshot("2.png", Some("Unreadable."));
+    let new = [("en-US/1.png", shot(3)), ("en-US/2.png", shot(4))];
+    let ipa = commit(&stage, "1.1.0", "8", &new);
+    let newer = upload(&stage, &ipa).await;
+    let blocked = |release: &Value| release["state"] == "blocked";
+    stage.follow(id(&newer), "blocked", blocked).await;
+    stage.owner.try_release_action(id(&older), "resubmit").await;
+    let at_apple = stage.apple.version_state(&version(&stage, "1.1.0"));
+    assert_ne!(at_apple, "WAITING_FOR_REVIEW");
+
+    stage.apple.fail_screenshot("2.png", None);
+    stage.owner.release_action(id(&newer), "retry").await;
+    reaches_review(&stage, &newer).await;
+    assert_eq!(shown(&stage, "1.1.0", "en-US"), ["1.png", "2.png"]);
+    assert_eq!(reserved(&stage), 5, "only the failed one is sent again");
 }

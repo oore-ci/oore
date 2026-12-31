@@ -30,6 +30,8 @@ const PROCESSING_POLL: Duration = Duration::from_secs(3);
 
 const SETS: &str = "appScreenshotSets";
 const SHOTS: &str = "appScreenshots";
+/// How many screenshots Apple takes for one language and display.
+const MOST_IN_A_SET: usize = 10;
 
 /// One screenshot of the build's file.
 #[derive(Debug)]
@@ -137,8 +139,7 @@ pub(crate) async fn of_release(
         .map_err(|error| AscError::new(format!("the build's screenshots: {error:#}")))?;
     let Some(file) = opened else {
         return Err(AscError::refused(
-            "The build's screenshots are no longer stored, so the version was not submitted. \
-             Build again, or set them and submit the version in App Store Connect.",
+            "The build's screenshots are no longer stored. Build again.",
         ));
     };
     tokio::task::spawn_blocking(move || Screenshots::index(file))
@@ -221,20 +222,24 @@ async fn sets_of(asc: &AppStoreConnect<'_>, localization: &str) -> AscResult<Vec
     Ok(shown_sets(&document))
 }
 
-/// How many of `shown` are already the first ones of `wanted`: sent whole,
-/// the same files, in the same order.
-fn kept(shown: &[Shown], wanted: &[Screenshot]) -> usize {
-    shown
+/// Which of `shown` are already the wanted pictures, sent whole: for each
+/// wanted one its place in `shown`.
+fn matched(shown: &[Shown], wanted: &[Screenshot]) -> Vec<Option<usize>> {
+    let mut free: Vec<usize> = (0..shown.len())
+        .filter(|&at| matches!(shown[at].delivery.as_str(), "UPLOAD_COMPLETE" | "COMPLETE"))
+        .collect();
+    wanted
         .iter()
-        .zip(wanted)
-        .take_while(|(shown, wanted)| {
-            matches!(shown.delivery.as_str(), "UPLOAD_COMPLETE" | "COMPLETE")
-                && shown
+        .map(|wanted| {
+            let found = free.iter().position(|&at| {
+                shown[at]
                     .md5
                     .as_ref()
                     .is_some_and(|md5| md5.eq_ignore_ascii_case(&wanted.md5))
+            })?;
+            Some(free.remove(found))
         })
-        .count()
+        .collect()
 }
 
 /// One entry of a reserved screenshot's `uploadOperations`.
@@ -255,8 +260,27 @@ struct UploadHeader {
     value: String,
 }
 
+/// A screenshot App Store Connect has a place for and still needs the file of.
+struct Reserved<'a> {
+    id: String,
+    operations: Vec<UploadOperation>,
+    shot: &'a Screenshot,
+}
+
+/// The screenshots a set must end up with, in store order.
+struct Target<'a> {
+    localization: String,
+    wanted: &'a [Screenshot],
+    ids: Vec<String>,
+}
+
 /// Makes the version's screenshots those of the build, for every language
 /// and display the build has any for. The rest stays as it is.
+///
+/// Every missing screenshot gets its place before any file is sent, and Apple
+/// refuses to review a version with a place that is not filled. So a version
+/// that already has a build, from an earlier upload, cannot be submitted half
+/// changed either.
 pub(crate) async fn sync(
     asc: &AppStoreConnect<'_>,
     version_id: &str,
@@ -264,7 +288,8 @@ pub(crate) async fn sync(
 ) -> AscResult<Progress> {
     let started = Instant::now();
     let localizations = asc.version_localizations(version_id).await?;
-    let mut sent = Vec::new();
+    let mut targets = Vec::new();
+    let mut missing = Vec::new();
     for wanted in screenshots.all.chunk_by(|a, b| a.locale == b.locale) {
         let locale = &wanted[0].locale;
         let localization = match localizations.iter().find(|(known, _)| known == locale) {
@@ -282,51 +307,104 @@ pub(crate) async fn sync(
         };
         let shown = sets_of(asc, &localization).await?;
         for wanted in wanted.chunk_by(|a, b| a.display_type == b.display_type) {
-            let display_type = &wanted[0].display_type;
-            let known = shown.iter().find(|set| set.display_type == *display_type);
-            let (set, shots) = match known {
-                Some(set) => (set.id.clone(), set.shots.as_slice()),
-                None => {
-                    let made = asc
-                        .create(
-                            "Screenshot set creation",
-                            SETS,
-                            json!({ "screenshotDisplayType": display_type }),
-                            (
-                                "appStoreVersionLocalization",
-                                "appStoreVersionLocalizations",
-                                &localization,
-                            ),
-                        )
-                        .await?;
-                    (made.id, [].as_slice())
-                }
-            };
-            let keep = kept(shots, wanted);
-            for old in &shots[keep..] {
-                asc.delete("Screenshot removal", &format!("/v1/{SHOTS}/{}", old.id))
-                    .await?;
-            }
-            for shot in &wanted[keep..] {
-                if started.elapsed() > PASS_LIMIT {
-                    return Ok(Progress::More);
-                }
-                send(asc, &set, screenshots, shot).await?;
-            }
+            let known = shown
+                .iter()
+                .find(|set| set.display_type == wanted[0].display_type);
+            let ids = arrange(asc, &localization, known, wanted, &mut missing).await?;
+            targets.push(Target {
+                localization: localization.clone(),
+                wanted,
+                ids,
+            });
         }
-        sent.push((localization, wanted));
     }
-    wait_until_processed(asc, sent).await
+    for reserved in missing {
+        if started.elapsed() > PASS_LIMIT {
+            return Ok(Progress::More);
+        }
+        send(asc, screenshots, reserved).await?;
+    }
+    wait_until_processed(asc, targets).await?;
+    Ok(Progress::Done)
 }
 
-/// Reserves a screenshot at the end of the set, sends its parts where Apple
-/// says and commits it.
-async fn send(
+/// Gives every wanted screenshot its place in the set and removes the ones
+/// that are not wanted. Returns the ids in store order, and adds to `missing`
+/// those whose file is still to be sent.
+async fn arrange<'a>(
+    asc: &AppStoreConnect<'_>,
+    localization: &str,
+    known: Option<&ShownSet>,
+    wanted: &'a [Screenshot],
+    missing: &mut Vec<Reserved<'a>>,
+) -> AscResult<Vec<String>> {
+    let (set, shots) = match known {
+        Some(set) => (set.id.clone(), set.shots.as_slice()),
+        None => {
+            let made = asc
+                .create(
+                    "Screenshot set creation",
+                    SETS,
+                    json!({ "screenshotDisplayType": wanted[0].display_type }),
+                    (
+                        "appStoreVersionLocalization",
+                        "appStoreVersionLocalizations",
+                        localization,
+                    ),
+                )
+                .await?;
+            (made.id, [].as_slice())
+        }
+    };
+    let matched = matched(shots, wanted);
+    let mut unwanted = (0..shots.len())
+        .filter(|at| !matched.contains(&Some(*at)))
+        .map(|at| &shots[at].id);
+    let mut order: Vec<String> = shots
+        .iter()
+        .enumerate()
+        .filter(|(at, _)| matched.contains(&Some(*at)))
+        .map(|(_, shot)| shot.id.clone())
+        .collect();
+    let mut count = shots.len();
+    let mut ids = Vec::new();
+    for (shot, place) in wanted.iter().zip(&matched) {
+        if let Some(at) = place {
+            ids.push(shots[*at].id.clone());
+            continue;
+        }
+        if count >= MOST_IN_A_SET
+            && let Some(old) = unwanted.next()
+        {
+            remove(asc, old).await?;
+            count -= 1;
+        }
+        let reserved = reserve(asc, &set, shot).await?;
+        count += 1;
+        ids.push(reserved.id.clone());
+        order.push(reserved.id.clone());
+        missing.push(reserved);
+    }
+    for old in unwanted {
+        remove(asc, old).await?;
+    }
+    if order != ids {
+        asc.replace_links("Screenshot order", (SETS, &set), SHOTS, &ids)
+            .await?;
+    }
+    Ok(ids)
+}
+
+async fn remove(asc: &AppStoreConnect<'_>, id: &str) -> AscResult<()> {
+    asc.delete("Screenshot removal", &format!("/v1/{SHOTS}/{id}"))
+        .await
+}
+
+async fn reserve<'a>(
     asc: &AppStoreConnect<'_>,
     set: &str,
-    screenshots: &Screenshots,
-    shot: &Screenshot,
-) -> AscResult<()> {
+    shot: &'a Screenshot,
+) -> AscResult<Reserved<'a>> {
     let reserved = asc
         .create(
             "Screenshot reservation",
@@ -335,11 +413,25 @@ async fn send(
             ("appScreenshotSet", SETS, set),
         )
         .await?;
-    let operations: Vec<UploadOperation> = serde_json::from_value(
-        reserved.attributes["uploadOperations"].clone(),
-    )
-    .map_err(|error| AscError::new(format!("Screenshot reservation gave no upload: {error}")))?;
-    for part in operations {
+    let operations = serde_json::from_value(reserved.attributes["uploadOperations"].clone())
+        .map_err(|error| {
+            AscError::new(format!("Screenshot reservation gave no upload: {error}"))
+        })?;
+    Ok(Reserved {
+        id: reserved.id,
+        operations,
+        shot,
+    })
+}
+
+/// Sends the parts of a reserved screenshot where Apple says and commits it.
+async fn send(
+    asc: &AppStoreConnect<'_>,
+    screenshots: &Screenshots,
+    reserved: Reserved<'_>,
+) -> AscResult<()> {
+    let shot = reserved.shot;
+    for part in reserved.operations {
         if part
             .offset
             .checked_add(part.length)
@@ -368,57 +460,58 @@ async fn send(
     .await
 }
 
-/// Waits until Apple has processed every screenshot of these languages. One
-/// that failed is removed, so the next pass sends it again, and named with
-/// Apple's reason.
+/// Waits until Apple has processed every screenshot. One that failed is named
+/// with Apple's reason and stays, which keeps the version out of review until
+/// the next pass replaces it.
 async fn wait_until_processed(
     asc: &AppStoreConnect<'_>,
-    mut waiting: Vec<(String, &[Screenshot])>,
-) -> AscResult<Progress> {
+    mut waiting: Vec<Target<'_>>,
+) -> AscResult<()> {
     let started = Instant::now();
     loop {
         let mut still = Vec::new();
-        for (localization, wanted) in waiting {
-            let shown = sets_of(asc, &localization).await?;
-            let mut done = true;
-            for wanted in wanted.chunk_by(|a, b| a.display_type == b.display_type) {
-                let display_type = &wanted[0].display_type;
+        for language in waiting.chunk_by(|a, b| a.localization == b.localization) {
+            let shown = sets_of(asc, &language[0].localization).await?;
+            for target in language {
+                let Screenshot {
+                    locale,
+                    display_type,
+                    ..
+                } = &target.wanted[0];
                 let shots = shown
                     .iter()
                     .find(|set| set.display_type == *display_type)
                     .map_or(&[][..], |set| set.shots.as_slice());
                 if let Some(failed) = shots.iter().find(|shot| shot.delivery == "FAILED") {
-                    asc.delete("Screenshot removal", &format!("/v1/{SHOTS}/{}", failed.id))
-                        .await?;
                     let reason = if failed.errors.is_empty() {
                         "Apple gave no reason".to_string()
                     } else {
                         failed.errors.join("; ")
                     };
                     return Err(AscError::refused(format!(
-                        "Apple could not process the screenshot {} for {} ({display_type}): {reason}",
-                        failed.file_name, wanted[0].locale
+                        "Apple could not process the screenshot {} for {locale} ({display_type}): {reason}",
+                        failed.file_name
                     )));
                 }
-                if shots.len() != wanted.len() || kept(shots, wanted) != wanted.len() {
-                    // Someone changed the set meanwhile; compare again.
-                    return Ok(Progress::More);
+                if !shots.iter().map(|shot| &shot.id).eq(&target.ids) {
+                    return Err(AscError::new(format!(
+                        "The screenshots for {locale} ({display_type}) changed in App Store Connect while Oore set them"
+                    )));
                 }
-                done &= shots.iter().all(|shot| shot.delivery == "COMPLETE");
-            }
-            if !done {
-                still.push((localization, wanted));
+                if shots.iter().any(|shot| shot.delivery != "COMPLETE") {
+                    still.push(target.localization.clone());
+                }
             }
         }
-        if still.is_empty() {
-            return Ok(Progress::Done);
+        waiting.retain(|target| still.contains(&target.localization));
+        if waiting.is_empty() {
+            return Ok(());
         }
         if started.elapsed() > PROCESSING_WAIT {
             return Err(AscError::new(
                 "Apple is still processing the version's screenshots",
             ));
         }
-        waiting = still;
         tokio::time::sleep(PROCESSING_POLL).await;
     }
 }

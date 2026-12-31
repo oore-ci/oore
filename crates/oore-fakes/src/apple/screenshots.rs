@@ -109,6 +109,29 @@ pub fn delete_set(state: &mut State, id: &str) -> Outcome<Done> {
     Ok(Done::Gone)
 }
 
+/// Puts the screenshots of a set in the order given.
+///
+/// Not documented: what Apple does with a list that leaves some out. Refused
+/// here, so a client cannot rely on it.
+pub fn reorder(state: &mut State, id: &str, order: &[String]) -> Outcome<Done> {
+    check_set_editable(&state.db, id)?;
+    let mut had: Vec<&String> = of_set(&state.db, id).map(|shot| &shot.id).collect();
+    let mut named: Vec<&String> = order.iter().collect();
+    had.sort();
+    named.sort();
+    if had != named {
+        return Err(relationship_invalid(
+            "appScreenshots",
+            "The list must name every screenshot of the set.",
+        ));
+    }
+    for shot in order {
+        let moved = state.db.remove(SHOTS, shot).expect("checked");
+        state.db.insert(SHOTS, moved);
+    }
+    Ok(Done::Gone)
+}
+
 fn delivery(state: &str, reason: Option<&str>) -> Value {
     let errors: Vec<Value> = reason
         .map(|reason| json!({ "code": "IMAGE_INCORRECT", "description": reason }))

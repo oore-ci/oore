@@ -12,7 +12,7 @@ use crate::apple_api::{self, AppleApiCredentials};
 
 /// How long one part of an uploaded file may take, longer than the client's
 /// limit for an API call.
-const UPLOAD_PART_TIME_LIMIT: Duration = Duration::from_secs(300);
+const UPLOAD_PART_TIME_LIMIT: Duration = Duration::from_secs(120);
 
 /// A failed App Store Connect call, worded for release history. The flag
 /// says whether Apple refused the request (a 4xx answer such as a 409 for a
@@ -446,6 +446,22 @@ impl<'a> AppStoreConnect<'a> {
     ) -> AscResult<()> {
         let body = json!({ "data": { "type": kind, "id": id, "attributes": attributes } });
         self.patch(scope, &format!("/v1/{kind}/{id}"), body).await
+    }
+
+    /// Replaces what a resource (its type and id) links to, order included.
+    pub(crate) async fn replace_links(
+        &self,
+        scope: &str,
+        (kind, id): (&str, &str),
+        linked: &str,
+        ids: &[String],
+    ) -> AscResult<()> {
+        let data: Vec<Value> = ids
+            .iter()
+            .map(|id| json!({ "type": linked, "id": id }))
+            .collect();
+        let path = format!("/v1/{kind}/{id}/relationships/{linked}");
+        self.patch(scope, &path, json!({ "data": data })).await
     }
 
     /// What TestFlight counts for a build, or `None` while it has nothing.

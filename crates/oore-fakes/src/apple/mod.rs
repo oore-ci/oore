@@ -893,6 +893,9 @@ fn change(
         "DELETE /v1/appStoreVersionLocalizations/{id}" => release::delete_localization(state, id),
         "POST /v1/appScreenshotSets" => screenshots::create_set(state, entity),
         "DELETE /v1/appScreenshotSets/{id}" => screenshots::delete_set(state, id),
+        "PATCH /v1/appScreenshotSets/{id}/relationships/appScreenshots" => {
+            screenshots::reorder(state, id, linked)
+        }
         "POST /v1/appScreenshots" => screenshots::create(state, entity),
         "PATCH /v1/appScreenshots/{id}" => screenshots::update(state, now, id, entity),
         "DELETE /v1/appScreenshots/{id}" => screenshots::delete(state, id),
