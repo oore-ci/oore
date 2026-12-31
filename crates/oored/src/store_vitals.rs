@@ -223,6 +223,7 @@ struct VitalsRow {
     app_identifier: String,
     vitals_json: Option<String>,
     issues_json: Option<String>,
+    installs_json: Option<String>,
     error: Option<String>,
     refreshed_at: Option<i64>,
 }
@@ -425,7 +426,7 @@ async fn load_vitals(state: &AppState, auth: &AuthUser) -> Result<StoreVitalsRes
     let privileged = auth.0.role == "owner" || auth.0.role == "admin";
     let rows = sqlx::query_as::<_, VitalsRow>(
         "SELECT v.project_id, p.name AS project_name, v.store, v.app_identifier, v.vitals_json, \
-         v.issues_json, v.error, v.refreshed_at, v.next_refresh_at, v.reading_since, \
+         v.issues_json, v.installs_json, v.error, v.refreshed_at, v.next_refresh_at, v.reading_since, \
          v.checked_at, COALESCE(v.problem, v.sync_problem) AS problem \
          FROM store_app_vitals v JOIN projects p ON p.id = v.project_id \
          WHERE ?1 OR EXISTS (SELECT 1 FROM project_members pm \
@@ -462,6 +463,9 @@ async fn load_vitals(state: &AppState, auth: &AuthUser) -> Result<StoreVitalsRes
                 app_identifier: row.app_identifier,
                 vitals,
                 versions,
+                installs: row
+                    .installs_json
+                    .and_then(|raw| serde_json::from_str(&raw).ok()),
                 issues: row
                     .issues_json
                     .and_then(|raw| serde_json::from_str(&raw).ok())
@@ -852,7 +856,27 @@ fn note_play_error(account: &str, error: &anyhow::Error) {
     }
 }
 
+/// The numbers of a Google Play app. Who has which version comes from another
+/// place and is kept on its own, so neither waits for or fails the other.
 async fn read_play(
+    state: &AppState,
+    http: &reqwest::Client,
+    row: &DueRow,
+) -> anyhow::Result<StoreRead> {
+    let (read, ()) = tokio::join!(
+        read_play_vitals(state, http, row),
+        crate::play_installs::refresh(
+            state,
+            http,
+            &row.project_id,
+            &row.pipeline_id,
+            &row.app_identifier
+        ),
+    );
+    read
+}
+
+async fn read_play_vitals(
     state: &AppState,
     http: &reqwest::Client,
     row: &DueRow,
@@ -919,7 +943,10 @@ async fn read_play(
 
 /// Version names by version code, from the project's Google Play releases,
 /// else its builds; the newest one names a code used twice.
-async fn version_names(pool: &SqlitePool, project_id: &str) -> sqlx::Result<HashMap<i64, String>> {
+pub(crate) async fn version_names(
+    pool: &SqlitePool,
+    project_id: &str,
+) -> sqlx::Result<HashMap<i64, String>> {
     let rows: Vec<(i64, String)> = sqlx::query_as(
         "SELECT version_code, version_name FROM ( \
            SELECT version_code, version_name, created_at, 0 AS released FROM builds \

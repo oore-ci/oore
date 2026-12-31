@@ -65,6 +65,7 @@ pub mod pipeline_publish;
 pub mod pipeline_schedules;
 pub mod pipeline_signing;
 pub mod pipelines;
+mod play_installs;
 pub mod project_logos;
 pub mod project_members;
 pub mod project_rbac;
