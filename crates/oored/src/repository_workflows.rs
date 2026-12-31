@@ -1375,11 +1375,11 @@ const PLATFORM_MARKERS: [(BuildPlatform, &[&str]); 3] = [
 ];
 
 /// Whether a read failed on a file that is there: too large, or not text.
-fn file_is_unreadable((status, error): &ApiFailure) -> bool {
+pub(crate) fn file_is_unreadable((status, error): &ApiFailure) -> bool {
     *status == StatusCode::PAYLOAD_TOO_LARGE
         || matches!(
             error.code.as_str(),
-            "source_response_too_large" | "invalid_workflow_encoding"
+            "source_response_too_large" | "workflow_too_large" | "invalid_workflow_encoding"
         )
 }
 

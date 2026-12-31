@@ -494,13 +494,7 @@ async fn settle_for_linux(
     {
         return Ok(());
     }
-    let (macs, linux): (i64, i64) = sqlx::query_as(
-        "SELECT COALESCE(SUM(EXISTS (SELECT 1 FROM json_each(labels) WHERE value = 'macos')), 0), \
-                COALESCE(SUM(EXISTS (SELECT 1 FROM json_each(labels) WHERE value = 'linux')), 0) \
-         FROM runners",
-    )
-    .fetch_one(pool)
-    .await?;
+    let (macs, linux) = registered_hosts(pool).await?;
     if macs > 0 || linux == 0 {
         if macs == 0 {
             // The first runner to join decides, as if it had been here.
@@ -529,6 +523,17 @@ async fn settle_for_linux(
         snapshot["left_out_platforms"] = serde_json::json!(left_out);
     }
     Ok(())
+}
+
+/// How many Mac and Linux runners are registered, connected or not.
+async fn registered_hosts(pool: &sqlx::SqlitePool) -> sqlx::Result<(i64, i64)> {
+    sqlx::query_as(
+        "SELECT COALESCE(SUM(EXISTS (SELECT 1 FROM json_each(labels) WHERE value = 'macos')), 0), \
+                COALESCE(SUM(EXISTS (SELECT 1 FROM json_each(labels) WHERE value = 'linux')), 0) \
+         FROM runners",
+    )
+    .fetch_one(pool)
+    .await
 }
 
 /// The snapshot key of a build queued while no runner was registered.
@@ -2930,6 +2935,16 @@ pub(crate) async fn queue_rerun_by(
             );
         }
     }
+    // Says who was registered when the source build was queued, not this one.
+    if config_snapshot.get(ANY_RUNNER).is_some()
+        && registered_hosts(pool)
+            .await
+            .map_err(map_store_error("Failed to look up the runners"))?
+            != (0, 0)
+        && let Some(snapshot) = config_snapshot.as_object_mut()
+    {
+        snapshot.remove(ANY_RUNNER);
+    }
     if let Some(send) = send {
         send.write_to(&mut config_snapshot);
     }
@@ -3163,6 +3178,9 @@ async fn pipeline_file_at(
             Ok(None)
         }
         Ok(_) => Ok(None),
+        // Too large, or not text: a retry would read the same. The build says
+        // what is wrong with the file.
+        Err(error) if crate::repository_workflows::file_is_unreadable(&error) => Ok(None),
         Err((status, body)) => Err(format!("{status}: {}", body.0.error)),
     }
 }
@@ -3763,6 +3781,147 @@ mod tests {
             events[1].1.contains("Android only: iOS needs a Mac runner"),
             "{events:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_rerun_waits_for_the_mac_that_was_there_when_it_was_queued() {
+        let repo = tempfile::tempdir().unwrap();
+        commit_files(repo.path(), &[("README.md", Some("x"))]);
+        let pool = local_pool(repo.path(), false).await;
+        exec(&pool, "INSERT INTO pipelines (id, project_id, name, config_path, trigger_config, created_at, updated_at) \
+             VALUES ('pl1', 'p1', 'release', '../none.yaml', '{}', 0, 0)").await;
+        // Day 1: nobody has joined. The first build is queued.
+        let config: PipelineExecutionConfig =
+            serde_json::from_value(serde_json::json!({ "platforms": ["android", "ios"] })).unwrap();
+        let mut snapshot = serde_json::json!({
+            "runs_on": ["macos"], "repository_id": "r1",
+            "repo_url": repo.path().to_str().unwrap(),
+            "ui_execution_config": { "platforms": ["android", "ios"] },
+        });
+        settle_for_linux(&pool, &mut snapshot, &config)
+            .await
+            .unwrap();
+        assert_eq!(snapshot[ANY_RUNNER], true);
+        sqlx::query(
+            "INSERT INTO builds (id, project_id, pipeline_id, build_number, status, trigger_type, \
+                 config_snapshot, queued_at, created_at, updated_at) \
+             VALUES ('orig', 'p1', 'pl1', 1, 'queued', 'manual', ?1, 0, 0, 0)",
+        )
+        .bind(snapshot.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+        // A Mac joins and builds it for both platforms.
+        exec(
+            &pool,
+            "INSERT INTO runners (id, name, token_hash, status, labels, created_at, updated_at) \
+             VALUES ('mac', 'mac', 'hash', 'online', '[\"macos\"]', 0, 0)",
+        )
+        .await;
+        assert!(
+            crate::runners::claim_eligible_direct_runner_build(
+                &pool,
+                "orig",
+                "mac",
+                "runner:mac",
+                "hash"
+            )
+            .await
+            .unwrap()
+        );
+        exec(
+            &pool,
+            "UPDATE builds SET status = 'succeeded', runner_id = NULL WHERE id = 'orig'",
+        )
+        .await;
+        // Weeks later, with the Mac registered, someone re-runs it.
+        exec(&pool, "INSERT INTO integration_webhooks (id, integration_id, provider_delivery_id, event_type, payload, received_at) \
+             VALUES ('wh1', 'i1', 'd1', 'check_run', '{}', 0)").await;
+        let rerun = queue_rerun_by(
+            &pool,
+            &[0; 32],
+            RerunBy::CommitCheck {
+                actor: None,
+                webhook_id: "wh1",
+            },
+            "orig".to_string(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        // The Mac is re-registered (removed, to be added again); a Linux runner polls meanwhile.
+        exec(&pool, "DELETE FROM runners WHERE id = 'mac'").await;
+        exec(
+            &pool,
+            "INSERT INTO runners (id, name, token_hash, status, labels, created_at, updated_at) \
+             VALUES ('lin', 'linux', 'hash2', 'online', '[\"linux\"]', 0, 0)",
+        )
+        .await;
+        settle_waiting_builds(&pool, "lin").await.unwrap();
+        let raw: String = sqlx::query_scalar("SELECT config_snapshot FROM builds WHERE id = ?1")
+            .bind(&rerun.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let after: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            after["runs_on"],
+            serde_json::json!(["macos"]),
+            "a build queued while a Mac existed must keep waiting for a Mac"
+        );
+    }
+
+    async fn push_with_file(contents: &[u8]) -> (Result<usize, String>, i64) {
+        let repo = tempfile::tempdir().unwrap();
+        commit_files(repo.path(), &[("README.md", Some("x"))]);
+        std::fs::write(repo.path().join(".oore.yaml"), contents).unwrap();
+        let commit = commit_files(repo.path(), &[]);
+        let pool = local_pool(repo.path(), false).await;
+        exec(&pool, "INSERT INTO pipelines (id, project_id, name, config_path, trigger_config, created_at, updated_at) \
+             VALUES ('pl1', 'p1', 'release', '.oore.yaml', '{\"events\":[\"push\"],\"branches\":[\"*\"]}', 0, 0)").await;
+        exec(&pool, "INSERT INTO integration_webhooks (id, integration_id, provider_delivery_id, event_type, payload, received_at) \
+             VALUES ('wh1', 'i1', 'd1', 'push', '{}', 0)").await;
+        let mut last = Ok(0);
+        // The delivery and two retries.
+        for _ in 0..3 {
+            last = trigger_build_from_webhook(
+                &pool,
+                &[0; 32],
+                &WebhookBuildTrigger {
+                    webhook_id: "wh1",
+                    integration_id: "i1",
+                    repo_full_name: "app",
+                    event_type: "push",
+                    branch: Some("main"),
+                    tag: None,
+                    target_branch: None,
+                    commit_sha: &commit,
+                    actor: Some("octocat"),
+                    changes: ChangeSet::Unknown,
+                },
+            )
+            .await
+            .map(|builds| builds.len())
+            .map_err(|(status, body)| format!("{status}: {}", body.0.error));
+        }
+        let builds: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM builds")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        (last, builds)
+    }
+
+    #[tokio::test]
+    async fn a_push_builds_with_a_file_no_retry_can_read() {
+        let big = "#".repeat(200_000);
+        for (what, contents) in [
+            ("invalid YAML", &b"version: 2\ntargets: [oops\n"[..]),
+            ("not UTF-8", b"version: 2\n# caf\xe9\n"),
+            ("too large", big.as_bytes()),
+        ] {
+            assert_eq!(push_with_file(contents).await, (Ok(0), 1), "{what}");
+        }
     }
 
     async fn exec(pool: &sqlx::SqlitePool, sql: &str) {
