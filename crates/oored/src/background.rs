@@ -35,7 +35,8 @@ const MONITOR_BATCH_SIZE: i64 = 100;
 const RETENTION_BATCH_SIZE: usize = 100;
 const RETENTION_RUN_BUDGET_SECS: u64 = 30;
 const RETENTION_BACKLOG_RETRY_SECS: i64 = 60;
-const TERMINAL_BUILD_STATUSES: [&str; 4] = ["succeeded", "failed", "canceled", "timed_out"];
+pub(crate) const TERMINAL_BUILD_STATUSES: [&str; 4] =
+    ["succeeded", "failed", "canceled", "timed_out"];
 
 /// Whether release `r` keeps its build: still in progress, or the newest
 /// complete release on its store track, which is the version users get.

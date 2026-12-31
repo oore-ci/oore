@@ -12,6 +12,7 @@ use oore_contract::{
 use sqlx::Row;
 
 use crate::AppState;
+use crate::background::TERMINAL_BUILD_STATUSES;
 use crate::extractors::AuthUser;
 use crate::project_rbac::ProjectPermission;
 use crate::rbac::check_permission;
@@ -42,6 +43,7 @@ fn validate_retention_limits(
     max_builds_per_project: Option<i64>,
     max_artifact_size_bytes: Option<i64>,
     artifact_ttl_days: Option<i64>,
+    keep_statuses: &[String],
 ) -> Result<(), ApiFailure> {
     for (field, value) in [
         ("max_age_days", max_age_days),
@@ -67,8 +69,21 @@ fn validate_retention_limits(
             ));
         }
     }
+    if !keep_statuses.iter().all(|status| is_kept_status(status)) {
+        return Err(bad_request(
+            "validation_error",
+            format!(
+                "keep_statuses may only contain: {}",
+                TERMINAL_BUILD_STATUSES.join(", ")
+            ),
+        ));
+    }
 
     Ok(())
+}
+
+fn is_kept_status(status: &str) -> bool {
+    TERMINAL_BUILD_STATUSES.contains(&status)
 }
 
 async fn project_pool_with_permission(
@@ -186,10 +201,13 @@ pub async fn get_retention_policy(
 
     let pool = &state.db;
 
-    let policy = load_global_policy(pool).await.map_err(log_internal_err(
+    let mut policy = load_global_policy(pool).await.map_err(log_internal_err(
         "internal_error",
         "Failed to load retention policy",
     ))?;
+    // Any word could be stored before. One that keeps nothing is left out, so
+    // that a client can send back what it read.
+    policy.keep_statuses.retain(|status| is_kept_status(status));
 
     Ok(Json(RetentionPolicyResponse { policy }))
 }
@@ -219,6 +237,7 @@ pub async fn update_retention_policy(
         req.max_builds_per_project,
         req.max_artifact_size_bytes,
         req.artifact_ttl_days,
+        &req.keep_statuses,
     )?;
 
     let now = now_unix();
@@ -292,18 +311,26 @@ pub async fn get_project_retention(
     let pool =
         project_pool_with_permission(&state, &auth, &project_id, ProjectPermission::Read).await?;
 
-    let global = load_global_policy(&pool).await.map_err(log_internal_err(
+    let mut global = load_global_policy(&pool).await.map_err(log_internal_err(
         "internal_error",
         "Failed to load retention policy",
     ))?;
+    global.keep_statuses.retain(|status| is_kept_status(status));
 
-    let project_override =
+    let mut project_override =
         load_project_override(&pool, &project_id)
             .await
             .map_err(log_internal_err(
                 "internal_error",
                 "Failed to load project retention override",
             ))?;
+
+    if let Some(keep) = project_override
+        .as_mut()
+        .and_then(|ovr| ovr.keep_statuses.as_mut())
+    {
+        keep.retain(|status| is_kept_status(status));
+    }
 
     if let Some(ovr) = project_override {
         let effective = merge_override(&global, &ovr);
@@ -334,6 +361,7 @@ pub async fn update_project_retention(
         req.max_builds_per_project,
         req.max_artifact_size_bytes,
         req.artifact_ttl_days,
+        req.keep_statuses.as_deref().unwrap_or_default(),
     )?;
 
     let now = now_unix();
@@ -534,6 +562,63 @@ mod tests {
         assert_eq!(instance["policy"]["max_builds_per_project"], 50);
         let (_, app) = call(&daemon, "viewer", "GET", APP, None).await;
         assert_eq!(app["effective"]["max_builds_per_project"], 20);
+    }
+
+    #[tokio::test]
+    async fn only_results_a_build_can_end_with_can_be_kept() {
+        let daemon = daemon().await;
+        let results = json!(["succeeded", "failed", "canceled", "timed_out"]);
+        let set = async |keep: Value| {
+            let mut instance = instance_policy(50);
+            instance["keep_statuses"] = keep.clone();
+            let mut answers = Vec::new();
+            for (path, body) in [
+                (INSTANCE, instance),
+                (APP, json!({ "keep_statuses": keep })),
+            ] {
+                answers.push(call(&daemon, "admin", "PUT", path, Some(body)).await);
+            }
+            answers
+        };
+        for keep in [json!([]), results.clone()] {
+            for (status, answer) in set(keep).await {
+                assert_eq!(status, 200, "{answer}");
+            }
+        }
+        for word in ["success", "Succeeded", "running", "expired", ""] {
+            for (status, answer) in set(json!(["failed", word])).await {
+                assert_eq!(status, 400, "{word:?}: {answer}");
+                assert_eq!(answer["code"], "validation_error");
+            }
+        }
+        let (_, instance) = call(&daemon, "admin", "GET", INSTANCE, None).await;
+        assert_eq!(instance["policy"]["keep_statuses"], results);
+        let (_, app) = call(&daemon, "admin", "GET", APP, None).await;
+        assert_eq!(app["override_fields"]["keep_statuses"], results);
+
+        // A word stored before that never kept a build. Reading leaves it out,
+        // so that a client can send back what it read.
+        for table in ["retention_policy", "project_retention_overrides"] {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "UPDATE {table} SET keep_statuses = '[\"success\",\"failed\"]'"
+            )))
+            .execute(&daemon.pool)
+            .await
+            .unwrap();
+        }
+        let (_, instance) = call(&daemon, "admin", "GET", INSTANCE, None).await;
+        assert_eq!(instance["policy"]["keep_statuses"], json!(["failed"]));
+        let (_, app) = call(&daemon, "admin", "GET", APP, None).await;
+        for part in ["effective", "override_fields"] {
+            assert_eq!(app[part]["keep_statuses"], json!(["failed"]), "{app}");
+        }
+        for (path, body) in [
+            (INSTANCE, &instance["policy"]),
+            (APP, &app["override_fields"]),
+        ] {
+            let (status, answer) = call(&daemon, "admin", "PUT", path, Some(body.clone())).await;
+            assert_eq!(status, 200, "{answer}");
+        }
     }
 
     #[tokio::test]
