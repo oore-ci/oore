@@ -144,6 +144,34 @@ pub(crate) fn explain(store: &str, account: Option<String>, error: &anyhow::Erro
     }
 }
 
+/// The same for the monthly reports of a Google Play account.
+pub(crate) fn explain_reports(account: Option<String>, error: &anyhow::Error) -> StoreProblem {
+    let general = explain("Google Play", account, error);
+    let Some(refused) = error.downcast_ref::<PlayApiError>() else {
+        return general;
+    };
+    let found = match refused.status {
+        StatusCode::FORBIDDEN => StoreProblem {
+            fix_url: Some(PLAY_USERS.to_string()),
+            ..problem(
+                Code::NoAccess,
+                "This account may not download bulk reports in Google Play",
+            )
+        },
+        StatusCode::NOT_FOUND => problem(
+            Code::AppNotFound,
+            "This reports bucket has no install report for the app",
+        ),
+        _ => return general,
+    };
+    // The error's own text gives advice about releases.
+    StoreProblem {
+        account: general.account,
+        detail: Some(refused.message.clone()),
+        ..found
+    }
+}
+
 /// The same for a Firebase app, `1:<project number>:<platform>:<hash>`.
 pub(crate) fn explain_crashlytics(
     app_id: &str,

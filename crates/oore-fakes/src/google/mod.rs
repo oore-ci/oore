@@ -4,6 +4,7 @@
 //! - `/token`: OAuth 2.0 for service accounts ([`oauth`])
 //! - `/androidpublisher/v3/…`, `/upload/androidpublisher/v3/…`: Play publishing ([`play`])
 //! - `/v1beta1/apps/…`: Play Developer Reporting ([`reporting`])
+//! - `/storage/v1/b/…`: the bucket with Play's monthly reports ([`storage`])
 //! - `/v1beta1/projects/…`: Firebase Management ([`firebase`])
 //! - `/v1alpha/projects/…`: Firebase Crashlytics ([`crashlytics`])
 
@@ -16,6 +17,8 @@ pub mod oauth;
 pub mod play;
 #[cfg(feature = "play")]
 pub mod reporting;
+#[cfg(feature = "play")]
+pub mod storage;
 
 use axum::Router;
 
@@ -30,6 +33,8 @@ pub struct Google {
     pub play: play::Play,
     #[cfg(feature = "play")]
     pub reporting: reporting::Reporting,
+    #[cfg(feature = "play")]
+    pub storage: storage::Storage,
     #[cfg(feature = "firebase")]
     pub firebase: firebase::Firebase,
     #[cfg(feature = "firebase")]
@@ -46,7 +51,12 @@ impl Google {
         #[cfg(feature = "play")]
         let reporting = reporting::Reporting::new(&shared, &accounts);
         #[cfg(feature = "play")]
-        let router = router.merge(play.router()).merge(reporting.router());
+        let storage = storage::Storage::new(&accounts);
+        #[cfg(feature = "play")]
+        let router = router
+            .merge(play.router())
+            .merge(reporting.router())
+            .merge(storage.router());
         #[cfg(feature = "firebase")]
         let firebase = firebase::Firebase::new(&shared, &accounts);
         #[cfg(feature = "firebase")]
@@ -60,6 +70,8 @@ impl Google {
             play,
             #[cfg(feature = "play")]
             reporting,
+            #[cfg(feature = "play")]
+            storage,
             #[cfg(feature = "firebase")]
             firebase,
             #[cfg(feature = "firebase")]
