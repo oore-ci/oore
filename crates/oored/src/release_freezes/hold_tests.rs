@@ -186,4 +186,10 @@ async fn maintainers_freeze_their_own_app_and_only_admins_every_app() {
         assert_eq!(status, expected, "{who}: {answer}");
     }
     assert_eq!(w.texts(frozen).await, ["*", "p1"]);
+    // The maintainer lifts the freeze of their own app.
+    let lead = w.session("lead").await;
+    let path = format!("{FREEZES}/{app}");
+    let (status, answer) = w.send("DELETE", &lead, &path, json!({})).await;
+    assert_eq!(status, 204, "{answer}");
+    assert_eq!(w.texts(frozen).await, ["*"]);
 }
