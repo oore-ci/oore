@@ -48,6 +48,7 @@ pub mod instance_settings;
 pub mod integrations;
 pub mod key_check;
 pub mod local_recovery;
+pub mod log_packs;
 pub mod logs;
 pub mod mcp;
 pub mod meta;

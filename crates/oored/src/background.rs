@@ -138,6 +138,7 @@ pub fn start_background_tasks(
         storage.clone(),
     ));
     tokio::spawn(expired_row_monitor(pool.clone(), now_unix()));
+    tokio::spawn(crate::log_packs::log_pack_monitor(pool.clone()));
     tokio::spawn(expired_artifact_monitor(pool, storage));
 }
 

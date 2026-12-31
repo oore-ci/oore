@@ -65,3 +65,25 @@ master at e827240. Every pair of answers was identical. The gains are on
 
 Filtered lists are unchanged on purpose: counting from the developer's apps
 was slower than master with a date filter, so only unfiltered totals use it.
+
+## Log packs
+
+Measured on 31 December 2026 on the huge instance (60,000 builds, 6,780 with
+full logs), a daemon without packs against one with them, each on its own copy
+of the database. Medians in milliseconds; every answer compared byte for byte.
+
+| What                                  | Without packs | With packs    |
+| ------------------------------------- | ------------- | ------------- |
+| Log lines in the database             | 1,100 MB      | 48 MB         |
+| `oore backup`                         | 8.3 s, 384 MB | 3.2 s, 146 MB |
+| `/v1/builds/{id}/logs?tail=100`       | 63.7          | 5.5           |
+| One step of a log, and a search in it | about 64      | 7.5           |
+| Diagnosis                             | 117           | 21.5          |
+| Failure hint                          | 59            | 18            |
+| `/v1/builds/{id}/logs?limit=5000`     | 11.4          | 6.7           |
+| Packing all 6,780 builds, once        |               | 166 s         |
+
+A page of a running build's log is about 1 ms slower. A line that arrives for a
+packed build unpacks it first, about 100 ms. The seeded logs have no step
+markers, so the step and failure hint rows read emptier bodies than real builds
+give. The database file shrinks only after `VACUUM`.
