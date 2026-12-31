@@ -36,8 +36,9 @@ Thumbs.db
 
 dist/releases
 
-# local agent metadata
-.claude/
+# local agent metadata; shared skills are tracked
+.claude/*
+!.claude/skills/
 .codex/
 .codex-output/
 
