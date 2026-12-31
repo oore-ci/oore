@@ -1,6 +1,8 @@
 //! A build with no SDK behind it: a repository on this machine, a pipeline
 //! file whose build is a shell script, and the real runner.
 
+use serde_json::json;
+
 use crate::fixtures::{Repo, android_pipeline};
 use crate::harness::Oore;
 
@@ -68,4 +70,35 @@ async fn a_failing_script_fails_the_build_and_names_the_step() {
         "no step runs after the failure"
     );
     assert!(owner.artifacts(&build.id).await.is_empty());
+}
+
+/// Nobody has to name a file's only workflow for the settings that its
+/// pipeline keeps for it to hold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unnamed_only_workflow_keeps_its_settings() {
+    let oore = Oore::start().await;
+    let owner = oore.sign_in_owner().await;
+    let yaml = "version: 2\nworkflows:\n  only:\n    signing: { android: gone-key }\n    \
+                targets:\n      android: { build: sh build.sh, artifacts: ['out/*.txt'] }\n";
+    let repo = Repo::create(oore.new_dir("repo"), &[(".oore.yaml", yaml.as_bytes())]);
+    let app = owner.create_app("Demo", &repo.path).await;
+    let key = json!({ "name": "real-key", "kind": "android_keystore", "android": {
+        "keystore_filename": "upload.jks", "keystore_base64": "S0VZLUE=",
+        "store_password": "pw", "key_alias": "upload", "key_password": "pw",
+    } });
+    let identities = format!("/v1/projects/{}/signing-identities", app.id);
+    let key = owner.post(&identities, key).await["identity"]["id"].clone();
+    let pipeline = owner.create_pipeline(&app, "main", ".oore.yaml").await;
+    let settings = format!("/v1/pipelines/{}/workflow-settings/only", pipeline.id);
+    owner
+        .put(
+            &settings,
+            json!({ "android_identity_id": key, "approval_required": true }),
+        )
+        .await;
+
+    // The file's own `gone-key` would refuse the build.
+    let build = owner.start_build(&app, &pipeline).await;
+
+    assert_eq!(build.json["approval"]["state"], "pending", "{}", build.json);
 }
