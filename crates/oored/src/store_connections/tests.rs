@@ -261,9 +261,10 @@ async fn the_migration_connects_each_app_once_and_keeps_disagreeing_pipelines() 
     .await;
     let found = super::overrides(&pool, "p1", "", false).await.unwrap();
     let names: Vec<_> = found.iter().map(|o| o.pipeline_name.as_str()).collect();
-    assert_eq!(names, ["Play beta"]);
+    assert_eq!(names, ["Play beta", "iOS", "iOS ad hoc"]);
     let other_app = super::overrides(&pool, "p2", "", false).await.unwrap();
-    assert!(other_app.is_empty());
+    let names: Vec<_> = other_app.iter().map(|o| &o.pipeline_name).collect();
+    assert_eq!(names, ["Bank iOS", "Bank iOS beta"]);
 
     assert!(
         sqlx::query("PRAGMA foreign_key_check")
