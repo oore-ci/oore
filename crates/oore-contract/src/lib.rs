@@ -6865,6 +6865,10 @@ pub struct ProjectGooglePlayConnection {
     pub service_account_secret_present: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub package_name: Option<String>,
+    /// The Cloud Storage bucket with the developer account's monthly reports,
+    /// read for the devices that have each version installed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reports_bucket: Option<String>,
     /// The latest connection test, while the key it checked is unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_check: Option<GooglePlayCredentialsTestResponse>,
@@ -7377,6 +7381,11 @@ pub struct UpdateProjectGooglePlayConnectionRequest {
     pub credential_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub package_name: Option<String>,
+    /// The bucket with the developer account's monthly reports, as Play
+    /// Console copies it (`gs://pubsite_prod_rev_…`). Omitted keeps the one
+    /// that is saved; empty forgets it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reports_bucket: Option<String>,
     /// Also turn uploads on for the pipelines in `uploads` that have them
     /// off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -8267,6 +8276,39 @@ pub struct StoreVersionVitals {
     pub share: Option<f64>,
 }
 
+/// How many devices have one app version installed.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct StoreVersionInstalls {
+    pub version_code: i64,
+    /// Known when a build or release of the app has this version code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_name: Option<String>,
+    /// Devices that have it on the newest day and were on in the 30 days
+    /// before.
+    pub devices: i64,
+    /// Its part of all devices with the app, for each of `days`, 0..1.
+    pub shares: Vec<Option<f64>>,
+}
+
+/// How many devices have the app installed, from Google Play's monthly
+/// reports. They are three to seven days behind.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct StoreInstalls {
+    /// The last 14 days counted, `YYYY-MM-DD`, oldest first. Empty until a
+    /// report has been read.
+    pub days: Vec<String>,
+    /// Devices with any version on the newest of `days`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub devices: Option<i64>,
+    /// The 20 versions on most devices and the newest one, newest first.
+    pub versions: Vec<StoreVersionInstalls>,
+    /// Why the last read failed. The numbers are then from an earlier one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<StoreProblem>,
+}
+
 /// A grouped crash or ANR reported by the store.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
@@ -8308,6 +8350,10 @@ pub struct StoreAppVitals {
     /// only; absent until the store has been read for them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub versions: Option<Vec<StoreVersionVitals>>,
+    /// Who has which version installed. Google Play only; absent until the
+    /// app's connection names a `reports_bucket` and it has been read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installs: Option<StoreInstalls>,
     /// When Oore last read the store; absent until the first read finishes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refreshed_at: Option<i64>,

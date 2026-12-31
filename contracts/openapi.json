@@ -19135,7 +19135,7 @@
           "Releases"
         ],
         "summary": "Get crash rates and other store vitals",
-        "description": "Google Play crash and ANR rates with top issues and rates per app\nversion, and App Store hang rate and launch time, for every app the caller's projects released to a\nstore. The daemon reads the stores every few hours with the projects'\npublishing credentials and serves its latest copy.",
+        "description": "Google Play crash and ANR rates with top issues, rates per app version\nand the devices that have each version installed, and App Store hang rate and launch time, for every app the caller's projects released to a\nstore. The daemon reads the stores every few hours with the projects'\npublishing credentials and serves its latest copy.",
         "operationId": "get_store_vitals",
         "responses": {
           "200": {
@@ -30832,6 +30832,13 @@
               "null"
             ]
           },
+          "reports_bucket": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The Cloud Storage bucket with the developer account's monthly reports,\nread for the devices that have each version installed."
+          },
           "service_account_secret": {
             "type": "string",
             "description": "Name of the secret holding the service account JSON key."
@@ -34804,6 +34811,17 @@
             ],
             "description": "Why the last read failed, such as missing credentials or access."
           },
+          "installs": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/StoreInstalls",
+                "description": "Who has which version installed. Google Play only; absent until the\napp's connection names a `reports_bucket` and it has been read."
+              }
+            ]
+          },
           "issues": {
             "type": "array",
             "items": {
@@ -34930,6 +34948,49 @@
           "users": {
             "type": "integer",
             "format": "int64"
+          }
+        }
+      },
+      "StoreInstalls": {
+        "type": "object",
+        "description": "How many devices have the app installed, from Google Play's monthly\nreports. They are three to seven days behind.",
+        "required": [
+          "days",
+          "versions"
+        ],
+        "properties": {
+          "days": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The last 14 days counted, `YYYY-MM-DD`, oldest first. Empty until a\nreport has been read."
+          },
+          "devices": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Devices with any version on the newest of `days`."
+          },
+          "problem": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/StoreProblem",
+                "description": "Why the last read failed. The numbers are then from an earlier one."
+              }
+            ]
+          },
+          "versions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/StoreVersionInstalls"
+            },
+            "description": "The 20 versions on most devices and the newest one, newest first."
           }
         }
       },
@@ -35125,6 +35186,44 @@
               "type": "string"
             },
             "description": "Apps that could not be read, with why."
+          }
+        }
+      },
+      "StoreVersionInstalls": {
+        "type": "object",
+        "description": "How many devices have one app version installed.",
+        "required": [
+          "version_code",
+          "devices",
+          "shares"
+        ],
+        "properties": {
+          "devices": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Devices that have it on the newest day and were on in the 30 days\nbefore."
+          },
+          "shares": {
+            "type": "array",
+            "items": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "format": "double"
+            },
+            "description": "Its part of all devices with the app, for each of `days`, 0..1."
+          },
+          "version_code": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "version_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Known when a build or release of the app has this version code."
           }
         }
       },
@@ -36526,6 +36625,13 @@
               "string",
               "null"
             ]
+          },
+          "reports_bucket": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The bucket with the developer account's monthly reports, as Play\nConsole copies it (`gs://pubsite_prod_rev_…`). Omitted keeps the one\nthat is saved; empty forgets it."
           },
           "service_account_secret": {
             "type": [
