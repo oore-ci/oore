@@ -1304,6 +1304,29 @@ pub(crate) mod tests {
                 .unwrap();
         assert!(latest <= now_unix() + 600);
 
+        // An install link opens another install page, with a link of its own.
+        let child = manifest.split('/').nth(3).unwrap().to_string();
+        let again = open(&format!("{base}/install/artifact/{child}"), IPHONE, PAGE).await;
+        let again = again.text().await.unwrap();
+        let grandchild = again
+            .split("itms-services://?action=download-manifest&amp;url=")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .map(|url| urlencoding::decode(url).unwrap().into_owned())
+            .unwrap();
+        let grandchild = grandchild.strip_prefix("https://oore.example.com").unwrap();
+        assert_ne!(grandchild, manifest, "{grandchild}");
+        assert_eq!(
+            open(
+                &format!("{base}{grandchild}"),
+                "com.apple.appstored/1.0 iOS/26.0",
+                "*/*"
+            )
+            .await
+            .status(),
+            200
+        );
+
         // What the system does after a person confirms.
         let installer = "com.apple.appstored/1.0 iOS/26.0";
         let plist = open(&format!("{base}{manifest}"), installer, "*/*").await;
@@ -1318,6 +1341,58 @@ pub(crate) mod tests {
             &open(&format!("{base}{file}"), installer, "*/*").await
         ));
         assert_eq!(installs().fetch_one(&pool).await.unwrap(), 1);
+
+        // Revoking the share link ends every install link opened from it,
+        // also once the revoked rows are cleaned up.
+        sqlx::query(
+            "INSERT INTO users (id, email, oidc_subject, role, created_at, updated_at) \
+             VALUES ('owner', 'owner@example.com', 'owner', 'owner', 0, 0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let daemon_token = crate::session::SessionStore::new(pool.clone())
+            .create_session("owner", 3600)
+            .await
+            .unwrap()
+            .0;
+        let share_id: String =
+            sqlx::query_scalar("SELECT id FROM artifact_download_tokens WHERE made_from IS NULL")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let revoked = reqwest::Client::new()
+            .delete(format!("{base}/v1/artifact-tokens/{share_id}"))
+            .bearer_auth(&daemon_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(revoked.status(), 200);
+        assert_eq!(
+            open(&format!("{base}{grandchild}"), installer, "*/*")
+                .await
+                .status(),
+            401
+        );
+        let live: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM artifact_download_tokens WHERE revoked_at IS NULL",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(live, 0);
+        assert_eq!(
+            open(&format!("{base}{manifest}"), installer, "*/*")
+                .await
+                .status(),
+            401
+        );
+        assert_eq!(
+            open(&format!("{base}{file}"), installer, "*/*")
+                .await
+                .status(),
+            401
+        );
     }
 
     #[tokio::test]
@@ -1328,6 +1403,14 @@ pub(crate) mod tests {
         assert_eq!(open(&url, IPHONE, PAGE).await.status(), 200);
         assert_eq!(open(&url, IPHONE, PAGE).await.status(), 401);
         assert_eq!(open(&url, "curl/8", "*/*").await.status(), 401);
+        // The install link behind it cannot work once only, so it is short.
+        let latest: i64 = sqlx::query_scalar(
+            "SELECT MAX(expires_at) FROM artifact_download_tokens WHERE made_from IS NOT NULL",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(latest <= now_unix() + 600);
     }
 
     #[tokio::test]

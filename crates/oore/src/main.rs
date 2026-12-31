@@ -1918,10 +1918,16 @@ fn load_cli_config() -> anyhow::Result<CliConfigFile> {
     if !path.exists() {
         return Ok(CliConfigFile::default());
     }
-    let raw = fs::read_to_string(&path)
-        .with_context(|| format!("failed to read CLI config {}", path.display()))?;
-    serde_json::from_str::<CliConfigFile>(&raw)
-        .with_context(|| format!("failed to parse CLI config {}", path.display()))
+    // The file holds only the server's address and the sign-in, so deleting it
+    // always repairs it, also when another user of the machine owns it.
+    let broken = |what: &str| {
+        format!(
+            "failed to {what} CLI config {}. Delete that file, then run `oore login` again",
+            path.display()
+        )
+    };
+    let raw = fs::read_to_string(&path).with_context(|| broken("read"))?;
+    serde_json::from_str::<CliConfigFile>(&raw).with_context(|| broken("parse"))
 }
 
 fn save_cli_config(cfg: &CliConfigFile) -> anyhow::Result<PathBuf> {
@@ -2198,31 +2204,40 @@ async fn persist_trusted_proxy_settings(
     Ok(())
 }
 
+/// Makes `owner_email` the active owner. An account whose email differs only
+/// by letter case is the same person, as in the daemon's `upsert_owner`.
 async fn upsert_owner_user(
-    executor: impl sqlx::Executor<'_, Database = sqlx::Sqlite>,
+    connection: &mut sqlx::SqliteConnection,
     owner_email: &str,
     subject: &str,
     now: i64,
 ) -> anyhow::Result<()> {
-    let user_id = uuid::Uuid::new_v4().to_string();
-    sqlx::query(
-        "INSERT INTO users (id, email, oidc_subject, display_name, role, status, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, 'owner', 'active', ?5, ?5)
-         ON CONFLICT(email) DO UPDATE SET
-            oidc_subject = excluded.oidc_subject,
-            display_name = excluded.display_name,
-            role = 'owner',
-            status = 'active',
-            updated_at = excluded.updated_at",
+    let updated = sqlx::query(
+        "UPDATE users SET oidc_subject = ?2, display_name = ?1, role = 'owner', \
+            status = 'active', updated_at = ?3 \
+         WHERE id = (SELECT id FROM users WHERE lower(email) = lower(?1) \
+                     ORDER BY (email = ?1) DESC, rowid LIMIT 1)",
     )
-    .bind(&user_id)
     .bind(owner_email)
     .bind(subject)
-    .bind(owner_email)
     .bind(now)
-    .execute(executor)
+    .execute(&mut *connection)
     .await
-    .context("failed to create owner user")?;
+    .context("failed to create owner user")?
+    .rows_affected();
+    if updated == 0 {
+        sqlx::query(
+            "INSERT INTO users (id, email, oidc_subject, display_name, role, status, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?2, 'owner', 'active', ?4, ?4)",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(owner_email)
+        .bind(subject)
+        .bind(now)
+        .execute(&mut *connection)
+        .await
+        .context("failed to create owner user")?;
+    }
     Ok(())
 }
 
@@ -2411,7 +2426,7 @@ async fn handle_setup_init(args: SetupInitArgs, quiet: bool) -> anyhow::Result<(
         oidc_subject: Some(owner_subject.clone()),
         created_at: now,
     });
-    upsert_owner_user(&mut *transaction, &owner_email, &owner_subject, now).await?;
+    upsert_owner_user(&mut transaction, &owner_email, &owner_subject, now).await?;
     state.setup_state = SetupState::Ready;
     state.setup_session = None;
     state.bootstrap_token = None;
@@ -2822,16 +2837,48 @@ async fn handle_runner_invite(args: RunnerInviteArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn is_web_address(url: &str) -> bool {
+    url::Url::parse(url)
+        .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some())
+        && !url.starts_with('-')
+}
+
 /// Open a URL in the default browser (macOS-only in V1).
 fn open_browser(url: &str) -> bool {
+    // Only web addresses go to the browser.
+    if !is_web_address(url) {
+        return false;
+    }
     std::process::Command::new("open")
         .arg(url)
         .status()
         .is_ok_and(|status| status.success())
 }
 
+fn same_server(one: &url::Url, other: &url::Url) -> bool {
+    one.scheme() == other.scheme()
+        && one.host_str() == other.host_str()
+        && one.port_or_known_default() == other.port_or_known_default()
+}
+
 fn endpoint_http_client_builder(endpoint: &str) -> reqwest::ClientBuilder {
-    let builder = reqwest::Client::builder().default_headers(cli_contract::extra_headers());
+    let builder = reqwest::Client::builder()
+        .default_headers(cli_contract::extra_headers())
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            // The extra headers belong to this server, so a redirect to
+            // another one is not followed.
+            let stays = attempt
+                .previous()
+                .last()
+                .is_some_and(|previous| same_server(previous, attempt.url()));
+            if !stays {
+                attempt.stop()
+            } else if attempt.previous().len() > 10 {
+                attempt.error("too many redirects")
+            } else {
+                attempt.follow()
+            }
+        }));
     let bypass_system_proxies = url::Url::parse(endpoint).ok().is_some_and(|url| {
         matches!(url.scheme(), "http" | "https")
             && url.host_str().is_some_and(sys_util::is_loopback_host)
@@ -12079,6 +12126,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn setup_makes_an_owner_of_the_account_known_in_another_letter_case() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::raw_sql(
+            "CREATE TABLE users (id TEXT PRIMARY KEY, email TEXT NOT NULL UNIQUE, \
+               oidc_subject TEXT NOT NULL UNIQUE, display_name TEXT, role TEXT NOT NULL, \
+               status TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+             INSERT INTO users VALUES ('old', 'Zed@example.com', 'invited:1', NULL, 'developer', 'invited', 1, 1);",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let mut connection = pool.acquire().await.unwrap();
+        let accounts =
+            async |connection: &mut sqlx::SqliteConnection| -> Vec<(String, String, String)> {
+                sqlx::query_as("SELECT id, role, status FROM users ORDER BY rowid")
+                    .fetch_all(connection)
+                    .await
+                    .unwrap()
+            };
+
+        upsert_owner_user(&mut connection, "zed@example.com", "local::zed", 9)
+            .await
+            .unwrap();
+        let owner = ("old".to_string(), "owner".to_string(), "active".to_string());
+        assert_eq!(
+            accounts(&mut connection).await,
+            std::slice::from_ref(&owner)
+        );
+
+        // Someone new gets an account of their own.
+        upsert_owner_user(&mut connection, "amy@example.com", "local::amy", 9)
+            .await
+            .unwrap();
+        let after = accounts(&mut connection).await;
+        assert_eq!(after.len(), 2);
+        assert_eq!(after[0], owner);
+        assert_eq!(after[1].1, "owner");
+    }
+
+    #[tokio::test]
     async fn setup_key_is_generated_only_for_a_database_without_ciphertext() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("encryption.key");
@@ -13402,5 +13493,119 @@ mod tests {
         let failed = ask(address, "error=%3Cb%3E&state=s1").await;
         assert!(failed.contains("<p>&lt;b&gt;</p>"), "{failed}");
         assert!(wait.await.unwrap().is_err());
+    }
+}
+
+#[cfg(test)]
+mod open_browser_tests {
+    #[test]
+    fn only_a_web_address_is_opened() {
+        for url in [
+            "https://oore.example.com/device?code=AB",
+            "http://127.0.0.1:8787/setup",
+        ] {
+            assert!(super::is_web_address(url), "{url}");
+        }
+        for url in ["file:///tmp/page.html", "/tmp/page.html", "ssh://host", ""] {
+            assert!(!super::is_web_address(url), "{url}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod redirect_header_tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    /// Answers each connection with `answer` and sends what it was asked.
+    async fn serve(answer: String) -> (u16, tokio::sync::mpsc::UnboundedReceiver<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut asked = vec![0; 8192];
+                let read = stream.read(&mut asked).await.unwrap_or(0);
+                let _ = sender.send(String::from_utf8_lossy(&asked[..read]).to_lowercase());
+                let _ = stream.write_all(answer.as_bytes()).await;
+            }
+        });
+        (port, receiver)
+    }
+
+    fn client(endpoint: &str) -> reqwest::Client {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("x-proxy-secret", "s3cret".parse().unwrap());
+        super::endpoint_http_client_builder(endpoint)
+            .default_headers(headers)
+            .build()
+            .unwrap()
+    }
+
+    const OK: &str = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok";
+
+    fn redirect(to: &str) -> String {
+        format!(
+            "HTTP/1.1 302 Found\r\nlocation: {to}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+        )
+    }
+
+    #[tokio::test]
+    async fn a_redirect_to_another_server_is_not_followed() {
+        let (other, mut other_asked) = serve(OK.to_owned()).await;
+        // `localhost` and another port: another server both ways.
+        for target in [
+            format!("http://127.0.0.1:{other}/take"),
+            format!("http://localhost:{other}/take"),
+        ] {
+            let (first, mut first_asked) = serve(redirect(&target)).await;
+            let endpoint = format!("http://127.0.0.1:{first}");
+            let response = client(&endpoint)
+                .get(format!("{endpoint}/v1/builds"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 302, "{target}");
+            assert!(
+                first_asked
+                    .recv()
+                    .await
+                    .unwrap()
+                    .contains("x-proxy-secret: s3cret")
+            );
+            assert!(other_asked.try_recv().is_err(), "{target} was asked");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_redirect_on_the_same_server_is_followed_with_the_headers() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (sender, mut asked) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buffer = vec![0; 8192];
+                let read = stream.read(&mut buffer).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buffer[..read]).to_lowercase();
+                let answer = if request.starts_with("get /login") {
+                    OK.to_owned()
+                } else {
+                    redirect("/login")
+                };
+                let _ = sender.send(request);
+                let _ = stream.write_all(answer.as_bytes()).await;
+            }
+        });
+        let endpoint = format!("http://127.0.0.1:{port}");
+        let response = client(&endpoint)
+            .get(format!("{endpoint}/v1/builds"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        asked.recv().await.unwrap();
+        let second = asked.recv().await.unwrap();
+        assert!(second.starts_with("get /login"), "{second}");
+        assert!(second.contains("x-proxy-secret: s3cret"), "{second}");
     }
 }

@@ -620,7 +620,10 @@ async fn a_refusal_says_what_to_change() {
     // A token Google does not know is no question of roles.
     let expired = Crashlytics::new(&fixture.http, "ya29.no-such-token", &fixture.app);
     let error = expired.versions(week()).await.unwrap_err();
-    assert!(matches!(error, CrashlyticsError::Refused(_)), "{error}");
+    assert!(
+        matches!(error, CrashlyticsError::SignInRefused(_)),
+        "{error}"
+    );
     assert!(error.to_string().contains("sign-in (401)"), "{error}");
     assert!(!error.to_string().contains("Viewer role"), "{error}");
 

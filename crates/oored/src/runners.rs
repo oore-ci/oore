@@ -1098,6 +1098,19 @@ pub async fn claim_job(
         wake.as_mut().enable();
         let job = {
             let _turn = CLAIM_TURN.lock().await;
+            // A claim can wait a while: the runner may have been taken away
+            // since it signed in.
+            let still_in: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM runners WHERE id = ?1 AND token_hash = ?2)",
+            )
+            .bind(&runner_id)
+            .bind(crate::util::extract_bearer(&headers).map(hash_token))
+            .fetch_one(pool)
+            .await
+            .map_err(crate::util::map_store_error("Failed to claim build"))?;
+            if !still_in {
+                return Err(unauthorized("invalid_token", "Invalid runner token"));
+            }
             // Builds this runner cannot take must not stop it.
             if let Err(error) = crate::builds::settle_waiting_builds(pool, &runner_id).await {
                 warn!(%error, runner_id, "could not look for builds that wait for a Mac");
@@ -1819,9 +1832,33 @@ pub async fn delete_runner(
         }
         let has_builds: bool = existing.get("has_builds");
         if has_builds {
+            // Its builds keep the row, but taking a runner away must end its
+            // access: the token stops working, and it can claim nothing more.
+            sqlx::query(
+                "UPDATE runners SET token_hash = ?2, status = 'offline', updated_at = ?3 WHERE id = ?1",
+            )
+            .bind(&runner_id)
+            .bind(format!("revoked:{}", Uuid::new_v4()))
+            .bind(now_unix())
+            .execute(pool)
+            .await
+            .map_err(crate::util::map_store_error("Failed to revoke the runner's token"))?;
+            sqlx::query(
+                "INSERT INTO audit_logs \
+                 (actor_id, action, resource_type, resource_id, details, created_at, token_id, token_name) \
+                 VALUES (?1, 'runner_token_revoked', 'runner', ?2, '{}', ?3, ?4, ?5)",
+            )
+            .bind(&auth.0.user_id)
+            .bind(&runner_id)
+            .bind(now_unix())
+            .bind(auth.0.token_id())
+            .bind(auth.0.token_name())
+            .execute(pool)
+            .await
+            .map_err(crate::util::map_store_error("Failed to revoke the runner's token"))?;
             return Err(conflict(
                 "runner_has_builds",
-                "Runners with builds cannot be deleted",
+                "Runners with builds cannot be deleted. Its token was revoked, so it can no longer connect",
             ));
         }
         return Err(conflict(

@@ -231,8 +231,9 @@ async fn a_request_that_meets_an_ended_token_goes_again_with_the_renewed_one() {
         .fetch_one(&pool)
         .await
         .unwrap();
-    let commit =
-        async || resolve_branch_commit(&pool, &KEY, "src", &host, "oauth_app", "42", "main").await;
+    let commit = async || {
+        resolve_branch_commit(&pool, &KEY, "src", &host, "oauth_app", "42", "main", true).await
+    };
     assert_eq!(commit().await.unwrap().sha, "a".repeat(40));
     assert_eq!(saved_token(&pool).await, "fresh");
 

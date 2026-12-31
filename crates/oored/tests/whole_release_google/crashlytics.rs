@@ -503,6 +503,29 @@ async fn a_switched_off_crashlytics_api_names_the_service_accounts_cloud_project
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pages_of_crashes_share_one_sign_in() {
+    let google = Google::start().await;
+    google_has_the_firebase_app(&google);
+    google.firebase.grant_viewer(EMAIL, PROJECT);
+    google_has_crashes(&google);
+    let (_oore, owner, app) = an_app_with_the_key(&google).await;
+    connect_firebase(&owner, &app).await;
+    let page = crashes_path(&app, &format!("?store=google_play&version={NEW_VERSION}"));
+    assert_eq!(ids(&owner.get(&page).await["crashes"]), ["crash1", "anr1"]);
+
+    // The list again, then a crash: Google is not asked for another token.
+    let issued = google.accounts.tokens_issued();
+    let asked = crashlytics_calls(&google);
+    assert_eq!(ids(&owner.get(&page).await["crashes"]), ["crash1", "anr1"]);
+    let crash = owner
+        .get(&crashes_path(&app, "/crash1?store=google_play"))
+        .await;
+    assert_eq!(crash["issue"]["title"], "cart.dart", "{crash}");
+    assert!(crashlytics_calls(&google) > asked);
+    assert_eq!(google.accounts.tokens_issued(), issued);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn expired_tokens_and_a_quota_refusal_between_two_pages_do_not_stay_in_the_way() {
     let google = Google::start().await;
     google_has_the_firebase_app(&google);
@@ -628,5 +651,34 @@ async fn a_key_deleted_at_google_shows_as_a_key_problem_on_the_health_tab_and_th
         crashlytics_calls(&google),
         asked,
         "without a token Oore asks Crashlytics nothing"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_token_that_is_also_turned_down_is_not_kept() {
+    let google = Google::start().await;
+    google_has_the_firebase_app(&google);
+    google.firebase.grant_viewer(EMAIL, PROJECT);
+    google_has_crashes(&google);
+    let (_oore, owner, app) = an_app_with_the_key(&google).await;
+    connect_firebase(&owner, &app).await;
+    let page = crashes_path(&app, &format!("?store=google_play&version={NEW_VERSION}"));
+    owner.get(&page).await;
+    google
+        .served
+        .shared
+        .faults
+        .plant(Fault::on("GET", CRASHLYTICS_PATH).reply(
+            401,
+            r#"{"error":{"code":401,"message":"bad token","status":"UNAUTHENTICATED"}}"#,
+        ));
+    // The kept token and the new one are both turned down.
+    owner.send(Method::GET, &page, None).await;
+    let asked = crashlytics_calls(&google);
+    owner.send(Method::GET, &page, None).await;
+    assert_eq!(
+        crashlytics_calls(&google) - asked,
+        1,
+        "the refused token was kept"
     );
 }

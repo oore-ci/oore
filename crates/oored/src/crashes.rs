@@ -23,7 +23,7 @@ use tracing::warn;
 
 use crate::AppState;
 use crate::extractors::AuthUser;
-use crate::firebase::access_token;
+use crate::firebase::account_key;
 use crate::project_rbac::ProjectPermission;
 use crate::store_connections::require_project;
 use crate::store_problem::{explain, explain_crashlytics};
@@ -60,10 +60,28 @@ pub struct ListCrashesQuery {
     pub non_fatal: bool,
 }
 
+/// One client for every crash page, so that a page reuses the connections
+/// to Google that the page before it opened.
+fn client() -> reqwest::Client {
+    static CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
+        reqwest::Client::builder()
+            .timeout(READ_TIMEOUT)
+            .build()
+            .unwrap_or_default()
+    });
+    CLIENT.clone()
+}
+
 /// The Firebase app of a store, ready to be asked.
 pub(crate) struct Source {
     http: reqwest::Client,
-    token: String,
+    token: zeroize::Zeroizing<String>,
+    /// The key the token was made with, to drop the token if Google refuses it.
+    key: zeroize::Zeroizing<String>,
+    /// The token was made for an earlier request.
+    reused: bool,
+    /// Google answered 401 to the token.
+    turned_down: std::sync::atomic::AtomicBool,
     account: Option<String>,
     pub(crate) app_id: String,
 }
@@ -98,21 +116,75 @@ fn unavailable(problem: oore_contract::StoreProblem) -> ApiFailure {
 }
 
 impl Source {
-    pub(crate) async fn open(
+    /// Asks the store's Firebase app. When Google turns down a token that an
+    /// earlier request left, asks once more with a new one, so a token that
+    /// ran out early costs a moment and not an error page.
+    pub(crate) async fn ask<T, F>(
+        state: &AppState,
+        project_id: &str,
+        store: ReleaseStore,
+        ask: impl Fn(Arc<Self>) -> F,
+    ) -> Result<T, ApiFailure>
+    where
+        F: Future<Output = Result<T, ApiFailure>>,
+    {
+        let source = Arc::new(Self::open(state, project_id, store).await?);
+        let answer = ask(source.clone()).await;
+        if !source
+            .turned_down
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return answer;
+        }
+        // Whatever made it, a refused token must not meet the next request.
+        crate::google_tokens::forget(
+            &source.key,
+            oore_google_play::crashlytics::CRASHLYTICS_SCOPE,
+            &source.token,
+        )
+        .await;
+        if !source.reused {
+            return answer;
+        }
+        let fresh = Arc::new(Self::open(state, project_id, store).await?);
+        let answer = ask(fresh.clone()).await;
+        if fresh.turned_down.load(std::sync::atomic::Ordering::Relaxed) {
+            crate::google_tokens::forget(
+                &fresh.key,
+                oore_google_play::crashlytics::CRASHLYTICS_SCOPE,
+                &fresh.token,
+            )
+            .await;
+        }
+        answer
+    }
+
+    async fn open(
         state: &AppState,
         project_id: &str,
         store: ReleaseStore,
     ) -> Result<Self, ApiFailure> {
         let (app_id, secret) = connected_app(state, project_id, store).await?;
-        let http = reqwest::Client::builder()
-            .timeout(READ_TIMEOUT)
-            .build()
-            .map_err(|e| store_error("Failed to ask Crashlytics", e))?;
-        let (account, token) = access_token(state, &http, project_id, &secret).await;
-        match token {
-            Ok(token) => Ok(Self {
+        let http = client();
+        let key = account_key(state, project_id, &secret)
+            .await
+            .map_err(|error| unavailable(explain("Firebase", None, &error)))?;
+        let account = oore_google_play::service_account_email(&key).ok();
+        // A page of a crash is several requests in a row; each used to sign
+        // and trade a new token first.
+        match crate::google_tokens::kept(
+            &http,
+            &key,
+            oore_google_play::crashlytics::CRASHLYTICS_SCOPE,
+        )
+        .await
+        {
+            Ok((token, reused)) => Ok(Self {
                 http,
                 token,
+                key,
+                reused,
+                turned_down: std::sync::atomic::AtomicBool::new(false),
                 account,
                 app_id,
             }),
@@ -125,6 +197,10 @@ impl Source {
     }
 
     fn refused(&self, error: &CrashlyticsError) -> ApiFailure {
+        if matches!(error, CrashlyticsError::SignInRefused(_)) {
+            self.turned_down
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         unavailable(explain_crashlytics(
             &self.app_id,
             self.account.clone(),
@@ -593,18 +669,20 @@ pub async fn list_crashes(
             "Send version, such as 2.4.0 (141)",
         ));
     };
-    let source = Source::open(&state, &project_id, query.store).await?;
     let week = last_week(Utc::now());
     let listed = if query.non_fatal {
         Listed::NonFatals
     } else {
         Listed::CrashesAndAnrs
     };
-    let mut found = source
-        .crashlytics()
-        .issues(week, version, listed, false)
-        .await
-        .map_err(|error| source.refused(&error))?;
+    let mut found = Source::ask(&state, &project_id, query.store, |source| async move {
+        source
+            .crashlytics()
+            .issues(week, version, listed, false)
+            .await
+            .map_err(|error| source.refused(&error))
+    })
+    .await?;
     found.sort_by_key(|issue| Reverse((issue.users, issue.events)));
     Ok(Json(ListCrashesResponse {
         crashes: found.into_iter().map(kept_issue).collect(),
@@ -620,9 +698,13 @@ pub async fn get_crash(
 ) -> ApiResult<CrashReport> {
     require_project(&state, &auth, &project_id, ProjectPermission::Read).await?;
     check_crash_id(&crash_id)?;
-    let source = Source::open(&state, &project_id, query.store).await?;
     let version = query.version.as_deref().filter(|text| !text.is_empty());
-    source.crash(&crash_id, version).await.map(Json)
+    let crash_id = crash_id.as_str();
+    Source::ask(&state, &project_id, query.store, |source| async move {
+        source.crash(crash_id, version).await
+    })
+    .await
+    .map(Json)
 }
 
 /// `GET /v1/projects/{project_id}/crashes/{crash_id}/events/{event_id}`
@@ -638,18 +720,21 @@ pub async fn get_crash_event(
     let with_session = require_project(&state, &auth, &project_id, ProjectPermission::TriggerBuild)
         .await
         .is_ok();
-    let source = Source::open(&state, &project_id, query.store).await?;
-    let event = source
-        .crashlytics()
-        .event(&event_id)
-        .await
-        .map_err(|error| source.refused(&error))?
-        .ok_or_else(|| {
-            not_found(
-                "crash_not_found",
-                "Google no longer keeps this report of the crash",
-            )
-        })?;
+    let event_id = event_id.as_str();
+    let event = Source::ask(&state, &project_id, query.store, |source| async move {
+        source
+            .crashlytics()
+            .event(event_id)
+            .await
+            .map_err(|error| source.refused(&error))
+    })
+    .await?
+    .ok_or_else(|| {
+        not_found(
+            "crash_not_found",
+            "Google no longer keeps this report of the crash",
+        )
+    })?;
     Ok(Json(shown_event(&event, with_session)))
 }
 
