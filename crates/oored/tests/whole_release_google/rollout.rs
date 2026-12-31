@@ -5,7 +5,7 @@
 use oore_fakes::Fault;
 use oore_fakes::google::Google;
 use oore_fakes::google::play::{Release, Status};
-use reqwest::StatusCode;
+use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 
 use crate::common::{
@@ -100,6 +100,37 @@ async fn a_staged_rollout_is_raised_halted_resumed_and_completed_on_the_producti
     let (status, refused) = owner.act(&id, "halt", nothing()).await;
     assert_eq!(status, StatusCode::CONFLICT, "{refused}");
     assert_eq!(commits(&google), 5);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_frozen_rollout_reaches_nobody_new_and_can_still_be_halted() {
+    let google = Google::start().await;
+    let (setup, id) = a_release_at_ten_percent(&google).await;
+    let owner = &setup.owner;
+    let freeze = json!({ "project_id": setup.app.id, "reason": "Holidays" });
+    let frozen = |status: StatusCode, answer: &Value| {
+        assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+        assert_eq!(answer["code"], "release_frozen", "{answer}");
+    };
+    let (status, answer) = owner
+        .send(Method::PUT, "/v1/release-freezes", Some(&freeze))
+        .await;
+    assert!(status.is_success(), "{answer}");
+
+    for (action, body) in [
+        ("raise", json!({ "fraction": 0.5 })),
+        ("complete", nothing()),
+    ] {
+        let (status, answer) = owner.act(&id, action, body).await;
+        frozen(status, &answer);
+    }
+    assert_eq!(production(&google), (Status::InProgress, Some(0.1)));
+
+    let halted = owner.act_ok(&id, "halt", nothing()).await;
+    assert_eq!(shown(&halted), ("halted", 0.1));
+    let (status, answer) = owner.act(&id, "resume", nothing()).await;
+    frozen(status, &answer);
+    assert_eq!(production(&google), (Status::Halted, Some(0.1)));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -1407,16 +1407,10 @@ pub async fn delete_pipeline(
     auth: AuthUser,
     Path(pipeline_id): Path<String>,
 ) -> ApiResult<OkResponse> {
-    check_permission(&state.enforcer, &auth.0.role, "pipelines", "delete").await?;
-
     let pool = &state.db;
-    require_pipeline_project_permission(
-        pool,
-        &auth.0,
-        &pipeline_id,
-        ProjectPermission::ManagePipelines,
-    )
-    .await?;
+    // Like deleting the app: a developer edits pipelines but does not delete them.
+    require_pipeline_project_permission(pool, &auth.0, &pipeline_id, ProjectPermission::Delete)
+        .await?;
     let DeletedPipelineFiles {
         artifact_paths,
         screenshot_keys,
@@ -1502,23 +1496,11 @@ async fn delete_pipeline_rows(
         ));
     }
 
-    // Deleting the builds deletes their releases. Keep one the daemon is still
-    // driving; a halted release only moves when someone resumes it.
-    let releases_in_progress: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM releases r JOIN builds b ON b.id = r.build_id \
-         WHERE b.pipeline_id = ?1 AND r.state NOT IN ('complete', 'failed', 'halted')",
+    crate::releases::refuse_while_releasing(
+        &mut tx,
+        crate::releases::ReleaseOwner::Pipeline(pipeline_id),
     )
-    .bind(pipeline_id)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(map_store_error("Failed to delete pipeline"))?;
-    if releases_in_progress > 0 {
-        return Err(conflict(
-            "releases_in_progress",
-            "Cannot delete a pipeline while one of its releases is in progress. \
-             Halt or complete the release, or wait for the store to finish, first.",
-        ));
-    }
+    .await?;
 
     // The artifact rows go with their builds, so collect the stored files to
     // delete once the transaction commits.

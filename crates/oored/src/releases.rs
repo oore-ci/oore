@@ -794,6 +794,58 @@ pub(crate) fn row_to_release(row: &SqliteRow) -> Result<Release, ReleaseError> {
     Ok(release)
 }
 
+/// What someone is about to delete, with the releases that belong to it.
+pub(crate) enum ReleaseOwner<'a> {
+    App(&'a str),
+    Pipeline(&'a str),
+}
+
+/// Refuses to delete an app or a pipeline while a store is still working on a
+/// release of it, or while one is being promoted: nothing in Oore would watch
+/// it any more. A halted release moves only when someone resumes it, and a
+/// rejected one reaches nobody and may never end, so neither is in the way.
+pub(crate) async fn refuse_while_releasing(
+    connection: &mut sqlx::SqliteConnection,
+    owner: ReleaseOwner<'_>,
+) -> Result<(), ApiFailure> {
+    // A release found in the store has no build, so it names its app and
+    // pipeline itself.
+    let (what, id, query) = match owner {
+        ReleaseOwner::App(id) => (
+            "an app",
+            id,
+            "SELECT EXISTS (SELECT 1 FROM releases WHERE project_id = ?1 \
+               AND state NOT IN ('complete', 'failed', 'halted', 'rejected')) \
+             OR EXISTS (SELECT 1 FROM environment_promotions \
+               WHERE project_id = ?1 AND state = 'promoting')",
+        ),
+        ReleaseOwner::Pipeline(id) => (
+            "a pipeline",
+            id,
+            "SELECT EXISTS (SELECT 1 FROM releases r LEFT JOIN builds b ON b.id = r.build_id \
+               WHERE COALESCE(b.pipeline_id, r.pipeline_id) = ?1 \
+               AND r.state NOT IN ('complete', 'failed', 'halted', 'rejected')) \
+             OR EXISTS (SELECT 1 FROM environment_promotions p JOIN builds b ON b.id = p.build_id \
+               WHERE b.pipeline_id = ?1 AND p.state = 'promoting')",
+        ),
+    };
+    let going: bool = sqlx::query_scalar(query)
+        .bind(id)
+        .fetch_one(connection)
+        .await
+        .map_err(store_err("Failed to check the releases in progress"))?;
+    if going {
+        return Err(conflict(
+            "releases_in_progress",
+            format!(
+                "Cannot delete {what} while one of its releases is in progress. \
+                 Halt or complete the release, or wait for the store to finish, first."
+            ),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) async fn load_release<'e>(
     executor: impl sqlx::SqliteExecutor<'e>,
     release_id: &str,
@@ -3651,6 +3703,96 @@ pub(crate) mod tests {
         ctx.tick(i64::MAX / 2).await;
         assert_eq!(ctx.changes(), [StoreChange::Rollout { fraction: 0.05 }]);
         assert_eq!(ctx.load(&release.id).await.state, ReleaseState::Blocked);
+    }
+
+    /// A rolling release whose next step was due long ago, so the step after
+    /// it is not due in the same test.
+    async fn overdue_release(ctx: &ReleaseCtx) -> Release {
+        let release = ctx
+            .create(new_release("production", ReleasePolicy::default()))
+            .await;
+        sqlx::query("UPDATE releases SET next_step_at = 1000 WHERE id = ?1")
+            .bind(&release.id)
+            .execute(&ctx.pool)
+            .await
+            .unwrap();
+        ctx.load(&release.id).await
+    }
+
+    #[tokio::test]
+    async fn a_step_play_refuses_is_tried_again_and_taken_once() {
+        let ctx = ReleaseCtx::new().await;
+        let release = overdue_release(&ctx).await;
+
+        *ctx.store.apply_fails.lock().unwrap() = true;
+        ctx.tick(1000).await;
+        let waiting = ctx.load(&release.id).await;
+        assert_eq!(
+            (waiting.state, waiting.rollout_fraction),
+            (ReleaseState::Rolling, 0.01),
+            "Oore never shows a step Play did not take"
+        );
+
+        *ctx.store.apply_fails.lock().unwrap() = false;
+        for now in [1060, 1120, 1180] {
+            ctx.tick(now).await;
+            assert_eq!(ctx.load(&release.id).await.rollout_fraction, 0.05);
+        }
+        assert_eq!(ctx.changes(), [StoreChange::Rollout { fraction: 0.05 }]);
+    }
+
+    #[tokio::test]
+    async fn a_freeze_holds_a_due_step_until_it_is_lifted() {
+        for scope in ["p1", "*"] {
+            let ctx = ReleaseCtx::new().await;
+            let release = overdue_release(&ctx).await;
+            sqlx::query(
+                "INSERT INTO release_freezes (id, project_id, scope, reason, created_at) \
+                 VALUES ('f1', NULLIF(?1, '*'), ?1, 'Holidays', 0)",
+            )
+            .bind(scope)
+            .execute(&ctx.pool)
+            .await
+            .unwrap();
+
+            for now in [1000, 1060] {
+                ctx.tick(now).await;
+                assert_eq!(ctx.load(&release.id).await.rollout_fraction, 0.01);
+            }
+            assert!(ctx.changes().is_empty(), "a freeze of {scope}");
+
+            sqlx::query("DELETE FROM release_freezes")
+                .execute(&ctx.pool)
+                .await
+                .unwrap();
+            ctx.tick(1120).await;
+            assert_eq!(ctx.load(&release.id).await.rollout_fraction, 0.05);
+            assert_eq!(ctx.changes(), [StoreChange::Rollout { fraction: 0.05 }]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_schedule_goes_on_from_where_the_rollout_is() {
+        let ctx = ReleaseCtx::new().await;
+        let release = ctx
+            .create(NewRelease {
+                rollout_fraction: 0.3,
+                ..new_release("production", ReleasePolicy::default())
+            })
+            .await;
+        let slower = ReleasePolicy {
+            steps: vec![0.02, 0.1, 0.6, 1.0],
+            ..ReleasePolicy::default()
+        };
+
+        let scheduled = set_schedule(ctx.deps(), &release, Some(slower), &user(), None)
+            .await
+            .unwrap();
+        assert_eq!(scheduled.rollout_fraction, 0.3);
+        ctx.tick(scheduled.next_step_at.unwrap()).await;
+
+        assert_eq!(ctx.load(&release.id).await.rollout_fraction, 0.6);
+        assert_eq!(ctx.changes(), [StoreChange::Rollout { fraction: 0.6 }]);
     }
 
     /// A release at 10% whose raise to 25% Play holds, with a crash limit.

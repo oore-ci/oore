@@ -373,7 +373,16 @@ pub async fn require_pipeline_project_permission(
         .map_err(map_store_error("Failed to check pipeline access"))?
         .ok_or_else(|| not_found("not_found", "Pipeline not found"))?;
 
-    require_project_access(pool, session, &project_id, permission).await?;
+    // To someone outside the app, the same as a pipeline that does not exist.
+    require_project_access(pool, session, &project_id, permission)
+        .await
+        .map_err(|error| {
+            if error.0 == axum::http::StatusCode::NOT_FOUND {
+                not_found("not_found", "Pipeline not found")
+            } else {
+                error
+            }
+        })?;
     Ok(project_id)
 }
 
