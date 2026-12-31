@@ -1139,6 +1139,7 @@ workflows:
 workflows:
   file: { targets: { android: { build: x, publish: { play: { track: internal } } } } }
   track: { targets: { android: { build: x, publish: { environment: beta } } } }
+  ios: { targets: { ios: { build: x, publish: { environment: store } } } }
   names: { targets: { android: { build: x, publish: { play: { track: internal, service_account: OWN } } } } }
 ",
         )
@@ -1166,7 +1167,10 @@ workflows:
                 play_gap: play_gap(stores, pipeline, &secrets),
                 secrets,
                 instance_listed: true,
-                environments: Some(vec![("beta".into(), ReleaseStore::GooglePlay)]),
+                environments: Some(vec![
+                    ("beta".into(), ReleaseStore::GooglePlay),
+                    ("store".into(), ReleaseStore::AppStore),
+                ]),
                 workflow_settings: ["file", "track"]
                     .map(|workflow| PipelineWorkflowSettings {
                         workflow: workflow.to_string(),

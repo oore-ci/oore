@@ -307,6 +307,20 @@ async fn a_google_play_upload_without_an_account_fails_validation_and_the_build(
     let (valid, said) = check(&[]).await;
     assert!(valid && said.contains("of their own: file."), "{said}");
 
+    // The app is connected with a key that only this pipeline holds.
+    let stores = format!("/v1/projects/{}/stores/google-play", app.id);
+    owner
+        .put(&stores, json!({ "service_account_secret": "HELD" }))
+        .await;
+    let (valid, said) = check(&["--pipeline", &pipelines[1].id]).await;
+    assert!(!valid && said.contains("the key 'HELD'"), "{said}");
+    let secrets = format!("/v1/pipelines/{}/secrets", pipelines[1].id);
+    owner
+        .post(&secrets, json!({ "name": "HELD", "value": "{}" }))
+        .await;
+    let (valid, said) = check(&["--pipeline", &pipelines[1].id]).await;
+    assert!(valid, "{said}");
+
     owner
         .connect_google_play(&app, "PLAY_KEY", "{}", "com.example.demo")
         .await;
