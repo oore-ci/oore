@@ -19,7 +19,8 @@ const GROUPS: &[(&str, &[&str])] = &[
     (
         "Your Oore",
         &[
-            "login", "logout", "whoami", "status", "config", "token", "approval", "api", "mcp",
+            "login", "logout", "whoami", "status", "config", "user", "token", "approval", "api",
+            "mcp",
         ],
     ),
     (
@@ -148,6 +149,14 @@ const EXAMPLES: &[(&str, &[&str])] = &[
     (
         "tester group create",
         &["oore tester group create --name QA --member dana@example.com"],
+    ),
+    (
+        "user invite",
+        &["oore user invite dana@example.com --role developer --app Kite"],
+    ),
+    (
+        "app member add",
+        &["oore app member add dana@example.com --app Kite"],
     ),
     (
         "token create",
