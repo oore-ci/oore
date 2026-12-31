@@ -17,7 +17,7 @@ use oore_google_play::{
 };
 
 use crate::android_outputs::{BuildFiles, find_bundle, mapping_for_bundle};
-use crate::store_images::read_play_images;
+use crate::store_images::{PlayImages, read_play_images};
 use crate::store_version::{VersionNumbering, ensure_play_version_code, fetch_play_version_codes};
 
 fn truncate_release_notes(text: &str) -> String {
@@ -127,14 +127,14 @@ pub(crate) fn read_listing_field(
     Ok(Some(text.to_string()))
 }
 
-/// The pictures to send with the listing, checked. Empty unless the file
+/// The pictures to send with the listing, checked. None unless the file
 /// turns `screenshots` on.
 fn listing_images(
     workspace: &Path,
     config: &GooglePlayPublishConfig,
-) -> anyhow::Result<Vec<oore_google_play::ListingImages>> {
+) -> anyhow::Result<PlayImages> {
     if !config.screenshots {
-        return Ok(Vec::new());
+        return Ok(PlayImages::default());
     }
     let dir = config
         .listing_dir
@@ -356,7 +356,7 @@ pub(crate) async fn publish_to_google_play(
                 languages.join(", ")
             ));
         }
-        for set in &images {
+        for set in &images.sets {
             let changed = edits.replace_images(set).await?;
             staged_log.push(format!(
                 "[oore-publish] {} {} for {} ({})",
@@ -621,7 +621,7 @@ pub(crate) async fn rehearse_google_play(
                 .await
                 .context("Google Play refused the store listing")?;
         }
-        for set in &images {
+        for set in &images.sets {
             edits
                 .replace_images(set)
                 .await

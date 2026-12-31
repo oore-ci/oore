@@ -247,7 +247,7 @@ async fn app_store_connect_items(
         return items;
     };
     let client = app_store_publish::app_store_http_client();
-    let asc = AppStoreConnect::new(&client, &creds);
+    let asc = AppStoreConnect::new(&client, &creds, &state.db);
     let app_id = match asc.find_app_id(&bundle_id).await {
         Ok(Some(id)) => id,
         Ok(None) => {
@@ -456,7 +456,7 @@ async fn app_store_preflight(
         Err(error) => return unavailable(format!("{error:#}")),
     };
     let client = app_store_publish::app_store_http_client();
-    let asc = AppStoreConnect::new(&client, &creds);
+    let asc = AppStoreConnect::new(&client, &creds, &state.db);
     let app_id = match asc.find_app_id(&request.bundle_id).await {
         Ok(Some(id)) => id,
         Ok(None) => return RunnerAppStorePreflightResponse::default(),

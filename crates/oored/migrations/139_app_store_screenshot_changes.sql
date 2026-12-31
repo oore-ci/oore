@@ -4,7 +4,8 @@ CREATE TABLE app_store_screenshot_changes (
     asc_version_id TEXT NOT NULL,
     locale TEXT NOT NULL,
     display_type TEXT NOT NULL,
-    -- The release whose screenshots go into the set.
-    release_id TEXT NOT NULL REFERENCES releases(id) ON DELETE CASCADE,
+    -- The release whose screenshots go into the set. No reference: the set
+    -- stays half changed when the release is deleted.
+    release_id TEXT NOT NULL,
     PRIMARY KEY (asc_version_id, locale, display_type)
 );

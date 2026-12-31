@@ -36,6 +36,8 @@ const SETS: &str = "appScreenshotSets";
 const SHOTS: &str = "appScreenshots";
 /// How many screenshots Apple takes for one language and display.
 const MOST_IN_A_SET: usize = 10;
+/// More than any app has, so a damaged file cannot keep the monitor busy.
+const MOST_SCREENSHOTS: usize = 20_000;
 
 /// One screenshot of the build's file.
 #[derive(Debug)]
@@ -72,6 +74,12 @@ impl Screenshots {
         for entry in archive.entries()? {
             let mut entry = entry?;
             let path = entry.path()?.into_owned();
+            anyhow::ensure!(all.len() < MOST_SCREENSHOTS, "too many screenshots");
+            anyhow::ensure!(
+                entry.size() <= oore_contract::MAX_APP_STORE_SCREENSHOT_BYTES,
+                "{} is too large",
+                path.display()
+            );
             let parts: Vec<&str> = path.iter().filter_map(|part| part.to_str()).collect();
             let [locale, display_type, file_name] = parts[..] else {
                 anyhow::bail!("unexpected entry {}", path.display());
@@ -210,7 +218,7 @@ pub(crate) fn version_lock(version_id: &str) -> Arc<Mutex<()>> {
 pub(crate) async fn check_whole(pool: &SqlitePool, version_id: &str) -> AscResult<()> {
     let open: Option<(String, Option<String>, Option<i64>)> = sqlx::query_as(
         "SELECT c.locale, r.version_name, r.version_code
-         FROM app_store_screenshot_changes c JOIN releases r ON r.id = c.release_id
+         FROM app_store_screenshot_changes c LEFT JOIN releases r ON r.id = c.release_id
          WHERE c.asc_version_id = ?1 LIMIT 1",
     )
     .bind(version_id)
@@ -220,11 +228,13 @@ pub(crate) async fn check_whole(pool: &SqlitePool, version_id: &str) -> AscResul
     let Some((locale, version, build)) = open else {
         return Ok(());
     };
+    let release = match (version, build) {
+        (Some(version), Some(build)) => format!("the release of {version} ({build})"),
+        _ => "a release that was deleted".to_string(),
+    };
     Err(AscError::refused(format!(
-        "Not submitted: the {locale} screenshots are only half replaced by the release of {} ({}). \
-         Retry that release, build again with {locale} screenshots, or set them and submit the version in App Store Connect.",
-        version.unwrap_or_default(),
-        build.map(|build| build.to_string()).unwrap_or_default()
+        "Not submitted: the {locale} screenshots are only half replaced by {release}. \
+         Retry that release, build again with {locale} screenshots, or set them and submit the version in App Store Connect."
     )))
 }
 
@@ -606,5 +616,22 @@ async fn wait_until_processed(
             ));
         }
         tokio::time::sleep(PROCESSING_POLL).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_deleted_release_leaves_its_half_changed_set_on_record() {
+        let pool =
+            crate::store::test_db::pool_with_sql(&["INSERT INTO app_store_screenshot_changes
+               (asc_version_id, locale, display_type, release_id)
+             VALUES ('v1', 'en-US', 'APP_IPHONE_67', 'deleted')"])
+            .await;
+        let refused = check_whole(&pool, "v1").await.unwrap_err().to_string();
+        assert!(refused.contains("a release that was deleted"), "{refused}");
+        check_whole(&pool, "v2").await.unwrap();
     }
 }

@@ -1819,7 +1819,7 @@ pub(crate) async fn poll_releases(state: &AppState, client: &reqwest::Client) {
                 continue;
             }
         };
-        let asc = AppStoreConnect::new(client, &creds).submitting(&state.db);
+        let asc = AppStoreConnect::new(client, &creds, &state.db);
         // Distribute right after processing finishes rather than a minute later.
         let mut current = link;
         for _ in 0..2 {
@@ -1963,7 +1963,7 @@ impl AppStoreReleaseClient {
                 anyhow::bail!("This release has no App Store version yet");
             };
             let creds = self.credentials_for(&pipeline_id, "pipeline").await?;
-            let asc = AppStoreConnect::new(&self.client, &creds).submitting(&self.pool);
+            let asc = AppStoreConnect::new(&self.client, &creds, &self.pool);
             let config: AppStorePublishConfig = serde_json::from_str(&config).unwrap_or_default();
             match action {
                 releases::StoreAction::ReleaseNow => asc.release_version(&version_id).await,
@@ -2021,7 +2021,7 @@ impl AppStoreReleaseClient {
             anyhow::bail!("This release has no App Store version yet");
         };
         let creds = self.credentials_for(&pipeline_id, "pipeline").await?;
-        let asc = AppStoreConnect::new(&self.client, &creds);
+        let asc = AppStoreConnect::new(&self.client, &creds, &self.pool);
         let attached = asc.version_build_id(&version_id).await?;
         let state = asc.version_state(&version_id).await?;
         Ok(submission_from(
@@ -2061,7 +2061,7 @@ impl AppStoreReleaseClient {
             return Ok(());
         }
         let creds = self.credentials_for(&pipeline_id, "pipeline").await?;
-        let asc = AppStoreConnect::new(&self.client, &creds);
+        let asc = AppStoreConnect::new(&self.client, &creds, &self.pool);
         if let StoreChange::CompletePhasedEarly { min_day } = change {
             return phased_release::complete_at_apple(
                 &self.pool,
@@ -2108,7 +2108,7 @@ impl AppStoreReleaseClient {
         let creds = self
             .credentials_for(&pipeline_id, "the build's pipeline")
             .await?;
-        let asc = AppStoreConnect::new(&self.client, &creds);
+        let asc = AppStoreConnect::new(&self.client, &creds, &self.pool);
         promote_with(&self.pool, &asc, source, target).await
     }
 }

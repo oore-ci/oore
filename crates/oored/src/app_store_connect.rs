@@ -319,9 +319,9 @@ pub struct AscPhasedRelease {
 pub struct AppStoreConnect<'a> {
     client: &'a reqwest::Client,
     creds: &'a AppleApiCredentials,
-    /// Where Oore keeps which versions have half changed screenshots; needed
-    /// to submit one.
-    pool: Option<&'a sqlx::SqlitePool>,
+    /// Where Oore keeps which versions have half changed screenshots, which
+    /// it does not submit.
+    pool: &'a sqlx::SqlitePool,
 }
 
 fn attr_str(resource: &Resource, key: &str) -> Option<String> {
@@ -345,19 +345,15 @@ fn parse_processing(raw: Option<&str>) -> BuildProcessing {
 }
 
 impl<'a> AppStoreConnect<'a> {
-    pub fn new(client: &'a reqwest::Client, creds: &'a AppleApiCredentials) -> Self {
+    pub fn new(
+        client: &'a reqwest::Client,
+        creds: &'a AppleApiCredentials,
+        pool: &'a sqlx::SqlitePool,
+    ) -> Self {
         Self {
             client,
             creds,
-            pool: None,
-        }
-    }
-
-    /// The same client, able to submit versions for review.
-    pub fn submitting(self, pool: &'a sqlx::SqlitePool) -> Self {
-        Self {
-            pool: Some(pool),
-            ..self
+            pool,
         }
     }
 
@@ -1363,10 +1359,7 @@ impl AscApi for AppStoreConnect<'_> {
         if version_is_submitted(&self.version_state(version_id).await?) {
             return Ok(());
         }
-        let pool = self.pool.ok_or_else(|| {
-            AscError::new("Oore cannot submit a version without its record of screenshots")
-        })?;
-        app_store_screenshots::check_whole(pool, version_id).await?;
+        app_store_screenshots::check_whole(self.pool, version_id).await?;
         // A rejected version waits in a submission with unresolved issues;
         // submitting that one again is a resubmission.
         let open: ListEnvelope = self

@@ -419,3 +419,28 @@ fn migrate_goldens_import_or_say_why_not() {
         assert_eq!(once, twice, "{name}");
     }
 }
+
+/// The saved settings have no place for it, so it must not get lost.
+#[test]
+fn play_screenshots_stay_in_the_file() {
+    let case = Case {
+        execution: PipelineExecutionConfig::default(),
+        triggers: None,
+        google_play: Some(play("internal", None, false)),
+        app_store: None,
+    };
+    let import = |play: &str| {
+        let yaml = format!(
+            "version: 2\ntargets:\n  android:\n    build: flutter build appbundle\n    publish: {{ play: {play} }}\n"
+        );
+        import_form_settings(&yaml, case.context(false)).unwrap()
+    };
+    let refused = |import: FormImport| {
+        import
+            .unsupported
+            .iter()
+            .any(|item| item.contains("screenshots"))
+    };
+    assert!(refused(import("{ track: internal, screenshots: true }")));
+    assert!(!refused(import("{ track: internal }")));
+}

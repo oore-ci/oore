@@ -3084,14 +3084,22 @@ fn open_dir_no_follow(path: &Path) -> std::io::Result<fs::File> {
         .open(path)
 }
 
+/// Opens `name` in `parent`, which must be neither a link nor, unless it is
+/// a file, something to wait for: a named pipe opens at once.
 #[cfg(unix)]
-fn openat_no_follow(parent: &fs::File, name: &str, directory: bool) -> std::io::Result<fs::File> {
+fn openat_no_follow(
+    parent: &fs::File,
+    name: impl AsRef<std::ffi::OsStr>,
+    directory: bool,
+) -> std::io::Result<fs::File> {
     use std::ffi::CString;
     use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
 
-    let name = CString::new(name).expect("static path component");
+    let name = CString::new(name.as_ref().as_bytes())?;
     let flags = libc::O_RDONLY
         | libc::O_CLOEXEC
+        | libc::O_NONBLOCK
         | libc::O_NOFOLLOW
         | if directory { libc::O_DIRECTORY } else { 0 };
     // SAFETY: The parent descriptor is live, and `name` is a valid C string.
@@ -7313,20 +7321,20 @@ async fn run_publish_steps(
     Ok(())
 }
 
-/// The repository's screenshots for an App Store upload, checked. Empty
+/// The repository's screenshots for an App Store upload, checked. `None`
 /// unless the file turns `screenshots` on for an upload to the App Store.
 fn app_store_screenshots(
     workspace: &Path,
     config: &oore_contract::AppStorePublishConfig,
-) -> anyhow::Result<Vec<store_images::AppStoreScreenshot>> {
+) -> anyhow::Result<Option<store_images::AppStoreScreenshots>> {
     if !config.screenshots || config.destination != oore_contract::AppStoreDestination::AppStore {
-        return Ok(Vec::new());
+        return Ok(None);
     }
     let dir = config
         .listing_dir
         .as_deref()
         .context("`screenshots` needs `listing_dir`, the folder with the store listing")?;
-    store_images::read_app_store_screenshots(workspace, dir)
+    store_images::read_app_store_screenshots(workspace, dir).map(Some)
 }
 
 /// Stores the repository's App Store screenshots with the build, for the
@@ -7339,14 +7347,14 @@ async fn send_app_store_screenshots(
     signing_workspace: &Path,
     config: &oore_contract::AppStorePublishConfig,
 ) -> anyhow::Result<()> {
-    let shots = app_store_screenshots(workspace, config)?;
-    if shots.is_empty() {
+    let Some(found) = app_store_screenshots(workspace, config)? else {
         return Ok(());
-    }
+    };
+    let shots = &found.shots;
     let archive = signing_workspace
         .join(".oore")
         .join(store_images::APP_STORE_ARCHIVE_NAME);
-    store_images::pack_app_store_screenshots(&shots, &archive)?;
+    store_images::pack_app_store_screenshots(&found, &archive)?;
     upload_artifact_file(
         rjob,
         &archive,

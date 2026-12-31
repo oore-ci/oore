@@ -7444,6 +7444,9 @@ pub struct AppStoreReleaseNote {
 /// screenshots from the runner to the daemon: a tar file with
 /// `<language>/<ScreenshotDisplayType>/<file>` entries in store order.
 pub const APP_STORE_SCREENSHOTS_KIND: &str = "app_store_screenshots";
+/// The largest App Store screenshot Oore sends. Apple names no limit; a
+/// lossless one of the largest iPad is about 15 MB.
+pub const MAX_APP_STORE_SCREENSHOT_BYTES: u64 = 50 * 1024 * 1024;
 
 /// One language of an App Store listing, read from the repository. Absent
 /// fields are left as they are in App Store Connect.

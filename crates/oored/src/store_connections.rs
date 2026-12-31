@@ -931,7 +931,7 @@ pub async fn test_project_app_store_connection(
         ),
         Some(bundle) => {
             let http = crate::app_store_publish::app_store_http_client();
-            match AppStoreConnect::new(&http, &credentials)
+            match AppStoreConnect::new(&http, &credentials, &state.db)
                 .find_app_id(bundle)
                 .await
             {

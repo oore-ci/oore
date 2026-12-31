@@ -4,18 +4,101 @@
 //! refuse stops the upload instead of a release in review.
 
 use std::fs;
+use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail, ensure};
 use image::{ImageDecoder, ImageFormat, ImageReader};
 use oore_google_play::ListingImages;
+use tempfile::TempDir;
 
 /// The file with the App Store screenshots that a build leaves for the
 /// daemon, which sets them on the version Apple is asked to review.
 pub(crate) const APP_STORE_ARCHIVE_NAME: &str = "app-store-screenshots.tar";
 
+/// The largest picture that is read at all. Google Play takes less.
+const MOST_BYTES: u64 = oore_contract::MAX_APP_STORE_SCREENSHOT_BYTES;
+/// More language folders than either store has languages.
+const MOST_LANGUAGES: usize = 100;
+/// More than ten pictures for every display Apple has.
+const MOST_IN_A_FOLDER: usize = 250;
+
+/// The repository a build's pictures are read from, and where the checked
+/// copies go that are sent. A picture is opened once: what was checked is
+/// what the store gets.
+struct Source {
+    root: PathBuf,
+    copies: TempDir,
+}
+
+impl Source {
+    fn new(workspace: &Path) -> anyhow::Result<Self> {
+        Ok(Self {
+            root: workspace.canonicalize()?,
+            copies: tempfile::Builder::new()
+                .prefix("oore-pictures-")
+                .tempdir()?,
+        })
+    }
+
+    /// `path` with its links followed. Store pictures are public and the
+    /// runner's own files are not, so a link that leaves the repository is
+    /// refused.
+    fn resolve(&self, path: &Path) -> anyhow::Result<PathBuf> {
+        let resolved = path
+            .canonicalize()
+            .with_context(|| format!("failed to read {}", path.display()))?;
+        ensure!(
+            resolved.starts_with(&self.root),
+            "{} resolves outside the repository",
+            path.display()
+        );
+        Ok(resolved)
+    }
+
+    fn open(&self, path: &Path) -> anyhow::Result<fs::File> {
+        let resolved = self.resolve(path)?;
+        let mut opened = crate::open_dir_no_follow(&self.root)?;
+        let mut parts = resolved.strip_prefix(&self.root)?.iter().peekable();
+        while let Some(part) = parts.next() {
+            opened = crate::openat_no_follow(&opened, part, parts.peek().is_some())
+                .with_context(|| format!("failed to read {}", path.display()))?;
+        }
+        ensure!(
+            opened.metadata()?.is_file(),
+            "{} is not a file",
+            path.display()
+        );
+        Ok(opened)
+    }
+
+    /// Copies `path` and returns the copy, open at its start.
+    fn copy(&self, path: &Path) -> anyhow::Result<(PathBuf, fs::File, u64)> {
+        let mut limited = self.open(path)?.take(MOST_BYTES + 1);
+        let (mut to, copy) = tempfile::Builder::new()
+            .suffix(&format!(
+                "-{}",
+                path.file_name().unwrap_or_default().to_string_lossy()
+            ))
+            .tempfile_in(self.copies.path())?
+            .into_parts();
+        let bytes = std::io::copy(&mut limited, &mut to)
+            .with_context(|| format!("failed to read {}", path.display()))?;
+        ensure!(
+            bytes <= MOST_BYTES,
+            "{} is larger than {} MB",
+            path.display(),
+            MOST_BYTES / (1024 * 1024)
+        );
+        to.rewind()?;
+        // The folder deletes it.
+        Ok((copy.keep()?, to, bytes))
+    }
+}
+
 struct Picture {
     path: PathBuf,
+    copy: PathBuf,
     format: ImageFormat,
     width: u32,
     height: u32,
@@ -24,22 +107,11 @@ struct Picture {
 }
 
 impl Picture {
-    /// Reads the header of a picture. A link that leaves `workspace` is
-    /// refused: store pictures are public, and the file may be the runner's
-    /// own.
-    fn read(workspace: &Path, path: PathBuf) -> anyhow::Result<Self> {
-        let resolved = path
-            .canonicalize()
-            .with_context(|| format!("failed to read {}", path.display()))?;
-        ensure!(
-            resolved.starts_with(workspace),
-            "{} resolves outside the repository",
-            path.display()
-        );
-        let bytes = fs::metadata(&resolved)?.len();
+    /// Copies a picture and reads its header.
+    fn read(source: &Source, path: PathBuf) -> anyhow::Result<Self> {
+        let (copy, file, bytes) = source.copy(&path)?;
         // By content alone: a Git LFS pointer is no picture, whatever its name.
-        let file = std::io::BufReader::new(fs::File::open(&resolved)?);
-        let reader = ImageReader::new(file).with_guessed_format()?;
+        let reader = ImageReader::new(std::io::BufReader::new(file)).with_guessed_format()?;
         let format = reader
             .format()
             .filter(|format| matches!(format, ImageFormat::Png | ImageFormat::Jpeg))
@@ -51,6 +123,7 @@ impl Picture {
         Ok(Self {
             has_alpha: decoder.color_type().has_alpha(),
             path,
+            copy,
             format,
             width,
             height,
@@ -81,11 +154,13 @@ fn stem(path: &Path) -> String {
         .to_ascii_lowercase()
 }
 
-/// Whether `path` is a folder. A link to nothing is an error, so a folder
-/// that went missing is not taken for one that was never there.
-fn is_folder(path: &Path) -> anyhow::Result<bool> {
+/// Whether `path` is a folder of the repository. A link to nothing is an
+/// error, so a folder that went missing is not taken for one that was never
+/// there.
+fn is_folder(source: &Source, path: &Path) -> anyhow::Result<bool> {
     match fs::metadata(path) {
-        Ok(found) => Ok(found.is_dir()),
+        Ok(found) if found.is_dir() => source.resolve(path).map(|_| true),
+        Ok(_) => Ok(false),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound && !path.is_symlink() => {
             Ok(false)
         }
@@ -96,9 +171,9 @@ fn is_folder(path: &Path) -> anyhow::Result<bool> {
 /// The pictures of a folder in the order the store shows them, by file name.
 /// As in fastlane, a picture with a framed copy (`home_framed.png` beside
 /// `home.png`) gives way to it.
-fn picture_paths(dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
+fn picture_paths(source: &Source, dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
     let mut paths = Vec::new();
-    if !is_folder(dir)? {
+    if !is_folder(source, dir)? {
         return Ok(paths);
     }
     for entry in fs::read_dir(dir).with_context(|| format!("failed to read {}", dir.display()))? {
@@ -106,6 +181,11 @@ fn picture_paths(dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
         if !path.is_dir() && is_picture_name(&path) {
             paths.push(path);
         }
+        ensure!(
+            paths.len() <= MOST_IN_A_FOLDER,
+            "{} has more than {MOST_IN_A_FOLDER} pictures",
+            dir.display()
+        );
     }
     let framed: Vec<String> = paths
         .iter()
@@ -119,7 +199,8 @@ fn picture_paths(dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
 /// The language folders of `dir`: folders named by a language tag such as
 /// `en-US` or `zh-Hans`. Others, such as fastlane's `default`, `appleTV` and
 /// `iMessage`, are left alone.
-fn language_dirs(dir: &Path) -> anyhow::Result<Vec<(String, PathBuf)>> {
+fn language_dirs(source: &Source, dir: &Path) -> anyhow::Result<Vec<(String, PathBuf)>> {
+    ensure!(is_folder(source, dir)?, "{} is not a folder", dir.display());
     let mut found = Vec::new();
     for entry in fs::read_dir(dir).with_context(|| format!("failed to read {}", dir.display()))? {
         let path = entry?.path();
@@ -133,9 +214,14 @@ fn language_dirs(dir: &Path) -> anyhow::Result<Vec<(String, PathBuf)>> {
         }) && parts.all(|part| {
             (2..=8).contains(&part.len()) && part.bytes().all(|byte| byte.is_ascii_alphanumeric())
         });
-        if is_language && is_folder(&path)? {
+        if is_language && is_folder(source, &path)? {
             found.push((name.to_string(), path));
         }
+        ensure!(
+            found.len() <= MOST_LANGUAGES,
+            "{} has more than {MOST_LANGUAGES} language folders",
+            dir.display()
+        );
     }
     found.sort();
     Ok(found)
@@ -167,19 +253,24 @@ fn mime(format: ImageFormat) -> &'static str {
     }
 }
 
+/// The checked pictures of a Google Play listing. Their files last as long
+/// as this does.
+#[derive(Default)]
+pub(crate) struct PlayImages {
+    pub(crate) sets: Vec<ListingImages>,
+    _copies: Option<TempDir>,
+}
+
 /// Reads the pictures of a Google Play listing: under each
 /// `<dir>/<language>/images`, a folder per screenshot type such as
 /// `phoneScreenshots`, and `icon`, `featureGraphic` and `tvBanner` files. A
-/// type without a picture is left out, so the store keeps what it has. The
-/// limits are those of
+/// type without a picture is left out, so the store keeps what it has; no
+/// picture at all is an error. The limits are those of
 /// <https://support.google.com/googleplay/android-developer/answer/9866151>.
-pub(crate) fn read_play_images(
-    workspace: &Path,
-    relative: &str,
-) -> anyhow::Result<Vec<ListingImages>> {
-    let root = workspace.canonicalize()?;
+pub(crate) fn read_play_images(workspace: &Path, relative: &str) -> anyhow::Result<PlayImages> {
+    let source = Source::new(workspace)?;
     let mut found = Vec::new();
-    for (language, dir) in language_dirs(&workspace.join(relative))? {
+    for (language, dir) in language_dirs(&source, &workspace.join(relative))? {
         let images = dir.join("images");
         let mut add = |image_type: &'static str, pictures: Vec<Picture>| {
             if !pictures.is_empty() {
@@ -188,7 +279,7 @@ pub(crate) fn read_play_images(
                     image_type,
                     files: pictures
                         .into_iter()
-                        .map(|picture| (picture.path, mime(picture.format)))
+                        .map(|picture| (picture.copy, mime(picture.format)))
                         .collect(),
                 });
             }
@@ -196,8 +287,8 @@ pub(crate) fn read_play_images(
         for (image_type, longest) in PLAY_SCREENSHOTS {
             let folder = images.join(image_type);
             let mut pictures = Vec::new();
-            for path in picture_paths(&folder)? {
-                let picture = Picture::read(&root, path)?;
+            for path in picture_paths(&source, &folder)? {
+                let picture = Picture::read(&source, path)?;
                 let sides = [picture.width, picture.height];
                 if sides
                     .iter()
@@ -220,7 +311,7 @@ pub(crate) fn read_play_images(
             );
             add(image_type, pictures);
         }
-        let single = picture_paths(&images)?;
+        let single = picture_paths(&source, &images)?;
         for (image_type, width, height) in PLAY_GRAPHICS {
             let mut named = single
                 .iter()
@@ -231,7 +322,7 @@ pub(crate) fn read_play_images(
                 "{} has more than one {image_type} picture; keep one",
                 images.display()
             );
-            let picture = Picture::read(&root, path.clone())?;
+            let picture = Picture::read(&source, path.clone())?;
             ensure!(
                 (picture.width, picture.height) == (width, height),
                 "{} is {}; Google Play takes {width} x {height} for {image_type}",
@@ -247,7 +338,14 @@ pub(crate) fn read_play_images(
             add(image_type, vec![picture]);
         }
     }
-    Ok(found)
+    ensure!(
+        !found.is_empty(),
+        "`screenshots` is on, but {relative} has no pictures. They go in {relative}/<language>/images, such as {relative}/en-US/images/phoneScreenshots/1.png."
+    );
+    Ok(PlayImages {
+        sets: found,
+        _copies: Some(source.copies),
+    })
 }
 
 fn check_play_bytes(picture: &Picture, most: u64) -> anyhow::Result<()> {
@@ -311,34 +409,40 @@ fn is_second_generation(file_name: &str) -> bool {
 }
 
 /// One App Store screenshot, checked.
-#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct AppStoreScreenshot {
     pub(crate) locale: String,
     pub(crate) display_type: &'static str,
     pub(crate) file_name: String,
-    path: PathBuf,
+    copy: PathBuf,
+}
+
+/// The checked App Store screenshots. Their files last as long as this does.
+pub(crate) struct AppStoreScreenshots {
+    pub(crate) shots: Vec<AppStoreScreenshot>,
+    _copies: TempDir,
 }
 
 /// Reads the App Store screenshots that go with `listing_dir`: fastlane keeps
 /// them beside the text, so `fastlane/metadata` goes with
 /// `fastlane/screenshots/<language>/*.png`. Sorted by language and display,
-/// then in the order the store shows them. Empty without such a folder.
+/// then in the order the store shows them. None at all is an error.
 pub(crate) fn read_app_store_screenshots(
     workspace: &Path,
     listing_dir: &str,
-) -> anyhow::Result<Vec<AppStoreScreenshot>> {
-    let root = workspace.canonicalize()?;
-    let dir = workspace
-        .join(listing_dir.trim_end_matches('/'))
-        .with_file_name("screenshots");
-    if !is_folder(&dir)? {
-        return Ok(Vec::new());
-    }
+) -> anyhow::Result<AppStoreScreenshots> {
+    let source = Source::new(workspace)?;
+    let relative = Path::new(listing_dir.trim_end_matches('/')).with_file_name("screenshots");
+    let dir = workspace.join(&relative);
+    let languages = if is_folder(&source, &dir)? {
+        language_dirs(&source, &dir)?
+    } else {
+        Vec::new()
+    };
     let mut found = Vec::new();
-    for (locale, folder) in language_dirs(&dir)? {
+    for (locale, folder) in languages {
         let mut shots = Vec::new();
-        for path in picture_paths(&folder)? {
-            let picture = Picture::read(&root, path)?;
+        for path in picture_paths(&source, &folder)? {
+            let picture = Picture::read(&source, path)?;
             let shown = picture.path.display();
             let file_name = picture
                 .path
@@ -367,7 +471,7 @@ pub(crate) fn read_app_store_screenshots(
                 locale: locale.clone(),
                 display_type,
                 file_name,
-                path: picture.path,
+                copy: picture.copy,
             });
         }
         // Stable, so each display keeps its order.
@@ -383,22 +487,30 @@ pub(crate) fn read_app_store_screenshots(
         }
         found.extend(shots);
     }
-    Ok(found)
+    let shown = relative.display();
+    ensure!(
+        !found.is_empty(),
+        "`screenshots` is on, but {shown} has no screenshots. They go in {shown}/<language>, such as {shown}/en-US/1.png, beside the `listing_dir` folder."
+    );
+    Ok(AppStoreScreenshots {
+        shots: found,
+        _copies: source.copies,
+    })
 }
 
 /// Packs the screenshots for the daemon as `<language>/<display>/<file>`, in
 /// store order. The same pictures always make the same file.
 pub(crate) fn pack_app_store_screenshots(
-    shots: &[AppStoreScreenshot],
+    found: &AppStoreScreenshots,
     archive: &Path,
 ) -> anyhow::Result<()> {
     if let Some(parent) = archive.parent() {
         fs::create_dir_all(parent)?;
     }
     let mut tar = tar::Builder::new(std::io::BufWriter::new(fs::File::create(archive)?));
-    for shot in shots {
-        let file = fs::File::open(&shot.path)
-            .with_context(|| format!("failed to read {}", shot.path.display()))?;
+    for shot in &found.shots {
+        let file = fs::File::open(&shot.copy)
+            .with_context(|| format!("failed to read {}", shot.copy.display()))?;
         let mut header = tar::Header::new_gnu();
         header.set_size(file.metadata()?.len());
         header.set_mode(0o644);
@@ -445,13 +557,17 @@ mod tests {
         fs::create_dir_all(root.join("m/de-DE/images/wearScreenshots")).unwrap();
 
         let found = read_play_images(root, "m").unwrap();
-        let named: Vec<(&str, &str, Vec<&str>)> = found
+        let named: Vec<(&str, &str, Vec<String>)> = found
+            .sets
             .iter()
             .map(|set| {
                 let files = set
                     .files
                     .iter()
-                    .map(|(path, _)| path.file_name().unwrap().to_str().unwrap())
+                    .map(|(copy, _)| {
+                        let name = copy.file_name().unwrap().to_str().unwrap();
+                        name.split_once('-').unwrap().1.to_string()
+                    })
                     .collect();
                 (set.language.as_str(), set.image_type, files)
             })
@@ -459,8 +575,12 @@ mod tests {
         assert_eq!(
             named,
             [
-                ("en-US", "phoneScreenshots", vec!["1_framed.png", "2.png"]),
-                ("en-US", "icon", vec!["icon.png"]),
+                (
+                    "en-US",
+                    "phoneScreenshots",
+                    vec!["1_framed.png".to_string(), "2.png".to_string()]
+                ),
+                ("en-US", "icon", vec!["icon.png".to_string()]),
             ]
         );
     }
@@ -479,7 +599,10 @@ mod tests {
                 width,
                 height,
             );
-            let error = read_play_images(root.path(), "m").unwrap_err().to_string();
+            let error = read_play_images(root.path(), "m")
+                .err()
+                .unwrap()
+                .to_string();
             assert!(error.contains(says), "{error}");
         }
         let root = tempfile::tempdir().unwrap();
@@ -487,7 +610,10 @@ mod tests {
             let path = format!("m/en-US/images/tvScreenshots/{at}.png");
             rgb(root.path(), &path, 320, 320);
         }
-        let error = read_play_images(root.path(), "m").unwrap_err().to_string();
+        let error = read_play_images(root.path(), "m")
+            .err()
+            .unwrap()
+            .to_string();
         assert!(error.contains("at most 8"), "{error}");
     }
 
@@ -522,11 +648,6 @@ mod tests {
                 "en-US/APP_IPHONE_67/2_home.png",
             ]
         );
-        assert!(
-            read_app_store_screenshots(root, "store/ios")
-                .unwrap()
-                .is_empty()
-        );
     }
 
     #[test]
@@ -537,7 +658,8 @@ mod tests {
             fs::create_dir_all(&workspace).unwrap();
             plant(&workspace);
             read_app_store_screenshots(&workspace, "metadata")
-                .unwrap_err()
+                .err()
+                .unwrap()
                 .to_string()
         };
         let error = refused(&|root| rgb(root, "screenshots/en-US/1.png", 1000, 2000));
@@ -580,6 +702,70 @@ mod tests {
             std::os::unix::fs::symlink("../../../outside.png", link).unwrap();
         });
         assert!(error.contains("outside the repository"), "{error}");
+    }
+
+    #[test]
+    fn a_folder_without_pictures_is_not_passed_over() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        // Beside the folders that are read, not in them.
+        rgb(root, "m/en-US/phoneScreenshots/1.png", 400, 800);
+        rgb(root, "m/screenshots/en-US/1.png", 640, 960);
+        let error = read_play_images(root, "m").err().unwrap().to_string();
+        assert!(error.contains("m/<language>/images"), "{error}");
+        let error = read_app_store_screenshots(root, "m").err().unwrap();
+        assert!(error.to_string().contains("screenshots/<language>"));
+    }
+
+    #[test]
+    fn what_was_checked_is_what_is_sent() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        rgb(root, "screenshots/en-US/1.png", 640, 960);
+        rgb(root, "m/en-US/images/phoneScreenshots/1.png", 400, 800);
+        let checked = [
+            fs::read(root.join("screenshots/en-US/1.png")).unwrap(),
+            fs::read(root.join("m/en-US/images/phoneScreenshots/1.png")).unwrap(),
+        ];
+        let app_store = read_app_store_screenshots(root, "metadata").unwrap();
+        let play = read_play_images(root, "m").unwrap();
+        fs::write(root.join("screenshots/en-US/1.png"), "changed").unwrap();
+        fs::write(
+            root.join("m/en-US/images/phoneScreenshots/1.png"),
+            "changed",
+        )
+        .unwrap();
+
+        let archive = root.join("out.tar");
+        pack_app_store_screenshots(&app_store, &archive).unwrap();
+        let mut archive = tar::Archive::new(fs::File::open(&archive).unwrap());
+        let mut packed = Vec::new();
+        let mut entry = archive.entries().unwrap().next().unwrap().unwrap();
+        entry.read_to_end(&mut packed).unwrap();
+        assert!(packed == checked[0]);
+        assert!(fs::read(&play.sets[0].files[0].0).unwrap() == checked[1]);
+    }
+
+    #[test]
+    fn only_files_and_folders_of_the_repository_are_read() {
+        let outside = tempfile::tempdir().unwrap();
+        rgb(outside.path(), "en-US/1.png", 640, 960);
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let link = root.join("screenshots");
+        std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+        let read = || read_app_store_screenshots(root, "metadata").err().unwrap();
+        assert!(read().to_string().contains("outside the repository"));
+
+        fs::remove_file(&link).unwrap();
+        fs::create_dir_all(link.join("en-US")).unwrap();
+        // Reading a named pipe would wait for a writer for ever.
+        let pipe = std::process::Command::new("mkfifo")
+            .arg(link.join("en-US/1.png"))
+            .status()
+            .unwrap();
+        assert!(pipe.success());
+        assert!(read().to_string().contains("is not a file"));
     }
 
     #[test]

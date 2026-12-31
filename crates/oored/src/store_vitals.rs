@@ -1095,7 +1095,7 @@ async fn read_app_store(
         anyhow::Error::new(error)
     };
     let pace = pace(&creds.key_id, APP_STORE_CALLS);
-    let asc = AppStoreConnect::new(http, &creds);
+    let asc = AppStoreConnect::new(http, &creds, &state.db);
     let app_id = match &row.asc_app_id {
         Some(id) => id.clone(),
         None => {

@@ -22,6 +22,13 @@ const DIR: &str = "fastlane/screenshots";
 /// What Apple calls the display of [`shot`]'s size.
 const DISPLAY: &str = "APP_IPHONE_35";
 
+/// The same for a pipeline that does not turn `screenshots` on.
+fn without_screenshots() -> String {
+    let publish = PUBLISH.replace(" screenshots: true,", "");
+    assert_ne!(publish, PUBLISH);
+    publish
+}
+
 /// A screenshot of the smallest phone, told apart by its shade.
 fn shot(shade: u8) -> Vec<u8> {
     picture(640, 960, shade, false)
@@ -301,7 +308,7 @@ async fn no_build_goes_to_review_with_half_the_screenshots_of_another() {
     assert_eq!(stage.apple.version_state(&version), "REJECTED");
 
     fs::remove_dir_all(stage.repo.path.join(DIR)).unwrap();
-    let ipa = commit(&stage, "1.2.0", "9", &[]);
+    let ipa = commit_publishing(&without_screenshots(), &stage, "1.2.0", "9", &[]);
     let newest = upload(&stage, &ipa).await;
     let detail = stage
         .follow(id(&newest), "held back", left_processing)
@@ -332,14 +339,12 @@ async fn a_pipeline_that_does_not_ask_leaves_the_stores_screenshots_alone() {
         })
         .await;
 
-    let text_only = PUBLISH.replace(" screenshots: true,", "");
-    assert_ne!(text_only, PUBLISH);
     // Not even a picture Apple would refuse matters.
     let changed = [
         ("en-US/1.png", shot(2)),
         ("en-US/2.png", picture(640, 960, 3, true)),
     ];
-    let ipa = commit_publishing(&text_only, &stage, "1.2.0", "8", &changed);
+    let ipa = commit_publishing(&without_screenshots(), &stage, "1.2.0", "8", &changed);
     let release = upload(&stage, &ipa).await;
     reaches_review(&stage, &release).await;
     assert_eq!(shown(&stage, "1.2.0", "en-US"), ["1.png"]);
