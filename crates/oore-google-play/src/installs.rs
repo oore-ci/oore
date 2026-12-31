@@ -23,8 +23,9 @@ const MAX_REPORT_BYTES: usize = 32 * 1024 * 1024;
 
 /// The column with the version code.
 const VERSION: [&str; 2] = ["app version code", "app version"];
-/// Devices that have the app and were online in the last 30 days. The console
-/// and the help page name it differently. The last one counts devices that
+/// Devices that have the app and were online in the last 30 days. The help page
+/// calls it "Installs on active devices", and "Active Device Installs" is a
+/// name seen in files, which Google does not document. The last one counts devices that
 /// were off for longer too, and stands in where a report has nothing better.
 const INSTALLED: [&str; 3] = [
     "active device installs",
@@ -210,9 +211,16 @@ fn count(cell: &str) -> Option<i64> {
     (0..=100_000_000_000).contains(&count).then_some(count)
 }
 
-/// Google adds and moves columns, and says to go by their names.
+/// Google adds and moves columns, and says to go by their names. A row that
+/// does not read fails the report: without it the total of its day is wrong.
 fn parse(text: &str) -> anyhow::Result<InstallDays> {
-    let mut lines = text.lines().filter(|line| !line.trim().is_empty());
+    let mut lines = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .peekable();
+    if lines.peek().is_none() {
+        return Ok(InstallDays::new());
+    }
     let header: Vec<String> = cells(lines.next().unwrap_or_default())
         .iter()
         .map(|name| name.to_ascii_lowercase())
@@ -233,13 +241,17 @@ fn parse(text: &str) -> anyhow::Result<InstallDays> {
     let mut days = InstallDays::new();
     for line in lines {
         let cells = cells(line);
+        let cell = |at: usize| cells.get(at).map(String::as_str).unwrap_or_default();
         // A row without a version code is Google's sum of the rest.
-        let (Some(day), Some(code), Some(devices)) = (
-            cells.get(date).and_then(|day| day.parse().ok()),
-            cells.get(version).and_then(|code| code.parse().ok()),
-            cells.get(installed).and_then(|cell| count(cell)),
-        ) else {
+        let Ok(code) = cell(version).parse::<i64>() else {
             continue;
+        };
+        let (Ok(day), Some(devices)) = (cell(date).parse(), count(cell(installed))) else {
+            anyhow::bail!(
+                "the install report has a row Oore cannot read: date \"{}\", version {code}, devices \"{}\"",
+                cell(date).chars().take(40).collect::<String>(),
+                cell(installed).chars().take(40).collect::<String>()
+            );
         };
         days.entry(day).or_default().insert(code, devices);
     }
@@ -277,8 +289,7 @@ mod tests {
             "Uninstall events,App Version Code,Date,Current Device Installs,Active Device Installs\r\n\
              1,70,2026-12-01,900,\"800\"\r\n\
              1,,2026-12-01,990,880\r\n\
-             1,71,2026-12-02,20,10\r\n\
-             1,72,not a day,20,10\r\n",
+             1,71,2026-12-02,20,10\r\n",
         )
         .unwrap();
         let day = |day: &str| &days[&day.parse::<NaiveDate>().unwrap()];
@@ -287,15 +298,25 @@ mod tests {
         assert_eq!(days.len(), 2);
         let grouped = parse(
             "Date,App Version Code,Daily Device Installs,Active Device Installs\n\
-             2026-12-01,70,\"9,876\",\"1,234\"\n\
-             2026-12-01,71,1,9223372036854775807\n\
-             2026-12-01,72,1,-5\n",
+             2026-12-01,70,\"9,876\",\"1,234\"\n",
         )
         .unwrap();
         assert_eq!(
             grouped.into_values().next(),
             Some(BTreeMap::from([(70, 1234)]))
         );
+        for row in [
+            "12/01/2026,70,1",
+            "2026-12-01,70,-5",
+            "2026-12-01,70,",
+            "2026-12-01,70,9223372036854775807",
+            "2026-12-01,70,99999999999999999999",
+        ] {
+            let text =
+                format!("Date,App Version Code,Active Device Installs\n2026-12-01,71,5\n{row}");
+            assert!(parse(&text).is_err(), "{row}");
+        }
+        assert!(parse("").unwrap().is_empty());
         let odd = parse("Date,Country\n2026-12-01,IN").unwrap_err();
         assert!(odd.to_string().contains("date, country"), "{odd}");
     }

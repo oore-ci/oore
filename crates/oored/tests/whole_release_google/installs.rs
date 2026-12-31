@@ -115,6 +115,24 @@ async fn installed_devices_show_per_version_once_the_app_names_its_reports_bucke
     assert_eq!(app["installs"]["days"][2], first.to_string(), "{app}");
     assert_eq!(app["installs"]["versions"][0]["devices"], 390, "{app}");
 
+    // A file that loses its rows, or a version's count, takes nothing away.
+    let month = first.format("%Y%m").to_string();
+    for rows in [
+        String::new(),
+        format!("12/01/2026,{PACKAGE},42,5,1,2,900,4,1,9,6,2,1\n"),
+        format!(
+            "{first},{PACKAGE},42,5,1,2,900,4,1,99999999999999999999,6,2,1\n{first},{PACKAGE},41,5,1,2,900,4,1,5,6,2,1\n"
+        ),
+    ] {
+        google
+            .storage
+            .put_installs(BUCKET, PACKAGE, &month, &format!("{HEADER}\n{rows}"));
+        connect(&setup.owner, &setup.app, json!({})).await;
+        let app = play_app(&setup).await;
+        assert_eq!(app["installs"]["devices"], 400, "{app}");
+        assert_eq!(app["installs"]["problem"]["code"], "other", "{app}");
+    }
+
     // Without the bucket there is nothing to show.
     connect(&setup.owner, &setup.app, json!({ "reports_bucket": "" })).await;
     let app = play_app(&setup).await;

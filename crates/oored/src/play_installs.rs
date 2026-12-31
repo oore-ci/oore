@@ -7,7 +7,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::time::Duration;
 
 use chrono::Utc;
-use oore_contract::{StoreInstalls, StoreProblemCode, StoreVersionInstalls};
+use oore_contract::{StoreInstalls, StoreProblem, StoreProblemCode, StoreVersionInstalls};
 use oore_google_play::InstallDays;
 use sqlx::SqlitePool;
 use tracing::{error, warn};
@@ -60,8 +60,8 @@ fn summary(days: &InstallDays, names: &HashMap<i64, String>) -> StoreInstalls {
     }
 }
 
-/// The bucket belongs to the account of the package the connection names, and
-/// an app may have released another package before.
+/// The bucket to read for `package`. It belongs to the account of the package
+/// the connection names, and an app may have released another one before.
 async fn bucket(
     pool: &SqlitePool,
     project_id: &str,
@@ -119,8 +119,8 @@ pub(crate) async fn forget(pool: &SqlitePool, project_id: &str) -> sqlx::Result<
     Ok(())
 }
 
-/// Keeps what a read of `from` found, unless the app names another bucket by
-/// now. `None` is an app without a bucket.
+/// Keeps what a read of `from` found, unless the app names another bucket or
+/// package by now. `None` is an app without a bucket.
 async fn record(
     pool: &SqlitePool,
     project_id: &str,
@@ -132,7 +132,8 @@ async fn record(
         "UPDATE store_app_vitals SET installs_json = ?1 \
          WHERE project_id = ?2 AND store = 'google_play' AND app_identifier = ?3 \
            AND (?4 IS NULL OR ?4 = (SELECT reports_bucket FROM project_store_connections \
-                WHERE project_id = ?2 AND store = 'google_play'))",
+                WHERE project_id = ?2 AND store = 'google_play' \
+                  AND COALESCE(app_identifier, ?3) = ?3))",
     )
     .bind(found.and_then(|found| serde_json::to_string(found).ok()))
     .bind(project_id)
@@ -159,6 +160,32 @@ async fn last(pool: &SqlitePool, project_id: &str, package: &str) -> StoreInstal
         .unwrap_or_default()
 }
 
+/// Whether the connection leaves open which of several packages it is for.
+/// They may use the same version codes, so their numbers would mix.
+async fn unclear_package(pool: &SqlitePool, project_id: &str) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT (SELECT COUNT(*) FROM store_app_vitals \
+                 WHERE project_id = ?1 AND store = 'google_play') > 1 \
+           AND EXISTS (SELECT 1 FROM project_store_connections \
+                       WHERE project_id = ?1 AND store = 'google_play' AND app_identifier IS NULL)",
+    )
+    .bind(project_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// What to keep: the read, unless it ends before the last one did. Then a file
+/// went missing or lost its rows, and the last numbers are the better ones.
+fn newer(found: StoreInstalls, last: &StoreInstalls) -> anyhow::Result<StoreInstalls> {
+    // Days are ISO dates, which sort as text.
+    match (found.days.last(), last.days.last()) {
+        (Some(end), Some(known)) if end < known => {
+            anyhow::bail!("the install reports now end on {end}, and ended on {known} before")
+        }
+        _ => Ok(found),
+    }
+}
+
 /// Reads an app's reports and keeps the result. A failed read keeps the last
 /// numbers and says why they are old.
 pub(crate) async fn refresh(
@@ -172,6 +199,20 @@ pub(crate) async fn refresh(
         let Some(bucket) = bucket(&state.db, project_id, package).await? else {
             return record(&state.db, project_id, package, None, None).await;
         };
+        if unclear_package(&state.db, project_id).await? {
+            let found = StoreInstalls {
+                problem: Some(StoreProblem {
+                    code: StoreProblemCode::Other,
+                    message: "Name the package in the Google Play connection".to_string(),
+                    detail: None,
+                    account: None,
+                    fix_url: None,
+                }),
+                ..StoreInstalls::default()
+            };
+            return record(&state.db, project_id, package, Some(&bucket), Some(&found)).await;
+        }
+        let last = last(&state.db, project_id, package).await;
         let read = read(state, http, project_id, pipeline_id, package, &bucket);
         let read = tokio::time::timeout(READ_LIMIT, read)
             .await
@@ -181,14 +222,13 @@ pub(crate) async fn refresh(
                     READ_LIMIT.as_secs()
                 ))
             });
-        let found = match read {
+        let found = match read.and_then(|found| newer(found, &last)) {
             Ok(found) => found,
             Err(error) => {
                 warn!(%error, project_id, app = %package, "Google Play install reports could not be read");
                 let account =
                     crate::release_store::play_account(state, project_id, pipeline_id).await;
                 let problem = crate::store_problem::explain_reports(account, &error);
-                let last = last(&state.db, project_id, package).await;
                 // The numbers are days old anyway: a missed read is no news.
                 if problem.code == StoreProblemCode::Unavailable && !last.days.is_empty() {
                     return Ok(());
@@ -284,6 +324,29 @@ mod tests {
         assert_eq!(last(&pool, "p1", "com.new").await.devices, None);
         keep("pubsite_prod_2").await.unwrap();
         assert_eq!(last(&pool, "p1", "com.new").await.devices, Some(3));
+        // A read of a package the app no longer names.
+        let old = |sql| sqlx::query(sql).execute(&pool);
+        old("UPDATE project_store_connections SET app_identifier = 'com.other'")
+            .await
+            .unwrap();
+        record(
+            &pool,
+            "p1",
+            "com.new",
+            Some("pubsite_prod_2"),
+            Some(&StoreInstalls::default()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(last(&pool, "p1", "com.new").await.devices, Some(3));
+        // One package needs no name, two do.
+        old("UPDATE project_store_connections SET app_identifier = NULL")
+            .await
+            .unwrap();
+        assert!(!unclear_package(&pool, "p1").await.unwrap());
+        old("INSERT INTO store_app_vitals (project_id, store, app_identifier, pipeline_id) VALUES ('p1', 'google_play', 'com.old', 'pl1')").await.unwrap();
+        assert!(unclear_package(&pool, "p1").await.unwrap());
+
         forget(&pool, "p1").await.unwrap();
         assert_eq!(last(&pool, "p1", "com.new").await.devices, None);
     }
