@@ -401,3 +401,15 @@ fn an_empty_or_missing_value_is_a_usage_error() {
         assert_eq!(output.status.code(), Some(64), "{args:?} {output:?}");
     }
 }
+
+#[test]
+fn a_missing_pipeline_file_says_how_to_write_one() {
+    let output = oore(
+        &["pipeline", "validate", "nowhere/.oore.yaml", "--json"],
+        &[],
+    );
+    assert_eq!(output.status.code(), Some(5), "{output:?}");
+    let error = stderr_json(&output);
+    assert_eq!(error["code"], "pipeline_file_not_found");
+    assert!(error["hint"].as_str().unwrap().contains("`oore init`"));
+}

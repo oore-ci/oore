@@ -967,8 +967,21 @@ struct PipelineMigrateArgs {
 }
 
 fn read_pipeline_config(path: &Path) -> anyhow::Result<oore_contract::RepositoryConfig> {
-    let raw =
-        fs::read_to_string(path).with_context(|| format!("failed to read {}", path.display()))?;
+    let raw = fs::read_to_string(path).map_err(|error| {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            return anyhow::Error::new(error).context(format!("failed to read {}", path.display()));
+        }
+        let message = format!("there is no pipeline file at {}", path.display());
+        cli_contract::CliError::new(
+            cli_contract::exit::NOT_FOUND,
+            "pipeline_file_not_found",
+            message,
+        )
+        .with_hint(
+            "Pass its path, run this in the app's repository, or write one with `oore init`.",
+        )
+        .into()
+    })?;
     parse_repository_config(&raw).map_err(anyhow::Error::msg)
 }
 
