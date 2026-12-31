@@ -146,7 +146,17 @@ impl Source {
         if !source.reused {
             return answer;
         }
-        ask(Arc::new(Self::open(state, project_id, store).await?)).await
+        let fresh = Arc::new(Self::open(state, project_id, store).await?);
+        let answer = ask(fresh.clone()).await;
+        if fresh.turned_down.load(std::sync::atomic::Ordering::Relaxed) {
+            crate::google_tokens::forget(
+                &fresh.key,
+                oore_google_play::crashlytics::CRASHLYTICS_SCOPE,
+                &fresh.token,
+            )
+            .await;
+        }
+        answer
     }
 
     async fn open(

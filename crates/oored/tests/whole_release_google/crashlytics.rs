@@ -653,3 +653,32 @@ async fn a_key_deleted_at_google_shows_as_a_key_problem_on_the_health_tab_and_th
         "without a token Oore asks Crashlytics nothing"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_token_that_is_also_turned_down_is_not_kept() {
+    let google = Google::start().await;
+    google_has_the_firebase_app(&google);
+    google.firebase.grant_viewer(EMAIL, PROJECT);
+    google_has_crashes(&google);
+    let (_oore, owner, app) = an_app_with_the_key(&google).await;
+    connect_firebase(&owner, &app).await;
+    let page = crashes_path(&app, &format!("?store=google_play&version={NEW_VERSION}"));
+    owner.get(&page).await;
+    google
+        .served
+        .shared
+        .faults
+        .plant(Fault::on("GET", CRASHLYTICS_PATH).reply(
+            401,
+            r#"{"error":{"code":401,"message":"bad token","status":"UNAUTHENTICATED"}}"#,
+        ));
+    // The kept token and the new one are both turned down.
+    owner.send(Method::GET, &page, None).await;
+    let asked = crashlytics_calls(&google);
+    owner.send(Method::GET, &page, None).await;
+    assert_eq!(
+        crashlytics_calls(&google) - asked,
+        1,
+        "the refused token was kept"
+    );
+}
