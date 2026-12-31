@@ -172,6 +172,9 @@ pub struct RequestGate {
     /// Who approved this call, when it is an approved replay.
     approver: Option<Approver>,
     gated: std::sync::Mutex<Option<GatedCall>>,
+    /// The ability the last permission check missed, when the role alone
+    /// would have passed it.
+    missing: std::sync::Mutex<Option<Ability>>,
     last_project: std::sync::Mutex<Option<String>>,
 }
 
@@ -202,6 +205,11 @@ impl RequestGate {
     /// The first gated check this request stopped at, if any.
     pub fn gated(&self) -> Option<GatedCall> {
         self.gated.lock().ok().and_then(|g| g.clone())
+    }
+
+    /// The ability that would have let the last refused check pass.
+    pub fn missing(&self) -> Option<Ability> {
+        self.missing.lock().ok().and_then(|missing| *missing)
     }
 
     fn record(&self, ability: Ability, check: GateCheck) {
@@ -282,6 +290,16 @@ pub fn current_ability_check(ability: Ability) -> AbilityCheck {
 pub fn record_gated(ability: Ability, check: GateCheck) {
     if let Some(gate) = current_gate() {
         gate.record(ability, check);
+    }
+}
+
+/// Record why the last permission check refused: the token lacks `ability`,
+/// or, with `None`, the role does not allow it whatever the token holds.
+pub fn record_refusal(ability: Option<Ability>) {
+    if let Some(gate) = current_gate()
+        && let Ok(mut missing) = gate.missing.lock()
+    {
+        *missing = ability;
     }
 }
 
@@ -436,4 +454,91 @@ pub(crate) async fn revoke_all_sessions(
         .execute(executor)
         .await?;
     Ok(result.rows_affected())
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    async fn daemon() -> crate::store::test_db::TestDaemon {
+        crate::store::test_db::TestDaemon::start_with_setup(
+            &[
+                "INSERT INTO users (id, email, oidc_subject, role, created_at, updated_at) \
+                 VALUES ('own', 'own@example.com', 'own', 'owner', 0, 0), \
+                        ('dev', 'dev@example.com', 'dev', 'developer', 0, 0)",
+            ],
+            Some(None),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn signing_out_ends_that_session_and_no_other() {
+        let d = daemon().await;
+        let laptop = d.session("dev").await;
+        let phone = d.session("dev").await;
+        let owner = d.session("own").await;
+        let (status, token) = d
+            .request(
+                "POST",
+                Some(&laptop),
+                "/v1/api-tokens",
+                Some(json!({"name": "ci"})),
+            )
+            .await;
+        assert_eq!(status, 200, "{token}");
+        let token = token["token"].as_str().unwrap();
+        let logout = async |credential: Option<&str>| {
+            d.request("POST", credential, "/v1/auth/logout", None)
+                .await
+                .0
+        };
+
+        assert_eq!(logout(None).await, 401);
+        // An API token is no session: it is revoked, not signed out.
+        assert_eq!(logout(Some(token)).await, 401);
+        assert_eq!(logout(Some(&laptop)).await, 200);
+
+        assert_eq!(d.get(&laptop, "/v1/users/me").await.0, 401);
+        assert_eq!(logout(Some(&laptop)).await, 401);
+        for still_in in [phone.as_str(), &owner, token] {
+            assert_eq!(d.get(still_in, "/v1/users/me").await.0, 200);
+        }
+    }
+
+    #[tokio::test]
+    async fn turning_external_access_off_signs_everyone_out() {
+        let d = daemon().await;
+        sqlx::query(
+            "INSERT INTO instance_preferences (id, key_storage_mode, runtime_mode, created_at, updated_at) \
+             VALUES (1, 'file', 'remote', 0, 0) \
+             ON CONFLICT(id) DO UPDATE SET runtime_mode = 'remote'",
+        )
+        .execute(&d.pool)
+        .await
+        .unwrap();
+        let owner = d.session("own").await;
+        let member = d.session("dev").await;
+        let save = async |body: Value| {
+            d.request("PUT", Some(&owner), "/v1/settings/preferences", Some(body))
+                .await
+        };
+
+        // Another setting, or the same mode again, signs nobody out.
+        let (status, saved) = save(json!({
+            "key_storage_mode": "file", "runtime_mode": "remote", "direct_macos_runner_paused": true
+        }))
+        .await;
+        assert_eq!(status, 200, "{saved}");
+        for session in [&owner, &member] {
+            assert_eq!(d.get(session, "/v1/users/me").await.0, 200);
+        }
+
+        let (status, saved) =
+            save(json!({"key_storage_mode": "file", "runtime_mode": "local"})).await;
+        assert_eq!(status, 200, "{saved}");
+        for session in [&owner, &member] {
+            assert_eq!(d.get(session, "/v1/users/me").await.0, 401);
+        }
+    }
 }

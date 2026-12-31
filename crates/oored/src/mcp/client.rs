@@ -160,14 +160,28 @@ impl ApiClient {
                 .and_then(Value::as_str)
                 .map(str::to_string)
         };
-        let code = field("code").unwrap_or_else(|| default_code(status).to_string());
-        let message = field("error").unwrap_or_else(|| {
+        let mut message = field("error").unwrap_or_else(|| {
             status
                 .canonical_reason()
                 .unwrap_or("Request failed")
                 .to_string()
         });
+        // Which of the inputs were refused, and why.
+        for rejected in parsed
+            .iter()
+            .flat_map(|value| value["fields"].as_array().into_iter().flatten())
+        {
+            if let (Some(path), Some(why)) =
+                (rejected["path"].as_str(), rejected["message"].as_str())
+            {
+                message.push_str(&format!("\n{path}: {why}"));
+            }
+        }
+        let code = field("code").unwrap_or_else(|| default_code(status).to_string());
         Err(OpError {
+            retryable: parsed
+                .as_ref()
+                .and_then(|value| value["retryable"].as_bool()),
             hint: field("hint").or_else(|| field("details")),
             ..failure(status, code, message)
         })

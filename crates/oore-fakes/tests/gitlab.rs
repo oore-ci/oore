@@ -175,6 +175,13 @@ async fn a_personal_token_rotates_itself_into_a_new_one() {
     let gitlab = GitLab::start().await;
     let ada = gitlab.user("ada");
     let token = gitlab.personal_token(ada, &["api"], None);
+    let in_a_week = || {
+        (gitlab.served.shared.clock.now_utc() + chrono::Days::new(7))
+            .date_naive()
+            .to_string()
+    };
+    // The day can change while the stand-in answers.
+    let asked = in_a_week();
     let (status, rotated) = post_json(
         &gitlab,
         &token,
@@ -187,10 +194,8 @@ async fn a_personal_token_rotates_itself_into_a_new_one() {
     assert_eq!(get(&gitlab, &token, "/user").await.status(), 401);
     assert_eq!(get(&gitlab, new, "/user").await.status(), 200);
     // "Creates a new token that expires after one week."
-    let in_a_week = (gitlab.served.shared.clock.now_utc() + chrono::Days::new(7))
-        .date_naive()
-        .to_string();
-    assert_eq!(rotated["expires_at"], in_a_week);
+    let expires_at = rotated["expires_at"].as_str().unwrap();
+    assert!([asked, in_a_week()].iter().any(|day| day == expires_at));
 }
 
 #[tokio::test]

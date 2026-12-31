@@ -219,9 +219,10 @@ impl Op for NextSteps {
             text.push_str(&format!("{mark}  {}\n", step.what));
             if Some(index) == next {
                 if let Some(how) = &step.how {
-                    let how = name_operations(how, |meta| match meta.command {
-                        Command::Is(command) => format!("oore {command}"),
-                        Command::None(_) => meta.title.to_lowercase(),
+                    let how = name_operations(how, |meta| {
+                        meta.command
+                            .shell()
+                            .unwrap_or_else(|| meta.title.to_lowercase())
                     });
                     text.push_str(&format!("      {how}\n"));
                 }

@@ -461,3 +461,279 @@ pub async fn download_via_scoped_token(
 
     Ok(Redirect::temporary(&url).into_response())
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::store::test_db::TestDaemon;
+
+    /// The app `p1` with the files `apk` and `ipa`, the app `p2` with the
+    /// file `other`, and people of every role. A person's id is their name.
+    async fn daemon() -> TestDaemon {
+        let (base, pool, dir) = crate::testers::tests::daemon_with_files().await;
+        for statement in [
+            "INSERT INTO users (id, email, oidc_subject, role, created_at, updated_at) \
+             SELECT value, value || '@example.com', value, \
+                CASE value WHEN 'owner' THEN 'owner' WHEN 'admin' THEN 'admin' \
+                           WHEN 'tester' THEN 'qa_viewer' ELSE 'developer' END, 0, 0 \
+             FROM json_each('[\"owner\",\"admin\",\"maintainer\",\"developer\",\"viewer\",\"tester\",\"outsider\"]')",
+            "INSERT INTO projects (id, name, created_by, created_at, updated_at) \
+             VALUES ('p2', 'Coin', 'owner', 0, 0)",
+            "INSERT INTO pipelines (id, project_id, name, created_at, updated_at) \
+             VALUES ('pl2', 'p2', 'Android', 0, 0)",
+            "INSERT INTO builds (id, project_id, pipeline_id, build_number, status, trigger_type, \
+               queued_at, created_at, updated_at, notified_status) \
+             VALUES ('b2', 'p2', 'pl2', 1, 'succeeded', 'manual', 0, 0, 0, 'succeeded')",
+            "INSERT INTO artifacts (id, build_id, name, file_path, artifact_type, metadata, created_at) \
+             VALUES ('other', 'b2', 'other', 'x/other', 'apk', '{}', 0)",
+            "INSERT INTO project_members (id, project_id, user_id, role, created_by, created_at, updated_at) \
+             VALUES ('m1', 'p1', 'maintainer', 'maintainer', 'owner', 0, 0), \
+                    ('m2', 'p1', 'developer', 'developer', 'owner', 0, 0), \
+                    ('m3', 'p1', 'viewer', 'viewer', 'owner', 0, 0), \
+                    ('m4', 'p1', 'tester', 'maintainer', 'owner', 0, 0), \
+                    ('m5', 'p2', 'outsider', 'maintainer', 'owner', 0, 0)",
+        ] {
+            sqlx::query(statement).execute(&pool).await.unwrap();
+        }
+        let files = dir.path().join("artifacts/x");
+        std::fs::create_dir_all(&files).unwrap();
+        for file in ["apk", "ipa", "other"] {
+            std::fs::write(files.join(file), format!("bytes of {file}")).unwrap();
+        }
+        TestDaemon {
+            base,
+            pool,
+            client: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap(),
+            _dir: dir,
+        }
+    }
+
+    async fn mint(d: &TestDaemon, session: &str, artifact: &str, body: Value) -> Value {
+        let path = format!("/v1/artifacts/{artifact}/scoped-token");
+        let (status, answer) = d.request("POST", Some(session), &path, Some(body)).await;
+        assert_eq!(status, 200, "{answer}");
+        answer
+    }
+
+    /// What someone without an account gets from a link: the file's content,
+    /// or the status and code of the refusal.
+    async fn open(d: &TestDaemon, link: &Value) -> Result<String, (u16, String)> {
+        let here = |url: &str| url.replace("https://oore.example.com", &d.base);
+        let link = here(link["download_url"].as_str().unwrap());
+        let answer = d.client.get(link).send().await.unwrap();
+        if answer.status() != 307 {
+            let status = answer.status().as_u16();
+            let error: Value = answer.json().await.unwrap();
+            return Err((status, error["code"].as_str().unwrap().to_string()));
+        }
+        let file = here(answer.headers()["location"].to_str().unwrap());
+        let file = d.client.get(file).send().await.unwrap();
+        assert_eq!(file.status(), 200);
+        Ok(file.text().await.unwrap())
+    }
+
+    fn refused(status: u16, code: &str) -> Result<String, (u16, String)> {
+        Err((status, code.to_string()))
+    }
+
+    async fn revoke(d: &TestDaemon, session: &str, link: &Value) -> u16 {
+        let path = format!("/v1/artifact-tokens/{}", link["id"].as_str().unwrap());
+        d.request("DELETE", Some(session), &path, None).await.0
+    }
+
+    #[tokio::test]
+    async fn a_share_link_opens_only_its_file_and_only_while_it_lasts() {
+        let d = daemon().await;
+        let owner = &d.session("owner").await;
+        let dead = refused(401, "invalid_token");
+        let apk = mint(&d, owner, "apk", json!({})).await;
+        let other = mint(&d, owner, "other", json!({})).await;
+        for _ in 0..2 {
+            assert_eq!(open(&d, &apk).await.unwrap(), "bytes of apk");
+        }
+        assert_eq!(open(&d, &other).await.unwrap(), "bytes of other");
+
+        let once = mint(&d, owner, "apk", json!({ "single_use": true })).await;
+        assert_eq!(open(&d, &once).await.unwrap(), "bytes of apk");
+        assert_eq!(open(&d, &once).await, dead);
+
+        let short = mint(&d, owner, "apk", json!({ "ttl_secs": 60 })).await;
+        assert!(short["expires_at"].as_i64().unwrap() <= now_unix() + 60);
+        sqlx::query("UPDATE artifact_download_tokens SET expires_at = 1 WHERE id = ?1")
+            .bind(short["id"].as_str().unwrap())
+            .execute(&d.pool)
+            .await
+            .unwrap();
+        assert_eq!(open(&d, &short).await, dead);
+
+        assert_eq!(revoke(&d, owner, &apk).await, 200);
+        assert_eq!(open(&d, &apk).await, dead);
+        // The other link is still good, until its file expires.
+        assert_eq!(open(&d, &other).await.unwrap(), "bytes of other");
+        sqlx::query("UPDATE artifacts SET expires_at = 1 WHERE id = 'other'")
+            .execute(&d.pool)
+            .await
+            .unwrap();
+        assert_eq!(open(&d, &other).await, refused(410, "artifact_expired"));
+
+        // No link outlives a week, and none is made to a file that is gone.
+        for (artifact, body, expected) in [
+            ("apk", json!({ "ttl_secs": 604_801 }), 400),
+            ("apk", json!({ "ttl_secs": 59 }), 400),
+            ("apk", json!({ "ttl_secs": -1 }), 400),
+            ("other", json!({}), 410),
+            ("nope", json!({}), 404),
+        ] {
+            let path = format!("/v1/artifacts/{artifact}/scoped-token");
+            let (status, answer) = d.request("POST", Some(owner), &path, Some(body)).await;
+            assert_eq!(status, expected, "{answer}");
+        }
+        mint(&d, owner, "apk", json!({ "ttl_secs": 604_800 })).await;
+    }
+
+    #[tokio::test]
+    async fn of_two_openings_of_a_one_time_link_at_once_only_one_wins() {
+        let d = daemon().await;
+        let owner = &d.session("owner").await;
+        let once = mint(&d, owner, "apk", json!({ "single_use": true })).await;
+        let token = once["token"].as_str().unwrap();
+        // Both looked before either used it.
+        let mut claims = Vec::new();
+        for link in [
+            validate_download_token(&d.pool, token).await.unwrap(),
+            validate_download_token(&d.pool, token).await.unwrap(),
+        ] {
+            let hash = link.unwrap().token_hash;
+            claims.push(claim_single_use_token(&d.pool, &hash).await.unwrap());
+        }
+        assert_eq!(claims, [true, false]);
+    }
+
+    #[tokio::test]
+    async fn only_people_who_may_write_an_apps_files_handle_its_share_links() {
+        let d = daemon().await;
+        let owner = &d.session("owner").await;
+        let kept = mint(&d, owner, "apk", json!({})).await;
+        let admin = d.session("admin").await;
+        let mut callers = vec![];
+        for (person, expected) in [
+            ("admin", 200),
+            ("maintainer", 200),
+            ("developer", 200),
+            ("viewer", 403),
+            ("tester", 403),
+            ("outsider", 404),
+        ] {
+            callers.push((person, d.session(person).await, expected));
+        }
+        for (name, project, ability, expected) in [
+            ("a token of the app", "p1", "build", 200),
+            ("a token that only reads", "p1", "read", 403),
+            ("a token of the other app", "p2", "build", 404),
+        ] {
+            let body = json!({
+                "name": name, "role": "admin", "abilities": [ability], "project_ids": [project],
+            });
+            let (status, created) = d
+                .request("POST", Some(&admin), "/v1/api-tokens", Some(body))
+                .await;
+            assert_eq!(status, 200, "{created}");
+            callers.push((name, created["token"].as_str().unwrap().into(), expected));
+        }
+        for (who, session, expected) in &callers {
+            let (status, answer) = d.get(session, "/v1/artifacts/apk/scoped-tokens").await;
+            assert_eq!(status, *expected, "{who} lists: {answer}");
+            let path = "/v1/artifacts/apk/scoped-token";
+            let (status, answer) = d
+                .request("POST", Some(session), path, Some(json!({})))
+                .await;
+            assert_eq!(status, *expected, "{who} creates: {answer}");
+            if status == 200 {
+                assert_eq!(revoke(&d, session, &answer).await, 200, "{who} revokes");
+            } else {
+                assert_eq!(revoke(&d, session, &kept).await, *expected, "{who} revokes");
+            }
+        }
+        // Members revoke their own links; admins revoke anyone's.
+        for (who, session, _) in &callers[1..3] {
+            assert_eq!(revoke(&d, session, &kept).await, 403, "{who}");
+        }
+        assert!(open(&d, &kept).await.is_ok());
+        assert_eq!(revoke(&d, &admin, &kept).await, 200);
+        assert!(open(&d, &kept).await.is_err());
+
+        for (method, path) in [
+            ("GET", "/v1/artifacts/apk/scoped-tokens"),
+            ("DELETE", "/v1/artifact-tokens/nope"),
+        ] {
+            assert_eq!(d.request(method, None, path, None).await.0, 401);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_list_of_share_links_tells_their_state_and_never_the_link() {
+        let d = daemon().await;
+        let owner = &d.session("owner").await;
+        let developer = &d.session("developer").await;
+        let fresh = mint(&d, developer, "apk", json!({})).await;
+        let used = mint(&d, owner, "apk", json!({ "single_use": true })).await;
+        let revoked = mint(&d, owner, "apk", json!({})).await;
+        let expired = mint(&d, owner, "apk", json!({})).await;
+        let elsewhere = mint(&d, owner, "ipa", json!({})).await;
+        open(&d, &used).await.unwrap();
+        assert_eq!(revoke(&d, owner, &revoked).await, 200);
+        sqlx::query("UPDATE artifact_download_tokens SET expires_at = 1 WHERE id = ?1")
+            .bind(expired["id"].as_str().unwrap())
+            .execute(&d.pool)
+            .await
+            .unwrap();
+
+        let (status, list) = d.get(owner, "/v1/artifacts/apk/scoped-tokens").await;
+        assert_eq!(status, 200, "{list}");
+        let listed = list["tokens"].as_array().unwrap();
+        assert_eq!(listed.len(), 4, "{list}");
+        for (link, by, state) in [
+            (&fresh, "developer@example.com", [false, false, false]),
+            (&used, "owner@example.com", [true, false, false]),
+            (&revoked, "owner@example.com", [false, true, false]),
+            (&expired, "owner@example.com", [false, false, true]),
+        ] {
+            let shown = listed
+                .iter()
+                .find(|shown| shown["id"] == link["id"])
+                .unwrap();
+            let shown_state = ["is_used", "is_revoked", "is_expired"].map(|key| &shown[key]);
+            assert_eq!(shown_state, state.map(Value::Bool).each_ref(), "{shown}");
+            assert_eq!(shown["created_by_email"], by);
+        }
+
+        // The link itself is shown once, to whoever made it.
+        let audited: Vec<(String, Option<String>)> = sqlx::query_as(
+            "SELECT action, details FROM audit_logs WHERE resource_type = 'artifact_download_token'",
+        )
+        .fetch_all(&d.pool)
+        .await
+        .unwrap();
+        let revocations = audited
+            .iter()
+            .filter(|(action, _)| action == "scoped_download_token_revoked");
+        assert_eq!((audited.len(), revocations.count()), (6, 1));
+        let stored: Vec<String> =
+            sqlx::query_scalar("SELECT token_hash || ' ' || prefix FROM artifact_download_tokens")
+                .fetch_all(&d.pool)
+                .await
+                .unwrap();
+        for link in [&fresh, &used, &revoked, &expired, &elsewhere] {
+            let token = link["token"].as_str().unwrap();
+            for text in [list.to_string(), format!("{audited:?}"), stored.join(" ")] {
+                assert!(!text.contains(token));
+            }
+            assert!(!list.to_string().contains(&hash_token(token)));
+        }
+    }
+}

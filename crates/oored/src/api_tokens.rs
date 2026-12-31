@@ -838,6 +838,60 @@ mod tests {
         Daemon { inner, admin }
     }
 
+    /// A refusal names the token's missing ability only when the role would
+    /// have been enough, and never tells which apps exist.
+    #[tokio::test]
+    async fn a_refusal_says_whether_the_token_or_the_role_is_short() {
+        let d = daemon().await;
+        let made = d
+            .token(json!({"name": "a", "abilities": ["read"], "project_ids": ["p1"]}))
+            .await;
+        let token = made["token"].as_str().unwrap();
+        let cancel = "/v1/builds/b1/cancel";
+        let (status, refused) = d.send("POST", token, cancel, json!({})).await;
+        assert_eq!(
+            (status, &refused["code"]),
+            (403, &json!("permission_denied"))
+        );
+        let hint = refused["hint"].as_str().unwrap();
+        assert!(hint.contains("--ability build"), "{hint}");
+        let (_, refused) = d
+            .send(
+                "POST",
+                token,
+                "/v1/users/invite",
+                json!({"email": "x@example.com", "role": "developer"}),
+            )
+            .await;
+        let hint = refused["hint"].as_str().unwrap();
+        assert!(hint.contains("--ability manage"), "{hint}");
+
+        // The hint is the same for an app outside the token's list and for
+        // one that is not there.
+        let (_, hidden) = d.get(token, "/v1/builds/b2").await;
+        let (_, missing) = d.get(token, "/v1/builds/nope").await;
+        assert_eq!(hidden["hint"], missing["hint"]);
+        let hint = hidden["hint"].as_str().unwrap();
+        assert!(hint.contains("limited to chosen apps"), "{hint}");
+
+        // A tester may not cancel builds, whatever the token holds.
+        let made = d
+            .token(json!({"name": "b", "role": "qa_viewer", "abilities": ["read"]}))
+            .await;
+        let token = made["token"].as_str().unwrap();
+        sqlx::query(
+            "INSERT INTO project_members (id, project_id, user_id, role, created_by, created_at, updated_at) \
+             VALUES ('m1', 'p1', 'adm', 'developer', 'adm', 0, 0)",
+        )
+        .execute(&d.pool)
+        .await
+        .unwrap();
+        let (status, refused) = d.send("POST", token, cancel, json!({})).await;
+        assert_eq!(status, 403, "{refused}");
+        let hint = refused["hint"].as_str().unwrap_or_default();
+        assert!(!hint.contains("--ability"), "{refused}");
+    }
+
     fn ids(list: &Value, key: &str) -> Vec<String> {
         let mut ids: Vec<String> = list[key]
             .as_array()
