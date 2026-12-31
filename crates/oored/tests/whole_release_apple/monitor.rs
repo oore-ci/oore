@@ -4,6 +4,7 @@
 
 use oore_fakes::Fault;
 use oore_fakes::apple::{BetaReview, Processed, Review, Role};
+use reqwest::Method;
 use serde_json::{Value, json};
 
 use crate::asc::AppStoreApi;
@@ -738,4 +739,56 @@ async fn a_scheduled_release_is_sent_with_its_date_and_waits_for_it_once_approve
         "Approved by App Review; Apple releases it on the scheduled date"
     );
     assert_eq!(stage.apple.version_state(&version), "PENDING_APPLE_RELEASE");
+}
+
+/// A TestFlight build promoted to an environment that submits for review.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_promoted_testflight_build_is_submitted() {
+    let stage = Stage::start("{ testflight: { group: QA } }").await;
+    stage
+        .apple
+        .add_beta_group(&stage.apple_app, "QA", true, false);
+    let runner = stage.runner().await;
+    let ipa = Ipa::new(BUNDLE_ID, "1.1.0", "7");
+    let release = stage.upload(&runner, &ipa, Some(&["QA"])).await;
+    stage
+        .apple
+        .finish_processing(&stage.build_at_apple(&ipa), Processed::Valid);
+    stage
+        .follow(id(&release), "in TestFlight", |release| {
+            release["state"] == "complete"
+        })
+        .await;
+    stage
+        .console()
+        .prepare_version(
+            &stage.apple_app,
+            "1.1.0",
+            "6",
+            crate::console::ReleaseType::AfterApproval,
+            false,
+        )
+        .await;
+    let app = format!("/v1/projects/{}", stage.app.id);
+    let environment = stage
+        .owner
+        .post(
+            &format!("{app}/environments"),
+            json!({ "key": "production", "name": "Production", "store": "app_store",
+                    "track": "app_store", "submit_for_review": true }),
+        )
+        .await;
+    let environment = environment["id"]
+        .as_str()
+        .or(environment["environment"]["id"].as_str());
+    let (status, answer) = stage
+        .owner
+        .send(
+            Method::POST,
+            &format!("{app}/promotions"),
+            Some(&json!({ "build_id": release["build_id"], "environment_id": environment })),
+        )
+        .await;
+    assert!(status.is_success(), "{status}: {answer}");
+    assert_eq!(stage.apple.submissions(&stage.apple_app).len(), 1);
 }

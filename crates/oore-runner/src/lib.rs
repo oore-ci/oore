@@ -48,6 +48,7 @@ mod log_upload;
 mod metrics;
 mod publish;
 mod repository_notes;
+mod store_images;
 mod tart;
 mod test_reports;
 mod toolchain;
@@ -3083,14 +3084,22 @@ fn open_dir_no_follow(path: &Path) -> std::io::Result<fs::File> {
         .open(path)
 }
 
+/// Opens `name` in `parent`, which must be neither a link nor, unless it is
+/// a file, something to wait for: a named pipe opens at once.
 #[cfg(unix)]
-fn openat_no_follow(parent: &fs::File, name: &str, directory: bool) -> std::io::Result<fs::File> {
+fn openat_no_follow(
+    parent: &fs::File,
+    name: impl AsRef<std::ffi::OsStr>,
+    directory: bool,
+) -> std::io::Result<fs::File> {
     use std::ffi::CString;
     use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
 
-    let name = CString::new(name).expect("static path component");
+    let name = CString::new(name.as_ref().as_bytes())?;
     let flags = libc::O_RDONLY
         | libc::O_CLOEXEC
+        | libc::O_NONBLOCK
         | libc::O_NOFOLLOW
         | if directory { libc::O_DIRECTORY } else { 0 };
     // SAFETY: The parent descriptor is live, and `name` is a valid C string.
@@ -5265,7 +5274,8 @@ async fn execute_step_retry(
     // When the build took a retried upload's destination from `.oore.yaml`,
     // the file at the build's commit decides it again; retrying without it
     // could upload to the settings' track instead of the file's. Otherwise
-    // only release notes kept in the repository need the source.
+    // only release notes or a store listing kept in the repository need the
+    // source.
     let publish_from_file = job
         .config_snapshot
         .get(oore_contract::RETRY_PUBLISH_FROM_FILE)
@@ -5275,7 +5285,15 @@ async fn execute_step_retry(
         || (retry_steps.iter().any(|step| step == PUBLISH_PLAY_STEP)
             && publish_plan.google_play.as_ref().is_some_and(|play| {
                 play.release_notes == oore_contract::GooglePlayReleaseNotesSource::RepoFiles
-            }));
+                    || play.listing_dir.is_some()
+            }))
+        || (retry_steps
+            .iter()
+            .any(|step| step == PUBLISH_APP_STORE_STEP)
+            && publish_plan
+                .app_store
+                .as_ref()
+                .is_some_and(|app_store| app_store.config.listing_dir.is_some()));
     if needs_source {
         run_checkout(job, rjob, None, log_seq, workspace, authority, steps).await?;
     }
@@ -6717,6 +6735,13 @@ async fn rehearse_app_store(
             format!("{error:#}"),
         ));
     }
+    if let Err(error) = app_store_screenshots(workspace, &plan.config) {
+        checks.push(rehearsal_block(
+            "asc_listing",
+            "App Store Connect would refuse the screenshots",
+            format!("{error:#}"),
+        ));
+    }
     let key_dir = signing_workspace.join(".oore").join("asc-keys");
     checks.push(
         match app_store_upload::validate_ipa(ipa, &plan.credentials, &key_dir).await {
@@ -7118,6 +7143,24 @@ async fn run_publish_steps(
         }
         Err(_) => None,
     };
+    // A screenshot Apple would refuse stops the build before Google Play has
+    // the Android half of the release.
+    if google_play.is_some()
+        && runs(PUBLISH_APP_STORE_STEP)
+        && built(BuildPlatform::Ios)
+        && let Ok(Some(app_store)) = &publish_plan.app_store
+        && let Err(error) = app_store_screenshots(workspace, &app_store.config)
+    {
+        return Err(fail_publish_step(
+            rjob,
+            log_seq,
+            steps,
+            (PUBLISH_APP_STORE_STEP, APP_STORE_TITLE),
+            format!("{error:#}"),
+            file_publish.testflight.is_some(),
+        )
+        .await);
+    }
     if let Some(play) = google_play.as_ref() {
         let step_name = PUBLISH_PLAY_STEP;
         let started = now_unix();
@@ -7242,6 +7285,17 @@ async fn run_publish_steps(
                 let build_number = metadata
                     .pointer("/ios_app/build_number")
                     .and_then(serde_json::Value::as_str);
+                if let Err(error) = send_app_store_screenshots(
+                    rjob,
+                    log_seq,
+                    workspace,
+                    signing_workspace,
+                    &app_store.config,
+                )
+                .await
+                {
+                    break 'upload Err(error.context("failed to send the App Store screenshots"));
+                }
                 // Once altool starts, Apple may get the build; don't start
                 // it for a build that has already stopped.
                 match rjob.check_active(authority).await {
@@ -7288,6 +7342,63 @@ async fn run_publish_steps(
         .await?;
     }
 
+    Ok(())
+}
+
+/// The repository's screenshots for an App Store upload, checked. `None`
+/// unless the file turns `screenshots` on for an upload to the App Store.
+fn app_store_screenshots(
+    workspace: &Path,
+    config: &oore_contract::AppStorePublishConfig,
+) -> anyhow::Result<Option<store_images::AppStoreScreenshots>> {
+    if !config.screenshots || config.destination != oore_contract::AppStoreDestination::AppStore {
+        return Ok(None);
+    }
+    let dir = config
+        .listing_dir
+        .as_deref()
+        .context("`screenshots` needs `listing_dir`, the folder with the store listing")?;
+    store_images::read_app_store_screenshots(workspace, dir).map(Some)
+}
+
+/// Stores the repository's App Store screenshots with the build, for the
+/// daemon to set on the version before it asks for review: the version may
+/// not exist yet, and Apple takes minutes to process the upload.
+async fn send_app_store_screenshots(
+    rjob: RunnerJob<'_>,
+    log_seq: &mut BuildLogCursor,
+    workspace: &Path,
+    signing_workspace: &Path,
+    config: &oore_contract::AppStorePublishConfig,
+) -> anyhow::Result<()> {
+    let Some(found) = app_store_screenshots(workspace, config)? else {
+        return Ok(());
+    };
+    let shots = &found.shots;
+    let archive = signing_workspace
+        .join(".oore")
+        .join(store_images::APP_STORE_ARCHIVE_NAME);
+    store_images::pack_app_store_screenshots(&found, &archive)?;
+    upload_artifact_file(
+        rjob,
+        &archive,
+        "generic",
+        store_images::APP_STORE_ARCHIVE_NAME,
+        serde_json::json!({ "kind": oore_contract::APP_STORE_SCREENSHOTS_KIND }),
+    )
+    .await?;
+    for set in shots.chunk_by(|a, b| (&a.locale, a.display_type) == (&b.locale, b.display_type)) {
+        rjob.stdout(
+            log_seq,
+            &format!(
+                "[oore-publish] {} for {} ({}) go with the version when Oore prepares it for review",
+                set[0].display_type,
+                set[0].locale,
+                set.len()
+            ),
+        )
+        .await;
+    }
     Ok(())
 }
 
