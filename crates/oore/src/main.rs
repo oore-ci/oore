@@ -5134,7 +5134,7 @@ fn command_output(cmd: impl AsRef<std::ffi::OsStr>, args: &[&str]) -> Option<std
 }
 
 fn command_version(cmd: impl AsRef<std::ffi::OsStr>, args: &[&str]) -> Option<String> {
-    command_output(cmd, args)
+    command_output(cmd.as_ref(), args)
         .filter(|out| out.status.success())
         .and_then(|out| {
             let bytes = if out.stdout.is_empty() {
@@ -5144,7 +5144,7 @@ fn command_version(cmd: impl AsRef<std::ffi::OsStr>, args: &[&str]) -> Option<St
             };
             String::from_utf8(bytes).ok()
         })
-        .and_then(|s| s.lines().next().map(|line| line.trim().to_string()))
+        .and_then(|output| oore_runner::version_line(cmd.as_ref(), &output))
 }
 
 fn doctor_check(
