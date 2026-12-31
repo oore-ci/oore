@@ -161,7 +161,7 @@ impl Terminal {
 
     /// Prints a titled block of human-readable information.
     ///
-    /// A line too long for the box is printed without one: the box would break
+    /// A link or command too long for the box is printed without one: the box would break
     /// it in pieces, and a link or command in pieces can't be opened or copied.
     pub fn note(self, title: impl Display, message: impl Display) -> io::Result<()> {
         let message = message.to_string();
@@ -298,10 +298,12 @@ fn brand_label() -> impl Display {
     style(" oore ").black().on_color256(172).bold().for_stderr()
 }
 
-/// Whether a note's box, which takes six columns for itself, holds every line whole.
+/// Whether a note's box, which takes six columns for itself, holds every link
+/// and command whole. Those are indented or a single word; prose may wrap.
 fn fits_in_box(message: &str, columns: usize) -> bool {
     message
         .lines()
+        .filter(|line| line.starts_with(' ') || !line.contains(' '))
         .all(|line| console::measure_text_width(line) + 6 <= columns)
 }
 
@@ -394,6 +396,7 @@ mod note_tests {
             &format!("Open\n  {link}\n\nIt works once."),
             200
         ));
+        assert!(fits_in_box(&"prose wraps ".repeat(20), 80));
         assert!(fits_in_box(&"x".repeat(74), 80));
         assert!(!fits_in_box(&"x".repeat(75), 80));
     }
