@@ -198,7 +198,7 @@ async fn screenshots_that_broke_halfway_are_finished_before_the_review() {
     ])
     .await;
     let faults = &stage.apple.served.shared.faults;
-    let second_part = Fault::on("PUT", "/stand-in/screenshots/*/64").once();
+    let second_part = Fault::on("PUT", "/stand-in/screenshots/*/1024").once();
     faults.plant(second_part.clone());
     faults.plant(second_part.reply(500, ""));
 
@@ -246,12 +246,21 @@ async fn a_screenshot_apple_cannot_process_holds_the_release_and_says_why() {
     assert_eq!(shown(&stage, "1.1.0", "en-US"), ["1.png", "2.png"]);
 }
 
-/// Apple rejected build 7. Build 8 brings two new screenshots and Apple
-/// cannot process one. Submitting build 7 again would review the version with
-/// half of them, so it must not get through.
+/// Apple rejected build 7. Build 8 replaces all ten screenshots, and the
+/// connection breaks after the first old one is gone. Apple alone would now
+/// review build 7 with nine of them, so Oore must not ask it to.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_older_build_cannot_go_to_review_with_half_the_new_screenshots() {
-    let stage = stage_with(&[("en-US/1.png", shot(1)), ("en-US/2.png", shot(2))]).await;
+    let names: Vec<String> = (10..20).map(|at| format!("en-US/{at}.png")).collect();
+    let ten = |first: u8| -> Vec<(&str, Vec<u8>)> {
+        let shades = first..;
+        names
+            .iter()
+            .zip(shades)
+            .map(|(name, shade)| (name.as_str(), shot(shade)))
+            .collect()
+    };
+    let stage = stage_with(&ten(0)).await;
     let older = upload(&stage, &Ipa::new(BUNDLE_ID, "1.1.0", "7")).await;
     reaches_review(&stage, &older).await;
     let submissions = stage.apple.submissions(&stage.apple_app);
@@ -264,19 +273,23 @@ async fn an_older_build_cannot_go_to_review_with_half_the_new_screenshots() {
         })
         .await;
 
-    stage.apple.fail_screenshot("2.png", Some("Unreadable."));
-    let new = [("en-US/1.png", shot(3)), ("en-US/2.png", shot(4))];
-    let ipa = commit(&stage, "1.1.0", "8", &new);
+    let faults = &stage.apple.served.shared.faults;
+    faults.plant(Fault::on("POST", "/v1/appScreenshots").reply(503, "{}"));
+    let ipa = commit(&stage, "1.1.0", "8", &ten(100));
     let newer = upload(&stage, &ipa).await;
-    let blocked = |release: &Value| release["state"] == "blocked";
-    stage.follow(id(&newer), "blocked", blocked).await;
-    stage.owner.try_release_action(id(&older), "resubmit").await;
-    let at_apple = stage.apple.version_state(&version(&stage, "1.1.0"));
-    assert_ne!(at_apple, "WAITING_FOR_REVIEW");
+    let version = version(&stage, "1.1.0");
+    wait_for("the broken pass", async || {
+        let shown = stage.apple.screenshots(&version, "en-US", DISPLAY);
+        (shown.len() == 9).then_some(())
+    })
+    .await;
+    let (status, answer) = stage.owner.try_release_action(id(&older), "resubmit").await;
+    assert!(!status.is_success(), "{answer}");
+    assert!(answer.to_string().contains("newer build"), "{answer}");
+    assert_eq!(stage.apple.version_state(&version), "REJECTED");
 
-    stage.apple.fail_screenshot("2.png", None);
+    faults.clear();
     stage.owner.release_action(id(&newer), "retry").await;
     reaches_review(&stage, &newer).await;
-    assert_eq!(shown(&stage, "1.1.0", "en-US"), ["1.png", "2.png"]);
-    assert_eq!(reserved(&stage), 5, "only the failed one is sent again");
+    assert_eq!(shown(&stage, "1.1.0", "en-US").len(), 10);
 }

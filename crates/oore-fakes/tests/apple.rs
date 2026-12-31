@@ -867,7 +867,7 @@ async fn a_screenshot_is_sent_in_parts_and_holds_the_review_until_it_is_processe
             json!({ "appStoreVersionLocalization": to("appStoreVersionLocalizations", localization) }),
         )
         .await;
-    let file = [7u8; 100];
+    let file = [7u8; 1500];
     let shot = caller
         .create(
             "appScreenshots",

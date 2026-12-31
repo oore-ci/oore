@@ -31,7 +31,7 @@ use super::write::{Done, Entity, must};
 /// <https://developer.apple.com/help/app-store-connect/reference/app-information/screenshot-specifications/>
 const MOST_IN_A_SET: usize = 10;
 /// The parts a file is cut into. Small, so that a test's file has several.
-const PART_BYTES: usize = 64;
+const PART_BYTES: usize = 1024;
 const PROCESSING_SECS: i64 = 5;
 
 const SETS: &str = "appScreenshotSets";

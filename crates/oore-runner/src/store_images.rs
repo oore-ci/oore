@@ -81,23 +81,30 @@ fn stem(path: &Path) -> String {
         .to_ascii_lowercase()
 }
 
+/// Whether `path` is a folder. A link to nothing is an error, so a folder
+/// that went missing is not taken for one that was never there.
+fn is_folder(path: &Path) -> anyhow::Result<bool> {
+    match fs::metadata(path) {
+        Ok(found) => Ok(found.is_dir()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && !path.is_symlink() => {
+            Ok(false)
+        }
+        Err(error) => Err(error).with_context(|| format!("failed to read {}", path.display())),
+    }
+}
+
 /// The pictures of a folder in the order the store shows them, by file name.
 /// As in fastlane, a picture with a framed copy (`home_framed.png` beside
 /// `home.png`) gives way to it.
 fn picture_paths(dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
     let mut paths = Vec::new();
-    match fs::read_dir(dir) {
-        Ok(entries) => {
-            for entry in entries {
-                let path = entry?.path();
-                if !path.is_dir() && is_picture_name(&path) {
-                    paths.push(path);
-                }
-            }
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(error).with_context(|| format!("failed to read {}", dir.display()));
+    if !is_folder(dir)? {
+        return Ok(paths);
+    }
+    for entry in fs::read_dir(dir).with_context(|| format!("failed to read {}", dir.display()))? {
+        let path = entry?.path();
+        if !path.is_dir() && is_picture_name(&path) {
+            paths.push(path);
         }
     }
     let framed: Vec<String> = paths
@@ -126,7 +133,7 @@ fn language_dirs(dir: &Path) -> anyhow::Result<Vec<(String, PathBuf)>> {
         }) && parts.all(|part| {
             (2..=8).contains(&part.len()) && part.bytes().all(|byte| byte.is_ascii_alphanumeric())
         });
-        if is_language && path.is_dir() {
+        if is_language && is_folder(&path)? {
             found.push((name.to_string(), path));
         }
     }
@@ -324,7 +331,7 @@ pub(crate) fn read_app_store_screenshots(
     let dir = workspace
         .join(listing_dir.trim_end_matches('/'))
         .with_file_name("screenshots");
-    if !dir.is_dir() {
+    if !is_folder(&dir)? {
         return Ok(Vec::new());
     }
     let mut found = Vec::new();
@@ -538,6 +545,10 @@ mod tests {
         let error = refused(&|root| {
             fs::create_dir_all(root.join("screenshots/en-US")).unwrap();
             std::os::unix::fs::symlink("gone.png", root.join("screenshots/en-US/1.png")).unwrap();
+        });
+        assert!(error.contains("failed to read"), "{error}");
+        let error = refused(&|root| {
+            std::os::unix::fs::symlink("gone", root.join("screenshots")).unwrap();
         });
         assert!(error.contains("failed to read"), "{error}");
         let error = refused(&|root| {

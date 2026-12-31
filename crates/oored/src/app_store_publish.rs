@@ -1954,6 +1954,14 @@ impl AppStoreReleaseClient {
             let (Some(app_id), Some(version_id)) = (app_id, version_id) else {
                 anyhow::bail!("This release has no App Store version yet");
             };
+            if action == releases::StoreAction::Resubmit
+                && app_store_screenshots::being_set_by_another(&self.pool, release).await?
+            {
+                anyhow::bail!(
+                    "A newer build of version {} is setting its screenshots on this version. Follow that release instead.",
+                    release.version_name.as_deref().unwrap_or_default()
+                );
+            }
             let creds = self.credentials_for(&pipeline_id, "pipeline").await?;
             let asc = AppStoreConnect::new(&self.client, &creds);
             let config: AppStorePublishConfig = serde_json::from_str(&config).unwrap_or_default();

@@ -151,6 +151,30 @@ pub(crate) async fn of_release(
         .map_err(|error| AscError::refused(format!("{error:#}")))
 }
 
+/// Whether a newer release of the same version has begun to set its
+/// screenshots and is not through. The version may show half of them then,
+/// so the build it still has from `release` must not go to review.
+pub(crate) async fn being_set_by_another(
+    pool: &sqlx::SqlitePool,
+    release: &oore_contract::Release,
+) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (
+           SELECT 1 FROM releases mine
+           JOIN releases r ON r.store = mine.store
+             AND r.package_name = mine.package_name AND r.version_name = mine.version_name
+           JOIN app_store_release_links l ON l.release_id = r.id
+           JOIN artifacts a ON a.build_id = r.build_id
+           WHERE mine.id = ?1 AND r.rowid > mine.rowid
+             AND l.stage = 'distribute' AND r.state IN ('processing', 'blocked')
+             AND json_extract(a.metadata, '$.kind') = ?2)",
+    )
+    .bind(&release.id)
+    .bind(oore_contract::APP_STORE_SCREENSHOTS_KIND)
+    .fetch_one(pool)
+    .await
+}
+
 /// What App Store Connect has for one screenshot.
 #[derive(Debug)]
 struct Shown {
@@ -270,17 +294,20 @@ struct Reserved<'a> {
 /// The screenshots a set must end up with, in store order.
 struct Target<'a> {
     localization: String,
+    set: String,
     wanted: &'a [Screenshot],
     ids: Vec<String>,
+    /// Whether Apple has them in another order until the last file is sent.
+    reorder: bool,
 }
 
 /// Makes the version's screenshots those of the build, for every language
 /// and display the build has any for. The rest stays as it is.
 ///
 /// Every missing screenshot gets its place before any file is sent, and Apple
-/// refuses to review a version with a place that is not filled. So a version
-/// that already has a build, from an earlier upload, cannot be submitted half
-/// changed either.
+/// refuses to review a version with a place that is not filled. A set that is
+/// full or only loses screenshots has no such place, so
+/// [`being_set_by_another`] also keeps an earlier build of the version back.
 pub(crate) async fn sync(
     asc: &AppStoreConnect<'_>,
     version_id: &str,
@@ -310,12 +337,7 @@ pub(crate) async fn sync(
             let known = shown
                 .iter()
                 .find(|set| set.display_type == wanted[0].display_type);
-            let ids = arrange(asc, &localization, known, wanted, &mut missing).await?;
-            targets.push(Target {
-                localization: localization.clone(),
-                wanted,
-                ids,
-            });
+            targets.push(arrange(asc, &localization, known, wanted, &mut missing).await?);
         }
     }
     for reserved in missing {
@@ -324,20 +346,24 @@ pub(crate) async fn sync(
         }
         send(asc, screenshots, reserved).await?;
     }
+    for target in targets.iter().filter(|target| target.reorder) {
+        let set = (SETS, target.set.as_str());
+        asc.replace_links("Screenshot order", set, SHOTS, &target.ids)
+            .await?;
+    }
     wait_until_processed(asc, targets).await?;
     Ok(Progress::Done)
 }
 
 /// Gives every wanted screenshot its place in the set and removes the ones
-/// that are not wanted. Returns the ids in store order, and adds to `missing`
-/// those whose file is still to be sent.
+/// that are not wanted. Adds to `missing` those whose file is still to be sent.
 async fn arrange<'a>(
     asc: &AppStoreConnect<'_>,
     localization: &str,
     known: Option<&ShownSet>,
     wanted: &'a [Screenshot],
     missing: &mut Vec<Reserved<'a>>,
-) -> AscResult<Vec<String>> {
+) -> AscResult<Target<'a>> {
     let (set, shots) = match known {
         Some(set) => (set.id.clone(), set.shots.as_slice()),
         None => {
@@ -388,11 +414,13 @@ async fn arrange<'a>(
     for old in unwanted {
         remove(asc, old).await?;
     }
-    if order != ids {
-        asc.replace_links("Screenshot order", (SETS, &set), SHOTS, &ids)
-            .await?;
-    }
-    Ok(ids)
+    Ok(Target {
+        localization: localization.to_string(),
+        set,
+        wanted,
+        reorder: order != ids,
+        ids,
+    })
 }
 
 async fn remove(asc: &AppStoreConnect<'_>, id: &str) -> AscResult<()> {
