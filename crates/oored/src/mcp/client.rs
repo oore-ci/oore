@@ -182,7 +182,6 @@ impl ApiClient {
             retryable: parsed
                 .as_ref()
                 .and_then(|value| value["retryable"].as_bool()),
-            needs_ability: field("needs_ability").and_then(|ability| ability.parse().ok()),
             hint: field("hint").or_else(|| field("details")),
             ..failure(status, code, message)
         })

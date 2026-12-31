@@ -449,64 +449,6 @@ fn failure(result: &Value) -> Value {
 }
 
 #[tokio::test]
-async fn whoami_says_what_the_token_may_do() {
-    let d = daemon().await;
-    enable(&d.pool).await;
-    let made: Value = reqwest::Client::new()
-        .post(format!("{}/v1/api-tokens", d.base))
-        .bearer_auth(&d.dev)
-        .json(&json!({
-            "name": "agent", "abilities": ["build", "release_operate", "release_manage"],
-            "approval_abilities": ["release_operate", "release_manage"], "project_ids": ["p1"],
-            "expires_at": 4_102_444_800_i64,
-        }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let me = call(&d, made["token"].as_str().unwrap(), "whoami", json!({})).await;
-    assert_eq!(
-        me["structuredContent"],
-        json!({
-            "email": "dev@example.com",
-            "role": "developer",
-            "token": {
-                "name": "agent",
-                // A developer never manages releases, whatever the token holds.
-                "abilities": ["read", "build", "release_operate"],
-                "asks_first_for": ["release_operate"],
-                "only_apps": ["Kite"],
-                "expires_at": 4_102_444_800_i64,
-            },
-        })
-    );
-    let person = call(&d, &d.dev, "whoami", json!({})).await;
-    assert!(person["structuredContent"].get("token").is_none());
-
-    // An app the owner left is named by its ID alone, never left out: an
-    // empty list would read as every app.
-    sqlx::query("DELETE FROM project_members WHERE id = 'm1'")
-        .execute(&d.pool)
-        .await
-        .unwrap();
-    let me = call(&d, made["token"].as_str().unwrap(), "whoami", json!({})).await;
-    assert_eq!(me["structuredContent"]["token"]["only_apps"], json!(["p1"]));
-
-    // From before abilities: over MCP it reads and builds, no more.
-    sqlx::query(
-        "UPDATE api_tokens SET abilities = NULL, approval_abilities = NULL WHERE name = 'agent'",
-    )
-    .execute(&d.pool)
-    .await
-    .unwrap();
-    let me = call(&d, made["token"].as_str().unwrap(), "whoami", json!({})).await;
-    let abilities = &me["structuredContent"]["token"]["abilities"];
-    assert_eq!(*abilities, json!(["read", "build"]));
-}
-
-#[tokio::test]
 async fn a_refused_call_keeps_what_the_api_said() {
     let d = daemon().await;
     enable(&d.pool).await;
@@ -529,7 +471,8 @@ async fn a_refused_call_keeps_what_the_api_said() {
     });
     let refused = failure(&call(&d, &managing, "change_data", freeze).await);
     assert_eq!(refused["status"], 403, "{refused}");
-    assert_eq!(refused["needs_ability"], "release_manage", "{refused}");
+    let hint = refused["hint"].as_str().unwrap();
+    assert!(hint.contains("release_manage"), "{refused}");
 }
 
 #[tokio::test]

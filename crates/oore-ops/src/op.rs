@@ -6,9 +6,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 
 use crate::api::{Api, OpError, Request};
-use crate::{
-    BoxFuture, app, approval, build, next, notes, pipeline, release, schema, tester, whoami,
-};
+use crate::{BoxFuture, app, approval, build, next, notes, pipeline, release, schema, tester};
 
 /// What an operation may change, which decides who is offered it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -176,7 +174,6 @@ async fn call<T: Op>(mut arguments: Map<String, Value>, cx: &Cx<'_>) -> Result<V
 
 /// Every operation, in the order tool lists show them.
 pub static REGISTRY: &[Entry] = &[
-    Entry::of::<whoami::WhoAmI>(),
     Entry::of::<app::ListApps>(),
     Entry::of::<pipeline::ListPipelines>(),
     Entry::of::<pipeline::ListWorkflows>(),

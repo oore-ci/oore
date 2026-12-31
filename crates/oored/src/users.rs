@@ -4,10 +4,10 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use oore_contract::{
-    CreateServiceAccountRequest, CreateServiceAccountResponse, CurrentToken, CurrentTokenApp,
-    InviteUserRequest, InviteUserResponse, ListUserProjectsResponse, ListUsersResponse, OkResponse,
-    ProjectRole, ReEnableUserResponse, SignedInWith, UpdateUserRoleRequest, UpdateUserRoleResponse,
-    User, UserKind, UserProfileResponse, UserProject,
+    CreateServiceAccountRequest, CreateServiceAccountResponse, InviteUserRequest,
+    InviteUserResponse, ListUserProjectsResponse, ListUsersResponse, OkResponse, ProjectRole,
+    ReEnableUserResponse, UpdateUserRoleRequest, UpdateUserRoleResponse, User, UserKind,
+    UserProfileResponse, UserProject,
 };
 use serde::Deserialize;
 use sqlx::{QueryBuilder, Row, Sqlite};
@@ -16,11 +16,9 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::extractors::AuthUser;
-use crate::project_rbac::{
-    EffectiveProjectRole, effective_member_role, resolve_effective_project_role,
-};
+use crate::project_rbac::effective_member_role;
 use crate::rbac::check_permission;
-use crate::session::{AuthSource, SessionInfo, TokenGrant};
+use crate::session::AuthSource;
 use crate::util::{
     ApiFailure, ApiResult, bad_request, conflict, forbidden, internal_err, map_store_error,
     not_found, now_unix,
@@ -74,67 +72,7 @@ pub async fn get_me(
     auth: AuthUser,
 ) -> ApiResult<UserProfileResponse> {
     let user = fetch_user_by_id(&state, &auth.0.user_id).await?;
-    let token = match auth.0.token.as_deref() {
-        Some(grant) => Some(describe_token(&state, &auth.0, grant).await?),
-        None => None,
-    };
-    Ok(Json(UserProfileResponse {
-        user,
-        signed_in_with: Some(match token {
-            Some(_) => SignedInWith::ApiToken,
-            None => SignedInWith::Session,
-        }),
-        token,
-    }))
-}
-
-/// What the caller's token may do, for the caller.
-async fn describe_token(
-    state: &AppState,
-    session: &SessionInfo,
-    grant: &TokenGrant,
-) -> Result<CurrentToken, ApiFailure> {
-    let mut apps = Vec::with_capacity(grant.project_ids.len());
-    for id in &grant.project_ids {
-        let role = resolve_effective_project_role(
-            &state.db,
-            &session.user_id,
-            &session.role,
-            id,
-            &session.auth_source,
-        )
-        .await?;
-        let name = match role {
-            EffectiveProjectRole::None => None,
-            _ => sqlx::query_scalar("SELECT name FROM projects WHERE id = ?1")
-                .bind(id)
-                .fetch_optional(&state.db)
-                .await
-                .map_err(map_store_error("Failed to read the token's apps"))?,
-        };
-        apps.push(CurrentTokenApp {
-            id: id.clone(),
-            name,
-        });
-    }
-    // A role that never gets an ability cannot use it from a token either.
-    let role = oore_contract::TokenAbility::implied_by_role(&session.role);
-    let usable = |held: &[oore_contract::TokenAbility]| {
-        let held = held.iter().copied();
-        held.filter(|ability| role.contains(ability)).collect()
-    };
-    Ok(CurrentToken {
-        id: grant.id.clone(),
-        name: grant.name.clone(),
-        role: session.role.clone(),
-        abilities: usable(&grant.abilities),
-        abilities_chosen: grant.abilities_chosen,
-        approval_abilities: usable(&grant.approval_abilities),
-        apps,
-        // `validate_api_token_hash` stands in the largest number for never.
-        expires_at: Some(session.expires_at).filter(|at| *at != i64::MAX),
-        mcp_only: grant.mcp_only,
-    })
+    Ok(Json(UserProfileResponse { user }))
 }
 
 #[derive(Debug, Deserialize)]

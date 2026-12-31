@@ -42,7 +42,6 @@ use oore_ops::next::NextSteps;
 use oore_ops::pipeline::{CheckStoreReadiness, ListPipelines, ListWorkflows};
 use oore_ops::release::PromoteBuild;
 use oore_ops::tester::ShareBuild;
-use oore_ops::whoami::WhoAmI;
 use oore_runner::RunnerConfig;
 use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
@@ -216,8 +215,6 @@ enum Commands {
     Artifact(build_commands::ArtifactArgs),
     /// Call any Oore API operation, by method and path or by operation ID
     Api(api_command::ApiArgs),
-    #[command(about = WhoAmI::META.about)]
-    Whoami(ops::OpArgs<WhoAmI>),
     #[command(about = NextSteps::META.about)]
     Next(ops::OpArgs<NextSteps>),
     /// Connect an app to Google Play, the App Store or Firebase
@@ -11806,7 +11803,6 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             }
         },
         Commands::Api(args) => block_on(api_command::handle_api(args)),
-        Commands::Whoami(args) => block_on(ops::run(args)),
         Commands::Next(args) => block_on(ops::run(args)),
         Commands::Store(args) => block_on(store_commands::handle_store(args)),
         Commands::Find(args) => find_command::handle_find(args),
