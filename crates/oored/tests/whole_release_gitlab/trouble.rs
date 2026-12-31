@@ -196,10 +196,34 @@ async fn a_token_of_a_reporter_builds_and_is_refused_the_status_once() {
     assert!(lab.shown(&first_sha).is_empty());
     // The token itself is fine, and Oore does not say otherwise.
     assert_eq!(lab.owner.source(&lab.source).await["status"], "active");
-    assert!(lab.owner.incidents().await.is_empty());
+    // Oore stores what an answer means after GitLab has sent it.
+    let incidents = wait_for("the warning", || async {
+        let incidents = lab.owner.incidents().await;
+        (!incidents.is_empty()).then_some(incidents)
+    })
+    .await;
+    assert_eq!(incidents.len(), 1, "{incidents:?}");
+    assert_eq!(incidents[0]["reason"], "commit_status_refused");
+    assert_eq!(incidents[0]["severity"], "warning");
+    assert!(
+        incidents[0]["repair_action"]
+            .as_str()
+            .unwrap()
+            .contains("Developer role"),
+        "{incidents:?}"
+    );
     // The daemon's log names the role: the token has the `api` scope.
     let log = std::fs::read_to_string(lab.oore.root().join("oored.log")).unwrap();
     assert!(log.contains("needs at least the Developer role"), "{log}");
+
+    // Someone gives Rita the role: the next status is taken and it clears.
+    lab.gitlab.add_member(lab.project, rita, Role::Developer);
+    let (sha, _) = lab.build_a_push("Three").await;
+    lab.wait_for_status(&sha, "success").await;
+    wait_for("the warning to clear", || async {
+        lab.owner.incidents().await.is_empty().then_some(())
+    })
+    .await;
 }
 
 /// A read-only token is refused for its scope, and the log says that.

@@ -443,6 +443,10 @@ struct State {
     rates: HashMap<String, RateWindow>,
     /// Until when the secondary limit refuses, and the `retry-after` it names.
     secondary: Option<(Option<i64>, Option<u64>)>,
+    /// Limits whose time starts at the first request they refuse: the
+    /// seconds of each primary one, and whether the secondary one is such.
+    rates_from_first_refusal: HashMap<String, i64>,
+    secondary_from_first_refusal: bool,
     limits_answer_429: bool,
     tree_limit: usize,
 }
@@ -774,6 +778,8 @@ impl GitHub {
             tokens: HashMap::new(),
             rates: HashMap::new(),
             secondary: None,
+            rates_from_first_refusal: HashMap::new(),
+            secondary_from_first_refusal: false,
             limits_answer_429: false,
             tree_limit: TREE_ENTRY_LIMIT,
         }));
@@ -1289,6 +1295,17 @@ impl GitHub {
         );
     }
 
+    /// [`GitHub::exhaust_rate_limit`], but `reset_in` starts at the first
+    /// request GitHub refuses. A test that must see a refusal uses this, for
+    /// a busy machine can take longer than `reset_in` to send that request.
+    pub fn exhaust_rate_limit_from_first_refusal(&self, installation: u64, reset_in: Duration) {
+        self.exhaust_rate_limit(installation, Duration::from_secs(3600));
+        self.state().rates_from_first_refusal.insert(
+            format!("installation:{installation}"),
+            reset_in.as_secs() as i64,
+        );
+    }
+
     /// Sets the installation's hourly limit, which GitHub raises for large
     /// organizations.
     pub fn set_rate_limit(&self, installation: u64, limit: u64) {
@@ -1305,6 +1322,14 @@ impl GitHub {
         let seconds = retry_after.map(|wait| wait.as_secs());
         let until = seconds.map(|seconds| state.now() + seconds as i64);
         state.secondary = Some((until, seconds));
+    }
+
+    /// [`GitHub::trip_secondary_limit`] with a wait that starts at the first
+    /// request GitHub refuses.
+    pub fn trip_secondary_limit_from_first_refusal(&self, retry_after: Duration) {
+        let mut state = self.state();
+        state.secondary = Some((None, Some(retry_after.as_secs())));
+        state.secondary_from_first_refusal = true;
     }
 
     pub fn clear_secondary_limit(&self) {
