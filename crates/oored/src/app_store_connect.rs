@@ -11,6 +11,10 @@ use serde_json::{Value, json};
 use crate::app_store_screenshots;
 use crate::apple_api::{self, AppleApiCredentials};
 
+/// How long a submission waits for a pass that sets the version's
+/// screenshots, which mostly takes less.
+const SCREENSHOTS_WAIT: Duration = Duration::from_secs(60);
+
 /// How long one part of an uploaded file may take, longer than the client's
 /// limit for an API call.
 const UPLOAD_PART_TIME_LIMIT: Duration = Duration::from_secs(120);
@@ -1349,9 +1353,13 @@ impl AscApi for AppStoreConnect<'_> {
         cancel_previous: bool,
     ) -> AscResult<()> {
         let lock = app_store_screenshots::version_lock(version_id);
-        let _unchanged = lock.try_lock().map_err(|_| {
-            AscError::new("Oore is setting the version's screenshots; try again in a few minutes")
-        })?;
+        let _unchanged = tokio::time::timeout(SCREENSHOTS_WAIT, lock.lock())
+            .await
+            .map_err(|_| {
+                AscError::new(
+                    "Oore is setting the version's screenshots; try again in a few minutes",
+                )
+            })?;
         if version_is_submitted(&self.version_state(version_id).await?) {
             return Ok(());
         }

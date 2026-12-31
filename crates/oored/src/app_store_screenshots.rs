@@ -222,7 +222,7 @@ pub(crate) async fn check_whole(pool: &SqlitePool, version_id: &str) -> AscResul
     };
     Err(AscError::refused(format!(
         "Not submitted: the {locale} screenshots are only half replaced by the release of {} ({}). \
-         Retry that release, or set them and submit the version in App Store Connect.",
+         Retry that release, build again with {locale} screenshots, or set them and submit the version in App Store Connect.",
         version.unwrap_or_default(),
         build.map(|build| build.to_string()).unwrap_or_default()
     )))
