@@ -35,6 +35,23 @@ impl AscError {
         self.0.contains(" failed (404 ")
     }
 
+    /// Says what a key needs to change things, after a 403: a key that reads
+    /// everything can still lack the role
+    /// (<https://developer.apple.com/help/app-store-connect/reference/role-permissions>).
+    /// An agreement nobody signed gives a 403 as well, and says so.
+    fn or_name_the_role(self) -> Self {
+        if !self.0.contains(" failed (403 ") || self.0.to_lowercase().contains("agreement") {
+            return self;
+        }
+        Self(
+            format!(
+                "{}\nThe key's role may not allow this. Use an App Store Connect API key with the App Manager role.",
+                self.0
+            ),
+            self.1,
+        )
+    }
+
     /// Whether App Store Connect turned the call down with a 429.
     pub fn is_rate_limited(&self) -> bool {
         self.0.contains(" failed (429 ")
@@ -414,7 +431,8 @@ impl<'a> AppStoreConnect<'a> {
                 scope,
                 self.client.post(apple_api::endpoint(path)).json(&body),
             )
-            .await?;
+            .await
+            .map_err(AscError::or_name_the_role)?;
         Ok(body
             .and_then(|raw| serde_json::from_str::<OneEnvelope>(&raw).ok())
             .map(|envelope| envelope.data))
@@ -424,6 +442,7 @@ impl<'a> AppStoreConnect<'a> {
         self.send(scope, self.client.delete(apple_api::endpoint(path)))
             .await
             .map(|_| ())
+            .map_err(AscError::or_name_the_role)
     }
 
     async fn patch(&self, scope: &str, path: &str, body: Value) -> AscResult<()> {
@@ -433,6 +452,7 @@ impl<'a> AppStoreConnect<'a> {
         )
         .await
         .map(|_| ())
+        .map_err(AscError::or_name_the_role)
     }
 
     async fn patch_attributes(
@@ -1366,6 +1386,18 @@ pub fn phased_release_fraction(day: Option<i64>) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_change_the_key_may_not_make_names_the_role_it_takes() {
+        let said = |answer: &str| AscError::refused(answer).or_name_the_role().to_string();
+        assert!(said("Review submission failed (403 Forbidden): no").contains("App Manager role"));
+        for other in [
+            "Review submission failed (403 Forbidden): A required agreement is missing",
+            "Review submission failed (409 Conflict): no",
+        ] {
+            assert_eq!(said(other), other);
+        }
+    }
 
     #[test]
     fn processing_state_maps_terminal_values() {
