@@ -413,9 +413,9 @@ impl ServerHandler for OoreMcp {
             (Some(entry), _) => {
                 (!visible(entry.meta.effect, session)).then(|| ability_of(entry.meta.effect))
             }
-            (None, Some(tool)) => {
-                (data::is_change(tool) && !may_change(session)).then_some(Ability::Manage)
-            }
+            (None, Some(tool)) => (data::is_change(tool) && !may_change(session))
+                .then(|| data::change_ability(request.arguments.as_ref()))
+                .flatten(),
             (None, None) => {
                 return Err(rmcp::ErrorData::invalid_params(
                     format!("Unknown tool: {}", request.name),
@@ -434,6 +434,7 @@ impl ServerHandler for OoreMcp {
                 let allowed = find::Allowed {
                     tool: &|effect| visible(effect, session),
                     read_admin: chosen_ability(session, Ability::ReadAdmin),
+                    role: &session.role,
                     change: may_change(session),
                 };
                 data::call(tool, &api, &arguments, allowed).await

@@ -19,7 +19,7 @@ const GROUPS: &[(&str, &[&str])] = &[
     (
         "Your Oore",
         &[
-            "login", "logout", "whoami", "status", "config", "token", "api", "mcp",
+            "login", "logout", "whoami", "status", "config", "token", "approval", "api", "mcp",
         ],
     ),
     (
@@ -157,6 +157,10 @@ const EXAMPLES: &[(&str, &[&str])] = &[
         ],
     ),
     ("whoami", &["oore whoami", "oore whoami --json"]),
+    (
+        "approval approve",
+        &["oore approval approve 38f135eb-3bfc-4d0e-b4d6-94c08d5e713a"],
+    ),
     (
         "token rotate",
         &[

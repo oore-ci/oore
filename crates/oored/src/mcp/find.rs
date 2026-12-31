@@ -19,6 +19,8 @@ use super::exposure::{self, Exposure};
 pub struct Allowed<'a> {
     pub tool: &'a (dyn Fn(Effect) -> bool + Sync),
     pub read_admin: bool,
+    /// The caller's role.
+    pub role: &'a str,
     pub change: bool,
 }
 
@@ -235,6 +237,7 @@ mod tests {
     const ALL: Allowed<'static> = Allowed {
         tool: &|_| true,
         read_admin: true,
+        role: "owner",
         change: true,
     };
 
@@ -365,6 +368,7 @@ mod tests {
         let little = Allowed {
             tool: &|effect| effect == Effect::Read,
             read_admin: false,
+            role: "owner",
             change: false,
         };
         let needs = |name: &str| find(name, 1, little)["found"][0]["needs"].clone();

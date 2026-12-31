@@ -123,7 +123,9 @@ impl Op for WhoAmI {
         };
         text.push_str(&format!("Token:      {}\n", token.name));
         text.push_str(&format!("May:        {}\n", words(&token.abilities)));
-        if !token.abilities_chosen {
+        let reads_or_builds =
+            |ability: &TokenAbility| matches!(ability, TokenAbility::Read | TokenAbility::Build);
+        if !token.abilities_chosen && !token.abilities.iter().all(reads_or_builds) {
             text.push_str("            only read and build over MCP: nobody chose its abilities\n");
         }
         if !token.approval_abilities.is_empty() {

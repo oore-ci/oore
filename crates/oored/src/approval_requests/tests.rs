@@ -616,6 +616,9 @@ fn summaries_name_the_call() {
         ("0.07", "7%"),
         ("0.9999", "99.99%"),
         ("0.0004", "0.04%"),
+        ("0.999999999", "99.9999999%"),
+        ("0.29", "29%"),
+        ("1e-9", "0.0000001%"),
         ("1", "100%"),
     ] {
         let body = format!(r#"{{"fraction":{fraction}}}"#);
@@ -624,6 +627,14 @@ fn summaries_name_the_call() {
             format!("Raise a store release to {percent}")
         );
     }
+    assert_eq!(
+        super::summarize("DELETE", "/v1/projects/p1%2Fsecrets%2FX", b""),
+        "Delete project"
+    );
+    assert_eq!(
+        super::summarize("POST", "/v1/releases/r1/rais%65", br#"{"fraction":1}"#),
+        "Raise a store release to 100%"
+    );
     assert_eq!(
         super::summarize("POST", "/v1/releases/r1/release_now", b""),
         "Release a store release now"

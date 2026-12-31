@@ -9,6 +9,7 @@
 use std::sync::{Arc, LazyLock};
 
 use axum::http::Method;
+use oore_contract::TokenAbility as Ability;
 use oore_ops::contract::{self, Operation};
 use oore_ops::names;
 use rmcp::model::{Tool, ToolAnnotations};
@@ -129,6 +130,18 @@ pub fn tool(name: &str) -> Option<&'static Tool> {
     TOOLS.iter().find(|tool| tool.name == name)
 }
 
+/// The ability a caller without any for `change_data` needs for the change
+/// they asked for. `None` when no ability opens it: the call itself then
+/// says where to go instead.
+pub fn change_ability(arguments: Option<&Map<String, Value>>) -> Option<Ability> {
+    let id = arguments.and_then(|arguments| arguments.get("operation")?.as_str());
+    let (operation, _) = operation(id?.trim(), |label| label == Exposure::Change).ok()?;
+    Some(match operation.area.as_str() {
+        "Releases" => Ability::ReleaseManage,
+        _ => Ability::Manage,
+    })
+}
+
 /// Runs one of them.
 pub async fn call(
     tool: &Tool,
@@ -157,7 +170,7 @@ pub async fn call(
             let once = text("idempotency_key");
             change(api, id, parameters, arguments.get("body"), once, is_dry).await
         }
-        _ => read(api, id, parameters, text("path"), allowed.read_admin).await,
+        _ => read(api, id, parameters, text("path"), allowed).await,
     }
 }
 
@@ -186,12 +199,15 @@ async fn read(
     id: &str,
     parameters: &Map<String, Value>,
     path: Option<&str>,
-    may_read_admin: bool,
+    allowed: Allowed<'_>,
 ) -> Result<Value, ToolError> {
     let (operation, exposure) = operation(id, |label| {
         matches!(label, Exposure::Read | Exposure::AdminRead)
     })?;
-    if exposure == Exposure::AdminRead && !may_read_admin {
+    if exposure == Exposure::AdminRead && !allowed.read_admin {
+        if !Ability::implied_by_role(allowed.role).contains(&Ability::ReadAdmin) {
+            return Err(ToolError::role_not_allowed(id, allowed.role));
+        }
         return Err(ToolError::admin_read_not_allowed());
     }
     arguments::check(&operation.parameters, parameters).map_err(ToolError::usage)?;

@@ -859,8 +859,11 @@ async fn admin_data_needs_its_own_ability() {
         .execute(&d.pool)
         .await
         .unwrap();
-    let refused = call(&d, &admin, "read_data", users).await;
+    let refused = call(&d, &admin, "read_data", users.clone()).await;
     assert_eq!(refused["isError"], true);
+    // And no ability opens it for a tester.
+    let refused = failure(&call(&d, &d.qa, "read_data", users).await);
+    assert_eq!(refused["code"], "insufficient_role", "{refused}");
 }
 
 #[tokio::test]
@@ -891,6 +894,9 @@ async fn changes_need_a_managing_token_and_a_labelled_operation() {
         let reply = ask(&d, token, &body).await;
         assert_eq!(failure(&reply["result"])["needs_ability"], "manage");
     }
+    let freeze = json!({"operation": "set_release_freeze", "body": {"reason": "Sale"}});
+    let refused = failure(&call(&d, &building, "change_data", freeze).await);
+    assert_eq!(refused["needs_ability"], "release_manage", "{refused}");
 
     let managing = token_with_role(&d, &d.dev, "admin", json!(["read", "manage"])).await;
     let description = || async {

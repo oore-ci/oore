@@ -52,6 +52,7 @@ use tokio::net::{TcpListener, UnixStream};
 
 mod admin_api;
 mod api_command;
+mod approval_commands;
 mod approval_wait;
 mod build_commands;
 mod build_logs;
@@ -234,6 +235,8 @@ enum Commands {
     Notes(notes_commands::NotesArgs),
     /// Create, list and revoke API tokens for agents and scripts
     Token(token_commands::TokenArgs),
+    /// Answer the calls that wait for a person: list, approve, deny
+    Approval(approval_commands::ApprovalArgs),
     /// Set, list and delete secrets for the instance, an app or a pipeline
     Secret(secret_commands::SecretArgs),
     /// List, add and remove an app's signing identities
@@ -11771,6 +11774,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         },
         Commands::Notes(args) => block_on(notes_commands::handle_notes(args)),
         Commands::Token(args) => block_on(token_commands::handle(args)),
+        Commands::Approval(args) => block_on(approval_commands::handle(args)),
         Commands::Secret(args) => block_on(secret_commands::handle(args)),
         Commands::Signing(args) => block_on(signing_commands::handle(args)),
         Commands::Tester(args) => block_on(tester_commands::handle(args)),

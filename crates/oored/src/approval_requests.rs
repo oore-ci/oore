@@ -357,7 +357,17 @@ async fn approvers_to_push(pool: &SqlitePool, check: &GateCheck) -> sqlx::Result
 /// A few words on what a call does, for people deciding on it.
 pub(crate) fn summarize(method: &str, path: &str, body: &[u8]) -> String {
     let path_only = path.split('?').next().unwrap_or(path);
-    let segments: Vec<&str> = path_only.trim_matches('/').split('/').collect();
+    // As the router reads it, so that no spelling hides what a call does.
+    let decoded: Vec<_> = path_only
+        .trim_matches('/')
+        .split('/')
+        .map(|part| match urlencoding::decode(part) {
+            // An encoded slash stays inside its segment.
+            Ok(decoded) if !decoded.contains('/') => decoded,
+            _ => part.into(),
+        })
+        .collect();
+    let segments: Vec<&str> = decoded.iter().map(AsRef::as_ref).collect();
     let words = |s: &str| s.replace(['_', '-'], " ");
     let summary = match (method, segments.as_slice()) {
         ("POST", ["v1", "builds", _, "cancel"]) => Some("Cancel a build".to_string()),
@@ -384,11 +394,17 @@ pub(crate) fn summarize(method: &str, path: &str, body: &[u8]) -> String {
                 && let Some(fraction) = serde_json::from_slice::<serde_json::Value>(body)
                     .ok()
                     .and_then(|b| b["fraction"].as_f64())
+                    .filter(|fraction| (0.0..=1.0).contains(fraction))
             {
-                // Exact, so that nobody approves 99.99% as 100%. Rounded only
-                // to drop what floating point adds.
-                let percent = (fraction * 1e8).round() / 1e6;
-                summary.push_str(&format!(" to {percent}%"));
+                // Every digit that was sent, so that nobody approves 99.99%
+                // as 100%.
+                let fraction = fraction.abs();
+                let digits = fraction.to_string().split('.').nth(1).map_or(0, str::len);
+                let percent = fraction * 100.0;
+                summary.push_str(&format!(
+                    " to {percent:.*}%",
+                    digits.saturating_sub(2).min(20)
+                ));
             }
             Some(summary)
         }
@@ -398,7 +414,7 @@ pub(crate) fn summarize(method: &str, path: &str, body: &[u8]) -> String {
         }
         ("PUT", ["v1", "projects", _, "release-notes", _]) => Some("Set release notes".to_string()),
         ("POST", ["v1", "api-tokens"]) => Some("Create an API token".to_string()),
-        _ => oore_ops::contract::operation_at(method, path_only)
+        _ => oore_ops::contract::operation_at(method, &format!("/{}", segments.join("/")))
             .map(|operation| operation.summary.clone())
             .filter(|summary| !summary.is_empty()),
     };

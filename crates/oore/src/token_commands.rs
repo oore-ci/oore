@@ -307,8 +307,9 @@ async fn create(args: TokenCreateArgs) -> anyhow::Result<()> {
 /// Says what was made on stderr, and prints the token on stdout.
 fn print_created(created: &Value) -> anyhow::Result<()> {
     let token: CreateApiTokenResponse = decode(created, "token create")?;
-    eprintln!(
-        "Created token \"{}\" ({}), role {}, expires {}.",
+    note(&format!(
+        "Created token \"{}\" ({}), role {}, expires {}.\n\
+         Copy it now. Oore shows it only once. Agents read it from OORE_TOKEN.",
         token.name,
         token.id,
         token.role,
@@ -316,13 +317,23 @@ fn print_created(created: &Value) -> anyhow::Result<()> {
             .expires_at
             .map(|at| format_time(Some(at)))
             .unwrap_or_else(|| "never".to_string())
-    );
-    eprintln!("Copy it now. Oore shows it only once. Agents read it from OORE_TOKEN.");
+    ));
     // Only the token goes to stdout, so `$(oore token create ...)` captures it.
     let mut stdout = std::io::stdout().lock();
-    writeln!(stdout, "{}", token.token)?;
-    stdout.flush()?;
-    Ok(())
+    writeln!(stdout, "{}", token.token)
+        .and_then(|()| stdout.flush())
+        .map_err(|error| not_printed(&error))
+}
+
+/// The token went nowhere. Not the io::Error itself: a closed pipe would
+/// count as success.
+fn not_printed(error: &dyn std::fmt::Display) -> anyhow::Error {
+    anyhow::anyhow!("the token could not be printed: {error}")
+}
+
+/// A line for the person. The command's result does not hang on it.
+fn note(text: &str) {
+    let _ = writeln!(std::io::stderr(), "{text}");
 }
 
 /// The ID of the service account named `wanted` (or with that ID).
@@ -515,6 +526,18 @@ async fn rotate(args: TokenRotateArgs) -> anyhow::Result<()> {
         .with_hint("Sign in with `oore login`, or pass another token with --token.")
         .into());
     }
+    let now = chrono::Utc::now().timestamp();
+    let body = rotated_body(old, &me.user.id, args.expires.as_deref(), now)?;
+    if let Some(ends) = me.token.as_ref().and_then(|token| token.expires_at)
+        && body["expires_at"].as_i64().is_none_or(|at| ends < at)
+    {
+        return Err(CliError::usage(format!(
+            "the token you signed in with ends {}, before the new one would",
+            format_time(Some(ends))
+        ))
+        .with_hint("Sign in with `oore login`, or ask for a shorter life with --expires.")
+        .into());
+    }
     if let Some(why) = me
         .token
         .as_ref()
@@ -526,8 +549,6 @@ async fn rotate(args: TokenRotateArgs) -> anyhow::Result<()> {
         .with_hint("Sign in with `oore login`, or pass another token with --token.")
         .into());
     }
-    let now = chrono::Utc::now().timestamp();
-    let body = rotated_body(old, &me.user.id, args.expires.as_deref(), now)?;
     if !args.keep_old {
         confirm(
             args.yes,
@@ -544,41 +565,54 @@ async fn rotate(args: TokenRotateArgs) -> anyhow::Result<()> {
         Some(&body),
         "token create",
     )
-    .await?;
-    // The new token is shown only here, so it is out before the old one
-    // ends.
-    if args.json {
-        created["replaces"] = json!({ "id": id });
-        print_json(&created)?;
-    } else {
-        print_created(&created)?;
-        if created["expires_at"].as_i64() < body["expires_at"].as_i64()
-            || (body["expires_at"].is_null() && !created["expires_at"].is_null())
-        {
-            eprintln!("It ends that early because the token you signed in with does.");
+    .await.map_err(|error| {
+        // Sent, but the answer got lost: the token may be there.
+        let described = crate::cli_contract::describe_failure(&error);
+        if described.code == "daemon_unreachable" && described.retryable.is_none() {
+            return error.context(
+                "the old token still works, but a new one that nobody has may exist: look with `oore token list`",
+            );
         }
-    }
-    let still_works =
-        format!("The old token {id} still works. End it with `oore token revoke {id}`.");
-    if !same_limits(&created, &body) {
-        return Err(anyhow::Error::from(
-            CliError::new(
-                exit::FAILED,
-                "narrower_token",
-                "the new token may do less than the old one, so the old one was kept",
-            )
-            .with_hint(still_works),
-        ));
+        error
+    })?;
+    let shown = if !same_limits(&created, &body) {
+        Err(CliError::new(
+            exit::FAILED,
+            "narrower_token",
+            "the token you signed in with can only make one that may do less",
+        )
+        .with_hint("Sign in with `oore login`, or pass another token with --token.")
+        .into())
+    } else if args.json {
+        created["replaces"] = json!({ "id": id });
+        print_json(&created).map_err(|error| not_printed(&error))
+    } else {
+        print_created(&created)
+    };
+    // The new token is shown only here, so the old one ends after it is out.
+    if let Err(error) = shown {
+        let made = created["id"].as_str().unwrap_or_default();
+        let url = api_url(&api, &["api-tokens", made])?;
+        let what = "token revoke";
+        let undone = call(&api, reqwest::Method::DELETE, url, None, what).await;
+        return Err(error.context(match undone {
+            Ok(_) => "the old token still works".to_string(),
+            Err(_) => format!(
+                "the old token still works, and so does the new one, {made}, which nobody has: revoke it"
+            ),
+        }));
     }
     if args.keep_old {
-        eprintln!("{still_works}");
+        note(&format!(
+            "The old token {id} still works. End it with `oore token revoke {id}`."
+        ));
         return Ok(());
     }
     let url = api_url(&api, &["api-tokens", id])?;
     call(&api, reqwest::Method::DELETE, url, None, "token revoke")
         .await
         .context("the new token was made, but the old one was not revoked")?;
-    eprintln!("Revoked the old token {id}.");
+    note(&format!("Revoked the old token {id}."));
     Ok(())
 }
 
@@ -632,6 +666,7 @@ fn same_limits(created: &Value, asked: &Value) -> bool {
             .collect()
     };
     created["role"] == asked["role"]
+        && created["expires_at"] == asked["expires_at"]
         && ["abilities", "approval_abilities", "project_ids"]
             .iter()
             .all(|key| set(&created[key]) == set(&asked[key]))
@@ -785,6 +820,7 @@ mod tests {
             ("project_ids", json!(["a"])),
             ("approval_abilities", json!(["build"])),
             ("role", json!("developer")),
+            ("expires_at", json!(5)),
         ] {
             let mut made = made.clone();
             made[key] = value;
