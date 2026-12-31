@@ -50,6 +50,8 @@ pub mod local_recovery;
 pub mod logs;
 pub mod mcp;
 pub mod meta;
+#[cfg(test)]
+mod migration_tests;
 pub mod notification_channels;
 pub mod notification_dispatch;
 pub mod observability;
