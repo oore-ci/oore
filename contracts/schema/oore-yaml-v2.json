@@ -164,8 +164,12 @@
               "type": "string"
             },
             "listing_dir": {
-              "description": "Repository directory with the store listing in fastlane's layout, such as `fastlane/metadata/android`. Sent with every upload, with the pictures under `images`.",
+              "description": "Repository directory with the store listing in fastlane's layout, such as `fastlane/metadata/android`. Sent with every upload.",
               "type": "string"
+            },
+            "screenshots": {
+              "description": "`true` replaces the store's screenshots, icon and graphics with the pictures under `images` in `listing_dir`. Left out, the store's pictures stay as they are.",
+              "type": "boolean"
             },
             "in_app_update_priority": {
               "description": "How urgent the update is for Google's in-app updates, 0 to 5.",
@@ -237,8 +241,12 @@
               "type": "boolean"
             },
             "listing_dir": {
-              "description": "Repository directory with the store listing in fastlane's layout, such as `fastlane/metadata`, for destination app_store. Each submitted version gets it, with the screenshots in the `screenshots` directory beside it.",
+              "description": "Repository directory with the store listing in fastlane's layout, such as `fastlane/metadata`, for destination app_store. Each submitted version gets it.",
               "type": "string"
+            },
+            "screenshots": {
+              "description": "`true` replaces the version's screenshots with those in the `screenshots` directory beside `listing_dir`, for destination app_store. Left out, the store's screenshots stay as they are.",
+              "type": "boolean"
             },
             "uses_non_exempt_encryption": {
               "description": "The export compliance answer for a build whose Info.plist has no `ITSAppUsesNonExemptEncryption`. Left out, the answer is no.",

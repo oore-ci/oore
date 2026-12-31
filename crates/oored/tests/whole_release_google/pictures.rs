@@ -5,7 +5,9 @@ use std::fs;
 use oore_fakes::google::Google;
 use sha2::{Digest, Sha256};
 
-use crate::common::{PACKAGE, Setup, google_knows_the_app, oore_with_a_release_pipeline};
+use crate::common::{
+    PACKAGE, Setup, google_knows_the_app, oore_with_a_release_pipeline, release_pipeline,
+};
 use crate::fixtures::{app_bundle, picture};
 
 const DIR: &str = "fastlane/metadata/android";
@@ -59,9 +61,11 @@ fn pictures_sent(google: &Google) -> usize {
 async fn the_store_shows_the_repositorys_pictures_and_keeps_the_rest() {
     let google = Google::start().await;
     google_knows_the_app(&google);
-    let setup =
-        oore_with_a_release_pipeline(&google, &format!("track: internal, listing_dir: {DIR}"))
-            .await;
+    let setup = oore_with_a_release_pipeline(
+        &google,
+        &format!("track: internal, listing_dir: {DIR}, screenshots: true"),
+    )
+    .await;
     let (one, two, three) = (phone(1), phone(2), phone(3));
     let icon = picture(512, 512, 9, false);
     let titles = ["en-US", "de-DE"].map(|language| format!("{DIR}/{language}/title.txt"));
@@ -123,4 +127,38 @@ async fn the_store_shows_the_repositorys_pictures_and_keeps_the_rest() {
         asked.iter().all(|asked| !asked.path.contains("/edits")),
         "{asked:?}"
     );
+}
+
+/// A pipeline from before `screenshots` existed: it names `listing_dir`, and
+/// its repository has pictures. Its next release sends the text and leaves
+/// the store's pictures alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pipeline_that_does_not_ask_leaves_the_stores_pictures_alone() {
+    let google = Google::start().await;
+    google_knows_the_app(&google);
+    let text_only = format!("track: internal, listing_dir: {DIR}");
+    let setup =
+        oore_with_a_release_pipeline(&google, &format!("{text_only}, screenshots: true")).await;
+    let title = format!("{DIR}/en-US/title.txt");
+    setup.repo.commit("listing", &[(&title, b"Before")]);
+    let live = phone(1);
+    commit(&setup, 43, &[("en-US", "phoneScreenshots/1.png", &live)]);
+    setup.release().await;
+
+    let file = release_pipeline(&text_only);
+    let files = [(".oore.yaml", file.as_bytes()), (&title, b"After")];
+    setup.repo.commit("no pictures", &files);
+    // Not even a picture Google would refuse matters.
+    let small = picture(200, 800, 1, false);
+    let changed = [
+        ("en-US", "phoneScreenshots/1.png", &phone(2)[..]),
+        ("en-US", "phoneScreenshots/2.png", &small[..]),
+    ];
+    commit(&setup, 44, &changed);
+    setup.release().await;
+
+    let listing = google.play.listing(PACKAGE, "en-US").unwrap();
+    assert_eq!(listing.title.as_deref(), Some("After"));
+    assert_eq!(shown(&google, "en-US", "phoneScreenshots"), [sha256(&live)]);
+    assert_eq!(pictures_sent(&google), 1);
 }

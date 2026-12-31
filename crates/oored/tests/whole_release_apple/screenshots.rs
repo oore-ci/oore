@@ -17,7 +17,7 @@ use crate::real_upload::{
 use crate::runner::Ipa;
 use crate::stage::{BUNDLE_ID, Stage, id};
 
-const PUBLISH: &str = "{ app_store: { submit_for_review: true, listing_dir: fastlane/metadata, release_notes_dir: notes } }";
+const PUBLISH: &str = "{ app_store: { submit_for_review: true, listing_dir: fastlane/metadata, screenshots: true, release_notes_dir: notes } }";
 const DIR: &str = "fastlane/screenshots";
 /// What Apple calls the display of [`shot`]'s size.
 const DISPLAY: &str = "APP_IPHONE_35";
@@ -60,8 +60,18 @@ async fn stage_with(shots: &[(&str, Vec<u8>)]) -> Stage {
 
 /// Commits `version` with these screenshots.
 fn commit(stage: &Stage, version: &str, number: &str, shots: &[(&str, Vec<u8>)]) -> Ipa {
+    commit_publishing(PUBLISH, stage, version, number, shots)
+}
+
+fn commit_publishing(
+    publish: &str,
+    stage: &Stage,
+    version: &str,
+    number: &str,
+    shots: &[(&str, Vec<u8>)],
+) -> Ipa {
     let ipa = Ipa::new(BUNDLE_ID, version, number);
-    let file = pipeline_that_builds(&ipa, PUBLISH);
+    let file = pipeline_that_builds(&ipa, publish);
     let shots = in_repo(shots);
     let mut files: Vec<(&str, &[u8])> = vec![(".oore.yaml", file.as_bytes())];
     files.extend(borrowed(&shots));
@@ -304,4 +314,36 @@ async fn no_build_goes_to_review_with_half_the_screenshots_of_another() {
     stage.owner.release_action(id(&newer), "retry").await;
     reaches_review(&stage, &newer).await;
     assert_eq!(shown(&stage, "1.2.0", "en-US").len(), 10);
+}
+
+/// A pipeline from before `screenshots` existed: it names `listing_dir`, and
+/// its repository has pictures. Its next release leaves the store's alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pipeline_that_does_not_ask_leaves_the_stores_screenshots_alone() {
+    let stage = stage_with(&[("en-US/1.png", shot(1))]).await;
+    let release = upload(&stage, &Ipa::new(BUNDLE_ID, "1.1.0", "7")).await;
+    reaches_review(&stage, &release).await;
+    let submissions = stage.apple.submissions(&stage.apple_app);
+    let submission = submissions[0]["id"].as_str().unwrap();
+    stage.apple.review(submission, Review::Approve);
+    stage
+        .follow(id(&release), "live", |release| {
+            !matches!(release["state"].as_str(), Some("in_review" | "processing"))
+        })
+        .await;
+
+    let text_only = PUBLISH.replace(" screenshots: true,", "");
+    assert_ne!(text_only, PUBLISH);
+    // Not even a picture Apple would refuse matters.
+    let changed = [
+        ("en-US/1.png", shot(2)),
+        ("en-US/2.png", picture(640, 960, 3, true)),
+    ];
+    let ipa = commit_publishing(&text_only, &stage, "1.2.0", "8", &changed);
+    let release = upload(&stage, &ipa).await;
+    reaches_review(&stage, &release).await;
+    assert_eq!(shown(&stage, "1.2.0", "en-US"), ["1.png"]);
+    let requests = &stage.apple.served.shared.requests;
+    assert_eq!(reserved(&stage), 1, "only the first release sent one");
+    assert_eq!(requests.count("DELETE", "/v1/appScreenshots/*"), 0);
 }

@@ -54,16 +54,21 @@ pub async fn oore_with_a_release_pipeline(google: &Google, play: &str) -> Setup 
     setup
 }
 
+/// The `.oore.yaml` of that pipeline.
+pub fn release_pipeline(play: &str) -> String {
+    let publish = format!("{{ play: {{ {play}, service_account: {KEY_SECRET} }} }}");
+    android_pipeline(
+        &copy_bundle_script(),
+        "build/app/outputs/bundle/release/*.aab",
+        &publish,
+    )
+}
+
 /// The same without a runner, for tests that build nothing: the app is
 /// connected to Google Play and its pipeline is set up to publish.
 pub async fn oore_with_a_pipeline_and_no_runner(google: &Google, play: &str) -> Setup {
     let (oore, owner) = oore_at(google).await;
-    let publish = format!("{{ play: {{ {play}, service_account: {KEY_SECRET} }} }}");
-    let pipeline_file = android_pipeline(
-        &copy_bundle_script(),
-        "build/app/outputs/bundle/release/*.aab",
-        &publish,
-    );
+    let pipeline_file = release_pipeline(play);
     let repo = Repo::create(
         oore.new_dir("repo"),
         &[

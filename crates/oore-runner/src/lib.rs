@@ -7313,18 +7313,20 @@ async fn run_publish_steps(
     Ok(())
 }
 
-/// The repository's screenshots for an App Store upload, checked. Empty when
-/// the pipeline names no listing or uploads to TestFlight.
+/// The repository's screenshots for an App Store upload, checked. Empty
+/// unless the file turns `screenshots` on for an upload to the App Store.
 fn app_store_screenshots(
     workspace: &Path,
     config: &oore_contract::AppStorePublishConfig,
 ) -> anyhow::Result<Vec<store_images::AppStoreScreenshot>> {
-    match config.listing_dir.as_deref() {
-        Some(dir) if config.destination == oore_contract::AppStoreDestination::AppStore => {
-            store_images::read_app_store_screenshots(workspace, dir)
-        }
-        _ => Ok(Vec::new()),
+    if !config.screenshots || config.destination != oore_contract::AppStoreDestination::AppStore {
+        return Ok(Vec::new());
     }
+    let dir = config
+        .listing_dir
+        .as_deref()
+        .context("`screenshots` needs `listing_dir`, the folder with the store listing")?;
+    store_images::read_app_store_screenshots(workspace, dir)
 }
 
 /// Stores the repository's App Store screenshots with the build, for the
