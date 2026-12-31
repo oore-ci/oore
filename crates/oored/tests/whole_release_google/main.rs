@@ -22,4 +22,5 @@ mod installs;
 mod pictures;
 mod queue;
 mod rollout;
+mod sweep;
 mod vitals;
