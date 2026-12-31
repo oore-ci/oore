@@ -131,9 +131,13 @@ fn run_as_root(program: &str, args: &[&str]) -> anyhow::Result<()> {
     Ok(())
 }
 
+pub fn runs_systemd() -> bool {
+    Path::new("/run/systemd/system").is_dir()
+}
+
 fn require_systemd() -> anyhow::Result<()> {
     anyhow::ensure!(
-        Path::new("/run/systemd/system").is_dir(),
+        runs_systemd(),
         "this machine does not run systemd. Keep `oore runner start` running with your own process supervisor instead"
     );
     Ok(())

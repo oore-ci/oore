@@ -28,6 +28,7 @@ mod schema;
 pub mod search;
 pub mod tester;
 pub mod text;
+pub mod whoami;
 
 pub use api::{Api, Events, Method, OpError, Request, ServerEvent};
 pub use op::{

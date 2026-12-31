@@ -32,6 +32,9 @@ pub struct Operation {
     pub in_path: Vec<String>,
     /// The fields of the answer.
     pub returns: Vec<String>,
+    /// Whether it takes `Idempotency-Key`, so a retry of a call whose answer
+    /// got lost does not do the work twice.
+    pub takes_idempotency_key: bool,
     body: Option<&'static Value>,
 }
 
@@ -51,6 +54,24 @@ pub static OPERATIONS: LazyLock<Vec<Operation>> = LazyLock::new(|| {
 
 pub fn operation(id: &str) -> Option<&'static Operation> {
     OPERATIONS.iter().find(|operation| operation.id == id)
+}
+
+/// The operation that `method` on `path` calls, such as `PUT` on
+/// `/v1/projects/p1`. A fixed segment wins over a parameter in its place.
+pub fn operation_at(method: &str, path: &str) -> Option<&'static Operation> {
+    let wanted: Vec<&str> = path.split('/').collect();
+    OPERATIONS
+        .iter()
+        .filter(|operation| {
+            let parts: Vec<&str> = operation.path.split('/').collect();
+            operation.method == method
+                && parts.len() == wanted.len()
+                && parts
+                    .iter()
+                    .zip(&wanted)
+                    .all(|(part, wanted)| part.starts_with('{') || part == wanted)
+        })
+        .min_by_key(|operation| operation.in_path.len())
 }
 
 /// A named schema of the contract, spelled out.
@@ -110,6 +131,11 @@ fn read(path: &str, method: &str, id: &str, operation: &'static Value) -> Operat
         parameters: json!({"type": "object", "properties": properties, "required": required}),
         in_path,
         returns: names(answer),
+        takes_idempotency_key: operation["parameters"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|parameter| parameter["in"] == "header" && parameter["name"] == "Idempotency-Key"),
         body: operation["requestBody"]["content"]["application/json"].get("schema"),
     }
 }
@@ -191,6 +217,9 @@ impl Operation {
         }
         if let Some(body) = self.body() {
             out["body"] = body;
+        }
+        if self.takes_idempotency_key {
+            out["takes_idempotency_key"] = json!(true);
         }
         if !self.returns.is_empty() {
             out["returns"] = json!(self.returns);

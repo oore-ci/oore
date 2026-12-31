@@ -509,6 +509,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_keystore_not_yet_in_the_library_still_signs_its_builds() {
+        let pool = pool().await;
+        android_profile(&pool, "pl1", "release", true, "S0VZLUE=", "upload").await;
+        job(&pool, "b1", "pl1", "p1", "{}").await;
+        let signing = crate::pipeline_signing::job_android_signing(&pool, &KEY, "pl1", "b1")
+            .await
+            .unwrap();
+        let release = signing.release.expect("the pipeline's own keystore");
+        assert_eq!(release.keystore_base64, "S0VZLUE=");
+        assert_eq!(release.key_alias, "upload");
+        assert_eq!(release.key_password, "key-pw");
+        assert!(signing.debug.is_none());
+    }
+
+    #[tokio::test]
     async fn pipeline_files_move_into_the_library_and_builds_keep_their_keys() {
         let pool = pool().await;
         // The same release keystore on two pipelines of one app, a debug

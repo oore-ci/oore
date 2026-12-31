@@ -53,3 +53,6 @@ dist/sdk-preview/
 
 # Version-specific CLI export from make gen-cli-reference
 /contracts/cli/commands.json
+
+# Coverage data that an instrumented test run leaves behind.
+*.profraw

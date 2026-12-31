@@ -929,6 +929,13 @@ async fn an_app_without_admin_data_is_told_which_scope_to_ask_for() {
         challenge.contains("scope=\"read read_admin\""),
         "{challenge}"
     );
+    // So is one that may only read and starts a build.
+    let build = json!({"build_id": "b1"});
+    let refused = d.mcp_send(&reading, "rerun_build", build.clone()).await;
+    assert_eq!(refused.status().as_u16(), 403);
+    let challenge = refused.headers()["www-authenticate"].to_str().unwrap();
+    assert!(challenge.contains("scope=\"read build\""), "{challenge}");
+    let refused = d.mcp_send(&reading, "read_data", users.clone()).await;
     // The body is still the tool's answer.
     let body: Value = refused.json().await.unwrap();
     assert_eq!(body["result"]["isError"], true);

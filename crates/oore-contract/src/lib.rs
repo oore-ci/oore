@@ -264,7 +264,8 @@ pub struct OperatorRequestEnvelope {
     pub request: OperatorRequest,
 }
 
-/// Closed capability document for daemon-managed local runners.
+/// Closed capability document for daemon-managed local runners. The CLI picks
+/// these fields by name in `managed_runner_capabilities`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ManagedRunnerCapabilities {
@@ -552,6 +553,10 @@ pub struct ApiError {
     /// to keep error results small.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fields: Option<Box<Vec<ApiErrorField>>>,
+    /// The ability the API token would need. Only when the token's owner may
+    /// do this and the token is what stands in the way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needs_ability: Option<TokenAbility>,
 }
 
 /// One rejected input of an invalid request.
@@ -573,6 +578,7 @@ impl ApiError {
             hint: None,
             retryable: None,
             fields: None,
+            needs_ability: None,
         }
     }
 
@@ -984,6 +990,59 @@ pub struct ListUsersResponse {
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct UserProfileResponse {
     pub user: User,
+    /// How this request was signed in. Left out by servers from before
+    /// `token`, which cannot say what a token may do.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed_in_with: Option<SignedInWith>,
+    /// What the API token of this request may do. Left out for a sign-in
+    /// session, which may do everything its role allows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<CurrentToken>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum SignedInWith {
+    /// A person's sign-in.
+    Session,
+    ApiToken,
+}
+
+/// The API token a request was sent with, as `GET /v1/users/me` describes it.
+/// It never holds the token itself.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct CurrentToken {
+    pub id: String,
+    pub name: String,
+    /// The role the token acts with, which can be below its owner's.
+    #[cfg_attr(feature = "openapi", schema(value_type = UserRole))]
+    pub role: String,
+    pub abilities: Vec<TokenAbility>,
+    /// Whether `abilities` was chosen when the token was made, rather than
+    /// implied by its role. Release tools over MCP need that.
+    pub abilities_chosen: bool,
+    /// Abilities whose calls wait for a person to approve them.
+    pub approval_abilities: Vec<TokenAbility>,
+    /// The apps the token is limited to. Empty means every app its owner
+    /// reaches.
+    pub apps: Vec<CurrentTokenApp>,
+    /// Unix time the token stops working. Left out when it never does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+    /// Whether an app got it by signing in to the MCP server, so it works
+    /// only there.
+    pub mcp_only: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct CurrentTokenApp {
+    pub id: String,
+    /// Left out when the app is gone or the token's owner left it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -5147,10 +5206,6 @@ pub struct Pipeline {
     /// The repository file this pipeline builds from. When it is
     /// `.oore.yaml` and missing, a legacy `.oore.yml` is read instead.
     pub config_path: String,
-    /// Deprecated: always true. `config_path` always names the file.
-    #[serde(default = "default_true")]
-    #[cfg_attr(feature = "openapi", schema(required = true, deprecated))]
-    pub config_path_explicit: bool,
     #[serde(default)]
     #[cfg_attr(feature = "openapi", schema(required = true))]
     pub execution_config: PipelineExecutionConfig,
@@ -5198,10 +5253,6 @@ pub struct CreatePipelineRequest {
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub config_path: Option<String>,
-    /// Deprecated and ignored: `config_path` always names the file.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "openapi", schema(deprecated))]
-    pub config_path_explicit: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub execution_config: Option<PipelineExecutionConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -5226,10 +5277,6 @@ pub struct UpdatePipelineRequest {
     pub name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub config_path: Option<String>,
-    /// Deprecated and ignored: `config_path` always names the file.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "openapi", schema(deprecated))]
-    pub config_path_explicit: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub execution_config: Option<PipelineExecutionConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -5296,10 +5343,6 @@ pub struct ListAllPipelinesResponse {
 pub struct ValidatePipelineRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub config_path: Option<String>,
-    /// Deprecated and ignored: `config_path` always names the file.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "openapi", schema(deprecated))]
-    pub config_path_explicit: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub execution_config: Option<PipelineExecutionConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -6865,6 +6908,10 @@ pub struct ProjectGooglePlayConnection {
     pub service_account_secret_present: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub package_name: Option<String>,
+    /// The Cloud Storage bucket with the developer account's monthly reports,
+    /// read for the devices that have each version installed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reports_bucket: Option<String>,
     /// The latest connection test, while the key it checked is unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_check: Option<GooglePlayCredentialsTestResponse>,
@@ -7377,6 +7424,11 @@ pub struct UpdateProjectGooglePlayConnectionRequest {
     pub credential_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub package_name: Option<String>,
+    /// The bucket with the developer account's monthly reports, as Play
+    /// Console copies it (`gs://pubsite_prod_rev_…`). Omitted keeps the one
+    /// that is saved; empty forgets it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reports_bucket: Option<String>,
     /// Also turn uploads on for the pipelines in `uploads` that have them
     /// off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -8267,6 +8319,39 @@ pub struct StoreVersionVitals {
     pub share: Option<f64>,
 }
 
+/// How many devices have one app version installed.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct StoreVersionInstalls {
+    pub version_code: i64,
+    /// Known when a build or release of the app has this version code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_name: Option<String>,
+    /// Devices that have it on the newest day and were on in the 30 days
+    /// before.
+    pub devices: i64,
+    /// Its part of all devices with the app, for each of `days`, 0..1.
+    pub shares: Vec<Option<f64>>,
+}
+
+/// How many devices have the app installed, from Google Play's monthly
+/// reports. They are three to seven days behind.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct StoreInstalls {
+    /// The last 14 days counted, `YYYY-MM-DD`, oldest first. Empty until a
+    /// report has been read.
+    pub days: Vec<String>,
+    /// Devices with any version on the newest of `days`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub devices: Option<i64>,
+    /// The 20 versions on most devices and the newest one, newest first.
+    pub versions: Vec<StoreVersionInstalls>,
+    /// Why the last read failed. The numbers are then from an earlier one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<StoreProblem>,
+}
+
 /// A grouped crash or ANR reported by the store.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
@@ -8308,6 +8393,10 @@ pub struct StoreAppVitals {
     /// only; absent until the store has been read for them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub versions: Option<Vec<StoreVersionVitals>>,
+    /// Who has which version installed. Google Play only; absent until the
+    /// app's connection names a `reports_bucket` and it has been read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installs: Option<StoreInstalls>,
     /// When Oore last read the store; absent until the first read finishes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refreshed_at: Option<i64>,
@@ -9436,6 +9525,7 @@ pub struct PromotionDecisionRequest {
 /// of its creator's own rights, its role, its abilities and its app list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum TokenAbility {
     /// Read apps, pipelines, builds, logs, artifacts and releases.
@@ -9595,6 +9685,10 @@ pub struct ApiTokenSummary {
     /// Abilities whose calls wait for a person to approve them.
     #[serde(default)]
     pub approval_abilities: Vec<TokenAbility>,
+    /// Whether an app got it by signing in to the MCP server, so it works
+    /// only there.
+    #[serde(default)]
+    pub mcp_only: bool,
 }
 
 /// Where an approval request stands.
