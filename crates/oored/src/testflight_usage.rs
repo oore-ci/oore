@@ -77,7 +77,7 @@ async fn read(
     build: &DueBuild,
 ) -> anyhow::Result<Option<TestflightUsage>> {
     let creds = load_credentials(state, &build.pipeline_id).await?;
-    AppStoreConnect::new(http, &creds)
+    AppStoreConnect::new(http, &creds, &state.db)
         .beta_build_usage(&build.asc_build_id, now_unix())
         .await
         .map_err(|error| anyhow::anyhow!(error.0))

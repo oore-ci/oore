@@ -139,7 +139,7 @@ pub(crate) const CATALOG: &[CodeAdvice] = &[
     advice(
         "permission_denied",
         false,
-        "Your role in this app does not allow this. Ask an app maintainer or an instance admin for access.",
+        "Your role does not allow this. For something in an app, a maintainer does it signed in (their API tokens cannot); otherwise ask the owner or an admin.",
     ),
     advice(
         "insufficient_role",

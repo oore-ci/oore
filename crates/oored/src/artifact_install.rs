@@ -26,6 +26,7 @@ use crate::util::{
 };
 
 const INSTALL_TOKEN_TTL_SECS: i64 = 60 * 60;
+const ONE_TIME_INSTALL_TTL_SECS: i64 = 10 * 60;
 
 struct InstallArtifact {
     id: String,
@@ -295,6 +296,7 @@ async fn mint_install_link(
     artifact: &InstallArtifact,
     user_id: &str,
     purpose: &str,
+    share: Option<&ValidatedDownloadToken>,
 ) -> Result<(ArtifactInstallLinkResponse, String, String), ApiFailure> {
     let pool = state.db.clone();
     let now = now_unix();
@@ -314,10 +316,17 @@ async fn mint_install_link(
     } else {
         None
     };
+    // An install fetches the manifest and then the file, so its link cannot
+    // work once only. Behind a one-time share link it is short instead.
+    let longest = if share.is_some_and(|share| share.single_use) {
+        ONE_TIME_INSTALL_TTL_SECS
+    } else {
+        INSTALL_TOKEN_TTL_SECS
+    };
     let ttl_secs = artifact
         .expires_at
-        .map(|expires_at| (expires_at - now).min(INSTALL_TOKEN_TTL_SECS))
-        .unwrap_or(INSTALL_TOKEN_TTL_SECS);
+        .map(|expires_at| (expires_at - now).min(longest))
+        .unwrap_or(longest);
     let (token_id, token, prefix, expires_at) =
         create_download_token(&pool, &artifact.id, user_id, ttl_secs, false, purpose)
             .await
@@ -325,6 +334,41 @@ async fn mint_install_link(
                 "db_error",
                 "Failed to create install link",
             ))?;
+    if let Some(share) = share {
+        // Revoking the share link then ends this one too.
+        // Every install link names the share link it goes back to, and is
+        // revoked if that one already is.
+        let live: Result<Option<i64>, sqlx::Error> = sqlx::query_scalar(
+            "UPDATE artifact_download_tokens SET \
+               made_from = COALESCE( \
+                 (SELECT made_from FROM artifact_download_tokens WHERE token_hash = ?1), ?1), \
+               revoked_at = CASE WHEN EXISTS ( \
+                 SELECT 1 FROM artifact_download_tokens root \
+                 WHERE root.revoked_at IS NULL AND root.token_hash = COALESCE( \
+                   (SELECT made_from FROM artifact_download_tokens WHERE token_hash = ?1), ?1)) \
+                 THEN NULL ELSE ?3 END \
+             WHERE id = ?2 \
+             RETURNING revoked_at IS NULL",
+        )
+        .bind(&share.token_hash)
+        .bind(&token_id)
+        .bind(now)
+        .fetch_optional(&pool)
+        .await;
+        if live.is_err() {
+            let _ = sqlx::query("DELETE FROM artifact_download_tokens WHERE id = ?1")
+                .bind(&token_id)
+                .execute(&pool)
+                .await;
+        }
+        let live = live.map_err(log_internal_err(
+            "db_error",
+            "Failed to create install link",
+        ))?;
+        if live != Some(1) {
+            return Err(unauthorized("invalid_token", "This link was revoked"));
+        }
+    }
 
     let download_url = public_endpoint(
         &base,
@@ -371,7 +415,7 @@ pub(crate) async fn install_link_for_artifact(
     purpose: &str,
 ) -> Result<ArtifactInstallLinkResponse, ApiFailure> {
     let artifact = load_install_artifact(&state.db, artifact_id).await?;
-    mint_install_link(state, &artifact, created_by, purpose)
+    mint_install_link(state, &artifact, created_by, purpose, None)
         .await
         .map(|(link, _, _)| link)
 }
@@ -388,9 +432,15 @@ pub(crate) async fn install_link_for_share(
             .expires_at
             .map_or(share.expires_at, |at| at.min(share.expires_at)),
     );
-    mint_install_link(state, &artifact, &share.created_by, &share.purpose)
-        .await
-        .map(|(link, _, _)| link)
+    mint_install_link(
+        state,
+        &artifact,
+        &share.created_by,
+        &share.purpose,
+        Some(share),
+    )
+    .await
+    .map(|(link, _, _)| link)
 }
 
 pub async fn create_install_link(
@@ -403,7 +453,7 @@ pub async fn create_install_link(
     crate::artifacts::require_project_artifact_read(&pool, &auth, &artifact.project_id).await?;
 
     let (link, token_id, prefix) =
-        mint_install_link(&state, &artifact, &auth.0.user_id, "install_page").await?;
+        mint_install_link(&state, &artifact, &auth.0.user_id, "install_page", None).await?;
     let platform = link.platform.clone();
     let expires_at = link.expires_at;
     let details = serde_json::json!({

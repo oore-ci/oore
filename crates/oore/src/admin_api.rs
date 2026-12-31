@@ -10,7 +10,7 @@ use anyhow::Context;
 use serde_json::Value;
 
 use crate::build_commands::Api;
-use crate::cli_contract::CliError;
+use crate::cli_contract::{CliError, check_usage};
 
 /// `<daemon>/v1/<segments...>` with each segment escaped.
 pub(crate) fn api_url(api: &Api, segments: &[&str]) -> anyhow::Result<url::Url> {
@@ -161,7 +161,7 @@ pub(crate) fn read_secret(source: SecretSource<'_>, prompt: &str) -> anyhow::Res
         .or_else(|| value.strip_suffix('\n'))
         .unwrap_or(&value)
         .to_string();
-    anyhow::ensure!(!value.is_empty(), "the value is empty");
+    check_usage(!value.is_empty(), "the value is empty")?;
     Ok(value)
 }
 

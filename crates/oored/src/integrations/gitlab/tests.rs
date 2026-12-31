@@ -194,17 +194,59 @@ async fn a_source_that_started_builds_can_be_disconnected() {
     ] {
         sqlx::query(sql).execute(&pool).await.unwrap();
     }
+    record_credential_health(&pool, "src", "oauth_app", "refresh_failed")
+        .await
+        .unwrap();
     assert!(
         crate::integrations::delete_integration_records(&pool, "src")
             .await
             .unwrap()
     );
+    assert_eq!(open_incidents(&pool).await, 0, "nobody can repair it now");
     let webhook: Option<String> =
         sqlx::query_scalar("SELECT webhook_id FROM builds WHERE id = 'b1'")
             .fetch_one(&pool)
             .await
             .unwrap();
     assert_eq!(webhook, None);
+}
+
+async fn open_incidents(pool: &SqlitePool) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM operator_incidents WHERE status = 'open'")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_request_that_meets_an_ended_token_goes_again_with_the_renewed_one() {
+    let (pool, gitlab) = source().await;
+    // Oore's clock says the token is good for another day.
+    sqlx::query("UPDATE integration_credentials SET expires_at = ?1")
+        .bind(now_unix() + 86_400)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let host: String = sqlx::query_scalar("SELECT host_url FROM integrations")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let commit = async || {
+        resolve_branch_commit(&pool, &KEY, "src", &host, "oauth_app", "42", "main", true).await
+    };
+    assert_eq!(commit().await.unwrap().sha, "a".repeat(40));
+    assert_eq!(saved_token(&pool).await, "fresh");
+
+    // While GitLab cannot renew it, the 401 stands and the source stays on.
+    let sealed = crypto::encrypt("expired", &KEY).unwrap();
+    sqlx::query("UPDATE integration_credentials SET encrypted_value = ?1 WHERE credential_type = 'access_token'")
+        .bind(sealed)
+        .execute(&pool)
+        .await
+        .unwrap();
+    gitlab.token_status.store(503, Ordering::SeqCst);
+    assert!(commit().await.is_err());
+    assert_eq!(status(&pool).await, "active");
 }
 
 /// The saved access token of `src`.
