@@ -107,10 +107,15 @@ pub async fn create_artifact(
     }
 
     let name = req.name.trim();
-    if name.is_empty() || name.len() > 255 || name.contains('/') || name.contains('\\') {
+    // The name is also the last part of the path in storage.
+    if name.is_empty()
+        || name.len() > 255
+        || name.contains(['/', '\\', '\0'])
+        || matches!(name, "." | "..")
+    {
         return Err(bad_request(
             "invalid_name",
-            "Artifact name must be 1-255 characters and must not contain path separators",
+            "Artifact name must be 1-255 characters, must not contain path separators and must not be \".\" or \"..\"",
         ));
     }
 
@@ -231,116 +236,178 @@ pub async fn create_artifact(
     }))
 }
 
-async fn finish_artifact(
-    state: Arc<AppState>,
-    runner_id: String,
-    job_id: String,
-    artifact_id: String,
-    runner_auth: RunnerAuth,
-    available: bool,
-    error_message: Option<String>,
-) -> ApiResult<CompleteArtifactResponse> {
-    runner_auth.require(&runner_id)?;
-    let pool = state.db.clone();
-    let now = now_unix();
-    let new_state = if available { "available" } else { "failed" };
-    let result = sqlx::query(
+/// Ends a pending upload. `None` when it is not pending any more, or is not
+/// one of this runner's.
+async fn end_upload(
+    pool: &sqlx::SqlitePool,
+    runner_id: &str,
+    job_id: &str,
+    artifact_id: &str,
+    state: &str,
+    error_message: Option<&str>,
+) -> Result<Option<Artifact>, ApiFailure> {
+    let row = sqlx::query(
         "UPDATE artifacts SET state = ?1, finalized_at = ?2, error_message = ?3 \
          WHERE id = ?4 AND build_id = ?5 AND state = 'pending' \
-         AND EXISTS (SELECT 1 FROM builds WHERE id = ?5 AND runner_id = ?6)",
+         AND EXISTS (SELECT 1 FROM builds WHERE id = ?5 AND runner_id = ?6) \
+         RETURNING *",
     )
-    .bind(new_state)
-    .bind(now)
-    .bind(error_message.as_deref())
-    .bind(&artifact_id)
-    .bind(&job_id)
-    .bind(&runner_id)
-    .execute(&pool)
-    .await
-    .map_err(crate::util::map_store_error("Failed to finalize artifact"))?;
-    if result.rows_affected() == 0 {
-        if available {
-            remove_abandoned_upload(&state, &job_id, &artifact_id).await;
-        }
-        return Err(conflict(
-            "artifact_not_pending",
-            "Artifact is not pending or does not belong to this runner job",
-        ));
-    }
-    if available {
-        crate::artifact_sizes::record_artifact_size(&pool, &artifact_id).await;
-    }
-    let row = sqlx::query("SELECT * FROM artifacts WHERE id = ?1")
-        .bind(&artifact_id)
-        .fetch_one(&pool)
-        .await
-        .map_err(crate::util::map_store_error("Failed to load artifact"))?;
-    Ok(Json(CompleteArtifactResponse {
-        artifact: row_to_artifact(&row),
-    }))
-}
-
-/// An upload that finished after the stale-upload sweep gave up on it left a
-/// file no row will ever point to. Delete it.
-async fn remove_abandoned_upload(state: &AppState, job_id: &str, artifact_id: &str) {
-    let file_path: Option<String> = match sqlx::query_scalar(
-        "SELECT file_path FROM artifacts WHERE id = ?1 AND build_id = ?2 \
-         AND state = 'failed' AND error_message = 'upload reservation expired'",
-    )
+    .bind(state)
+    .bind(now_unix())
+    .bind(error_message)
     .bind(artifact_id)
     .bind(job_id)
-    .fetch_optional(&state.db)
+    .bind(runner_id)
+    .fetch_optional(pool)
     .await
-    {
-        Ok(file_path) => file_path,
-        Err(error) => {
-            warn!(%artifact_id, %error, "failed to look up an abandoned upload");
-            return;
-        }
-    };
-    let Some(file_path) = file_path else {
-        return;
-    };
+    .map_err(map_store_error("Failed to finalize artifact"))?;
+    Ok(row.as_ref().map(row_to_artifact))
+}
+
+fn not_pending() -> ApiFailure {
+    conflict(
+        "artifact_not_pending",
+        "Artifact is not pending or does not belong to this runner job",
+    )
+}
+
+/// Why the stored file is not the one that was announced, or `None` when it is.
+async fn upload_fault(
+    state: &AppState,
+    file_path: &str,
+    file_size: Option<i64>,
+    checksum: Option<&str>,
+) -> Result<Option<String>, ApiFailure> {
     let storage = state.storage.read().await.clone();
-    if let Err(error) = storage.delete_object(&file_path).await {
-        warn!(%artifact_id, %file_path, %error, "failed to delete an abandoned upload");
+    let stored = storage
+        .stored_file(file_path, checksum.is_some())
+        .await
+        .map_err(log_internal_err(
+            "storage_error",
+            "Failed to check the uploaded file",
+        ))?;
+    let Some(stored) = stored else {
+        return Ok(Some("The file was never uploaded".to_string()));
+    };
+    if let (Some(announced), Some(size)) = (file_size, stored.size)
+        && announced != size
+    {
+        return Ok(Some(format!(
+            "The uploaded file has {size} bytes, not the {announced} that were announced"
+        )));
+    }
+    if let (Some(announced), Some(sha256)) = (checksum, stored.sha256)
+        && !announced.eq_ignore_ascii_case(&sha256)
+    {
+        return Ok(Some(
+            "The uploaded file does not have the announced checksum".to_string(),
+        ));
+    }
+    Ok(None)
+}
+
+/// Deletes what an upload that failed has stored. The runner waits for this,
+/// so it does not wait long for a store that does not answer.
+async fn remove_failed_upload(state: &AppState, artifact_id: &str, file_path: &str) {
+    let storage = state.storage.read().await.clone();
+    let removed = tokio::time::timeout(
+        crate::storage::UPLOAD_END_LIMIT,
+        storage.delete_object(file_path),
+    );
+    match removed.await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            warn!(%artifact_id, %file_path, %error, "failed to delete the file of a failed upload");
+        }
+        Err(_) => {
+            warn!(%artifact_id, %file_path, "storage did not delete the file of a failed upload in time");
+        }
     }
 }
 
+/// `POST .../artifacts/{artifact_id}/complete`: offers the file, once what is
+/// stored is what the runner announced.
 pub async fn complete_artifact(
     State(state): State<Arc<AppState>>,
     Path((runner_id, job_id, artifact_id)): Path<(String, String, String)>,
     runner_auth: RunnerAuth,
     Json(req): Json<CompleteArtifactRequest>,
 ) -> ApiResult<CompleteArtifactResponse> {
-    finish_artifact(
-        state,
-        runner_id,
-        job_id,
-        artifact_id,
-        runner_auth,
-        true,
-        req.error_message,
+    runner_auth.require(&runner_id)?;
+    let pool = &state.db;
+    let announced: Option<(String, String, Option<i64>, Option<String>)> = sqlx::query_as(
+        "SELECT a.state, a.file_path, a.file_size, a.checksum FROM artifacts a \
+         JOIN builds b ON b.id = a.build_id \
+         WHERE a.id = ?1 AND a.build_id = ?2 AND b.runner_id = ?3",
     )
+    .bind(&artifact_id)
+    .bind(&job_id)
+    .bind(&runner_id)
+    .fetch_optional(pool)
     .await
+    .map_err(map_store_error("Failed to finalize artifact"))?;
+    let Some((upload_state, file_path, file_size, checksum)) = announced else {
+        return Err(not_pending());
+    };
+    if upload_state == "failed" {
+        // The file came after Oore gave up on it, and nothing points to it.
+        remove_failed_upload(&state, &artifact_id, &file_path).await;
+    }
+    if upload_state != "pending" {
+        return Err(not_pending());
+    }
+
+    if let Some(fault) = upload_fault(&state, &file_path, file_size, checksum.as_deref()).await? {
+        end_upload(
+            pool,
+            &runner_id,
+            &job_id,
+            &artifact_id,
+            "failed",
+            Some(&fault),
+        )
+        .await?
+        .ok_or_else(not_pending)?;
+        remove_failed_upload(&state, &artifact_id, &file_path).await;
+        warn!(%artifact_id, build_id = %job_id, %fault, "refused an upload");
+        return Err(conflict("artifact_upload_mismatch", fault));
+    }
+
+    let artifact = end_upload(
+        pool,
+        &runner_id,
+        &job_id,
+        &artifact_id,
+        "available",
+        req.error_message.as_deref(),
+    )
+    .await?
+    .ok_or_else(not_pending)?;
+    crate::artifact_sizes::record_artifact_size(pool, &artifact_id).await;
+    Ok(Json(CompleteArtifactResponse { artifact }))
 }
 
+/// `POST .../artifacts/{artifact_id}/abort`: gives an upload up, with whatever
+/// was stored of it.
 pub async fn abort_artifact(
     State(state): State<Arc<AppState>>,
     Path((runner_id, job_id, artifact_id)): Path<(String, String, String)>,
     runner_auth: RunnerAuth,
     Json(req): Json<CompleteArtifactRequest>,
 ) -> ApiResult<CompleteArtifactResponse> {
-    finish_artifact(
-        state,
-        runner_id,
-        job_id,
-        artifact_id,
-        runner_auth,
-        false,
-        req.error_message,
+    runner_auth.require(&runner_id)?;
+    let artifact = end_upload(
+        &state.db,
+        &runner_id,
+        &job_id,
+        &artifact_id,
+        "failed",
+        req.error_message.as_deref(),
     )
-    .await
+    .await?
+    .ok_or_else(not_pending)?;
+    remove_failed_upload(&state, &artifact.id, &artifact.file_path).await;
+    Ok(Json(CompleteArtifactResponse { artifact }))
 }
 
 /// `GET /v1/builds/{build_id}/artifacts` — list artifacts for a build.
@@ -549,11 +616,10 @@ pub async fn upload_local_artifact(
         storage.local_client()
     };
 
+    let invalid_token =
+        || unauthorized("invalid_upload_token", "Upload token is invalid or expired");
     let Some(client) = client else {
-        return Err(unauthorized(
-            "invalid_upload_token",
-            "Upload token is invalid or expired",
-        ));
+        return Err(invalid_token());
     };
 
     let outcome = client
@@ -565,11 +631,27 @@ pub async fn upload_local_artifact(
         ))?;
 
     match outcome {
-        LocalUploadOutcome::Stored => Ok(StatusCode::OK),
-        LocalUploadOutcome::InvalidToken => Err(unauthorized(
-            "invalid_upload_token",
-            "Upload token is invalid or expired",
-        )),
+        LocalUploadOutcome::Stored(key) => {
+            // The runner may have given up while the last bytes were on their
+            // way. Its file went before this one came, so remove this one.
+            let artifact_id = key.split('/').nth(2).unwrap_or_default();
+            let wanted: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM artifacts WHERE id = ?1 AND state != 'failed')",
+            )
+            .bind(artifact_id)
+            .fetch_one(&state.db)
+            .await
+            .map_err(map_store_error("Failed to store artifact"))?;
+            if !wanted {
+                // From where it was stored, also when the storage was changed.
+                if let Err(error) = client.delete_file(&key).await {
+                    warn!(%artifact_id, %key, %error, "failed to delete a late upload");
+                }
+                return Err(invalid_token());
+            }
+            Ok(StatusCode::OK)
+        }
+        LocalUploadOutcome::InvalidToken => Err(invalid_token()),
         LocalUploadOutcome::TooLarge => Err(api_err(
             StatusCode::PAYLOAD_TOO_LARGE,
             "payload_too_large",

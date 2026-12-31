@@ -434,6 +434,11 @@ pub(crate) const CATALOG: &[CodeAdvice] = &[
         "Retention removed this file. Run the build again to get a new one.",
     ),
     advice(
+        "artifact_upload_mismatch",
+        false,
+        "The stored file is missing or is not the one announced. Reserve a new upload and send the file again.",
+    ),
+    advice(
         "authorization_pending",
         true,
         "Nobody has approved the code yet. Poll again after `interval` seconds.",
