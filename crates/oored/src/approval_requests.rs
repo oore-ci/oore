@@ -377,7 +377,7 @@ pub(crate) fn summarize(method: &str, path: &str, body: &[u8]) -> String {
                     .ok()
                     .and_then(|b| b["fraction"].as_f64())
             {
-                summary.push_str(&format!(" to {}%", (fraction * 100.0).round()));
+                summary.push_str(&format!(" to {}", oore_ops::text::percent(fraction)));
             }
             Some(summary)
         }
@@ -387,7 +387,9 @@ pub(crate) fn summarize(method: &str, path: &str, body: &[u8]) -> String {
         }
         ("PUT", ["v1", "projects", _, "release-notes", _]) => Some("Set release notes".to_string()),
         ("POST", ["v1", "api-tokens"]) => Some("Create an API token".to_string()),
-        _ => None,
+        _ => oore_ops::contract::operation_at(method, path_only)
+            .map(|operation| operation.summary.clone())
+            .filter(|summary| !summary.is_empty()),
     };
     summary.unwrap_or_else(|| format!("{method} {path_only}"))
 }

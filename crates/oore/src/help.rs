@@ -18,7 +18,9 @@ const GROUPS: &[(&str, &[&str])] = &[
     ("Releases", &["release", "promote", "notes"]),
     (
         "Your Oore",
-        &["login", "logout", "status", "config", "token", "api", "mcp"],
+        &[
+            "login", "logout", "whoami", "status", "config", "token", "api", "mcp",
+        ],
     ),
     (
         "Install and run Oore",
@@ -152,6 +154,14 @@ const EXAMPLES: &[(&str, &[&str])] = &[
         &[
             "oore token create --name claude-code --app Kite",
             "oore token create --name release-bot --ability release-operate --ask-first release-manage",
+        ],
+    ),
+    ("whoami", &["oore whoami", "oore whoami --json"]),
+    (
+        "token rotate",
+        &[
+            "oore token rotate 38f135eb-3bfc-4d0e-b4d6-94c08d5e713a",
+            "oore token rotate 38f135eb-3bfc-4d0e-b4d6-94c08d5e713a --keep-old --expires 30d",
         ],
     ),
     (

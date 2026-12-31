@@ -175,6 +175,11 @@ pub(crate) async fn session_for_token_id(
     load_token_session(pool, "t.id", token_id).await
 }
 
+/// Whether a row of `api_tokens` is a token that works only over MCP.
+fn is_mcp_only(row: &sqlx::sqlite::SqliteRow) -> bool {
+    row.get::<Option<String>, _>("audience").as_deref() == Some("mcp")
+}
+
 async fn load_token_session(
     pool: &SqlitePool,
     column: &'static str,
@@ -218,7 +223,7 @@ async fn load_token_session(
             abilities,
             project_ids: decode_project_ids(project_ids.as_deref()),
             abilities_chosen,
-            mcp_only: r.get::<Option<String>, _>("audience").as_deref() == Some("mcp"),
+            mcp_only: is_mcp_only(&r),
         };
         Some(SessionInfo {
             user_id: r.get("user_id"),
@@ -309,7 +314,7 @@ pub async fn list_api_tokens_handler(
         .map_err(log_internal_err("db_error", "Failed to list API tokens"))?;
 
     let mut query = QueryBuilder::<Sqlite>::new(
-        "SELECT t.id, t.name, t.prefix, t.role, t.created_by, t.created_at, t.expires_at, t.last_used_at, t.revoked_at, t.abilities, t.project_ids, t.approval_abilities, CASE WHEN u.kind = 'service' THEN COALESCE(u.display_name, u.email) ELSE u.email END AS created_by_email, u.kind AS created_by_kind, ib.email AS issued_by_email FROM api_tokens t JOIN users u ON u.id = t.created_by LEFT JOIN users ib ON ib.id = t.issued_by WHERE 1 = 1",
+        "SELECT t.id, t.name, t.prefix, t.role, t.created_by, t.created_at, t.expires_at, t.last_used_at, t.revoked_at, t.abilities, t.project_ids, t.approval_abilities, t.audience, CASE WHEN u.kind = 'service' THEN COALESCE(u.display_name, u.email) ELSE u.email END AS created_by_email, u.kind AS created_by_kind, ib.email AS issued_by_email FROM api_tokens t JOIN users u ON u.id = t.created_by LEFT JOIN users ib ON ib.id = t.issued_by WHERE 1 = 1",
     );
     push_filters(&mut query);
     query
@@ -344,6 +349,7 @@ pub async fn list_api_tokens_handler(
                 abilities: held,
                 abilities_chosen: abilities.is_some(),
                 project_ids: decode_project_ids(project_ids.as_deref()),
+                mcp_only: is_mcp_only(r),
                 role,
                 created_by: r.get("created_by"),
                 created_by_email: r.get("created_by_email"),
@@ -836,6 +842,59 @@ mod tests {
         .await;
         let admin = inner.session("adm").await;
         Daemon { inner, admin }
+    }
+
+    /// A refusal names the token's missing ability only when the role would
+    /// have been enough, and never tells which apps exist.
+    #[tokio::test]
+    async fn a_refusal_says_whether_the_token_or_the_role_is_short() {
+        let d = daemon().await;
+        let made = d
+            .token(json!({"name": "a", "abilities": ["read"], "project_ids": ["p1"]}))
+            .await;
+        let token = made["token"].as_str().unwrap();
+        let cancel = "/v1/builds/b1/cancel";
+        let (status, refused) = d.send("POST", token, cancel, json!({})).await;
+        assert_eq!(
+            (status, &refused["code"]),
+            (403, &json!("permission_denied"))
+        );
+        assert_eq!(refused["needs_ability"], "build", "{refused}");
+        let hint = refused["hint"].as_str().unwrap();
+        assert!(hint.contains("--ability build"), "{hint}");
+        let (_, refused) = d
+            .send(
+                "POST",
+                token,
+                "/v1/users/invite",
+                json!({"email": "x@example.com", "role": "developer"}),
+            )
+            .await;
+        assert_eq!(refused["needs_ability"], "manage", "{refused}");
+
+        // The hint is the same for an app outside the token's list and for
+        // one that is not there.
+        let (_, hidden) = d.get(token, "/v1/builds/b2").await;
+        let (_, missing) = d.get(token, "/v1/builds/nope").await;
+        assert_eq!(hidden["hint"], missing["hint"]);
+        let hint = hidden["hint"].as_str().unwrap();
+        assert!(hint.contains("limited to chosen apps"), "{hint}");
+
+        // A tester may not cancel builds, whatever the token holds.
+        let made = d
+            .token(json!({"name": "b", "role": "qa_viewer", "abilities": ["read"]}))
+            .await;
+        let token = made["token"].as_str().unwrap();
+        sqlx::query(
+            "INSERT INTO project_members (id, project_id, user_id, role, created_by, created_at, updated_at) \
+             VALUES ('m1', 'p1', 'adm', 'developer', 'adm', 0, 0)",
+        )
+        .execute(&d.pool)
+        .await
+        .unwrap();
+        let (status, refused) = d.send("POST", token, cancel, json!({})).await;
+        assert_eq!(status, 403, "{refused}");
+        assert!(refused.get("needs_ability").is_none(), "{refused}");
     }
 
     fn ids(list: &Value, key: &str) -> Vec<String> {

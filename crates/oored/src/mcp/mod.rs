@@ -324,6 +324,26 @@ fn visible(effect: Effect, session: &SessionInfo) -> bool {
     }
 }
 
+/// The ability that puts a tool in a caller's list.
+fn ability_of(effect: Effect) -> Ability {
+    match effect {
+        Effect::Read | Effect::Link => Ability::Read,
+        Effect::Build => Ability::Build,
+        Effect::ReleaseOperate => Ability::ReleaseOperate,
+        Effect::ReleaseManage => Ability::ReleaseManage,
+    }
+}
+
+/// Why a tool that exists is not in the caller's list. An agent that read
+/// about it in a guide learns what to ask a person for.
+fn not_listed(tool: &str, needed: Ability, session: &SessionInfo) -> ToolError {
+    if session.role == "qa_viewer" {
+        ToolError::role_not_allowed(tool, &session.role)
+    } else {
+        ToolError::tool_not_allowed(tool, needed)
+    }
+}
+
 /// Whether the caller may use `change_data`. Which operations it may change
 /// is for the API to say.
 fn may_change(session: &SessionInfo) -> bool {
@@ -387,23 +407,30 @@ impl ServerHandler for OoreMcp {
             return Err(rmcp::ErrorData::internal_error("missing caller", None));
         };
         let session = &caller.session;
-        let shared =
-            oore_ops::find(&request.name).filter(|entry| visible(entry.meta.effect, session));
-        let own =
-            data::tool(&request.name).filter(|tool| !data::is_change(tool) || may_change(session));
-        if shared.is_none() && own.is_none() {
-            return Err(rmcp::ErrorData::invalid_params(
-                format!("Unknown tool: {}", request.name),
-                None,
-            ));
-        }
+        let shared = oore_ops::find(&request.name);
+        let own = data::tool(&request.name);
+        let missing = match (shared, own) {
+            (Some(entry), _) => {
+                (!visible(entry.meta.effect, session)).then(|| ability_of(entry.meta.effect))
+            }
+            (None, Some(tool)) => {
+                (data::is_change(tool) && !may_change(session)).then_some(Ability::Manage)
+            }
+            (None, None) => {
+                return Err(rmcp::ErrorData::invalid_params(
+                    format!("Unknown tool: {}", request.name),
+                    None,
+                ));
+            }
+        };
         if !self.admit(session) {
             return Ok(ToolError::rate_limited().into_result().into());
         }
         let arguments = request.arguments.unwrap_or_default();
-        let answer = match (shared, own) {
-            (Some(entry), _) => ops::call(entry, &api, arguments, &context.ct).await,
-            (None, Some(tool)) => {
+        let answer = match (missing, shared, own) {
+            (Some(needed), ..) => Err(not_listed(&request.name, needed, session)),
+            (None, Some(entry), _) => ops::call(entry, &api, arguments, &context.ct).await,
+            (None, None, Some(tool)) => {
                 let allowed = find::Allowed {
                     tool: &|effect| visible(effect, session),
                     read_admin: chosen_ability(session, Ability::ReadAdmin),
@@ -411,7 +438,7 @@ impl ServerHandler for OoreMcp {
                 };
                 data::call(tool, &api, &arguments, allowed).await
             }
-            (None, None) => unreachable!("refused above"),
+            (None, None, None) => unreachable!("refused above"),
         };
         let result = match answer {
             Ok(value) => {
@@ -421,8 +448,12 @@ impl ServerHandler for OoreMcp {
                 result
             }
             Err(error) => {
-                if error.code == answer::ADMIN_READ_NOT_ALLOWED {
-                    let _ = caller.needs.set(Ability::ReadAdmin);
+                // Asking for what the person's role never gets would send
+                // them round the consent page for nothing.
+                if let Some(needed) = error.needs_ability
+                    && Ability::implied_by_role(&session.role).contains(&needed)
+                {
+                    let _ = caller.needs.set(needed);
                 }
                 error.into_result()
             }

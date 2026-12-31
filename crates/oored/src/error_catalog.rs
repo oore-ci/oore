@@ -12,7 +12,9 @@ use axum::extract::Request;
 use axum::http::{StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use oore_contract::{ApiError, ApiErrorField};
+use oore_contract::{ApiError, ApiErrorField, TokenAbility};
+
+use crate::extractors::TokenLimit;
 
 /// A larger error body is replaced by a generic error.
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
@@ -502,6 +504,24 @@ pub(crate) fn advice_for(code: &str) -> Option<&'static CodeAdvice> {
     CATALOG.iter().find(|entry| entry.code == code)
 }
 
+/// The codes a failed permission check answers with. Other refusals, such as
+/// `ability_escalation`, have reasons of their own.
+const REFUSALS: &[&str] = &["permission_denied", "insufficient_role", "forbidden"];
+
+const APPS_HINT: &str = "Check the ID. This token is limited to chosen apps, and the others answer not found too. \
+     `oore whoami` lists the apps it reaches.";
+
+/// What to do when the role is enough and the token is not.
+pub(crate) fn ability_hint(ability: TokenAbility) -> String {
+    format!(
+        "Your role allows this, but the token does not have the {} ability. Ask a person for a \
+         token that does: `oore token create --ability {}`, or Settings > API tokens. \
+         `oore whoami` shows what this one may do.",
+        ability.as_str(),
+        ability.as_str().replace('_', "-"),
+    )
+}
+
 /// When no code says otherwise: rate limits and server-side failures may
 /// pass on a later try; a client error needs a different request.
 fn retryable_by_status(status: StatusCode) -> bool {
@@ -538,6 +558,16 @@ pub async fn enrich_api_errors(request: Request, next: Next) -> Response {
         return Response::from_parts(parts, Body::from(bytes));
     };
     let advice = advice_for(&error.code);
+    match parts.extensions.get::<TokenLimit>() {
+        Some(TokenLimit::Ability(ability)) if REFUSALS.contains(&error.code.as_str()) => {
+            error.needs_ability = Some(*ability);
+            error.hint = Some(ability_hint(*ability));
+        }
+        Some(TokenLimit::Apps) if error.code == "not_found" && error.hint.is_none() => {
+            error.hint = Some(APPS_HINT.to_string());
+        }
+        _ => {}
+    }
     if error.hint.is_none() {
         error.hint = advice.map(|advice| advice.hint.to_string());
     }

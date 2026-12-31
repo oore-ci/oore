@@ -1,14 +1,17 @@
-//! `oore token create|list|revoke`: API tokens for agents and scripts,
+//! `oore token create|list|rotate|revoke`: API tokens for agents and scripts,
 //! without the web UI. On a Local Only host, `oore login` then
 //! `oore token create` sets up an agent with no browser.
 
+use anyhow::Context as _;
 use clap::{Args, Subcommand, ValueEnum};
-use oore_contract::{CreateApiTokenResponse, ListApiTokensResponse};
+use oore_contract::{
+    ApiTokenSummary, CreateApiTokenResponse, ListApiTokensResponse, UserProfileResponse,
+};
 use serde_json::{Value, json};
 
 use crate::admin_api::{self, api_url, call, confirm, decode, format_time, get_all, print_json};
 use crate::build_commands::{Api, ApiConnectionArgs};
-use crate::cli_contract::CliError;
+use crate::cli_contract::{CliError, exit};
 
 /// How long a token lives when `--expires` is not given.
 const DEFAULT_EXPIRY: &str = "90d";
@@ -25,6 +28,9 @@ pub(crate) enum TokenSubcommand {
     Create(TokenCreateArgs),
     /// List the API tokens you can see.
     List(TokenListArgs),
+    /// Replace an API token with a new one that may do the same, and revoke
+    /// the old one. The new token is printed once and never again.
+    Rotate(TokenRotateArgs),
     /// Revoke an API token. Anything using it stops working at once.
     Revoke(TokenRevokeArgs),
 }
@@ -139,6 +145,33 @@ pub(crate) struct TokenListArgs {
 }
 
 #[derive(Debug, Args)]
+pub(crate) struct TokenRotateArgs {
+    /// ID of the token to replace, from `oore token list`.
+    token_id: String,
+
+    /// How long the new token lives, such as 30d or 12h, or `never`.
+    /// Without it, as long as the old one was made for.
+    #[arg(long, value_name = "DURATION")]
+    expires: Option<String>,
+
+    /// Leave the old token working, to revoke it once nothing uses it.
+    #[arg(long, default_value = "false")]
+    keep_old: bool,
+
+    /// Rotate without asking. Required when no terminal is attached, unless
+    /// the old token is kept.
+    #[arg(long, short = 'y', default_value = "false")]
+    yes: bool,
+
+    #[command(flatten)]
+    connection: ApiConnectionArgs,
+
+    /// Print the new token and its details as JSON.
+    #[arg(long, default_value = "false")]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
 pub(crate) struct TokenRevokeArgs {
     /// ID of the token to revoke, from `oore token list`.
     token_id: String,
@@ -175,6 +208,7 @@ pub(crate) async fn handle(args: TokenArgs) -> anyhow::Result<()> {
     match args.command {
         TokenSubcommand::Create(args) => create(args).await,
         TokenSubcommand::List(args) => list(args).await,
+        TokenSubcommand::Rotate(args) => rotate(args).await,
         TokenSubcommand::Revoke(args) => revoke(args).await,
     }
 }
@@ -263,7 +297,12 @@ async fn create(args: TokenCreateArgs) -> anyhow::Result<()> {
     if args.json {
         return print_json(&created);
     }
-    let token: CreateApiTokenResponse = decode(&created, "token create")?;
+    print_created(&created)
+}
+
+/// Says what was made on stderr, and prints the token on stdout.
+fn print_created(created: &Value) -> anyhow::Result<()> {
+    let token: CreateApiTokenResponse = decode(created, "token create")?;
     eprintln!(
         "Created token \"{}\" ({}), role {}, expires {}.",
         token.name,
@@ -387,6 +426,138 @@ fn access_label(abilities: &[oore_contract::TokenAbility], apps: usize) -> Strin
     }
 }
 
+/// The request for a token that may do what `old` may, and nothing more.
+/// `me` is the ID of who asks.
+fn rotated_body(
+    old: &ApiTokenSummary,
+    me: &str,
+    expires: Option<&str>,
+    now: i64,
+) -> anyhow::Result<Value> {
+    let refuse = |why: &str, hint: &str| Err(CliError::usage(why).with_hint(hint).into());
+    if old.is_revoked {
+        return refuse(
+            "the token is revoked, so there is nothing to replace",
+            "Make a new one with `oore token create`.",
+        );
+    }
+    if old.mcp_only {
+        return refuse(
+            "an app got this token by signing in, and only the app can replace it",
+            "Connect the app to Oore again, then revoke the old token.",
+        );
+    }
+    if !old.abilities_chosen {
+        return refuse(
+            "the token is from before abilities, so it does not say what it is for",
+            "Make a new one with `oore token create --ability ...`, then revoke this one.",
+        );
+    }
+    if !old.service_account && old.created_by != me {
+        return refuse(
+            "the token belongs to someone else, and the new one would act as you",
+            "Its owner can rotate it.",
+        );
+    }
+    let mut body = json!({
+        "name": old.name,
+        "role": old.role,
+        "abilities": old.abilities,
+        "approval_abilities": old.approval_abilities,
+    });
+    if !old.project_ids.is_empty() {
+        body["project_ids"] = json!(old.project_ids);
+    }
+    if old.service_account {
+        body["service_account_id"] = json!(old.created_by);
+    }
+    let expires_at = match expires {
+        Some(expires) => expires_at(expires, now)?,
+        None => old
+            .expires_at
+            .map(|at| now.saturating_add((at - old.created_at).max(1))),
+    };
+    if let Some(at) = expires_at {
+        body["expires_at"] = json!(at);
+    }
+    Ok(body)
+}
+
+async fn rotate(args: TokenRotateArgs) -> anyhow::Result<()> {
+    let id = args.token_id.trim();
+    let api = Api::connect(&args.connection)?;
+    let url = api_url(&api, &["api-tokens"])?;
+    let listed = get_all(&api, url.clone(), "tokens", "token list").await?;
+    let listed: ListApiTokensResponse = decode(&listed, "token list")?;
+    let old = listed
+        .tokens
+        .iter()
+        .find(|token| token.id == id)
+        .ok_or_else(|| {
+            CliError::new(
+                exit::NOT_FOUND,
+                "not_found",
+                format!("no token has the ID {id}"),
+            )
+            .with_hint("List them with `oore token list`.")
+        })?;
+    let me: UserProfileResponse = api.get("/v1/users/me", "profile lookup").await?;
+    if me.token.as_ref().is_some_and(|token| token.id == old.id) {
+        return Err(CliError::usage(
+            "a token cannot replace itself: one it makes ends when it does",
+        )
+        .with_hint("Sign in with `oore login`, or pass another token with --token.")
+        .into());
+    }
+    let now = chrono::Utc::now().timestamp();
+    let body = rotated_body(old, &me.user.id, args.expires.as_deref(), now)?;
+    if !args.keep_old {
+        confirm(
+            args.yes,
+            &format!(
+                "Replace token \"{}\"? Anything using the old one stops working.",
+                old.name
+            ),
+        )?;
+    }
+    let mut created = call(
+        &api,
+        reqwest::Method::POST,
+        url,
+        Some(&body),
+        "token create",
+    )
+    .await?;
+    // The new token exists now and is shown only here, so it is printed
+    // whatever happens to the old one.
+    let revoked = if args.keep_old {
+        Ok(false)
+    } else {
+        let url = api_url(&api, &["api-tokens", id])?;
+        call(&api, reqwest::Method::DELETE, url, None, "token revoke")
+            .await
+            .map(|_| true)
+    };
+    if args.json {
+        created["replaces"] = json!({ "id": id, "revoked": matches!(revoked, Ok(true)) });
+        print_json(&created)?;
+    } else {
+        print_created(&created)?;
+        if created["expires_at"].as_i64() < body["expires_at"].as_i64()
+            || (body["expires_at"].is_null() && !created["expires_at"].is_null())
+        {
+            eprintln!("It ends that early because the token you signed in with does.");
+        }
+        match revoked {
+            Ok(true) => eprintln!("Revoked the old token {id}."),
+            _ => eprintln!("The old token {id} still works. End it with `oore token revoke {id}`."),
+        }
+    }
+    revoked
+        .map(|_| ())
+        .context("the new token was made, but the old one was not revoked")
+}
+
 async fn revoke(args: TokenRevokeArgs) -> anyhow::Result<()> {
     let id = args.token_id.trim();
     confirm(
@@ -472,6 +643,50 @@ mod tests {
         );
         assert_eq!(pick_service_account(&accounts, "u2").as_deref(), Some("u2"));
         assert_eq!(pick_service_account(&accounts, "nobody"), None);
+    }
+
+    #[test]
+    fn a_rotated_token_may_do_what_the_old_one_may() {
+        let old = |change: Value| -> ApiTokenSummary {
+            let mut token = json!({
+                "id": "t1", "name": "agent", "prefix": "oore_1", "role": "developer",
+                "created_by": "u1", "created_by_email": "a@example.com",
+                "created_at": 1_000, "expires_at": 1_000 + 30 * 86_400,
+                "is_expired": true, "is_revoked": false,
+                "abilities": ["read", "build", "release_manage"], "abilities_chosen": true,
+                "approval_abilities": ["release_manage"], "project_ids": ["p1"],
+            });
+            for (key, value) in change.as_object().unwrap() {
+                token[key] = value.clone();
+            }
+            serde_json::from_value(token).unwrap()
+        };
+        let now = 9_000_000;
+        assert_eq!(
+            rotated_body(&old(json!({})), "u1", None, now).unwrap(),
+            json!({
+                "name": "agent", "role": "developer",
+                "abilities": ["read", "build", "release_manage"],
+                "approval_abilities": ["release_manage"], "project_ids": ["p1"],
+                "expires_at": now + 30 * 86_400,
+            })
+        );
+        let forever = old(json!({"expires_at": null, "project_ids": []}));
+        let body = rotated_body(&forever, "u1", None, now).unwrap();
+        assert!(body.get("expires_at").is_none() && body.get("project_ids").is_none());
+        let body = rotated_body(&forever, "u1", Some("1d"), now).unwrap();
+        assert_eq!(body["expires_at"], now + 86_400);
+        let account = old(json!({"service_account": true}));
+        let body = rotated_body(&account, "someone", None, now).unwrap();
+        assert_eq!(body["service_account_id"], "u1");
+
+        // Each of these would make a token that may do more, or acts as
+        // someone else.
+        assert!(rotated_body(&old(json!({})), "someone", None, now).is_err());
+        for change in ["is_revoked", "mcp_only"] {
+            assert!(rotated_body(&old(json!({change: true})), "u1", None, now).is_err());
+        }
+        assert!(rotated_body(&old(json!({"abilities_chosen": false})), "u1", None, now).is_err());
     }
 
     #[test]

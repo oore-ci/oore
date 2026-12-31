@@ -120,7 +120,14 @@ fn by_name(name: &str, allowed: Allowed<'_>) -> Option<Value> {
             return Some(out);
         }
         let whole = operation.describe();
-        for key in ["about", "parameters", "required", "body", "returns"] {
+        for key in [
+            "about",
+            "parameters",
+            "required",
+            "body",
+            "takes_idempotency_key",
+            "returns",
+        ] {
             if let Some(value) = whole.get(key) {
                 out[key] = value.clone();
             }

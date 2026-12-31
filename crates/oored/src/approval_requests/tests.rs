@@ -605,6 +605,19 @@ fn summaries_name_the_call() {
     );
     assert_eq!(
         super::summarize("DELETE", "/v1/projects/p1?x=1", b""),
-        "DELETE /v1/projects/p1"
+        "Delete project"
+    );
+    assert_eq!(
+        super::summarize("PUT", "/v1/release-freezes", b""),
+        "Freeze releases"
+    );
+    assert_eq!(
+        super::summarize("POST", "/v1/releases/r1/raise", br#"{"fraction":0.025}"#),
+        "Raise a store release to 2.5%"
+    );
+    // A path that is not in the API contract still says what was asked for.
+    assert_eq!(
+        super::summarize("POST", "/v1/new-thing", b""),
+        "POST /v1/new-thing"
     );
 }
