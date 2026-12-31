@@ -423,6 +423,12 @@ async fn a_file_name_cannot_lead_out_of_its_builds_folder() {
         assert_eq!(refused["code"], "invalid_name", "{name}");
     }
     assert!(w.texts("SELECT id FROM artifacts").await.is_empty());
+
+    let longest: &'static str = "x".repeat(255).leak();
+    for name in ["..apk", longest] {
+        let file = w.add_file("mac", "b1", name, "the app").await;
+        assert_eq!(w.downloaded(&file).await, "the app", "{name}");
+    }
 }
 
 #[tokio::test]

@@ -1,5 +1,6 @@
 use std::ops::Range;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Json;
 use axum::extract::{Path, Query, Request, State};
@@ -306,11 +307,19 @@ async fn upload_fault(
     Ok(None)
 }
 
-/// Deletes what an upload that failed has stored.
+/// Deletes what an upload that failed has stored. The runner waits for this,
+/// so it does not wait long for a store that does not answer.
 async fn remove_failed_upload(state: &AppState, artifact_id: &str, file_path: &str) {
     let storage = state.storage.read().await.clone();
-    if let Err(error) = storage.delete_object(file_path).await {
-        warn!(%artifact_id, %file_path, %error, "failed to delete the file of a failed upload");
+    let removed = tokio::time::timeout(Duration::from_secs(15), storage.delete_object(file_path));
+    match removed.await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            warn!(%artifact_id, %file_path, %error, "failed to delete the file of a failed upload");
+        }
+        Err(_) => {
+            warn!(%artifact_id, %file_path, "storage did not delete the file of a failed upload in time");
+        }
     }
 }
 
@@ -632,7 +641,10 @@ pub async fn upload_local_artifact(
             .await
             .map_err(map_store_error("Failed to store artifact"))?;
             if !wanted {
-                remove_failed_upload(&state, artifact_id, &key).await;
+                // From where it was stored, also when the storage was changed.
+                if let Err(error) = client.delete_file(&key).await {
+                    warn!(%artifact_id, %key, %error, "failed to delete a late upload");
+                }
                 return Err(invalid_token());
             }
             Ok(StatusCode::OK)
