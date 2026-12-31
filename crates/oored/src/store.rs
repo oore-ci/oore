@@ -282,33 +282,53 @@ pub async fn write_audit_log(
 }
 
 /// Makes `email` the active owner with this sign-in subject, and returns the
-/// user's id.
+/// user's id. An account whose email differs only by letter case is the same
+/// person: with several, the one spelled this way, then the oldest.
 pub(crate) async fn upsert_owner(
     pool: &SqlitePool,
     email: &str,
     oidc_subject: &str,
     now: i64,
 ) -> sqlx::Result<String> {
-    sqlx::query(
-        "INSERT INTO users (id, email, oidc_subject, display_name, role, status, created_at, updated_at) \
-         VALUES (?1, ?2, ?3, ?2, 'owner', 'active', ?4, ?4) \
-         ON CONFLICT(email) DO UPDATE SET \
-            oidc_subject = excluded.oidc_subject, \
-            display_name = excluded.display_name, \
-            role = 'owner', \
-            status = 'active', \
-            updated_at = excluded.updated_at",
+    let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let known: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM users WHERE lower(email) = lower(?1) \
+         ORDER BY (email = ?1) DESC, created_at, id LIMIT 1",
     )
-    .bind(Uuid::new_v4().to_string())
     .bind(email)
-    .bind(oidc_subject)
-    .bind(now)
-    .execute(pool)
+    .fetch_optional(&mut *transaction)
     .await?;
-    sqlx::query_scalar("SELECT id FROM users WHERE lower(email) = lower(?1) LIMIT 1")
-        .bind(email)
-        .fetch_one(pool)
-        .await
+    let id = match known {
+        Some(id) => {
+            sqlx::query(
+                "UPDATE users SET oidc_subject = ?2, display_name = ?3, role = 'owner', \
+                    status = 'active', updated_at = ?4 WHERE id = ?1",
+            )
+            .bind(&id)
+            .bind(oidc_subject)
+            .bind(email)
+            .bind(now)
+            .execute(&mut *transaction)
+            .await?;
+            id
+        }
+        None => {
+            let id = Uuid::new_v4().to_string();
+            sqlx::query(
+                "INSERT INTO users (id, email, oidc_subject, display_name, role, status, created_at, updated_at) \
+                 VALUES (?1, ?2, ?3, ?2, 'owner', 'active', ?4, ?4)",
+            )
+            .bind(&id)
+            .bind(email)
+            .bind(oidc_subject)
+            .bind(now)
+            .execute(&mut *transaction)
+            .await?;
+            id
+        }
+    };
+    transaction.commit().await?;
+    Ok(id)
 }
 
 /// Fire-and-forget wrapper around [`write_audit_log`] that logs a warning on failure.
