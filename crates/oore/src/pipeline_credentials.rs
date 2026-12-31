@@ -596,11 +596,14 @@ pub(crate) async fn validate_against_project(
         Some(pipeline) => Some(crate::ops::pipeline_id(&api, pipeline, Some(project_id)).await?),
         None => None,
     };
-    let project = load_project_credentials(&api, project_id, pipeline_id.as_deref()).await?;
+    let mut project = load_project_credentials(&api, project_id, pipeline_id.as_deref()).await?;
     // The file's other workflows may name secrets of the pipelines that run
     // them, which this one neither has nor needs.
     if let Some(workflow) = project.pipeline_workflow.as_deref() {
         plans = vec![plan_workflow(config, Some(workflow))?];
+    } else if plans.len() == 1 {
+        // Settings belong to a workflow the pipeline picks or a run names.
+        project.workflow_settings.clear();
     }
     let outcome = check_credentials(config, &plans, &project, project_id);
     for note in &outcome.notes {

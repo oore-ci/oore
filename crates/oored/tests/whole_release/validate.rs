@@ -4,6 +4,7 @@
 use reqwest::Method;
 use serde_json::{Value, json};
 
+use crate::api::{Api, App};
 use crate::fixtures::{Repo, android_pipeline};
 use crate::harness::Oore;
 
@@ -131,13 +132,7 @@ workflows:
         &[(".oore.yaml", FILE.as_bytes()), ("build.sh", script)],
     );
     let app = owner.create_app("Demo", &repo.path).await;
-    let key = json!({ "name": "real-key", "kind": "android_keystore", "android": {
-        "keystore_filename": "upload.jks", "keystore_base64": "S0VZLUE=",
-        "store_password": "pw", "key_alias": "upload", "key_password": "pw",
-    } });
-    let path = format!("/v1/projects/{}/signing-identities", app.id);
-    let key = owner.post(&path, key).await;
-    let key = key["identity"]["id"].clone();
+    let key = add_keystore(&owner, &app).await;
     let file = repo.path.join(".oore.yaml");
     let file = file.to_str().unwrap();
 
@@ -196,4 +191,41 @@ workflows:
     let (valid, said, build) = ask("uploads", json!({ "publish_enabled": false })).await;
     assert!(valid, "{said}");
     owner.wait_for_build_to_succeed(&build.unwrap()).await;
+}
+
+/// The verdict is the build's also when the pipeline picks no workflow.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pipeline_that_picks_no_workflow_gets_the_verdict_of_its_build() {
+    let oore = Oore::start().await;
+    let owner = oore.sign_in_owner().await;
+    let yaml = "version: 2\nworkflows:\n  only:\n    signing: { android: gone-key }\n    \
+                targets:\n      android: { build: sh build.sh, artifacts: ['out/*.txt'] }\n";
+    let repo = Repo::create(oore.new_dir("repo"), &[(".oore.yaml", yaml.as_bytes())]);
+    let app = owner.create_app("Demo", &repo.path).await;
+    let key = add_keystore(&owner, &app).await;
+    let pipeline = owner.create_pipeline(&app, "main", ".oore.yaml").await;
+    let path = format!("/v1/pipelines/{}/workflow-settings/only", pipeline.id);
+    owner
+        .put(&path, json!({ "android_identity_id": key }))
+        .await;
+    let file = repo.path.join(".oore.yaml");
+    let args = ["pipeline", "validate", file.to_str().unwrap(), "--app"];
+    let more = [&app.id, "--pipeline", &pipeline.id, "--token"];
+    let args = [&args[..], &more, &[owner.token().unwrap()]].concat();
+    let output = oore.run_oore_cli("cli", &args).await;
+    let start = json!({ "pipeline_id": pipeline.id });
+    let builds = format!("/v1/projects/{}/builds", app.id);
+    let (status, answer) = owner.send(Method::POST, &builds, Some(&start)).await;
+    assert_eq!(answer["code"], "invalid_signing", "{status} {answer}");
+    assert!(!output.status.success());
+}
+
+/// Stores a keystore for the app, and returns its ID.
+async fn add_keystore(owner: &Api, app: &App) -> Value {
+    let key = json!({ "name": "real-key", "kind": "android_keystore", "android": {
+        "keystore_filename": "upload.jks", "keystore_base64": "S0VZLUE=",
+        "store_password": "pw", "key_alias": "upload", "key_password": "pw",
+    } });
+    let path = format!("/v1/projects/{}/signing-identities", app.id);
+    owner.post(&path, key).await["identity"]["id"].clone()
 }
