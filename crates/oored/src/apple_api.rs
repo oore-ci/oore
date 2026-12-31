@@ -251,7 +251,7 @@ pub(crate) fn clock_hint(
     } else {
         return None;
     };
-    let minutes = (ahead.abs() + 59) / 60;
+    let minutes = ahead.abs() / 60;
     let unit = if minutes == 1 { "minute" } else { "minutes" };
     Some(format!(
         "{CLOCK_IS_OFF}{minutes} {unit} {way}, so Apple does not take its sign-in. Set the clock to update by itself, then try again."

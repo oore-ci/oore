@@ -553,6 +553,7 @@ pub(crate) async fn settle_waiting_builds(
     let waiting: Vec<(String, String)> = sqlx::query_as(
         "SELECT id, config_snapshot FROM builds \
          WHERE status = 'queued' AND json_valid(config_snapshot) \
+           AND (approval_state IS NULL OR approval_state != 'pending') \
            AND json_extract(config_snapshot, '$.runs_on') = '[\"macos\"]' \
            AND EXISTS (SELECT 1 FROM runners, json_each(runners.labels) \
                        WHERE runners.id = ?1 AND value = 'linux') \
@@ -2936,14 +2937,15 @@ pub(crate) async fn queue_rerun_by(
         }
     }
     // Says who was registered when the source build was queued, not this one.
-    if config_snapshot.get(ANY_RUNNER).is_some()
-        && registered_hosts(pool)
-            .await
-            .map_err(map_store_error("Failed to look up the runners"))?
-            != (0, 0)
-        && let Some(snapshot) = config_snapshot.as_object_mut()
-    {
+    let anyone = registered_hosts(pool)
+        .await
+        .map_err(map_store_error("Failed to look up the runners"))?
+        != (0, 0);
+    if let Some(snapshot) = config_snapshot.as_object_mut() {
         snapshot.remove(ANY_RUNNER);
+        if !anyone {
+            snapshot.insert(ANY_RUNNER.to_string(), true.into());
+        }
     }
     if let Some(send) = send {
         send.write_to(&mut config_snapshot);
@@ -3734,6 +3736,12 @@ mod tests {
         queue("android", &["android", "ios"], android_picked.clone()).await;
         queue("both", &["android", "ios"], none.clone()).await;
         queue("both-early", &["android", "ios"], early.clone()).await;
+        queue("gated-early", &["android", "ios"], early.clone()).await;
+        exec(
+            &pool,
+            "UPDATE builds SET approval_state = 'pending' WHERE id = 'gated-early'",
+        )
+        .await;
         queue("ios-early", &["ios"], early.clone()).await;
         queue("running", &["android", "ios"], android_picked).await;
         exec(
@@ -3781,6 +3789,11 @@ mod tests {
             events[1].1.contains("Android only: iOS needs a Mac runner"),
             "{events:?}"
         );
+
+        // A build that waits for approval settles once it has it.
+        exec(&pool, "UPDATE builds SET approval_state = 'approved'").await;
+        settle_waiting_builds(&pool, "lin").await.unwrap();
+        assert_eq!(on_linux().await, ["android", "both-early", "gated-early"]);
     }
 
     #[tokio::test]
@@ -3870,6 +3883,26 @@ mod tests {
             serde_json::json!(["macos"]),
             "a build queued while a Mac existed must keep waiting for a Mac"
         );
+
+        // Rerun while nobody is registered: the first to join takes it.
+        exec(&pool, "UPDATE builds SET status = 'canceled'").await;
+        exec(&pool, "DELETE FROM runners").await;
+        exec(&pool, "INSERT INTO integration_webhooks (id, integration_id, provider_delivery_id, event_type, payload, received_at) \
+             VALUES ('wh2', 'i1', 'd2', 'check_run', '{}', 0)").await;
+        let again = queue_rerun_by(
+            &pool,
+            &[0; 32],
+            RerunBy::CommitCheck {
+                actor: None,
+                webhook_id: "wh2",
+            },
+            rerun.id,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(again.config_snapshot[ANY_RUNNER], true);
     }
 
     async fn push_with_file(contents: &[u8]) -> (Result<usize, String>, i64) {
