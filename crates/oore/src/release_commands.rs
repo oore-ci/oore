@@ -12,15 +12,10 @@ use oore_ops::release::{
 };
 use serde_json::{Value, json};
 
-use crate::admin_api::{
-    self, api_url, call, confirm, decode, format_time, get, print_json, with_forbidden_hint,
-};
+use crate::admin_api::{self, api_url, call, confirm, decode, format_time, get, print_json};
 use crate::build_commands::{Api, ApiConnectionArgs};
 use crate::cli_contract::CliError;
 use crate::ops::{self, ActArgs, OpArgs};
-
-pub(crate) const OPERATE_HINT: &str = "This needs the release_operate ability (pause, halt and retry). Ask an admin for a token that has it.";
-pub(crate) const MANAGE_HINT: &str = "This needs the release_manage ability (raise, resume, complete, approve, release now and promote). Ask an admin for a token that has it.";
 
 #[derive(Debug, Args)]
 pub(crate) struct ReleaseArgs {
@@ -252,8 +247,7 @@ async fn set_freeze(args: FreezeSetArgs) -> anyhow::Result<()> {
         Some(&body),
         "freeze set",
     )
-    .await
-    .map_err(|error| with_forbidden_hint(error, MANAGE_HINT))?;
+    .await?;
     if args.write.json {
         return print_json(&saved);
     }
@@ -287,8 +281,7 @@ async fn clear_freeze(args: FreezeClearArgs) -> anyhow::Result<()> {
         None,
         "freeze clear",
     )
-    .await
-    .map_err(|error| with_forbidden_hint(error, MANAGE_HINT))?;
+    .await?;
     if args.write.json {
         return print_json(&json!({ "cleared": true, "id": id }));
     }

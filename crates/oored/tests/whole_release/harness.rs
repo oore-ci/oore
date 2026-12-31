@@ -21,7 +21,7 @@ use std::fs::{self, File};
 use std::future::Future;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -128,7 +128,8 @@ fn warm_up_binaries() {
 }
 
 /// A free loopback port. Another process could take it before the daemon
-/// binds it, so [`Oore::start_with`] tries again with a new one.
+/// binds it. The daemon then ends, and [`Oore::start_with`] tries again with
+/// a new one.
 fn free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0")
         .and_then(|listener| listener.local_addr())
@@ -279,7 +280,7 @@ impl Oore {
         path
     }
 
-    fn data_dir(&self) -> PathBuf {
+    pub fn data_dir(&self) -> PathBuf {
         self.root().join(DATA_DIR)
     }
 
@@ -317,15 +318,7 @@ impl Oore {
     /// the JSON it printed, or `Null` when it printed something else. Panics
     /// if the command fails.
     pub async fn oore_cli(&self, home: &str, args: &[&str]) -> Value {
-        let mut command = Command::new(oore_binary());
-        command.args(args);
-        child_env(&mut command, &self.root(), home, &self.stand_in_env);
-        command.env("OORE_DAEMON_URL", &self.url);
-        let output = tokio::process::Command::from(command)
-            .stdin(Stdio::null())
-            .output()
-            .await
-            .unwrap_or_else(|error| panic!("failed to run oore {args:?}: {error}"));
+        let output = self.run_oore_cli(home, args).await;
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
             output.status.success(),
@@ -338,6 +331,19 @@ impl Oore {
             .find('{')
             .and_then(|start| serde_json::from_str(&stdout[start..]).ok())
             .unwrap_or(Value::Null)
+    }
+
+    /// Runs `oore <args>` like [`Self::oore_cli`], for a command that may fail.
+    pub async fn run_oore_cli(&self, home: &str, args: &[&str]) -> Output {
+        let mut command = Command::new(oore_binary());
+        command.args(args);
+        child_env(&mut command, &self.root(), home, &self.stand_in_env);
+        command.env("OORE_DAEMON_URL", &self.url);
+        tokio::process::Command::from(command)
+            .stdin(Stdio::null())
+            .output()
+            .await
+            .unwrap_or_else(|error| panic!("failed to run oore {args:?}: {error}"))
     }
 
     /// Registers a runner with `oore runner register`, starts it with `oore
@@ -440,7 +446,10 @@ async fn daemon_is_ready(daemon: &mut Proc, url: &str) -> bool {
         if daemon.has_exited() {
             return false;
         }
-        if api.is_ready().await {
+        // The port was free when it was picked, not when the daemon bound
+        // it. A daemon of another test can hold it by now and answer here,
+        // so wait until this one says that it has the port.
+        if holds_its_port(&daemon.log) && api.is_ready().await {
             return true;
         }
         assert!(
@@ -450,6 +459,11 @@ async fn daemon_is_ready(daemon: &mut Proc, url: &str) -> bool {
         );
         tokio::time::sleep(POLL).await;
     }
+}
+
+/// Whether the daemon whose output is in `log` has bound its port.
+fn holds_its_port(log: &Path) -> bool {
+    fs::read_to_string(log).is_ok_and(|text| text.contains("oored is listening"))
 }
 
 fn tools_dir(root: &Path, home: &str) -> PathBuf {

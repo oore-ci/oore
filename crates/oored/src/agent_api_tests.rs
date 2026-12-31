@@ -892,3 +892,32 @@ async fn a_build_starts_only_from_a_full_commit() {
         assert_eq!(started.status(), 400, "{commit}");
     }
 }
+
+/// Signing and uploads are set in the workflow file (#863). The routes that
+/// set them on a pipeline must not come back by accident.
+#[tokio::test]
+async fn a_pipelines_own_signing_and_upload_routes_stay_gone() {
+    let daemon = daemon().await;
+    let owner = Some(daemon.owner.as_str());
+    for (method, route) in [
+        ("GET", "android-signing"),
+        ("PUT", "android-signing"),
+        ("GET", "ios-signing"),
+        ("PUT", "ios-signing"),
+        ("POST", "ios-signing/sync"),
+        ("GET", "ios-signing/devices"),
+        ("POST", "ios-signing/devices/register"),
+        ("GET", "publish/app-store"),
+        ("PUT", "publish/app-store"),
+        ("GET", "publish/google-play"),
+        ("PUT", "publish/google-play"),
+        ("POST", "publish/google-play/test-credentials"),
+    ] {
+        let path = format!("/v1/pipelines/pl1/{route}");
+        let body = (method != "GET").then(|| serde_json::json!({}));
+        let (status, _) = daemon.inner.request(method, owner, &path, body).await;
+        assert_eq!(status, 404, "{method} {path}");
+    }
+    let (status, _) = get(&daemon, owner, "/v1/pipelines/pl1/publish/readiness").await;
+    assert_eq!(status, 200);
+}
