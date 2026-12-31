@@ -224,10 +224,23 @@ impl Metrics {
         (self.end_time? - start <= chrono::Duration::days(1)).then(|| start.date_naive())
     }
 
+    /// Part of the users no crash hit, 0 to 1. Google leaves a zero out of its
+    /// answer, so a version that crashed for everyone has no percentage. The
+    /// counts beside it tell that from a rate there is none of, by the formula
+    /// Google documents: `(total - impacted) / total`.
+    fn crash_free_users(&self) -> Option<f64> {
+        if let Some(percentage) = self.crash_free_users_percentage {
+            return Some(percentage / 100.0);
+        }
+        let total = int64(&self.total_users_count)?;
+        let impacted = int64(&self.impacted_users_count)?;
+        (total > 0 && impacted >= total).then_some(0.0)
+    }
+
     fn app(&self) -> AppReport {
         AppReport {
             users: int64(&self.total_users_count),
-            crash_free_users: self.crash_free_users_percentage.map(|part| part / 100.0),
+            crash_free_users: self.crash_free_users(),
         }
     }
 }
@@ -444,7 +457,7 @@ fn parse_versions(report: &Value) -> Vec<VersionReport> {
                 build,
                 users: int64(&of.total_users_count),
                 sessions: int64(&of.total_sessions_count),
-                crash_free_users: of.crash_free_users_percentage.map(|part| part / 100.0),
+                crash_free_users: of.crash_free_users(),
             })
         })
         .collect()

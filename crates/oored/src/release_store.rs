@@ -6,12 +6,12 @@
 use std::time::Duration;
 
 use anyhow::{Context, bail};
-use oore_contract::{PUBLISH_PLAY_STEP, Release};
+use oore_contract::{PUBLISH_PLAY_STEP, Release, ReleaseState};
 use oore_google_play::{CommitOutcome, PlayEdits, ReleaseStatus, TrackRelease, TrackState};
 use sqlx::SqlitePool;
 use zeroize::Zeroizing;
 
-use crate::pipeline_publish::{google_play_settings, load_google_play};
+use crate::pipeline_publish::{HELD_UPLOAD_REASON, google_play_settings, load_google_play};
 use crate::releases::{
     BoxFuture, Promoted, PromotionTarget, ReleaseStoreClient, StoreChange, StoreObservation,
 };
@@ -247,14 +247,14 @@ impl PlayReleaseStoreClient {
         &self,
         source: &Release,
         target: PromotionTarget<'_>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Promoted> {
         let play = self.target(source).await?;
         let token = oore_google_play::access_token(&self.http, &play.service_account_json).await?;
         let lock = play_edit_lock(&play.package_name);
         let _edit = lock.lock().await;
         let edits = PlayEdits::insert(&self.http, &token, &play.package_name).await?;
         let to_track = oore_google_play::play_track_name(target.track);
-        promote_on_edit(
+        let outcome = promote_on_edit(
             &edits,
             &oore_google_play::play_track_name(&source.track),
             &to_track,
@@ -265,7 +265,17 @@ impl PlayReleaseStoreClient {
                 .map(|notes| (notes, play.notes_language.as_str())),
             read_track(&self.http, &token, &play.package_name, &to_track),
         )
-        .await
+        .await?;
+        // Nobody gets it before someone sends it for review, as for an
+        // upload Play holds.
+        Ok(match outcome {
+            CommitOutcome::SentForReview => Promoted::default(),
+            CommitOutcome::HeldForReview => Promoted {
+                start: Some((ReleaseState::Blocked, target.fraction.unwrap_or(1.0))),
+                detail: Some(HELD_UPLOAD_REASON.to_string()),
+                ..Promoted::default()
+            },
+        })
     }
 
     async fn observe_play(&self, release: &Release) -> anyhow::Result<StoreObservation> {
@@ -391,7 +401,7 @@ async fn promote_on_edit(
     notes: Option<(&oore_contract::VersionReleaseNotes, &str)>,
     // Reads `to_track` again when the commit's answer is lost.
     reread: impl Future<Output = anyhow::Result<TrackState>>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<CommitOutcome> {
     let (status, user_fraction) = match fraction {
         Some(fraction) if fraction < 1.0 => (ReleaseStatus::InProgress, Some(fraction)),
         _ => (ReleaseStatus::Completed, None),
@@ -425,8 +435,7 @@ async fn promote_on_edit(
     }
     .await;
     let landed = async { Ok(shows(&reread.await?, version_code, status, user_fraction)) };
-    commit_or_discard(edits, staged, landed).await?;
-    Ok(())
+    commit_or_discard(edits, staged, landed).await
 }
 
 /// Commit the edit once its changes are staged. When staging or the commit
@@ -456,7 +465,7 @@ async fn commit_or_discard(
                     tracing::info!(
                         "Google Play's answer to the commit was lost, and the track shows the change"
                     );
-                    return Ok(CommitOutcome::SentForReview);
+                    return Ok(oore_google_play::outcome_if_committed(&error));
                 }
                 Ok(false) => error.context(
                     "Google Play's answer to the commit was lost, and the track does not show the change",
@@ -542,10 +551,7 @@ impl ReleaseStoreClient for PlayReleaseStoreClient {
         source: &'a Release,
         target: PromotionTarget<'a>,
     ) -> BoxFuture<'a, anyhow::Result<Promoted>> {
-        Box::pin(async move {
-            self.promote_play(source, target).await?;
-            Ok(Promoted::default())
-        })
+        Box::pin(async move { self.promote_play(source, target).await })
     }
 }
 
@@ -669,6 +675,26 @@ mod tests {
         assert_eq!(commits, 1, "{seen:?}");
         // The committed edit is gone at Google; only the read's own is deleted.
         assert_eq!(seen.len(), 7, "{seen:?}");
+    }
+
+    #[tokio::test]
+    async fn a_lost_answer_to_the_commit_play_holds_is_a_held_change() {
+        let wants_hold = (
+            400,
+            r#"{"error":{"message":"Changes cannot be sent for review automatically. Please set the query parameter changesNotSentForReview to true."}}"#,
+        );
+        let (result, seen) = raise_with_a_lost_commit_answer(vec![
+            OPEN_EDIT,
+            PRODUCTION,
+            (200, "{}"),
+            wants_hold,
+            LOST,
+            OPEN_EDIT,
+            RAISED,
+            DELETED,
+        ])
+        .await;
+        assert_eq!(result.unwrap(), CommitOutcome::HeldForReview, "{seen:?}");
     }
 
     #[tokio::test]

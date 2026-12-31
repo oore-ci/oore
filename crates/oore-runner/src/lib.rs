@@ -6821,7 +6821,7 @@ async fn run_rehearsal_steps(
                     if let Some(metadata) = ios_artifact_metadata
                         && signed_ipa_path.is_some()
                     {
-                        let (findings, skipped) =
+                        let (findings, skipped, _) =
                             app_store_number_preflight(rjob, workspace, metadata).await;
                         number_checks.extend(findings.into_iter().map(|finding| RehearsalCheck {
                             code: finding.code.to_string(),
@@ -7178,12 +7178,13 @@ async fn run_publish_steps(
             (Some(ipa), Some(metadata)) => 'upload: {
                 let key_dir = signing_workspace.join(".oore").join("asc-keys");
                 let mut findings = app_store_upload::preflight_findings(workspace);
-                let (number_findings, skipped) =
-                    if app_store.config.preflight == oore_contract::PublishPreflight::Off {
-                        (Vec::new(), None)
-                    } else {
-                        app_store_number_preflight(rjob, workspace, metadata).await
-                    };
+                let check_number =
+                    app_store.config.preflight != oore_contract::PublishPreflight::Off;
+                let (number_findings, skipped, number_was_free) = if check_number {
+                    app_store_number_preflight(rjob, workspace, metadata).await
+                } else {
+                    (Vec::new(), None, false)
+                };
                 findings.extend(number_findings.into_iter().map(|finding| finding.detail));
                 if let Some(skipped) = skipped {
                     rjob.stdout(
@@ -7218,6 +7219,9 @@ async fn run_publish_steps(
                     },
                     None => None,
                 };
+                let build_number = metadata
+                    .pointer("/ios_app/build_number")
+                    .and_then(serde_json::Value::as_str);
                 // Once altool starts, Apple may get the build; don't start
                 // it for a build that has already stopped.
                 match rjob.check_active(authority).await {
@@ -7225,7 +7229,7 @@ async fn run_publish_steps(
                         "The build stopped before the App Store Connect upload started; nothing was uploaded",
                     )),
                     Ok(()) => tokio::select! {
-                        uploaded = app_store_upload::upload_ipa(ipa, &app_store.credentials, &key_dir) => {
+                        uploaded = app_store_upload::upload_ipa(ipa, build_number, number_was_free, &app_store.credentials, &key_dir) => {
                             uploaded.and_then(|message| {
                                 app_store_upload::publish_result(metadata, &app_store.config, release_notes)
                                     .map(|result| (message, RunnerPublishResult { listing, ..result }))
@@ -7808,11 +7812,16 @@ async fn push_shared_image(
 /// IPA's own number, then what App Store Connect already has, read through
 /// the daemon with the pipeline's key. Returns the findings and, when App
 /// Store Connect could not be read, a note saying those checks were skipped.
+/// Last, whether App Store Connect was read and does not have the number.
 async fn app_store_number_preflight(
     rjob: RunnerJob<'_>,
     workspace: &Path,
     metadata: &serde_json::Value,
-) -> (Vec<app_store_preflight::NumberFinding>, Option<String>) {
+) -> (
+    Vec<app_store_preflight::NumberFinding>,
+    Option<String>,
+    bool,
+) {
     let app = &metadata["ios_app"];
     let field = |key: &str| app[key].as_str().unwrap_or_default().trim().to_string();
     let (bundle_id, version, build_number) = (
@@ -7823,7 +7832,7 @@ async fn app_store_number_preflight(
     let source = app_store_preflight::build_number_source(workspace, &build_number);
     let mut findings = app_store_preflight::local_findings(source, &version, &build_number);
     if bundle_id.is_empty() || version.is_empty() || !findings.is_empty() {
-        return (findings, None);
+        return (findings, None, false);
     }
     let read = async {
         let resp = rjob
@@ -7851,6 +7860,7 @@ async fn app_store_number_preflight(
                 Some(format!(
                     "Could not check App Store Connect for {version} ({build_number}): {error:#}"
                 )),
+                false,
             );
         }
     };
@@ -7860,6 +7870,7 @@ async fn app_store_number_preflight(
             Some(format!(
                 "Could not check App Store Connect for {version} ({build_number}): {reason}"
             )),
+            false,
         );
     }
     findings.extend(app_store_preflight::store_findings(
@@ -7868,7 +7879,8 @@ async fn app_store_number_preflight(
         &build_number,
         &store,
     ));
-    (findings, None)
+    let free = store.app_found && findings.is_empty();
+    (findings, None, free)
 }
 
 /// Waits between attempts to record a store upload: about two minutes in all,

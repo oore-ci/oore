@@ -62,14 +62,14 @@ fn write_private_key(
 }
 
 fn altool_args(
-    action: AltoolAction,
+    action: AltoolAction<'_>,
     ipa: &Path,
     credentials: &RunnerAppStoreUploadCredentials,
 ) -> Vec<String> {
     vec![
         "altool".to_string(),
         match action {
-            AltoolAction::Upload => "--upload-app",
+            AltoolAction::Upload { .. } => "--upload-app",
             // App Store Connect's checks alone: nothing is uploaded, so it
             // uses no build number.
             AltoolAction::Validate => "--validate-app",
@@ -294,13 +294,31 @@ fn is_duplicate_upload(output: &str) -> bool {
         || output.contains("already uploaded a build with build number")
 }
 
+/// What current App Store Connect answers when it wants a higher build number,
+/// followed by the number it has
+/// (<https://developer.apple.com/forums/thread/723790>).
+const MUST_BE_HIGHER: &str = "must be higher than the previously uploaded version";
+
 /// Apple wants a higher build number: it has this one, or a higher one.
-/// The second wording is what current App Store Connect answers, with the
-/// number it has (<https://developer.apple.com/forums/thread/723790>). It
-/// does not say the same build is there, so it is no [`is_duplicate_upload`].
 fn is_build_number_refused(output: &str) -> bool {
-    is_duplicate_upload(output)
-        || output.contains("must be higher than the previously uploaded version")
+    is_duplicate_upload(output) || output.contains(MUST_BE_HIGHER)
+}
+
+/// Whether Apple says that the number it has is `build_number`. Its wording
+/// is the same for a number below what it has, which it never took.
+fn has_this_build_number(output: &str, build_number: &str) -> bool {
+    // "previously uploaded version: ‘42’. (ID: ...)"
+    let has = |after: &str| {
+        let after = after.trim_start_matches(|c: char| {
+            c.is_whitespace() || matches!(c, ':' | '\'' | '"' | '\\' | '‘' | '’' | '“' | '”')
+        });
+        let end = after
+            .find(|c: char| !c.is_ascii_digit() && c != '.')
+            .unwrap_or(after.len());
+        let number = after[..end].trim_end_matches('.');
+        !number.is_empty() && number == build_number
+    };
+    output.split(MUST_BE_HIGHER).skip(1).any(has)
 }
 
 /// Kills a process group when dropped, so altool cannot outlive its upload
@@ -318,7 +336,7 @@ impl Drop for ProcessGroupGuard {
 
 /// Runs altool in its own process group and waits at most `limit`.
 async fn run_altool(
-    action: AltoolAction,
+    action: AltoolAction<'_>,
     program: &Path,
     args: Vec<String>,
     key_dir: &Path,
@@ -343,7 +361,7 @@ async fn run_altool(
         Err(_) => {
             let minutes = limit.as_secs() / 60;
             match action {
-                AltoolAction::Upload => anyhow::bail!(
+                AltoolAction::Upload { .. } => anyhow::bail!(
                     "App Store Connect upload timed out after {minutes} minutes. It may still have reached Apple, so check App Store Connect before retrying."
                 ),
                 AltoolAction::Validate => {
@@ -393,13 +411,23 @@ fn summarize_altool_failure(stdout: &str, stderr: &str) -> String {
 }
 
 /// Uploads `ipa` and returns Apple's success message.
+///
+/// `build_number` is the IPA's CFBundleVersion. It tells an upload that
+/// reached Apple without its answer from a number that was used before.
+/// `number_was_free` says that App Store Connect did not have the number just
+/// before this upload.
 pub(crate) async fn upload_ipa(
     ipa: &Path,
+    build_number: Option<&str>,
+    number_was_free: bool,
     credentials: &RunnerAppStoreUploadCredentials,
     key_dir: &Path,
 ) -> anyhow::Result<String> {
     run_altool_with_retry(
-        AltoolAction::Upload,
+        AltoolAction::Upload {
+            build_number,
+            number_was_free,
+        },
         Path::new("xcrun"),
         ipa,
         credentials,
@@ -427,13 +455,17 @@ fn check_credentials(credentials: &RunnerAppStoreUploadCredentials) -> anyhow::R
 }
 
 #[derive(Clone, Copy)]
-enum AltoolAction {
-    Upload,
+enum AltoolAction<'a> {
+    Upload {
+        /// The IPA's, when it is known.
+        build_number: Option<&'a str>,
+        number_was_free: bool,
+    },
     Validate,
 }
 
 async fn run_altool_with_retry(
-    action: AltoolAction,
+    action: AltoolAction<'_>,
     program: &Path,
     ipa: &Path,
     credentials: &RunnerAppStoreUploadCredentials,
@@ -454,7 +486,7 @@ async fn run_altool_with_retry(
         let result = altool_result(&stdout);
         if output.status.success() && product_errors(result.as_ref()).is_empty() {
             let default_msg = match action {
-                AltoolAction::Upload => "Uploaded to App Store Connect",
+                AltoolAction::Upload { .. } => "Uploaded to App Store Connect",
                 AltoolAction::Validate => "App Store Connect validated the IPA",
             };
             return Ok(result
@@ -465,17 +497,25 @@ async fn run_altool_with_retry(
                 .to_string());
         }
         let combined = format!("{stdout}\n{stderr}");
-        if matches!(action, AltoolAction::Upload)
+        if let AltoolAction::Upload {
+            build_number,
+            number_was_free,
+        } = action
             && maybe_uploaded
-            && is_duplicate_upload(&combined)
+            && (is_duplicate_upload(&combined)
+                || build_number.is_some_and(|number| has_this_build_number(&combined, number)))
         {
+            anyhow::ensure!(
+                number_was_free,
+                "The reply to the first upload attempt was lost, and now App Store Connect already has this build number. Oore could not check before the upload whether an older build used it, so look for this build in App Store Connect. If it is not there, raise the build number and build again"
+            );
             return Ok(
                 "Uploaded to App Store Connect. The first attempt's reply was lost, and Apple already has this build"
                     .to_string(),
             );
         }
         if attempt == 1 && is_transient_altool_failure(&combined) {
-            if matches!(action, AltoolAction::Upload) {
+            if matches!(action, AltoolAction::Upload { .. }) {
                 maybe_uploaded = !is_pre_upload_failure(&combined);
             }
             attempt += 1;
@@ -483,7 +523,7 @@ async fn run_altool_with_retry(
             continue;
         }
         match action {
-            AltoolAction::Upload => {
+            AltoolAction::Upload { .. } => {
                 let hint = if is_build_number_refused(&combined) {
                     DUPLICATE_BUILD_HINT
                 } else {
@@ -802,7 +842,7 @@ mod tests {
     #[test]
     fn upload_args_never_contain_the_private_key() {
         let args = altool_args(
-            AltoolAction::Upload,
+            upload(Some("42")),
             Path::new("/tmp/Runner.ipa"),
             &credentials(),
         );
@@ -1058,13 +1098,20 @@ mod tests {
         ))
     }
 
+    fn upload(build_number: Option<&str>) -> AltoolAction<'_> {
+        AltoolAction::Upload {
+            build_number,
+            number_was_free: true,
+        }
+    }
+
     #[tokio::test]
     async fn a_hung_upload_is_stopped_and_its_key_removed() {
         let dir = test_dir("hang");
         let program = fake_xcrun(&dir, "echo $$ > altool.pid\nexec sleep 600");
         let key_dir = dir.join("keys");
         let error = run_altool_with_retry(
-            AltoolAction::Upload,
+            upload(Some("42")),
             &program,
             Path::new("/tmp/Runner.ipa"),
             &credentials(),
@@ -1120,7 +1167,7 @@ echo 'The request timed out.' >&2
 exit 1"#,
         );
         let message = run_altool_with_retry(
-            AltoolAction::Upload,
+            upload(Some("42")),
             &program,
             Path::new("/tmp/Runner.ipa"),
             &credentials(),
@@ -1133,6 +1180,86 @@ exit 1"#,
         assert!(
             message.contains("Apple already has this build"),
             "{message}"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn after_a_lost_reply_only_apples_own_number_counts_as_uploaded() {
+        for (has, uploaded) in [("42", true), ("43", false), ("420", false), ("4.2", false)] {
+            let dir = test_dir("lost-reply-higher");
+            let program = fake_xcrun(
+                &dir,
+                &format!(
+                    r#"if [ -f first ]; then
+  echo '{{"product-errors":[{{"message":"Validation failed","userInfo":{{"NSLocalizedFailureReason":"The bundle version must be higher than the previously uploaded version: ‘{has}’. (ID: 42)"}}}}]}}'
+  exit 1
+fi
+touch first
+echo 'The request timed out.' >&2
+exit 1"#
+                ),
+            );
+            let result = run_altool_with_retry(
+                upload(Some("42")),
+                &program,
+                Path::new("/tmp/Runner.ipa"),
+                &credentials(),
+                &dir.join("keys"),
+                Duration::from_secs(10),
+                Duration::ZERO,
+            )
+            .await;
+            assert_eq!(result.is_ok(), uploaded, "Apple has {has}: {result:?}");
+            let _ = fs::remove_dir_all(dir);
+        }
+        for wording in [
+            "must be higher than the previously uploaded version: 42.",
+            r#"must be higher than the previously uploaded version: \"42\"."#,
+        ] {
+            assert!(has_this_build_number(wording, "42"), "{wording}");
+        }
+        assert!(has_this_build_number(
+            "must be higher than the previously uploaded version: ‘1.0.3’.",
+            "1.0.3"
+        ));
+        assert!(!has_this_build_number(
+            "must be higher than the previously uploaded version.",
+            ""
+        ));
+    }
+
+    #[tokio::test]
+    async fn after_a_lost_reply_a_number_that_may_be_an_older_builds_is_not_called_uploaded() {
+        let dir = test_dir("lost-reply-unchecked");
+        let program = fake_xcrun(
+            &dir,
+            r#"if [ -f first ]; then
+  echo 'must be higher than the previously uploaded version: 42.' >&2
+  exit 1
+fi
+touch first
+echo 'The request timed out.' >&2
+exit 1"#,
+        );
+        let error = run_altool_with_retry(
+            AltoolAction::Upload {
+                build_number: Some("42"),
+                number_was_free: false,
+            },
+            &program,
+            Path::new("/tmp/Runner.ipa"),
+            &credentials(),
+            &dir.join("keys"),
+            Duration::from_secs(10),
+            Duration::ZERO,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("look for this build in App Store Connect"),
+            "{error}"
         );
         let _ = fs::remove_dir_all(dir);
     }
@@ -1151,7 +1278,7 @@ echo 'Unable to authenticate. (-19209)' >&2
 exit 1"#,
         );
         let error = run_altool_with_retry(
-            AltoolAction::Upload,
+            upload(Some("42")),
             &program,
             Path::new("/tmp/Runner.ipa"),
             &credentials(),
@@ -1176,7 +1303,7 @@ exit 1"#,
 exit 1"#,
         );
         let error = run_altool_with_retry(
-            AltoolAction::Upload,
+            upload(Some("42")),
             &program,
             Path::new("/tmp/Runner.ipa"),
             &credentials(),

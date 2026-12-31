@@ -708,6 +708,15 @@ pub(crate) async fn delete_integration_records(
     .bind(id)
     .execute(&mut *tx)
     .await?;
+    // Nobody can repair a source that is gone.
+    sqlx::query(
+        "UPDATE operator_incidents SET status = 'resolved', resolved_at = ?1, updated_at = ?1 \
+         WHERE resource_kind = 'source' AND resource_id = ?2 AND status = 'open'",
+    )
+    .bind(now_unix())
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
     let deleted = sqlx::query("DELETE FROM integrations WHERE id = ?1")
         .bind(id)
         .execute(&mut *tx)
