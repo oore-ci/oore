@@ -2047,16 +2047,21 @@ impl AppStoreReleaseClient {
             .map_err(asc_failed)?;
         }
         // Read Apple on the next monitor pass; a resubmitted version is
-        // followed through review again.
+        // followed through review again. A version pulled before the monitor
+        // stored that it had submitted it must not be submitted once more.
         sqlx::query(
             "UPDATE app_store_release_links
              SET next_poll_at = 0,
-                 stage = CASE WHEN ?2 AND stage = 'done' THEN 'review' ELSE stage END,
+                 stage = CASE WHEN stage = ?2 THEN 'review' ELSE stage END,
                  updated_at = ?3
              WHERE release_id = ?1",
         )
         .bind(&release.id)
-        .bind(action == releases::StoreAction::Resubmit)
+        .bind(match action {
+            releases::StoreAction::Resubmit => Some(Stage::Done.as_str()),
+            releases::StoreAction::PullFromReview => Some(Stage::Distribute.as_str()),
+            _ => None,
+        })
         .bind(now_unix())
         .execute(&self.pool)
         .await?;
