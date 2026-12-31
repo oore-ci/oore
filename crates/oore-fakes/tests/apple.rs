@@ -848,6 +848,97 @@ async fn the_first_version_of_an_app_takes_no_whats_new() {
     assert_eq!((status, code(&none)), (404, "NOT_FOUND"));
 }
 
+/// Reserving, sending in parts, committing and processing a screenshot, and
+/// what Apple refuses on the way.
+#[tokio::test]
+async fn a_screenshot_is_sent_in_parts_and_holds_the_review_until_it_is_processed() {
+    let (apple, caller, app) = live_app().await;
+    let version = ready_version(&apple, &caller, &app, "1.1", "2").await;
+    let (_, localizations) = caller
+        .get(&format!(
+            "/v1/appStoreVersions/{version}/appStoreVersionLocalizations"
+        ))
+        .await;
+    let localization = localizations["data"][0]["id"].as_str().unwrap();
+    let set = caller
+        .create(
+            "appScreenshotSets",
+            json!({ "screenshotDisplayType": "APP_IPHONE_67" }),
+            json!({ "appStoreVersionLocalization": to("appStoreVersionLocalizations", localization) }),
+        )
+        .await;
+    let file = [7u8; 1500];
+    let shot = caller
+        .create(
+            "appScreenshots",
+            json!({ "fileName": "1.png", "fileSize": file.len() }),
+            json!({ "appScreenshotSet": to("appScreenshotSets", &set) }),
+        )
+        .await;
+    let checksum = |bytes: &[u8]| {
+        use md5::Digest;
+        json!({ "uploaded": true, "sourceFileChecksum": hex::encode(md5::Md5::digest(bytes)) })
+    };
+
+    let (early, _) = caller.set("appScreenshots", &shot, checksum(&file)).await;
+    assert_eq!(early, 409, "no part has arrived");
+    let (_, reserved) = caller.get(&format!("/v1/appScreenshots/{shot}")).await;
+    let operations = reserved["data"]["attributes"]["uploadOperations"].clone();
+    let operations = operations.as_array().unwrap();
+    assert_eq!(operations.len(), 2);
+    for part in operations {
+        let from = part["offset"].as_u64().unwrap() as usize;
+        let to = from + part["length"].as_u64().unwrap() as usize;
+        let send = || {
+            caller
+                .http
+                .put(part["url"].as_str().unwrap())
+                .header("content-type", "image/png")
+                .body(file[from..to].to_vec())
+        };
+        // The upload host is not the API and must not see its token.
+        let told = send().bearer_auth("token").send().await.unwrap();
+        assert_eq!(told.status(), 400);
+        assert_eq!(send().send().await.unwrap().status(), 200);
+    }
+    let (status, answer) = caller
+        .set("appScreenshots", &shot, checksum(b"other"))
+        .await;
+    assert_eq!(status, 200, "{answer}");
+    let shown = || {
+        let shots = apple.screenshots(&version, "en-US", "APP_IPHONE_67");
+        shots[0].1.clone()
+    };
+    assert_eq!(shown(), "UPLOAD_COMPLETE");
+    apple.served.shared.clock.advance(Duration::from_secs(5));
+    let (_, failed) = caller.get(&format!("/v1/appScreenshots/{shot}")).await;
+    let state = &failed["data"]["attributes"]["assetDeliveryState"];
+    assert_eq!(state["state"], "FAILED", "{state}");
+
+    let submission = caller
+        .create(
+            "reviewSubmissions",
+            json!({ "platform": "IOS" }),
+            json!({ "app": to("apps", &app) }),
+        )
+        .await;
+    let item = entity(
+        "reviewSubmissionItems",
+        None,
+        json!({}),
+        json!({
+            "reviewSubmission": to("reviewSubmissions", &submission),
+            "appStoreVersion": to("appStoreVersions", &version),
+        }),
+    );
+    let (status, answer) = caller.post("/v1/reviewSubmissionItems", item.clone()).await;
+    assert_eq!(status, 409, "{answer}");
+    let (gone, _) = caller.delete(&format!("/v1/appScreenshots/{shot}")).await;
+    assert_eq!(gone, 204);
+    let (status, answer) = caller.post("/v1/reviewSubmissionItems", item).await;
+    assert_eq!(status, 201, "{answer}");
+}
+
 #[tokio::test]
 async fn tokens_are_checked_as_apple_documents_them() {
     let (apple, caller, _) = live_app().await;

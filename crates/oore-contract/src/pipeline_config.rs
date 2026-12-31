@@ -476,6 +476,7 @@ impl PlanPublish {
                 if let Some(dir) = &spec.listing_dir {
                     config.listing_dir = Some(dir.clone());
                 }
+                config.screenshots = spec.screenshots;
                 if let Some(priority) = spec.in_app_update_priority {
                     config.in_app_update_priority = Some(priority);
                 }
@@ -525,6 +526,7 @@ impl PlanPublish {
                     release_notes_dir: None,
                     cancel_previous_submission: None,
                     listing_dir: None,
+                    screenshots: false,
                     uses_non_exempt_encryption: None,
                     preflight: None,
                 },
@@ -570,6 +572,7 @@ impl PlanPublish {
                             if let Some(dir) = &spec.listing_dir {
                                 plan.config.listing_dir = Some(dir.clone());
                             }
+                            plan.config.screenshots = spec.screenshots;
                         }
                     }
                     if let Some(dir) = &spec.release_notes_dir {
@@ -1254,6 +1257,10 @@ pub struct AppStorePublishSpec {
     /// as `fastlane/metadata`, for destination app_store.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub listing_dir: Option<String>,
+    /// Replace the version's screenshots with those in the `screenshots`
+    /// directory beside `listing_dir`, for destination app_store.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub screenshots: bool,
     /// The export compliance answer for builds whose Info.plist gives none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uses_non_exempt_encryption: Option<bool>,
@@ -1313,6 +1320,10 @@ pub struct PlayPublishSpec {
     /// as `fastlane/metadata/android`, sent with every upload.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub listing_dir: Option<String>,
+    /// Replace the store's screenshots, icon and graphics with those under
+    /// `images` in `listing_dir`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub screenshots: bool,
     /// How urgent the update is for in-app updates, 0 to 5.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub in_app_update_priority: Option<u8>,
@@ -3286,9 +3297,10 @@ fn check_target(
                     || app_store.earliest_release_date.is_some()
                     || app_store.cancel_previous_submission.is_some()
                     || app_store.listing_dir.is_some()
+                    || app_store.screenshots
                 {
                     errors.push(format!(
-                        "{path}.publish.app_store.submit_for_review, phased_release, release_type, earliest_release_date, cancel_previous_submission and listing_dir apply to destination app_store only"
+                        "{path}.publish.app_store.submit_for_review, phased_release, release_type, earliest_release_date, cancel_previous_submission, listing_dir and screenshots apply to destination app_store only"
                     ));
                 }
             }
@@ -4526,6 +4538,7 @@ mod tests {
                 draft: None,
                 service_account: None,
                 listing_dir: None,
+                screenshots: false,
                 in_app_update_priority: None,
                 upload_mapping: None,
                 preflight: None,
@@ -5036,8 +5049,8 @@ mod tests {
             ..settings(serde_json::json!({}))
         };
         let file = yaml(
-            ", listing_dir: fastlane/metadata/android, in_app_update_priority: 4, upload_mapping: false",
-            ", listing_dir: fastlane/metadata, uses_non_exempt_encryption: false",
+            ", listing_dir: fastlane/metadata/android, screenshots: true, in_app_update_priority: 4, upload_mapping: false",
+            ", listing_dir: fastlane/metadata, screenshots: true, uses_non_exempt_encryption: false",
         );
         let set = plan(&file, None).publish.apply(settings());
         let play = set.google_play.unwrap().unwrap();
@@ -5045,10 +5058,12 @@ mod tests {
             play.listing_dir.as_deref(),
             Some("fastlane/metadata/android")
         );
+        assert!(play.screenshots);
         assert_eq!(play.in_app_update_priority, Some(4));
         assert!(!play.upload_mapping);
         let app_store = set.app_store.unwrap().unwrap().config;
         assert_eq!(app_store.listing_dir.as_deref(), Some("fastlane/metadata"));
+        assert!(app_store.screenshots);
         assert!(!app_store.uses_non_exempt_encryption);
 
         // Left out, the settings' own values stay.
@@ -5056,6 +5071,7 @@ mod tests {
         let play = kept.google_play.unwrap().unwrap();
         assert_eq!(play.upload_mapping, play_settings().upload_mapping);
         assert_eq!(play.listing_dir, play_settings().listing_dir);
+        assert!(!play.screenshots, "pictures go up only when the file asks");
         assert!(
             kept.app_store
                 .unwrap()
