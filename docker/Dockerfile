@@ -19,6 +19,7 @@ COPY --chmod=0755 scripts/server.sh scripts/link /opt/oore/bin/
 ENV PATH=/opt/oore/bin:$PATH \
   OORED_DATA_DIR=/data \
   OORE_SETUP_STATE_FILE=/data/oore.db \
+  OORE_CONFIG_FILE=/data/cli.json \
   OORE_DAEMON_URL=http://127.0.0.1:8787 \
   OORE_PUBLIC_URL=http://localhost:4173
 USER oore

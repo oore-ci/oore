@@ -5243,13 +5243,46 @@ fn managed_runner_service_doctor_result(
     warn("managed runner service is not installed".to_string())
 }
 
+/// `state` is what `systemctl is-active` prints for the runner's unit.
+fn linux_runner_service_doctor_result(
+    systemd: bool,
+    installed: bool,
+    state: &str,
+) -> DoctorCheckResult {
+    let unit = linux_runner_service::UNIT_NAME;
+    let (status, detail, hint) = match state {
+        _ if !systemd => (
+            "skipped",
+            "this machine does not run systemd; a runner here runs with `oore runner start`"
+                .to_string(),
+            None,
+        ),
+        _ if !installed => (
+            "skipped",
+            "this machine has no runner service; `oore runner join` installs one".to_string(),
+            None,
+        ),
+        "active" => ("ok", format!("{unit} is running"), None),
+        state => (
+            "warning",
+            format!("{unit} is installed but not running (systemd says \"{state}\")"),
+            Some(
+                "run `sudo systemctl restart oore-runner.service`, then read `journalctl -u oore-runner.service`",
+            ),
+        ),
+    };
+    doctor_check("runner_service", status, Some(detail), hint)
+}
+
 fn add_managed_runner_service_check(checks: &mut Vec<DoctorCheckResult>) {
     if std::env::consts::OS != "macos" {
-        checks.push(doctor_check(
-            "runner_service",
-            "skipped",
-            Some("managed runner services are supported on macOS".to_string()),
-            None,
+        let state = command_output("systemctl", &["is-active", linux_runner_service::UNIT_NAME])
+            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+            .unwrap_or_default();
+        checks.push(linux_runner_service_doctor_result(
+            linux_runner_service::runs_systemd(),
+            linux_runner_service::unit_path().is_file(),
+            &state,
         ));
         return;
     }
@@ -11905,6 +11938,21 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     use super::*;
+
+    #[test]
+    fn doctor_says_how_the_linux_runner_service_is() {
+        let status = |systemd, installed, state| {
+            let check = linux_runner_service_doctor_result(systemd, installed, state);
+            (check.status, check.install_hint.is_some())
+        };
+        assert_eq!(status(false, true, ""), ("skipped".to_string(), false));
+        assert_eq!(
+            status(true, false, "inactive"),
+            ("skipped".to_string(), false)
+        );
+        assert_eq!(status(true, true, "active"), ("ok".to_string(), false));
+        assert_eq!(status(true, true, "failed"), ("warning".to_string(), true));
+    }
 
     /// The first run on a Mac enrolls the local runner with what it detects.
     #[tokio::test]
