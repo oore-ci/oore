@@ -448,6 +448,29 @@ fn a_rejected_login_token_exits_4() {
 }
 
 #[test]
+fn a_user_is_named_by_email_not_by_the_name_another_person_chose() {
+    let mallory = r#"{"id":"u1","email":"mallory@example.com","display_name":"dana@example.com","role":"developer","status":"active","created_at":1,"updated_at":1}"#;
+    // A service account is not found by a name that looks like an email.
+    let bot = r#"{"id":"u3","email":"service-account+u3@oore.invalid","display_name":"dana@example.com","kind":"service","role":"developer","status":"active","created_at":1,"updated_at":1}"#;
+    let dana = r#"{"id":"u2","email":"dana@example.com","role":"qa_viewer","status":"active","created_at":1,"updated_at":1}"#;
+    let (url, heads) = server(
+        "200 OK",
+        &[
+            &format!(r#"{{"users":[{bot},{mallory},{dana}],"total":3}}"#),
+            &format!(r#"{{"user":{dana}}}"#),
+        ],
+    );
+    let output = oore(
+        &["user", "set-role", "Dana@example.com", "developer"],
+        &[("OORE_URL", &url), ("OORE_TOKEN", "oore_test")],
+    );
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    heads.recv().unwrap();
+    let change = heads.recv().unwrap();
+    assert!(change.starts_with("PATCH /v1/users/u2/role "), "{change}");
+}
+
+#[test]
 fn approving_needs_a_person_at_a_terminal() {
     let args = ["approval", "approve", "a1", "--json"];
     let output = oore(&args, &[("OORE_URL", "http://127.0.0.1:9")]);
@@ -456,6 +479,32 @@ fn approving_needs_a_person_at_a_terminal() {
     assert!(error.contains("a person approves this"), "{error}");
     let yes = oore(&["approval", "approve", "a1", "--yes"], &[]);
     assert_eq!(yes.status.code(), Some(64), "{yes:?}");
+}
+
+#[test]
+fn an_empty_or_missing_value_is_a_usage_error() {
+    let envs = [("OORE_URL", "http://127.0.0.1:9"), ("OORE_TOKEN", "t")];
+    for args in [
+        &["notes", "set", "--app", "Kite", "--version", "1.0.0"][..],
+        &["secret", "set", "KEY", "--app", "Kite"],
+        &["token", "create", "--name", " "],
+        &["tester", "group", "create", "--name", ""],
+    ] {
+        let output = oore(args, &envs);
+        assert_eq!(output.status.code(), Some(64), "{args:?} {output:?}");
+    }
+}
+
+#[test]
+fn a_missing_pipeline_file_says_how_to_write_one() {
+    let output = oore(
+        &["pipeline", "validate", "nowhere/.oore.yaml", "--json"],
+        &[],
+    );
+    assert_eq!(output.status.code(), Some(5), "{output:?}");
+    let error = stderr_json(&output);
+    assert_eq!(error["code"], "pipeline_file_not_found");
+    assert!(error["hint"].as_str().unwrap().contains("`oore init`"));
 }
 
 /// The new token is shown once, so nothing is made when nobody can see it.

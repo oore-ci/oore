@@ -113,7 +113,7 @@ pub static GUIDES: LazyLock<Vec<Guide>> = LazyLock::new(|| {
         guide!(
             "people",
             "invite user teammate colleague member role access permission add",
-            &[]
+            &["user", "app member"]
         ),
         guide!(
             "notifications",
