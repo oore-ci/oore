@@ -278,6 +278,7 @@ async fn an_older_build_cannot_go_to_review_with_half_the_new_screenshots() {
     let ipa = commit(&stage, "1.1.0", "8", &ten(100));
     let newer = upload(&stage, &ipa).await;
     let version = version(&stage, "1.1.0");
+    stage.owner.release_action(id(&newer), "retry").await;
     wait_for("the broken pass", async || {
         let shown = stage.apple.screenshots(&version, "en-US", DISPLAY);
         (shown.len() == 9).then_some(())
