@@ -280,7 +280,7 @@ impl Oore {
         path
     }
 
-    fn data_dir(&self) -> PathBuf {
+    pub fn data_dir(&self) -> PathBuf {
         self.root().join(DATA_DIR)
     }
 
