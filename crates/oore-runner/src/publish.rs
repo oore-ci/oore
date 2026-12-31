@@ -17,6 +17,7 @@ use oore_google_play::{
 };
 
 use crate::android_outputs::{BuildFiles, find_bundle, mapping_for_bundle};
+use crate::store_images::read_play_images;
 use crate::store_version::{VersionNumbering, ensure_play_version_code, fetch_play_version_codes};
 
 fn truncate_release_notes(text: &str) -> String {
@@ -283,6 +284,10 @@ pub(crate) async fn publish_to_google_play(
         Some(dir) => read_play_listing_dir(workspace, dir)?,
         None => Vec::new(),
     };
+    let images = match &config.listing_dir {
+        Some(dir) => read_play_images(workspace, dir)?,
+        None => Vec::new(),
+    };
     let mapping = config
         .upload_mapping
         .then(|| mapping_for_bundle(&bundle))
@@ -336,6 +341,16 @@ pub(crate) async fn publish_to_google_play(
             staged_log.push(format!(
                 "[oore-publish] Updated the store listing for {}",
                 languages.join(", ")
+            ));
+        }
+        for set in &images {
+            let changed = edits.replace_images(set).await?;
+            staged_log.push(format!(
+                "[oore-publish] {} {} for {} ({})",
+                if changed { "Replaced" } else { "Kept" },
+                set.image_type,
+                set.language,
+                set.files.len()
             ));
         }
         edits
@@ -540,6 +555,14 @@ pub(crate) async fn rehearse_google_play(
         ),
         None => Vec::new(),
     };
+    let images = match &config.listing_dir {
+        Some(dir) => check_or_return!(
+            read_play_images(workspace, dir),
+            "play_listing",
+            "Google Play would refuse the store pictures"
+        ),
+        None => Vec::new(),
+    };
     let token = check_or_return!(
         access_token(http, service_account).await,
         "play_access",
@@ -587,6 +610,12 @@ pub(crate) async fn rehearse_google_play(
                 .update_listing(listing)
                 .await
                 .context("Google Play refused the store listing")?;
+        }
+        for set in &images {
+            edits
+                .replace_images(set)
+                .await
+                .context("Google Play refused the store pictures")?;
         }
         edits
             .update_track(

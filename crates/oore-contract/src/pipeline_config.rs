@@ -1251,7 +1251,8 @@ pub struct AppStorePublishSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cancel_previous_submission: Option<bool>,
     /// Repository directory with the store listing in fastlane's layout, such
-    /// as `fastlane/metadata`, for destination app_store.
+    /// as `fastlane/metadata`, for destination app_store. Screenshots are read
+    /// from the `screenshots` directory beside it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub listing_dir: Option<String>,
     /// The export compliance answer for builds whose Info.plist gives none.
@@ -1310,7 +1311,8 @@ pub struct PlayPublishSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_account: Option<String>,
     /// Repository directory with the store listing in fastlane's layout, such
-    /// as `fastlane/metadata/android`, sent with every upload.
+    /// as `fastlane/metadata/android`, sent with every upload, pictures
+    /// included.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub listing_dir: Option<String>,
     /// How urgent the update is for in-app updates, 0 to 5.

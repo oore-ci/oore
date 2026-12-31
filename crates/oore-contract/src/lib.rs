@@ -7435,6 +7435,11 @@ pub struct AppStoreReleaseNote {
     pub whats_new: String,
 }
 
+/// The `kind` in the metadata of the build artifact that carries App Store
+/// screenshots from the runner to the daemon: a tar file with
+/// `<language>/<ScreenshotDisplayType>/<file>` entries in store order.
+pub const APP_STORE_SCREENSHOTS_KIND: &str = "app_store_screenshots";
+
 /// One language of an App Store listing, read from the repository. Absent
 /// fields are left as they are in App Store Connect.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
