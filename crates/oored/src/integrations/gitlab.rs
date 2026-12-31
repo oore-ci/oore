@@ -1289,19 +1289,22 @@ pub(crate) async fn set_commit_status(
     };
     classify_authenticated_gitlab_response(pool, integration_id, auth_mode, sent, http_status)
         .await?;
-    if http_status.is_success() {
+    let accepted = http_status.is_success();
+    let message = if accepted {
+        String::new()
+    } else {
+        response.text().await.unwrap_or_default()
+    };
+    // GitLab rejects posting the state a status already has.
+    if accepted
+        || (http_status == reqwest::StatusCode::BAD_REQUEST
+            && message.contains("Cannot transition status"))
+    {
         let key = commit_status_incident_key(integration_id, repository_external_id);
         // The commit has its status whether or not this can be stored.
         if let Err(error) = incidents::resolve_incident(pool, &key).await {
             error!(%error, integration_id, "failed to resolve a GitLab commit status incident");
         }
-        return Ok(());
-    }
-    let message = response.text().await.unwrap_or_default();
-    // GitLab rejects posting the state a status already has.
-    if http_status == reqwest::StatusCode::BAD_REQUEST
-        && message.contains("Cannot transition status")
-    {
         return Ok(());
     }
     if http_status == reqwest::StatusCode::FORBIDDEN {
