@@ -72,6 +72,22 @@ const PATTERNS: &[Pattern] = &[
         ),
     },
     Pattern {
+        needle: "profiles that are still valid",
+        category: "signing",
+        cause: "The app has no provisioning profile that is still valid.",
+        fix: Some(
+            "Make a new profile on Apple's developer site and replace the old one on the app's Settings tab.",
+        ),
+    },
+    Pattern {
+        needle: "profile that is still valid",
+        category: "signing",
+        cause: "The app has no provisioning profile that is still valid.",
+        fix: Some(
+            "Make a new profile on Apple's developer site and replace the old one on the app's Settings tab.",
+        ),
+    },
+    Pattern {
         needle: "provisioning profile",
         category: "signing",
         cause: "The provisioning profile does not fit this app or certificate.",

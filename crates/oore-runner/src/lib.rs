@@ -2600,7 +2600,10 @@ fn profile_path_for_bundle<'a>(
         .find(|(candidate, _)| candidate == bundle_id)
         .map(|(_, path)| path.as_path())
         .ok_or_else(|| {
-            anyhow::anyhow!("no stored provisioning profile matches bundle ID {bundle_id}")
+            anyhow::anyhow!(
+                "no provisioning profile that is still valid matches bundle ID {bundle_id}; \
+                 add one to the app's signing library, or replace the expired one"
+            )
         })
 }
 

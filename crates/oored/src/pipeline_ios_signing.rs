@@ -28,7 +28,7 @@ use crate::apple_api::{self, AppleApiCredentials};
 use crate::crypto::{self, decrypt_opt, encrypt_opt};
 use crate::runners::{RunnerAuth, require_active_job_signing_grant};
 use crate::util::{
-    ApiFailure, ApiResult, bad_gateway, bad_request, internal_err, log_internal_err,
+    ApiFailure, ApiResult, bad_gateway, bad_request, conflict, internal_err, log_internal_err,
     map_store_error, now_unix,
 };
 
@@ -1951,6 +1951,83 @@ pub async fn get_job_ios_signing(
         .map(Json)
 }
 
+const USE_AN_IDENTITY: &str = "Add a valid one to the app's signing library, name it under `signing` in the workflow file, then run the build again.";
+const REPLACE_IN_LIBRARY: &str =
+    "Replace it in the app's signing library, then run the build again.";
+
+fn expired_on(expired_at: i64) -> String {
+    DateTime::<Utc>::from_timestamp(expired_at, 0).map_or_else(
+        || "has expired".to_string(),
+        |date| format!("expired on {}", date.format("%Y-%m-%d")),
+    )
+}
+
+fn certificate_expired(filename: &str, expired_at: i64, fix: &str) -> ApiFailure {
+    conflict(
+        "signing_expired",
+        format!(
+            "The iOS distribution certificate {filename} {}. {fix}",
+            expired_on(expired_at)
+        ),
+    )
+}
+
+/// `expired` holds each profile's bundle ID and end.
+fn profiles_expired(expired: &[(String, i64)], fix: &str) -> ApiFailure {
+    let named: Vec<String> = expired
+        .iter()
+        .map(|(bundle_id, at)| format!("the one for {bundle_id} {}", expired_on(*at)))
+        .collect();
+    conflict(
+        "signing_expired",
+        format!(
+            "iOS signing has no provisioning profiles that are still valid: {}. {fix}",
+            named.join(", ")
+        ),
+    )
+}
+
+/// A library identity's files, checked as a pipeline's own are: an expired
+/// certificate, or no profile left that is valid, fails the build, and an
+/// expired profile next to a valid one is left out. The dates come from the
+/// files and not from what was stored about them. A file that cannot be read
+/// here is the runner's to judge.
+async fn without_expired_files(
+    mut bundle: RunnerIosSigningBundle,
+) -> Result<RunnerIosSigningBundle, ApiFailure> {
+    let now = now_unix();
+    if let Ok(p12) = decode_b64(&bundle.p12_base64)
+        && let Ok(Some(end)) = inspect_p12(p12, bundle.p12_password.clone()).await
+        && end <= now
+    {
+        return Err(certificate_expired(
+            &bundle.p12_filename,
+            end,
+            REPLACE_IN_LIBRARY,
+        ));
+    }
+    let mut expired = Vec::new();
+    let mut valid = Vec::new();
+    for profile in bundle.provisioning_profiles {
+        let end = match decode_b64(&profile.profile_base64) {
+            Ok(bytes) => parse_provisioning_profile(bytes)
+                .await
+                .ok()
+                .and_then(|parsed| parsed.expires_at),
+            Err(_) => None,
+        };
+        match end {
+            Some(end) if end <= now => expired.push((profile.bundle_id, end)),
+            _ => valid.push(profile),
+        }
+    }
+    if valid.is_empty() && !expired.is_empty() {
+        return Err(profiles_expired(&expired, REPLACE_IN_LIBRARY));
+    }
+    bundle.provisioning_profiles = valid;
+    Ok(bundle)
+}
+
 /// The iOS signing a build of `pipeline_id` gets: its workflow's identity,
 /// else the identity the pipeline picks, else the pipeline's own files.
 pub(crate) async fn job_ios_signing(
@@ -1965,7 +2042,7 @@ pub(crate) async fn job_ios_signing(
         crate::signing_identities::job_ios_bundle(pool, encryption_key, job_id).await?
     {
         return Ok(RunnerIosSigningResponse {
-            bundle: Some(bundle),
+            bundle: Some(without_expired_files(bundle).await?),
         });
     }
 
@@ -1985,7 +2062,7 @@ pub(crate) async fn job_ios_signing(
             crate::signing_identities::pipeline_ios_bundle(pool, encryption_key, identity_id)
                 .await?;
         return Ok(RunnerIosSigningResponse {
-            bundle: Some(bundle),
+            bundle: Some(without_expired_files(bundle).await?),
         });
     }
 
@@ -2018,23 +2095,38 @@ pub(crate) async fn job_ios_signing(
         "incomplete_signing_profile",
         "Stored iOS signing certificate payload is invalid; name an identity under `signing` in the workflow file",
     ))?;
-    parse_p12_metadata(p12_bytes, p12_password.clone())
+    let certificate = parse_p12_metadata(p12_bytes, p12_password.clone())
         .await
         .map_err(log_internal_err("incomplete_signing_profile", "Stored iOS signing certificate password does not match certificate payload; name an identity under `signing` in the workflow file"))?;
+    let now = now_unix();
+    if let Some(expired_at) = certificate.expires_at.filter(|end| *end <= now) {
+        return Err(certificate_expired(
+            &p12_filename,
+            expired_at,
+            USE_AN_IDENTITY,
+        ));
+    }
 
     let active_bundle_ids: HashSet<String> = parse_bundle_ids(&settings.bundle_ids_json)
         .into_iter()
         .collect();
-    let now = now_unix();
+    let mut expired = Vec::new();
     let profile_rows: Vec<_> = load_ios_profiles(pool, pipeline_id)
         .await
         .map_err(map_store_error("Failed to load iOS provisioning profiles"))?
         .into_iter()
-        .filter(|row| {
-            active_bundle_ids.contains(&row.bundle_id)
-                && row.expires_at.is_none_or(|expires_at| expires_at > now)
+        .filter(|row| active_bundle_ids.contains(&row.bundle_id))
+        .filter(|row| match row.expires_at {
+            Some(expires_at) if expires_at <= now => {
+                expired.push((row.bundle_id.clone(), expires_at));
+                false
+            }
+            _ => true,
         })
         .collect();
+    if profile_rows.is_empty() && !expired.is_empty() {
+        return Err(profiles_expired(&expired, USE_AN_IDENTITY));
+    }
     if profile_rows.is_empty() {
         return Err(missing(
             "iOS signing is enabled but no provisioning profiles are configured",
@@ -2100,7 +2192,7 @@ mod tests {
     }
 
     /// `test_p12`, but one that expired in the year 2000.
-    fn expired_p12(serial: &str) -> (Vec<u8>, String) {
+    pub(super) fn expired_p12(serial: &str) -> (Vec<u8>, String) {
         p12_with_life(serial, true)
     }
 

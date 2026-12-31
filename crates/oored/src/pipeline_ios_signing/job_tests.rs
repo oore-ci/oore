@@ -1,7 +1,7 @@
 //! What a build of a pipeline with its own certificate and profiles gets to
 //! sign with, and when it gets nothing.
 
-use super::tests::test_p12;
+use super::tests::{expired_p12, test_p12};
 use super::*;
 
 const KEY: [u8; 32] = [7; 32];
@@ -89,6 +89,12 @@ async fn a_build_never_signs_with_an_expired_profile() {
     expire(&pool, "com.example.kite").await;
     let error = profiles(&pool).await.unwrap_err();
     assert!(error.contains("no provisioning profiles"), "{error}");
+    for expired in both {
+        assert!(
+            error.contains(&format!("{expired} expired on 1970-01-01")),
+            "{error}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -144,5 +150,168 @@ async fn signing_that_lacks_a_part_fails_the_build_and_names_the_part() {
             .unwrap();
         let error = profiles(&pool).await.unwrap_err();
         assert!(error.contains(named), "{missing}: {error}");
+    }
+}
+
+#[tokio::test]
+async fn an_expired_uploaded_certificate_fails_the_build_and_is_named() {
+    let pool = signed_pipeline().await;
+    let (p12, password) = expired_p12("ABCDEF");
+    sqlx::query(
+        "UPDATE pipeline_ios_signing_settings SET p12_encrypted = ?1, p12_password_encrypted = ?2",
+    )
+    .bind(seal(&encode_b64(&p12)))
+    .bind(seal(&password))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let error = profiles(&pool).await.unwrap_err();
+    assert!(
+        error.contains("certificate dist.p12 expired on 2000-01-02"),
+        "{error}"
+    );
+}
+
+/// A signed provisioning profile for `bundle_id`, like one from Apple.
+fn profile(bundle_id: &str, end: &str) -> Vec<u8> {
+    let dir = tempfile::tempdir().unwrap();
+    let file = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+    let plist = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>\
+         <key>UUID</key><string>{bundle_id}</string>\
+         <key>TeamIdentifier</key><array><string>TEAM123456</string></array>\
+         <key>ExpirationDate</key><date>{end}</date>\
+         <key>Entitlements</key><dict><key>application-identifier</key>\
+         <string>TEAM123456.{bundle_id}</string></dict></dict></plist>"
+    );
+    fs::write(file("profile.plist"), plist).unwrap();
+    let openssl = |args: &str| {
+        let output = Command::new("openssl")
+            .current_dir(dir.path())
+            .args(args.split(' '))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    };
+    openssl("req -x509 -newkey rsa:2048 -nodes -subj /CN=Apple -keyout key.pem -out cert.pem");
+    openssl(
+        "smime -sign -binary -nodetach -outform DER -signer cert.pem -inkey key.pem \
+         -in profile.plist -out signed",
+    );
+    fs::read(file("signed")).unwrap()
+}
+
+/// Puts an identity in the app's library whose summary claims it ends at
+/// `summary_end`, whatever its files say.
+async fn library_identity(
+    pool: &SqlitePool,
+    (p12, password): (Vec<u8>, String),
+    profiles: &[(&str, &str)],
+    summary_end: i64,
+) {
+    let profiles: Vec<_> = profiles
+        .iter()
+        .map(|(bundle_id, end)| RunnerIosProvisioningProfile {
+            bundle_id: bundle_id.to_string(),
+            profile_filename: format!("{bundle_id}.mobileprovision"),
+            profile_base64: encode_b64(&profile(bundle_id, end)),
+            profile_uuid: None,
+            profile_name: None,
+        })
+        .collect();
+    let material = crate::signing_identities::Material::IosDistribution {
+        team_id: "TEAM123456".into(),
+        export_method: IosExportMethod::AppStore,
+        p12_filename: "library.p12".into(),
+        p12_base64: encode_b64(&p12),
+        p12_password: password,
+        profiles,
+    };
+    sqlx::query(
+        "INSERT INTO project_signing_identities \
+           (id, project_id, name, kind, material_encrypted, summary, created_at, updated_at) \
+         VALUES ('i1', 'p1', 'Store', 'ios_distribution', ?1, ?2, 0, 0)",
+    )
+    .bind(seal(&serde_json::to_string(&material).unwrap()))
+    .bind(serde_json::json!({ "expires_at": summary_end, "profiles": [] }).to_string())
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+const VALID: &str = "2999-01-01T00:00:00Z";
+const EXPIRED: &str = "2001-02-03T04:05:06Z";
+
+/// The two ways a build gets an identity: its pipeline picks it, or its
+/// workflow names it.
+const PICKS: [&str; 2] = [
+    "UPDATE pipeline_ios_signing_settings SET identity_id = 'i1'",
+    r#"UPDATE builds SET config_snapshot = '{"signing_identities":{"ios":"i1"}}'"#,
+];
+
+#[tokio::test]
+async fn an_expired_certificate_of_the_library_fails_the_build_and_is_named() {
+    for pick in PICKS {
+        let pool = signed_pipeline().await;
+        library_identity(
+            &pool,
+            expired_p12("ABCDEF"),
+            &[("com.example.kite", VALID)],
+            FAR_AWAY,
+        )
+        .await;
+        sqlx::query(pick).execute(&pool).await.unwrap();
+        let error = profiles(&pool).await.unwrap_err();
+        assert!(
+            error.contains("certificate library.p12 expired on 2000-01-02"),
+            "{error}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_expired_profile_of_the_library_never_reaches_a_build() {
+    for pick in PICKS {
+        let pool = signed_pipeline().await;
+        library_identity(
+            &pool,
+            test_p12("ABCDEF"),
+            &[("com.example.kite", VALID), ("com.example.old", EXPIRED)],
+            FAR_AWAY,
+        )
+        .await;
+        sqlx::query(pick).execute(&pool).await.unwrap();
+        assert_eq!(profiles(&pool).await.unwrap(), ["com.example.kite"]);
+
+        let pool = signed_pipeline().await;
+        library_identity(
+            &pool,
+            test_p12("ABCDEF"),
+            &[("com.example.old", EXPIRED)],
+            FAR_AWAY,
+        )
+        .await;
+        sqlx::query(pick).execute(&pool).await.unwrap();
+        let error = profiles(&pool).await.unwrap_err();
+        assert!(
+            error.contains("com.example.old expired on 2001-02-03"),
+            "{error}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_wrong_stored_date_does_not_stop_a_build_whose_files_are_valid() {
+    for pick in PICKS {
+        let pool = signed_pipeline().await;
+        library_identity(
+            &pool,
+            test_p12("ABCDEF"),
+            &[("com.example.kite", VALID)],
+            LONG_AGO,
+        )
+        .await;
+        sqlx::query(pick).execute(&pool).await.unwrap();
+        assert_eq!(profiles(&pool).await.unwrap(), ["com.example.kite"]);
     }
 }
