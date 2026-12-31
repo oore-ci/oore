@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use crate::admin_api::{self, api_url, call, confirm, decode, format_time, get_all, print_json};
 use crate::build_commands::{Api, ApiConnectionArgs};
-use crate::cli_contract::{CliError, exit};
+use crate::cli_contract::{CliError, check_usage, exit};
 
 /// How long a token lives when `--expires` is not given.
 const DEFAULT_EXPIRY: &str = "90d";
@@ -202,7 +202,7 @@ fn expires_at(value: &str, now: i64) -> anyhow::Result<Option<i64>> {
             "--expires must be a duration such as 90d or 12h, or never: {error}"
         ))
     })?;
-    anyhow::ensure!(duration.as_secs() > 0, "--expires must be longer than zero");
+    check_usage(duration.as_secs() > 0, "--expires must be longer than zero")?;
     let seconds = i64::try_from(duration.as_secs()).unwrap_or(i64::MAX);
     Ok(Some(now.saturating_add(seconds)))
 }
@@ -273,7 +273,7 @@ fn create_body(args: &TokenCreateArgs, name: &str, now: i64) -> anyhow::Result<V
 
 async fn create(args: TokenCreateArgs) -> anyhow::Result<()> {
     let name = args.name.trim();
-    anyhow::ensure!(!name.is_empty(), "--name must not be empty");
+    check_usage(!name.is_empty(), "--name must not be empty")?;
     let mut body = create_body(&args, name, chrono::Utc::now().timestamp())?;
     let api = Api::connect(&args.connection)?;
     if let Some(apps) = body["project_ids"].as_array_mut() {
@@ -343,7 +343,7 @@ async fn resolve_service_account(api: &Api, wanted: &str) -> anyhow::Result<Stri
     let accounts = listed["users"].as_array().cloned().unwrap_or_default();
     pick_service_account(&accounts, wanted).ok_or_else(|| {
         CliError::usage(format!(
-            "no service account named or with ID {wanted}; create one in Settings > Users"
+            "no service account named or with ID {wanted}; create one with `oore user create-service-account`"
         ))
         .into()
     })

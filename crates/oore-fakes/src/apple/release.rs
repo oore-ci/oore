@@ -231,7 +231,8 @@ pub fn create_version(state: &mut State, now: i64, entity: &Entity) -> Outcome<D
     for old in carried {
         let mut attrs = Value::Object(old.attrs);
         attrs["whatsNew"] = Value::Null;
-        add_localization(db, &id, attrs);
+        let localization = add_localization(db, &id, attrs);
+        super::screenshots::carry_over(db, &old.id, &localization);
     }
     let detail = previous
         .as_ref()
@@ -454,7 +455,7 @@ pub fn create_localization(state: &mut State, entity: &Entity) -> Outcome<Done> 
     Ok(Done::Made("appStoreVersionLocalizations", id))
 }
 
-fn version_of<'a>(db: &'a Db, kind: &str, id: &str) -> Option<&'a Res> {
+pub fn version_of<'a>(db: &'a Db, kind: &str, id: &str) -> Option<&'a Res> {
     let child = db.get(kind, id)?;
     db.get("appStoreVersions", child.one("appStoreVersion")?)
 }
@@ -1085,6 +1086,13 @@ pub fn readiness(state: &State, version_id: &str) -> BTreeMap<String, Vec<Value>
         }
         if !first && localization.blank("whatsNew") {
             add(path, missing_attribute("whatsNew"));
+        }
+        for unfinished in super::screenshots::unfinished(db, &localization.id) {
+            add(
+                format!("/v1/appScreenshots/{unfinished}"),
+                state_error("The screenshot is still processing, or its processing failed.")
+                    .to_json(),
+            );
         }
     }
     match db.pointing("appStoreReviewDetails", "appStoreVersion", version_id) {

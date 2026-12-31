@@ -213,8 +213,13 @@ async fn a_token_of_a_reporter_builds_and_is_refused_the_status_once() {
         "{incidents:?}"
     );
     // The daemon's log names the role: the token has the `api` scope.
-    let log = std::fs::read_to_string(lab.oore.root().join("oored.log")).unwrap();
-    assert!(log.contains("needs at least the Developer role"), "{log}");
+    // Oore writes that line after it has stored the warning.
+    wait_for("the log line that names the role", || async {
+        let log = std::fs::read_to_string(lab.oore.root().join("oored.log")).unwrap();
+        log.contains("needs at least the Developer role")
+            .then_some(())
+    })
+    .await;
 
     // Someone gives Rita the role: the next status is taken and it clears.
     lab.gitlab.add_member(lab.project, rita, Role::Developer);

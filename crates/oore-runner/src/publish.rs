@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-use anyhow::{Context, bail};
+use anyhow::{Context, bail, ensure};
 use oore_contract::{
     GooglePlayPublishConfig, GooglePlayReleaseNotesSource, PublishPreflight, PublishStore,
     ReadinessLevel, RehearsalCheck, RunnerPublishResult,
@@ -17,6 +17,7 @@ use oore_google_play::{
 };
 
 use crate::android_outputs::{BuildFiles, find_bundle, mapping_for_bundle};
+use crate::store_images::{PlayImages, read_play_images};
 use crate::store_version::{VersionNumbering, ensure_play_version_code, fetch_play_version_codes};
 
 fn truncate_release_notes(text: &str) -> String {
@@ -124,6 +125,28 @@ pub(crate) fn read_listing_field(
         );
     }
     Ok(Some(text.to_string()))
+}
+
+/// The pictures to send with the listing, checked. None unless the file
+/// turns `screenshots` on.
+fn listing_images(
+    workspace: &Path,
+    config: &GooglePlayPublishConfig,
+) -> anyhow::Result<PlayImages> {
+    if !config.screenshots {
+        return Ok(PlayImages::default());
+    }
+    // The file cannot say otherwise, but the saved settings can make it a
+    // draft.
+    ensure!(
+        play_track_name(&config.track) == "production" && !config.draft,
+        "`screenshots` needs a release to production that is not a draft: Google Play has one store listing for all tracks, so this upload would change the public pictures"
+    );
+    let dir = config
+        .listing_dir
+        .as_deref()
+        .context("`screenshots` needs `listing_dir`, the folder with the store listing")?;
+    read_play_images(workspace, dir)
 }
 
 /// Reads the store listing in fastlane's layout: `<dir>/<locale>/title.txt`,
@@ -289,6 +312,7 @@ pub(crate) async fn publish_to_google_play(
         Some(dir) => read_play_listing_dir(workspace, dir)?,
         None => Vec::new(),
     };
+    let images = listing_images(workspace, config)?;
     let mapping = config
         .upload_mapping
         .then(|| mapping_for_bundle(&bundle))
@@ -342,6 +366,16 @@ pub(crate) async fn publish_to_google_play(
             staged_log.push(format!(
                 "[oore-publish] Updated the store listing for {}",
                 languages.join(", ")
+            ));
+        }
+        for set in &images.sets {
+            let changed = edits.replace_images(set).await?;
+            staged_log.push(format!(
+                "[oore-publish] {} {} for {} ({})",
+                if changed { "Replaced" } else { "Kept" },
+                set.image_type,
+                set.language,
+                set.files.len()
             ));
         }
         edits
@@ -546,6 +580,11 @@ pub(crate) async fn rehearse_google_play(
         ),
         None => Vec::new(),
     };
+    let images = check_or_return!(
+        listing_images(workspace, config),
+        "play_listing",
+        "Google Play would refuse the store pictures"
+    );
     let token = check_or_return!(
         access_token(http, service_account).await,
         "play_access",
@@ -593,6 +632,12 @@ pub(crate) async fn rehearse_google_play(
                 .update_listing(listing)
                 .await
                 .context("Google Play refused the store listing")?;
+        }
+        for set in &images.sets {
+            edits
+                .replace_images(set)
+                .await
+                .context("Google Play refused the store pictures")?;
         }
         edits
             .update_track(
@@ -937,5 +982,19 @@ mod tests {
         .to_string();
         assert!(error.contains("PLAY_SERVICE_ACCOUNT"), "{error}");
         fs::remove_dir_all(&root).ok();
+    }
+
+    /// The saved settings can make the file's production release a draft.
+    #[test]
+    fn a_draft_never_brings_pictures() {
+        let config = GooglePlayPublishConfig {
+            track: "production".to_string(),
+            draft: true,
+            screenshots: true,
+            listing_dir: Some("m".to_string()),
+            ..config()
+        };
+        let error = listing_images(Path::new("."), &config).err().unwrap();
+        assert!(error.to_string().contains("not a draft"), "{error}");
     }
 }
