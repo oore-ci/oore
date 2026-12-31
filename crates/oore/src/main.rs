@@ -71,6 +71,7 @@ mod managed_services;
 mod mcp_bridge;
 mod notes_commands;
 mod ops;
+mod people_commands;
 mod pipeline_credentials;
 mod release_commands;
 mod secret_commands;
@@ -240,6 +241,8 @@ enum Commands {
     Signing(signing_commands::SigningArgs),
     /// Manage tester groups
     Tester(tester_commands::TesterArgs),
+    /// List, invite and disable users, and set what they may do
+    User(people_commands::UserArgs),
     /// Read and drive store releases, tracks and release freezes
     Release(release_commands::ReleaseArgs),
     #[command(about = PromoteBuild::META.about)]
@@ -863,6 +866,8 @@ enum ProjectSubcommand {
     List(ops::OpArgs<ListApps>),
     /// Add a repository as an app, with a pipeline for each Oore file in it
     Add(store_commands::AppAddArgs),
+    /// List, add and remove the people who can open an app
+    Member(people_commands::MemberArgs),
 }
 
 #[derive(Debug, Args)]
@@ -11775,6 +11780,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Commands::Secret(args) => block_on(secret_commands::handle(args)),
         Commands::Signing(args) => block_on(signing_commands::handle(args)),
         Commands::Tester(args) => block_on(tester_commands::handle(args)),
+        Commands::User(args) => block_on(people_commands::handle_user(args)),
         Commands::Release(args) => block_on(release_commands::handle(args)),
         Commands::Promote(args) => block_on(ops::act(args)),
         Commands::Mcp(args) => block_on(mcp_bridge::handle(args)),
@@ -11796,6 +11802,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Commands::App(project) => match project.command {
             ProjectSubcommand::List(args) => block_on(ops::run(args)),
             ProjectSubcommand::Add(args) => block_on(store_commands::handle_app_add(args)),
+            ProjectSubcommand::Member(args) => block_on(people_commands::handle_member(args)),
         },
         Commands::Artifact(artifact) => match artifact.command {
             build_commands::ArtifactSubcommand::Download(args) => {

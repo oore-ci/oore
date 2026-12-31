@@ -11,6 +11,8 @@ Inviting takes an owner or admin, and an Oore that others can open: **Settings >
 2. Oore sends no email. Copy the sign-in link it shows and send it yourself.
 3. The person signs in with the same email and is active.
 
-More apps later: the app's **Settings > Access > Add**. From a terminal: `oore api invite_user` and `oore api add_project_member`.
+From a terminal: `oore user invite dana@example.com --role developer --app Kite`. A tester's role is `qa-viewer`.
+
+More apps later: the app's **Settings > Access > Add**, or `oore app member add dana@example.com --app Kite`. To end all access: `oore user disable dana@example.com`.
 
 Who has access: `[list_users]`, and per app `[list_project_members]`.

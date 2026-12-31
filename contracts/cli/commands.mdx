@@ -578,6 +578,56 @@ Add a repository as an app, with a pipeline for each Oore file in it.
 | `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
 | `--json` | Print `{"app", "pipelines"}` as JSON. |
 
+## `oore app member list`
+
+List who was added to an app. Owners and admins open every app and are not listed.
+
+| Flag | What it does |
+| --- | --- |
+| `--app <APP>` | The app, by name or ID. Required. |
+| `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
+| `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
+| `--json` | Print the daemon's response as JSON. |
+
+## `oore app member add`
+
+Add someone who has an account to an app.
+
+| Flag | What it does |
+| --- | --- |
+| `<USER>` | The user, by email or ID, or a service account by name. Required. |
+| `--app <APP>` | The app, by name or ID. Required. |
+| `--role <ROLE>` | What they may do in the app. Without it a developer joins as developer and a tester as viewer. One of `maintainer`, `developer`, `viewer`. |
+| `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
+| `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
+| `--json` | Print the membership as JSON. |
+
+## `oore app member set-role`
+
+Change what a member may do in an app.
+
+| Flag | What it does |
+| --- | --- |
+| `<USER>` | The member, by email or ID, or a service account by name. Required. |
+| `<ROLE>` | The new role. Required. One of `maintainer`, `developer`, `viewer`. |
+| `--app <APP>` | The app, by name or ID. Required. |
+| `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
+| `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
+| `--json` | Print the membership as JSON. |
+
+## `oore app member remove`
+
+Take an app away from a member. Their account stays.
+
+| Flag | What it does |
+| --- | --- |
+| `<USER>` | The member, by email or ID, or a service account by name. Required. |
+| `--app <APP>` | The app, by name or ID. Required. |
+| `-y, --yes` | Remove without asking. Required when no terminal is attached. |
+| `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
+| `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
+| `--json` | Print `{"removed": true}` as JSON. |
+
 ## `oore artifact download`
 
 Download one build file, by the ID `oore build artifacts` prints.
@@ -946,6 +996,78 @@ Delete a tester group. Builds already sent stay installable.
 | `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
 | `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
 | `--json` | Print `{"deleted": true}` as JSON. |
+
+## `oore user list`
+
+List the people and service accounts on this Oore.
+
+| Flag | What it does |
+| --- | --- |
+| `--search <TEXT>` | Only users whose email, name, role or status has this text. |
+| `--service-accounts` | Only service accounts. |
+| `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
+| `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
+| `--json` | Print the daemon's response as JSON. |
+
+## `oore user invite`
+
+Give someone an account, and the apps they work on. Oore sends no email.
+
+| Flag | What it does |
+| --- | --- |
+| `<EMAIL>` | The email they will sign in with. Required. |
+| `--role <ROLE>` | What they may do on this Oore. Required. One of `admin`, `developer`, `qa-viewer`. |
+| `--app <APP>` | An app to add them to, by name or ID. Repeat for several. A developer joins as developer, a tester as viewer. |
+| `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
+| `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
+| `--json` | Print the user and their app memberships as JSON. |
+
+## `oore user create-service-account`
+
+Create a service account: it cannot sign in, and acts through API tokens.
+
+| Flag | What it does |
+| --- | --- |
+| `<NAME>` | A name that says what it is for, such as "deploy-bot". Required. |
+| `--role <ROLE>` | What it may do on this Oore. Required. One of `admin`, `developer`, `qa-viewer`. |
+| `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
+| `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
+| `--json` | Print the account as JSON. |
+
+## `oore user set-role`
+
+Change what a user may do on this Oore.
+
+| Flag | What it does |
+| --- | --- |
+| `<USER>` | The user, by email or ID, or a service account by name. Required. |
+| `<ROLE>` | The new role. Required. One of `admin`, `developer`, `qa-viewer`. |
+| `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
+| `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
+| `--json` | Print the user as JSON. |
+
+## `oore user disable`
+
+Stop a user's access at once. Ends their sessions and revokes their API tokens.
+
+| Flag | What it does |
+| --- | --- |
+| `<USER>` | The user, by email or ID, or a service account by name. Required. |
+| `-y, --yes` | Disable without asking. Required when no terminal is attached. |
+| `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
+| `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
+| `--json` | Print `{"disabled": true}` as JSON. |
+
+## `oore user enable`
+
+Let a disabled user back in. Revoked API tokens stay revoked.
+
+| Flag | What it does |
+| --- | --- |
+| `<USER>` | The user, by email or ID, or a service account by name. Required. |
+| `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
+| `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
+| `--json` | Print the user as JSON. |
 
 ## `oore release list`
 

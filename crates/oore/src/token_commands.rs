@@ -288,7 +288,7 @@ async fn resolve_service_account(api: &Api, wanted: &str) -> anyhow::Result<Stri
     let accounts = listed["users"].as_array().cloned().unwrap_or_default();
     pick_service_account(&accounts, wanted).ok_or_else(|| {
         CliError::usage(format!(
-            "no service account named or with ID {wanted}; create one in Settings > Users"
+            "no service account named or with ID {wanted}; create one with `oore user create-service-account`"
         ))
         .into()
     })

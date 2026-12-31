@@ -353,3 +353,24 @@ fn a_rejected_login_token_exits_4() {
     assert_eq!(output.status.code(), Some(4), "{output:?}");
     assert_eq!(stderr_json(&output)["code"], "unauthorized");
 }
+
+#[test]
+fn a_user_is_named_by_email_not_by_the_name_another_person_chose() {
+    let mallory = r#"{"id":"u1","email":"mallory@example.com","display_name":"dana@example.com","role":"developer","status":"active","created_at":1,"updated_at":1}"#;
+    let dana = r#"{"id":"u2","email":"dana@example.com","role":"qa_viewer","status":"active","created_at":1,"updated_at":1}"#;
+    let (url, heads) = server(
+        "200 OK",
+        &[
+            &format!(r#"{{"users":[{mallory},{dana}],"total":2}}"#),
+            &format!(r#"{{"user":{dana}}}"#),
+        ],
+    );
+    let output = oore(
+        &["user", "set-role", "Dana@example.com", "developer"],
+        &[("OORE_URL", &url), ("OORE_TOKEN", "oore_test")],
+    );
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    heads.recv().unwrap();
+    let change = heads.recv().unwrap();
+    assert!(change.starts_with("PATCH /v1/users/u2/role "), "{change}");
+}
