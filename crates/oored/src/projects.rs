@@ -859,22 +859,11 @@ pub async fn delete_project(
         ));
     }
 
-    // As for a pipeline: the store would go on with a rollout nobody watches.
-    let releases_in_progress: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM releases r JOIN builds b ON b.id = r.build_id \
-         WHERE b.project_id = ?1 AND r.state NOT IN ('complete', 'failed', 'halted')",
+    crate::releases::refuse_while_releasing(
+        &mut tx,
+        crate::releases::ReleaseOwner::App(&project_id),
     )
-    .bind(&project_id)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(map_store_error("Failed to delete project"))?;
-    if releases_in_progress > 0 {
-        return Err(conflict(
-            "releases_in_progress",
-            "Cannot delete an app while one of its releases is in progress. \
-             Halt or complete the release, or wait for the store to finish, first.",
-        ));
-    }
+    .await?;
 
     let artifact_paths: Vec<String> = sqlx::query_scalar(
         "SELECT DISTINCT a.file_path FROM artifacts a \

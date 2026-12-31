@@ -794,6 +794,58 @@ pub(crate) fn row_to_release(row: &SqliteRow) -> Result<Release, ReleaseError> {
     Ok(release)
 }
 
+/// What someone is about to delete, with the releases that belong to it.
+pub(crate) enum ReleaseOwner<'a> {
+    App(&'a str),
+    Pipeline(&'a str),
+}
+
+/// Refuses to delete an app or a pipeline while a store is still working on a
+/// release of it, or while one is being promoted: nothing in Oore would watch
+/// it any more. A halted release moves only when someone resumes it, and a
+/// rejected one reaches nobody and may never end, so neither is in the way.
+pub(crate) async fn refuse_while_releasing(
+    connection: &mut sqlx::SqliteConnection,
+    owner: ReleaseOwner<'_>,
+) -> Result<(), ApiFailure> {
+    // A release found in the store has no build, so it names its app and
+    // pipeline itself.
+    let (what, id, query) = match owner {
+        ReleaseOwner::App(id) => (
+            "an app",
+            id,
+            "SELECT EXISTS (SELECT 1 FROM releases WHERE project_id = ?1 \
+               AND state NOT IN ('complete', 'failed', 'halted', 'rejected')) \
+             OR EXISTS (SELECT 1 FROM environment_promotions \
+               WHERE project_id = ?1 AND state = 'promoting')",
+        ),
+        ReleaseOwner::Pipeline(id) => (
+            "a pipeline",
+            id,
+            "SELECT EXISTS (SELECT 1 FROM releases r LEFT JOIN builds b ON b.id = r.build_id \
+               WHERE COALESCE(b.pipeline_id, r.pipeline_id) = ?1 \
+               AND r.state NOT IN ('complete', 'failed', 'halted', 'rejected')) \
+             OR EXISTS (SELECT 1 FROM environment_promotions p JOIN builds b ON b.id = p.build_id \
+               WHERE b.pipeline_id = ?1 AND p.state = 'promoting')",
+        ),
+    };
+    let going: bool = sqlx::query_scalar(query)
+        .bind(id)
+        .fetch_one(connection)
+        .await
+        .map_err(store_err("Failed to check the releases in progress"))?;
+    if going {
+        return Err(conflict(
+            "releases_in_progress",
+            format!(
+                "Cannot delete {what} while one of its releases is in progress. \
+                 Halt or complete the release, or wait for the store to finish, first."
+            ),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) async fn load_release<'e>(
     executor: impl sqlx::SqliteExecutor<'e>,
     release_id: &str,

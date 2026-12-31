@@ -192,6 +192,26 @@ async fn an_app_or_pipeline_is_not_deleted_while_a_release_of_it_is_in_progress(
     assert_eq!(w.kept().await, before);
     assert_eq!(w.stored(), ["coin.apk", "kite.apk"]);
 
+    // A promotion the store is asked for right now has no release yet.
+    set_state("complete").await;
+    w.exec(
+        "INSERT INTO project_environments (id, project_id, env_key, name, store, track, created_at, updated_at) \
+         VALUES ('live', 'p1', 'live', 'Live', 'google_play', 'production', 0, 0)",
+    )
+    .await;
+    w.exec(
+        "INSERT INTO environment_promotions \
+           (id, project_id, build_id, environment_id, source_release_id, state, created_at, updated_at) \
+         VALUES ('go', 'p1', 'b1', 'live', 'r1', 'promoting', 0, 0)",
+    )
+    .await;
+    for path in ["/v1/projects/p1", "/v1/pipelines/pl1"] {
+        let (status, refused) = w.delete("lead", path).await;
+        assert_eq!(status, 409, "{path} during a promotion: {refused}");
+    }
+    w.exec("UPDATE environment_promotions SET state = 'completed'")
+        .await;
+
     // Halted, nothing goes on in the store. The rollout of the other app,
     // which is still rolling, does not count.
     set_state("halted").await;
@@ -218,4 +238,30 @@ async fn only_an_apps_maintainers_and_admins_delete_it_or_its_pipelines() {
         assert_eq!(status, 200, "{path}: {answer}");
     }
     assert!(w.stored().is_empty());
+}
+
+#[tokio::test]
+async fn a_rollout_found_in_the_store_counts_and_a_rejected_release_does_not() {
+    let w = world().await;
+    // Found in the store: it has no build here.
+    w.exec(
+        "INSERT INTO releases (id, project_id, pipeline_id, store, track, state, origin, created_at, updated_at) \
+         VALUES ('found', 'p1', 'pl1', 'google_play', 'production', 'rolling', 'adopted', 0, 0)",
+    )
+    .await;
+    w.finish_with_output("mac", "b1", "kite.apk").await;
+    for path in ["/v1/projects/p1", "/v1/pipelines/pl1"] {
+        let (status, refused) = w.delete("lead", path).await;
+        assert_eq!(
+            (status, &refused["code"]),
+            (409, &json!("releases_in_progress")),
+            "{path}: {refused}"
+        );
+    }
+    // The store refused it, and nothing in Oore can end it.
+    w.exec("UPDATE releases SET state = 'rejected'").await;
+    for path in ["/v1/pipelines/pl1", "/v1/projects/p1"] {
+        let (status, answer) = w.delete("lead", path).await;
+        assert_eq!(status, 200, "{path}: {answer}");
+    }
 }
