@@ -73,7 +73,7 @@ fn validate_retention_limits(
         return Err(bad_request(
             "validation_error",
             format!(
-                "keep_statuses may only contain: {}",
+                "keep_statuses may only contain: {}, {EXPIRED}",
                 TERMINAL_BUILD_STATUSES.join(", ")
             ),
         ));
@@ -82,8 +82,24 @@ fn validate_retention_limits(
     Ok(())
 }
 
+/// Keeps builds that expired before Oore recorded what they had ended with.
+const EXPIRED: &str = "expired";
+
 fn is_kept_status(status: &str) -> bool {
-    TERMINAL_BUILD_STATUSES.contains(&status)
+    TERMINAL_BUILD_STATUSES.contains(&status) || status == EXPIRED
+}
+
+/// A stored policy as a client may send it back. Any word and any number
+/// could be stored before: a word that keeps nothing is left out, and a day
+/// count past the limit, which no build reaches either way, reads as the
+/// limit.
+fn sendable(days: &mut Option<i64>, keep_statuses: Option<&mut Vec<String>>) {
+    if let Some(days) = days {
+        *days = (*days).min(MAX_RETENTION_DAYS);
+    }
+    if let Some(keep) = keep_statuses {
+        keep.retain(|status| is_kept_status(status));
+    }
 }
 
 async fn project_pool_with_permission(
@@ -205,9 +221,8 @@ pub async fn get_retention_policy(
         "internal_error",
         "Failed to load retention policy",
     ))?;
-    // Any word could be stored before. One that keeps nothing is left out, so
-    // that a client can send back what it read.
-    policy.keep_statuses.retain(|status| is_kept_status(status));
+    sendable(&mut policy.max_age_days, Some(&mut policy.keep_statuses));
+    sendable(&mut policy.artifact_ttl_days, None);
 
     Ok(Json(RetentionPolicyResponse { policy }))
 }
@@ -315,7 +330,8 @@ pub async fn get_project_retention(
         "internal_error",
         "Failed to load retention policy",
     ))?;
-    global.keep_statuses.retain(|status| is_kept_status(status));
+    sendable(&mut global.max_age_days, Some(&mut global.keep_statuses));
+    sendable(&mut global.artifact_ttl_days, None);
 
     let mut project_override =
         load_project_override(&pool, &project_id)
@@ -325,11 +341,8 @@ pub async fn get_project_retention(
                 "Failed to load project retention override",
             ))?;
 
-    if let Some(keep) = project_override
-        .as_mut()
-        .and_then(|ovr| ovr.keep_statuses.as_mut())
-    {
-        keep.retain(|status| is_kept_status(status));
+    if let Some(ovr) = project_override.as_mut() {
+        sendable(&mut ovr.max_age_days, ovr.keep_statuses.as_mut());
     }
 
     if let Some(ovr) = project_override {
@@ -580,12 +593,14 @@ mod tests {
             }
             answers
         };
-        for keep in [json!([]), results.clone()] {
+        // `expired` keeps builds that expired before Oore recorded what they
+        // had ended with.
+        for keep in [json!([]), json!(["expired"]), results.clone()] {
             for (status, answer) in set(keep).await {
                 assert_eq!(status, 200, "{answer}");
             }
         }
-        for word in ["success", "Succeeded", "running", "expired", ""] {
+        for word in ["success", "Succeeded", "running", "Expired", ""] {
             for (status, answer) in set(json!(["failed", word])).await {
                 assert_eq!(status, 400, "{word:?}: {answer}");
                 assert_eq!(answer["code"], "validation_error");
@@ -596,21 +611,32 @@ mod tests {
         let (_, app) = call(&daemon, "admin", "GET", APP, None).await;
         assert_eq!(app["override_fields"]["keep_statuses"], results);
 
-        // A word stored before that never kept a build. Reading leaves it out,
-        // so that a client can send back what it read.
+        // What could be stored before: a word that never kept a build, and
+        // an age no build reaches. Reading leaves the word out and gives the
+        // age as the limit, so that a client can send back what it read, and
+        // a word that does keep builds stays.
         for table in ["retention_policy", "project_retention_overrides"] {
             sqlx::query(sqlx::AssertSqlSafe(format!(
-                "UPDATE {table} SET keep_statuses = '[\"success\",\"failed\"]'"
+                "UPDATE {table} SET max_age_days = 40000, \
+                 keep_statuses = '[\"success\",\"expired\",\"failed\"]'"
             )))
             .execute(&daemon.pool)
             .await
             .unwrap();
         }
+        sqlx::query("UPDATE retention_policy SET artifact_ttl_days = 40000")
+            .execute(&daemon.pool)
+            .await
+            .unwrap();
+        let kept = json!(["expired", "failed"]);
         let (_, instance) = call(&daemon, "admin", "GET", INSTANCE, None).await;
-        assert_eq!(instance["policy"]["keep_statuses"], json!(["failed"]));
+        assert_eq!(instance["policy"]["keep_statuses"], kept);
+        assert_eq!(instance["policy"]["max_age_days"], 36_500);
+        assert_eq!(instance["policy"]["artifact_ttl_days"], 36_500);
         let (_, app) = call(&daemon, "admin", "GET", APP, None).await;
         for part in ["effective", "override_fields"] {
-            assert_eq!(app[part]["keep_statuses"], json!(["failed"]), "{app}");
+            assert_eq!(app[part]["keep_statuses"], kept, "{app}");
+            assert_eq!(app[part]["max_age_days"], 36_500, "{app}");
         }
         for (path, body) in [
             (INSTANCE, &instance["policy"]),

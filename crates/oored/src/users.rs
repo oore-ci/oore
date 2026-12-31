@@ -328,27 +328,16 @@ pub async fn invite_user(
 
     let pool = &state.db;
 
-    // Sign-in matches an email whatever its case, so one address is one account.
-    let count: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE lower(email) = lower(?1)")
-            .bind(email)
-            .fetch_one(pool)
-            .await
-            .map_err(map_store_error("Failed to check user"))?;
-
-    if count > 0 {
-        return Err(conflict(
-            "email_exists",
-            "A user with this email already exists",
-        ));
-    }
-
     let user_id = Uuid::new_v4().to_string();
     let now = now_unix();
 
-    sqlx::query(
+    // Sign-in matches an email whatever its case, so one address is one
+    // account. Checked by the insert itself: two invitations at the same
+    // moment cannot both find the address free.
+    let invited = sqlx::query(
         "INSERT INTO users (id, email, oidc_subject, display_name, role, status, invited_by, created_at, updated_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, 'invited', ?6, ?7, ?7)",
+         SELECT ?1, ?2, ?3, ?4, ?5, 'invited', ?6, ?7, ?7 \
+         WHERE NOT EXISTS (SELECT 1 FROM users WHERE lower(email) = lower(?2))",
     )
     .bind(&user_id)
     .bind(email)
@@ -360,6 +349,12 @@ pub async fn invite_user(
     .execute(pool)
     .await
     .map_err(map_store_error("Failed to create user"))?;
+    if invited.rows_affected() == 0 {
+        return Err(conflict(
+            "email_exists",
+            "A user with this email already exists",
+        ));
+    }
 
     let details = serde_json::json!({
         "email": email,
@@ -1079,6 +1074,23 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(stored, "Mina@Example.com");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_invitations_at_once_make_one_account() {
+        let d = daemon().await;
+        let owner = d.session("own").await;
+        for round in 0..10 {
+            let lower = format!("pair{round}@example.com");
+            let upper = format!("PAIR{round}@example.com");
+            let (one, two) = tokio::join!(
+                d.invite(&owner, &lower, "developer"),
+                d.invite(&owner, &upper, "developer"),
+            );
+            let mut answers = [one.0, two.0];
+            answers.sort_unstable();
+            assert_eq!(answers, [201, 409], "round {round}");
+        }
     }
 
     #[tokio::test]
