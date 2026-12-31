@@ -153,7 +153,10 @@ impl Op for WaitForBuild {
             if steps.follow(cx, &build, pause).await? {
                 build = match self.fetch(cx, id, None).await {
                     Err(error) if passes(&error, &mut misses) => build,
-                    answer => answer?,
+                    answer => {
+                        misses = 0;
+                        answer?
+                    }
                 };
                 continue;
             }
@@ -490,6 +493,27 @@ mod tests {
             }
             let (out, _) = run(&wait(false), &api, None).await;
             assert!(matches!(out, Waited::Settled { .. }));
+        }
+
+        // Errors that are far apart are never "in a row", with or without a
+        // log to follow.
+        for log_is_open in [false, true] {
+            let mut answers = Vec::new();
+            for change in 1..=(MISSES_ALLOWED as i64 + 1) {
+                answers.extend([build("running", change), Value::Null]);
+            }
+            answers.push(build("succeeded", 99));
+            let api = Script::new(answers);
+            if log_is_open {
+                let quiet = |_| ServerEvent {
+                    event: "quiet".into(),
+                    data: String::new(),
+                    id: None,
+                };
+                *api.events.lock().unwrap() = [(0..40).map(quiet).collect()].into();
+            }
+            let (out, _) = run(&wait(false), &api, None).await;
+            assert!(matches!(out, Waited::Settled { .. }), "{log_is_open}");
         }
 
         // A server that stays down is still an error.
