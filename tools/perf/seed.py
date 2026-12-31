@@ -67,7 +67,7 @@ def logs(b,n):
     for i in range(n):
         s=steps[min(i//per,len(steps)-1)]
         c=f'[oore] step {s} started' if i%per==0 else f'{i:05} Compiling package:example_{i%313}/src/widgets/view_{i%977}.dart (cached: false) in {i%97}ms'
-        yield U('l',b,i),bid,i,c,'stdout' if i%50 else 'stderr',now
+        yield U('l',b,i),bid,i,c,'stdout' if i%50 else 'stderr',now-3600 # past the wait before packing
 for j in range(NB): 
     n=9990 if j>=NB-NL-20 else 200 if j>=NB-NL*40 else 0
     if n: many("INSERT INTO build_logs(id,build_id,sequence,content,stream,created_at) VALUES(?,?,?,?,?,?)",logs(j,n))

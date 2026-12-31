@@ -68,22 +68,29 @@ was slower than master with a date filter, so only unfiltered totals use it.
 
 ## Log packs
 
-Measured on 31 December 2026 on the huge instance (60,000 builds, 6,780 with
-full logs), a daemon without packs against one with them, each on its own copy
-of the database. Medians in milliseconds; every answer compared byte for byte.
+Measured on 31 December 2026 on the huge instance (60,000 builds, 6,780 of
+them finished with a log, 3.0 million lines), a daemon without packs (master at
+0dafadb) against one with them, each on its own copy of the database. 4 shared
+cores, Linux, median of 15 (min-max) in ms. Every log answer was the same byte
+for byte, also for 960 more requests over 160 builds.
 
-| What                                  | Without packs | With packs    |
-| ------------------------------------- | ------------- | ------------- |
-| Log lines in the database             | 1,100 MB      | 48 MB         |
-| `oore backup`                         | 8.3 s, 384 MB | 3.2 s, 146 MB |
-| `/v1/builds/{id}/logs?tail=100`       | 63.7          | 5.5           |
-| One step of a log, and a search in it | about 64      | 7.5           |
-| Diagnosis                             | 117           | 21.5          |
-| Failure hint                          | 59            | 18            |
-| `/v1/builds/{id}/logs?limit=5000`     | 11.4          | 6.7           |
-| Packing all 6,780 builds, once        |               | 166 s         |
+| What                                          | Without packs       | With packs       |
+| --------------------------------------------- | ------------------- | ---------------- |
+| `/v1/builds/{id}/logs?tail=100`               | 68.0 (61.2-71.9)    | 7.0 (6.7-9.7)    |
+| `/v1/builds/{id}/logs?step=test`              | 66.1 (60.1-69.5)    | 9.6 (9.4-44.8)   |
+| `/v1/builds/{id}/logs?search=compiling`       | 68.2 (59.3-73.0)    | 10.3 (10.0-11.0) |
+| `/v1/builds/{id}/diagnosis`                   | 131.0 (123.3-136.0) | 28.6 (28.3-49.9) |
+| `/v1/builds/{id}/failure-hint`                | 74.1 (64.3-77.3)    | 24.5 (24.1-61.9) |
+| `/v1/builds/{id}/logs?limit=5000`             | 15.3 (14.1-17.7)    | 9.7 (9.2-11.3)   |
+| `/v1/builds/{id}/logs`, 1,000 lines at line 9,000 | 8.7 (8.1-9.4)   | 7.0 (6.9-7.3)    |
+| Log lines of the finished builds              | 1,100 MB            | 48 MB            |
+| `VACUUM INTO`, the slow part of a backup (3 runs) | 3.4 s (3.4-3.6) | 1.8 s (1.7-1.9)  |
+| Packing all 6,780 builds, once                |                     | about 3 minutes  |
 
 A page of a running build's log is about 1 ms slower. A line that arrives for a
-packed build unpacks it first, about 100 ms. The seeded logs have no step
-markers, so the step and failure hint rows read emptier bodies than real builds
-give. The database file shrinks only after `VACUUM`.
+packed build unpacks it first, about 100 ms. The seeded builds have no failed
+step of their own, so the step and failure hint rows read emptier bodies than
+real builds give. Most of the space goes to ids and indexes of each row, not to
+text, so real logs should shrink by a similar factor. That is an estimate from
+one Cargo test log (about 16 times), not a measurement of a real install. The
+database file shrinks only after `VACUUM`.
