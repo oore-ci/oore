@@ -1894,10 +1894,16 @@ fn load_cli_config() -> anyhow::Result<CliConfigFile> {
     if !path.exists() {
         return Ok(CliConfigFile::default());
     }
-    let raw = fs::read_to_string(&path)
-        .with_context(|| format!("failed to read CLI config {}", path.display()))?;
-    serde_json::from_str::<CliConfigFile>(&raw)
-        .with_context(|| format!("failed to parse CLI config {}", path.display()))
+    // The file holds only the server's address and the sign-in, so deleting it
+    // always repairs it, also when another user of the machine owns it.
+    let broken = |what: &str| {
+        format!(
+            "failed to {what} CLI config {}. Delete that file, then run `oore login` again",
+            path.display()
+        )
+    };
+    let raw = fs::read_to_string(&path).with_context(|| broken("read"))?;
+    serde_json::from_str::<CliConfigFile>(&raw).with_context(|| broken("parse"))
 }
 
 fn save_cli_config(cfg: &CliConfigFile) -> anyhow::Result<PathBuf> {

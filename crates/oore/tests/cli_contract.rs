@@ -457,3 +457,24 @@ fn approving_needs_a_person_at_a_terminal() {
     let yes = oore(&["approval", "approve", "a1", "--yes"], &[]);
     assert_eq!(yes.status.code(), Some(64), "{yes:?}");
 }
+
+#[test]
+fn a_damaged_config_file_says_how_to_repair_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("cli.json");
+    std::fs::write(&config, "{\"daemon_url\": \"http").unwrap();
+    let output = oore(
+        &["logout"],
+        &[("OORE_CONFIG_FILE", &config.display().to_string())],
+    );
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr).replace('\n', " ");
+    assert!(stderr.contains("Delete that file"), "{stderr}");
+    assert!(stderr.contains("oore login"), "{stderr}");
+    std::fs::remove_file(&config).unwrap();
+    let output = oore(
+        &["logout"],
+        &[("OORE_CONFIG_FILE", &config.display().to_string())],
+    );
+    assert!(output.status.success());
+}
