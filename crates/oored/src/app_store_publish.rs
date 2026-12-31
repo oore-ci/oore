@@ -1520,14 +1520,30 @@ async fn apply_step(deps: ReleaseDeps<'_>, link: &LinkRow, step: Step) -> anyhow
             store_readiness::forget_refusals(deps.pool, &project_id, &link.bundle_id).await?;
         }
     }
-    // Apple's status first: what the release offers depends on it, and a
-    // page that loads the release on its change of state must see both.
-    if let Some(status) = &step.store_status {
-        sqlx::query("UPDATE app_store_release_links SET store_status = ?1 WHERE release_id = ?2")
-            .bind(status)
-            .bind(&link.release_id)
-            .execute(deps.pool)
-            .await?;
+    // What Apple said first: what the release offers and can do depends on it,
+    // and whoever sees its change of state must find it.
+    let news = [
+        &step.store_status,
+        &step.asc_app_id,
+        &step.asc_build_id,
+        &step.asc_version_id,
+    ];
+    if news.into_iter().any(Option::is_some) {
+        sqlx::query(
+            "UPDATE app_store_release_links
+             SET store_status = COALESCE(?1, store_status),
+                 asc_app_id = COALESCE(?2, asc_app_id),
+                 asc_build_id = COALESCE(?3, asc_build_id),
+                 asc_version_id = COALESCE(?4, asc_version_id)
+             WHERE release_id = ?5",
+        )
+        .bind(step.store_status)
+        .bind(step.asc_app_id)
+        .bind(step.asc_build_id)
+        .bind(step.asc_version_id)
+        .bind(&link.release_id)
+        .execute(deps.pool)
+        .await?;
     }
     if let Some((target, target_fraction, reason)) = transition
         && !state_matches(
@@ -1605,26 +1621,18 @@ async fn apply_step(deps: ReleaseDeps<'_>, link: &LinkRow, step: Step) -> anyhow
     sqlx::query(
         "UPDATE app_store_release_links
          SET stage = COALESCE(?1, stage),
-             asc_app_id = COALESCE(?2, asc_app_id),
-             asc_build_id = COALESCE(?3, asc_build_id),
-             asc_version_id = COALESCE(?4, asc_version_id),
-             store_status = COALESCE(?8, store_status),
              last_error = NULL,
              failing_since = NULL,
              notified_error = NULL,
-             remapped_at = COALESCE(remapped_at, ?6),
-             next_poll_at = ?5,
-             updated_at = ?6
-         WHERE release_id = ?7",
+             remapped_at = COALESCE(remapped_at, ?3),
+             next_poll_at = ?2,
+             updated_at = ?3
+         WHERE release_id = ?4",
     )
     .bind(stage.map(Stage::as_str))
-    .bind(step.asc_app_id)
-    .bind(step.asc_build_id)
-    .bind(step.asc_version_id)
     .bind(now + next_poll_in)
     .bind(now)
     .bind(&link.release_id)
-    .bind(step.store_status)
     .execute(deps.pool)
     .await?;
     Ok(())
@@ -2805,6 +2813,29 @@ mod tests {
             assert_eq!(loaded.store_status.as_deref(), Some(expected));
             assert_eq!(loaded.state, ReleaseState::InReview);
         }
+    }
+
+    /// "Pull from review" is offered from the change of state on, and needs
+    /// the version's ID.
+    #[tokio::test]
+    async fn a_release_changes_state_only_once_its_apple_ids_are_stored() {
+        let ctx = MonitorCtx::new().await;
+        let (release, link) = ctx.app_store_release(ReleaseState::Processing, 0.0).await;
+        for sql in [
+            "UPDATE app_store_release_links SET asc_version_id = NULL",
+            "CREATE TRIGGER too_early BEFORE UPDATE OF state ON releases \
+             WHEN EXISTS (SELECT 1 FROM app_store_release_links WHERE asc_version_id IS NULL) \
+             BEGIN SELECT RAISE(ABORT, 'no version ID yet'); END",
+        ] {
+            sqlx::query(sql).execute(&ctx.pool).await.unwrap();
+        }
+        let step = Step {
+            transition: Some((ReleaseState::InReview, None, "Submitted".into())),
+            asc_version_id: Some("version1".into()),
+            ..Default::default()
+        };
+        apply_step(ctx.deps(), &link, step).await.unwrap();
+        assert_eq!(ctx.load(&release.id).await.state, ReleaseState::InReview);
     }
 
     #[tokio::test]
