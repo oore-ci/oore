@@ -545,6 +545,25 @@ async fn a_rollout_change_play_holds_for_manual_review_is_blocked_until_someone_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_rollout_change_google_rejects_leaves_the_release_where_users_have_it() {
+    let google = Google::start().await;
+    let (setup, id) = a_release_at_ten_percent(&google).await;
+    let owner = &setup.owner;
+    google.play.require_manual_review(PACKAGE, true);
+    owner
+        .act_ok(&id, "raise", json!({ "fraction": 0.25 }))
+        .await;
+
+    let rejected = owner.act_ok(&id, "mark_rejected", nothing()).await;
+
+    assert_eq!(shown(&rejected), ("rolling", 0.1));
+    assert_eq!(rejected["auto_rollout"], false, "{rejected}");
+    assert_eq!(commits(&google), 2, "marking it tells Google nothing");
+    let actions = rejected["allowed_actions"].as_array().expect("actions");
+    assert!(actions.contains(&json!("halt")), "{rejected}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_halt_play_holds_for_manual_review_still_stops_oore_from_driving_the_rollout() {
     let google = Google::start().await;
     let (setup, id) = a_release_at_ten_percent(&google).await;
