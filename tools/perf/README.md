@@ -94,3 +94,6 @@ real builds give. Most of the space goes to ids and indexes of each row, not to
 text, so real logs should shrink by a similar factor. That is an estimate from
 one Cargo test log (about 16 times), not a measurement of a real install. The
 database file shrinks only after `VACUUM`.
+
+To go back to a daemon from before migration 141, stop `oored`, copy `oore.db`,
+and run `python3 tools/unpack-build-logs.py oore.db`.
