@@ -264,7 +264,8 @@ pub struct OperatorRequestEnvelope {
     pub request: OperatorRequest,
 }
 
-/// Closed capability document for daemon-managed local runners.
+/// Closed capability document for daemon-managed local runners. The CLI picks
+/// these fields by name in `managed_runner_capabilities`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ManagedRunnerCapabilities {
