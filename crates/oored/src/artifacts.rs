@@ -709,6 +709,9 @@ pub async fn download_local_artifact(
 }
 
 #[cfg(test)]
+pub(crate) mod upload_tests;
+
+#[cfg(test)]
 mod migration_tests {
     use sqlx::SqlitePool;
 
