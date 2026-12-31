@@ -6,13 +6,15 @@
 //! The file only names credentials. Which identity a build really signs with
 //! can still change in Oore: a pipeline's workflow settings can pick another
 //! identity or turn publishing off, and the iOS export method follows the
-//! identity's profiles. Offline, the CLI shows what the file names.
+//! identity's profiles. Offline, the CLI shows what the file names. With
+//! `--pipeline`, `validate` applies those settings first, as the daemon does.
 
 use std::collections::BTreeSet;
 
 use oore_contract::{
-    BuildPlatform, IosExportMethod, ListProjectEnvironmentsResponse, ListSecretsResponse,
-    ListSigningIdentitiesResponse, PipelineDetailResponse, PipelinePlan, PlanRequest, ReleaseStore,
+    BuildPlatform, IosExportMethod, ListPipelineWorkflowSettingsResponse,
+    ListProjectEnvironmentsResponse, ListSecretsResponse, ListSigningIdentitiesResponse,
+    PipelineDetailResponse, PipelinePlan, PipelineWorkflowSettings, PlanRequest, ReleaseStore,
     RepositoryConfig, SigningIdentity, SigningIdentityKind, parse_secret_references,
 };
 
@@ -57,13 +59,23 @@ pub(crate) fn named_identities(
     config: &RepositoryConfig,
     plan: &PipelinePlan,
 ) -> Vec<NamedIdentity> {
+    let mut named = signing_names(config, plan);
+    named.retain(|named| match named.platform {
+        "android" => plan.platforms.contains(&BuildPlatform::Android),
+        _ => plan.platforms.contains(&BuildPlatform::Ios),
+    });
+    named
+}
+
+/// Every identity a plan names. The daemon looks up each of them when it
+/// creates a build, also for a platform the workflow does not build.
+fn signing_names(config: &RepositoryConfig, plan: &PipelinePlan) -> Vec<NamedIdentity> {
     [
-        ("android", BuildPlatform::Android, &plan.signing.android),
-        ("ios", BuildPlatform::Ios, &plan.signing.ios),
+        ("android", &plan.signing.android),
+        ("ios", &plan.signing.ios),
     ]
     .into_iter()
-    .filter(|(_, platform, _)| plan.platforms.contains(platform))
-    .filter_map(|(platform, _, name)| {
+    .filter_map(|(platform, name)| {
         let name = name.as_deref()?.trim();
         Some(NamedIdentity {
             platform,
@@ -206,6 +218,8 @@ pub(crate) struct ProjectCredentials {
     pub pipeline_listed: bool,
     /// The workflow the named pipeline picks. `None` when it runs them all.
     pub pipeline_workflow: Option<String>,
+    /// What the named pipeline puts in place of the file, per workflow.
+    pub workflow_settings: Vec<PipelineWorkflowSettings>,
     pub instance_listed: bool,
     /// The app's environments by key and store, when the session may list
     /// them.
@@ -257,6 +271,16 @@ pub(crate) fn check_credentials(
     let mut secrets = BTreeSet::new();
     let mut environments = BTreeSet::new();
     for plan in plans {
+        let settings = project
+            .workflow_settings
+            .iter()
+            .find(|settings| Some(settings.workflow.as_str()) == plan.workflow.as_deref());
+        let publishes = settings.is_none_or(|settings| settings.publish_enabled != Some(false));
+        let scope = plan
+            .workflow
+            .as_deref()
+            .map(|workflow| format!("workflow {workflow}"))
+            .unwrap_or_else(|| "the file".to_string());
         // A key that fails the file's own checks is already reported.
         for planned in plan
             .publish
@@ -301,7 +325,33 @@ pub(crate) fn check_credentials(
                 Some(_) => {}
             }
         }
-        for named in named_identities(config, plan) {
+        // As the daemon does when it creates the build: an identity the
+        // pipeline picks replaces the one the file names.
+        let mut named = signing_names(config, plan);
+        let picks = settings.map(|settings| {
+            [
+                ("android", &settings.android_identity_id),
+                ("ios", &settings.ios_identity_id),
+            ]
+        });
+        for (platform, picked) in picks.into_iter().flatten() {
+            let Some(picked) = picked else { continue };
+            named.retain(|named| named.platform != platform);
+            match project.identities.iter().find(|i| i.id == *picked) {
+                Some(identity) => named.push(NamedIdentity {
+                    platform,
+                    name: identity.name.clone(),
+                    field: format!("the pipeline's {platform} setting for {scope}"),
+                }),
+                None => push_once(
+                    &mut outcome.errors,
+                    format!(
+                        "the pipeline's {platform} setting for {scope} picks a signing identity that app {project_id} no longer has"
+                    ),
+                ),
+            }
+        }
+        for named in named {
             identities.insert(named.name.clone());
             let expected = match named.platform {
                 "android" => SigningIdentityKind::AndroidKeystore,
@@ -336,14 +386,10 @@ pub(crate) fn check_credentials(
                 continue;
             }
             if expected == SigningIdentityKind::IosDistribution
+                && publishes
                 && plan.publish.needs_app_store_export()
                 && identity.export_method == Some(IosExportMethod::AdHoc)
             {
-                let scope = plan
-                    .workflow
-                    .as_deref()
-                    .map(|workflow| format!("workflow {workflow}"))
-                    .unwrap_or_else(|| "the file".to_string());
                 push_once(
                     &mut outcome.errors,
                     format!(
@@ -353,10 +399,13 @@ pub(crate) fn check_credentials(
                 );
             }
         }
-        for named in named_secrets(plan)
-            .into_iter()
-            .chain(referenced_secrets(plan))
-        {
+        // Nothing is uploaded when the pipeline turns publishing off.
+        let store_secrets = if publishes {
+            named_secrets(plan)
+        } else {
+            Vec::new()
+        };
+        for named in store_secrets.into_iter().chain(referenced_secrets(plan)) {
             secrets.insert(named.name.clone());
             if project.secrets.contains(&named.name) {
                 continue;
@@ -487,6 +536,15 @@ async fn load_project_credentials(
         );
         credentials.pipeline_listed = true;
         credentials.pipeline_workflow = detail.pipeline.workflow;
+        let settings: ListPipelineWorkflowSettingsResponse = api
+            .send(
+                api.client.get(format!(
+                    "{base}/v1/pipelines/{pipeline_id}/workflow-settings"
+                )),
+                "workflow settings listing",
+            )
+            .await?;
+        credentials.workflow_settings = settings.settings;
     }
     let instance: Option<ListSecretsResponse> = api
         .send_unless_forbidden(
@@ -728,6 +786,7 @@ workflows:
             secrets: BTreeSet::from(["PLAY_RELEASE".to_string()]),
             pipeline_listed: false,
             pipeline_workflow: None,
+            workflow_settings: Vec::new(),
             instance_listed: true,
             environments: None,
         };
@@ -740,6 +799,51 @@ workflows:
             checked_summary(&outcome),
             "3 signing identities and 1 secret"
         );
+    }
+
+    #[test]
+    fn an_identity_the_pipeline_picks_is_checked_in_place_of_the_files() {
+        let config = config();
+        let plans = vec![plan(&config, "release")];
+        let ios = |name, method| identity(name, SigningIdentityKind::IosDistribution, Some(method));
+        let mut project = ProjectCredentials {
+            identities: vec![
+                identity("upload-key", SigningIdentityKind::AndroidKeystore, None),
+                ios("coin-store", IosExportMethod::AppStore),
+                ios("coin-adhoc", IosExportMethod::AdHoc),
+            ],
+            secrets: BTreeSet::from(["PLAY_RELEASE".to_string()]),
+            pipeline_listed: true,
+            pipeline_workflow: Some("release".to_string()),
+            workflow_settings: Vec::new(),
+            instance_listed: true,
+            environments: None,
+        };
+        let mut errors = |workflow: &str, picked: &str, publish_enabled| {
+            project.workflow_settings = vec![PipelineWorkflowSettings {
+                workflow: workflow.to_string(),
+                ios_identity_id: Some(picked.to_string()),
+                publish_enabled,
+                ..PipelineWorkflowSettings::default()
+            }];
+            check_credentials(&config, &plans, &project, "proj-1").errors
+        };
+        assert_eq!(
+            errors("release", "id-coin-adhoc", None),
+            [
+                "workflow release uploads to App Store Connect, but the pipeline's ios setting for workflow release names 'coin-adhoc', which holds ad hoc profiles; use an identity with App Store profiles"
+            ]
+        );
+        assert_eq!(
+            errors("release", "id-deleted", None),
+            [
+                "the pipeline's ios setting for workflow release picks a signing identity that app proj-1 no longer has"
+            ]
+        );
+        // No upload, so ad hoc profiles are fine; and another workflow's
+        // settings do not count.
+        assert!(errors("release", "id-coin-adhoc", Some(false)).is_empty());
+        assert!(errors("adhoc", "id-deleted", None).is_empty());
     }
 
     #[test]
@@ -764,6 +868,7 @@ workflows:
             secrets: BTreeSet::new(),
             pipeline_listed: true,
             pipeline_workflow: None,
+            workflow_settings: Vec::new(),
             instance_listed: true,
             environments: None,
         };
@@ -828,6 +933,7 @@ workflows:
             secrets: BTreeSet::from(["SENTRY_DSN".to_string(), "API_TOKEN".to_string()]),
             pipeline_listed: true,
             pipeline_workflow: None,
+            workflow_settings: Vec::new(),
             instance_listed: true,
             ..ProjectCredentials::default()
         };
