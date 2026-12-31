@@ -240,6 +240,9 @@ pub async fn delete_release_freeze(
 }
 
 #[cfg(test)]
+mod hold_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

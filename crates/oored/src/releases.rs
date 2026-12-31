@@ -3347,4 +3347,94 @@ pub(crate) mod tests {
         assert_eq!(ctx.changes(), [StoreChange::Rollout { fraction: 0.05 }]);
         assert_eq!(ctx.load(&release.id).await.state, ReleaseState::Blocked);
     }
+
+    /// A rolling release whose next step was due long ago, so the step after
+    /// it is not due in the same test.
+    async fn overdue_release(ctx: &ReleaseCtx) -> Release {
+        let release = ctx
+            .create(new_release("production", ReleasePolicy::default()))
+            .await;
+        sqlx::query("UPDATE releases SET next_step_at = 1000 WHERE id = ?1")
+            .bind(&release.id)
+            .execute(&ctx.pool)
+            .await
+            .unwrap();
+        ctx.load(&release.id).await
+    }
+
+    #[tokio::test]
+    async fn a_step_play_refuses_is_tried_again_and_taken_once() {
+        let ctx = ReleaseCtx::new().await;
+        let release = overdue_release(&ctx).await;
+
+        *ctx.store.apply_fails.lock().unwrap() = true;
+        ctx.tick(1000).await;
+        let waiting = ctx.load(&release.id).await;
+        assert_eq!(
+            (waiting.state, waiting.rollout_fraction),
+            (ReleaseState::Rolling, 0.01),
+            "Oore never shows a step Play did not take"
+        );
+
+        *ctx.store.apply_fails.lock().unwrap() = false;
+        for now in [1060, 1120, 1180] {
+            ctx.tick(now).await;
+            assert_eq!(ctx.load(&release.id).await.rollout_fraction, 0.05);
+        }
+        assert_eq!(ctx.changes(), [StoreChange::Rollout { fraction: 0.05 }]);
+    }
+
+    #[tokio::test]
+    async fn a_freeze_holds_a_due_step_until_it_is_lifted() {
+        for scope in ["p1", "*"] {
+            let ctx = ReleaseCtx::new().await;
+            let release = overdue_release(&ctx).await;
+            sqlx::query(
+                "INSERT INTO release_freezes (id, project_id, scope, reason, created_at) \
+                 VALUES ('f1', NULLIF(?1, '*'), ?1, 'Holidays', 0)",
+            )
+            .bind(scope)
+            .execute(&ctx.pool)
+            .await
+            .unwrap();
+
+            for now in [1000, 1060] {
+                ctx.tick(now).await;
+                assert_eq!(ctx.load(&release.id).await.rollout_fraction, 0.01);
+            }
+            assert!(ctx.changes().is_empty(), "a freeze of {scope}");
+
+            sqlx::query("DELETE FROM release_freezes")
+                .execute(&ctx.pool)
+                .await
+                .unwrap();
+            ctx.tick(1120).await;
+            assert_eq!(ctx.load(&release.id).await.rollout_fraction, 0.05);
+            assert_eq!(ctx.changes(), [StoreChange::Rollout { fraction: 0.05 }]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_schedule_goes_on_from_where_the_rollout_is() {
+        let ctx = ReleaseCtx::new().await;
+        let release = ctx
+            .create(NewRelease {
+                rollout_fraction: 0.3,
+                ..new_release("production", ReleasePolicy::default())
+            })
+            .await;
+        let slower = ReleasePolicy {
+            steps: vec![0.02, 0.1, 0.6, 1.0],
+            ..ReleasePolicy::default()
+        };
+
+        let scheduled = set_schedule(ctx.deps(), &release, Some(slower), &user(), None)
+            .await
+            .unwrap();
+        assert_eq!(scheduled.rollout_fraction, 0.3);
+        ctx.tick(scheduled.next_step_at.unwrap()).await;
+
+        assert_eq!(ctx.load(&release.id).await.rollout_fraction, 0.6);
+        assert_eq!(ctx.changes(), [StoreChange::Rollout { fraction: 0.6 }]);
+    }
 }
