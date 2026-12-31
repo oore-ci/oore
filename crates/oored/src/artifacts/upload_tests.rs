@@ -298,7 +298,8 @@ async fn a_runner_cannot_add_or_end_uploads_of_a_build_it_does_not_hold() {
 #[tokio::test]
 async fn a_file_a_build_already_has_is_not_uploaded_again() {
     let w = world().await;
-    let same = json!({ "name": "app.apk", "artifact_type": "apk", "checksum": "abc" });
+    let checksum = hash_token("the app");
+    let same = json!({ "name": "app.apk", "artifact_type": "apk", "checksum": checksum });
     let reserve = async |runner: &str, build: &str| {
         let (status, answer) = w.reserve(runner, build, same.clone()).await;
         assert_eq!(status, 200, "{answer}");
@@ -328,27 +329,106 @@ async fn an_upload_that_ends_after_oore_gave_up_on_it_leaves_no_file() {
     // The sweep comes by while the last bytes are on their way.
     w.exec("UPDATE artifacts SET state = 'failed', error_message = 'upload reservation expired'")
         .await;
-    assert_eq!(w.upload(&address, "the app").await, 200);
-    assert_eq!(w.stored(), ["app.apk"]);
+    assert_eq!(w.upload(&address, "the app").await, 401);
+    assert!(w.stored().is_empty());
 
     assert_eq!(w.end_upload("mac", "b1", &file, "complete").await.0, 409);
 
-    assert!(w.stored().is_empty());
     let listed = w.get(&w.owner, "/v1/builds/b1/artifacts").await;
     assert!(ids(&listed).is_empty());
+}
+
+#[tokio::test]
+async fn a_file_that_is_not_the_announced_one_is_not_offered() {
+    let w = world().await;
+    let sha256 = hash_token("the app");
+    for (size, checksum, sent) in [
+        (Some(7), Some(&sha256), None),
+        (None, None, None),
+        (Some(8), None, Some("the app")),
+        (Some(7), Some(&sha256), Some("not app")),
+    ] {
+        let file = json!({
+            "name": "app.apk", "artifact_type": "apk", "file_size": size, "checksum": checksum,
+        });
+        let (_, answer) = w.reserve("mac", "b1", file).await;
+        let id = answer["artifact"]["id"].as_str().unwrap();
+        let address = answer["upload_url"].as_str().unwrap();
+        if let Some(sent) = sent {
+            let path = &address[address.find("/v1/").unwrap()..];
+            assert_eq!(w.upload(path, sent).await, 200);
+        }
+        let (status, refused) = w.end_upload("mac", "b1", id, "complete").await;
+        assert_eq!(
+            (status, &refused["code"]),
+            (409, &json!("artifact_upload_mismatch")),
+            "{size:?} {checksum:?} {sent:?}: {refused}"
+        );
+        assert!(w.stored().is_empty(), "{sent:?}");
+        // As the runner does after any failure.
+        assert_eq!(w.end_upload("mac", "b1", id, "abort").await.0, 409);
+    }
+    let listed = w.get(&w.owner, "/v1/builds/b1/artifacts").await;
+    assert!(ids(&listed).is_empty());
+
+    // The same file, sent whole, is taken; the case of the checksum is free.
+    let file = json!({
+        "name": "app.apk", "artifact_type": "apk", "file_size": 7,
+        "checksum": sha256.to_uppercase(),
+    });
+    let (_, answer) = w.reserve("mac", "b1", file).await;
+    let id = answer["artifact"]["id"].as_str().unwrap();
+    let address = answer["upload_url"].as_str().unwrap();
+    let path = &address[address.find("/v1/").unwrap()..];
+    assert_eq!(w.upload(path, "the app").await, 200);
+    assert_eq!(w.end_upload("mac", "b1", id, "complete").await.0, 200);
+    assert_eq!(w.downloaded(id).await, "the app");
+}
+
+#[tokio::test]
+async fn an_upload_given_up_leaves_no_file() {
+    let w = world().await;
+    let (file, address) = w.reserved("mac", "b1", "app.apk").await;
+    assert_eq!(w.upload(&address, "the app").await, 200);
+    // Another runner cannot take it away.
+    assert_eq!(w.end_upload("mini", "b1", &file, "abort").await.0, 409);
+    assert_eq!(w.stored(), ["app.apk"]);
+    assert_eq!(w.end_upload("mac", "b1", &file, "abort").await.0, 200);
+    assert!(w.stored().is_empty());
+
+    // Given up first, while the bytes were on their way.
+    let (file, address) = w.reserved("mac", "b1", "app.apk").await;
+    assert_eq!(w.end_upload("mac", "b1", &file, "abort").await.0, 200);
+    assert_eq!(w.upload(&address, "the app").await, 401);
+    assert!(w.stored().is_empty());
 }
 
 #[tokio::test]
 async fn a_file_name_cannot_lead_out_of_its_builds_folder() {
     let w = world().await;
     let long = "x".repeat(256);
-    for name in ["../../app.apk", "/etc/app.apk", "..\\app.apk", "  ", &long] {
+    for name in [
+        "../../app.apk",
+        "/etc/app.apk",
+        "..\\app.apk",
+        "  ",
+        ".",
+        "..",
+        "a\0b",
+        &long,
+    ] {
         let file = json!({ "name": name, "artifact_type": "apk" });
         let (status, refused) = w.reserve("mac", "b1", file).await;
         assert_eq!(status, 400, "{name}: {refused}");
         assert_eq!(refused["code"], "invalid_name", "{name}");
     }
     assert!(w.texts("SELECT id FROM artifacts").await.is_empty());
+
+    let longest: &'static str = "x".repeat(255).leak();
+    for name in ["..apk", longest] {
+        let file = w.add_file("mac", "b1", name, "the app").await;
+        assert_eq!(w.downloaded(&file).await, "the app", "{name}");
+    }
 }
 
 #[tokio::test]
