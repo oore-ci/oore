@@ -128,7 +128,8 @@ fn warm_up_binaries() {
 }
 
 /// A free loopback port. Another process could take it before the daemon
-/// binds it, so [`Oore::start_with`] tries again with a new one.
+/// binds it. The daemon then ends, and [`Oore::start_with`] tries again with
+/// a new one.
 fn free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0")
         .and_then(|listener| listener.local_addr())
@@ -445,7 +446,10 @@ async fn daemon_is_ready(daemon: &mut Proc, url: &str) -> bool {
         if daemon.has_exited() {
             return false;
         }
-        if api.is_ready().await {
+        // The port was free when it was picked, not when the daemon bound
+        // it. A daemon of another test can hold it by now and answer here,
+        // so wait until this one says that it has the port.
+        if holds_its_port(&daemon.log) && api.is_ready().await {
             return true;
         }
         assert!(
@@ -455,6 +459,11 @@ async fn daemon_is_ready(daemon: &mut Proc, url: &str) -> bool {
         );
         tokio::time::sleep(POLL).await;
     }
+}
+
+/// Whether the daemon whose output is in `log` has bound its port.
+fn holds_its_port(log: &Path) -> bool {
+    fs::read_to_string(log).is_ok_and(|text| text.contains("oored is listening"))
 }
 
 fn tools_dir(root: &Path, home: &str) -> PathBuf {

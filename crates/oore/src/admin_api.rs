@@ -12,15 +12,6 @@ use serde_json::Value;
 use crate::build_commands::Api;
 use crate::cli_contract::CliError;
 
-/// Adds a hint to a 403 naming what the caller needs.
-pub(crate) fn with_forbidden_hint(error: anyhow::Error, hint: &str) -> anyhow::Error {
-    match error.downcast::<CliError>() {
-        Ok(cli) if cli.status == Some(403) => cli.with_hint(hint).into(),
-        Ok(cli) => cli.into(),
-        Err(error) => error,
-    }
-}
-
 /// `<daemon>/v1/<segments...>` with each segment escaped.
 pub(crate) fn api_url(api: &Api, segments: &[&str]) -> anyhow::Result<url::Url> {
     let mut path = vec!["v1"];
@@ -46,7 +37,7 @@ pub(crate) async fn call(
     let response = request
         .send()
         .await
-        .with_context(|| format!("failed to reach daemon at {}", api.daemon_url))?;
+        .map_err(|error| CliError::unreachable(&api.daemon_url, &error))?;
     let mut status = response.status();
     let mut text = response
         .text()
@@ -196,20 +187,6 @@ pub(crate) fn confirm(yes: bool, question: &str) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn hint_after(status: u16) -> Option<String> {
-        let error = CliError::from_api(status, "x", "").into();
-        with_forbidden_hint(error, "needs release_manage")
-            .downcast::<CliError>()
-            .unwrap()
-            .hint
-    }
-
-    #[test]
-    fn a_forbidden_hint_only_lands_on_403() {
-        assert_eq!(hint_after(403).as_deref(), Some("needs release_manage"));
-        assert_ne!(hint_after(404).as_deref(), Some("needs release_manage"));
-    }
 
     #[test]
     fn a_secret_file_loses_only_its_trailing_newline() {

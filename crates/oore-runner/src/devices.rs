@@ -275,10 +275,7 @@ esac
 
     fn executable(path: &Path, body: &str) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, body).unwrap();
-        let mut perms = std::fs::metadata(path).unwrap().permissions();
-        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
-        std::fs::set_permissions(path, perms).unwrap();
+        crate::test_support::write_script(path, body);
     }
 
     /// The Android lifecycle against a fake SDK: AVD in the workspace, a

@@ -50,6 +50,8 @@ pub mod local_recovery;
 pub mod logs;
 pub mod mcp;
 pub mod meta;
+#[cfg(test)]
+mod migration_tests;
 pub mod notification_channels;
 pub mod notification_dispatch;
 pub mod observability;
@@ -83,6 +85,8 @@ pub mod sample_app;
 pub mod scheduler;
 pub mod secrets;
 pub mod session;
+#[cfg(test)]
+mod sign_in_tests;
 pub mod signing_adoption;
 pub mod signing_expiry;
 pub mod signing_identities;
