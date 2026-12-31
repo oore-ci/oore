@@ -12,3 +12,4 @@ mod build;
 mod fixtures;
 mod harness;
 mod setup;
+mod validate;

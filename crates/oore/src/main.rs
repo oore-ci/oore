@@ -920,7 +920,8 @@ struct PipelineValidateArgs {
     /// the stored session.
     #[arg(long = "app", alias = "project", value_name = "APP")]
     app: Option<String>,
-    /// With --app, also look for secrets in this pipeline's scope.
+    /// With --app, also look for secrets in this pipeline's scope, and
+    /// check only the workflow it picks, with the settings it has for it.
     #[arg(long, value_name = "PIPELINE", requires = "app")]
     pipeline: Option<String>,
     #[command(flatten)]
