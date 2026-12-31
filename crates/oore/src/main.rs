@@ -5240,13 +5240,42 @@ fn managed_runner_service_doctor_result(
     warn("managed runner service is not installed".to_string())
 }
 
+/// `state` is what `systemctl is-active` prints for the runner's unit.
+fn linux_runner_service_doctor_result(installed: bool, state: Option<&str>) -> DoctorCheckResult {
+    let unit = linux_runner_service::UNIT_NAME;
+    let (status, detail, hint) = match state {
+        _ if !installed => (
+            "skipped",
+            "this machine has no runner service; `oore runner join` installs one".to_string(),
+            None,
+        ),
+        Some("active") => ("ok", format!("{unit} is running"), None),
+        state => (
+            "warning",
+            format!(
+                "{unit} is installed but {}",
+                state
+                    .filter(|state| !state.is_empty())
+                    .unwrap_or("systemd does not answer")
+            ),
+            Some(
+                "run `sudo systemctl restart oore-runner.service`, then read `journalctl -u oore-runner.service`",
+            ),
+        ),
+    };
+    doctor_check("runner_service", status, Some(detail), hint)
+}
+
 fn add_managed_runner_service_check(checks: &mut Vec<DoctorCheckResult>) {
     if std::env::consts::OS != "macos" {
-        checks.push(doctor_check(
-            "runner_service",
-            "skipped",
-            Some("managed runner services are supported on macOS".to_string()),
-            None,
+        let installed = linux_runner_service::unit_path().is_file();
+        let state = installed
+            .then(|| command_output("systemctl", &["is-active", linux_runner_service::UNIT_NAME]))
+            .flatten()
+            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string());
+        checks.push(linux_runner_service_doctor_result(
+            installed,
+            state.as_deref(),
         ));
         return;
     }
@@ -11882,6 +11911,18 @@ mod tests {
     use std::collections::BTreeSet;
 
     use super::*;
+
+    #[test]
+    fn doctor_says_how_the_linux_runner_service_is() {
+        let status = |installed, state| {
+            let check = linux_runner_service_doctor_result(installed, state);
+            (check.status, check.install_hint.is_some())
+        };
+        assert_eq!(status(false, None), ("skipped".to_string(), false));
+        assert_eq!(status(true, Some("active")), ("ok".to_string(), false));
+        assert_eq!(status(true, Some("failed")), ("warning".to_string(), true));
+        assert_eq!(status(true, None), ("warning".to_string(), true));
+    }
 
     /// The first run on a Mac enrolls the local runner with what it detects.
     #[tokio::test]
