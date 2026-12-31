@@ -3159,7 +3159,7 @@ async fn pipeline_file_at(
     config_path: &str,
     commit_sha: &str,
 ) -> Result<Option<RepositoryConfig>, String> {
-    use crate::repository_workflows::{PipelineFile, load_pipeline_file};
+    use crate::repository_workflows::{PipelineFile, commit_is_served, load_pipeline_file};
     match load_pipeline_file(
         pool,
         encryption_key,
@@ -3179,12 +3179,50 @@ async fn pipeline_file_at(
             );
             Ok(None)
         }
-        Ok(_) => Ok(None),
+        Ok(_) => {
+            match commit_is_served(pool, encryption_key, project_id, config_path, commit_sha).await
+            {
+                Ok(true) => Ok(None),
+                Ok(false) => Err(format!("the source does not serve commit {commit_sha}")),
+                Err((status, body)) => Err(format!("{status}: {}", body.0.error)),
+            }
+        }
         // Too large, or not text: a retry would read the same. The build says
         // what is wrong with the file.
         Err(error) if crate::repository_workflows::file_is_unreadable(&error) => Ok(None),
         Err((status, body)) => Err(format!("{status}: {}", body.0.error)),
     }
+}
+
+/// Whether the pipeline built `branch` for a delivery that came after
+/// `webhook_id`, or by hand since. Building the older commit now would put it
+/// after the newer one, cancel that build and publish over it.
+async fn built_since(
+    pool: &sqlx::SqlitePool,
+    webhook_id: &str,
+    pipeline_id: &str,
+    workflow: Option<&str>,
+    event_type: &str,
+    branch: Option<&str>,
+) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM integration_webhooks late \
+             JOIN builds b ON b.pipeline_id = ?2 AND b.branch = ?5 \
+              AND json_extract(b.config_snapshot, '$.workflow') IS ?3 \
+             LEFT JOIN integration_webhooks newer ON newer.id = b.webhook_id \
+             WHERE late.id = ?1 AND CASE b.trigger_type \
+                 WHEN 'webhook' THEN b.trigger_event = ?4 \
+                      AND (newer.received_at, newer.rowid) > (late.received_at, late.rowid) \
+                 WHEN 'manual' THEN b.source_build_id IS NULL AND b.created_at >= late.received_at \
+                 ELSE 0 END)",
+    )
+    .bind(webhook_id)
+    .bind(pipeline_id)
+    .bind(workflow)
+    .bind(event_type)
+    .bind(branch)
+    .fetch_one(pool)
+    .await
 }
 
 /// Trigger builds from a webhook event.
@@ -3246,6 +3284,18 @@ pub async fn trigger_build_from_webhook(
     // The first pipeline that could not be matched for want of its file;
     // returned after every other pipeline had its chance to build.
     let mut deferred: Option<ApiFailure> = None;
+    // Kept waiting for its source for so long that newer deliveries went ahead.
+    let late = tag.is_none()
+        && sqlx::query_scalar::<_, i64>(
+            "SELECT received_at FROM integration_webhooks WHERE id = ?1",
+        )
+        .bind(webhook_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(map_store_error("Failed to load the webhook"))?
+        .is_some_and(|received| {
+            now - received > crate::integrations::webhooks::WEBHOOK_ORDER_HOLD_SECS
+        });
     let file_event = match (canonical_event.as_str(), tag, branch) {
         (_, Some(tag), _) => Some(TriggerEvent::Tag { tag }),
         ("push", None, Some(branch)) => Some(TriggerEvent::Push { branch }),
@@ -3407,6 +3457,26 @@ pub async fn trigger_build_from_webhook(
                         );
                         continue;
                     }
+                }
+
+                if late
+                    && built_since(
+                        pool,
+                        webhook_id,
+                        &pipeline_id,
+                        workflow.as_deref(),
+                        event_type,
+                        branch,
+                    )
+                    .await
+                    .map_err(map_store_error("Failed to look up newer builds"))?
+                {
+                    info!(
+                        pipeline_id = %pipeline_id,
+                        webhook_id,
+                        "the branch was built since this delivery arrived, skipping pipeline"
+                    );
+                    continue;
                 }
 
                 let build_id = Uuid::new_v4().to_string();

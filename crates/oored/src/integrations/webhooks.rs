@@ -18,6 +18,7 @@ use uuid::Uuid;
 use super::require_remote_mode;
 use crate::AppState;
 use crate::crypto;
+use crate::incidents::{self, IncidentInput};
 use crate::util::{
     ApiFailure, ApiResult, api_err, constant_time_eq, log_bad_request, map_store_error, now_unix,
     unauthorized,
@@ -40,7 +41,25 @@ const WEBHOOK_RETRY_DELAYS_SECS: [i64; 7] = [2, 5, 15, 30, 60, 60, 60];
 const MAX_WEBHOOK_PROCESSING_ATTEMPTS: i64 = WEBHOOK_RETRY_DELAYS_SECS.len() as i64 + 1;
 /// How long after its arrival a webhook that waits for a retry holds back newer
 /// ones of its repository. Just over the sum of the retry delays.
-const WEBHOOK_ORDER_HOLD_SECS: i64 = 4 * 60;
+pub(crate) const WEBHOOK_ORDER_HOLD_SECS: i64 = 4 * 60;
+
+/// How often a webhook that needs a repository its provider cannot serve is
+/// tried after that, and for how long after its arrival: an outage of GitHub
+/// can last hours, and a build must not be lost to one.
+const SOURCE_RETRY_SECS: i64 = 5 * 60;
+const SOURCE_RETRY_WINDOW_SECS: i64 = 24 * 60 * 60;
+
+/// The provider could not serve what a webhook needs to decide on its builds.
+#[derive(Debug)]
+struct SourceUnavailable(String);
+
+impl std::fmt::Display for SourceUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "failed to trigger builds: {}", self.0)
+    }
+}
+
+impl std::error::Error for SourceUnavailable {}
 
 #[derive(Debug, Clone)]
 struct CachedWebhookSecret {
@@ -340,14 +359,20 @@ async fn parse_payload_and_check_remote(
     Ok(payload)
 }
 
+/// Whether this delivery is known. One that failed for good is taken up again:
+/// someone pressed "Redeliver" on GitHub or "Resend request" on GitLab, which
+/// send it with the same ID. It builds each pipeline at most once either way.
 async fn is_duplicate_delivery(
     pool: &sqlx::SqlitePool,
     integration_id: &str,
     delivery_id: &str,
 ) -> Result<bool, ApiFailure> {
     let existing: Option<String> = sqlx::query_scalar(
-        "SELECT id FROM integration_webhooks \
-         WHERE integration_id = ?1 AND provider_delivery_id = ?2",
+        "UPDATE integration_webhooks \
+         SET processing_attempts = CASE status WHEN 'failed' THEN 0 ELSE processing_attempts END, \
+             processed_at = CASE status WHEN 'failed' THEN NULL ELSE processed_at END, \
+             status = CASE status WHEN 'failed' THEN 'received' ELSE status END \
+         WHERE integration_id = ?1 AND provider_delivery_id = ?2 RETURNING id",
     )
     .bind(integration_id)
     .bind(delivery_id)
@@ -1180,22 +1205,125 @@ async fn record_webhook_processing_error(
     error: &anyhow::Error,
 ) -> Result<(), sqlx::Error> {
     let now = now_unix();
-    sqlx::query(
+    let source_unavailable = error.downcast_ref::<SourceUnavailable>().is_some();
+    // Out of quick retries, a webhook whose source is unavailable gets one
+    // more, later, as long as it is not too old.
+    let left: Option<(String, bool)> = sqlx::query_as(
         "UPDATE integration_webhooks \
-         SET status = CASE WHEN processing_attempts >= ?1 THEN 'failed' ELSE 'received' END, \
+         SET status = CASE WHEN processing_attempts < ?1 OR (?6 AND received_at > ?7) \
+                           THEN 'received' ELSE 'failed' END, \
              processing_error = ?2, \
              processing_started_at = NULL, \
-             next_attempt_at = ?4 + json_extract(?3, '$[' || (processing_attempts - 1) || ']'), \
-             processed_at = CASE WHEN processing_attempts >= ?1 THEN ?4 ELSE NULL END \
-         WHERE id = ?5 AND status = 'received'",
+             next_attempt_at = CASE WHEN processing_attempts < ?1 \
+                 THEN ?4 + json_extract(?3, '$[' || (processing_attempts - 1) || ']') \
+                 WHEN ?6 AND received_at > ?7 THEN ?4 + ?8 END, \
+             processed_at = CASE WHEN processing_attempts < ?1 OR (?6 AND received_at > ?7) \
+                                 THEN NULL ELSE ?4 END, \
+             processing_attempts = CASE WHEN processing_attempts >= ?1 AND ?6 AND received_at > ?7 \
+                                        THEN ?1 - 1 ELSE processing_attempts END \
+         WHERE id = ?5 AND status = 'received' \
+         RETURNING status, next_attempt_at IS NULL OR next_attempt_at = ?4 + ?8",
     )
     .bind(MAX_WEBHOOK_PROCESSING_ATTEMPTS)
     .bind(format!("{error:#}"))
     .bind(serde_json::json!(WEBHOOK_RETRY_DELAYS_SECS).to_string())
     .bind(now)
     .bind(webhook_id)
-    .execute(pool)
+    .bind(source_unavailable)
+    .bind(now - SOURCE_RETRY_WINDOW_SECS)
+    .bind(SOURCE_RETRY_SECS)
+    .fetch_optional(pool)
     .await?;
+    if source_unavailable
+        && let Some((status, true)) = left
+        && let Err(error) = open_waiting_push_incident(pool, webhook_id, status == "failed").await
+    {
+        error!(%error, webhook_id, "failed to show that a push waits for its source");
+    }
+    Ok(())
+}
+
+fn waiting_push_incident_key(integration_id: &str, repository_id: &str) -> String {
+    format!("waiting-push:{integration_id}:{repository_id}")
+}
+
+/// Shows that pushes to a repository did not build, because its pipeline file
+/// could not be read: `given_up` when they no longer will by themselves.
+async fn open_waiting_push_incident(
+    pool: &sqlx::SqlitePool,
+    webhook_id: &str,
+    given_up: bool,
+) -> anyhow::Result<()> {
+    let (integration_id, provider, repository_id, repository): (String, String, String, String) =
+        sqlx::query_as(
+            "SELECT w.integration_id, i.provider, \
+                    CAST(COALESCE(json_extract(w.payload, '$.repository.id'), \
+                                  json_extract(w.payload, '$.project.id'), '') AS TEXT), \
+                    COALESCE(json_extract(w.payload, '$.repository.full_name'), \
+                             json_extract(w.payload, '$.project.path_with_namespace'), '') \
+             FROM integration_webhooks w JOIN integrations i ON i.id = w.integration_id \
+             WHERE w.id = ?1",
+        )
+        .bind(webhook_id)
+        .fetch_one(pool)
+        .await?;
+    let (provider, redeliver) = match provider.as_str() {
+        "gitlab" => ("GitLab", "resend the webhook"),
+        _ => ("GitHub", "redeliver the webhook"),
+    };
+    let repair = if given_up {
+        format!(
+            "Oore could not read the pipeline file for a day and stopped trying. Start the build by hand, or {redeliver} on {provider}"
+        )
+    } else {
+        "Oore cannot read the pipeline file. It tries again every 5 minutes for a day, then builds. To build now, start the build by hand"
+            .to_string()
+    };
+    incidents::open_incident(
+        pool,
+        IncidentInput {
+            deduplication_key: &waiting_push_incident_key(&integration_id, &repository_id),
+            severity: "warning",
+            reason: "push_not_built",
+            resource_kind: "source",
+            resource_id: &integration_id,
+            resource_name: &format!("Push to {repository}"),
+            repair_action: &repair,
+            repair_url: &format!("/settings/integrations/{integration_id}?tab=connection"),
+            audience_resource: "integrations",
+            audience_action: "write",
+        },
+    )
+    .await?;
+    Ok(())
+}
+
+/// After a webhook got all it needs from the provider: clears what
+/// `open_waiting_push_incident` shows for its repository, unless another
+/// webhook of it still waits.
+async fn resolve_waiting_push_incident(
+    pool: &sqlx::SqlitePool,
+    webhook_id: &str,
+) -> anyhow::Result<()> {
+    let settled: Option<(String, String)> = sqlx::query_as(
+        "WITH hooks AS ( \
+             SELECT id, integration_id, next_attempt_at, \
+                    CAST(COALESCE(json_extract(payload, '$.repository.id'), \
+                                  json_extract(payload, '$.project.id'), '') AS TEXT) AS repository \
+             FROM integration_webhooks WHERE status = 'received' AND json_valid(payload)) \
+         SELECT mine.integration_id, mine.repository FROM hooks mine \
+         WHERE mine.id = ?1 AND NOT EXISTS ( \
+             SELECT 1 FROM hooks other \
+             WHERE other.id != mine.id AND other.integration_id = mine.integration_id \
+               AND other.repository = mine.repository AND other.next_attempt_at IS NOT NULL)",
+    )
+    .bind(webhook_id)
+    .fetch_optional(pool)
+    .await?;
+    if let Some((integration_id, repository_id)) = settled {
+        let key = waiting_push_incident_key(&integration_id, &repository_id);
+        incidents::resolve_incident(pool, &key).await?;
+    }
     Ok(())
 }
 
@@ -1324,10 +1452,17 @@ async fn process_webhook_event(
                     builds_created = builds.len(),
                     "webhook triggered builds"
                 );
+                // The builds stand whether or not this can be stored.
+                if let Err(error) = resolve_waiting_push_incident(pool, webhook_id).await {
+                    error!(%error, webhook_id, "failed to resolve a waiting push incident");
+                }
             }
             // Store errors are usually contention. Retrying is safe because
             // each pipeline builds a delivery at most once.
             Err((status, body)) if status.is_server_error() => {
+                if body.0.code == "source_unavailable" {
+                    return Err(SourceUnavailable(body.0.error).into());
+                }
                 anyhow::bail!("failed to trigger builds: {}", body.0.error);
             }
             Err(e) => {
@@ -1753,6 +1888,147 @@ mod tests {
             .unwrap();
         assert_eq!(webhook_status(&pool, "wh1").await, "failed");
         assert_eq!(claim(&pool).await, Err(None));
+    }
+
+    async fn waiting_push(pool: &sqlx::SqlitePool) -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT repair_action FROM operator_incidents \
+             WHERE status = 'open' AND reason = 'push_not_built'",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    /// Takes a push up and has it fail as in an outage of its provider, until
+    /// its quick retries are used up.
+    async fn outlast_quick_retries(pool: &sqlx::SqlitePool, webhook_id: &str) {
+        for _ in 0..MAX_WEBHOOK_PROCESSING_ATTEMPTS {
+            assert_eq!(waiting_push(pool).await, Vec::<String>::new());
+            sqlx::query("UPDATE integration_webhooks SET next_attempt_at = NULL")
+                .execute(pool)
+                .await
+                .unwrap();
+            assert_eq!(claim(pool).await, Ok(webhook_id.to_string()));
+            let error = SourceUnavailable("GitHub returned 502".into()).into();
+            record_webhook_processing_error(pool, webhook_id, &error)
+                .await
+                .unwrap();
+        }
+    }
+
+    async fn arrive(pool: &sqlx::SqlitePool, webhook_id: &str, received_at: i64) {
+        let mut payload = github_push_payload();
+        payload["repository"]["id"] = 7.into();
+        sqlx::query(
+            "INSERT INTO integration_webhooks (id, integration_id, provider_delivery_id, event_type, payload, received_at) \
+             VALUES (?1, 'i1', ?1, 'push', ?2, ?3)",
+        )
+        .bind(webhook_id)
+        .bind(payload.to_string())
+        .bind(received_at)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_push_waits_out_a_long_outage_in_sight_and_builds_after_it() {
+        let pool = pool("github").await;
+        arrive(&pool, "wh1", now_unix() - 600).await;
+        outlast_quick_retries(&pool, "wh1").await;
+
+        // Not failed: tried again every few minutes, and someone is told.
+        assert_eq!(webhook_status(&pool, "wh1").await, "received");
+        let Err(Some(due)) = claim(&pool).await else {
+            panic!("no later attempt");
+        };
+        assert!((now_unix() + SOURCE_RETRY_SECS - due).abs() <= 5, "{due}");
+        let told = waiting_push(&pool).await;
+        assert!(told[0].contains("tries again every 5 minutes"), "{told:?}");
+
+        // Each later attempt that fails leaves it at that.
+        for _ in 0..3 {
+            sqlx::query("UPDATE integration_webhooks SET next_attempt_at = 0")
+                .execute(&pool)
+                .await
+                .unwrap();
+            assert_eq!(claim(&pool).await, Ok("wh1".into()));
+            let error = SourceUnavailable("GitHub returned 502".into()).into();
+            record_webhook_processing_error(&pool, "wh1", &error)
+                .await
+                .unwrap();
+            assert_eq!(webhook_status(&pool, "wh1").await, "received");
+        }
+
+        // GitHub is back.
+        sqlx::query("UPDATE integration_webhooks SET next_attempt_at = 0")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(claim(&pool).await, Ok("wh1".into()));
+        process_claimed_webhook(&pool, &[0; 32], "wh1")
+            .await
+            .unwrap();
+        assert_eq!(webhook_status(&pool, "wh1").await, "processed");
+        assert_eq!(builds_per_pipeline(&pool).await.len(), 2);
+        assert_eq!(waiting_push(&pool).await, Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn a_push_given_up_after_a_day_builds_when_it_is_redelivered() {
+        let pool = pool("github").await;
+        arrive(&pool, "wh1", now_unix() - SOURCE_RETRY_WINDOW_SECS - 1).await;
+        outlast_quick_retries(&pool, "wh1").await;
+        assert_eq!(webhook_status(&pool, "wh1").await, "failed");
+        let told = waiting_push(&pool).await;
+        assert!(told[0].contains("stopped trying"), "{told:?}");
+
+        assert!(is_duplicate_delivery(&pool, "i1", "wh1").await.unwrap());
+        assert_eq!(claim(&pool).await, Ok("wh1".into()));
+        process_claimed_webhook(&pool, &[0; 32], "wh1")
+            .await
+            .unwrap();
+        assert_eq!(builds_per_pipeline(&pool).await.len(), 2);
+        assert_eq!(waiting_push(&pool).await, Vec::<String>::new());
+
+        // A delivery that did its work is not taken up again.
+        assert!(is_duplicate_delivery(&pool, "i1", "wh1").await.unwrap());
+        assert_eq!(webhook_status(&pool, "wh1").await, "processed");
+        assert!(!is_duplicate_delivery(&pool, "i1", "wh2").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_late_push_builds_only_what_its_branch_did_not_build_since() {
+        let pool = pool("github").await;
+        let now = now_unix();
+        arrive(&pool, "old", now - 3600).await;
+        arrive(&pool, "new", now - 1800).await;
+        sqlx::query("UPDATE pipelines SET enabled = 0 WHERE id = 'pl2'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let process = async |webhook_id: &str| {
+            sqlx::query("UPDATE integration_webhooks SET processing_started_at = 1 WHERE id = ?1")
+                .bind(webhook_id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            process_claimed_webhook(&pool, &[0; 32], webhook_id)
+                .await
+                .unwrap();
+        };
+        process("new").await;
+        sqlx::query("UPDATE pipelines SET enabled = 1")
+            .execute(&pool)
+            .await
+            .unwrap();
+        process("old").await;
+        // pl1 built the newer push; pl2 has nothing newer.
+        assert_eq!(
+            builds_per_pipeline(&pool).await,
+            [("pl1".to_string(), 1), ("pl2".to_string(), 1)]
+        );
     }
 
     #[tokio::test]
