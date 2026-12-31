@@ -916,6 +916,13 @@ async fn the_dropped_config_path_explicit_field_is_ignored_and_not_returned() {
         assert_eq!(status, 201, "{answer}");
         assert_eq!(answer["pipeline"]["config_path"], ".oore/store.yaml");
         assert!(answer["pipeline"].get("config_path_explicit").is_none());
+        let (status, answer) = request(
+            "POST",
+            "/v1/pipelines/validate",
+            serde_json::json!({ "config_path": ".oore.yaml", "config_path_explicit": sent }),
+        )
+        .await;
+        assert_eq!(status, 200, "{answer}");
     }
 
     let explicit = "SELECT config_path_explicit FROM pipelines WHERE id = 'pl1'";

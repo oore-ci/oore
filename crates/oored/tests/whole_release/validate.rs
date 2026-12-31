@@ -57,3 +57,49 @@ async fn a_secret_the_app_lacks_fails_validation_and_the_build() {
     let queued = owner.start_build(&app, &pipeline).await;
     owner.wait_for_build_to_succeed(&queued.id).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pipeline_answers_only_for_the_workflow_it_picks() {
+    let oore = Oore::start().await;
+    let owner = oore.sign_in_owner().await;
+    let yaml = "version: 2\ntargets:\n  android:\n    build: ./build.sh\n    artifacts: ['out/*.txt']\n\
+                workflows:\n  qa:\n    env:\n      FEED: ${{ secrets.QA_ONLY }}\n  \
+                release:\n    env:\n      FEED: ${{ secrets.RELEASE_ONLY }}\n";
+    let repo = Repo::create(oore.new_dir("repo"), &[(".oore.yaml", yaml.as_bytes())]);
+    let app = owner.create_app("Demo", &repo.path).await;
+    let mut pipelines = Vec::new();
+    for (workflow, secret) in [("qa", "QA_ONLY"), ("release", "WRONG_NAME")] {
+        let pipeline = owner.create_pipeline(&app, workflow, ".oore.yaml").await;
+        let path = format!("/v1/pipelines/{}", pipeline.id);
+        let (status, answer) = owner
+            .send(
+                reqwest::Method::PATCH,
+                &path,
+                Some(&json!({ "workflow": workflow })),
+            )
+            .await;
+        assert_eq!(status, 200, "{answer}");
+        let secret = json!({ "name": secret, "value": "x" });
+        owner.post(&format!("{path}/secrets"), secret).await;
+        pipelines.push(pipeline.id);
+    }
+    let file = repo.path.join(".oore.yaml");
+    let check = async |pipeline: &str| {
+        let file = file.to_str().unwrap();
+        let token = owner.token().unwrap();
+        let args = ["pipeline", "validate", file, "--token", token];
+        let named = ["--app", app.id.as_str(), "--pipeline", pipeline];
+        let output = oore
+            .run_oore_cli("cli", &[&args[..], &named].concat())
+            .await;
+        let said = String::from_utf8_lossy(&output.stderr).into_owned();
+        (output.status.success(), said)
+    };
+
+    let (valid, said) = check(&pipelines[0]).await;
+    assert!(valid, "{said}");
+    let (valid, said) = check(&pipelines[1]).await;
+    assert!(!valid, "{said}");
+    assert!(said.contains("RELEASE_ONLY"), "{said}");
+    assert!(!said.contains("QA_ONLY"), "{said}");
+}
