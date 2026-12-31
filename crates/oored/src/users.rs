@@ -605,7 +605,7 @@ pub async fn delete_user(
         warn!(
             user_id = %user_id,
             apps = ?apps_without_a_maintainer,
-            "disabled user was the last maintainer of these apps; the owner and admins still manage them"
+            "apps this disabled user maintains have no maintainer who can act; the owner and admins still manage them"
         );
     }
     let details = serde_json::json!({

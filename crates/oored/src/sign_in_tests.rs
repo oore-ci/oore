@@ -1030,17 +1030,25 @@ const TWINS: &str = "INSERT INTO users \
      ('tw3', 'TWIN@example.com', 'trusted-proxy::TWIN@example.com', 'developer', 'active', 'person', 4, 0)";
 
 #[tokio::test]
-async fn emails_that_differ_only_by_letter_case_always_open_the_same_account() {
+async fn emails_that_differ_only_by_letter_case_open_the_account_made_first() {
     let daemon = Daemon::behind_proxy().await;
     daemon.sql(TWINS).await;
-    for _ in 0..3 {
-        // The account spelled as the proxy spells it.
-        let exact = daemon.proxy_says("twin@example.com").await;
-        assert_eq!(daemon.signed_in_as(&exact).await, "tw2");
-        // Oore reads what the proxy says in lower case.
-        let other = daemon.proxy_says("tWiN@example.com").await;
-        assert_eq!(daemon.signed_in_as(&other).await, "tw2");
+    // Oore reads what the proxy says in lower case, so the spelling cannot
+    // choose. The first account is the one such a sign-in always opened: a
+    // later twin with another role must not take its place.
+    for said in ["twin@example.com", "Twin@example.com", "TWIN@example.com"] {
+        let answer = daemon.proxy_says(said).await;
+        assert_eq!(daemon.signed_in_as(&answer).await, "tw1", "{said}");
     }
+
+    // A disabled first account keeps the address closed.
+    daemon
+        .sql("UPDATE users SET status = 'disabled' WHERE id = 'tw1'")
+        .await;
+    assert_eq!(
+        refused(daemon.proxy_says("twin@example.com").await),
+        refusal(403, "user_disabled")
+    );
 }
 
 #[tokio::test]
@@ -1066,7 +1074,7 @@ async fn setup_makes_an_owner_of_the_account_that_has_the_email_in_any_letter_ca
     let id = crate::store::upsert_owner(&daemon.pool, "tWiN@example.com", "subject-3", 9)
         .await
         .unwrap();
-    assert_eq!(id, "tw3");
+    assert_eq!(id, "tw1");
     assert_eq!(daemon.count("SELECT COUNT(*) FROM users").await, people + 3);
 
     // Someone new still gets an account.

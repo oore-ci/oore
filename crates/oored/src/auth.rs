@@ -986,7 +986,7 @@ pub async fn local_login(
         sqlx::query(
             "SELECT id, email, role, oidc_subject, avatar_url \
              FROM users WHERE lower(email) = ?1 AND status = 'active' AND kind = 'person' \
-             ORDER BY (email = ?1) DESC, created_at, id LIMIT 1",
+             ORDER BY rowid LIMIT 1",
         )
         .bind(&email)
         .fetch_optional(&pool)
@@ -1179,7 +1179,7 @@ pub async fn trusted_proxy_login(
     let row = sqlx::query(
         "SELECT id, email, role, status, oidc_subject, avatar_url \
          FROM users WHERE lower(email) = lower(?1) AND kind = 'person' \
-         ORDER BY (email = ?1) DESC, created_at, id LIMIT 1",
+         ORDER BY rowid LIMIT 1",
     )
     .bind(&email)
     .fetch_optional(pool)

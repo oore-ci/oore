@@ -283,7 +283,7 @@ pub async fn write_audit_log(
 
 /// Makes `email` the active owner with this sign-in subject, and returns the
 /// user's id. An account whose email differs only by letter case is the same
-/// person: with several, the one spelled this way, then the oldest.
+/// person: with several, the one spelled this way, then the one made first.
 pub(crate) async fn upsert_owner(
     pool: &SqlitePool,
     email: &str,
@@ -293,7 +293,7 @@ pub(crate) async fn upsert_owner(
     let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
     let known: Option<String> = sqlx::query_scalar(
         "SELECT id FROM users WHERE lower(email) = lower(?1) \
-         ORDER BY (email = ?1) DESC, created_at, id LIMIT 1",
+         ORDER BY (email = ?1) DESC, rowid LIMIT 1",
     )
     .bind(email)
     .fetch_optional(&mut *transaction)
