@@ -198,7 +198,7 @@ pub(crate) async fn fetch_build_events(
     build_id: &str,
 ) -> Result<Vec<BuildEvent>, ApiFailure> {
     let event_rows =
-        sqlx::query("SELECT * FROM build_events WHERE build_id = ?1 ORDER BY created_at ASC")
+        sqlx::query("SELECT * FROM build_events WHERE build_id = ?1 ORDER BY created_at, rowid")
             .bind(build_id)
             .fetch_all(pool)
             .await
