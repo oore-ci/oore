@@ -269,6 +269,9 @@ fn store_pictures_are_replaced_only_where_they_differ() {
         let same = phone("en-US", &[&one, &two]);
         assert!(!edits.replace_images(&same).await.unwrap());
         let swapped = phone("en-US", &[&two, &one]);
+        // Google keeps the first picture, and its answer is lost.
+        let lost = oore_fakes::Fault::on("POST", "/upload/*/phoneScreenshots").lose_reply();
+        desk.google.served.shared.faults.plant(lost.once());
         assert!(edits.replace_images(&swapped).await.unwrap());
         assert!(!edits.replace_images(&swapped).await.unwrap());
         let fewer = phone("en-US", &[&two]);

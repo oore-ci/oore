@@ -117,6 +117,7 @@ pub struct Fault {
     method: Option<String>,
     path: String,
     left: Option<u32>,
+    skip: u32,
     delay: Duration,
     outcome: Outcome,
 }
@@ -130,6 +131,7 @@ impl Fault {
             method: (method != "*").then(|| method.to_ascii_uppercase()),
             path: path.to_string(),
             left: None,
+            skip: 0,
             delay: Duration::ZERO,
             outcome: Outcome::Pass,
         }
@@ -162,6 +164,12 @@ impl Fault {
     /// Waits this long before anything else.
     pub fn delay(mut self, by: Duration) -> Self {
         self.delay = by;
+        self
+    }
+
+    /// Lets the first `count` matching requests through.
+    pub fn after(mut self, count: u32) -> Self {
+        self.skip = count;
         self
     }
 
@@ -201,6 +209,10 @@ impl Faults {
                 && glob(&fault.path, path)
         })?;
         let fault = &mut faults[index];
+        if fault.skip > 0 {
+            fault.skip -= 1;
+            return None;
+        }
         if let Some(left) = &mut fault.left {
             *left -= 1;
         }

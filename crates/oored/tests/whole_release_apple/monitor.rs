@@ -741,6 +741,54 @@ async fn a_scheduled_release_is_sent_with_its_date_and_waits_for_it_once_approve
     assert_eq!(stage.apple.version_state(&version), "PENDING_APPLE_RELEASE");
 }
 
+/// Two builds of one version wait while Apple takes no notes. Once it does,
+/// the newer build gets the version, and the older one leaves it there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn after_an_outage_an_older_build_does_not_replace_a_newer_one() {
+    let (stage, runner) = with_live_app("{ app_store: { submit_for_review: false } }").await;
+    let faults = &stage.apple.served.shared.faults;
+    let notes = "/v1/appStoreVersionLocalizations*";
+    for method in ["POST", "PATCH"] {
+        faults.plant(Fault::on(method, notes).reply(503, "down"));
+    }
+    let ipas = ["7", "8"].map(|number| Ipa::new(BUNDLE_ID, "1.1.0", number).with_notes("Faster."));
+    let mut releases = Vec::new();
+    for ipa in &ipas {
+        let release = uploaded_and_processed(&stage, &runner, ipa).await;
+        let attached = || {
+            let version = stage.apple.find_version(&stage.apple_app, "1.1.0")?;
+            let version = stage.apple.resource("appStoreVersions", &version)?;
+            (version["relationships"]["build"] == stage.build_at_apple(ipa)).then_some(())
+        };
+        let follow = |_: &Value| attached().is_some();
+        stage.follow(id(&release), "attached", follow).await;
+        releases.push(id(&release).to_string());
+    }
+    faults.clear();
+
+    let over = |release: &Value| release["state"] == "complete";
+    let older = stage.follow(&releases[0], "superseded", over).await;
+    assert_eq!(
+        reasons(&older).last().unwrap(),
+        "Superseded: another build is attached to version 1.1.0 now"
+    );
+    let blocked = |release: &Value| release["state"] == "blocked";
+    let newer = stage.follow(&releases[1], "ready to submit", blocked).await;
+    assert!(
+        reasons(&newer)
+            .last()
+            .unwrap()
+            .starts_with("Ready to submit"),
+        "{newer}"
+    );
+    let version = stage.apple.find_version(&stage.apple_app, "1.1.0").unwrap();
+    let version = stage.apple.resource("appStoreVersions", &version).unwrap();
+    assert_eq!(
+        version["relationships"]["build"],
+        stage.build_at_apple(&ipas[1])
+    );
+}
+
 /// A TestFlight build promoted to an environment that submits for review.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_promoted_testflight_build_is_submitted() {
