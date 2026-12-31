@@ -402,6 +402,25 @@ pub fn is_play_rejection(error: &anyhow::Error) -> bool {
     error.downcast_ref::<PlayApiError>().is_some()
 }
 
+/// Marks a commit that asked Play to hold the changes and got no answer.
+#[derive(Debug)]
+struct HeldCommitFailed;
+
+impl std::fmt::Display for HeldCommitFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Google Play did not answer the commit that holds the changes for review")
+    }
+}
+
+/// What a commit that failed with `error` did if it went through after all.
+pub fn outcome_if_committed(error: &anyhow::Error) -> CommitOutcome {
+    if error.is::<HeldCommitFailed>() {
+        CommitOutcome::HeldForReview
+    } else {
+        CommitOutcome::SentForReview
+    }
+}
+
 fn is_retryable_status(status: reqwest::StatusCode) -> bool {
     status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
 }
@@ -709,13 +728,17 @@ impl<'a> PlayEdits<'a> {
     ///
     /// On an error the edit stays open for the caller to delete. An error
     /// for which [`is_play_rejection`] is false may hide a commit that went
-    /// through.
+    /// through, with the outcome [`outcome_if_committed`] gives.
     pub async fn commit(&self) -> anyhow::Result<CommitOutcome> {
         match play_json::<serde_json::Value>(self.commit_request(false), "commit the edit").await {
             Ok(_) => Ok(CommitOutcome::SentForReview),
             Err(error) if wants_changes_not_sent_for_review(&error.to_string()) => {
-                let _: serde_json::Value =
-                    play_json(self.commit_request(true), "commit the edit").await?;
+                let _: serde_json::Value = play_json(self.commit_request(true), "commit the edit")
+                    .await
+                    .map_err(|error| match is_play_rejection(&error) {
+                        true => error,
+                        false => error.context(HeldCommitFailed),
+                    })?;
                 Ok(CommitOutcome::HeldForReview)
             }
             Err(error) => Err(error),

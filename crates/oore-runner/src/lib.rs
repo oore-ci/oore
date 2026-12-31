@@ -7218,6 +7218,9 @@ async fn run_publish_steps(
                     },
                     None => None,
                 };
+                let build_number = metadata
+                    .pointer("/ios_app/build_number")
+                    .and_then(serde_json::Value::as_str);
                 // Once altool starts, Apple may get the build; don't start
                 // it for a build that has already stopped.
                 match rjob.check_active(authority).await {
@@ -7225,7 +7228,7 @@ async fn run_publish_steps(
                         "The build stopped before the App Store Connect upload started; nothing was uploaded",
                     )),
                     Ok(()) => tokio::select! {
-                        uploaded = app_store_upload::upload_ipa(ipa, &app_store.credentials, &key_dir) => {
+                        uploaded = app_store_upload::upload_ipa(ipa, build_number, &app_store.credentials, &key_dir) => {
                             uploaded.and_then(|message| {
                                 app_store_upload::publish_result(metadata, &app_store.config, release_notes)
                                     .map(|result| (message, RunnerPublishResult { listing, ..result }))
