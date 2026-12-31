@@ -176,7 +176,9 @@ pub async fn create_artifact(
 
     // Compute artifact expiry from effective retention policy (project override > global)
     let expires_at: Option<i64> = match load_effective_policy(&pool, &project_id).await {
-        Ok(policy) => policy.artifact_ttl_days.map(|days| now + days * 86400),
+        Ok(policy) => policy
+            .artifact_ttl_days
+            .map(|days| now.saturating_add(days.saturating_mul(86400))),
         Err(e) => {
             error!(error = %e, "failed to load retention policy for artifact TTL; defaulting to no expiry");
             None
@@ -682,7 +684,11 @@ pub async fn download_local_artifact(
         .map(|range| format!("bytes {}-{}/{size}", range.start, range.end - 1));
     let range = range.unwrap_or(0..size);
     let length = range.end - range.start;
-    let disposition = format!("attachment; filename=\"{}\"", payload.file_name);
+    // Quotes and backslashes in a name are escaped.
+    let disposition = format!(
+        "attachment; filename=\"{}\"",
+        payload.file_name.replace(['"', '\\'], "_")
+    );
     let body = payload
         .into_body(range)
         .await
@@ -869,6 +875,38 @@ mod download_tests {
         std::fs::write(path.with_extension("tmp"), bytes).unwrap();
         std::fs::rename(path.with_extension("tmp"), &path).unwrap();
         path
+    }
+
+    #[tokio::test]
+    async fn a_file_that_may_stay_longer_than_time_itself_never_expires() {
+        let (base, pool, _dir) = daemon_with_files().await;
+        sqlx::query(
+            "INSERT INTO runners (id, name, token_hash, status, created_at, updated_at) \
+             VALUES ('r1', 'mac', ?1, 'online', 0, 0)",
+        )
+        .bind(crate::token::hash_token("runner-token"))
+        .execute(&pool)
+        .await
+        .unwrap();
+        for statement in [
+            "UPDATE builds SET status = 'running', runner_id = 'r1' WHERE id = 'b1'",
+            // Stored before the API refused such a number.
+            "INSERT INTO retention_policy (id, enabled, artifact_ttl_days, cleanup_target, \
+             created_at, updated_at) VALUES (1, 1, 9223372036854775807, 'full', 0, 0)",
+        ] {
+            sqlx::query(statement).execute(&pool).await.unwrap();
+        }
+        let answer: serde_json::Value = reqwest::Client::new()
+            .post(format!("{base}/v1/runners/r1/jobs/b1/artifacts"))
+            .bearer_auth("runner-token")
+            .json(&serde_json::json!({ "name": "new.apk", "artifact_type": "apk" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(answer["artifact"]["expires_at"], i64::MAX, "{answer}");
     }
 
     #[tokio::test]

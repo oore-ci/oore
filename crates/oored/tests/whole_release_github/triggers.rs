@@ -224,26 +224,43 @@ async fn a_push_to_a_repository_the_app_lost_starts_no_build() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "When GitHub fails while Oore reads the pipeline file for a push, Oore falls back to \
-            the pipeline's own trigger settings, which by default build every push: a branch \
-            the file excludes is built. Deliberate in builds.rs (`its trigger settings apply`), \
-            but it starts a build the file says not to start; not fixed, reported."]
 async fn a_push_the_file_excludes_is_not_built_while_github_cannot_serve_the_file() {
+    // In an outage, for a commit GitHub does not have yet, and behind a proxy
+    // that answers for it.
+    let no_commit = r#"{"message":"No commit found for the ref"}"#;
+    let page = "<html><body>Down for maintenance</body></html>";
+    tokio::join!(
+        is_not_built_by_guess(502, "{}", "application/json"),
+        is_not_built_by_guess(404, no_commit, "application/json"),
+        is_not_built_by_guess(200, page, "text/html"),
+    );
+}
+
+async fn is_not_built_by_guess(status: u16, answer: &str, kind: &str) {
     let github = GitHub::start().await;
     let mirror = Mirror::new();
     let demo = Demo::start(&github, &mirror, ON).await;
     let contents = format!("/repos/{REPO}/contents/*");
-    github
-        .served
-        .shared
-        .faults
-        .plant(oore_fakes::Fault::on("GET", &contents).reply(502, "{}"));
+    github.served.shared.faults.plant(
+        oore_fakes::Fault::on("GET", &contents)
+            .reply(status, answer)
+            .header("content-type", kind),
+    );
+    // Then it does not have the commit either.
+    if status == 404 {
+        let commit = format!("/repos/{REPO}/contents");
+        let fault = oore_fakes::Fault::on("GET", &commit).reply(404, answer);
+        github.served.shared.faults.plant(fault);
+    }
 
     let feature = demo.push("feature", "work", &[("lib.dart", b"1")]).await;
     // Oore answers the webhook at once and reads the file afterwards.
     crate::harness::wait_for("Oore to ask GitHub for the file", || async {
         let asked = github.served.shared.requests.matching("GET", &contents);
-        asked.iter().any(|asked| asked.status == 502).then_some(())
+        asked
+            .iter()
+            .any(|asked| asked.status == status)
+            .then_some(())
     })
     .await;
     github.served.shared.faults.clear();

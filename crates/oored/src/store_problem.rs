@@ -90,7 +90,16 @@ fn play_answer(error: &PlayApiError) -> StoreProblem {
 fn apple_answer(error: &AscError) -> StoreProblem {
     let answered = |status: &str| error.0.contains(&format!(" failed ({status}"));
     let fix_url = Some(APPLE_KEYS.to_string());
-    if answered("401") {
+    let clock = error
+        .0
+        .lines()
+        .find(|line| line.starts_with(crate::apple_api::CLOCK_IS_OFF));
+    if answered("401")
+        && let Some(clock) = clock
+    {
+        // The key is fine, and a new one would be refused as well.
+        problem(Code::Other, clock)
+    } else if answered("401") {
         StoreProblem {
             fix_url,
             ..problem(Code::KeyInvalid, "Apple did not accept this key")
@@ -140,6 +149,34 @@ pub(crate) fn explain(store: &str, account: Option<String>, error: &anyhow::Erro
     StoreProblem {
         account,
         detail: Some(format!("{error:#}")),
+        ..found
+    }
+}
+
+/// The same for the monthly reports of a Google Play account.
+pub(crate) fn explain_reports(account: Option<String>, error: &anyhow::Error) -> StoreProblem {
+    let general = explain("Google Play", account, error);
+    let Some(refused) = error.downcast_ref::<PlayApiError>() else {
+        return general;
+    };
+    let found = match refused.status {
+        StatusCode::FORBIDDEN => StoreProblem {
+            fix_url: Some(PLAY_USERS.to_string()),
+            ..problem(
+                Code::NoAccess,
+                "This account may not download bulk reports in Google Play",
+            )
+        },
+        StatusCode::NOT_FOUND => problem(
+            Code::AppNotFound,
+            "This reports bucket has no install report for the app",
+        ),
+        _ => return general,
+    };
+    // The error's own text gives advice about releases.
+    StoreProblem {
+        account: general.account,
+        detail: Some(refused.message.clone()),
         ..found
     }
 }
@@ -258,6 +295,13 @@ mod tests {
             )
             .code
         };
+        assert_eq!(
+            code(
+                "Reading failed (401 Unauthorized): x\nThis server's clock is 10 minutes ahead, so",
+                true
+            ),
+            Code::Other
+        );
         assert_eq!(
             code("Reading failed (401 Unauthorized): x", true),
             Code::KeyInvalid

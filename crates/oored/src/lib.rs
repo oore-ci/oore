@@ -8,6 +8,7 @@ mod app_icon;
 pub mod app_store_connect;
 pub mod app_store_connect_keys;
 pub mod app_store_publish;
+mod app_store_screenshots;
 pub mod apple_api;
 pub mod approval_requests;
 pub mod artifact_install;
@@ -50,6 +51,8 @@ pub mod local_recovery;
 pub mod logs;
 pub mod mcp;
 pub mod meta;
+#[cfg(test)]
+mod migration_tests;
 pub mod notification_channels;
 pub mod notification_dispatch;
 pub mod observability;
@@ -62,6 +65,7 @@ pub mod pipeline_publish;
 pub mod pipeline_schedules;
 pub mod pipeline_signing;
 pub mod pipelines;
+mod play_installs;
 pub mod project_logos;
 pub mod project_members;
 pub mod project_rbac;
@@ -83,6 +87,8 @@ pub mod sample_app;
 pub mod scheduler;
 pub mod secrets;
 pub mod session;
+#[cfg(test)]
+mod sign_in_tests;
 pub mod signing_adoption;
 pub mod signing_expiry;
 pub mod signing_identities;
@@ -276,16 +282,13 @@ pub fn loopback_maintenance_addr(listen: SocketAddr) -> SocketAddr {
     SocketAddr::new(loopback, listen.port())
 }
 
-fn parse_ip_from_header(headers: &HeaderMap, name: &str) -> Option<IpAddr> {
-    headers
-        .get(name)
-        .and_then(|value| value.to_str().ok())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .and_then(|value| value.parse::<IpAddr>().ok())
+/// An address from a forwarding header, in one form: without a port or a
+/// zone, and as IPv4 when it is an IPv4 address written as IPv6.
+fn parse_ip_token(raw: &str) -> Option<IpAddr> {
+    parse_ip_token_as_written(raw).map(|ip| ip.to_canonical())
 }
 
-fn parse_ip_token(raw: &str) -> Option<IpAddr> {
+fn parse_ip_token_as_written(raw: &str) -> Option<IpAddr> {
     let mut value = raw.trim();
     if value.is_empty() {
         return None;
@@ -302,7 +305,11 @@ fn parse_ip_token(raw: &str) -> Option<IpAddr> {
     if let Some(rest) = value.strip_prefix('[')
         && let Some(end) = rest.find(']')
     {
-        return rest[..end].parse::<IpAddr>().ok();
+        value = &rest[..end];
+    }
+    // A zone says which interface, not who: fe80::1%eth0.
+    if let Some((address, _zone)) = value.split_once('%') {
+        value = address;
     }
 
     // Raw IP.
@@ -337,35 +344,65 @@ pub fn effective_client_ip(peer_addr: SocketAddr, headers: &HeaderMap) -> IpAddr
         return peer_ip;
     }
 
-    // Several values are comma-separated, client first. When a same-host proxy
-    // appends to a client-provided header, the left-most one can be
-    // attacker-controlled.
-    let list = |name| {
-        let value = headers.get(name).and_then(|value| value.to_str().ok());
-        value.unwrap_or_default().split(',')
+    // A header can come on several lines, and each line can list several
+    // addresses, client first; each proxy adds the address it saw at the end.
+    let entries = |name: &'static str| -> Vec<String> {
+        headers
+            .get_all(name)
+            .into_iter()
+            .flat_map(|value| {
+                String::from_utf8_lossy(value.as_bytes())
+                    .split(',')
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            })
+            .collect()
     };
-    // Cloudflare: the true client IP (when set by a same-host tunnel/proxy).
-    let candidates: Vec<IpAddr> = parse_ip_from_header(headers, "cf-connecting-ip")
-        .into_iter()
-        // RFC 7239: Forwarded: for=<client-ip>;proto=https;by=<proxy-ip>
-        .chain(
-            list("forwarded")
-                .flat_map(|entry| entry.split(';'))
-                .filter_map(|part| parse_ip_token(part.trim().strip_prefix("for=")?)),
-        )
-        // De-facto standard: client, proxy1, proxy2
-        .chain(list("x-forwarded-for").filter_map(parse_ip_token))
-        // Common nginx header
-        .chain(parse_ip_from_header(headers, "x-real-ip"))
-        .collect();
+    // RFC 7239: Forwarded: for=<client-ip>;proto=https;by=<proxy-ip>. Names
+    // are matched in any case, and an entry with no `for` names no client.
+    let forwarded = |entry: String| {
+        entry.split(';').find_map(|part| {
+            let (name, value) = part.split_once('=')?;
+            name.trim()
+                .eq_ignore_ascii_case("for")
+                .then(|| parse_ip_token(value))
+        })?
+    };
+    // The de-facto standard (client, proxy1, proxy2), the Forwarded header,
+    // nginx's and Cloudflare's, each as the list of what it claims.
+    let headers: [Vec<Option<IpAddr>>; 4] = [
+        entries("x-forwarded-for")
+            .iter()
+            .map(|entry| parse_ip_token(entry))
+            .collect(),
+        entries("forwarded").into_iter().map(forwarded).collect(),
+        entries("x-real-ip")
+            .iter()
+            .map(|entry| parse_ip_token(entry))
+            .collect(),
+        entries("cf-connecting-ip")
+            .iter()
+            .map(|entry| parse_ip_token(entry))
+            .collect(),
+    ];
 
-    // Prefer any non-loopback claim to prevent spoofed loopback prefixes from
-    // bypassing loopback-only endpoints when a proxy appends the real client IP.
-    if let Some(ip) = candidates.iter().copied().find(|ip| !ip.is_loopback()) {
-        return ip;
+    // The last X-Forwarded-For entry is the nearest proxy's. When that one
+    // names no address, the client is not known.
+    if headers[0].last().is_some_and(Option::is_none) {
+        return IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
     }
-
-    candidates.first().copied().unwrap_or(peer_ip)
+    // Otherwise the last address that is not this machine's is the client.
+    for claims in &headers {
+        if let Some(ip) = claims.iter().rev().flatten().find(|ip| !ip.is_loopback()) {
+            return *ip;
+        }
+    }
+    // A header that names no address does not make the request a local one.
+    let mut claims = headers.iter().flatten();
+    if claims.clone().any(Option::is_none) {
+        return IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
+    }
+    claims.next().copied().flatten().unwrap_or(peer_ip)
 }
 
 fn is_local_network_host(host: &str) -> bool {
@@ -2765,7 +2802,7 @@ mod client_ip_tests {
         for (headers, expected) in [
             (
                 &[("x-forwarded-for", "127.0.0.1, 203.0.113.9, 10.0.0.1")][..],
-                "203.0.113.9",
+                "10.0.0.1",
             ),
             (
                 &[(
@@ -2786,17 +2823,81 @@ mod client_ip_tests {
                     ("forwarded", "for=198.51.100.7"),
                     ("x-forwarded-for", "203.0.113.9"),
                 ],
-                "198.51.100.7",
+                "203.0.113.9",
+            ),
+            // The last address in a list is the one the proxy added.
+            (
+                &[("x-forwarded-for", "198.51.100.1, 203.0.113.9")],
+                "203.0.113.9",
+            ),
+            (
+                &[
+                    ("cf-connecting-ip", "198.51.100.1"),
+                    ("x-forwarded-for", "203.0.113.9"),
+                ],
+                "203.0.113.9",
+            ),
+            (&[("forwarded", "proto=https")], "0.0.0.0"),
+            // A client the proxy could not name is not local.
+            (&[("x-forwarded-for", "198.51.100.66, unknown")], "0.0.0.0"),
+            (
+                &[("x-forwarded-for", "198.51.100.66, fe80::1234%eth0")],
+                "fe80::1234",
+            ),
+            (&[("x-forwarded-for", "[fe80::1%en0]:443")], "fe80::1"),
+            // An IPv4 address written as IPv6 is that IPv4 address.
+            (&[("x-forwarded-for", "::ffff:127.0.0.1")], "127.0.0.1"),
+            (
+                &[("x-forwarded-for", "127.0.0.1, ::ffff:203.0.113.9")],
+                "203.0.113.9",
             ),
             // Only loopback claims: the first header in the fixed order wins.
             (
                 &[
                     ("x-real-ip", "127.0.0.4"),
-                    ("x-forwarded-for", "bad, 127.0.0.3, 127.0.0.2"),
+                    ("x-forwarded-for", "127.0.0.3, 127.0.0.2"),
                 ],
                 "127.0.0.3",
             ),
-            (&[("x-forwarded-for", "unknown")], "127.0.0.1"),
+            (&[("x-forwarded-for", "unknown")], "0.0.0.0"),
+            (&[("x-forwarded-for", "bad, 127.0.0.3")], "0.0.0.0"),
+            (&[("x-real-ip", "junk")], "0.0.0.0"),
+            (&[("forwarded", "for=_hidden")], "0.0.0.0"),
+            // The name `for` in any case.
+            (&[("forwarded", "For=198.51.100.9")], "198.51.100.9"),
+            (
+                &[("forwarded", "proto=https; FOR=198.51.100.9")],
+                "198.51.100.9",
+            ),
+            // A header on several lines: every line counts.
+            (
+                &[
+                    ("x-forwarded-for", "127.0.0.1"),
+                    ("x-forwarded-for", "203.0.113.9"),
+                ],
+                "203.0.113.9",
+            ),
+            (
+                &[
+                    ("x-forwarded-for", "junk"),
+                    ("x-forwarded-for", "203.0.113.9"),
+                ],
+                "203.0.113.9",
+            ),
+            (
+                &[
+                    ("forwarded", "for=127.0.0.1"),
+                    ("forwarded", "for=203.0.113.9"),
+                ],
+                "203.0.113.9",
+            ),
+            (
+                &[
+                    ("cf-connecting-ip", "127.0.0.1"),
+                    ("cf-connecting-ip", "203.0.113.9"),
+                ],
+                "203.0.113.9",
+            ),
         ] {
             assert_eq!(client("127.0.0.1", headers), expected, "{headers:?}");
         }

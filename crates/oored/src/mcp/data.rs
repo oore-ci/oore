@@ -9,6 +9,7 @@
 use std::sync::{Arc, LazyLock};
 
 use axum::http::Method;
+use oore_contract::TokenAbility as Ability;
 use oore_ops::contract::{self, Operation};
 use oore_ops::names;
 use rmcp::model::{Tool, ToolAnnotations};
@@ -104,6 +105,7 @@ pub static TOOLS: LazyLock<[Tool; 4]> = LazyLock::new(|| {
                     "parameters": parameters,
                     "body": {"type": "object", "additionalProperties": true, "description": "The fields to send. find with the operation's name lists them."},
                     "dry_run": {"type": "boolean", "description": "Only check the arguments and show the request."},
+                    "idempotency_key": {"type": "string", "description": "Your own ID for this change, so a retry does it once. For operations that say takes_idempotency_key."},
                 }),
                 json!(["operation"]),
             ),
@@ -126,6 +128,18 @@ fn object(schema: Value) -> Arc<Map<String, Value>> {
 
 pub fn tool(name: &str) -> Option<&'static Tool> {
     TOOLS.iter().find(|tool| tool.name == name)
+}
+
+/// The ability a caller without any for `change_data` needs for the change
+/// they asked for. `None` when no ability opens it: the call itself then
+/// says where to go instead.
+pub fn change_ability(arguments: Option<&Map<String, Value>>) -> Option<Ability> {
+    let id = arguments.and_then(|arguments| arguments.get("operation")?.as_str());
+    let (operation, _) = operation(id?.trim(), |label| label == Exposure::Change).ok()?;
+    Some(match operation.area.as_str() {
+        "Releases" => Ability::ReleaseManage,
+        _ => Ability::Manage,
+    })
 }
 
 /// Runs one of them.
@@ -153,9 +167,10 @@ pub async fn call(
         "read_guide" => find::read_guide(text("topic").unwrap_or_default()),
         CHANGE => {
             let is_dry = arguments.get("dry_run") == Some(&Value::Bool(true));
-            change(api, id, parameters, arguments.get("body"), is_dry).await
+            let once = text("idempotency_key");
+            change(api, id, parameters, arguments.get("body"), once, is_dry).await
         }
-        _ => read(api, id, parameters, text("path"), allowed.read_admin).await,
+        _ => read(api, id, parameters, text("path"), allowed).await,
     }
 }
 
@@ -184,12 +199,15 @@ async fn read(
     id: &str,
     parameters: &Map<String, Value>,
     path: Option<&str>,
-    may_read_admin: bool,
+    allowed: Allowed<'_>,
 ) -> Result<Value, ToolError> {
     let (operation, exposure) = operation(id, |label| {
         matches!(label, Exposure::Read | Exposure::AdminRead)
     })?;
-    if exposure == Exposure::AdminRead && !may_read_admin {
+    if exposure == Exposure::AdminRead && !allowed.read_admin {
+        if !Ability::implied_by_role(allowed.role).contains(&Ability::ReadAdmin) {
+            return Err(ToolError::role_not_allowed(id, allowed.role));
+        }
         return Err(ToolError::admin_read_not_allowed());
     }
     arguments::check(&operation.parameters, parameters).map_err(ToolError::usage)?;
@@ -207,11 +225,31 @@ async fn change(
     id: &str,
     parameters: &Map<String, Value>,
     body: Option<&Value>,
+    idempotency_key: Option<&str>,
     is_dry: bool,
 ) -> Result<Value, ToolError> {
     let (operation, _) = operation(id, |label| label == Exposure::Change)?;
+    if idempotency_key.is_some() && !operation.takes_idempotency_key {
+        // Leaving it out quietly would let the agent think a retry is safe.
+        return Err(ToolError::usage(format!(
+            "{id} takes no idempotency_key. After a lost answer, read what is there before calling again."
+        )));
+    }
+    let body_fields = operation.body();
+    if let Some(name) = parameters.keys().find(|name| {
+        operation.parameters["properties"]
+            .get(name.as_str())
+            .is_none()
+            && body_fields
+                .as_ref()
+                .is_some_and(|body| body["properties"].get(name.as_str()).is_some())
+    }) {
+        return Err(ToolError::usage(format!(
+            "{name} goes in body, not in parameters."
+        )));
+    }
     arguments::check(&operation.parameters, parameters).map_err(ToolError::usage)?;
-    if let Some(schema) = operation.body() {
+    if let Some(schema) = body_fields {
         // Only the names: the API checks the values and says more.
         let sent = body.and_then(Value::as_object);
         let known = schema["properties"].as_object();
@@ -260,7 +298,7 @@ async fn change(
         (Some(_), None) => Some(json!({})),
         (_, body) => body,
     };
-    let answer = api.send(method, &path, body, None).await?;
+    let answer = api.send(method, &path, body, idempotency_key).await?;
     if answer.is_null() {
         return Ok(json!({"operation": id, "done": true}));
     }

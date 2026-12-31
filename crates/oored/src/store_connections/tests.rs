@@ -241,7 +241,7 @@ async fn the_migration_connects_each_app_once_and_keeps_disagreeing_pipelines() 
     .unwrap();
     assert_eq!(own_keys, 4);
 
-    let overrides = overrides(&pool, "p1", Some("PLAY"), true).await.unwrap();
+    let overrides = overrides(&pool, "p1", "PLAY", true).await.unwrap();
     let names: Vec<_> = overrides
         .iter()
         .map(|o| (o.pipeline_name.as_str(), o.store))
@@ -253,6 +253,18 @@ async fn the_migration_connects_each_app_once_and_keeps_disagreeing_pipelines() 
             ("iOS ad hoc", PublishStore::AppStore)
         ]
     );
+    // An app without a connection still says which pipelines have their own.
+    exec(
+        &pool,
+        &["DELETE FROM project_store_connections WHERE project_id = 'p1'"],
+    )
+    .await;
+    let found = super::overrides(&pool, "p1", "", false).await.unwrap();
+    let names: Vec<_> = found.iter().map(|o| o.pipeline_name.as_str()).collect();
+    assert_eq!(names, ["Play beta", "iOS", "iOS ad hoc"]);
+    let other_app = super::overrides(&pool, "p2", "", false).await.unwrap();
+    let names: Vec<_> = other_app.iter().map(|o| &o.pipeline_name).collect();
+    assert_eq!(names, ["Bank iOS", "Bank iOS beta"]);
 
     assert!(
         sqlx::query("PRAGMA foreign_key_check")

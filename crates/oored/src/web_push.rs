@@ -54,6 +54,8 @@ const SERVICES_AT_ONCE: usize = 4;
 /// the feature on does not replay history.
 const ANNOUNCE_WINDOW_SECS: i64 = 60 * 60;
 const MAX_ENDPOINT_LEN: usize = 2048;
+const SEND_TIMEOUT: Duration = Duration::from_secs(15);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// What a notification says and where tapping it goes, as the service
 /// worker reads it.
@@ -216,6 +218,94 @@ fn audience(endpoint: &str) -> Option<String> {
     Some(url.origin().ascii_serialization())
 }
 
+/// Why a push service gets no message.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Refused {
+    /// The address can never be a push service: its subscriptions go.
+    Never,
+    /// It could not be looked up, or is not on the public internet today.
+    Now,
+}
+
+#[cfg(test)]
+static TEST_SERVICES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Lets tests stand a push service up on this machine, over plain HTTP.
+#[cfg(test)]
+fn allow_for_tests(origin: &str) {
+    TEST_SERVICES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(origin.to_string());
+}
+
+#[cfg(test)]
+fn allowed_for_tests(url: &url::Url) -> bool {
+    let origin = url.origin().ascii_serialization();
+    TEST_SERVICES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&origin)
+}
+
+#[cfg(not(test))]
+fn allowed_for_tests(_url: &url::Url) -> bool {
+    false
+}
+
+/// Whether `url` may be a push service by its looks alone: HTTPS, no user
+/// name or password, and a host that is a name or a public address.
+fn endpoint_allowed(url: &url::Url) -> bool {
+    if allowed_for_tests(url) {
+        return true;
+    }
+    let public = crate::notification_dispatch::is_public_notification_ip;
+    url.scheme() == "https"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && match url.host() {
+            Some(url::Host::Domain(domain)) => {
+                let domain = domain.trim_end_matches('.');
+                !domain.is_empty() && !domain.eq_ignore_ascii_case("localhost")
+            }
+            Some(url::Host::Ipv4(ip)) => public(ip.into()),
+            Some(url::Host::Ipv6(ip)) => public(ip.into()),
+            None => false,
+        }
+}
+
+/// A client for one push service. It connects only to the public addresses
+/// the name has now, over HTTPS, and follows no redirect.
+async fn service_client(origin: &str) -> Result<reqwest::Client, Refused> {
+    let url = url::Url::parse(origin).map_err(|_| Refused::Never)?;
+    if !endpoint_allowed(&url) {
+        return Err(Refused::Never);
+    }
+    let mut builder = reqwest::Client::builder()
+        .timeout(SEND_TIMEOUT)
+        .connect_timeout(CONNECT_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy();
+    if !allowed_for_tests(&url) {
+        builder = builder.https_only(true);
+        if let Some(url::Host::Domain(domain)) = url.host() {
+            let port = url.port_or_known_default().ok_or(Refused::Never)?;
+            let addresses: Vec<std::net::SocketAddr> =
+                tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::lookup_host((domain, port)))
+                    .await
+                    .map_err(|_| Refused::Now)?
+                    .map_err(|_| Refused::Now)?
+                    .collect();
+            let public = crate::notification_dispatch::is_public_notification_ip;
+            if addresses.is_empty() || !addresses.iter().all(|address| public(address.ip())) {
+                return Err(Refused::Now);
+            }
+            builder = builder.resolve_to_addrs(domain, &addresses);
+        }
+    }
+    builder.build().map_err(|_| Refused::Now)
+}
+
 #[derive(FromRow)]
 struct Subscription {
     id: String,
@@ -289,9 +379,6 @@ async fn send_to_users(
     }
     let key = &vapid_key(pool, encryption_key).await?;
     let payload = &*serde_json::to_vec(message)?;
-    let client = &reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .build()?;
     let now = now_unix();
     let subscriptions: Vec<Subscription> = sqlx::query_as(
         "SELECT id, endpoint, p256dh, auth FROM web_push_subscriptions \
@@ -311,16 +398,34 @@ async fn send_to_users(
     // after the other, so a big team never takes the pool from the requests.
     let mut sends = stream::iter(services)
         .map(|(audience, subscriptions)| {
-            let audience: Arc<str> = audience.into();
-            stream::iter(subscriptions)
-                .map(move |subscription| {
-                    let audience = Arc::clone(&audience);
-                    async move {
-                        let sent = send(client, key, &audience, &subscription, payload, now).await;
-                        (subscription.id, sent)
-                    }
-                })
-                .buffer_unordered(SENDS_PER_SERVICE)
+            stream::once(async move {
+                let client = service_client(&audience).await;
+                (client, audience, subscriptions)
+            })
+            .map(move |(client, audience, subscriptions)| {
+                if let Err(refused) = &client {
+                    warn!(service = %audience, ?refused, "not sending to a push service");
+                }
+                let audience: Arc<str> = audience.into();
+                stream::iter(subscriptions)
+                    .map(move |subscription| {
+                        let audience = Arc::clone(&audience);
+                        let client = client.clone();
+                        async move {
+                            let sent = match client {
+                                Ok(client) => {
+                                    send(&client, key, &audience, &subscription, payload, now).await
+                                }
+                                Err(Refused::Never) => Ok(Sent::Gone),
+                                Err(Refused::Now) => Ok(Sent::Failed),
+                            };
+                            (subscription.id, sent)
+                        }
+                    })
+                    .buffer_unordered(SENDS_PER_SERVICE)
+            })
+            .flatten()
+            .boxed()
         })
         .flatten_unordered(SERVICES_AT_ONCE);
     let mut delivered = Vec::new();
@@ -538,7 +643,7 @@ pub async fn get_config(
 
 fn valid_endpoint(endpoint: &str) -> bool {
     endpoint.len() <= MAX_ENDPOINT_LEN
-        && url::Url::parse(endpoint).is_ok_and(|url| url.scheme() == "https")
+        && url::Url::parse(endpoint).is_ok_and(|url| endpoint_allowed(&url))
 }
 
 /// `POST /v1/web-push/subscriptions` — subscribe this browser.
@@ -547,6 +652,7 @@ pub async fn subscribe(
     auth: AuthUser,
     Json(req): Json<WebPushSubscriptionRequest>,
 ) -> Result<StatusCode, ApiFailure> {
+    auth.require_manage()?;
     if !valid_endpoint(&req.endpoint)
         || URL_SAFE_NO_PAD
             .decode(req.p256dh.trim_end_matches('='))
@@ -560,11 +666,16 @@ pub async fn subscribe(
             "The push subscription is not valid",
         ));
     }
-    sqlx::query(
+    // The address alone does not move a subscription to someone else: only
+    // the browser that made it has its keys, so the keys must match too.
+    let saved = sqlx::query(
         "INSERT INTO web_push_subscriptions (id, user_id, endpoint, p256dh, auth, created_at) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
          ON CONFLICT (endpoint) DO UPDATE SET user_id = excluded.user_id, \
-           p256dh = excluded.p256dh, auth = excluded.auth",
+           p256dh = excluded.p256dh, auth = excluded.auth \
+         WHERE web_push_subscriptions.user_id = excluded.user_id \
+            OR (rtrim(web_push_subscriptions.p256dh, '=') = rtrim(excluded.p256dh, '=') \
+                AND rtrim(web_push_subscriptions.auth, '=') = rtrim(excluded.auth, '='))",
     )
     .bind(Uuid::new_v4().to_string())
     .bind(&auth.0.user_id)
@@ -574,7 +685,14 @@ pub async fn subscribe(
     .bind(now_unix())
     .execute(&state.db)
     .await
-    .map_err(store_error("Failed to save the push subscription"))?;
+    .map_err(store_error("Failed to save the push subscription"))?
+    .rows_affected();
+    if saved == 0 {
+        return Err(bad_request(
+            "invalid_input",
+            "The push subscription is not valid",
+        ));
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -584,6 +702,7 @@ pub async fn unsubscribe(
     auth: AuthUser,
     Json(req): Json<WebPushUnsubscribeRequest>,
 ) -> Result<StatusCode, ApiFailure> {
+    auth.require_manage()?;
     sqlx::query("DELETE FROM web_push_subscriptions WHERE endpoint = ?1 AND user_id = ?2")
         .bind(&req.endpoint)
         .bind(&auth.0.user_id)
@@ -598,6 +717,7 @@ pub async fn send_test(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
 ) -> Result<StatusCode, ApiFailure> {
+    auth.require_manage()?;
     let delivered = send_to_users(
         &state.db,
         &state.encryption_key,
@@ -836,9 +956,11 @@ mod send_tests {
 
     const KEY: [u8; 32] = [7u8; 32];
 
-    /// A push service that counts what each device gets. It answers a path
-    /// under `/gone` with 410, one under `/busy` with 503, one under `/slow`
-    /// after a while, and one under `/hangs` never.
+    /// A push service that counts the push messages each device gets. It
+    /// answers a path under `/gone` with 410, one under `/busy` with 503, one
+    /// under `/slow` after a while, and one under `/hangs` never. Any other
+    /// request is no message to a device: one can come from a test running
+    /// next to this one that still sends to a port it had before.
     #[derive(Default)]
     struct Service {
         got: Mutex<BTreeMap<String, usize>>,
@@ -854,6 +976,7 @@ mod send_tests {
                 .with_state(Arc::clone(&service));
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let base = format!("http://{}", listener.local_addr().unwrap());
+            allow_for_tests(&base);
             tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
             (service, base)
         }
@@ -874,7 +997,17 @@ mod send_tests {
         }
     }
 
-    async fn answer(State(service): State<Arc<Service>>, uri: axum::http::Uri) -> StatusCode {
+    async fn answer(
+        State(service): State<Arc<Service>>,
+        uri: axum::http::Uri,
+        headers: axum::http::HeaderMap,
+    ) -> StatusCode {
+        if headers
+            .get("content-encoding")
+            .is_none_or(|v| v != "aes128gcm")
+        {
+            return StatusCode::NOT_FOUND;
+        }
         *service
             .got
             .lock()
@@ -1089,5 +1222,111 @@ mod send_tests {
         })
         .await
         .expect("some builds waited for the next look");
+    }
+    const USERS: &str = "INSERT INTO users (id, email, oidc_subject, role, created_at, updated_at) VALUES \
+         ('u1', 'lead@example.com', 'sub1', 'owner', 0, 0), \
+         ('u2', 'dev@example.com', 'sub2', 'developer', 0, 0)";
+
+    fn browser_keys(seed: u8) -> (String, String) {
+        let mut point = [seed; 65];
+        point[0] = 4;
+        (
+            URL_SAFE_NO_PAD.encode(point),
+            URL_SAFE_NO_PAD.encode([seed; 16]),
+        )
+    }
+
+    async fn subscribe_as(
+        daemon: &crate::store::test_db::TestDaemon,
+        token: &str,
+        endpoint: &str,
+        seed: u8,
+    ) -> u16 {
+        let (p256dh, auth) = browser_keys(seed);
+        daemon
+            .request(
+                "POST",
+                Some(token),
+                "/v1/web-push/subscriptions",
+                Some(serde_json::json!({ "endpoint": endpoint, "p256dh": p256dh, "auth": auth })),
+            )
+            .await
+            .0
+    }
+
+    #[tokio::test]
+    async fn a_subscription_names_a_public_push_service() {
+        let daemon = crate::store::test_db::TestDaemon::start(&[USERS]).await;
+        let token = daemon.session("u2").await;
+        for endpoint in [
+            "https://127.0.0.1:8443/push",
+            "https://localhost:8443/push",
+            "https://10.0.0.5/push",
+            "https://[fd00::1]/push",
+            "http://fcm.googleapis.com/fcm/send/abc",
+        ] {
+            assert_eq!(
+                subscribe_as(&daemon, &token, endpoint, 1).await,
+                400,
+                "{endpoint}"
+            );
+        }
+        for endpoint in [
+            "https://fcm.googleapis.com/fcm/send/abc",
+            "https://web.push.apple.com/abc",
+            "https://updates.push.services.mozilla.com/wpush/v2/abc",
+        ] {
+            assert_eq!(
+                subscribe_as(&daemon, &token, endpoint, 1).await,
+                204,
+                "{endpoint}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn names_that_are_this_machine_are_refused_for_good() {
+        for origin in [
+            "https://localhost",
+            "https://127.0.0.1",
+            "https://[::1]",
+            "https://169.254.169.254",
+            "http://example.com",
+        ] {
+            assert_eq!(
+                service_client(origin).await.err(),
+                Some(Refused::Never),
+                "{origin}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_subscription_moves_only_with_its_keys() {
+        let daemon = crate::store::test_db::TestDaemon::start(&[USERS]).await;
+        let (lead, dev) = (daemon.session("u1").await, daemon.session("u2").await);
+        let endpoint = "https://fcm.googleapis.com/fcm/send/abc";
+        let owner = || async {
+            sqlx::query_as::<_, (String, String)>(
+                "SELECT user_id, auth FROM web_push_subscriptions WHERE endpoint = ?1",
+            )
+            .bind(endpoint)
+            .fetch_one(&daemon.pool)
+            .await
+            .unwrap()
+        };
+        assert_eq!(subscribe_as(&daemon, &lead, endpoint, 1).await, 204);
+
+        // Another person with other keys.
+        assert_eq!(subscribe_as(&daemon, &dev, endpoint, 2).await, 400);
+        assert_eq!(owner().await, ("u1".to_string(), browser_keys(1).1));
+
+        // The same browser, after another person signed in on it.
+        assert_eq!(subscribe_as(&daemon, &dev, endpoint, 1).await, 204);
+        assert_eq!(owner().await.0, "u2");
+
+        // The owner may replace their own keys.
+        assert_eq!(subscribe_as(&daemon, &dev, endpoint, 3).await, 204);
+        assert_eq!(owner().await, ("u2".to_string(), browser_keys(3).1));
     }
 }

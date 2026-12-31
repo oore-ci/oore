@@ -1,7 +1,9 @@
 use crate::util::{ApiFailure, forbidden};
 use std::collections::HashSet;
 
-use crate::session::{Ability, AbilityCheck, GateCheck, current_ability_check, record_gated};
+use crate::session::{
+    Ability, AbilityCheck, GateCheck, current_ability_check, record_gated, record_refusal,
+};
 
 /// The token ability an instance-level action needs.
 pub fn ability_for(action: &str) -> Ability {
@@ -10,6 +12,26 @@ pub fn ability_for(action: &str) -> Ability {
     } else {
         Ability::Manage
     }
+}
+
+/// Instance resources that a token limited to chosen apps may still change:
+/// tokens, which inherit its limit, and pipelines, which check their app.
+const WITHIN_AN_APP: [&str; 2] = ["api_tokens", "pipelines"];
+
+/// Whether the request's token is limited to chosen apps while the action
+/// changes something that belongs to the whole instance. A runner, a setting
+/// or a person reaches every app, so such a token may only read them.
+pub fn beyond_app_limit(resource: &str, action: &str) -> bool {
+    action != "read"
+        && !WITHIN_AN_APP.contains(&resource)
+        && crate::session::current_project_limit().is_some()
+}
+
+pub fn limited_to_apps() -> ApiFailure {
+    forbidden(
+        "token_limited_to_apps",
+        "This token is limited to chosen apps, so it cannot change what belongs to the whole instance",
+    )
 }
 
 const POLICY: &str = include_str!("../rbac_policy.csv");
@@ -44,13 +66,17 @@ impl CasbinEnforcer {
     /// Inside a request signed in with an API token, the token must also hold
     /// the ability the pair needs (see `ability_for`).
     pub async fn check(&self, role: &str, resource: &str, action: &str) -> bool {
-        if !self.role_allows(role, resource, action) {
+        if !self.role_allows(role, resource, action) || beyond_app_limit(resource, action) {
+            record_refusal(None);
             return false;
         }
         let ability = ability_for(action);
         match current_ability_check(ability) {
             AbilityCheck::Allowed => true,
-            AbilityCheck::Denied => false,
+            AbilityCheck::Denied => {
+                record_refusal(Some(ability));
+                false
+            }
             AbilityCheck::Gated => {
                 record_gated(
                     ability,
@@ -87,6 +113,9 @@ pub async fn check_permission(
     resource: &str,
     action: &str,
 ) -> std::result::Result<(), ApiFailure> {
+    if enforcer.role_allows(role, resource, action) && beyond_app_limit(resource, action) {
+        return Err(limited_to_apps());
+    }
     if enforcer.check(role, resource, action).await {
         Ok(())
     } else {

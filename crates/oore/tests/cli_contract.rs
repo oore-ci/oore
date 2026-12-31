@@ -195,6 +195,99 @@ fn restore_without_a_terminal_needs_yes() {
     assert!(error["error"].as_str().unwrap().contains("--yes"));
 }
 
+/// Runs `oore` on a terminal and types `answer` once it shows `question`.
+/// Gives the exit code and all the terminal showed.
+fn oore_on_a_terminal(
+    args: &[&str],
+    envs: &[(&str, &str)],
+    question: &str,
+    answer: &str,
+) -> (Option<i32>, String) {
+    use std::os::fd::{FromRawFd, OwnedFd};
+
+    let (mut ours, mut theirs) = (-1, -1);
+    // SAFETY: Both out-pointers are live, and the name, settings and size may
+    // be null.
+    let opened = unsafe {
+        libc::openpty(
+            &mut ours,
+            &mut theirs,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(opened, 0, "{}", std::io::Error::last_os_error());
+    // SAFETY: `openpty` returned two new descriptors that nothing else owns.
+    let (ours, theirs) = unsafe { (OwnedFd::from_raw_fd(ours), OwnedFd::from_raw_fd(theirs)) };
+
+    let home = tempfile::tempdir().unwrap();
+    // The command holds our copies of the program's side. They go with it, so
+    // reading ends when the program does.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_oore"))
+        .args(args)
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("TERM", "xterm")
+        .env("HOME", home.path())
+        .env("OORE_INSTALL_ROOT", home.path().join(".oore"))
+        .env("OORE_CONFIG_FILE", home.path().join("config.json"))
+        .envs(envs.iter().copied())
+        .stdin(theirs.try_clone().unwrap())
+        .stdout(theirs.try_clone().unwrap())
+        .stderr(theirs)
+        .spawn()
+        .unwrap();
+    let mut terminal = std::fs::File::from(ours);
+    let mut shown = Vec::new();
+    let mut answered = false;
+    let mut chunk = [0; 1024];
+    // Linux ends a closed terminal with an error, macOS with nothing to read.
+    while let Ok(read @ 1..) = terminal.read(&mut chunk) {
+        shown.extend_from_slice(&chunk[..read]);
+        if !answered && String::from_utf8_lossy(&shown).contains(question) {
+            terminal.write_all(answer.as_bytes()).unwrap();
+            answered = true;
+        }
+    }
+    let status = child.wait().unwrap();
+    (status.code(), String::from_utf8_lossy(&shown).into_owned())
+}
+
+#[test]
+fn restore_on_a_terminal_asks_before_it_replaces_the_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name).display().to_string();
+    let (database, key, backup) = (path("oore.db"), path("encryption.key"), path("b.tar.gz"));
+    std::fs::write(&database, b"").unwrap();
+    std::fs::write(&key, [7u8; 32]).unwrap();
+    let files = ["--state-file", &database, "--key-file", &key];
+    let created = oore(
+        &[&["backup", "create", "--output", &backup], &files[..]].concat(),
+        &[],
+    );
+    assert!(created.status.success(), "{created:?}");
+    // The state now has a key that the backup does not.
+    std::fs::write(&key, [8u8; 32]).unwrap();
+
+    for (answer, code, key_after) in [("n", 1, 8u8), ("y", 0, 7u8)] {
+        // Restore first makes sure that no daemon runs.
+        let (url, _request) = one_shot_server("503 Service Unavailable", "");
+        let (exit, shown) = oore_on_a_terminal(
+            &[&["backup", "restore", "--input", &backup], &files[..]].concat(),
+            &[("OORE_URL", &url)],
+            "Replace the Oore state",
+            answer,
+        );
+        assert_eq!(exit, Some(code), "{answer}: {shown}");
+        assert_eq!(
+            std::fs::read(&key).unwrap(),
+            [key_after; 32],
+            "{answer}: {shown}"
+        );
+    }
+}
+
 #[test]
 fn the_command_tree_is_json() {
     let output = oore(&["commands", "--json"], &[]);
@@ -352,4 +445,80 @@ fn a_rejected_login_token_exits_4() {
     );
     assert_eq!(output.status.code(), Some(4), "{output:?}");
     assert_eq!(stderr_json(&output)["code"], "unauthorized");
+}
+
+#[test]
+fn a_user_is_named_by_email_not_by_the_name_another_person_chose() {
+    let mallory = r#"{"id":"u1","email":"mallory@example.com","display_name":"dana@example.com","role":"developer","status":"active","created_at":1,"updated_at":1}"#;
+    // A service account is not found by a name that looks like an email.
+    let bot = r#"{"id":"u3","email":"service-account+u3@oore.invalid","display_name":"dana@example.com","kind":"service","role":"developer","status":"active","created_at":1,"updated_at":1}"#;
+    let dana = r#"{"id":"u2","email":"dana@example.com","role":"qa_viewer","status":"active","created_at":1,"updated_at":1}"#;
+    let (url, heads) = server(
+        "200 OK",
+        &[
+            &format!(r#"{{"users":[{bot},{mallory},{dana}],"total":3}}"#),
+            &format!(r#"{{"user":{dana}}}"#),
+        ],
+    );
+    let output = oore(
+        &["user", "set-role", "Dana@example.com", "developer"],
+        &[("OORE_URL", &url), ("OORE_TOKEN", "oore_test")],
+    );
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    heads.recv().unwrap();
+    let change = heads.recv().unwrap();
+    assert!(change.starts_with("PATCH /v1/users/u2/role "), "{change}");
+}
+
+#[test]
+fn approving_needs_a_person_at_a_terminal() {
+    let args = ["approval", "approve", "a1", "--json"];
+    let output = oore(&args, &[("OORE_URL", "http://127.0.0.1:9")]);
+    assert_eq!(output.status.code(), Some(64), "{output:?}");
+    let error = stderr_json(&output)["error"].to_string();
+    assert!(error.contains("a person approves this"), "{error}");
+    let yes = oore(&["approval", "approve", "a1", "--yes"], &[]);
+    assert_eq!(yes.status.code(), Some(64), "{yes:?}");
+}
+
+#[test]
+fn an_empty_or_missing_value_is_a_usage_error() {
+    let envs = [("OORE_URL", "http://127.0.0.1:9"), ("OORE_TOKEN", "t")];
+    for args in [
+        &["notes", "set", "--app", "Kite", "--version", "1.0.0"][..],
+        &["secret", "set", "KEY", "--app", "Kite"],
+        &["token", "create", "--name", " "],
+        &["tester", "group", "create", "--name", ""],
+    ] {
+        let output = oore(args, &envs);
+        assert_eq!(output.status.code(), Some(64), "{args:?} {output:?}");
+    }
+}
+
+#[test]
+fn a_missing_pipeline_file_says_how_to_write_one() {
+    let output = oore(
+        &["pipeline", "validate", "nowhere/.oore.yaml", "--json"],
+        &[],
+    );
+    assert_eq!(output.status.code(), Some(5), "{output:?}");
+    let error = stderr_json(&output);
+    assert_eq!(error["code"], "pipeline_file_not_found");
+    assert!(error["hint"].as_str().unwrap().contains("`oore init`"));
+}
+
+/// The new token is shown once, so nothing is made when nobody can see it.
+#[test]
+#[cfg(unix)]
+fn a_token_is_not_rotated_into_nowhere() {
+    let status = Command::new(env!("CARGO_BIN_EXE_oore"))
+        .args(["token", "rotate", "t1", "--yes"])
+        .env("OORE_URL", "http://127.0.0.1:9")
+        .env("OORE_TOKEN", "t")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(64));
 }

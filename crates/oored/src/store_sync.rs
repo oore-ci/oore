@@ -439,7 +439,7 @@ async fn read_app_store(
         }
         anyhow::Error::new(error)
     };
-    let asc = AppStoreConnect::new(http, &creds);
+    let asc = AppStoreConnect::new(http, &creds, &state.db);
     let app_id = match app.asc_app_id.clone() {
         Some(id) => id,
         None => asc
@@ -695,7 +695,9 @@ async fn may_sync(
 
 /// Reads the store releases the person may change, without waiting for them.
 pub(crate) fn sync_soon(state: Arc<AppState>, auth: AuthUser, project_id: Option<String>) {
-    tokio::spawn(async move {
+    // With the request's token, or its limit to chosen apps would not hold
+    // in a task of its own.
+    tokio::spawn(crate::session::keep_request_scope(async move {
         let read = async {
             let allowed = may_sync(&state, &auth, project_id.as_deref()).await?;
             if !allowed.is_empty() {
@@ -707,7 +709,7 @@ pub(crate) fn sync_soon(state: Arc<AppState>, auth: AuthUser, project_id: Option
         if let Err(error) = read.await {
             error!(%error, "store sync failed");
         }
-    });
+    }));
 }
 
 pub fn start_store_sync(state: Arc<AppState>) {

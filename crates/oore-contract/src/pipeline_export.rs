@@ -82,6 +82,7 @@ pub(crate) fn play_spec(upload: &GooglePlayPublishConfig) -> PlayPublishSpec {
         ),
         service_account: None,
         listing_dir: None,
+        screenshots: false,
         in_app_update_priority: None,
         upload_mapping: None,
         draft: Some(upload.draft),

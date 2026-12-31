@@ -183,6 +183,39 @@ impl StorageClient {
         Ok(Some(bytes.to_vec()))
     }
 
+    /// Copies an object to a file without a name, for reading it in pieces.
+    /// `None` when it is missing.
+    pub async fn open_object(&self, key: &str) -> anyhow::Result<Option<std::fs::File>> {
+        let output = match self
+            .client
+            .get_object()
+            .bucket(&self.bucket)
+            .key(key)
+            .send()
+            .await
+        {
+            Ok(output) => output,
+            Err(error)
+                if error
+                    .as_service_error()
+                    .is_some_and(|service| service.is_no_such_key()) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("failed to read S3 object: {key}"));
+            }
+        };
+        let mut file = tokio::fs::File::from_std(tempfile::tempfile()?);
+        tokio::io::copy(&mut output.body.into_async_read(), &mut file)
+            .await
+            .with_context(|| format!("failed to read S3 object body: {key}"))?;
+        file.flush().await?;
+        let mut file = file.into_std().await;
+        std::io::Seek::rewind(&mut file)?;
+        Ok(Some(file))
+    }
+
     pub async fn delete_object(&self, key: &str) -> Result<(), anyhow::Error> {
         self.client
             .delete_object()
@@ -922,6 +955,20 @@ impl StorageBackend {
             Self::Disabled => Ok(None),
             Self::S3(client) => client.get_object(key, max_bytes).await,
             Self::Local(client) => client.get_file(key, max_bytes).await,
+        }
+    }
+
+    /// Opens an object for reading, however large it is. `None` when it is
+    /// missing. Fails while storage is off, when nobody can tell.
+    pub async fn open_object(&self, key: &str) -> anyhow::Result<Option<std::fs::File>> {
+        match self {
+            Self::Disabled => anyhow::bail!("artifact storage is not configured"),
+            Self::S3(client) => client.open_object(key).await,
+            Self::Local(client) => match std::fs::File::open(client.full_path_for_key(key)?) {
+                Ok(file) => Ok(Some(file)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(error).with_context(|| format!("failed to open {key}")),
+            },
         }
     }
 

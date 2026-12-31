@@ -488,3 +488,75 @@ async fn an_app_key_is_used_by_that_app_only() {
     assert!(usable_in_project(&pool, "k1", "p1").await.unwrap());
     assert!(!usable_in_project(&pool, "k1", "p2").await.unwrap());
 }
+
+/// `users_of_each` answers for all secrets at once; it must agree with
+/// `users_of` for every secret, whatever shadows what.
+#[test]
+fn every_secrets_users_match_asking_one_at_a_time() {
+    let mut seed = 0x9e37_79b9_u64;
+    let mut pick = |below: u64| {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 33) % below
+    };
+    for round in 0..300 {
+        let mut secrets: Vec<SecretPlace> = (0..pick(9))
+            .map(|index| {
+                let scope = [Scope::Instance, Scope::Project, Scope::Pipeline][pick(3) as usize];
+                let project = format!("p{}", pick(3));
+                SecretPlace {
+                    // Some ids are also another secret's name.
+                    id: if pick(6) == 0 {
+                        format!("N{}", pick(3))
+                    } else {
+                        format!("s{index}")
+                    },
+                    name: format!("N{}", pick(3)),
+                    scope,
+                    project_id: (scope != Scope::Instance).then(|| project.clone()),
+                    project_name: None,
+                    pipeline_id: (scope == Scope::Pipeline)
+                        .then(|| format!("{project}-pl{}", pick(2))),
+                    pipeline_name: None,
+                    value_encrypted: String::new(),
+                    created_at: 0,
+                    updated_at: 0,
+                    updated_by: None,
+                }
+            })
+            .collect();
+        // Ids are unique in the table.
+        secrets.dedup_by(|a, b| a.id == b.id);
+        let mut seen = std::collections::HashSet::new();
+        secrets.retain(|secret| seen.insert(secret.id.clone()));
+        let uses: Vec<AccountUse> = (0..pick(12))
+            .map(|_| {
+                let project = format!("p{}", pick(3));
+                let pipeline = (pick(2) == 0).then(|| format!("{project}-pl{}", pick(2)));
+                AccountUse {
+                    secret: if pick(4) == 0 {
+                        format!("s{}", pick(9))
+                    } else {
+                        format!("N{}", pick(3))
+                    },
+                    firebase: pipeline.is_none() && pick(2) == 0,
+                    project_name: project.clone(),
+                    project_id: project,
+                    pipeline_name: pipeline.clone(),
+                    follows_app: pipeline.is_some() && pick(2) == 0,
+                    pipeline_id: pipeline,
+                }
+            })
+            .collect();
+        let together = users_of_each(&secrets, &uses);
+        assert_eq!(together.len(), secrets.len());
+        for (secret, users) in secrets.iter().zip(together) {
+            assert_eq!(
+                users,
+                users_of(secret, &secrets, &uses, false),
+                "round {round}, secret {secret:?}, uses {uses:?}"
+            );
+        }
+    }
+}

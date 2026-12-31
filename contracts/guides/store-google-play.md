@@ -22,4 +22,6 @@ Give Oore a service account, connect the app, and name a track in the pipeline f
 
 7. Check what Google would refuse: `[get_store_readiness]`. Then build.
 
+Devices per version: Google says how many devices have each version installed only in its monthly reports, 3 to 7 days late. In Play Console open **Download reports > Statistics**, press **Copy Cloud Storage URI**, and give it to Oore: `oore store connect google-play --app Kite --reports-bucket gs://pubsite_prod_rev_0123`. The account needs **View app information and download bulk reports** for the whole developer account, under **Users and permissions**. `[get_store_vitals]` then has `installs` for the app.
+
 Each upload needs a higher version code: the number after `+` in `pubspec.yaml`. What comes after the upload: the releases guide. Never paste the key into a chat with an agent.
