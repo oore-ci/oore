@@ -420,6 +420,23 @@ async fn accounts_that_cannot_upload_are_named_before_the_build() {
         said.contains("no App Store Connect account connected"),
         "{said}"
     );
+    // Uploads that the only pipeline turns off need no account.
+    let off = json!({ "publish_enabled": false });
+    let settings = format!("{path}/workflow-settings/ios");
+    let everywhere = ["pipeline", "validate", file, "--app", app.id.as_str()];
+    let everywhere = [&everywhere[..], &["--token", owner.token().unwrap()]].concat();
+    let before = oore.run_oore_cli("cli", &everywhere).await;
+    assert!(!before.status.success());
+    let (status, answer) = owner.send(Method::PUT, &settings, Some(&off)).await;
+    assert!(status.is_success(), "{answer}");
+    let after =
+        String::from_utf8_lossy(&oore.run_oore_cli("cli", &everywhere).await.stderr).into_owned();
+    assert!(
+        after.contains("turn the workflow's uploads off: ios"),
+        "{after}"
+    );
+    assert!(!after.contains("workflows.ios.targets.ios.publish.app_store has no account to upload with: the app has no App Store Connect account connected; connect"), "{after}");
+    owner.send(Method::PUT, &settings, Some(&json!({}))).await;
     let started = start(&pipeline.id).await;
     let id = started["build"]["id"].as_str().expect("the build starts");
     let build = owner.wait_for_build_to_end(id).await;

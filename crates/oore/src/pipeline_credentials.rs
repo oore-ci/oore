@@ -13,10 +13,11 @@ use std::collections::BTreeSet;
 
 use oore_contract::{
     BuildPlatform, CredentialPurpose, IosExportMethod, ListCredentialsResponse,
-    ListPipelineWorkflowSettingsResponse, ListProjectEnvironmentsResponse, ListSecretsResponse,
-    ListSigningIdentitiesResponse, PipelineDetailResponse, PipelinePlan, PipelineWorkflowSettings,
-    PlanRequest, ProjectStoresResponse, PublishStore, ReleaseStore, RepositoryConfig,
-    SigningIdentity, SigningIdentityKind, parse_secret_references,
+    ListPipelineWorkflowSettingsResponse, ListPipelinesResponse, ListProjectEnvironmentsResponse,
+    ListRunnersResponse, ListSecretsResponse, ListSigningIdentitiesResponse,
+    PipelineDetailResponse, PipelinePlan, PipelineWorkflowSettings, PlanRequest,
+    ProjectStoresResponse, PublishStore, ReleaseStore, RepositoryConfig, SigningIdentity,
+    SigningIdentityKind, parse_secret_references,
 };
 
 use crate::build_commands::{Api, ApiConnectionArgs};
@@ -231,6 +232,14 @@ pub(crate) struct ProjectCredentials {
     pub own_play_key_missing: bool,
     /// The platforms the named pipeline builds unless told otherwise.
     pub pipeline_platforms: Vec<BuildPlatform>,
+    /// Workflows whose uploads some pipeline turns off, with that pipeline.
+    /// Only when no pipeline was named to check for.
+    pub uploads_off: Vec<(String, String)>,
+    /// A Mac runner is connected. Without one, a build of both platforms
+    /// makes the Android app alone.
+    pub mac_connected: bool,
+    /// What could not be checked.
+    pub notes: Vec<String>,
 }
 
 /// A store that an upload without an account of its own cannot reach.
@@ -333,10 +342,21 @@ fn or_list(items: &[&str]) -> String {
     }
 }
 
+/// Where the file names an App Store Connect upload that can run.
+fn app_store_source(plan: &PipelinePlan) -> Option<&str> {
+    let publish = &plan.publish;
+    let app_store = publish.app_store.as_ref().filter(|p| p.error.is_none());
+    let testflight = publish.testflight.as_ref().filter(|p| p.error.is_none());
+    app_store
+        .map(|p| p.source.as_str())
+        .or(testflight.map(|p| p.source.as_str()))
+}
+
 /// Says when the upload at `source` has no account to go through.
 fn check_store_account(
     outcome: &mut CheckOutcome,
     project: &ProjectCredentials,
+    plan: &PipelinePlan,
     store: PublishStore,
     source: &str,
 ) {
@@ -344,7 +364,29 @@ fn check_store_account(
         return;
     };
     let problem = format!("{source} has no account to upload with: {}", gap.reason);
-    if gap.spared.is_empty() {
+    let off: Vec<&str> = project
+        .uploads_off
+        .iter()
+        .filter(|(workflow, _)| Some(workflow.as_str()) == plan.workflow.as_deref())
+        .map(|(_, pipeline)| pipeline.as_str())
+        .collect();
+    if !off.is_empty() {
+        push_once(
+            &mut outcome.notes,
+            format!(
+                "{problem}; these pipelines turn the workflow's uploads off: {}. Name one with `--pipeline` to check it",
+                off.join(", ")
+            ),
+        );
+    } else if store == PublishStore::AppStore
+        && plan.platforms.contains(&BuildPlatform::Android)
+        && !project.mac_connected
+    {
+        push_once(
+            &mut outcome.notes,
+            format!("{problem}; the upload fails when a Mac runner builds the iOS app"),
+        );
+    } else if gap.spared.is_empty() {
         push_once(
             &mut outcome.errors,
             format!(
@@ -439,7 +481,7 @@ pub(crate) fn check_credentials(
                         BuildPlatform::Ios => PublishStore::AppStore,
                         _ => PublishStore::GooglePlay,
                     };
-                    check_store_account(&mut outcome, project, store, &planned.source);
+                    check_store_account(&mut outcome, project, plan, store, &planned.source);
                 }
                 Some(_) => {}
             }
@@ -450,14 +492,11 @@ pub(crate) fn check_credentials(
             && play.spec.service_account.is_none()
         {
             let store = PublishStore::GooglePlay;
-            check_store_account(&mut outcome, project, store, &play.source);
+            check_store_account(&mut outcome, project, plan, store, &play.source);
         }
-        if publishes
-            && let Some(app_store) = &plan.publish.app_store
-            && app_store.error.is_none()
-        {
+        if publishes && let Some(source) = app_store_source(plan) {
             let store = PublishStore::AppStore;
-            check_store_account(&mut outcome, project, store, &app_store.source);
+            check_store_account(&mut outcome, project, plan, store, source);
         }
         // As the daemon does when it creates the build: an identity the
         // pipeline picks replaces the one the file names.
@@ -723,6 +762,12 @@ async fn load_project_credentials(
                     "credential listing",
                 )
                 .await?;
+            if stored.is_none() {
+                credentials.notes.push(
+                    "this session cannot list stored credentials, so the key of the pipeline's own Google Play account was not checked"
+                        .to_string(),
+                );
+            }
             stored.is_some_and(|stored| !play_key_stored_for(&stored, id))
         }
         _ => false,
@@ -733,7 +778,60 @@ async fn load_project_credentials(
         &credentials.secrets,
         credentials.own_play_key_missing,
     );
+    if credentials.store_gaps.is_empty() {
+        return Ok(credentials);
+    }
+    // What can make an upload without an account harmless.
+    if pipeline_id.is_none() {
+        credentials.uploads_off = uploads_off(api, project_id).await?;
+    }
+    let runners: Option<ListRunnersResponse> = api
+        .send_unless_forbidden(
+            api.client.get(format!("{base}/v1/runners?limit=100")),
+            "runner listing",
+        )
+        .await?;
+    credentials.mac_connected = runners.is_some_and(|listed| {
+        listed
+            .runners
+            .iter()
+            .any(|runner| runner.labels.iter().any(|label| label == "macos"))
+    });
     Ok(credentials)
+}
+
+/// The workflows whose uploads the app's pipelines turn off, each with the
+/// pipeline's name.
+async fn uploads_off(api: &Api, project_id: &str) -> anyhow::Result<Vec<(String, String)>> {
+    let base = &api.daemon_url;
+    let listed: ListPipelinesResponse = api
+        .send(
+            api.client.get(format!(
+                "{base}/v1/projects/{project_id}/pipelines?limit=100"
+            )),
+            "pipeline listing",
+        )
+        .await?;
+    let mut off = Vec::new();
+    for pipeline in listed.pipelines {
+        let settings: ListPipelineWorkflowSettingsResponse = api
+            .send(
+                api.client.get(format!(
+                    "{base}/v1/pipelines/{}/workflow-settings",
+                    pipeline.id
+                )),
+                "workflow settings listing",
+            )
+            .await?;
+        off.extend(
+            settings
+                .settings
+                .into_iter()
+                .filter(|settings| settings.publish_enabled == Some(false))
+                .map(|settings| (settings.workflow, pipeline.name.clone())),
+        );
+    }
+    Ok(off)
 }
 
 fn keeps_own_play_account(stores: &ProjectStoresResponse, pipeline_id: &str) -> bool {
@@ -782,6 +880,7 @@ pub(crate) async fn validate_against_project(
         plans = vec![plan_workflow(config, Some(workflow))?];
     }
     let mut outcome = check_credentials(config, &plans, &project, project_id);
+    outcome.notes.extend(project.notes);
     if project.own_play_key_missing && project.pipeline_platforms.contains(&BuildPlatform::Android)
     {
         outcome.notes.push(
@@ -984,6 +1083,9 @@ workflows:
             store_gaps: Vec::new(),
             own_play_key_missing: false,
             pipeline_platforms: Vec::new(),
+            uploads_off: Vec::new(),
+            mac_connected: false,
+            notes: Vec::new(),
         };
         let outcome = check_credentials(&config, &plans, &project, "proj-1");
         assert_eq!(outcome.errors, Vec::<String>::new());
@@ -1016,6 +1118,9 @@ workflows:
             store_gaps: Vec::new(),
             own_play_key_missing: false,
             pipeline_platforms: Vec::new(),
+            uploads_off: Vec::new(),
+            mac_connected: false,
+            notes: Vec::new(),
         };
         let mut errors = |workflow: &str, picked: &str, publish_enabled| {
             project.workflow_settings = vec![PipelineWorkflowSettings {
@@ -1072,6 +1177,9 @@ workflows:
             store_gaps: Vec::new(),
             own_play_key_missing: false,
             pipeline_platforms: Vec::new(),
+            uploads_off: Vec::new(),
+            mac_connected: false,
+            notes: Vec::new(),
         };
         let outcome = check_credentials(&config, &plans, &project, "proj-1");
         assert_eq!(
@@ -1332,34 +1440,57 @@ workflows:
 workflows:
   file: { targets: { ios: { build: x, publish: { app_store: { destination: testflight } } } } }
   track: { targets: { ios: { build: x, publish: { environment: store } } } }
+  group: { targets: { ios: { build: x, publish: { testflight: { group: QA } } } } }
+  both: { targets: { android: { build: x }, ios: { build: x, publish: { app_store: { destination: testflight } } } } }
 ",
         )
         .unwrap();
         let plans = plan_every_workflow(&config).unwrap();
-        let stores: ProjectStoresResponse = serde_json::from_value(serde_json::json!({
+        let mut stores: ProjectStoresResponse = serde_json::from_value(serde_json::json!({
             "project_id": "proj-1", "uploads": [], "overrides": [
                 { "pipeline_id": "own", "pipeline_name": "Own", "store": "app_store", "detail": "" },
                 { "pipeline_id": "play", "pipeline_name": "Play", "store": "google_play", "detail": "" },
             ],
         }))
         .unwrap();
-        let check = |pipeline| {
+        let check = |stores: &ProjectStoresResponse, pipeline, mac_connected, off: &[&str]| {
             let project = ProjectCredentials {
-                store_gaps: store_gaps(&stores, pipeline, &BTreeSet::new(), false),
+                store_gaps: store_gaps(stores, pipeline, &BTreeSet::new(), false),
                 environments: Some(vec![("store".into(), ReleaseStore::AppStore)]),
+                mac_connected,
+                uploads_off: off.iter().map(|w| (w.to_string(), "Own".into())).collect(),
                 ..ProjectCredentials::default()
             };
             let outcome = check_credentials(&config, &plans, &project, "proj-1");
-            (outcome.errors, outcome.notes.len())
+            let named = |found: &[String]| -> Vec<String> {
+                let workflow = |said: &String| said.split('.').nth(1).unwrap().to_string();
+                let mut named: Vec<_> = found.iter().map(workflow).collect();
+                named.sort();
+                named
+            };
+            (named(&outcome.errors), named(&outcome.notes))
         };
+        let all = ["both", "file", "group", "track"]
+            .map(String::from)
+            .to_vec();
         assert_eq!(
-            check(Some("play")).0,
-            [
-                "workflows.file.targets.ios.publish.app_store has no account to upload with: the app has no App Store Connect account connected; connect App Store Connect on the app's Releases tab",
-                "workflows.track.targets.ios.publish.environment has no account to upload with: the app has no App Store Connect account connected; connect App Store Connect on the app's Releases tab",
-            ]
+            check(&stores, Some("play"), true, &[]),
+            (all.clone(), Vec::new())
         );
-        assert_eq!(check(Some("own")), (Vec::new(), 0));
-        assert_eq!(check(None), (Vec::new(), 2));
+        // Without a Mac, the build of both platforms leaves iOS out.
+        assert_eq!(
+            check(&stores, Some("play"), false, &[]),
+            (all[1..].to_vec(), all[..1].to_vec())
+        );
+        assert_eq!(
+            check(&stores, Some("own"), true, &[]),
+            (Vec::new(), Vec::new())
+        );
+        assert_eq!(check(&stores, None, true, &[]), (Vec::new(), all.clone()));
+        stores.overrides.clear();
+        assert_eq!(check(&stores, None, true, &[]), (all, Vec::new()));
+        // A pipeline that turns the workflow's uploads off needs no account.
+        let (errors, notes) = check(&stores, None, true, &["file"]);
+        assert_eq!((errors.len(), notes), (3, vec!["file".to_string()]));
     }
 }
