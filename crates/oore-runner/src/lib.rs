@@ -9697,8 +9697,16 @@ pub(crate) mod test_support {
         let url = unreachable_url();
         let address = url.strip_prefix("http://").unwrap();
         for _ in 0..2 {
+            // Linux refuses the connection. macOS reports that it timed out,
+            // and does so at once.
             let refused = tokio::net::TcpStream::connect(address).await.unwrap_err();
-            assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused);
+            assert!(
+                matches!(
+                    refused.kind(),
+                    std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::TimedOut
+                ),
+                "{refused:?}"
+            );
             // No server can take the port and answer in its place.
             let taken = TcpListener::bind(address).await.unwrap_err();
             assert_eq!(taken.kind(), std::io::ErrorKind::AddrInUse);
