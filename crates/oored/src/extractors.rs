@@ -37,6 +37,15 @@ impl AuthUser {
         if !admin_only {
             return Ok(());
         }
+        // What only owners and admins may do belongs to the whole instance.
+        if self
+            .0
+            .token
+            .as_deref()
+            .is_some_and(|grant| !grant.project_ids.is_empty())
+        {
+            return Err(crate::rbac::limited_to_apps());
+        }
         match ability_check(self.0.token.as_deref(), Ability::Manage) {
             AbilityCheck::Allowed => Ok(()),
             AbilityCheck::Denied => {
@@ -52,6 +61,20 @@ impl AuthUser {
                 );
                 refused()
             }
+        }
+    }
+
+    /// Require a token to hold `manage`: for changes to the caller's own
+    /// things, such as notification settings, which no role guards. A
+    /// read-only token changes nothing.
+    pub fn require_manage(&self) -> Result<(), ApiFailure> {
+        use crate::session::{Ability, AbilityCheck, ability_check};
+        match ability_check(self.0.token.as_deref(), Ability::Manage) {
+            AbilityCheck::Allowed => Ok(()),
+            AbilityCheck::Denied | AbilityCheck::Gated => Err(forbidden(
+                "insufficient_role",
+                "This token cannot change anything",
+            )),
         }
     }
 

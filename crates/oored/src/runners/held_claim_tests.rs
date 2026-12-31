@@ -101,12 +101,33 @@ async fn a_held_claim_gets_a_build_that_becomes_ready() {
     // Triggered by a person.
     let held = tokio::spawn(claim(&daemon, "mac", 10));
     let_claims_open().await;
+    // A commit is built only from a branch of the repository that has it.
+    let repo = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo.path())
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap().trim().to_string()
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["commit", "-q", "--allow-empty", "-m", "first"]);
+    let commit = git(&["rev-parse", "HEAD"]);
+    sqlx::query("UPDATE integration_repositories SET html_url = ?1")
+        .bind(repo.path().to_str().unwrap())
+        .execute(&daemon.pool)
+        .await
+        .unwrap();
     let (status, created) = daemon
         .request(
             "POST",
             Some(&session),
             "/v1/projects/p1/builds",
-            Some(json!({ "pipeline_id": "pl1", "commit_sha": "a".repeat(40) })),
+            Some(json!({ "pipeline_id": "pl1", "commit_sha": commit, "branch": "main" })),
         )
         .await;
     assert_eq!(status, 201, "{created}");
@@ -239,4 +260,56 @@ async fn a_build_its_runner_does_not_confirm_goes_to_the_next_one() {
         .await
         .unwrap();
     assert_eq!(status, "running");
+}
+
+#[tokio::test]
+async fn a_commit_that_no_branch_has_is_not_built() {
+    let daemon =
+        TestDaemon::start_with_setup(SEED, Some(Some(oore_contract::SetupState::Ready))).await;
+    let session = daemon.session("u1").await;
+    let repo = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo.path())
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap().trim().to_string()
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["commit", "-q", "--allow-empty", "-m", "first"]);
+    let on_main = git(&["rev-parse", "HEAD"]);
+    git(&["checkout", "-q", "--detach"]);
+    git(&["commit", "-q", "--allow-empty", "-m", "on no branch"]);
+    let elsewhere = git(&["rev-parse", "HEAD"]);
+    git(&["checkout", "-q", "main"]);
+    sqlx::query("UPDATE integration_repositories SET html_url = ?1")
+        .bind(repo.path().to_str().unwrap())
+        .execute(&daemon.pool)
+        .await
+        .unwrap();
+
+    let start = async |body: Value| {
+        daemon
+            .request("POST", Some(&session), "/v1/projects/p1/builds", Some(body))
+            .await
+    };
+    for body in [
+        json!({ "pipeline_id": "pl1", "commit_sha": elsewhere, "branch": "main" }),
+        json!({ "pipeline_id": "pl1", "commit_sha": elsewhere }),
+    ] {
+        let (status, answer) = start(body.clone()).await;
+        assert_eq!(status, 400, "{body}: {answer}");
+    }
+    let built: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM builds")
+        .fetch_one(&daemon.pool)
+        .await
+        .unwrap();
+    assert_eq!(built, 0);
+    let (status, answer) =
+        start(json!({ "pipeline_id": "pl1", "commit_sha": on_main, "branch": "main" })).await;
+    assert_eq!(status, 201, "{answer}");
 }

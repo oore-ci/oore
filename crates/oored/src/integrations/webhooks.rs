@@ -209,10 +209,43 @@ async fn match_webhook_secret(
 ) -> Result<Option<CachedWebhookSecret>, ApiFailure> {
     let secrets = get_webhook_secrets(pool, encryption_key, provider, false).await?;
     if let Some(found) = secrets.iter().find(|c| predicate(c)) {
-        return Ok(Some(found.clone()));
+        // The list may be a minute old. A source that was turned off or
+        // removed since then, or whose secret was, is not accepted from it.
+        if secret_still_stands(pool, provider, found).await? {
+            return Ok(Some(found.clone()));
+        }
     }
     let refreshed = get_webhook_secrets(pool, encryption_key, provider, true).await?;
     Ok(refreshed.iter().find(|c| predicate(c)).cloned())
+}
+
+async fn secret_still_stands(
+    pool: &sqlx::SqlitePool,
+    provider: WebhookProvider,
+    secret: &CachedWebhookSecret,
+) -> Result<bool, ApiFailure> {
+    let (query, id) = match provider {
+        WebhookProvider::Github => (
+            "SELECT EXISTS (SELECT 1 FROM integrations i \
+             JOIN integration_credentials c ON c.integration_id = i.id \
+             WHERE i.id = ?1 AND i.provider = 'github' AND i.status = 'active' \
+             AND c.credential_type = 'webhook_secret')",
+            Some(&secret.integration_id),
+        ),
+        WebhookProvider::Gitlab => (
+            "SELECT EXISTS (SELECT 1 FROM integration_repository_webhook_secrets s \
+             JOIN integration_repositories r ON r.id = s.repository_id \
+             JOIN integration_installations inst ON inst.id = r.installation_id \
+             JOIN integrations i ON i.id = inst.integration_id \
+             WHERE r.id = ?1 AND i.provider = 'gitlab' AND i.status = 'active')",
+            secret.repository_id.as_ref(),
+        ),
+    };
+    sqlx::query_scalar(query)
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .map_err(map_store_error("Internal error"))
 }
 
 /// Normalized webhook event for downstream processing.
@@ -1710,6 +1743,51 @@ mod tests {
         .fetch_all(pool)
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_source_turned_off_or_removed_is_refused_at_once() {
+        const KEY: [u8; 32] = [7; 32];
+        let (pool, integration) = crate::integrations::github::tests::github_pool().await;
+        let secret = format!("secret-{integration}");
+        sqlx::query(
+            "INSERT INTO integration_credentials (id, integration_id, credential_type, encrypted_value, created_at, updated_at) \
+             VALUES ('c2', ?1, 'webhook_secret', ?2, 0, 0)",
+        )
+        .bind(&integration)
+        .bind(crypto::encrypt(&secret, &KEY).unwrap())
+        .execute(&pool)
+        .await
+        .unwrap();
+        let accepted = || async {
+            match_webhook_secret(&pool, &KEY, WebhookProvider::Github, |candidate| {
+                candidate.secret == secret.as_bytes()
+            })
+            .await
+            .ok()
+            .unwrap()
+            .is_some()
+        };
+        assert!(accepted().await);
+
+        sqlx::query("UPDATE integrations SET status = 'error' WHERE id = ?1")
+            .bind(&integration)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(!accepted().await, "turned off");
+
+        sqlx::query("UPDATE integrations SET status = 'active' WHERE id = ?1")
+            .bind(&integration)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(accepted().await);
+        sqlx::query("DELETE FROM integration_credentials WHERE id = 'c2'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(!accepted().await, "secret removed");
     }
 
     #[tokio::test]

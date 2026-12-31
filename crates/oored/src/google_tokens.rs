@@ -228,6 +228,7 @@ pub(crate) mod tests {
 
     /// A service account key whose tokens come from `base`.
     pub(crate) fn service_account(base: &str, email: &str) -> String {
+        oore_google_play::trust_token_uri_for_tests(&format!("{base}/token"));
         json!({
             "client_email": email,
             "private_key": TEST_RSA_KEY,

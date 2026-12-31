@@ -875,7 +875,7 @@ pub async fn create_release(
     actor: &ReleaseActor,
     reason: Option<&str>,
 ) -> Result<Release, ReleaseError> {
-    let mut tx = deps.pool.begin().await?;
+    let mut tx = deps.pool.begin_with("BEGIN IMMEDIATE").await?;
     let created = insert_release(&mut tx, input, actor, reason).await?;
     tx.commit().await?;
     Ok(finish_create(deps, created, actor).await)
@@ -2094,6 +2094,74 @@ pub async fn create_release_handler(
             "version_code must not be negative",
         ));
     }
+    // Both go into addresses of the store's API, with the app's own key.
+    let track = request.track.trim();
+    if track.is_empty()
+        || track.len() > 100
+        || !track
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ':' | ' '))
+    {
+        return Err(bad_request("invalid_input", "track is not a store track"));
+    }
+    let package_name = crate::util::trim_opt(request.package_name);
+    if let Some(package) = package_name.as_deref() {
+        let well_formed = match request.store {
+            ReleaseStore::GooglePlay => crate::store_connections::valid_package(package),
+            _ => {
+                package.len() <= 255
+                    && package
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+            }
+        };
+        // A release names the app this one is connected to and no other.
+        let known = match request.store {
+            ReleaseStore::GooglePlay => {
+                let pipeline_id: Option<String> =
+                    sqlx::query_scalar("SELECT pipeline_id FROM builds WHERE id = ?1")
+                        .bind(&request.build_id)
+                        .fetch_optional(&state.db)
+                        .await
+                        .map_err(store_err("Failed to load build"))?;
+                let configured = match pipeline_id {
+                    Some(pipeline_id) => {
+                        crate::pipeline_publish::load_google_play(&state.db, &pipeline_id)
+                            .await
+                            .map_err(|_| {
+                                bad_request(
+                                    "invalid_input",
+                                    "The app's Google Play setup is unreadable",
+                                )
+                            })?
+                            .and_then(|(config, _)| config.package_name)
+                    }
+                    None => None,
+                };
+                let connected: Option<String> = sqlx::query_scalar(
+                    "SELECT app_identifier FROM project_store_connections \
+                     WHERE project_id = ?1 AND store = 'google_play' AND app_identifier IS NOT NULL",
+                )
+                .bind(&project_id)
+                .fetch_optional(&state.db)
+                .await
+                .map_err(store_err("Failed to load the store connection"))?;
+                Some(connected.or(configured))
+            }
+            _ => None,
+        };
+        let named = match known {
+            Some(Some(known)) => known == package,
+            Some(None) => false,
+            None => true,
+        };
+        if !well_formed || !named {
+            return Err(bad_request(
+                "invalid_input",
+                "package_name is not the package name this app is connected to in the store",
+            ));
+        }
+    }
     let policy = request.policy.unwrap_or_default();
     policy
         .validate_gate()
@@ -2111,8 +2179,8 @@ pub async fn create_release_handler(
         NewRelease {
             artifact_id: request.artifact_id,
             store: request.store,
-            track: request.track,
-            package_name: request.package_name,
+            track: track.to_string(),
+            package_name,
             version_name: request.version_name,
             version_code: request.version_code,
             state: initial_state,

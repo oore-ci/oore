@@ -241,6 +241,7 @@ pub async fn create_build_feedback(
     Path(build_id): Path<String>,
     body: Bytes,
 ) -> Result<(StatusCode, Json<BuildFeedback>), ApiFailure> {
+    auth.require_manage()?;
     let pool = &state.db;
     // Same access as installing the build from the QA portal. Axum has
     // already buffered the body (within the route's limit) by now; the access
