@@ -2096,11 +2096,15 @@ mod tests {
 
     /// A self-signed certificate and key as a .p12, like one Apple issues.
     pub(super) fn test_p12(serial: &str) -> (Vec<u8>, String) {
-        p12_with_life(serial, "30")
+        p12_with_life(serial, false)
     }
 
-    /// `test_p12`, valid for `days`: with 0 it has expired by the time it is read.
-    fn p12_with_life(serial: &str, days: &str) -> (Vec<u8>, String) {
+    /// `test_p12`, but one that expired in the year 2000.
+    fn expired_p12(serial: &str) -> (Vec<u8>, String) {
+        p12_with_life(serial, true)
+    }
+
+    fn p12_with_life(serial: &str, expired: bool) -> (Vec<u8>, String) {
         let dir = tempfile::tempdir().unwrap();
         let key = dir.path().join("key.pem");
         let request = dir.path().join("request.pem");
@@ -2123,20 +2127,56 @@ mod tests {
             "-out",
             request.to_str().unwrap(),
         ]);
-        run(&[
-            "x509",
-            "-req",
-            "-in",
-            request.to_str().unwrap(),
-            "-signkey",
-            key.to_str().unwrap(),
-            "-days",
-            days,
-            "-set_serial",
-            &format!("0x{serial}"),
-            "-out",
-            cert.to_str().unwrap(),
-        ]);
+        if expired {
+            // `x509 -days 0` would do on OpenSSL, but the LibreSSL of a Mac
+            // refuses it. `ca` takes the dates on both.
+            let file = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+            fs::write(file("index.txt"), "").unwrap();
+            fs::write(file("serial"), format!("{serial}\n")).unwrap();
+            fs::create_dir(file("certs")).unwrap();
+            let config = format!(
+                "[ca]\ndefault_ca = test\n[test]\ndatabase = {}\nserial = {}\n\
+                 new_certs_dir = {}\ndefault_md = sha256\npolicy = any\n\
+                 [any]\ncommonName = supplied\n",
+                file("index.txt"),
+                file("serial"),
+                file("certs"),
+            );
+            fs::write(file("ca.cnf"), config).unwrap();
+            run(&[
+                "ca",
+                "-config",
+                &file("ca.cnf"),
+                "-selfsign",
+                "-keyfile",
+                key.to_str().unwrap(),
+                "-in",
+                request.to_str().unwrap(),
+                "-startdate",
+                "20000101000000Z",
+                "-enddate",
+                "20000102000000Z",
+                "-batch",
+                "-notext",
+                "-out",
+                cert.to_str().unwrap(),
+            ]);
+        } else {
+            run(&[
+                "x509",
+                "-req",
+                "-in",
+                request.to_str().unwrap(),
+                "-signkey",
+                key.to_str().unwrap(),
+                "-days",
+                "30",
+                "-set_serial",
+                &format!("0x{serial}"),
+                "-out",
+                cert.to_str().unwrap(),
+            ]);
+        }
         run(&[
             "pkcs12",
             "-export",
@@ -2407,7 +2447,7 @@ mod tests {
         insert_signing(&pool, &KEY, "pl1", Some("team")).await;
         insert_signing(&pool, &KEY, "pl2", Some("team")).await;
         // Apple still lists it.
-        let team = FakeTeam::issuing(p12_with_life("E1E2E3", "0"), "E1E2E3").await;
+        let team = FakeTeam::issuing(expired_p12("E1E2E3"), "E1E2E3").await;
         obtain(&pool, "pl1", "shared-issuer", &team).await;
         obtain(&pool, "pl2", "shared-issuer", &team).await;
         assert_eq!(team.created.load(Ordering::SeqCst), 2);
@@ -2425,13 +2465,13 @@ mod tests {
                 .is_some();
             (kept, warnings.join("\n"))
         };
-        let (kept, warnings) = inspect(IosSigningMode::Api, p12_with_life("E4E5E6", "0")).await;
+        let (kept, warnings) = inspect(IosSigningMode::Api, expired_p12("E4E5E6")).await;
         assert!(!kept);
         assert!(warnings.contains("has expired"), "{warnings}");
         let (kept, _) = inspect(IosSigningMode::Api, test_p12("E4E5E6")).await;
         assert!(kept);
         // Nobody but the owner can bring back one they uploaded.
-        let (kept, _) = inspect(IosSigningMode::Hybrid, p12_with_life("E4E5E6", "0")).await;
+        let (kept, _) = inspect(IosSigningMode::Hybrid, expired_p12("E4E5E6")).await;
         assert!(kept);
     }
 
