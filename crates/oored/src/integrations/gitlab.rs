@@ -427,7 +427,50 @@ async fn send_and_classify(
     request: reqwest::RequestBuilder,
     on_err: impl FnOnce(reqwest::Error) -> ApiFailure,
 ) -> Result<reqwest::Response, ApiFailure> {
+    let again = request.try_clone();
     let response = request.send().await.map_err(on_err)?;
+    let refused = classify_authenticated_gitlab_response(
+        pool,
+        integration_id,
+        auth_mode,
+        sent,
+        response.status(),
+    )
+    .await
+    .map_err(map_store_error("Failed to store source health"))?;
+    if response.status() != reqwest::StatusCode::UNAUTHORIZED
+        || refused.is_some()
+        || auth_mode != "oauth_app"
+    {
+        return Ok(response);
+    }
+    // GitLab ended the token early and it was renewed: the request goes once
+    // more with the new one. GitLab did nothing for the first.
+    let Some(again) = again else {
+        return Ok(response);
+    };
+    let token = access_token(pool, sent.encryption_key, integration_id).await?;
+    if token == sent.token {
+        return Ok(response);
+    }
+    let (client, Ok(mut request)) = again.build_split() else {
+        return Ok(response);
+    };
+    let Ok(header) = format!("Bearer {token}").parse() else {
+        return Ok(response);
+    };
+    request.headers_mut().insert("Authorization", header);
+    let response = match client.execute(request).await {
+        Ok(response) => response,
+        Err(error) => {
+            warn!(%error, integration_id, "GitLab did not answer a request sent again");
+            return Ok(response);
+        }
+    };
+    let sent = Sent {
+        token: &token,
+        ..sent
+    };
     classify_authenticated_gitlab_response(
         pool,
         integration_id,
@@ -1123,6 +1166,66 @@ pub(crate) struct CommitStatus<'a> {
     pub description: &'a str,
 }
 
+fn commit_status_incident_key(integration_id: &str, repository_external_id: &str) -> String {
+    format!("commit-status:{integration_id}:{repository_external_id}")
+}
+
+/// Shows that GitLab refuses the commit statuses of one repository, which
+/// otherwise only the daemon's log says. It clears when GitLab takes one
+/// again, and when the credential is replaced or the source is removed.
+async fn record_commit_status_refusal(
+    pool: &sqlx::SqlitePool,
+    integration_id: &str,
+    repository_external_id: &str,
+    repair_action: &str,
+) -> anyhow::Result<()> {
+    let repository: String = sqlx::query_scalar(
+        "SELECT r.full_name FROM integration_repositories r \
+         JOIN integration_installations i ON i.id = r.installation_id \
+         WHERE i.integration_id = ?1 AND r.external_id = ?2",
+    )
+    .bind(integration_id)
+    .bind(repository_external_id)
+    .fetch_one(pool)
+    .await?;
+    incidents::open_incident(
+        pool,
+        IncidentInput {
+            deduplication_key: &commit_status_incident_key(integration_id, repository_external_id),
+            // Builds run as before; only the commit does not show them.
+            severity: "warning",
+            reason: "commit_status_refused",
+            resource_kind: "source",
+            resource_id: integration_id,
+            resource_name: &format!("Build status on GitLab for {repository}"),
+            repair_action,
+            repair_url: &format!("/settings/integrations/{integration_id}?tab=connection"),
+            audience_resource: "integrations",
+            audience_action: "write",
+        },
+    )
+    .await?;
+    Ok(())
+}
+
+/// After the credential changed: whether GitLab still refuses commit statuses
+/// shows with the next build.
+async fn clear_commit_status_refusals(pool: &sqlx::SqlitePool, integration_id: &str) {
+    let now = now_unix();
+    if let Err(error) = sqlx::query(
+        "UPDATE operator_incidents SET status = 'resolved', resolved_at = ?1, updated_at = ?1 \
+         WHERE resource_kind = 'source' AND resource_id = ?2 AND status = 'open' \
+           AND reason = 'commit_status_refused'",
+    )
+    .bind(now)
+    .bind(integration_id)
+    .execute(pool)
+    .await
+    {
+        error!(%error, integration_id, "failed to resolve GitLab commit status incidents");
+    }
+}
+
 /// The longest `ref` and `target_url` GitLab takes for a commit status
 /// (<https://docs.gitlab.com/api/commits/#set-commit-pipeline-status>).
 const MAX_COMMIT_STATUS_FIELD_CHARS: usize = 255;
@@ -1187,6 +1290,11 @@ pub(crate) async fn set_commit_status(
     classify_authenticated_gitlab_response(pool, integration_id, auth_mode, sent, http_status)
         .await?;
     if http_status.is_success() {
+        let key = commit_status_incident_key(integration_id, repository_external_id);
+        // The commit has its status whether or not this can be stored.
+        if let Err(error) = incidents::resolve_incident(pool, &key).await {
+            error!(%error, integration_id, "failed to resolve a GitLab commit status incident");
+        }
         return Ok(());
     }
     let message = response.text().await.unwrap_or_default();
@@ -1199,12 +1307,23 @@ pub(crate) async fn set_commit_status(
     if http_status == reqwest::StatusCode::FORBIDDEN {
         // GitLab names a missing scope in its answer. Any other 403 is about
         // what the credential's user may do in the project.
-        let why = if message.contains("insufficient_scope") {
-            "GitLab refused the commit status; the source credential needs the api scope"
+        let (why, repair) = if message.contains("insufficient_scope") {
+            (
+                "GitLab refused the commit status; the source credential needs the api scope",
+                "Give the GitLab credential the api scope",
+            )
         } else {
-            "GitLab refused the commit status; the source credential's user needs at least \
-             the Developer role in the project, and the credential the api scope"
+            (
+                "GitLab refused the commit status; the source credential's user needs at least \
+                 the Developer role in the project, and the credential the api scope",
+                "Give the credential's GitLab user the Developer role in the project, and the credential the api scope",
+            )
         };
+        if let Err(error) =
+            record_commit_status_refusal(pool, integration_id, repository_external_id, repair).await
+        {
+            error!(%error, integration_id, "failed to record a GitLab commit status incident");
+        }
         return Err(crate::commit_checks::Refused(why).into());
     }
     if http_status == reqwest::StatusCode::TOO_MANY_REQUESTS {
@@ -2244,6 +2363,7 @@ pub async fn replace_personal_token(
     {
         error!(%error, integration_id, "failed to resolve GitLab credential incident");
     }
+    clear_commit_status_refusals(pool, &integration_id).await;
 
     let details = serde_json::json!({
         "provider": "gitlab",
@@ -2718,6 +2838,7 @@ async fn exchange_gitlab_code(
     if let Err(error) = record_credential_health(pool, integration_id, "oauth_app", "valid").await {
         error!(%error, integration_id, "failed to resolve GitLab OAuth credential incident");
     }
+    clear_commit_status_refusals(pool, integration_id).await;
 
     // Best-effort finalization: sync projects and update display name.
     if let Err(e) = sync_gitlab_projects(
