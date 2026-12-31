@@ -954,6 +954,9 @@ fn delete_project_files(
 }
 
 #[cfg(test)]
+mod delete_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::storage::{LocalStorageClient, StorageBackend};
