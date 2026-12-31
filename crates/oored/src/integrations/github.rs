@@ -1192,6 +1192,7 @@ pub(crate) async fn resolve_branch_commit(
     installation_id: &str,
     full_name: &str,
     branch: &str,
+    any_revision: bool,
 ) -> Result<super::BranchHead, ApiFailure> {
     #[derive(Deserialize)]
     struct CommitResponse {
@@ -1203,10 +1204,16 @@ pub(crate) async fn resolve_branch_commit(
         message: String,
     }
 
+    // A branch is asked for as one, not by its bare name.
+    let revision = if any_revision {
+        branch.to_string()
+    } else {
+        format!("heads/{branch}")
+    };
     let url = format!(
         "{}/repos/{full_name}/commits/{}",
         api_base_url(),
-        urlencoding::encode(branch)
+        urlencoding::encode(&revision)
     );
     let response = send_as_installation(
         pool,
@@ -2289,7 +2296,7 @@ Ca9NLm1llkTwYvKN5lGqSCKyAqDEZ029jVqLK/OKhcKFlj0f3lhSEg==
     }
 
     async fn head(pool: &sqlx::SqlitePool, integration: &str) -> Result<String, String> {
-        resolve_branch_commit(pool, &KEY, integration, "9", "acme/app", "main")
+        resolve_branch_commit(pool, &KEY, integration, "9", "acme/app", "main", false)
             .await
             .map(|head| head.sha)
             .map_err(|(_, body)| body.0.error)

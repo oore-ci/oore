@@ -4986,7 +4986,12 @@ pub fn parse_vm_image_yaml(raw: &str) -> Result<VmImageConfig, String> {
         ));
     }
     if let Some(base) = &config.base
-        && (base.trim().is_empty() || base.chars().any(char::is_whitespace))
+        && (base.is_empty()
+            // It starts with a letter or digit, as every image name does.
+            || !base.starts_with(|c: char| c.is_ascii_alphanumeric())
+            || !base
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '/' | ':' | '@')))
     {
         errors.push("base must be a Tart image name or OCI reference".to_string());
     }
@@ -10089,6 +10094,19 @@ mod tests {
         assert!(super::parse_vm_image_yaml("version: 1\nbrew: ['jq; rm -rf /']\n").is_err());
         assert!(super::parse_vm_image_yaml("version: 2\n").is_err());
         assert!(super::parse_vm_image_yaml("version: 1\nflutter: 3.47.7\n").is_err());
+        for base in [
+            "ghcr.io/cirruslabs/macos-tahoe-base@sha256:4aaa751fa7538902d73c767f27a066fc",
+            "my-base_1.2",
+        ] {
+            let file = format!("version: 1\nbase: '{base}'\n");
+            assert!(super::parse_vm_image_yaml(&file).is_ok(), "{base}");
+        }
+        for base in [
+            "--help", "-x", "", "a b", "base;id", "$(id)", "../vm", ".hidden",
+        ] {
+            let file = format!("version: 1\nbase: '{base}'\n");
+            assert!(super::parse_vm_image_yaml(&file).is_err(), "{base}");
+        }
     }
 
     #[test]

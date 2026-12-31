@@ -91,6 +91,8 @@ pub(crate) fn is_public_notification_ip(ip: std::net::IpAddr) -> bool {
             "240.0.0.0/4",
             "::/96",
             "::ffff:0:0/96",
+            "::ffff:0:0:0/96",
+            "64:ff9b::/96",
             "64:ff9b:1::/48",
             "100::/64",
             "2001::/23",
@@ -117,7 +119,9 @@ async fn notification_http_client(url: &url::Url) -> anyhow::Result<reqwest::Cli
         .ok_or_else(|| anyhow::anyhow!("notification URL must include a port"))?;
     let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
-        .redirect(reqwest::redirect::Policy::none());
+        .redirect(reqwest::redirect::Policy::none())
+        // Connects straight to the addresses that were checked.
+        .no_proxy();
 
     let literal: Option<std::net::IpAddr> = match url.host() {
         Some(url::Host::Ipv4(ip)) => Some(ip.into()),
@@ -3702,5 +3706,18 @@ mod tests {
             .map(|number| format!("due{number}"))
             .collect();
         assert_eq!(told, oldest_first);
+    }
+
+    #[test]
+    fn mapped_addresses_count_as_what_they_map_to() {
+        for inner in ["64:ff9b::7f00:1", "::ffff:127.0.0.1", "::1", "100.64.0.1"] {
+            assert!(
+                !is_public_notification_ip(inner.parse().unwrap()),
+                "{inner}"
+            );
+        }
+        assert!(is_public_notification_ip(
+            "2606:4700::1111".parse().unwrap()
+        ));
     }
 }

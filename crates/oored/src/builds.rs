@@ -741,7 +741,7 @@ async fn snapshot_for_unattended_build(
     let (binding, binding_error) =
         match workflow_binding(pool, project_id, pipeline_id, file, workflow, None).await {
             Ok(binding) => (binding, None),
-            Err(message) => (Default::default(), Some(message)),
+            Err(unresolved) => (*unresolved.binding, Some(unresolved.message)),
         };
     let approval_required = binding
         .approval_required
@@ -1772,7 +1772,8 @@ async fn require_google_play_secret(
 
 /// What a build of `workflow` signs and publishes with, from the pipeline's
 /// workflow settings and the file's `signing`. `Err` explains a reference
-/// the project's credential library cannot satisfy.
+/// the project's credential library cannot satisfy. Without a file the
+/// workflow is not known, and any saved gate holds.
 async fn workflow_binding(
     pool: &sqlx::SqlitePool,
     project_id: &str,
@@ -1780,7 +1781,10 @@ async fn workflow_binding(
     file: Option<&RepositoryConfig>,
     workflow: Option<&str>,
     selected_platforms: Option<&[BuildPlatform]>,
-) -> Result<crate::signing_identities::WorkflowBinding, String> {
+) -> Result<crate::signing_identities::WorkflowBinding, crate::signing_identities::Unresolved> {
+    if file.is_none() && workflow.is_none() {
+        return crate::signing_identities::strictest_gates(pool, pipeline_id).await;
+    }
     // A file's only workflow runs without being named; its settings, such as
     // the approval gate, hold all the same.
     let only = file.map(|config| config.workflow_names());
@@ -1939,7 +1943,27 @@ pub async fn create_build(
     let every_platform = selected_platforms
         .as_ref()
         .is_none_or(|selected| selected.len() == pipeline.execution_config.platforms.len());
-    if commit_sha.is_none() {
+    if let Some(commit) = commit_sha.as_deref() {
+        let on = match branch.clone() {
+            Some(branch) => Some(branch),
+            None => crate::repository_config_files::default_branch(&pool, &project_id)
+                .await
+                .map_err(map_store_error("Failed to read the default branch"))?,
+        };
+        let Some(on) = on else {
+            return Err(invalid_input(
+                "Provide the branch that has commit_sha, or set a project default_branch.",
+            ));
+        };
+        crate::integrations::require_commit_on_branch(
+            &pool,
+            &state.encryption_key,
+            &repository_id,
+            commit,
+            &on,
+        )
+        .await?;
+    } else {
         commit_sha = Some(
             crate::integrations::resolve_branch_commit(
                 &pool,
@@ -1973,7 +1997,7 @@ pub async fn create_build(
         selected_platforms.as_deref(),
     )
     .await
-    .map_err(|message| bad_request("invalid_signing", message))?;
+    .map_err(|unresolved| bad_request("invalid_signing", unresolved.message))?;
     let approval_required = binding.approval_required.unwrap_or(approval_required);
 
     let now = now_unix();
@@ -2912,18 +2936,11 @@ pub(crate) async fn queue_rerun_by(
     .map_err(map_store_error("Failed to fetch build"))?
     .ok_or_else(|| not_found("not_found", "Build not found"))?;
 
-    let source_status: String = source_row.get("status");
-    if !crate::util::is_terminal_build_status(&source_status) {
-        return Err(conflict(
-            "build_not_terminal",
-            "Cannot re-run a build that is still in progress",
-        ));
-    }
-
     let project_id: String = source_row.get("project_id");
     let pipeline_id: String = source_row.get("pipeline_id");
     let source_build_number: i64 = source_row.get("build_number");
 
+    // Before anything about the build is answered, its state included.
     if let RerunBy::Person(auth) = &by {
         crate::project_rbac::require_project_access(
             pool,
@@ -2931,7 +2948,16 @@ pub(crate) async fn queue_rerun_by(
             &project_id,
             ProjectPermission::TriggerBuild,
         )
-        .await?;
+        .await
+        .map_err(crate::project_rbac::hide_build)?;
+    }
+
+    let source_status: String = source_row.get("status");
+    if !crate::util::is_terminal_build_status(&source_status) {
+        return Err(conflict(
+            "build_not_terminal",
+            "Cannot re-run a build that is still in progress",
+        ));
     }
 
     // A rerun must remain bound to the exact source an Owner/Admin currently
@@ -5722,5 +5748,47 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(branch, "main");
+    }
+
+    /// A saved gate holds whatever the file says.
+    #[tokio::test]
+    async fn a_build_whose_file_does_not_resolve_keeps_the_saved_gates() {
+        let signs = "version: 2\nworkflows:\n  release:\n    signing: { android: gone }\n    \
+                     targets: { android: { build: ./build.sh } }\n";
+        for (file, workflow) in [
+            (signs, Some("release")),
+            (signs, None),
+            ("elsewhere.yaml", Some("release")),
+            ("elsewhere.yaml", None),
+        ] {
+            let repo = tempfile::tempdir().unwrap();
+            commit_files(repo.path(), &[(".oore.yaml", Some(file))]);
+            let pool = local_pool(repo.path(), false).await;
+            add_pipeline(&pool, "pl1", workflow, "{}").await;
+            let schedule = serde_json::from_str(r#"{"cron":"0 3 * * *"}"#).unwrap();
+            let gates = async || {
+                let build = create_scheduled_build(&pool, &[0; 32], "pl1", &schedule)
+                    .await
+                    .unwrap();
+                sqlx::query_as::<_, (bool, bool)>(
+                    "SELECT approval_state IS 'pending', \
+                            COALESCE(json_extract(config_snapshot, '$.publish_disabled'), 0) \
+                     FROM builds WHERE id = ?1",
+                )
+                .bind(build)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+            };
+            assert_eq!(gates().await, (false, false), "{file} {workflow:?}");
+            exec(
+                &pool,
+                "INSERT INTO pipeline_workflow_settings \
+                   (pipeline_id, workflow, approval_required, publish_enabled, updated_at) \
+                 VALUES ('pl1', 'release', 1, 0, 0)",
+            )
+            .await;
+            assert_eq!(gates().await, (true, true), "{file} {workflow:?}");
+        }
     }
 }
