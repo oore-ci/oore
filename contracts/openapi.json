@@ -25203,14 +25203,6 @@
               "null"
             ]
           },
-          "config_path_explicit": {
-            "type": [
-              "boolean",
-              "null"
-            ],
-            "description": "Deprecated and ignored: `config_path` always names the file.",
-            "deprecated": true
-          },
           "execution_config": {
             "oneOf": [
               {
@@ -29549,7 +29541,6 @@
           "project_id",
           "name",
           "config_path",
-          "config_path_explicit",
           "execution_config",
           "trigger_config",
           "concurrency",
@@ -29570,11 +29561,6 @@
           "config_path": {
             "type": "string",
             "description": "The repository file this pipeline builds from. When it is\n`.oore.yaml` and missing, a legacy `.oore.yml` is read instead."
-          },
-          "config_path_explicit": {
-            "type": "boolean",
-            "description": "Deprecated: always true. `config_path` always names the file.",
-            "deprecated": true
           },
           "created_at": {
             "type": "integer",
@@ -36286,14 +36272,6 @@
               "null"
             ]
           },
-          "config_path_explicit": {
-            "type": [
-              "boolean",
-              "null"
-            ],
-            "description": "Deprecated and ignored: `config_path` always names the file.",
-            "deprecated": true
-          },
           "enabled": {
             "type": [
               "boolean",
@@ -37076,14 +37054,6 @@
               "string",
               "null"
             ]
-          },
-          "config_path_explicit": {
-            "type": [
-              "boolean",
-              "null"
-            ],
-            "description": "Deprecated and ignored: `config_path` always names the file.",
-            "deprecated": true
           },
           "execution_config": {
             "oneOf": [
