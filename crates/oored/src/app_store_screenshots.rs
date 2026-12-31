@@ -10,16 +10,20 @@
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
 use md5::{Digest, Md5};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sqlx::SqlitePool;
+use tokio::sync::Mutex;
 use tokio::time::Instant;
 
 use crate::AppState;
 use crate::app_store_connect::{AppStoreConnect, AscError, AscResult};
+use crate::releases::release_lock;
 
 /// Longest one monitor pass keeps sending, so other releases get their turn.
 const PASS_LIMIT: Duration = Duration::from_secs(120);
@@ -151,28 +155,77 @@ pub(crate) async fn of_release(
         .map_err(|error| AscError::refused(format!("{error:#}")))
 }
 
-/// Whether a newer release of the same version has begun to set its
-/// screenshots and is not through. The version may show half of them then,
-/// so the build it still has from `release` must not go to review.
-pub(crate) async fn being_set_by_another(
-    pool: &sqlx::SqlitePool,
-    release: &oore_contract::Release,
-) -> sqlx::Result<bool> {
-    sqlx::query_scalar(
-        "SELECT EXISTS (
-           SELECT 1 FROM releases mine
-           JOIN releases r ON r.store = mine.store
-             AND r.package_name = mine.package_name AND r.version_name = mine.version_name
-           JOIN app_store_release_links l ON l.release_id = r.id
-           JOIN artifacts a ON a.build_id = r.build_id
-           WHERE mine.id = ?1 AND r.rowid > mine.rowid
-             AND l.stage = 'distribute' AND r.state IN ('processing', 'blocked')
-             AND json_extract(a.metadata, '$.kind') = ?2)",
+/// The version whose screenshots a release sets. While a set is half
+/// changed the database says so, and [`check_whole`] keeps the version out of
+/// review, whichever release or person asks.
+pub(crate) struct Version<'a> {
+    pub(crate) pool: &'a SqlitePool,
+    pub(crate) id: &'a str,
+    pub(crate) release_id: &'a str,
+}
+
+impl Version<'_> {
+    async fn begin(&self, set: &Screenshot) -> AscResult<()> {
+        sqlx::query(
+            "INSERT INTO app_store_screenshot_changes
+               (asc_version_id, locale, display_type, release_id)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT DO UPDATE SET release_id = excluded.release_id",
+        )
+        .bind(self.id)
+        .bind(&set.locale)
+        .bind(&set.display_type)
+        .bind(self.release_id)
+        .execute(self.pool)
+        .await
+        .map(|_| ())
+        .map_err(not_recorded)
+    }
+
+    async fn finish(&self, set: &Screenshot) -> AscResult<()> {
+        sqlx::query(
+            "DELETE FROM app_store_screenshot_changes
+             WHERE asc_version_id = ?1 AND locale = ?2 AND display_type = ?3",
+        )
+        .bind(self.id)
+        .bind(&set.locale)
+        .bind(&set.display_type)
+        .execute(self.pool)
+        .await
+        .map(|_| ())
+        .map_err(not_recorded)
+    }
+}
+
+fn not_recorded(error: sqlx::Error) -> AscError {
+    AscError::new(format!("Oore's record of changed screenshots: {error}"))
+}
+
+/// Held while a version's screenshots are changed, and while it is submitted.
+pub(crate) fn version_lock(version_id: &str) -> Arc<Mutex<()>> {
+    release_lock(&format!("app-store-version:{version_id}"))
+}
+
+/// Refuses a version with screenshots that are half changed.
+pub(crate) async fn check_whole(pool: &SqlitePool, version_id: &str) -> AscResult<()> {
+    let open: Option<(String, Option<String>, Option<i64>)> = sqlx::query_as(
+        "SELECT c.locale, r.version_name, r.version_code
+         FROM app_store_screenshot_changes c JOIN releases r ON r.id = c.release_id
+         WHERE c.asc_version_id = ?1 LIMIT 1",
     )
-    .bind(&release.id)
-    .bind(oore_contract::APP_STORE_SCREENSHOTS_KIND)
-    .fetch_one(pool)
+    .bind(version_id)
+    .fetch_optional(pool)
     .await
+    .map_err(not_recorded)?;
+    let Some((locale, version, build)) = open else {
+        return Ok(());
+    };
+    Err(AscError::refused(format!(
+        "Not submitted: the {locale} screenshots are only half replaced by the release of {} ({}). \
+         Retry that release, or set them and submit the version in App Store Connect.",
+        version.unwrap_or_default(),
+        build.map(|build| build.to_string()).unwrap_or_default()
+    )))
 }
 
 /// What App Store Connect has for one screenshot.
@@ -306,15 +359,15 @@ struct Target<'a> {
 ///
 /// Every missing screenshot gets its place before any file is sent, and Apple
 /// refuses to review a version with a place that is not filled. A set that is
-/// full or only loses screenshots has no such place, so
-/// [`being_set_by_another`] also keeps an earlier build of the version back.
+/// full or only loses screenshots has no such place, so Oore also keeps a
+/// record, see [`Version`].
 pub(crate) async fn sync(
     asc: &AppStoreConnect<'_>,
-    version_id: &str,
+    version: &Version<'_>,
     screenshots: &Screenshots,
 ) -> AscResult<Progress> {
     let started = Instant::now();
-    let localizations = asc.version_localizations(version_id).await?;
+    let localizations = asc.version_localizations(version.id).await?;
     let mut targets = Vec::new();
     let mut missing = Vec::new();
     for wanted in screenshots.all.chunk_by(|a, b| a.locale == b.locale) {
@@ -326,7 +379,7 @@ pub(crate) async fn sync(
                     "App Store localization creation",
                     "appStoreVersionLocalizations",
                     json!({ "locale": locale }),
-                    ("appStoreVersion", "appStoreVersions", version_id),
+                    ("appStoreVersion", "appStoreVersions", version.id),
                 )
                 .await?
                 .id
@@ -337,7 +390,7 @@ pub(crate) async fn sync(
             let known = shown
                 .iter()
                 .find(|set| set.display_type == wanted[0].display_type);
-            targets.push(arrange(asc, &localization, known, wanted, &mut missing).await?);
+            targets.push(arrange(asc, version, &localization, known, wanted, &mut missing).await?);
         }
     }
     for reserved in missing {
@@ -351,7 +404,11 @@ pub(crate) async fn sync(
         asc.replace_links("Screenshot order", set, SHOTS, &target.ids)
             .await?;
     }
+    let sets: Vec<&Screenshot> = targets.iter().map(|target| &target.wanted[0]).collect();
     wait_until_processed(asc, targets).await?;
+    for set in sets {
+        version.finish(set).await?;
+    }
     Ok(Progress::Done)
 }
 
@@ -359,11 +416,19 @@ pub(crate) async fn sync(
 /// that are not wanted. Adds to `missing` those whose file is still to be sent.
 async fn arrange<'a>(
     asc: &AppStoreConnect<'_>,
+    version: &Version<'_>,
     localization: &str,
     known: Option<&ShownSet>,
     wanted: &'a [Screenshot],
     missing: &mut Vec<Reserved<'a>>,
 ) -> AscResult<Target<'a>> {
+    let same = known.is_some_and(|set| {
+        let kept = matched(&set.shots, wanted);
+        kept.len() == set.shots.len() && kept.iter().copied().eq((0..kept.len()).map(Some))
+    });
+    if !same {
+        version.begin(&wanted[0]).await?;
+    }
     let (set, shots) = match known {
         Some(set) => (set.id.clone(), set.shots.as_slice()),
         None => {

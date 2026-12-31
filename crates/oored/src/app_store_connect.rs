@@ -8,6 +8,7 @@ use oore_contract::TestflightUsage;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::app_store_screenshots;
 use crate::apple_api::{self, AppleApiCredentials};
 
 /// How long one part of an uploaded file may take, longer than the client's
@@ -314,6 +315,9 @@ pub struct AscPhasedRelease {
 pub struct AppStoreConnect<'a> {
     client: &'a reqwest::Client,
     creds: &'a AppleApiCredentials,
+    /// Where Oore keeps which versions have half changed screenshots; needed
+    /// to submit one.
+    pool: Option<&'a sqlx::SqlitePool>,
 }
 
 fn attr_str(resource: &Resource, key: &str) -> Option<String> {
@@ -338,7 +342,19 @@ fn parse_processing(raw: Option<&str>) -> BuildProcessing {
 
 impl<'a> AppStoreConnect<'a> {
     pub fn new(client: &'a reqwest::Client, creds: &'a AppleApiCredentials) -> Self {
-        Self { client, creds }
+        Self {
+            client,
+            creds,
+            pool: None,
+        }
+    }
+
+    /// The same client, able to submit versions for review.
+    pub fn submitting(self, pool: &'a sqlx::SqlitePool) -> Self {
+        Self {
+            pool: Some(pool),
+            ..self
+        }
     }
 
     fn token(&self) -> AscResult<String> {
@@ -1332,9 +1348,17 @@ impl AscApi for AppStoreConnect<'_> {
         version_id: &str,
         cancel_previous: bool,
     ) -> AscResult<()> {
+        let lock = app_store_screenshots::version_lock(version_id);
+        let _unchanged = lock.try_lock().map_err(|_| {
+            AscError::new("Oore is setting the version's screenshots; try again in a few minutes")
+        })?;
         if version_is_submitted(&self.version_state(version_id).await?) {
             return Ok(());
         }
+        let pool = self.pool.ok_or_else(|| {
+            AscError::new("Oore cannot submit a version without its record of screenshots")
+        })?;
+        app_store_screenshots::check_whole(pool, version_id).await?;
         // A rejected version waits in a submission with unresolved issues;
         // submitting that one again is a resubmission.
         let open: ListEnvelope = self

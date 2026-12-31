@@ -999,18 +999,21 @@ fn gave_up_discovery(link: &LinkRow, now: i64) -> Option<Step> {
 /// is left to the next steps, which say why.
 async fn set_screenshots(
     asc: &AppStoreConnect<'_>,
-    version_id: &str,
+    version: &app_store_screenshots::Version<'_>,
     screenshots: &Screenshots,
 ) -> Result<bool, AscError> {
-    let state = asc.version_state(version_id).await?;
+    let lock = app_store_screenshots::version_lock(version.id);
+    let _not_submitted = lock.lock().await;
+    let state = asc.version_state(version.id).await?;
     if !(version_is_editable(&state) || state == "READY_FOR_REVIEW") {
         return Ok(true);
     }
-    let progress = app_store_screenshots::sync(asc, version_id, screenshots).await?;
+    let progress = app_store_screenshots::sync(asc, version, screenshots).await?;
     Ok(progress == app_store_screenshots::Progress::Done)
 }
 
 async fn advance(
+    pool: &SqlitePool,
     asc: &AppStoreConnect<'_>,
     link: &LinkRow,
     screenshots: Option<&Screenshots>,
@@ -1084,7 +1087,12 @@ async fn advance(
                             None => asc.find_or_create_version(&app_id, &link.version).await?,
                         };
                         step.asc_version_id = Some(id.clone());
-                        if !set_screenshots(asc, &id, screenshots).await? {
+                        let version = app_store_screenshots::Version {
+                            pool,
+                            id: &id,
+                            release_id: &link.release_id,
+                        };
+                        if !set_screenshots(asc, &version, screenshots).await? {
                             step.next_poll_in = 1;
                             return Ok(step);
                         }
@@ -1811,12 +1819,12 @@ pub(crate) async fn poll_releases(state: &AppState, client: &reqwest::Client) {
                 continue;
             }
         };
-        let asc = AppStoreConnect::new(client, &creds);
+        let asc = AppStoreConnect::new(client, &creds).submitting(&state.db);
         // Distribute right after processing finishes rather than a minute later.
         let mut current = link;
         for _ in 0..2 {
             let advanced = match screenshots_to_set(state, &current).await {
-                Ok(screenshots) => advance(&asc, &current, screenshots.as_ref()).await,
+                Ok(screenshots) => advance(&state.db, &asc, &current, screenshots.as_ref()).await,
                 Err(error) => Err(error),
             };
             match advanced {
@@ -1954,16 +1962,8 @@ impl AppStoreReleaseClient {
             let (Some(app_id), Some(version_id)) = (app_id, version_id) else {
                 anyhow::bail!("This release has no App Store version yet");
             };
-            if action == releases::StoreAction::Resubmit
-                && app_store_screenshots::being_set_by_another(&self.pool, release).await?
-            {
-                anyhow::bail!(
-                    "A newer build of version {} is setting its screenshots on this version. Follow that release instead.",
-                    release.version_name.as_deref().unwrap_or_default()
-                );
-            }
             let creds = self.credentials_for(&pipeline_id, "pipeline").await?;
-            let asc = AppStoreConnect::new(&self.client, &creds);
+            let asc = AppStoreConnect::new(&self.client, &creds).submitting(&self.pool);
             let config: AppStorePublishConfig = serde_json::from_str(&config).unwrap_or_default();
             match action {
                 releases::StoreAction::ReleaseNow => asc.release_version(&version_id).await,

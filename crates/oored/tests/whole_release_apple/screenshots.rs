@@ -248,9 +248,10 @@ async fn a_screenshot_apple_cannot_process_holds_the_release_and_says_why() {
 
 /// Apple rejected build 7. Build 8 replaces all ten screenshots, and the
 /// connection breaks after the first old one is gone. Apple alone would now
-/// review build 7 with nine of them, so Oore must not ask it to.
+/// review the version with nine of them, so Oore must not ask it to: not for
+/// build 7, and not for a build 9 that brings no screenshots.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_older_build_cannot_go_to_review_with_half_the_new_screenshots() {
+async fn no_build_goes_to_review_with_half_the_screenshots_of_another() {
     let names: Vec<String> = (10..20).map(|at| format!("en-US/{at}.png")).collect();
     let ten = |first: u8| -> Vec<(&str, Vec<u8>)> {
         let shades = first..;
@@ -275,7 +276,7 @@ async fn an_older_build_cannot_go_to_review_with_half_the_new_screenshots() {
 
     let faults = &stage.apple.served.shared.faults;
     faults.plant(Fault::on("POST", "/v1/appScreenshots").reply(503, "{}"));
-    let ipa = commit(&stage, "1.1.0", "8", &ten(100));
+    let ipa = commit(&stage, "1.2.0", "8", &ten(100));
     let newer = upload(&stage, &ipa).await;
     let version = version(&stage, "1.1.0");
     stage.owner.release_action(id(&newer), "retry").await;
@@ -286,11 +287,21 @@ async fn an_older_build_cannot_go_to_review_with_half_the_new_screenshots() {
     .await;
     let (status, answer) = stage.owner.try_release_action(id(&older), "resubmit").await;
     assert!(!status.is_success(), "{answer}");
-    assert!(answer.to_string().contains("newer build"), "{answer}");
+    assert!(answer.to_string().contains("half replaced"), "{answer}");
+    assert_eq!(stage.apple.version_state(&version), "REJECTED");
+
+    fs::remove_dir_all(stage.repo.path.join(DIR)).unwrap();
+    let ipa = commit(&stage, "1.2.0", "9", &[]);
+    let newest = upload(&stage, &ipa).await;
+    let detail = stage
+        .follow(id(&newest), "held back", left_processing)
+        .await;
+    assert_eq!(detail["release"]["state"], "blocked", "{detail}");
+    assert!(detail.to_string().contains("half replaced"), "{detail}");
     assert_eq!(stage.apple.version_state(&version), "REJECTED");
 
     faults.clear();
     stage.owner.release_action(id(&newer), "retry").await;
     reaches_review(&stage, &newer).await;
-    assert_eq!(shown(&stage, "1.1.0", "en-US").len(), 10);
+    assert_eq!(shown(&stage, "1.2.0", "en-US").len(), 10);
 }
