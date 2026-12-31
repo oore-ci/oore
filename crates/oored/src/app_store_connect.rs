@@ -351,12 +351,16 @@ impl<'a> AppStoreConnect<'a> {
             .await
             .map_err(|error| AscError::new(format!("{scope} failed: {error}")))?;
         let status = response.status();
+        let clock = apple_api::clock_hint(status, response.headers(), crate::util::now_unix());
         let body = response.text().await.unwrap_or_default();
         if !status.is_success() {
-            let message = format!(
+            let mut message = format!(
                 "{scope} failed ({status}): {}",
                 apple_api::parse_apple_error(&body)
             );
+            if let Some(clock) = clock {
+                message = format!("{message}\n{clock}");
+            }
             // Rate limits and timeouts clear up on their own.
             let transient = status.is_server_error()
                 || status == reqwest::StatusCode::TOO_MANY_REQUESTS

@@ -90,7 +90,16 @@ fn play_answer(error: &PlayApiError) -> StoreProblem {
 fn apple_answer(error: &AscError) -> StoreProblem {
     let answered = |status: &str| error.0.contains(&format!(" failed ({status}"));
     let fix_url = Some(APPLE_KEYS.to_string());
-    if answered("401") {
+    let clock = error
+        .0
+        .lines()
+        .find(|line| line.starts_with(crate::apple_api::CLOCK_IS_OFF));
+    if answered("401")
+        && let Some(clock) = clock
+    {
+        // The key is fine, and a new one would be refused as well.
+        problem(Code::Other, clock)
+    } else if answered("401") {
         StoreProblem {
             fix_url,
             ..problem(Code::KeyInvalid, "Apple did not accept this key")
@@ -258,6 +267,13 @@ mod tests {
             )
             .code
         };
+        assert_eq!(
+            code(
+                "Reading failed (401 Unauthorized): x\nThis server's clock is 10 minutes ahead, so",
+                true
+            ),
+            Code::Other
+        );
         assert_eq!(
             code("Reading failed (401 Unauthorized): x", true),
             Code::KeyInvalid
