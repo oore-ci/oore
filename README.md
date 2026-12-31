@@ -18,7 +18,7 @@
 <p align="center">
   <a href="https://zerodha.tech"><img src="https://zerodha.tech/static/images/github-badge.svg" /></a>
   <br />
-  <a href="https://github.com/oore-ci/oore/actions/workflows/validate.yml"><img src="https://github.com/oore-ci/oore/actions/workflows/validate.yml/badge.svg?branch=master" alt="CI" /></a>
+  <a href="https://github.com/karyalabs/oore/actions/workflows/validate.yml"><img src="https://github.com/karyalabs/oore/actions/workflows/validate.yml/badge.svg?branch=master" alt="CI" /></a>
 </p>
 
 > **Alpha** — APIs, configuration formats, and CLI flags can change before the stable release.
@@ -169,7 +169,7 @@ shared/media/            Product screenshots used by the README
 
 ## Documentation
 
-[Oore Docs](https://github.com/oore-ci/oore-docs) hosts the Astro and
+[Oore Docs](https://github.com/karyalabs/oore-docs) hosts the Astro and
 Fumadocs source. Run `make setup-docs` and `make dev-docs` to preview it
 with the current core contracts. The release bot proposes validated docs
 updates in one rolling PR for `tools/docs.commit`, which core CI and channel previews build. The live
@@ -178,7 +178,7 @@ for local checkouts and reference generation.
 
 ## Product UI
 
-[Oore Web](https://github.com/oore-ci/oore-web) contains the Solid application.
+[Oore Web](https://github.com/karyalabs/oore-web) contains the Solid application.
 `make setup-web` creates a sibling checkout at the pinned commit when missing
 and installs its locked dependencies. It leaves an existing checkout on its
 current revision. Set `WEB_DIR` to use another checkout.
@@ -202,7 +202,7 @@ and every web bundle. The installed launcher in `bin/oore-web` still resolves
 
 ## Website
 
-The [oore.build source](https://github.com/oore-ci/oore-website) lives separately.
+The [oore.build source](https://github.com/karyalabs/oore-website) lives separately.
 Merging to its `main` puts the change live a few minutes later, with no Oore
 release. The **Publish sites** workflow here does that for the website
 and the docs. The site repository starts it once the commit has passed CI,

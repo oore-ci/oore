@@ -8,7 +8,7 @@ trap 'rm -rf "$tmp"' EXIT
 mkdir "$tmp/package"
 if ! git -C "$source_dir" cat-file -e "$sha^{commit}" 2>/dev/null; then
   source_dir="$tmp/source"
-  git clone --quiet --no-checkout https://github.com/oore-ci/oore-client-js.git "$source_dir"
+  git clone --quiet --no-checkout https://github.com/karyalabs/oore-client-js.git "$source_dir"
 fi
 git -C "$source_dir" archive "$sha" | tar -x -C "$tmp/package"
 cp contracts/openapi.json "$tmp/package/openapi/openapi.json"

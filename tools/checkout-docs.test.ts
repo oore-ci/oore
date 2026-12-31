@@ -22,7 +22,7 @@ test('docs checkout honors an older pin and refuses invalid pins or an existing 
         GIT_ALLOW_PROTOCOL: 'file',
         GIT_CONFIG_COUNT: '1',
         GIT_CONFIG_KEY_0: `url.file://${origin}.insteadOf`,
-        GIT_CONFIG_VALUE_0: 'https://github.com/oore-ci/oore-docs.git',
+        GIT_CONFIG_VALUE_0: 'https://github.com/karyalabs/oore-docs.git',
       },
     })
     if (success && result.exitCode) throw new Error(result.stderr.toString())

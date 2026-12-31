@@ -19,9 +19,9 @@ description: Change an HTTP API route, request or response type in Oore, and car
 `make check-client-openapi` fails CI unless the `@oore/client` that the pinned
 web app locks was generated from exactly this spec. So a spec change needs:
 
-1. A pull request in oore-ci/oore-client-js with the regenerated package
+1. A pull request in karyalabs/oore-client-js with the regenerated package
    (see its `AGENTS.md`), then its release pull request merged and on npm.
-2. A pull request in oore-ci/oore-web that bumps `@oore/client` and `bun.lock`.
+2. A pull request in karyalabs/oore-web that bumps `@oore/client` and `bun.lock`.
 3. `tools/web.commit` here moved to that web commit, in this same change.
 
 Merging and publishing need a person's approval. Prepare the pull requests,

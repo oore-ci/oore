@@ -22,7 +22,7 @@ pull request, if one is open and wanted. A stable release has only what its alph
 had.
 
 Afterwards check the Release run is green and the GitHub release exists:
-`gh api repos/oore-ci/oore/releases/tags/<tag>`.
+`gh api repos/karyalabs/oore/releases/tags/<tag>`.
 
 The website and docs do not need a release. `publish-sites.yml` puts their
 `main` live.
