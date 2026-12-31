@@ -74,18 +74,18 @@ them finished with a log, 3.0 million lines), a daemon without packs (master at
 cores, Linux, median of 15 (min-max) in ms. Every log answer was the same byte
 for byte, also for 960 more requests over 160 builds.
 
-| What                                          | Without packs       | With packs       |
-| --------------------------------------------- | ------------------- | ---------------- |
-| `/v1/builds/{id}/logs?tail=100`               | 68.0 (61.2-71.9)    | 7.0 (6.7-9.7)    |
-| `/v1/builds/{id}/logs?step=test`              | 66.1 (60.1-69.5)    | 9.6 (9.4-44.8)   |
-| `/v1/builds/{id}/logs?search=compiling`       | 68.2 (59.3-73.0)    | 10.3 (10.0-11.0) |
-| `/v1/builds/{id}/diagnosis`                   | 131.0 (123.3-136.0) | 28.6 (28.3-49.9) |
-| `/v1/builds/{id}/failure-hint`                | 74.1 (64.3-77.3)    | 24.5 (24.1-61.9) |
-| `/v1/builds/{id}/logs?limit=5000`             | 15.3 (14.1-17.7)    | 9.7 (9.2-11.3)   |
-| `/v1/builds/{id}/logs`, 1,000 lines at line 9,000 | 8.7 (8.1-9.4)   | 7.0 (6.9-7.3)    |
-| Log lines of the finished builds              | 1,100 MB            | 48 MB            |
-| `VACUUM INTO`, the slow part of a backup (3 runs) | 3.4 s (3.4-3.6) | 1.8 s (1.7-1.9)  |
-| Packing all 6,780 builds, once                |                     | about 3 minutes  |
+| What                                              | Without packs       | With packs       |
+| ------------------------------------------------- | ------------------- | ---------------- |
+| `/v1/builds/{id}/logs?tail=100`                   | 68.0 (61.2-71.9)    | 7.0 (6.7-9.7)    |
+| `/v1/builds/{id}/logs?step=test`                  | 66.1 (60.1-69.5)    | 9.6 (9.4-44.8)   |
+| `/v1/builds/{id}/logs?search=compiling`           | 68.2 (59.3-73.0)    | 10.3 (10.0-11.0) |
+| `/v1/builds/{id}/diagnosis`                       | 131.0 (123.3-136.0) | 28.6 (28.3-49.9) |
+| `/v1/builds/{id}/failure-hint`                    | 74.1 (64.3-77.3)    | 24.5 (24.1-61.9) |
+| `/v1/builds/{id}/logs?limit=5000`                 | 15.3 (14.1-17.7)    | 9.7 (9.2-11.3)   |
+| `/v1/builds/{id}/logs`, 1,000 lines at line 9,000 | 8.7 (8.1-9.4)       | 7.0 (6.9-7.3)    |
+| Log lines of the finished builds                  | 1,100 MB            | 48 MB            |
+| `VACUUM INTO`, the slow part of a backup (3 runs) | 3.4 s (3.4-3.6)     | 1.8 s (1.7-1.9)  |
+| Packing all 6,780 builds, once                    |                     | about 3 minutes  |
 
 A page of a running build's log is about 1 ms slower. A line that arrives for a
 packed build unpacks it first, about 100 ms. The seeded builds have no failed
