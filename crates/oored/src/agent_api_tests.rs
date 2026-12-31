@@ -906,6 +906,68 @@ async fn a_build_starts_only_from_a_full_commit() {
     }
 }
 
+/// Clients from before the field was dropped still send it, and pipelines
+/// saved before every path was explicit still have it off in the database.
+#[tokio::test]
+async fn the_dropped_config_path_explicit_field_is_ignored_and_not_returned() {
+    let daemon = daemon().await;
+    let owner = Some(daemon.owner.as_str());
+    let request = |method: &'static str, path: &'static str, body: Value| {
+        daemon.inner.request(method, owner, path, Some(body))
+    };
+    for sent in [Value::Bool(true), Value::Bool(false), Value::Null] {
+        let (status, answer) = request(
+            "POST",
+            "/v1/projects/p1/pipelines",
+            serde_json::json!({
+                "name": format!("Store {sent}"),
+                "config_path": ".oore/store.yaml",
+                "config_path_explicit": sent,
+            }),
+        )
+        .await;
+        assert_eq!(status, 201, "{answer}");
+        assert_eq!(answer["pipeline"]["config_path"], ".oore/store.yaml");
+        assert!(answer["pipeline"].get("config_path_explicit").is_none());
+        let (status, answer) = request(
+            "POST",
+            "/v1/pipelines/validate",
+            serde_json::json!({ "config_path": ".oore.yaml", "config_path_explicit": sent }),
+        )
+        .await;
+        assert_eq!(status, 200, "{answer}");
+    }
+
+    let explicit = "SELECT config_path_explicit FROM pipelines WHERE id = 'pl1'";
+    let before: i64 = sqlx::query_scalar(explicit)
+        .fetch_one(&daemon.pool)
+        .await
+        .unwrap();
+    assert_eq!(before, 0, "pl1 stands for a pipeline saved long ago");
+    let (status, answer) = get(&daemon, owner, "/v1/pipelines/pl1").await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer["pipeline"]["config_path"], ".oore.yml");
+    assert!(answer["pipeline"].get("config_path_explicit").is_none());
+
+    let (status, answer) = request(
+        "PATCH",
+        "/v1/pipelines/pl1",
+        serde_json::json!({ "config_path": ".oore/qa.yaml", "config_path_explicit": false }),
+    )
+    .await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer["pipeline"]["config_path"], ".oore/qa.yaml");
+    // The path a person chose is final: the repository scan leaves it alone.
+    let after: i64 = sqlx::query_scalar(explicit)
+        .fetch_one(&daemon.pool)
+        .await
+        .unwrap();
+    assert_eq!(after, 1);
+
+    let (_, spec) = get(&daemon, None, "/v1/openapi.json").await;
+    assert!(!spec.to_string().contains("config_path_explicit"));
+}
+
 /// Signing and uploads are set in the workflow file (#863). The routes that
 /// set them on a pipeline must not come back by accident.
 #[tokio::test]

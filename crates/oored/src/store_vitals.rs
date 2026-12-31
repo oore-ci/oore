@@ -91,6 +91,8 @@ struct FinishedRead {
     app: AppKey,
     started: i64,
     failed: bool,
+    /// A refresh was asked for while it ran, so its app is read again.
+    again: bool,
 }
 
 /// A vital as `vitals_json` keeps it. The app's versions travel with the
@@ -223,6 +225,7 @@ struct VitalsRow {
     app_identifier: String,
     vitals_json: Option<String>,
     issues_json: Option<String>,
+    installs_json: Option<String>,
     error: Option<String>,
     refreshed_at: Option<i64>,
 }
@@ -310,7 +313,7 @@ pub async fn refresh_store_vitals(
 
 /// Count reads of `apps` that began at or after `since`, until each is read.
 /// An earlier read says nothing about what was just fixed; its row stays due
-/// and is read again.
+/// and is read again. That also tells one that began in the same second.
 async fn count_reads(
     reads: &mut broadcast::Receiver<FinishedRead>,
     mut apps: HashSet<AppKey>,
@@ -319,7 +322,7 @@ async fn count_reads(
 ) {
     while !apps.is_empty() {
         match reads.recv().await {
-            Ok(read) if read.started >= since && apps.remove(&read.app) => {
+            Ok(read) if read.started >= since && !read.again && apps.remove(&read.app) => {
                 refresh.read += 1;
                 refresh.waiting -= 1;
                 refresh.failed += i64::from(read.failed);
@@ -425,7 +428,7 @@ async fn load_vitals(state: &AppState, auth: &AuthUser) -> Result<StoreVitalsRes
     let privileged = auth.0.role == "owner" || auth.0.role == "admin";
     let rows = sqlx::query_as::<_, VitalsRow>(
         "SELECT v.project_id, p.name AS project_name, v.store, v.app_identifier, v.vitals_json, \
-         v.issues_json, v.error, v.refreshed_at, v.next_refresh_at, v.reading_since, \
+         v.issues_json, v.installs_json, v.error, v.refreshed_at, v.next_refresh_at, v.reading_since, \
          v.checked_at, COALESCE(v.problem, v.sync_problem) AS problem \
          FROM store_app_vitals v JOIN projects p ON p.id = v.project_id \
          WHERE ?1 OR EXISTS (SELECT 1 FROM project_members pm \
@@ -462,6 +465,9 @@ async fn load_vitals(state: &AppState, auth: &AuthUser) -> Result<StoreVitalsRes
                 app_identifier: row.app_identifier,
                 vitals,
                 versions,
+                installs: row
+                    .installs_json
+                    .and_then(|raw| serde_json::from_str(&raw).ok()),
                 issues: row
                     .issues_json
                     .and_then(|raw| serde_json::from_str(&raw).ok())
@@ -730,10 +736,13 @@ where
             continue;
         };
         let failed = read.is_err();
-        if let Err(error) = record_read(pool, &row, started, read).await {
-            error!(%error, app = %row.app_identifier, "store vitals: failed to record a store read");
-            continue;
-        }
+        let again = match record_read(pool, &row, started, read).await {
+            Ok(again) => again,
+            Err(error) => {
+                error!(%error, app = %row.app_identifier, "store vitals: failed to record a store read");
+                continue;
+            }
+        };
         changed(&row.project_id, false);
         // No refresh may be waiting; then nobody hears it.
         let _ = READ_DONE.send(FinishedRead {
@@ -744,6 +753,7 @@ where
             },
             started,
             failed,
+            again,
         });
     }
 }
@@ -763,12 +773,13 @@ fn stored_vitals(
 
 /// Store a read's result. A read never overwrites numbers from a read that
 /// started after it, and a manual refresh requested while it ran stays due.
+/// Returns whether one was.
 async fn record_read(
     pool: &SqlitePool,
     row: &DueRow,
     started: i64,
     read: anyhow::Result<StoreRead>,
-) -> sqlx::Result<()> {
+) -> sqlx::Result<bool> {
     let mut problem = None;
     let (vitals_json, issues_json, asc_app_id, error, next_refresh_at) = match read {
         Ok(read) => (
@@ -799,7 +810,7 @@ async fn record_read(
     };
     // On failure keep the last good numbers; the error explains why they
     // are stale.
-    sqlx::query(
+    let next: Option<i64> = sqlx::query_scalar(
         "UPDATE store_app_vitals SET \
            vitals_json = COALESCE(?1, vitals_json), issues_json = COALESCE(?2, issues_json), \
            asc_app_id = COALESCE(?3, asc_app_id), error = ?4, problem = ?11, \
@@ -807,7 +818,8 @@ async fn record_read(
            refreshed_at = CASE WHEN ?4 IS NULL THEN ?5 ELSE refreshed_at END, \
            next_refresh_at = CASE WHEN next_refresh_at = ?6 THEN ?7 ELSE next_refresh_at END \
          WHERE project_id = ?8 AND store = ?9 AND app_identifier = ?10 \
-           AND (refreshed_at IS NULL OR refreshed_at <= ?5)",
+           AND (refreshed_at IS NULL OR refreshed_at <= ?5) \
+         RETURNING next_refresh_at",
     )
     .bind(vitals_json)
     .bind(issues_json)
@@ -821,9 +833,9 @@ async fn record_read(
     .bind(&row.app_identifier)
     .bind(problem)
     .bind(now_unix())
-    .execute(pool)
+    .fetch_optional(pool)
     .await?;
-    Ok(())
+    Ok(next == Some(0))
 }
 
 /// The pace of the calls to one store account, shared by its apps.
@@ -852,7 +864,27 @@ fn note_play_error(account: &str, error: &anyhow::Error) {
     }
 }
 
+/// The numbers of a Google Play app. Who has which version comes from another
+/// place and is kept on its own, so neither waits for or fails the other.
 async fn read_play(
+    state: &AppState,
+    http: &reqwest::Client,
+    row: &DueRow,
+) -> anyhow::Result<StoreRead> {
+    let (read, ()) = tokio::join!(
+        read_play_vitals(state, http, row),
+        crate::play_installs::refresh(
+            state,
+            http,
+            &row.project_id,
+            &row.pipeline_id,
+            &row.app_identifier
+        ),
+    );
+    read
+}
+
+async fn read_play_vitals(
     state: &AppState,
     http: &reqwest::Client,
     row: &DueRow,
@@ -919,7 +951,10 @@ async fn read_play(
 
 /// Version names by version code, from the project's Google Play releases,
 /// else its builds; the newest one names a code used twice.
-async fn version_names(pool: &SqlitePool, project_id: &str) -> sqlx::Result<HashMap<i64, String>> {
+pub(crate) async fn version_names(
+    pool: &SqlitePool,
+    project_id: &str,
+) -> sqlx::Result<HashMap<i64, String>> {
     let rows: Vec<(i64, String)> = sqlx::query_as(
         "SELECT version_code, version_name FROM ( \
            SELECT version_code, version_name, created_at, 0 AS released FROM builds \
@@ -1582,7 +1617,7 @@ mod tests {
             .iter()
             .find(|row| row.store == "google_play")
             .unwrap();
-        record_read(&pool, play, 100, read(0.002)).await.unwrap();
+        assert!(record_read(&pool, play, 100, read(0.002)).await.unwrap());
 
         let (vitals, error, refreshed_at, next_refresh_at) = play_row(&pool).await;
         assert!(vitals.unwrap().contains("0.002"));
@@ -1629,7 +1664,7 @@ mod tests {
         discover_apps(&pool).await.unwrap();
         let row = |rows: Vec<DueRow>| rows.into_iter().find(|r| r.store == "google_play").unwrap();
         let first = row(claim_due(&pool, 100).await.unwrap());
-        record_read(&pool, &first, 100, read(0.002)).await.unwrap();
+        assert!(!record_read(&pool, &first, 100, read(0.002)).await.unwrap());
         mark_due(&pool, &EVERY_APP, 200, MANUAL_REFRESH_LIMIT)
             .await
             .unwrap();
@@ -1787,17 +1822,19 @@ mod tests {
             failed: 0,
             waiting: 3,
         };
-        for (name, started, failed) in [
-            ("a", 99, false), // began before the refresh was asked for
-            ("someone-elses", 100, false),
-            ("a", 100, false),
-            ("b", 101, true),
+        for (name, started, failed, again) in [
+            ("a", 99, false, false), // began before the refresh was asked for
+            ("a", 100, true, true),  // so did this one, in the same second
+            ("someone-elses", 100, false, false),
+            ("a", 100, false, false),
+            ("b", 101, true, false),
         ] {
             let app = app(name);
             done.send(FinishedRead {
                 app,
                 started,
                 failed,
+                again,
             })
             .unwrap();
         }
