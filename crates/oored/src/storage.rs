@@ -35,8 +35,10 @@ pub struct StorageConfig {
     pub secret_access_key: String,
 }
 
-/// How long a runner that ended its upload waits for S3 to say what it has.
-const S3_CHECK_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 15 });
+/// How long a runner that ended its upload waits for S3 to say what it has,
+/// and again to delete it. A proxy may cut a request that is silent for ten
+/// seconds, so both have to fit.
+pub(crate) const S3_CHECK_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 4 });
 
 /// What storage says about a file. A part it cannot tell is `None`.
 #[derive(Debug, Default)]

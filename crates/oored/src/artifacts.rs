@@ -1,6 +1,5 @@
 use std::ops::Range;
 use std::sync::Arc;
-use std::time::Duration;
 
 use axum::Json;
 use axum::extract::{Path, Query, Request, State};
@@ -311,7 +310,10 @@ async fn upload_fault(
 /// so it does not wait long for a store that does not answer.
 async fn remove_failed_upload(state: &AppState, artifact_id: &str, file_path: &str) {
     let storage = state.storage.read().await.clone();
-    let removed = tokio::time::timeout(Duration::from_secs(15), storage.delete_object(file_path));
+    let removed = tokio::time::timeout(
+        crate::storage::S3_CHECK_LIMIT,
+        storage.delete_object(file_path),
+    );
     match removed.await {
         Ok(Ok(())) => {}
         Ok(Err(error)) => {
