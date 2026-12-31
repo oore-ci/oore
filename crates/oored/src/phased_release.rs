@@ -10,7 +10,7 @@ use serde_json::Value;
 use sqlx::SqlitePool;
 use tracing::{info, warn};
 
-use crate::app_store_connect::{AscApi, AscError};
+use crate::app_store_connect::{AscApi, AscError, AscResult};
 use crate::release_freezes::active_freeze;
 use crate::releases::{
     self, MAX_REASON_LEN, ReleaseActor, ReleaseChange, ReleaseDeps, ReleaseError,
@@ -181,9 +181,26 @@ pub(crate) async fn complete_at_apple(
     if let Some(hold) = freeze_hold(pool, &release.project_id).await? {
         anyhow::bail!(hold);
     }
-    asc.set_phased_release_state(&phased.id, "COMPLETE")
+    set_state(asc, version_id, &phased.id, "COMPLETE")
         .await
         .map_err(|error| anyhow::anyhow!(error.0))
+}
+
+/// Sets the phased release to `state`. An error is one only if Apple does not
+/// have it there now: the answer may be lost on the way.
+pub(crate) async fn set_state(
+    asc: &impl AscApi,
+    version_id: &str,
+    phased_id: &str,
+    state: &str,
+) -> AscResult<()> {
+    let Err(error) = asc.set_phased_release_state(phased_id, state).await else {
+        return Ok(());
+    };
+    match asc.phased_release(version_id).await {
+        Ok(Some(phased)) if phased.state == state => Ok(()),
+        _ => Err(error),
+    }
 }
 
 /// Everything short of the change itself: `Ok` is the day and the figures.

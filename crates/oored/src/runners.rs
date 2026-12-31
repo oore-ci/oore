@@ -476,12 +476,13 @@ pub async fn runner_heartbeat(
 
     let pool = &state.db;
 
-    let previous = sqlx::query("SELECT name, custom_labels, metrics FROM runners WHERE id = ?1")
-        .bind(&runner_id)
-        .fetch_optional(pool)
-        .await
-        .map_err(crate::util::map_store_error("Failed to update runner"))?
-        .ok_or_else(|| not_found("not_found", "Runner not found"))?;
+    let previous =
+        sqlx::query("SELECT name, custom_labels, labels, metrics FROM runners WHERE id = ?1")
+            .bind(&runner_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(crate::util::map_store_error("Failed to update runner"))?
+            .ok_or_else(|| not_found("not_found", "Runner not found"))?;
     let runner_name: String = previous.get("name");
     let previous_pressure = previous
         .get::<Option<String>, _>("metrics")
@@ -495,10 +496,13 @@ pub async fn runner_heartbeat(
         .push_bind(now)
         .push(", updated_at = ")
         .push_bind(now);
+    let mut now_a_mac = false;
     // Only overwrite capabilities when the runner sends a non-empty object
     if has_capabilities {
         let custom_labels = json_labels(&previous.get::<String, _>("custom_labels"));
         let labels = effective_runner_labels(&req.capabilities, &custom_labels);
+        let is_mac = |labels: &[String]| labels.iter().any(|label| label == "macos");
+        now_a_mac = is_mac(&labels) && !is_mac(&json_labels(&previous.get::<String, _>("labels")));
         update
             .push(", capabilities = ")
             .push_bind(
@@ -529,15 +533,34 @@ pub async fn runner_heartbeat(
     }
     update.push(" WHERE id = ").push_bind(&runner_id);
 
+    // A Mac's labels and its decision land together, or the next heartbeat
+    // would no longer see that it has yet to decide.
+    let mut transaction = pool
+        .begin()
+        .await
+        .map_err(crate::util::map_store_error("Failed to update runner"))?;
     let result = update
         .build()
-        .execute(pool)
+        .execute(&mut *transaction)
         .await
         .map_err(crate::util::map_store_error("Failed to update runner"))?;
 
     if result.rows_affected() == 0 {
         return Err(not_found("not_found", "Runner not found"));
     }
+
+    // The runner Oore starts itself says what it is only here.
+    if now_a_mac {
+        crate::builds::let_a_mac_decide(&mut transaction)
+            .await
+            .map_err(crate::util::map_store_error(
+                "Failed to update waiting builds",
+            ))?;
+    }
+    transaction
+        .commit()
+        .await
+        .map_err(crate::util::map_store_error("Failed to update runner"))?;
 
     // A runner reports the purge request it last completed; clear it unless a
     // newer request arrived since.
@@ -1948,6 +1971,61 @@ mod tests {
             "INSERT INTO pipelines (id, project_id, name, created_at, updated_at) VALUES ('pl1', 'p1', 'main', 0, 0)",
         ])
         .await
+    }
+
+    /// The runner Oore starts itself has no labels until its first heartbeat.
+    #[tokio::test]
+    async fn a_mac_that_says_so_in_its_heartbeat_decides_for_waiting_builds() {
+        let daemon = crate::store::test_db::TestDaemon::start(&[
+            "INSERT INTO users (id, email, oidc_subject, role, created_at, updated_at) \
+             VALUES ('u1', 'owner@example.com', 'sub', 'owner', 0, 0)",
+            "INSERT INTO projects (id, name, created_by, created_at, updated_at) \
+             VALUES ('p1', 'App', 'u1', 0, 0)",
+            "INSERT INTO pipelines (id, project_id, name, created_at, updated_at) \
+             VALUES ('pl1', 'p1', 'main', 0, 0)",
+            "INSERT INTO builds (id, project_id, pipeline_id, build_number, status, trigger_type, \
+               config_snapshot, queued_at, created_at, updated_at) \
+             VALUES ('b1', 'p1', 'pl1', 1, 'queued', 'manual', '{\"queued_without_runners\":true}', 0, 0, 0)",
+        ])
+        .await;
+        for (id, os, waits) in [("linux", "linux", true), ("mac", "macos", false)] {
+            sqlx::query(
+                "INSERT INTO runners (id, name, token_hash, status, capabilities, created_at, updated_at) \
+                 VALUES (?1, ?1, ?2, 'offline', '{}', 0, 0)",
+            )
+            .bind(id)
+            .bind(hash_token(id))
+            .execute(&daemon.pool)
+            .await
+            .unwrap();
+            let heartbeat = async || {
+                let path = format!("/v1/runners/{id}/heartbeat");
+                let body = serde_json::json!({
+                    "status": "online",
+                    "capabilities": { "os": os, "arch": "aarch64" },
+                });
+                daemon.request("POST", Some(id), &path, Some(body)).await.0
+            };
+            // A Mac that could not decide at first does so the next time.
+            if !waits {
+                let refuse = "CREATE TRIGGER refuse BEFORE UPDATE ON builds \
+                              BEGIN SELECT RAISE(ABORT, 'no'); END";
+                sqlx::query(refuse).execute(&daemon.pool).await.unwrap();
+                assert_eq!(heartbeat().await, 500);
+                sqlx::query("DROP TRIGGER refuse")
+                    .execute(&daemon.pool)
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(heartbeat().await, 200);
+            let flagged: bool = sqlx::query_scalar(
+                "SELECT json_extract(config_snapshot, '$.queued_without_runners') IS NOT NULL FROM builds",
+            )
+            .fetch_one(&daemon.pool)
+            .await
+            .unwrap();
+            assert_eq!(flagged, waits, "{id}");
+        }
     }
 
     async fn insert_runner(pool: &sqlx::SqlitePool, id: &str, os: &str) {
