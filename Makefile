@@ -141,7 +141,7 @@ lint-web-runtime:
 	bun run oxlint --type-aware tools/web
 
 test-web: test-web-runtime
-	cd "$(WEB_DIR)" && bun --conditions=browser --conditions=development test ./src ./tools
+	cd "$(WEB_DIR)" && bun --conditions=browser --conditions=development test --isolate ./src ./tools
 
 test-web-runtime:
 	bun test ./tools/web/
