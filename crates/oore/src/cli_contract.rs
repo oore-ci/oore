@@ -33,6 +33,11 @@ pub(crate) struct CliError {
     pub(crate) code: String,
     pub(crate) status: Option<u16>,
     pub(crate) hint: Option<String>,
+    /// Whether the same command may work later, when the API or the CLI
+    /// knows.
+    pub(crate) retryable: Option<bool>,
+    /// The ability the token would need, when that is all that is missing.
+    pub(crate) needs_ability: Option<String>,
     pub(crate) exit: u8,
     /// The command already said what happened in text, so only `--json`
     /// prints this failure.
@@ -46,8 +51,29 @@ impl CliError {
             code: code.into(),
             status: None,
             hint: None,
+            retryable: None,
+            needs_ability: None,
             exit,
             quiet: false,
+        }
+    }
+
+    /// The daemon did not answer: it is down, or the address or the network
+    /// is wrong.
+    pub(crate) fn unreachable(daemon_url: &str, error: &reqwest::Error) -> Self {
+        let mut message = format!("failed to reach daemon at {daemon_url}");
+        let mut cause: Option<&dyn std::error::Error> = Some(error);
+        while let Some(error) = cause {
+            message.push_str(&format!(": {error}"));
+            cause = error.source();
+        }
+        Self {
+            // Without a connection nothing was sent. Otherwise the daemon may
+            // have done the work, and sending it again could do it twice.
+            retryable: error.is_connect().then_some(true),
+            ..Self::new(exit::FAILED, "daemon_unreachable", message).with_hint(
+                "Check that oored runs and that --url or OORE_URL is right, then try again.",
+            )
         }
     }
 
@@ -110,6 +136,10 @@ impl CliError {
             code,
             status: Some(status),
             hint: field("hint").or_else(|| default_hint(status).map(str::to_string)),
+            retryable: parsed
+                .as_ref()
+                .and_then(|value| value["retryable"].as_bool()),
+            needs_ability: field("needs_ability"),
             exit: exit_for_status(status),
             quiet: false,
         }
@@ -124,6 +154,12 @@ impl CliError {
         });
         if let Some(hint) = &self.hint {
             value["hint"] = serde_json::Value::String(hint.clone());
+        }
+        if let Some(retryable) = self.retryable {
+            value["retryable"] = retryable.into();
+        }
+        if let Some(ability) = &self.needs_ability {
+            value["needs_ability"] = ability.as_str().into();
         }
         value
     }
@@ -335,6 +371,39 @@ pub(crate) fn extra_headers() -> HeaderMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn json_errors_keep_what_the_api_said_about_trying_again() {
+        let body = r#"{"error":"No","code":"permission_denied","hint":"h","retryable":false,"needs_ability":"manage"}"#;
+        let error = CliError::from_api(403, "x", body).to_json();
+        assert_eq!(error["retryable"], false);
+        assert_eq!(error["needs_ability"], "manage");
+        let silent = CliError::from_api(502, "x", "<html>").to_json();
+        assert!(silent.get("retryable").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_daemon_that_is_down_is_worth_trying_again() {
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", free.local_addr().unwrap());
+        drop(free);
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let error = client.get(&url).send().await.unwrap_err();
+        let error = CliError::unreachable(&url, &error).to_json();
+        assert_eq!(error["code"], "daemon_unreachable");
+        assert_eq!(error["retryable"], true, "{error}");
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_was_cut_off_does_not_say_try_again() {
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", server.local_addr().unwrap());
+        tokio::spawn(async move { drop(server.accept().await) });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let error = client.post(&url).send().await.unwrap_err();
+        let error = CliError::unreachable(&url, &error).to_json();
+        assert!(error.get("retryable").is_none(), "{error}");
+    }
 
     #[test]
     fn api_failures_keep_the_api_code_and_map_the_exit_code() {

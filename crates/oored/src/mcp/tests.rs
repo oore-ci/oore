@@ -442,6 +442,96 @@ async fn read_tools_answer_small_and_respect_access() {
     assert!(diagnosis["hint"].is_object(), "{diagnosis}");
 }
 
+/// What a failed tool call says.
+fn failure(result: &Value) -> Value {
+    assert_eq!(result["isError"], true, "{result}");
+    serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn whoami_says_what_the_token_may_do() {
+    let d = daemon().await;
+    enable(&d.pool).await;
+    let made: Value = reqwest::Client::new()
+        .post(format!("{}/v1/api-tokens", d.base))
+        .bearer_auth(&d.dev)
+        .json(&json!({
+            "name": "agent", "abilities": ["build", "release_operate", "release_manage"],
+            "approval_abilities": ["release_operate", "release_manage"], "project_ids": ["p1"],
+            "expires_at": 4_102_444_800_i64,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let me = call(&d, made["token"].as_str().unwrap(), "whoami", json!({})).await;
+    assert_eq!(
+        me["structuredContent"],
+        json!({
+            "email": "dev@example.com",
+            "role": "developer",
+            "token": {
+                "name": "agent",
+                // A developer never manages releases, whatever the token holds.
+                "abilities": ["read", "build", "release_operate"],
+                "asks_first_for": ["release_operate"],
+                "only_apps": ["Kite"],
+                "expires_at": 4_102_444_800_i64,
+            },
+        })
+    );
+    let person = call(&d, &d.dev, "whoami", json!({})).await;
+    assert!(person["structuredContent"].get("token").is_none());
+
+    // An app the owner left is named by its ID alone, never left out: an
+    // empty list would read as every app.
+    sqlx::query("DELETE FROM project_members WHERE id = 'm1'")
+        .execute(&d.pool)
+        .await
+        .unwrap();
+    let me = call(&d, made["token"].as_str().unwrap(), "whoami", json!({})).await;
+    assert_eq!(me["structuredContent"]["token"]["only_apps"], json!(["p1"]));
+
+    // From before abilities: over MCP it reads and builds, no more.
+    sqlx::query(
+        "UPDATE api_tokens SET abilities = NULL, approval_abilities = NULL WHERE name = 'agent'",
+    )
+    .execute(&d.pool)
+    .await
+    .unwrap();
+    let me = call(&d, made["token"].as_str().unwrap(), "whoami", json!({})).await;
+    let abilities = &me["structuredContent"]["token"]["abilities"];
+    assert_eq!(*abilities, json!(["read", "build"]));
+}
+
+#[tokio::test]
+async fn a_refused_call_keeps_what_the_api_said() {
+    let d = daemon().await;
+    enable(&d.pool).await;
+    sqlx::query("UPDATE users SET role = 'admin' WHERE id = 'dev'")
+        .execute(&d.pool)
+        .await
+        .unwrap();
+    let managing = token_with_role(&d, &d.dev, "admin", json!(["manage"])).await;
+    let wrong = json!({"operation": "create_project", "body": {"name": 5}});
+    let refused = failure(&call(&d, &managing, "change_data", wrong).await);
+    assert_eq!(refused["retryable"], false, "{refused}");
+    let error = refused["error"].as_str().unwrap();
+    assert!(error.contains("\nname: "), "{error}");
+
+    // The API stops what the tool list lets through: this token may use
+    // change_data, but not for releases.
+    let freeze = json!({
+        "operation": "set_release_freeze",
+        "body": {"project_id": "p1", "reason": "Sale"},
+    });
+    let refused = failure(&call(&d, &managing, "change_data", freeze).await);
+    assert_eq!(refused["status"], 403, "{refused}");
+    assert_eq!(refused["needs_ability"], "release_manage", "{refused}");
+}
+
 #[tokio::test]
 async fn build_tools_go_through_the_api_checks() {
     let d = daemon().await;
@@ -458,7 +548,15 @@ async fn build_tools_go_through_the_api_checks() {
         json!({"name": "cancel_build", "arguments": {"build_id": "b1"}}),
     );
     let reply = ask(&d, &d.qa, &body).await;
-    assert!(reply.get("error").is_some(), "{reply}");
+    let refused = failure(&reply["result"]);
+    assert_eq!(refused["code"], "insufficient_role", "{refused}");
+    // No token would help, so it does not send the agent for one.
+    assert!(refused.get("needs_ability").is_none(), "{refused}");
+    let status: String = sqlx::query_scalar("SELECT status FROM builds WHERE id = 'b3'")
+        .fetch_one(&d.pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "running");
 }
 
 #[tokio::test]
@@ -589,17 +687,22 @@ async fn release_tools_need_a_token_with_the_ability() {
     for tool in MANAGE_TOOLS {
         assert!(!operate.contains(&tool.to_string()), "{tool} listed");
     }
-    // A tool that is not listed cannot be called either.
-    let refused = ask(
-        &d,
-        &operator,
-        &rpc(
-            "tools/call",
-            json!({"name": "resume_release", "arguments": {"release_id": "r1"}}),
-        ),
-    )
-    .await;
-    assert!(refused.get("error").is_some(), "{refused}");
+    // A tool that is not listed cannot be called either, and says why.
+    let release = json!({"release_id": "r1"});
+    let builder = token_with(&d, &d.dev, json!(["build"])).await;
+    let refused = failure(&call(&d, &builder, "pause_release", release.clone()).await);
+    assert_eq!(refused["code"], "tool_not_allowed", "{refused}");
+    assert_eq!(refused["needs_ability"], "release_operate");
+    // No ability helps a developer to resume one.
+    let refused = failure(&call(&d, &operator, "resume_release", release).await);
+    assert_eq!(refused["code"], "insufficient_role", "{refused}");
+    // One that does not exist stays a protocol error.
+    let unknown = rpc(
+        "tools/call",
+        json!({"name": "no_such_tool", "arguments": {}}),
+    );
+    let unknown = ask(&d, &operator, &unknown).await;
+    assert_eq!(unknown["error"]["code"], -32602, "{unknown}");
 
     // A read-only token sees no build or release tools.
     let reader = token_with(&d, &d.dev, json!(["read"])).await;
@@ -756,8 +859,11 @@ async fn admin_data_needs_its_own_ability() {
         .execute(&d.pool)
         .await
         .unwrap();
-    let refused = call(&d, &admin, "read_data", users).await;
+    let refused = call(&d, &admin, "read_data", users.clone()).await;
     assert_eq!(refused["isError"], true);
+    // And no ability opens it for a tester.
+    let refused = failure(&call(&d, &d.qa, "read_data", users).await);
+    assert_eq!(refused["code"], "insufficient_role", "{refused}");
 }
 
 #[tokio::test]
@@ -786,8 +892,11 @@ async fn changes_need_a_managing_token_and_a_labelled_operation() {
             json!({"name": "change_data", "arguments": rename}),
         );
         let reply = ask(&d, token, &body).await;
-        assert!(reply.get("error").is_some(), "{reply}");
+        assert_eq!(failure(&reply["result"])["needs_ability"], "manage");
     }
+    let freeze = json!({"operation": "set_release_freeze", "body": {"reason": "Sale"}});
+    let refused = failure(&call(&d, &building, "change_data", freeze).await);
+    assert_eq!(refused["needs_ability"], "release_manage", "{refused}");
 
     let managing = token_with_role(&d, &d.dev, "admin", json!(["read", "manage"])).await;
     let description = || async {
@@ -815,6 +924,15 @@ async fn changes_need_a_managing_token_and_a_labelled_operation() {
             "no field nme",
         ),
         (json!({"operation": "create_project"}), "needs name"),
+        (
+            json!({"operation": "create_project", "parameters": {"name": "x"}}),
+            "name goes in body",
+        ),
+        // A key it would drop would make a retry look safe.
+        (
+            json!({"operation": "create_project", "body": {"name": "x"}, "idempotency_key": "k"}),
+            "takes no idempotency_key",
+        ),
         (
             json!({"operation": "delete_project", "parameters": {"project_id": "p1"}}),
             "it deletes for good",

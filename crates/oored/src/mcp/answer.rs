@@ -1,12 +1,10 @@
 //! What a tool call answers besides its result: an error, or that it waits
 //! for a person.
 
+use oore_contract::TokenAbility as Ability;
 use oore_ops::OpError;
 use rmcp::model::{CallToolResult, ContentBlock, JsonObject};
 use serde_json::{Value, json};
-
-/// The code of a call that needs the `read_admin` ability.
-pub const ADMIN_READ_NOT_ALLOWED: &str = "admin_read_not_allowed";
 
 /// A tool failure, shown to the agent as the tool's result.
 #[derive(Debug)]
@@ -15,6 +13,9 @@ pub struct ToolError {
     pub code: String,
     pub status: Option<u16>,
     pub hint: Option<String>,
+    pub retryable: Option<bool>,
+    /// What the token would have to be allowed.
+    pub needs_ability: Option<Ability>,
     /// The call waits for a person's approval; not a failure.
     pub approval: Option<Value>,
 }
@@ -35,28 +36,64 @@ impl ToolError {
             code: code.into(),
             status,
             hint: hint.map(Into::into),
+            retryable: None,
+            needs_ability: None,
             approval: None,
         }
     }
 
     pub fn admin_read_not_allowed() -> Self {
+        Self {
+            needs_ability: Some(Ability::ReadAdmin),
+            ..Self::new(
+                "admin_read_not_allowed",
+                "This is admin data, and the token may not read it.",
+                Some(403),
+                Some(
+                    "A person gives a token the read_admin ability when making it, or ticks it when connecting the app. Some of this data is also only for owners and admins.",
+                ),
+            )
+        }
+    }
+
+    /// The tool is there, but not for a caller without `ability`.
+    pub fn tool_not_allowed(tool: &str, ability: Ability) -> Self {
+        Self {
+            needs_ability: Some(ability),
+            ..Self::new(
+                "tool_not_allowed",
+                format!(
+                    "{tool} needs an API token that was given the {} ability. Nothing was done.",
+                    ability.as_str()
+                ),
+                Some(403),
+                Some(
+                    "Ask a person for it. They choose what a token may do when making it, or when connecting the app.",
+                ),
+            )
+        }
+    }
+
+    /// The tool is there, but the caller's role never gets it.
+    pub fn role_not_allowed(tool: &str, role: &str) -> Self {
         Self::new(
-            ADMIN_READ_NOT_ALLOWED,
-            "This is admin data, and the token may not read it.",
+            "insufficient_role",
+            format!("{tool} is not for the {role} role. Nothing was done."),
             Some(403),
-            Some(
-                "A person gives a token the read_admin ability when making it, or ticks it when connecting the app.",
-            ),
+            Some("Ask the owner or an admin."),
         )
     }
 
     pub fn rate_limited() -> Self {
-        Self::new(
-            "rate_limited",
-            "Too many tool calls in the last minute.",
-            Some(429),
-            Some("Wait a minute, then go on. To follow a build use wait_for_build."),
-        )
+        Self {
+            retryable: Some(true),
+            ..Self::new(
+                "rate_limited",
+                "Too many tool calls in the last minute.",
+                Some(429),
+                Some("Wait a minute, then go on. To follow a build use wait_for_build."),
+            )
+        }
     }
 
     pub fn into_result(self) -> CallToolResult {
@@ -75,6 +112,12 @@ impl ToolError {
         }
         if let Some(hint) = self.hint {
             body["hint"] = json!(hint);
+        }
+        if let Some(retryable) = self.retryable {
+            body["retryable"] = json!(retryable);
+        }
+        if let Some(ability) = self.needs_ability {
+            body["needs_ability"] = json!(ability);
         }
         // No structured content: it would have to match the success schema.
         CallToolResult::error(vec![ContentBlock::text(body.to_string())])
@@ -95,6 +138,8 @@ impl From<OpError> for ToolError {
             code: error.code,
             status: error.status,
             hint: hint.map(|hint| oore_ops::name_operations(&hint, |meta| meta.tool.to_string())),
+            retryable: error.retryable,
+            needs_ability: error.needs_ability,
             approval: error.approval,
         }
     }

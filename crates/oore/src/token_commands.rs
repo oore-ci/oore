@@ -1,14 +1,21 @@
-//! `oore token create|list|revoke`: API tokens for agents and scripts,
+//! `oore token create|list|rotate|revoke`: API tokens for agents and scripts,
 //! without the web UI. On a Local Only host, `oore login` then
 //! `oore token create` sets up an agent with no browser.
 
+use std::collections::BTreeSet;
+use std::io::Write as _;
+
+use anyhow::Context as _;
 use clap::{Args, Subcommand, ValueEnum};
-use oore_contract::{CreateApiTokenResponse, ListApiTokensResponse};
+use oore_contract::{
+    ApiTokenSummary, CreateApiTokenResponse, CurrentToken, ListApiTokensResponse,
+    TokenAbility as Ability, UserProfileResponse,
+};
 use serde_json::{Value, json};
 
 use crate::admin_api::{self, api_url, call, confirm, decode, format_time, get_all, print_json};
 use crate::build_commands::{Api, ApiConnectionArgs};
-use crate::cli_contract::CliError;
+use crate::cli_contract::{CliError, exit};
 
 /// How long a token lives when `--expires` is not given.
 const DEFAULT_EXPIRY: &str = "90d";
@@ -25,6 +32,9 @@ pub(crate) enum TokenSubcommand {
     Create(TokenCreateArgs),
     /// List the API tokens you can see.
     List(TokenListArgs),
+    /// Replace an API token with a new one that may do the same, and revoke
+    /// the old one. The new token is printed once and never again.
+    Rotate(TokenRotateArgs),
     /// Revoke an API token. Anything using it stops working at once.
     Revoke(TokenRevokeArgs),
 }
@@ -139,6 +149,33 @@ pub(crate) struct TokenListArgs {
 }
 
 #[derive(Debug, Args)]
+pub(crate) struct TokenRotateArgs {
+    /// ID of the token to replace, from `oore token list`.
+    token_id: String,
+
+    /// How long the new token lives, such as 30d or 12h, or `never`.
+    /// Without it, as long as the old one was made for.
+    #[arg(long, value_name = "DURATION")]
+    expires: Option<String>,
+
+    /// Leave the old token working, to revoke it once nothing uses it.
+    #[arg(long, default_value = "false")]
+    keep_old: bool,
+
+    /// Rotate without asking. Required when no terminal is attached, unless
+    /// the old token is kept.
+    #[arg(long, short = 'y', default_value = "false")]
+    yes: bool,
+
+    #[command(flatten)]
+    connection: ApiConnectionArgs,
+
+    /// Print the new token and its details as JSON.
+    #[arg(long, default_value = "false")]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
 pub(crate) struct TokenRevokeArgs {
     /// ID of the token to revoke, from `oore token list`.
     token_id: String,
@@ -175,6 +212,7 @@ pub(crate) async fn handle(args: TokenArgs) -> anyhow::Result<()> {
     match args.command {
         TokenSubcommand::Create(args) => create(args).await,
         TokenSubcommand::List(args) => list(args).await,
+        TokenSubcommand::Rotate(args) => rotate(args).await,
         TokenSubcommand::Revoke(args) => revoke(args).await,
     }
 }
@@ -263,9 +301,15 @@ async fn create(args: TokenCreateArgs) -> anyhow::Result<()> {
     if args.json {
         return print_json(&created);
     }
-    let token: CreateApiTokenResponse = decode(&created, "token create")?;
-    eprintln!(
-        "Created token \"{}\" ({}), role {}, expires {}.",
+    print_created(&created)
+}
+
+/// Says what was made on stderr, and prints the token on stdout.
+fn print_created(created: &Value) -> anyhow::Result<()> {
+    let token: CreateApiTokenResponse = decode(created, "token create")?;
+    note(&format!(
+        "Created token \"{}\" ({}), role {}, expires {}.\n\
+         Copy it now. Oore shows it only once. Agents read it from OORE_TOKEN.",
         token.name,
         token.id,
         token.role,
@@ -273,11 +317,23 @@ async fn create(args: TokenCreateArgs) -> anyhow::Result<()> {
             .expires_at
             .map(|at| format_time(Some(at)))
             .unwrap_or_else(|| "never".to_string())
-    );
-    eprintln!("Copy it now. Oore shows it only once. Agents read it from OORE_TOKEN.");
+    ));
     // Only the token goes to stdout, so `$(oore token create ...)` captures it.
-    println!("{}", token.token);
-    Ok(())
+    let mut stdout = std::io::stdout().lock();
+    writeln!(stdout, "{}", token.token)
+        .and_then(|()| stdout.flush())
+        .map_err(|error| not_printed(&error))
+}
+
+/// The token went nowhere. Not the io::Error itself: a closed pipe would
+/// count as success.
+fn not_printed(error: &dyn std::fmt::Display) -> anyhow::Error {
+    anyhow::anyhow!("the token could not be printed: {error}")
+}
+
+/// A line for the person. The command's result does not hang on it.
+fn note(text: &str) {
+    let _ = writeln!(std::io::stderr(), "{text}");
 }
 
 /// The ID of the service account named `wanted` (or with that ID).
@@ -387,6 +443,179 @@ fn access_label(abilities: &[oore_contract::TokenAbility], apps: usize) -> Strin
     }
 }
 
+/// The request for a token that may do what `old` may, and nothing more.
+/// `me` is the ID of who asks.
+fn rotated_body(
+    old: &ApiTokenSummary,
+    me: &str,
+    expires: Option<&str>,
+    now: i64,
+) -> anyhow::Result<Value> {
+    let refuse = |why: &str, hint: &str| Err(CliError::usage(why).with_hint(hint).into());
+    if old.is_revoked {
+        return refuse(
+            "the token is revoked, so there is nothing to replace",
+            "Make a new one with `oore token create`.",
+        );
+    }
+    if old.mcp_only {
+        return refuse(
+            "an app got this token by signing in, and only the app can replace it",
+            "Connect the app to Oore again, then revoke the old token.",
+        );
+    }
+    if !old.abilities_chosen {
+        return refuse(
+            "the token is from before abilities, so it does not say what it is for",
+            "Make a new one with `oore token create --ability ...`, then revoke this one.",
+        );
+    }
+    if !old.service_account && old.created_by != me {
+        return refuse(
+            "the token belongs to someone else, and the new one would act as you",
+            "Its owner can rotate it.",
+        );
+    }
+    let mut body = json!({
+        "name": old.name,
+        "role": old.role,
+        "abilities": old.abilities,
+        "approval_abilities": old.approval_abilities,
+    });
+    if !old.project_ids.is_empty() {
+        body["project_ids"] = json!(old.project_ids);
+    }
+    if old.service_account {
+        body["service_account_id"] = json!(old.created_by);
+    }
+    let expires_at = match expires {
+        Some(expires) => expires_at(expires, now)?,
+        None => old
+            .expires_at
+            .map(|at| now.saturating_add((at - old.created_at).max(1))),
+    };
+    if let Some(at) = expires_at {
+        body["expires_at"] = json!(at);
+    }
+    Ok(body)
+}
+
+async fn rotate(args: TokenRotateArgs) -> anyhow::Result<()> {
+    let id = args.token_id.trim();
+    let api = Api::connect(&args.connection)?;
+    let url = api_url(&api, &["api-tokens"])?;
+    let listed = get_all(&api, url.clone(), "tokens", "token list").await?;
+    let listed: ListApiTokensResponse = decode(&listed, "token list")?;
+    let old = listed
+        .tokens
+        .iter()
+        .find(|token| token.id == id)
+        .ok_or_else(|| {
+            CliError::new(
+                exit::NOT_FOUND,
+                "not_found",
+                format!("no token has the ID {id}"),
+            )
+            .with_hint("List them with `oore token list`.")
+        })?;
+    let me: UserProfileResponse = api.get("/v1/users/me", "profile lookup").await?;
+    if me.token.as_ref().is_some_and(|token| token.id == old.id) {
+        return Err(CliError::usage(
+            "a token cannot replace itself: one it makes ends when it does",
+        )
+        .with_hint("Sign in with `oore login`, or pass another token with --token.")
+        .into());
+    }
+    let now = chrono::Utc::now().timestamp();
+    let body = rotated_body(old, &me.user.id, args.expires.as_deref(), now)?;
+    if let Some(ends) = me.token.as_ref().and_then(|token| token.expires_at)
+        && body["expires_at"].as_i64().is_none_or(|at| ends < at)
+    {
+        return Err(CliError::usage(format!(
+            "the token you signed in with ends {}, before the new one would",
+            format_time(Some(ends))
+        ))
+        .with_hint("Sign in with `oore login`, or ask for a shorter life with --expires.")
+        .into());
+    }
+    if let Some(why) = me
+        .token
+        .as_ref()
+        .and_then(|token| signer_narrows(token, old))
+    {
+        return Err(CliError::usage(format!(
+            "the token you signed in with cannot do this: {why}"
+        ))
+        .with_hint("Sign in with `oore login`, or pass another token with --token.")
+        .into());
+    }
+    if !args.keep_old {
+        confirm(
+            args.yes,
+            &format!(
+                "Replace token \"{}\"? Anything using the old one stops working.",
+                old.name
+            ),
+        )?;
+    }
+    let mut created = call(
+        &api,
+        reqwest::Method::POST,
+        url,
+        Some(&body),
+        "token create",
+    )
+    .await.map_err(|error| {
+        // Sent, but the answer got lost: the token may be there.
+        let described = crate::cli_contract::describe_failure(&error);
+        if described.code == "daemon_unreachable" && described.retryable.is_none() {
+            return error.context(
+                "the old token still works, but a new one that nobody has may exist: look with `oore token list`",
+            );
+        }
+        error
+    })?;
+    let shown = if !same_limits(&created, &body) {
+        Err(CliError::new(
+            exit::FAILED,
+            "narrower_token",
+            "the token you signed in with can only make one that may do less",
+        )
+        .with_hint("Sign in with `oore login`, or pass another token with --token.")
+        .into())
+    } else if args.json {
+        created["replaces"] = json!({ "id": id });
+        print_json(&created).map_err(|error| not_printed(&error))
+    } else {
+        print_created(&created)
+    };
+    // The new token is shown only here, so the old one ends after it is out.
+    if let Err(error) = shown {
+        let made = created["id"].as_str().unwrap_or_default();
+        let url = api_url(&api, &["api-tokens", made])?;
+        let what = "token revoke";
+        let undone = call(&api, reqwest::Method::DELETE, url, None, what).await;
+        return Err(error.context(match undone {
+            Ok(_) => "the old token still works".to_string(),
+            Err(_) => format!(
+                "the old token still works, and so does the new one, {made}, which nobody has: revoke it"
+            ),
+        }));
+    }
+    if args.keep_old {
+        note(&format!(
+            "The old token {id} still works. End it with `oore token revoke {id}`."
+        ));
+        return Ok(());
+    }
+    let url = api_url(&api, &["api-tokens", id])?;
+    call(&api, reqwest::Method::DELETE, url, None, "token revoke")
+        .await
+        .context("the new token was made, but the old one may still work")?;
+    note(&format!("Revoked the old token {id}."));
+    Ok(())
+}
+
 async fn revoke(args: TokenRevokeArgs) -> anyhow::Result<()> {
     let id = args.token_id.trim();
     confirm(
@@ -407,6 +636,40 @@ async fn revoke(args: TokenRevokeArgs) -> anyhow::Result<()> {
     }
     println!("Revoked token {id}.");
     Ok(())
+}
+
+/// Why a token made with `signer` would not be the same as `old`. The API
+/// hands the limits of the token that asks on to the one it makes.
+fn signer_narrows(signer: &CurrentToken, old: &ApiTokenSummary) -> Option<&'static str> {
+    if signer.approval_abilities.contains(&Ability::Manage) {
+        return Some("it asks a person before it makes a token, and nobody would see the new one");
+    }
+    let reaches = |id: &String| signer.apps.iter().any(|app| &app.id == id);
+    if !signer.apps.is_empty()
+        && (old.project_ids.is_empty() || !old.project_ids.iter().all(reaches))
+    {
+        return Some("it reaches fewer apps than the token to replace");
+    }
+    let adds_a_gate = signer.approval_abilities.iter().any(|ability| {
+        old.abilities.contains(ability) && !old.approval_abilities.contains(ability)
+    });
+    adds_a_gate.then_some("it asks a person first for more than the token to replace does")
+}
+
+/// Whether the token that was made may do what was asked for. Checked on the
+/// answer too, for a daemon that does not describe the token in use.
+fn same_limits(created: &Value, asked: &Value) -> bool {
+    let set = |value: &Value| -> BTreeSet<String> {
+        let items = value.as_array().into_iter().flatten();
+        items
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect()
+    };
+    created["role"] == asked["role"]
+        && created["expires_at"] == asked["expires_at"]
+        && ["abilities", "approval_abilities", "project_ids"]
+            .iter()
+            .all(|key| set(&created[key]) == set(&asked[key]))
 }
 
 #[cfg(test)]
@@ -472,6 +735,97 @@ mod tests {
         );
         assert_eq!(pick_service_account(&accounts, "u2").as_deref(), Some("u2"));
         assert_eq!(pick_service_account(&accounts, "nobody"), None);
+    }
+
+    #[test]
+    fn a_rotated_token_may_do_what_the_old_one_may() {
+        let old = |change: Value| -> ApiTokenSummary {
+            let mut token = json!({
+                "id": "t1", "name": "agent", "prefix": "oore_1", "role": "developer",
+                "created_by": "u1", "created_by_email": "a@example.com",
+                "created_at": 1_000, "expires_at": 1_000 + 30 * 86_400,
+                "is_expired": true, "is_revoked": false,
+                "abilities": ["read", "build", "release_manage"], "abilities_chosen": true,
+                "approval_abilities": ["release_manage"], "project_ids": ["p1"],
+            });
+            for (key, value) in change.as_object().unwrap() {
+                token[key] = value.clone();
+            }
+            serde_json::from_value(token).unwrap()
+        };
+        let now = 9_000_000;
+        assert_eq!(
+            rotated_body(&old(json!({})), "u1", None, now).unwrap(),
+            json!({
+                "name": "agent", "role": "developer",
+                "abilities": ["read", "build", "release_manage"],
+                "approval_abilities": ["release_manage"], "project_ids": ["p1"],
+                "expires_at": now + 30 * 86_400,
+            })
+        );
+        let forever = old(json!({"expires_at": null, "project_ids": []}));
+        let body = rotated_body(&forever, "u1", None, now).unwrap();
+        assert!(body.get("expires_at").is_none() && body.get("project_ids").is_none());
+        let body = rotated_body(&forever, "u1", Some("1d"), now).unwrap();
+        assert_eq!(body["expires_at"], now + 86_400);
+        let account = old(json!({"service_account": true}));
+        let body = rotated_body(&account, "someone", None, now).unwrap();
+        assert_eq!(body["service_account_id"], "u1");
+
+        // Each of these would make a token that may do more, or acts as
+        // someone else.
+        assert!(rotated_body(&old(json!({})), "someone", None, now).is_err());
+        for change in ["is_revoked", "mcp_only"] {
+            assert!(rotated_body(&old(json!({change: true})), "u1", None, now).is_err());
+        }
+        assert!(rotated_body(&old(json!({"abilities_chosen": false})), "u1", None, now).is_err());
+    }
+
+    #[test]
+    fn a_narrower_token_does_not_replace_a_wider_one() {
+        let old = |apps: Value| -> ApiTokenSummary {
+            serde_json::from_value(json!({
+                "id": "t1", "name": "agent", "prefix": "oore_1", "role": "owner",
+                "created_by": "u1", "created_by_email": "a@example.com",
+                "created_at": 1, "is_expired": false, "is_revoked": false,
+                "abilities": ["read", "build"], "project_ids": apps,
+            }))
+            .unwrap()
+        };
+        let signer = |gates: Value, apps: &[&str]| -> CurrentToken {
+            let apps: Vec<Value> = apps.iter().map(|id| json!({"id": id})).collect();
+            serde_json::from_value(json!({
+                "id": "s", "name": "s", "role": "owner", "abilities": ["read", "build", "manage"],
+                "abilities_chosen": true, "approval_abilities": gates, "apps": apps,
+                "mcp_only": false,
+            }))
+            .unwrap()
+        };
+        let refused = |gates, apps: &[&str], old_apps| {
+            signer_narrows(&signer(gates, apps), &old(old_apps)).is_some()
+        };
+        assert!(!refused(json!([]), &[], json!([])));
+        assert!(!refused(json!([]), &["a", "b"], json!(["a"])));
+        assert!(refused(json!([]), &["a"], json!([])));
+        assert!(refused(json!([]), &["a"], json!(["a", "b"])));
+        assert!(refused(json!(["build"]), &[], json!([])));
+        assert!(refused(json!(["manage"]), &[], json!([])));
+        assert!(!refused(json!(["release_manage"]), &[], json!([])));
+
+        let asked =
+            json!({"role": "owner", "abilities": ["read", "build"], "approval_abilities": []});
+        let made = json!({"role": "owner", "abilities": ["build", "read"], "approval_abilities": [], "project_ids": []});
+        assert!(same_limits(&made, &asked));
+        for (key, value) in [
+            ("project_ids", json!(["a"])),
+            ("approval_abilities", json!(["build"])),
+            ("role", json!("developer")),
+            ("expires_at", json!(5)),
+        ] {
+            let mut made = made.clone();
+            made[key] = value;
+            assert!(!same_limits(&made, &asked), "{key}");
+        }
     }
 
     #[test]

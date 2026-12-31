@@ -20810,6 +20810,17 @@
             ],
             "description": "What to do next, in plain words, when Oore knows."
           },
+          "needs_ability": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/TokenAbility",
+                "description": "The ability the API token would need. Only when the token's owner may\ndo this and the token is what stands in the way."
+              }
+            ]
+          },
           "retryable": {
             "type": [
               "boolean",
@@ -20907,6 +20918,10 @@
               "null"
             ],
             "format": "int64"
+          },
+          "mcp_only": {
+            "type": "boolean",
+            "description": "Whether an app got it by signing in to the MCP server, so it works\nonly there."
           },
           "name": {
             "type": "string"
@@ -25810,6 +25825,86 @@
           },
           "purpose": {
             "$ref": "#/components/schemas/CredentialPurpose"
+          }
+        }
+      },
+      "CurrentToken": {
+        "type": "object",
+        "description": "The API token a request was sent with, as `GET /v1/users/me` describes it.\nIt never holds the token itself.",
+        "required": [
+          "id",
+          "name",
+          "role",
+          "abilities",
+          "abilities_chosen",
+          "approval_abilities",
+          "apps",
+          "mcp_only"
+        ],
+        "properties": {
+          "abilities": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TokenAbility"
+            }
+          },
+          "abilities_chosen": {
+            "type": "boolean",
+            "description": "Whether `abilities` was chosen when the token was made, rather than\nimplied by its role. Release tools over MCP need that."
+          },
+          "approval_abilities": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TokenAbility"
+            },
+            "description": "Abilities whose calls wait for a person to approve them."
+          },
+          "apps": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CurrentTokenApp"
+            },
+            "description": "The apps the token is limited to. Empty means every app its owner\nreaches."
+          },
+          "expires_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Unix time the token stops working. Left out when it never does."
+          },
+          "id": {
+            "type": "string"
+          },
+          "mcp_only": {
+            "type": "boolean",
+            "description": "Whether an app got it by signing in to the MCP server, so it works\nonly there."
+          },
+          "name": {
+            "type": "string"
+          },
+          "role": {
+            "$ref": "#/components/schemas/UserRole",
+            "description": "The role the token acts with, which can be below its owner's."
+          }
+        }
+      },
+      "CurrentTokenApp": {
+        "type": "object",
+        "required": [
+          "id"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Left out when the app is gone or the token's owner left it."
           }
         }
       },
@@ -34188,6 +34283,13 @@
           }
         }
       },
+      "SignedInWith": {
+        "type": "string",
+        "enum": [
+          "session",
+          "api_token"
+        ]
+      },
       "SigningIdentity": {
         "type": "object",
         "description": "A named signing identity. Key material is never returned.",
@@ -37005,6 +37107,28 @@
           "user"
         ],
         "properties": {
+          "signed_in_with": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SignedInWith",
+                "description": "How this request was signed in. Left out by servers from before\n`token`, which cannot say what a token may do."
+              }
+            ]
+          },
+          "token": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CurrentToken",
+                "description": "What the API token of this request may do. Left out for a sign-in\nsession, which may do everything its role allows."
+              }
+            ]
+          },
           "user": {
             "$ref": "#/components/schemas/User"
           }

@@ -552,6 +552,10 @@ pub struct ApiError {
     /// to keep error results small.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fields: Option<Box<Vec<ApiErrorField>>>,
+    /// The ability the API token would need. Only when the token's owner may
+    /// do this and the token is what stands in the way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needs_ability: Option<TokenAbility>,
 }
 
 /// One rejected input of an invalid request.
@@ -573,6 +577,7 @@ impl ApiError {
             hint: None,
             retryable: None,
             fields: None,
+            needs_ability: None,
         }
     }
 
@@ -984,6 +989,59 @@ pub struct ListUsersResponse {
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct UserProfileResponse {
     pub user: User,
+    /// How this request was signed in. Left out by servers from before
+    /// `token`, which cannot say what a token may do.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed_in_with: Option<SignedInWith>,
+    /// What the API token of this request may do. Left out for a sign-in
+    /// session, which may do everything its role allows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<CurrentToken>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum SignedInWith {
+    /// A person's sign-in.
+    Session,
+    ApiToken,
+}
+
+/// The API token a request was sent with, as `GET /v1/users/me` describes it.
+/// It never holds the token itself.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct CurrentToken {
+    pub id: String,
+    pub name: String,
+    /// The role the token acts with, which can be below its owner's.
+    #[cfg_attr(feature = "openapi", schema(value_type = UserRole))]
+    pub role: String,
+    pub abilities: Vec<TokenAbility>,
+    /// Whether `abilities` was chosen when the token was made, rather than
+    /// implied by its role. Release tools over MCP need that.
+    pub abilities_chosen: bool,
+    /// Abilities whose calls wait for a person to approve them.
+    pub approval_abilities: Vec<TokenAbility>,
+    /// The apps the token is limited to. Empty means every app its owner
+    /// reaches.
+    pub apps: Vec<CurrentTokenApp>,
+    /// Unix time the token stops working. Left out when it never does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+    /// Whether an app got it by signing in to the MCP server, so it works
+    /// only there.
+    pub mcp_only: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct CurrentTokenApp {
+    pub id: String,
+    /// Left out when the app is gone or the token's owner left it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -9450,6 +9508,7 @@ pub struct PromotionDecisionRequest {
 /// of its creator's own rights, its role, its abilities and its app list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum TokenAbility {
     /// Read apps, pipelines, builds, logs, artifacts and releases.
@@ -9609,6 +9668,10 @@ pub struct ApiTokenSummary {
     /// Abilities whose calls wait for a person to approve them.
     #[serde(default)]
     pub approval_abilities: Vec<TokenAbility>,
+    /// Whether an app got it by signing in to the MCP server, so it works
+    /// only there.
+    #[serde(default)]
+    pub mcp_only: bool,
 }
 
 /// Where an approval request stands.
