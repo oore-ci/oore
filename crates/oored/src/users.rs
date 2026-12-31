@@ -11,7 +11,7 @@ use oore_contract::{
 };
 use serde::Deserialize;
 use sqlx::{QueryBuilder, Row, Sqlite};
-use tracing::info;
+use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::AppState;
@@ -590,13 +590,27 @@ pub async fn delete_user(
         .map_err(map_store_error("Failed to disable user"))?
         .rows_affected();
 
+    // Disabling is never refused for this: it is how access is taken away.
+    let apps_without_a_maintainer =
+        crate::project_members::apps_without_a_maintainer(&mut transaction, &user_id)
+            .await
+            .map_err(map_store_error("Failed to disable user"))?;
+
     transaction
         .commit()
         .await
         .map_err(map_store_error("Failed to disable user"))?;
 
+    if !apps_without_a_maintainer.is_empty() {
+        warn!(
+            user_id = %user_id,
+            apps = ?apps_without_a_maintainer,
+            "disabled user was the last maintainer of these apps; the owner and admins still manage them"
+        );
+    }
     let details = serde_json::json!({
         "disabled_by": auth.0.email,
+        "apps_without_a_maintainer": apps_without_a_maintainer,
         "revoked_api_tokens": revoked_tokens,
         "revoked_sessions": revoked_sessions,
     })
@@ -1230,5 +1244,55 @@ mod tests {
         // Someone who never signed in goes back to invited.
         assert_eq!(disable("new").await, 200);
         assert_eq!(enable("new").await.1["user"]["status"], "invited");
+    }
+
+    #[tokio::test]
+    async fn disabling_the_last_maintainer_is_allowed_and_names_the_apps_left_without_one() {
+        let d = daemon().await;
+        for sql in [
+            "INSERT INTO projects (id, name, created_by, created_at, updated_at) \
+             VALUES ('p1', 'Kite', 'own', 0, 0), ('p2', 'Coin', 'own', 0, 0)",
+            // Kite has nobody else. Coin has a second maintainer.
+            "INSERT INTO project_members (id, project_id, user_id, role, created_by, created_at, updated_at) \
+             VALUES ('m1', 'p1', 'dev', 'maintainer', 'own', 0, 0), \
+                    ('m2', 'p1', 'tst', 'maintainer', 'own', 0, 0), \
+                    ('m3', 'p2', 'dev', 'maintainer', 'own', 0, 0), \
+                    ('m4', 'p2', 'new', 'maintainer', 'own', 0, 0)",
+        ] {
+            sqlx::query(sql).execute(&d.pool).await.unwrap();
+        }
+        let admin = d.session("adm").await;
+
+        // Taking access away is never refused.
+        let (status, answer) = d.send("DELETE", &admin, "/v1/users/dev", Value::Null).await;
+        assert_eq!(status, 200, "{answer}");
+        // A tester is a viewer everywhere, so Kite has no maintainer now.
+        let details: String = sqlx::query_scalar(
+            "SELECT details FROM audit_logs WHERE action = 'user_disabled' AND resource_id = 'dev'",
+        )
+        .fetch_one(&d.pool)
+        .await
+        .unwrap();
+        let details: Value = serde_json::from_str(&details).unwrap();
+        assert_eq!(details["apps_without_a_maintainer"], json!(["p1"]));
+
+        // An admin still manages the app and names the next maintainer.
+        let body = json!({"user_id": "new", "role": "maintainer"});
+        let (status, added) = d
+            .send("POST", &admin, "/v1/projects/p1/members", body)
+            .await;
+        assert_eq!(status, 201, "{added}");
+
+        // Someone who maintains nothing leaves no app behind.
+        let (status, _) = d.send("DELETE", &admin, "/v1/users/tst", Value::Null).await;
+        assert_eq!(status, 200);
+        let details: String = sqlx::query_scalar(
+            "SELECT details FROM audit_logs WHERE action = 'user_disabled' AND resource_id = 'tst'",
+        )
+        .fetch_one(&d.pool)
+        .await
+        .unwrap();
+        let details: Value = serde_json::from_str(&details).unwrap();
+        assert_eq!(details["apps_without_a_maintainer"], json!([]));
     }
 }
