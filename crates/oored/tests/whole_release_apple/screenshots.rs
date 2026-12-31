@@ -319,7 +319,15 @@ async fn no_build_goes_to_review_with_half_the_screenshots_of_another() {
 
     faults.clear();
     stage.owner.release_action(id(&newer), "retry").await;
-    reaches_review(&stage, &newer).await;
+    // It finishes the screenshots, and the newest build keeps the version.
+    let over = |release: &Value| release["state"] == "complete";
+    stage.follow(id(&newer), "superseded", over).await;
+    reaches_review(&stage, &newest).await;
+    let at_apple = stage.apple.resource("appStoreVersions", &version).unwrap();
+    assert_eq!(
+        at_apple["relationships"]["build"],
+        stage.build_at_apple(&ipa)
+    );
     assert_eq!(shown(&stage, "1.2.0", "en-US").len(), 10);
 }
 

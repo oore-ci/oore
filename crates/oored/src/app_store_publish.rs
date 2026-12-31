@@ -998,21 +998,40 @@ fn gave_up_discovery(link: &LinkRow, now: i64) -> Option<Step> {
     })
 }
 
-/// Apple's IDs of the builds of `link`'s version that Oore released after it.
-/// None for a release that is halfway through the version's screenshots: only
-/// it can finish them, and nothing is submitted until it does.
-async fn newer_builds(pool: &SqlitePool, link: &LinkRow) -> sqlx::Result<Vec<String>> {
+/// Apple's IDs of the builds of a release's version that Oore sent to the App
+/// Store after it. None for a release that is halfway through the version's
+/// screenshots: only it can finish them, and nothing is submitted until it does.
+async fn newer_builds(pool: &SqlitePool, release_id: &str) -> sqlx::Result<Vec<String>> {
     sqlx::query_scalar(
         "SELECT newer.asc_build_id FROM app_store_release_links newer
          JOIN app_store_release_links this ON this.release_id = ?1
          WHERE newer.bundle_id = this.bundle_id AND newer.version = this.version
+           AND json_extract(newer.config, '$.destination') = 'app_store'
            AND newer.asc_build_id <> this.asc_build_id
            AND (newer.created_at, newer.rowid) > (this.created_at, this.rowid)
            AND NOT EXISTS (SELECT 1 FROM app_store_screenshot_changes WHERE release_id = ?1)",
     )
-    .bind(&link.release_id)
+    .bind(release_id)
     .fetch_all(pool)
     .await
+}
+
+/// Whether a newer build has the release's version, so it is no longer its.
+/// That happens when the release failed for a while and the newer one did not.
+async fn newer_build_attached(
+    pool: &SqlitePool,
+    asc: &AppStoreConnect<'_>,
+    release_id: &str,
+    version_id: &str,
+) -> Result<bool, AscError> {
+    let newer = newer_builds(pool, release_id)
+        .await
+        .map_err(|error| AscError::new(error.to_string()))?;
+    if newer.is_empty() {
+        return Ok(false);
+    }
+    let attached = asc.version_build_id(version_id).await?;
+    Ok(attached.is_some_and(|attached| newer.contains(&attached)))
 }
 
 fn superseded(mut step: Step, version: &str) -> Step {
@@ -1112,43 +1131,35 @@ async fn advance(
                     distribute_testflight(asc, &app_id, &build_id, &beta, &config, step).await
                 }
                 AppStoreDestination::AppStore => {
-                    let newer_builds = newer_builds(pool, link)
-                        .await
-                        .map_err(|error| AscError::new(error.to_string()))?;
-                    let mut version_id = link.asc_version_id.clone();
-                    if screenshots.is_some() || !newer_builds.is_empty() {
-                        let id = match version_id {
-                            Some(id) => id,
-                            None => asc.find_or_create_version(&app_id, &link.version).await?,
+                    let version_id = match link.asc_version_id.clone() {
+                        Some(id) => id,
+                        None => asc.find_or_create_version(&app_id, &link.version).await?,
+                    };
+                    step.asc_version_id = Some(version_id.clone());
+                    if newer_build_attached(pool, asc, &link.release_id, &version_id).await? {
+                        return Ok(superseded(step, &link.version));
+                    }
+                    if let Some(screenshots) = screenshots {
+                        let version = app_store_screenshots::Version {
+                            pool,
+                            id: &version_id,
+                            release_id: &link.release_id,
                         };
-                        step.asc_version_id = Some(id.clone());
-                        // This release may have failed for a while, and a
-                        // newer one got through: the version is no longer its.
-                        if !newer_builds.is_empty()
-                            && let Some(attached) = asc.version_build_id(&id).await?
-                            && newer_builds.contains(&attached)
-                        {
+                        if !set_screenshots(asc, &version, screenshots).await? {
+                            step.next_poll_in = 1;
+                            return Ok(step);
+                        }
+                        // With its set whole again it is a release like any other.
+                        if newer_build_attached(pool, asc, &link.release_id, &version_id).await? {
                             return Ok(superseded(step, &link.version));
                         }
-                        if let Some(screenshots) = screenshots {
-                            let version = app_store_screenshots::Version {
-                                pool,
-                                id: &id,
-                                release_id: &link.release_id,
-                            };
-                            if !set_screenshots(asc, &version, screenshots).await? {
-                                step.next_poll_in = 1;
-                                return Ok(step);
-                            }
-                        }
-                        version_id = Some(id);
                     }
                     distribute_app_store(
                         asc,
                         &app_id,
                         &build_id,
                         &link.version,
-                        version_id,
+                        Some(version_id),
                         &config,
                         step,
                     )
@@ -4219,6 +4230,33 @@ mod tests {
             "no_source_release"
         );
         assert!(ctx.store.asc.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn only_later_app_store_releases_of_the_version_are_newer_builds() {
+        let ctx = PromoCtx::new().await;
+        let older = ctx.upload_of("b1", "build1", "120").await;
+        let newer = ctx.upload_of("b1", "build2", "121").await;
+        let of = async |release: &Release| newer_builds(&ctx.pool, &release.id).await.unwrap();
+        let run = async |sql: &'static str, release: &Release| {
+            let query = sqlx::query(sql).bind(&release.id);
+            query.execute(&ctx.pool).await.unwrap();
+        };
+        assert!(of(&older).await.is_empty(), "it went to TestFlight only");
+        run(
+            "UPDATE app_store_release_links \
+             SET config = json_set(config, '$.destination', 'app_store') WHERE release_id = ?1",
+            &newer,
+        )
+        .await;
+        assert_eq!(of(&older).await, ["build2"]);
+        assert!(of(&newer).await.is_empty());
+        run(
+            "INSERT INTO app_store_screenshot_changes VALUES ('v1', 'en-US', 'APP_IPHONE_67', ?1)",
+            &older,
+        )
+        .await;
+        assert!(of(&older).await.is_empty(), "it has screenshots to finish");
     }
 
     #[tokio::test]
