@@ -41,18 +41,20 @@ Decisions and their reasons are in `docs/adr/`.
 
 ## Commands
 
-| Task                         | Command                                                        |
-| ---------------------------- | -------------------------------------------------------------- |
-| First checkout               | `make setup` (clones the pinned web and docs next to this one) |
-| Daemon and web UI            | `make dev`                                                     |
-| Rust checks                  | `make validate-rust`                                           |
-| The stricter lint CI runs    | `make lint-rust-full`                                          |
-| Whole releases on stand-ins  | `make test-whole-release`                                      |
-| One Rust test                | `cargo test -p <crate> --locked <name>`                        |
-| Workflows, shell, tool tests | `make validate-ci` (needs actionlint and ShellCheck)           |
-| Web app and client match     | `make validate-frontend`                                       |
-| Docs site                    | `make validate-docs`                                           |
-| Regenerate contracts         | `make gen-docs-reference`                                      |
+| Task                         | Command                                                            |
+| ---------------------------- | ------------------------------------------------------------------ |
+| First checkout               | `make setup` (clones the pinned web and docs next to this one)     |
+| Daemon and web UI            | `make dev`                                                         |
+| Rust checks                  | `make validate-rust`                                               |
+| The stricter lint CI runs    | `make lint-rust-full`                                              |
+| Whole releases on stand-ins  | `make test-whole-release`                                          |
+| Hunt flaky tests             | `make flake-hunt ROUNDS=16 COPIES=8`                               |
+| Measure daemon speed         | `make perf-instance`, `make perf-compare` (`tools/perf/README.md`) |
+| One Rust test                | `cargo test -p <crate> --locked <name>`                            |
+| Workflows, shell, tool tests | `make validate-ci` (needs actionlint and ShellCheck)               |
+| Web app and client match     | `make validate-frontend`                                           |
+| Docs site                    | `make validate-docs`                                               |
+| Regenerate contracts         | `make gen-docs-reference`                                          |
 
 Skills in `.claude/skills/` cover choosing checks, changing the API, adding a
 CLI command or MCP tool, and releases.
