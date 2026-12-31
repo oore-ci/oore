@@ -1851,7 +1851,7 @@ pub(crate) async fn register_device_for_pipeline(
     .await?;
 
     let client = reqwest::Client::new();
-    let remote = apple_api::register_device(&client, &creds, &udid, name, "IOS").await?;
+    let remote = apple_api::register_device(&client, &creds, &udid, name).await?;
 
     let now = now_unix();
     let row_id = sqlx::query_scalar(

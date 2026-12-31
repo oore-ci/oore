@@ -379,11 +379,24 @@ async fn found_bytes(
     provider: &str,
     max_bytes: usize,
 ) -> Result<Option<Vec<u8>>, ApiFailure> {
-    if response.status() == StatusCode::NOT_FOUND {
+    let status = response.status();
+    if status == StatusCode::NOT_FOUND {
         return Ok(None);
     }
-    if !response.status().is_success() {
-        return Err(provider_error(provider, response.status()));
+    if !status.is_success() {
+        return Err(provider_error(provider, status));
+    }
+    // Neither API answers these reads with a web page. A proxy or a
+    // maintenance page does.
+    let is_page = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .is_some_and(|kind| kind.as_bytes().starts_with(b"text/html"));
+    if is_page {
+        return Err(bad_gateway(
+            "source_api_error",
+            format!("{provider} answered with a web page instead of the file"),
+        ));
     }
     response_bytes(response, max_bytes).await.map(Some)
 }
@@ -1283,6 +1296,81 @@ pub(crate) async fn load_pipeline_file(
     Ok(Some(PipelineFile::Missing))
 }
 
+/// Whether the project's source serves `commit`. A missing file is only known
+/// to be missing from a commit that is there: GitHub and GitLab also answer
+/// 404 for a commit they do not have yet, and for a repository they no longer
+/// show. `true` when `config_path` is one that is never read.
+pub(crate) async fn commit_is_served(
+    pool: &sqlx::SqlitePool,
+    encryption_key: &[u8],
+    project_id: &str,
+    config_path: &str,
+    commit: &str,
+) -> Result<bool, ApiFailure> {
+    if config_path_candidates(config_path)
+        .iter()
+        .all(|path| validate_repository_config_path(path).is_err())
+    {
+        return Ok(true);
+    }
+    let source = load_project_source(pool, project_id).await?;
+    let commit = validate_reference(commit)?;
+    let (response, provider) = match source.provider {
+        ScmProvider::Github => {
+            // The files at the top, as `ref` also takes the tag object that a
+            // push of an annotated tag names. The commits API does not.
+            let mut url = github_api_url();
+            url.path_segments_mut()
+                .expect("GitHub API URL supports path segments")
+                .extend(["repos"])
+                .extend(source.full_name.split('/'))
+                .push("contents");
+            url.query_pairs_mut().append_pair("ref", &commit);
+            let accept = "application/vnd.github+json";
+            let response = github_request(pool, encryption_key, &source, url, accept).await?;
+            (response, "GitHub")
+        }
+        ScmProvider::Gitlab => {
+            let token = crate::integrations::gitlab::access_token(
+                pool,
+                encryption_key,
+                &source.integration_id,
+            )
+            .await?;
+            let url = gitlab_api_url(
+                &source.host_url,
+                &[
+                    "projects",
+                    &source.repository_external_id,
+                    "repository",
+                    "commits",
+                    &commit,
+                ],
+            )?;
+            let response = gitlab_request(source_client()?, &source, &token, url).await?;
+            (response, "GitLab")
+        }
+        ScmProvider::LocalGit => {
+            let status = tokio::process::Command::new("git")
+                .args(["-C", &source.repository_external_id, "cat-file", "-e"])
+                .arg(format!("{commit}^{{commit}}"))
+                .stderr(Stdio::null())
+                .status()
+                .await
+                .map_err(log_internal_err(
+                    "git_error",
+                    "Failed to inspect the local repository",
+                ))?;
+            return Ok(status.success());
+        }
+    };
+    match response.status() {
+        StatusCode::NOT_FOUND => Ok(false),
+        status if status.is_success() => Ok(true),
+        status => Err(provider_error(provider, status)),
+    }
+}
+
 /// The ref [`load_pipeline_file`] reads when none is asked for.
 pub(crate) async fn project_default_reference(
     pool: &sqlx::SqlitePool,
@@ -1375,11 +1463,11 @@ const PLATFORM_MARKERS: [(BuildPlatform, &[&str]); 3] = [
 ];
 
 /// Whether a read failed on a file that is there: too large, or not text.
-fn file_is_unreadable((status, error): &ApiFailure) -> bool {
+pub(crate) fn file_is_unreadable((status, error): &ApiFailure) -> bool {
     *status == StatusCode::PAYLOAD_TOO_LARGE
         || matches!(
             error.code.as_str(),
-            "source_response_too_large" | "invalid_workflow_encoding"
+            "source_response_too_large" | "workflow_too_large" | "invalid_workflow_encoding"
         )
 }
 

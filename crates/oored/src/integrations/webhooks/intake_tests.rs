@@ -220,6 +220,7 @@ async fn two_sources_may_hear_of_the_same_event() {
 /// `GITLAB_SOURCE`, or the same at `provider`, with the app `p1` of
 /// `acme/app`: the pipeline `main` builds pushes to `main`, `releases` pushes
 /// to `release/*`, and `requests` pull and merge requests.
+/// No file can have their path, so their trigger settings apply.
 async fn linked(provider: &str) -> sqlx::SqlitePool {
     let pool = pool_with_sql(GITLAB_SOURCE).await;
     sqlx::query("UPDATE integrations SET provider = ?1")
@@ -243,8 +244,8 @@ async fn linked(provider: &str) -> sqlx::SqlitePool {
         ("requests", r#"{"events":["pull_request"]}"#),
     ] {
         sqlx::query(
-            "INSERT INTO pipelines (id, project_id, name, trigger_config, created_at, updated_at) \
-             VALUES (?1, 'p1', ?1, ?2, 0, 0)",
+            "INSERT INTO pipelines (id, project_id, name, config_path, trigger_config, created_at, updated_at) \
+             VALUES (?1, 'p1', ?1, '../none.yaml', ?2, 0, 0)",
         )
         .bind(pipeline)
         .bind(on)
