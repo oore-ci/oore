@@ -611,7 +611,7 @@ async fn rotate(args: TokenRotateArgs) -> anyhow::Result<()> {
     let url = api_url(&api, &["api-tokens", id])?;
     call(&api, reqwest::Method::DELETE, url, None, "token revoke")
         .await
-        .context("the new token was made, but the old one was not revoked")?;
+        .context("the new token was made, but the old one may still work")?;
     note(&format!("Revoked the old token {id}."));
     Ok(())
 }
