@@ -674,6 +674,10 @@ pub async fn update_project_google_play_connection(
             .map_err(|e| store_error("Failed to turn uploads on", e))?;
     }
     account_changed(&state, &project_id).await;
+    let saved_bucket = load_row(&state.db, &project_id, GOOGLE_PLAY)
+        .await
+        .map_err(|e| store_error("Failed to load the Google Play connection", e))?
+        .and_then(|row| row.reports_bucket);
     let name = secret_name(&state.db, secret)
         .await
         .map_err(|e| store_error("Failed to load the service account", e))?;
@@ -686,6 +690,7 @@ pub async fn update_project_google_play_connection(
             "store": GOOGLE_PLAY,
             "service_account_secret": name,
             "package_name": package,
+            "reports_bucket": saved_bucket,
             "updated_by": &auth.0.email,
         }),
     )

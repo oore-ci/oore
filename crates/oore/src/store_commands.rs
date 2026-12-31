@@ -688,12 +688,17 @@ async fn connect(args: StoreConnectArgs) -> anyhow::Result<()> {
     let only_reports = args.reports_bucket.is_some()
         && args.key.is_none()
         && args.account.is_none()
-        && connected["credential_id"].is_string();
+        && connected.is_object();
     let key = match &args.key {
         Some(path) => save_key(&api, &args, path, &app.id).await?,
+        // Another key would be another account, which nobody asked for.
         None if only_reports => connected["credential_id"]
             .as_str()
-            .unwrap_or_default()
+            .ok_or_else(|| {
+                CliError::usage(format!("The key that {} used is gone", app.name)).with_hint(
+                    "Name the account to use now with --account, or a new file with --key.",
+                )
+            })?
             .into(),
         None => pick_key(
             args.store,
