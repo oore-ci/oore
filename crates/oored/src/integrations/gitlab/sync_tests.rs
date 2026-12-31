@@ -211,9 +211,23 @@ async fn a_build_can_fetch_its_own_repository_and_nothing_else() {
     // Nor can it push.
     let push = "git-receive-pack";
     assert_eq!(ask_refs(&daemon, "mac", "ada/app", push).await, refused);
-    let path = "/v1/runners/mac/jobs/b1/gitlab/ada/app.git/git-receive-pack";
-    let (status, answer) = daemon.request("POST", Some("mac"), path, None).await;
-    assert_eq!(status, 403, "{answer}");
+    // A push as Git sends it, so that only its path can be what is refused.
+    let url = format!(
+        "{}/v1/runners/mac/jobs/b1/gitlab/ada/app.git/git-receive-pack",
+        daemon.base
+    );
+    let answer = daemon
+        .client
+        .post(url)
+        .bearer_auth("mac")
+        .header("content-type", "application/x-git-receive-pack-request")
+        .send()
+        .await
+        .unwrap();
+    let status = answer.status().as_u16();
+    let answer: serde_json::Value = answer.json().await.unwrap_or_default();
+    let code = answer["code"].as_str().unwrap_or_default().to_string();
+    assert_eq!((status, code), refused);
 }
 
 #[tokio::test]
