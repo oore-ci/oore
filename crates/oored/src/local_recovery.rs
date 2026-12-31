@@ -632,11 +632,8 @@ fn mint_error(code: &str, message: &str) -> LocalRecoveryMintResponse {
 
 #[cfg(test)]
 mod tests {
-    use super::accept_connections;
-    use std::sync::Arc;
+    use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::Duration;
-    use tokio::net::{UnixListener, UnixStream};
 
     #[tokio::test]
     async fn a_failed_accept_does_not_stop_the_socket() {
@@ -696,5 +693,304 @@ mod tests {
         .expect("the loop ended");
 
         assert!(format!("{:#}", result.unwrap_err()).contains("management socket was removed"));
+    }
+
+    fn own_uid() -> u32 {
+        // SAFETY: geteuid has no preconditions and does not dereference memory.
+        unsafe { libc::geteuid() }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_recovery_link_works_once_and_until_it_expires() {
+        let links = RecoveryCapabilityStore::default();
+        let mint = async |seconds: u64| {
+            links
+                .mint("own".into(), "Owner@example.com".into(), seconds)
+                .await
+                .map(|(raw, ..)| raw)
+        };
+        let consume = async |raw: &str, email: Option<&str>| {
+            links.consume(raw, email).await.map(|used| used.user_id)
+        };
+
+        let link = mint(300).await.unwrap();
+        for changed in [
+            link.to_uppercase(),
+            link[1..].to_string(),
+            link[..link.len() - 1].to_string(),
+            format!("{link}0"),
+            link.replacen("recovery", "bootstrap", 1),
+        ] {
+            assert_eq!(
+                consume(&changed, None).await,
+                Err(ConsumeError::Malformed),
+                "{changed}"
+            );
+        }
+        assert_eq!(
+            consume(&link, Some("owner@example.com")).await.as_deref(),
+            Ok("own")
+        );
+        assert_eq!(
+            consume(&link, None).await,
+            Err(ConsumeError::UnknownOrExpired)
+        );
+
+        // The clock alone ends a link, before the timer has had a turn.
+        let link = mint(0).await.unwrap();
+        assert_eq!(
+            consume(&link, None).await,
+            Err(ConsumeError::UnknownOrExpired)
+        );
+
+        // The timer alone does too: only paused time moves here.
+        let (early, late) = (mint(300).await.unwrap(), mint(300).await.unwrap());
+        tokio::time::sleep(Duration::from_secs(299)).await;
+        assert!(consume(&early, None).await.is_ok());
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(
+            consume(&late, None).await,
+            Err(ConsumeError::UnknownOrExpired)
+        );
+
+        // A bounded number wait at once, and a change of access ends them all.
+        let mut waiting = Vec::new();
+        for _ in 0..32 {
+            waiting.push(mint(300).await.unwrap());
+        }
+        assert!(mint(300).await.is_err());
+        links.clear().await;
+        for link in &waiting {
+            assert_eq!(
+                consume(link, None).await,
+                Err(ConsumeError::UnknownOrExpired)
+            );
+        }
+        assert!(mint(300).await.is_ok());
+    }
+
+    /// A ready instance with External Access on and `people` in it.
+    async fn remote_instance(people: &'static str) -> SqlitePool {
+        crate::store::test_db::pool_with_sql(&[
+            "INSERT INTO setup_state (id, instance_id, setup_state, created_at, updated_at) \
+             VALUES (1, 'here', 'ready', 0, 0); \
+             INSERT INTO instance_preferences \
+               (id, runtime_mode, remote_auth_mode, created_at, updated_at) \
+             VALUES (1, 'remote', 'oidc', 0, 0);",
+            people,
+        ])
+        .await
+    }
+
+    async fn ask(stream: &mut UnixStream, request: &str) -> serde_json::Value {
+        stream.write_all(request.as_bytes()).await.unwrap();
+        stream.shutdown().await.unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).await.unwrap();
+        serde_json::from_str(&answer).unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_management_socket_makes_links_for_active_people_only() {
+        let pool = remote_instance(
+            "INSERT INTO users (id, email, oidc_subject, role, status, kind, created_at, updated_at) \
+             VALUES ('own', 'Owner@example.com', 's1', 'owner', 'active', 'person', 0, 0), \
+                    ('inv', 'new@example.com', 's2', 'admin', 'invited', 'person', 0, 0), \
+                    ('off', 'off@example.com', 's3', 'admin', 'disabled', 'person', 0, 0), \
+                    ('bot', 'bot@example.com', 's4', 'admin', 'active', 'service', 0, 0)",
+        )
+        .await;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("run/m.sock");
+        let links = RecoveryCapabilityStore::default();
+        let socket = ManagementSocket::bind(path.clone(), pool.clone(), links.clone())
+            .await
+            .unwrap();
+        // Only this account can reach it.
+        for (path, mode) in [(path.parent().unwrap(), 0o700), (path.as_path(), 0o600)] {
+            let metadata = fs::symlink_metadata(path).unwrap();
+            assert_eq!(metadata.mode() & 0o7777, mode, "{}", path.display());
+        }
+        let server = tokio::spawn(socket.serve());
+        let send = async |request: &str| {
+            let mut stream = UnixStream::connect(&path).await.unwrap();
+            ask(&mut stream, request).await
+        };
+        let mint = async |email: Option<&str>, ttl_seconds: u64| {
+            let request = LocalRecoveryMintRequest {
+                email: email.map(str::to_string),
+                ttl_seconds,
+            };
+            send(&format!("{}\n", serde_json::to_string(&request).unwrap())).await
+        };
+
+        for (email, ttl, code) in [
+            (None, 0, "invalid_ttl"),
+            (None, 301, "invalid_ttl"),
+            (Some("owner"), 300, "invalid_email"),
+            (Some("stranger@example.com"), 300, "user_not_found"),
+            (Some("new@example.com"), 300, "user_not_found"),
+            (Some("off@example.com"), 300, "user_not_found"),
+            (Some("bot@example.com"), 300, "user_not_found"),
+        ] {
+            let answer = mint(email, ttl).await;
+            assert_eq!(answer["error"]["code"], code, "{email:?} {ttl} {answer}");
+        }
+        let long = format!("{{\"ttl_seconds\":300,\"x\":\"{}\"}}\n", "x".repeat(4096));
+        for request in ["{\"ttl_seconds\":300}", "", "links please\n", &long] {
+            let answer = send(request).await;
+            assert_eq!(answer["error"]["code"], "invalid_request", "{answer}");
+        }
+
+        // One person is active, so no email is needed.
+        for email in [None, Some("OWNER@example.com")] {
+            let answer = mint(email, 300).await;
+            assert_eq!(answer["status"], "success", "{answer}");
+            assert_eq!(answer["user_email"], "Owner@example.com");
+            let link = answer["capability"].as_str().unwrap();
+            assert_eq!(links.consume(link, None).await.ok().unwrap().user_id, "own");
+            let written: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM audit_logs WHERE instr(coalesce(details, ''), ?1) > 0",
+            )
+            .bind(link)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(written, 0, "the record holds no link");
+        }
+        let recorded: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT action, COUNT(*) FROM audit_logs GROUP BY action ORDER BY action",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            recorded,
+            [
+                ("local_recovery_capability_mint_failed".to_string(), 11),
+                ("local_recovery_capability_minted".to_string(), 2),
+            ]
+        );
+
+        for (change, code) in [
+            (
+                "UPDATE users SET status = 'active' WHERE id = 'inv'",
+                "email_required",
+            ),
+            (
+                "UPDATE instance_preferences SET runtime_mode = 'local'",
+                "mode_restricted",
+            ),
+            (
+                "UPDATE setup_state SET setup_state = 'owner_created'",
+                "setup_incomplete",
+            ),
+        ] {
+            sqlx::query(change).execute(&pool).await.unwrap();
+            assert_eq!(mint(None, 300).await["error"]["code"], code);
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn the_management_socket_answers_nobody_but_the_account_it_runs_as() {
+        let pool = remote_instance(
+            "INSERT INTO users (id, email, oidc_subject, role, status, created_at, updated_at) \
+             VALUES ('own', 'owner@example.com', 's1', 'owner', 'active', 0, 0)",
+        )
+        .await;
+        for (uid, allowed) in [(own_uid() + 1, false), (own_uid(), true)] {
+            let links = RecoveryCapabilityStore::default();
+            let (mut client, server) = UnixStream::pair().unwrap();
+            let request = "{\"ttl_seconds\":300}\n";
+            let (answer, handled) = tokio::join!(
+                async {
+                    // Refused before it is read, so the write may not arrive.
+                    let _ = client.write_all(request.as_bytes()).await;
+                    let mut answer = String::new();
+                    BufReader::new(&mut client)
+                        .read_line(&mut answer)
+                        .await
+                        .unwrap();
+                    serde_json::from_str::<serde_json::Value>(&answer).unwrap()
+                },
+                handle_connection(server, pool.clone(), links.clone(), uid),
+            );
+            handled.unwrap();
+            assert_eq!(links.inner.lock().await.len(), usize::from(allowed));
+            if allowed {
+                assert_eq!(answer["status"], "success", "{answer}");
+            } else {
+                assert!(answer.to_string().contains("peer_not_authorized"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_management_socket_starts_only_where_no_one_else_can_interfere() {
+        let pool = crate::store::test_db::pool().await;
+        let directory = tempfile::tempdir().unwrap();
+        let bind = async |path: &Path| {
+            ManagementSocket::bind(path.to_path_buf(), pool.clone(), Default::default()).await
+        };
+        let run = |name: &str| {
+            let run = directory.path().join(name);
+            fs::create_dir(&run).unwrap();
+            fs::set_permissions(&run, fs::Permissions::from_mode(0o700)).unwrap();
+            run
+        };
+        let socket_with_mode = |path: &Path, mode: u32| {
+            let listener = std::os::unix::net::UnixListener::bind(path).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+            listener
+        };
+
+        let open = run("open");
+        fs::set_permissions(&open, fs::Permissions::from_mode(0o750)).unwrap();
+        assert!(bind(&open.join("m")).await.is_err(), "others can enter");
+        let real = run("real");
+        std::os::unix::fs::symlink(&real, directory.path().join("link")).unwrap();
+        assert!(
+            bind(&directory.path().join("link/m")).await.is_err(),
+            "the directory is a link"
+        );
+
+        // Something else is in its place: refused, and left alone.
+        let taken = run("taken");
+        fs::write(taken.join("file"), "keep").unwrap();
+        fs::set_permissions(taken.join("file"), fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(bind(&taken.join("file")).await.is_err());
+        assert_eq!(fs::read(taken.join("file")).unwrap(), b"keep");
+        drop(socket_with_mode(&taken.join("shared"), 0o666));
+        assert!(bind(&taken.join("shared")).await.is_err());
+        assert!(taken.join("shared").exists());
+        drop(socket_with_mode(&taken.join("target"), 0o600));
+        std::os::unix::fs::symlink(taken.join("target"), taken.join("link")).unwrap();
+        assert!(bind(&taken.join("link")).await.is_err());
+        let live = socket_with_mode(&taken.join("live"), 0o600);
+        assert!(bind(&taken.join("live")).await.is_err(), "a daemon runs");
+        assert!(taken.join("live").exists());
+        drop(live);
+
+        // The socket of a daemon that is gone is replaced, unless it belongs
+        // to another account.
+        let stale = taken.join("live");
+        assert!(
+            remove_owned_stale_socket(&stale, own_uid() + 1)
+                .await
+                .is_err()
+        );
+        assert!(prepare_private_directory_for_identity(&taken, own_uid() + 1).is_err());
+        let socket = bind(&stale).await.unwrap();
+        drop(UnixStream::connect(&stale).await.unwrap());
+
+        // It takes its own socket away when it stops, and nothing else.
+        drop(socket);
+        assert!(!stale.exists());
+        let socket = bind(&stale).await.unwrap();
+        fs::remove_file(&stale).unwrap();
+        fs::write(&stale, "not a socket").unwrap();
+        drop(socket);
+        assert!(stale.exists());
     }
 }

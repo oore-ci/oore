@@ -85,6 +85,8 @@ pub mod sample_app;
 pub mod scheduler;
 pub mod secrets;
 pub mod session;
+#[cfg(test)]
+mod sign_in_tests;
 pub mod signing_adoption;
 pub mod signing_expiry;
 pub mod signing_identities;
