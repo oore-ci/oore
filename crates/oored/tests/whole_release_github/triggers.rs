@@ -248,8 +248,8 @@ async fn is_not_built_by_guess(status: u16, answer: &str, kind: &str) {
     );
     // Then it does not have the commit either.
     if status == 404 {
-        let commit = format!("/repos/{REPO}/commits/*");
-        let fault = oore_fakes::Fault::on("GET", &commit).reply(422, answer);
+        let commit = format!("/repos/{REPO}/contents");
+        let fault = oore_fakes::Fault::on("GET", &commit).reply(404, answer);
         github.served.shared.faults.plant(fault);
     }
 

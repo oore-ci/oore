@@ -1317,14 +1317,16 @@ pub(crate) async fn commit_is_served(
     let commit = validate_reference(commit)?;
     let (response, provider) = match source.provider {
         ScmProvider::Github => {
+            // The files at the top, as `ref` also takes the tag object that a
+            // push of an annotated tag names. The commits API does not.
             let mut url = github_api_url();
             url.path_segments_mut()
                 .expect("GitHub API URL supports path segments")
                 .extend(["repos"])
                 .extend(source.full_name.split('/'))
-                .extend(["commits", &commit]);
-            // The commit's SHA alone, without its files.
-            let accept = "application/vnd.github.sha";
+                .push("contents");
+            url.query_pairs_mut().append_pair("ref", &commit);
+            let accept = "application/vnd.github+json";
             let response = github_request(pool, encryption_key, &source, url, accept).await?;
             (response, "GitHub")
         }
@@ -1363,8 +1365,7 @@ pub(crate) async fn commit_is_served(
         }
     };
     match response.status() {
-        // GitHub answers 422 for a full SHA it does not know.
-        StatusCode::NOT_FOUND | StatusCode::UNPROCESSABLE_ENTITY => Ok(false),
+        StatusCode::NOT_FOUND => Ok(false),
         status if status.is_success() => Ok(true),
         status => Err(provider_error(provider, status)),
     }
