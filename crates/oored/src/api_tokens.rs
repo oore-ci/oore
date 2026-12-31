@@ -175,6 +175,11 @@ pub(crate) async fn session_for_token_id(
     load_token_session(pool, "t.id", token_id).await
 }
 
+/// Whether a row of `api_tokens` is a token that works only over MCP.
+fn is_mcp_only(row: &sqlx::sqlite::SqliteRow) -> bool {
+    row.get::<Option<String>, _>("audience").as_deref() == Some("mcp")
+}
+
 async fn load_token_session(
     pool: &SqlitePool,
     column: &'static str,
@@ -218,7 +223,7 @@ async fn load_token_session(
             abilities,
             project_ids: decode_project_ids(project_ids.as_deref()),
             abilities_chosen,
-            mcp_only: r.get::<Option<String>, _>("audience").as_deref() == Some("mcp"),
+            mcp_only: is_mcp_only(&r),
         };
         Some(SessionInfo {
             user_id: r.get("user_id"),
@@ -309,7 +314,7 @@ pub async fn list_api_tokens_handler(
         .map_err(log_internal_err("db_error", "Failed to list API tokens"))?;
 
     let mut query = QueryBuilder::<Sqlite>::new(
-        "SELECT t.id, t.name, t.prefix, t.role, t.created_by, t.created_at, t.expires_at, t.last_used_at, t.revoked_at, t.abilities, t.project_ids, t.approval_abilities, CASE WHEN u.kind = 'service' THEN COALESCE(u.display_name, u.email) ELSE u.email END AS created_by_email, u.kind AS created_by_kind, ib.email AS issued_by_email FROM api_tokens t JOIN users u ON u.id = t.created_by LEFT JOIN users ib ON ib.id = t.issued_by WHERE 1 = 1",
+        "SELECT t.id, t.name, t.prefix, t.role, t.created_by, t.created_at, t.expires_at, t.last_used_at, t.revoked_at, t.abilities, t.project_ids, t.approval_abilities, t.audience, CASE WHEN u.kind = 'service' THEN COALESCE(u.display_name, u.email) ELSE u.email END AS created_by_email, u.kind AS created_by_kind, ib.email AS issued_by_email FROM api_tokens t JOIN users u ON u.id = t.created_by LEFT JOIN users ib ON ib.id = t.issued_by WHERE 1 = 1",
     );
     push_filters(&mut query);
     query
@@ -344,6 +349,7 @@ pub async fn list_api_tokens_handler(
                 abilities: held,
                 abilities_chosen: abilities.is_some(),
                 project_ids: decode_project_ids(project_ids.as_deref()),
+                mcp_only: is_mcp_only(r),
                 role,
                 created_by: r.get("created_by"),
                 created_by_email: r.get("created_by_email"),
@@ -853,6 +859,7 @@ mod tests {
             (status, &refused["code"]),
             (403, &json!("permission_denied"))
         );
+        assert_eq!(refused["needs_ability"], "build", "{refused}");
         let hint = refused["hint"].as_str().unwrap();
         assert!(hint.contains("--ability build"), "{hint}");
         let (_, refused) = d
@@ -863,8 +870,7 @@ mod tests {
                 json!({"email": "x@example.com", "role": "developer"}),
             )
             .await;
-        let hint = refused["hint"].as_str().unwrap();
-        assert!(hint.contains("--ability manage"), "{hint}");
+        assert_eq!(refused["needs_ability"], "manage", "{refused}");
 
         // The hint is the same for an app outside the token's list and for
         // one that is not there.
@@ -888,8 +894,7 @@ mod tests {
         .unwrap();
         let (status, refused) = d.send("POST", token, cancel, json!({})).await;
         assert_eq!(status, 403, "{refused}");
-        let hint = refused["hint"].as_str().unwrap_or_default();
-        assert!(!hint.contains("--ability"), "{refused}");
+        assert!(refused.get("needs_ability").is_none(), "{refused}");
     }
 
     fn ids(list: &Value, key: &str) -> Vec<String> {

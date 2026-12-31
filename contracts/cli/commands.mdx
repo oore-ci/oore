@@ -613,6 +613,16 @@ Call any Oore API operation, by method and path or by operation ID.
 | `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
 | `--json` | Answers are JSON already; with --json a failure is a JSON object on stderr too. |
 
+## `oore whoami`
+
+Show who you are signed in as and what your token may do.
+
+| Flag | What it does |
+| --- | --- |
+| `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
+| `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
+| `--json` | Print the answer as JSON. |
+
 ## `oore next`
 
 Show what an app still needs, from its first build to testers and stores.
@@ -649,6 +659,7 @@ Connect an app to Google Play, the App Store or Firebase.
 | `--key-id <ID>` | App Store: the key's ID. Read from the file name AuthKey_&lt;ID>.p8 when left out. |
 | `--issuer-id <ID>` | App Store: the issuer ID, shown above the keys in App Store Connect. |
 | `--package <PACKAGE>` | The app at the store: its package name on Google Play or its bundle ID on the App Store. Oore reads it from the last build when left out. |
+| `--reports-bucket <URI>` | Google Play: the bucket with the account's monthly reports, as "Copy Cloud Storage URI" in Play Console gives it. Oore reads the devices that have each version installed from it. "" forgets a saved one. |
 | `--android-app-id <ID>` | Firebase: the Android app's ID, such as 1:123:android:abc. |
 | `--ios-app-id <ID>` | Firebase: the iOS app's ID, such as 1:123:ios:abc. |
 | `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
@@ -770,6 +781,20 @@ List the API tokens you can see.
 | `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
 | `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
 | `--json` | Print the daemon's response as JSON. |
+
+## `oore token rotate`
+
+Replace an API token with a new one that may do the same, and revoke the old one. The new token is printed once and never again.
+
+| Flag | What it does |
+| --- | --- |
+| `<TOKEN_ID>` | ID of the token to replace, from `oore token list`. Required. |
+| `--expires <DURATION>` | How long the new token lives, such as 30d or 12h, or `never`. Without it, as long as the old one was made for. |
+| `--keep-old` | Leave the old token working, to revoke it once nothing uses it. |
+| `-y, --yes` | Rotate without asking. Required when no terminal is attached, unless the old token is kept. |
+| `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
+| `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
+| `--json` | Print the new token and its details as JSON. |
 
 ## `oore token revoke`
 

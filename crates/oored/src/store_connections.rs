@@ -4,9 +4,9 @@
 //! account secret or stored App Store Connect key, and the package or bundle
 //! ID. Its pipelines then only pick a track. A pipeline can still keep its own
 //! credentials (a named Play secret, or `upload_with_signing_key` for App
-//! Store Connect). Those are listed as overrides, for Google Play also while
-//! the app has no connection: that is how `oore pipeline validate` knows they
-//! can upload. Without a connection, pipelines keep working with their own
+//! Store Connect). Those are listed as overrides, also while the app has no
+//! connection: that is how `oore pipeline validate` knows they can
+//! upload. Without a connection, pipelines keep working with their own
 //! settings as before.
 
 use std::sync::Arc;
@@ -47,6 +47,7 @@ struct ConnectionRow {
     service_account_secret: Option<String>,
     app_store_connect_key_id: Option<String>,
     app_identifier: Option<String>,
+    reports_bucket: Option<String>,
     last_check: Option<String>,
     last_check_fingerprint: Option<String>,
     updated_at: i64,
@@ -59,7 +60,7 @@ async fn load_row(
 ) -> sqlx::Result<Option<ConnectionRow>> {
     sqlx::query_as::<_, ConnectionRow>(
         "SELECT service_account_secret, app_store_connect_key_id, app_identifier, \
-                last_check, last_check_fingerprint, updated_at \
+                reports_bucket, last_check, last_check_fingerprint, updated_at \
          FROM project_store_connections WHERE project_id = ?1 AND store = ?2",
     )
     .bind(project_id)
@@ -183,27 +184,33 @@ async fn overrides(
             },
         )
         .collect();
-    if app_store {
-        let rows: Vec<(String, String)> = sqlx::query_as(
-            "SELECT p.id, p.name \
-             FROM pipeline_publish_targets t JOIN pipelines p ON p.id = t.pipeline_id \
-             WHERE p.project_id = ?1 AND t.store = 'app_store' AND json_valid(t.config) \
-               AND COALESCE(json_extract(t.config, '$.upload_with_signing_key'), 0) = 1 \
-             ORDER BY p.name, p.id",
-        )
-        .bind(project_id)
-        .fetch_all(pool)
-        .await?;
-        found.extend(
-            rows.into_iter()
-                .map(|(pipeline_id, pipeline_name)| ProjectStoreOverride {
-                    pipeline_id,
-                    pipeline_name,
-                    store: PublishStore::AppStore,
-                    detail: "Uses the key in its iOS signing".to_string(),
-                }),
-        );
-    }
+    // Without a connection, any key in a pipeline's iOS signing uploads.
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT p.id, p.name FROM pipelines p \
+         WHERE p.project_id = ?1 AND CASE WHEN ?2 THEN EXISTS ( \
+             SELECT 1 FROM pipeline_publish_targets t \
+             WHERE t.pipeline_id = p.id AND t.store = 'app_store' AND json_valid(t.config) \
+               AND COALESCE(json_extract(t.config, '$.upload_with_signing_key'), 0) = 1) \
+           ELSE EXISTS ( \
+             SELECT 1 FROM pipeline_ios_signing_settings s \
+             WHERE s.pipeline_id = p.id \
+               AND (s.shared_api_key_id IS NOT NULL OR s.api_private_key_encrypted IS NOT NULL)) \
+           END \
+         ORDER BY p.name, p.id",
+    )
+    .bind(project_id)
+    .bind(app_store)
+    .fetch_all(pool)
+    .await?;
+    found.extend(
+        rows.into_iter()
+            .map(|(pipeline_id, pipeline_name)| ProjectStoreOverride {
+                pipeline_id,
+                pipeline_name,
+                store: PublishStore::AppStore,
+                detail: "Uses the key in its iOS signing".to_string(),
+            }),
+    );
     Ok(found)
 }
 
@@ -242,6 +249,7 @@ async fn stores_response(
                 )
                 .await?,
                 package_name: row.app_identifier,
+                reports_bucket: row.reports_bucket,
                 last_check,
                 updated_at: row.updated_at,
             })
@@ -331,6 +339,31 @@ async fn audit(
     .await;
 }
 
+/// What a save does to the bucket with the account's reports.
+#[derive(Clone, Copy)]
+enum ReportsBucket<'a> {
+    Keep,
+    Forget,
+    Set(&'a str),
+}
+
+impl<'a> ReportsBucket<'a> {
+    fn requested(text: Option<&'a str>) -> Result<Self, ApiFailure> {
+        match text.map(str::trim) {
+            None => Ok(Self::Keep),
+            Some("") => Ok(Self::Forget),
+            Some(text) => oore_google_play::reports_bucket(text)
+                .map(Self::Set)
+                .ok_or_else(|| {
+                    bad_request(
+                        "invalid_reports_bucket",
+                        "reports_bucket must be the Cloud Storage URI from Play Console, such as gs://pubsite_prod_rev_0123",
+                    )
+                }),
+        }
+    }
+}
+
 /// Save one connection. A changed credential or app forgets the last test.
 #[allow(clippy::too_many_arguments)]
 async fn save_connection(
@@ -340,14 +373,15 @@ async fn save_connection(
     service_account_secret: Option<&str>,
     app_store_connect_key_id: Option<&str>,
     app_identifier: Option<&str>,
+    reports_bucket: ReportsBucket<'_>,
     user_id: &str,
 ) -> sqlx::Result<()> {
     let now = now_unix();
     sqlx::query(
         "INSERT INTO project_store_connections ( \
             id, project_id, store, service_account_secret, app_store_connect_key_id, \
-            app_identifier, created_by, updated_by, created_at, updated_at \
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8, ?8) \
+            app_identifier, created_by, updated_by, created_at, updated_at, reports_bucket \
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8, ?8, ?9) \
          ON CONFLICT (project_id, store) DO UPDATE SET \
             last_check = CASE WHEN service_account_secret IS excluded.service_account_secret \
                                AND app_store_connect_key_id IS excluded.app_store_connect_key_id \
@@ -360,6 +394,7 @@ async fn save_connection(
             service_account_secret = excluded.service_account_secret, \
             app_store_connect_key_id = excluded.app_store_connect_key_id, \
             app_identifier = excluded.app_identifier, \
+            reports_bucket = CASE WHEN ?10 THEN reports_bucket ELSE excluded.reports_bucket END, \
             updated_by = excluded.updated_by, \
             updated_at = excluded.updated_at",
     )
@@ -371,6 +406,11 @@ async fn save_connection(
     .bind(app_identifier)
     .bind(user_id)
     .bind(now)
+    .bind(match reports_bucket {
+        ReportsBucket::Set(bucket) => Some(bucket),
+        ReportsBucket::Keep | ReportsBucket::Forget => None,
+    })
+    .bind(matches!(reports_bucket, ReportsBucket::Keep))
     .execute(pool)
     .await?;
     Ok(())
@@ -609,6 +649,15 @@ pub async fn update_project_google_play_connection(
             "package_name must be an Android application id such as com.example.app",
         ));
     }
+    let bucket = ReportsBucket::requested(request.reports_bucket.as_deref())?;
+    let other_bucket = match bucket {
+        ReportsBucket::Keep => false,
+        ReportsBucket::Forget => true,
+        ReportsBucket::Set(new) => load_row(&state.db, &project_id, GOOGLE_PLAY)
+            .await
+            .map_err(|e| store_error("Failed to load the Google Play connection", e))?
+            .is_none_or(|row| row.reports_bucket.as_deref() != Some(new)),
+    };
     save_connection(
         &state.db,
         &project_id,
@@ -616,16 +665,26 @@ pub async fn update_project_google_play_connection(
         Some(secret),
         None,
         package.as_deref(),
+        bucket,
         &auth.0.user_id,
     )
     .await
     .map_err(|e| store_error("Failed to save the Google Play connection", e))?;
+    if other_bucket {
+        crate::play_installs::forget(&state.db, &project_id)
+            .await
+            .map_err(|e| store_error("Failed to forget the old reports", e))?;
+    }
     if request.turn_on_uploads == Some(true) {
         turn_on_uploads(&state.db, &project_id)
             .await
             .map_err(|e| store_error("Failed to turn uploads on", e))?;
     }
     account_changed(&state, &project_id).await;
+    let saved_bucket = load_row(&state.db, &project_id, GOOGLE_PLAY)
+        .await
+        .map_err(|e| store_error("Failed to load the Google Play connection", e))?
+        .and_then(|row| row.reports_bucket);
     let name = secret_name(&state.db, secret)
         .await
         .map_err(|e| store_error("Failed to load the service account", e))?;
@@ -638,6 +697,7 @@ pub async fn update_project_google_play_connection(
             "store": GOOGLE_PLAY,
             "service_account_secret": name,
             "package_name": package,
+            "reports_bucket": saved_bucket,
             "updated_by": &auth.0.email,
         }),
     )
@@ -833,6 +893,7 @@ pub async fn update_project_app_store_connection(
         None,
         Some(&key_id),
         bundle_id.as_deref(),
+        ReportsBucket::Keep,
         &auth.0.user_id,
     )
     .await
