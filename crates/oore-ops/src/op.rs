@@ -30,8 +30,23 @@ pub enum Effect {
 pub enum Command {
     /// What follows `oore`, such as `build show`.
     Is(&'static str),
-    /// There is none, and why.
+    /// There is none, and why. When a command written by hand does the same
+    /// job, the reason starts with it, in backticks.
     None(&'static str),
+}
+
+impl Command {
+    /// What a person in a terminal runs, such as `oore build show`, if there
+    /// is anything.
+    pub fn shell(&self) -> Option<String> {
+        match self {
+            Self::Is(command) => Some(format!("oore {command}")),
+            Self::None(why) => {
+                let (command, _) = why.strip_prefix("`oore ")?.split_once('`')?;
+                Some(format!("oore {command}"))
+            }
+        }
+    }
 }
 
 pub struct Meta {

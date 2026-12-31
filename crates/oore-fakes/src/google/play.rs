@@ -26,7 +26,7 @@ use std::sync::{Arc, Mutex};
 
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::{Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -809,11 +809,12 @@ impl Play {
             )
             .route(
                 &format!("{UPLOAD}/edits/{{edit}}/bundles"),
-                post(upload_bundle),
+                // Real bundles are tens of megabytes; axum stops at two.
+                post(upload_bundle).layer(DefaultBodyLimit::max(200 * 1024 * 1024)),
             )
             .route(
                 &format!("{UPLOAD}/edits/{{edit}}/apks/{{code}}/deobfuscationFiles/{{kind}}"),
-                post(upload_mapping),
+                post(upload_mapping).layer(DefaultBodyLimit::max(200 * 1024 * 1024)),
             )
             .with_state(self.clone())
     }
