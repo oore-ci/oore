@@ -836,9 +836,11 @@ mod send_tests {
 
     const KEY: [u8; 32] = [7u8; 32];
 
-    /// A push service that counts what each device gets. It answers a path
-    /// under `/gone` with 410, one under `/busy` with 503, one under `/slow`
-    /// after a while, and one under `/hangs` never.
+    /// A push service that counts the push messages each device gets. It
+    /// answers a path under `/gone` with 410, one under `/busy` with 503, one
+    /// under `/slow` after a while, and one under `/hangs` never. Any other
+    /// request is no message to a device: one can come from a test running
+    /// next to this one that still sends to a port it had before.
     #[derive(Default)]
     struct Service {
         got: Mutex<BTreeMap<String, usize>>,
@@ -874,7 +876,17 @@ mod send_tests {
         }
     }
 
-    async fn answer(State(service): State<Arc<Service>>, uri: axum::http::Uri) -> StatusCode {
+    async fn answer(
+        State(service): State<Arc<Service>>,
+        uri: axum::http::Uri,
+        headers: axum::http::HeaderMap,
+    ) -> StatusCode {
+        if headers
+            .get("content-encoding")
+            .is_none_or(|v| v != "aes128gcm")
+        {
+            return StatusCode::NOT_FOUND;
+        }
         *service
             .got
             .lock()

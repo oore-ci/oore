@@ -32,10 +32,12 @@ fn routes_in_source() -> BTreeSet<(String, String)> {
                 stack.push(path);
                 continue;
             }
-            if path.extension().is_none_or(|ext| ext != "rs")
-                || path
-                    .file_name()
-                    .is_some_and(|name| name == "route_spec_parity.rs")
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            // A file of tests (`tests.rs`, `sign_in_tests.rs`) builds its own
+            // small routers too.
+            if !name.ends_with(".rs")
+                || name == "route_spec_parity.rs"
+                || name.ends_with("tests.rs")
             {
                 continue;
             }

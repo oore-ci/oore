@@ -15,7 +15,6 @@
 //! `real_upload` runs the real runner with it.
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use oore_fakes::apple::Apple;
@@ -101,13 +100,32 @@ echo
 exit "$code"
 "##;
 
+/// Writes an executable script through a child process. Written from here,
+/// the file is open for writing in this process for a moment, and a test on
+/// another thread that starts a program in that moment hands the open file to
+/// it. Running the script then fails with "Text file busy".
+fn write_script(path: &std::path::Path, body: &str) {
+    use std::io::Write as _;
+    let mut writer = std::process::Command::new("/bin/sh")
+        .args(["-c", "cat > \"$0\" && chmod 755 \"$0\""])
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .expect("start a shell to write the script");
+    let mut stdin = writer.stdin.take().expect("the shell's input");
+    stdin
+        .write_all(body.as_bytes())
+        .expect("send the script to the shell");
+    drop(stdin);
+    assert!(writer.wait().expect("wait for the shell").success());
+}
+
 /// Writes the stand-in `xcrun` into `tools_dir`, talking to `apple`.
 /// Returns the script's path.
 pub fn write_fake_xcrun(tools_dir: &Path, apple: &Apple) -> PathBuf {
     fs::create_dir_all(tools_dir).expect("create the tools folder");
     let path = tools_dir.join("xcrun");
-    fs::write(&path, SCRIPT.replace("@STAND_IN@", &apple.served.url)).expect("write xcrun");
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("make xcrun runnable");
+    write_script(&path, &SCRIPT.replace("@STAND_IN@", &apple.served.url));
     path
 }
 
