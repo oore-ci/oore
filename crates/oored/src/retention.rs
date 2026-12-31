@@ -343,6 +343,7 @@ pub async fn get_project_retention(
 
     if let Some(ovr) = project_override.as_mut() {
         sendable(&mut ovr.max_age_days, ovr.keep_statuses.as_mut());
+        sendable(&mut ovr.artifact_ttl_days, None);
     }
 
     if let Some(ovr) = project_override {
@@ -536,6 +537,45 @@ mod tests {
 
     fn instance_policy(max_builds: i64) -> Value {
         json!({ "enabled": true, "cleanup_target": "full", "max_builds_per_project": max_builds })
+    }
+
+    /// An older release took any number of days, and the web app sends back
+    /// what it read.
+    #[tokio::test]
+    async fn a_stored_limit_over_100_years_can_be_saved_back() {
+        let daemon = daemon().await;
+        let (status, _) = call(&daemon, "admin", "PUT", INSTANCE, Some(instance_policy(50))).await;
+        assert_eq!(status, 200);
+        let (status, _) = call(
+            &daemon,
+            "admin",
+            "PUT",
+            APP,
+            Some(json!({"max_builds_per_project": 20})),
+        )
+        .await;
+        assert_eq!(status, 200);
+        sqlx::query("UPDATE retention_policy SET artifact_ttl_days = 40000")
+            .execute(&daemon.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE project_retention_overrides SET artifact_ttl_days = 40000")
+            .execute(&daemon.pool)
+            .await
+            .unwrap();
+        let (_, instance) = call(&daemon, "admin", "GET", INSTANCE, None).await;
+        let (_, app) = call(&daemon, "admin", "GET", APP, None).await;
+        let mut failed = Vec::new();
+        for (path, body) in [
+            (INSTANCE, &instance["policy"]),
+            (APP, &app["override_fields"]),
+        ] {
+            let (status, answer) = call(&daemon, "admin", "PUT", path, Some(body.clone())).await;
+            if status != 200 {
+                failed.push(format!("{path}: {status} {answer}"));
+            }
+        }
+        assert!(failed.is_empty(), "{failed:#?}");
     }
 
     #[tokio::test]
