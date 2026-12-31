@@ -439,7 +439,7 @@ async fn read_app_store(
         }
         anyhow::Error::new(error)
     };
-    let asc = AppStoreConnect::new(http, &creds);
+    let asc = AppStoreConnect::new(http, &creds, &state.db);
     let app_id = match app.asc_app_id.clone() {
         Some(id) => id,
         None => asc

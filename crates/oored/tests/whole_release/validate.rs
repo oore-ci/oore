@@ -332,6 +332,119 @@ async fn a_google_play_upload_without_an_account_fails_validation_and_the_build(
     assert!(valid && !said.contains(NO_ACCOUNT), "{said}");
 }
 
+/// What validation says of an upload is what the build finds, for a saved
+/// account whose key is gone and for the App Store.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn accounts_that_cannot_upload_are_named_before_the_build() {
+    // With a stand-in set, a runner labelled as a Mac builds iOS anywhere.
+    let nowhere = "http://127.0.0.1:9".to_string();
+    let oore = Oore::start_with(&[("OORE_STAND_IN_APP_STORE_CONNECT", nowhere)]).await;
+    let owner = oore.sign_in_owner().await;
+    let runner = oore.start_runner(&owner, "builder-1").await;
+    let labels = json!({ "custom_labels": ["macos"] });
+    let runner = format!("/v1/runners/{}", runner.id);
+    owner.send(Method::PATCH, &runner, Some(&labels)).await;
+    let yaml = "version: 2\nworkflows:\n  plain:\n    targets:\n      \
+                android: { build: sh build.sh, artifacts: ['out/*.txt'] }\n  play:\n    targets:\n      \
+                android: { build: sh build.sh, artifacts: ['out/*.txt'], publish: { play: { track: internal } } }\n  \
+                ios:\n    targets:\n      ios: { build: sh build.sh, artifacts: ['out/*.txt'], \
+                publish: { app_store: { destination: testflight } } }\n";
+    let script = b"mkdir -p out\necho done > out/app.txt\n";
+    let repo = Repo::create(
+        oore.new_dir("repo"),
+        &[(".oore.yaml", yaml.as_bytes()), ("build.sh", script)],
+    );
+    let app = owner.create_app("Demo", &repo.path).await;
+    let file = repo.path.join(".oore.yaml");
+    let file = file.to_str().unwrap();
+    let check = async |pipeline: &str| {
+        let args = ["pipeline", "validate", file, "--app", app.id.as_str()];
+        let more = ["--pipeline", pipeline, "--token", owner.token().unwrap()];
+        let output = oore.run_oore_cli("cli", &[&args[..], &more].concat()).await;
+        let said = String::from_utf8_lossy(&output.stderr).into_owned();
+        (output.status.success(), said)
+    };
+    let start = async |pipeline: &str| {
+        let builds = format!("/v1/projects/{}/builds", app.id);
+        let pipeline = json!({ "pipeline_id": pipeline });
+        owner.send(Method::POST, &builds, Some(&pipeline)).await.1
+    };
+    let database = format!("sqlite://{}", oore.data_dir().join("oore.db").display());
+    let database = sqlx::SqlitePool::connect(&database).await.unwrap();
+
+    for (workflow, uploads) in [("plain", false), ("play", true)] {
+        let pipeline = owner.create_pipeline(&app, workflow, ".oore.yaml").await;
+        let picks = json!({ "workflow": workflow });
+        let path = format!("/v1/pipelines/{}", pipeline.id);
+        owner.send(Method::PATCH, &path, Some(&picks)).await;
+        sqlx::query(
+            "INSERT INTO pipeline_publish_targets \
+               (id, pipeline_id, store, enabled, config, created_at, updated_at) \
+             VALUES (?1, ?1, 'google_play', 1, ?2, 0, 0)",
+        )
+        .bind(&pipeline.id)
+        .bind(r#"{"enabled":true,"service_account_secret":"GONE_KEY","track":"internal"}"#)
+        .execute(&database)
+        .await
+        .unwrap();
+        let refused = start(&pipeline.id).await;
+        assert_eq!(refused["code"], "publish_secret_missing", "{refused}");
+        let (valid, said) = check(&pipeline.id).await;
+        assert!(said.contains("refuses to start"), "{said}");
+        // Oore does not say whether the saved upload is on, so without an
+        // upload in the file this is a warning.
+        assert_eq!(valid, !uploads, "{said}");
+        let secrets = match uploads {
+            false => format!("{path}/secrets"),
+            true => "/v1/secrets".to_string(),
+        };
+        let key = json!({ "name": "GONE_KEY", "value": "{}" });
+        owner.post(&secrets, key).await;
+        let (valid, said) = check(&pipeline.id).await;
+        assert!(valid && !said.contains("refuses to start"), "{said}");
+        let accepted = start(&pipeline.id).await;
+        assert!(accepted["build"]["id"].is_string(), "{accepted}");
+    }
+
+    let pipeline = owner.create_pipeline(&app, "ios", ".oore.yaml").await;
+    let refused = start(&pipeline.id).await;
+    assert_eq!(refused["code"], "invalid_workflow", "{refused}");
+    let (_, said) = check(&pipeline.id).await;
+    assert!(said.contains("must name one"), "{said}");
+    let path = format!("/v1/pipelines/{}", pipeline.id);
+    let picks = json!({ "workflow": "ios", "execution_config": { "platforms": ["ios"] } });
+    owner.send(Method::PATCH, &path, Some(&picks)).await;
+    let (valid, said) = check(&pipeline.id).await;
+    assert!(!valid && !said.contains("must name one"), "{said}");
+    assert!(
+        said.contains("no App Store Connect account connected"),
+        "{said}"
+    );
+    // Uploads that the only pipeline turns off need no account.
+    let off = json!({ "publish_enabled": false });
+    let settings = format!("{path}/workflow-settings/ios");
+    let everywhere = ["pipeline", "validate", file, "--app", app.id.as_str()];
+    let everywhere = [&everywhere[..], &["--token", owner.token().unwrap()]].concat();
+    let before = oore.run_oore_cli("cli", &everywhere).await;
+    assert!(!before.status.success());
+    let (status, answer) = owner.send(Method::PUT, &settings, Some(&off)).await;
+    assert!(status.is_success(), "{answer}");
+    let after =
+        String::from_utf8_lossy(&oore.run_oore_cli("cli", &everywhere).await.stderr).into_owned();
+    assert!(
+        after.contains("turn the workflow's uploads off: ios"),
+        "{after}"
+    );
+    assert!(!after.contains("workflows.ios.targets.ios.publish.app_store has no account to upload with: the app has no App Store Connect account connected; connect"), "{after}");
+    owner.send(Method::PUT, &settings, Some(&json!({}))).await;
+    let started = start(&pipeline.id).await;
+    let id = started["build"]["id"].as_str().expect("the build starts");
+    let build = owner.wait_for_build_to_end(id).await;
+    assert_eq!(build.status, "failed");
+    let log = owner.build_log(id).await.join("\n");
+    assert!(log.contains("no App Store Connect API key"), "{log}");
+}
+
 /// Stores a keystore for the app, and returns its ID.
 async fn add_keystore(owner: &Api, app: &App) -> Value {
     let key = json!({ "name": "real-key", "kind": "android_keystore", "android": {

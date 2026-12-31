@@ -36,6 +36,8 @@ pub(crate) struct CliError {
     /// Whether the same command may work later, when the API or the CLI
     /// knows.
     pub(crate) retryable: Option<bool>,
+    /// The ability the token would need, when that is all that is missing.
+    pub(crate) needs_ability: Option<String>,
     pub(crate) exit: u8,
     /// The command already said what happened in text, so only `--json`
     /// prints this failure.
@@ -50,6 +52,7 @@ impl CliError {
             status: None,
             hint: None,
             retryable: None,
+            needs_ability: None,
             exit,
             quiet: false,
         }
@@ -136,6 +139,7 @@ impl CliError {
             retryable: parsed
                 .as_ref()
                 .and_then(|value| value["retryable"].as_bool()),
+            needs_ability: field("needs_ability"),
             exit: exit_for_status(status),
             quiet: false,
         }
@@ -154,6 +158,9 @@ impl CliError {
         if let Some(retryable) = self.retryable {
             value["retryable"] = retryable.into();
         }
+        if let Some(ability) = &self.needs_ability {
+            value["needs_ability"] = ability.as_str().into();
+        }
         value
     }
 }
@@ -165,6 +172,14 @@ impl fmt::Display for CliError {
 }
 
 impl std::error::Error for CliError {}
+
+/// A usage error with `message` unless what was passed is `fine`.
+pub(crate) fn check_usage(fine: bool, message: impl Into<String>) -> anyhow::Result<()> {
+    if fine {
+        return Ok(());
+    }
+    Err(CliError::usage(message).into())
+}
 
 /// The exit code for a failed HTTP answer.
 pub(crate) fn exit_for_status(status: u16) -> u8 {
@@ -367,9 +382,10 @@ mod tests {
 
     #[test]
     fn json_errors_keep_what_the_api_said_about_trying_again() {
-        let body = r#"{"error":"No","code":"permission_denied","hint":"h","retryable":false}"#;
+        let body = r#"{"error":"No","code":"permission_denied","hint":"h","retryable":false,"needs_ability":"manage"}"#;
         let error = CliError::from_api(403, "x", body).to_json();
         assert_eq!(error["retryable"], false);
+        assert_eq!(error["needs_ability"], "manage");
         let silent = CliError::from_api(502, "x", "<html>").to_json();
         assert!(silent.get("retryable").is_none());
     }

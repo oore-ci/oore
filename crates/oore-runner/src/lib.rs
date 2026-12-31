@@ -48,6 +48,7 @@ mod log_upload;
 mod metrics;
 mod publish;
 mod repository_notes;
+mod store_images;
 mod tart;
 mod test_reports;
 mod toolchain;
@@ -3083,14 +3084,22 @@ fn open_dir_no_follow(path: &Path) -> std::io::Result<fs::File> {
         .open(path)
 }
 
+/// Opens `name` in `parent`, which must be neither a link nor, unless it is
+/// a file, something to wait for: a named pipe opens at once.
 #[cfg(unix)]
-fn openat_no_follow(parent: &fs::File, name: &str, directory: bool) -> std::io::Result<fs::File> {
+fn openat_no_follow(
+    parent: &fs::File,
+    name: impl AsRef<std::ffi::OsStr>,
+    directory: bool,
+) -> std::io::Result<fs::File> {
     use std::ffi::CString;
     use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
 
-    let name = CString::new(name).expect("static path component");
+    let name = CString::new(name.as_ref().as_bytes())?;
     let flags = libc::O_RDONLY
         | libc::O_CLOEXEC
+        | libc::O_NONBLOCK
         | libc::O_NOFOLLOW
         | if directory { libc::O_DIRECTORY } else { 0 };
     // SAFETY: The parent descriptor is live, and `name` is a valid C string.
@@ -4747,6 +4756,25 @@ fn stand_in_signed_ipa(
     found.next().is_none().then_some(only)
 }
 
+const REQUIRE_VM_ENV: &str = "OORE_RUNNER_REQUIRE_VM";
+
+/// Whether this runner's owner allows builds only in a VM.
+fn runner_requires_vm() -> bool {
+    std::env::var(REQUIRE_VM_ENV).is_ok_and(|value| matches!(value.trim(), "1" | "true" | "yes"))
+}
+
+/// A build on the host runs as the runner's own account, with its keychain,
+/// caches and token in reach. The repository's file chooses the isolation, so
+/// a runner that must not run code that way says so itself. Checked before
+/// any command of the build runs.
+fn require_allowed_isolation(requires_vm: bool, isolation: BuildIsolation) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !requires_vm || isolation == BuildIsolation::Vm,
+        "This runner runs builds only in a VM ({REQUIRE_VM_ENV} is set), and this build asks for isolation: host. Set isolation: vm in the pipeline file, or run it on a runner that allows host builds"
+    );
+    Ok(())
+}
+
 /// Runners on Linux build Android on the host. Stop before any command runs
 /// when the plan needs a Mac, which the scheduler prevents unless a
 /// repository file asks for more than the pipeline does.
@@ -5246,7 +5274,8 @@ async fn execute_step_retry(
     // When the build took a retried upload's destination from `.oore.yaml`,
     // the file at the build's commit decides it again; retrying without it
     // could upload to the settings' track instead of the file's. Otherwise
-    // only release notes kept in the repository need the source.
+    // only release notes or a store listing kept in the repository need the
+    // source.
     let publish_from_file = job
         .config_snapshot
         .get(oore_contract::RETRY_PUBLISH_FROM_FILE)
@@ -5256,7 +5285,15 @@ async fn execute_step_retry(
         || (retry_steps.iter().any(|step| step == PUBLISH_PLAY_STEP)
             && publish_plan.google_play.as_ref().is_some_and(|play| {
                 play.release_notes == oore_contract::GooglePlayReleaseNotesSource::RepoFiles
-            }));
+                    || play.listing_dir.is_some()
+            }))
+        || (retry_steps
+            .iter()
+            .any(|step| step == PUBLISH_APP_STORE_STEP)
+            && publish_plan
+                .app_store
+                .as_ref()
+                .is_some_and(|app_store| app_store.config.listing_dir.is_some()));
     if needs_source {
         run_checkout(job, rjob, None, log_seq, workspace, authority, steps).await?;
     }
@@ -5614,6 +5651,7 @@ async fn execute_build_steps(
                 std::env::consts::OS
             };
             require_host_can_build(os, &plan.platforms, plan.isolation)?;
+            require_allowed_isolation(runner_requires_vm(), plan.isolation)?;
             Ok(plan)
         })
         .and_then(|plan| apply_secret_references(plan, &secrets))
@@ -6697,6 +6735,13 @@ async fn rehearse_app_store(
             format!("{error:#}"),
         ));
     }
+    if let Err(error) = app_store_screenshots(workspace, &plan.config) {
+        checks.push(rehearsal_block(
+            "asc_listing",
+            "App Store Connect would refuse the screenshots",
+            format!("{error:#}"),
+        ));
+    }
     let key_dir = signing_workspace.join(".oore").join("asc-keys");
     checks.push(
         match app_store_upload::validate_ipa(ipa, &plan.credentials, &key_dir).await {
@@ -6821,7 +6866,7 @@ async fn run_rehearsal_steps(
                     if let Some(metadata) = ios_artifact_metadata
                         && signed_ipa_path.is_some()
                     {
-                        let (findings, skipped) =
+                        let (findings, skipped, _) =
                             app_store_number_preflight(rjob, workspace, metadata).await;
                         number_checks.extend(findings.into_iter().map(|finding| RehearsalCheck {
                             code: finding.code.to_string(),
@@ -7098,6 +7143,24 @@ async fn run_publish_steps(
         }
         Err(_) => None,
     };
+    // A screenshot Apple would refuse stops the build before Google Play has
+    // the Android half of the release.
+    if google_play.is_some()
+        && runs(PUBLISH_APP_STORE_STEP)
+        && built(BuildPlatform::Ios)
+        && let Ok(Some(app_store)) = &publish_plan.app_store
+        && let Err(error) = app_store_screenshots(workspace, &app_store.config)
+    {
+        return Err(fail_publish_step(
+            rjob,
+            log_seq,
+            steps,
+            (PUBLISH_APP_STORE_STEP, APP_STORE_TITLE),
+            format!("{error:#}"),
+            file_publish.testflight.is_some(),
+        )
+        .await);
+    }
     if let Some(play) = google_play.as_ref() {
         let step_name = PUBLISH_PLAY_STEP;
         let started = now_unix();
@@ -7178,12 +7241,13 @@ async fn run_publish_steps(
             (Some(ipa), Some(metadata)) => 'upload: {
                 let key_dir = signing_workspace.join(".oore").join("asc-keys");
                 let mut findings = app_store_upload::preflight_findings(workspace);
-                let (number_findings, skipped) =
-                    if app_store.config.preflight == oore_contract::PublishPreflight::Off {
-                        (Vec::new(), None)
-                    } else {
-                        app_store_number_preflight(rjob, workspace, metadata).await
-                    };
+                let check_number =
+                    app_store.config.preflight != oore_contract::PublishPreflight::Off;
+                let (number_findings, skipped, number_was_free) = if check_number {
+                    app_store_number_preflight(rjob, workspace, metadata).await
+                } else {
+                    (Vec::new(), None, false)
+                };
                 findings.extend(number_findings.into_iter().map(|finding| finding.detail));
                 if let Some(skipped) = skipped {
                     rjob.stdout(
@@ -7218,6 +7282,20 @@ async fn run_publish_steps(
                     },
                     None => None,
                 };
+                let build_number = metadata
+                    .pointer("/ios_app/build_number")
+                    .and_then(serde_json::Value::as_str);
+                if let Err(error) = send_app_store_screenshots(
+                    rjob,
+                    log_seq,
+                    workspace,
+                    signing_workspace,
+                    &app_store.config,
+                )
+                .await
+                {
+                    break 'upload Err(error.context("failed to send the App Store screenshots"));
+                }
                 // Once altool starts, Apple may get the build; don't start
                 // it for a build that has already stopped.
                 match rjob.check_active(authority).await {
@@ -7225,7 +7303,7 @@ async fn run_publish_steps(
                         "The build stopped before the App Store Connect upload started; nothing was uploaded",
                     )),
                     Ok(()) => tokio::select! {
-                        uploaded = app_store_upload::upload_ipa(ipa, &app_store.credentials, &key_dir) => {
+                        uploaded = app_store_upload::upload_ipa(ipa, build_number, number_was_free, &app_store.credentials, &key_dir) => {
                             uploaded.and_then(|message| {
                                 app_store_upload::publish_result(metadata, &app_store.config, release_notes)
                                     .map(|result| (message, RunnerPublishResult { listing, ..result }))
@@ -7264,6 +7342,63 @@ async fn run_publish_steps(
         .await?;
     }
 
+    Ok(())
+}
+
+/// The repository's screenshots for an App Store upload, checked. `None`
+/// unless the file turns `screenshots` on for an upload to the App Store.
+fn app_store_screenshots(
+    workspace: &Path,
+    config: &oore_contract::AppStorePublishConfig,
+) -> anyhow::Result<Option<store_images::AppStoreScreenshots>> {
+    if !config.screenshots || config.destination != oore_contract::AppStoreDestination::AppStore {
+        return Ok(None);
+    }
+    let dir = config
+        .listing_dir
+        .as_deref()
+        .context("`screenshots` needs `listing_dir`, the folder with the store listing")?;
+    store_images::read_app_store_screenshots(workspace, dir).map(Some)
+}
+
+/// Stores the repository's App Store screenshots with the build, for the
+/// daemon to set on the version before it asks for review: the version may
+/// not exist yet, and Apple takes minutes to process the upload.
+async fn send_app_store_screenshots(
+    rjob: RunnerJob<'_>,
+    log_seq: &mut BuildLogCursor,
+    workspace: &Path,
+    signing_workspace: &Path,
+    config: &oore_contract::AppStorePublishConfig,
+) -> anyhow::Result<()> {
+    let Some(found) = app_store_screenshots(workspace, config)? else {
+        return Ok(());
+    };
+    let shots = &found.shots;
+    let archive = signing_workspace
+        .join(".oore")
+        .join(store_images::APP_STORE_ARCHIVE_NAME);
+    store_images::pack_app_store_screenshots(&found, &archive)?;
+    upload_artifact_file(
+        rjob,
+        &archive,
+        "generic",
+        store_images::APP_STORE_ARCHIVE_NAME,
+        serde_json::json!({ "kind": oore_contract::APP_STORE_SCREENSHOTS_KIND }),
+    )
+    .await?;
+    for set in shots.chunk_by(|a, b| (&a.locale, a.display_type) == (&b.locale, b.display_type)) {
+        rjob.stdout(
+            log_seq,
+            &format!(
+                "[oore-publish] {} for {} ({}) go with the version when Oore prepares it for review",
+                set[0].display_type,
+                set[0].locale,
+                set.len()
+            ),
+        )
+        .await;
+    }
     Ok(())
 }
 
@@ -7808,11 +7943,16 @@ async fn push_shared_image(
 /// IPA's own number, then what App Store Connect already has, read through
 /// the daemon with the pipeline's key. Returns the findings and, when App
 /// Store Connect could not be read, a note saying those checks were skipped.
+/// Last, whether App Store Connect was read and does not have the number.
 async fn app_store_number_preflight(
     rjob: RunnerJob<'_>,
     workspace: &Path,
     metadata: &serde_json::Value,
-) -> (Vec<app_store_preflight::NumberFinding>, Option<String>) {
+) -> (
+    Vec<app_store_preflight::NumberFinding>,
+    Option<String>,
+    bool,
+) {
     let app = &metadata["ios_app"];
     let field = |key: &str| app[key].as_str().unwrap_or_default().trim().to_string();
     let (bundle_id, version, build_number) = (
@@ -7823,7 +7963,7 @@ async fn app_store_number_preflight(
     let source = app_store_preflight::build_number_source(workspace, &build_number);
     let mut findings = app_store_preflight::local_findings(source, &version, &build_number);
     if bundle_id.is_empty() || version.is_empty() || !findings.is_empty() {
-        return (findings, None);
+        return (findings, None, false);
     }
     let read = async {
         let resp = rjob
@@ -7851,6 +7991,7 @@ async fn app_store_number_preflight(
                 Some(format!(
                     "Could not check App Store Connect for {version} ({build_number}): {error:#}"
                 )),
+                false,
             );
         }
     };
@@ -7860,6 +8001,7 @@ async fn app_store_number_preflight(
             Some(format!(
                 "Could not check App Store Connect for {version} ({build_number}): {reason}"
             )),
+            false,
         );
     }
     findings.extend(app_store_preflight::store_findings(
@@ -7868,7 +8010,8 @@ async fn app_store_number_preflight(
         &build_number,
         &store,
     ));
-    (findings, None)
+    let free = store.app_found && findings.is_empty();
+    (findings, None, free)
 }
 
 /// Waits between attempts to record a store upload: about two minutes in all,
@@ -9820,6 +9963,9 @@ pub(crate) mod test_support {
 }
 
 #[cfg(test)]
+mod ios_signing_tests;
+
+#[cfg(test)]
 mod ios_signing_lock_tests {
     #[test]
     fn ios_signing_waits_for_the_signing_build_before_it() {
@@ -10341,6 +10487,13 @@ mod tests {
     fn linux_runners_refuse_builds_that_need_a_mac() {
         let android = [BuildPlatform::Android];
         assert!(require_host_can_build("linux", &android, BuildIsolation::Host).is_ok());
+        // A runner whose owner allows only VM builds refuses the rest.
+        assert!(super::require_allowed_isolation(false, BuildIsolation::Host).is_ok());
+        assert!(super::require_allowed_isolation(true, BuildIsolation::Vm).is_ok());
+        let error = super::require_allowed_isolation(true, BuildIsolation::Host)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("OORE_RUNNER_REQUIRE_VM"), "{error}");
         assert!(require_host_can_build("macos", &[BuildPlatform::Ios], BuildIsolation::Vm).is_ok());
         let error = require_host_can_build(
             "linux",

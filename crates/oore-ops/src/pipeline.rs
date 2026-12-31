@@ -249,7 +249,7 @@ pub async fn choose(
     pipelines.retain(|pipeline| pipeline.enabled);
     match pipelines.len() {
         0 => Err(OpError::not_found("there is no pipeline to use")
-            .with_hint("See the pipelines with [list_pipelines].")),
+            .with_hint("[next_steps] shows what the app still needs. A pipeline that is turned off is only in [list_pipelines].")),
         1 => Ok(pipelines.remove(0)),
         count => {
             let listed: String = pipelines

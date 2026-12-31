@@ -14,8 +14,8 @@ use oore_fakes::google::Google;
 use oore_fakes::google::play::{Release, Status, tiny_bundle};
 use oore_fakes::google::reporting::{Issue, IssueKind, MetricSet};
 use oore_google_play::{
-    CommitOutcome, Listing, LocalizedText, Pace, PlayApiError, PlayEdits, PlayVitalsKind,
-    REPORTING_SCOPE, ReleaseStatus, TokenRefused, TrackRelease,
+    CommitOutcome, Listing, ListingImages, LocalizedText, Pace, PlayApiError, PlayEdits,
+    PlayVitalsKind, REPORTING_SCOPE, ReleaseStatus, TokenRefused, TrackRelease,
 };
 
 /// The runtime of every test and of the stand-in. Oore keeps one upload
@@ -225,6 +225,64 @@ fn a_whole_release_reaches_its_track() {
         edits.delete().await.unwrap();
         assert!(play.open_edits(&desk.package).is_empty());
         for path in [bundle, mapping] {
+            std::fs::remove_file(path).ok();
+        }
+    });
+}
+
+#[test]
+fn store_pictures_are_replaced_only_where_they_differ() {
+    run(async {
+        let desk = Desk::new("pictures");
+        let one = desk.file("one.png", b"\x89PNG\r\n\x1a\none");
+        let two = desk.file("two.png", b"\x89PNG\r\n\x1a\ntwo");
+        let phone = |language: &str, files: &[&PathBuf]| ListingImages {
+            language: language.to_string(),
+            image_type: "phoneScreenshots",
+            files: files
+                .iter()
+                .map(|&file| (file.clone(), "image/png"))
+                .collect(),
+        };
+        let listing = |language: &str| Listing {
+            language: language.to_string(),
+            title: Some("Example".to_string()),
+            ..Listing::default()
+        };
+        let shown = |language: &str| -> usize {
+            let play = &desk.google.play;
+            play.images(&desk.package, language, "phoneScreenshots")
+                .len()
+        };
+
+        let edits = desk.edit().await;
+        for language in ["en-US", "de-DE"] {
+            edits.update_listing(&listing(language)).await.unwrap();
+            let set = phone(language, &[&one, &two]);
+            assert!(edits.replace_images(&set).await.unwrap());
+        }
+        assert_eq!(shown("en-US"), 0, "nothing is live before the commit");
+        edits.commit().await.unwrap();
+        assert_eq!((shown("en-US"), shown("de-DE")), (2, 2));
+
+        let edits = desk.edit().await;
+        let same = phone("en-US", &[&one, &two]);
+        assert!(!edits.replace_images(&same).await.unwrap());
+        let swapped = phone("en-US", &[&two, &one]);
+        assert!(edits.replace_images(&swapped).await.unwrap());
+        assert!(!edits.replace_images(&swapped).await.unwrap());
+        let fewer = phone("en-US", &[&two]);
+        assert!(edits.replace_images(&fewer).await.unwrap());
+        edits.commit().await.unwrap();
+        assert_eq!((shown("en-US"), shown("de-DE")), (1, 2));
+
+        // Google takes pictures for a language without a listing and drops
+        // them; Oore must not call that done.
+        let edits = desk.edit().await;
+        let unknown = phone("fr-FR", &[&one]);
+        let error = edits.replace_images(&unknown).await.unwrap_err();
+        assert!(format!("{error:#}").contains("fr-FR"), "{error:#}");
+        for path in [one, two] {
             std::fs::remove_file(path).ok();
         }
     });

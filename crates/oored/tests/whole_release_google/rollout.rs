@@ -506,6 +506,55 @@ async fn an_upload_play_holds_for_manual_review_is_recorded_as_blocked_until_som
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_promotion_play_holds_for_manual_review_is_blocked_until_someone_says_it_was_sent() {
+    let google = Google::start().await;
+    google_knows_the_app(&google);
+    let setup = oore_with_a_release_pipeline(&google, "track: internal").await;
+    let owner = &setup.owner;
+    let (build, _) = setup.release().await;
+    let environments = format!("/v1/projects/{}/environments", setup.app.id);
+    let environment = owner
+        .post(
+            &environments,
+            json!({
+                "key": "prod",
+                "name": "Production",
+                "store": "google_play",
+                "track": "production",
+            }),
+        )
+        .await;
+    google.play.require_manual_review(PACKAGE, true);
+
+    owner
+        .post(
+            &format!("/v1/projects/{}/promotions", setup.app.id),
+            json!({ "build_id": build.id, "environment_id": environment["id"] }),
+        )
+        .await;
+
+    let releases = owner.releases_of_build(&build.id).await;
+    let promoted = releases
+        .iter()
+        .find(|release| release["track"] == "production")
+        .expect("a release on production");
+    assert_eq!(promoted["state"], "blocked", "{promoted}");
+    let sent = owner
+        .act_ok(
+            promoted["id"].as_str().expect("a release id"),
+            "mark_sent_for_review",
+            nothing(),
+        )
+        .await;
+    assert_eq!(sent["state"], "rolling", "{sent}");
+    assert_eq!(
+        commits(&google),
+        2,
+        "the upload and the promotion, once each"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_rollout_change_play_holds_for_manual_review_is_blocked_until_someone_says_it_was_sent() {
     let google = Google::start().await;
     let (setup, id) = a_release_at_ten_percent(&google).await;
@@ -542,6 +591,25 @@ async fn a_rollout_change_play_holds_for_manual_review_is_blocked_until_someone_
 
     assert_eq!(shown(&sent), ("rolling", 0.25));
     assert_eq!(commits(&google), 2, "marking it tells Google nothing");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_rollout_change_google_rejects_leaves_the_release_where_users_have_it() {
+    let google = Google::start().await;
+    let (setup, id) = a_release_at_ten_percent(&google).await;
+    let owner = &setup.owner;
+    google.play.require_manual_review(PACKAGE, true);
+    owner
+        .act_ok(&id, "raise", json!({ "fraction": 0.25 }))
+        .await;
+
+    let rejected = owner.act_ok(&id, "mark_rejected", nothing()).await;
+
+    assert_eq!(shown(&rejected), ("rolling", 0.1));
+    assert_eq!(rejected["auto_rollout"], false, "{rejected}");
+    assert_eq!(commits(&google), 2, "marking it tells Google nothing");
+    let actions = rejected["allowed_actions"].as_array().expect("actions");
+    assert!(actions.contains(&json!("halt")), "{rejected}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

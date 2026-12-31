@@ -19,7 +19,8 @@ const GROUPS: &[(&str, &[&str])] = &[
     (
         "Your Oore",
         &[
-            "login", "logout", "status", "config", "token", "approval", "api", "mcp",
+            "login", "logout", "whoami", "status", "config", "user", "token", "approval", "api",
+            "mcp",
         ],
     ),
     (
@@ -150,15 +151,31 @@ const EXAMPLES: &[(&str, &[&str])] = &[
         &["oore tester group create --name QA --member dana@example.com"],
     ),
     (
+        "user invite",
+        &["oore user invite dana@example.com --role developer --app Kite"],
+    ),
+    (
+        "app member add",
+        &["oore app member add dana@example.com --app Kite"],
+    ),
+    (
         "token create",
         &[
             "oore token create --name claude-code --app Kite",
             "oore token create --name release-bot --ability release-operate --ask-first release-manage",
         ],
     ),
+    ("whoami", &["oore whoami", "oore whoami --json"]),
     (
         "approval approve",
         &["oore approval approve 38f135eb-3bfc-4d0e-b4d6-94c08d5e713a"],
+    ),
+    (
+        "token rotate",
+        &[
+            "oore token rotate 38f135eb-3bfc-4d0e-b4d6-94c08d5e713a",
+            "oore token rotate 38f135eb-3bfc-4d0e-b4d6-94c08d5e713a --keep-old --expires 30d",
+        ],
     ),
     (
         "release raise",

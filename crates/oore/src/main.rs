@@ -42,6 +42,7 @@ use oore_ops::next::NextSteps;
 use oore_ops::pipeline::{CheckStoreReadiness, ListPipelines, ListWorkflows};
 use oore_ops::release::PromoteBuild;
 use oore_ops::tester::ShareBuild;
+use oore_ops::whoami::WhoAmI;
 use oore_runner::RunnerConfig;
 use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
@@ -71,6 +72,7 @@ mod managed_services;
 mod mcp_bridge;
 mod notes_commands;
 mod ops;
+mod people_commands;
 mod pipeline_credentials;
 mod release_commands;
 mod secret_commands;
@@ -215,6 +217,8 @@ enum Commands {
     Artifact(build_commands::ArtifactArgs),
     /// Call any Oore API operation, by method and path or by operation ID
     Api(api_command::ApiArgs),
+    #[command(about = WhoAmI::META.about)]
+    Whoami(ops::OpArgs<WhoAmI>),
     #[command(about = NextSteps::META.about)]
     Next(ops::OpArgs<NextSteps>),
     /// Connect an app to Google Play, the App Store or Firebase
@@ -240,6 +244,8 @@ enum Commands {
     Signing(signing_commands::SigningArgs),
     /// Manage tester groups
     Tester(tester_commands::TesterArgs),
+    /// List, invite and disable users, and set what they may do
+    User(people_commands::UserArgs),
     /// Read and drive store releases, tracks and release freezes
     Release(release_commands::ReleaseArgs),
     #[command(about = PromoteBuild::META.about)]
@@ -863,6 +869,11 @@ enum ProjectSubcommand {
     List(ops::OpArgs<ListApps>),
     /// Add a repository as an app, with a pipeline for each Oore file in it
     Add(store_commands::AppAddArgs),
+    /// List, add and remove the people who can open an app
+    #[command(
+        after_help = "Changing them takes an owner, an admin, or a maintainer who is signed in. A maintainer's API token cannot."
+    )]
+    Member(people_commands::MemberArgs),
 }
 
 #[derive(Debug, Args)]
@@ -963,8 +974,21 @@ struct PipelineMigrateArgs {
 }
 
 fn read_pipeline_config(path: &Path) -> anyhow::Result<oore_contract::RepositoryConfig> {
-    let raw =
-        fs::read_to_string(path).with_context(|| format!("failed to read {}", path.display()))?;
+    let raw = fs::read_to_string(path).map_err(|error| {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            return anyhow::Error::new(error).context(format!("failed to read {}", path.display()));
+        }
+        let message = format!("there is no pipeline file at {}", path.display());
+        cli_contract::CliError::new(
+            cli_contract::exit::NOT_FOUND,
+            "pipeline_file_not_found",
+            message,
+        )
+        .with_hint(
+            "Pass its path, run this in the app's repository, or write one with `oore init`.",
+        )
+        .into()
+    })?;
     parse_repository_config(&raw).map_err(anyhow::Error::msg)
 }
 
@@ -11844,6 +11868,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Commands::Secret(args) => block_on(secret_commands::handle(args)),
         Commands::Signing(args) => block_on(signing_commands::handle(args)),
         Commands::Tester(args) => block_on(tester_commands::handle(args)),
+        Commands::User(args) => block_on(people_commands::handle_user(args)),
         Commands::Release(args) => block_on(release_commands::handle(args)),
         Commands::Promote(args) => block_on(ops::act(args)),
         Commands::Mcp(args) => block_on(mcp_bridge::handle(args)),
@@ -11865,6 +11890,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Commands::App(project) => match project.command {
             ProjectSubcommand::List(args) => block_on(ops::run(args)),
             ProjectSubcommand::Add(args) => block_on(store_commands::handle_app_add(args)),
+            ProjectSubcommand::Member(args) => block_on(people_commands::handle_member(args)),
         },
         Commands::Artifact(artifact) => match artifact.command {
             build_commands::ArtifactSubcommand::Download(args) => {
@@ -11872,6 +11898,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             }
         },
         Commands::Api(args) => block_on(api_command::handle_api(args)),
+        Commands::Whoami(args) => block_on(ops::run(args)),
         Commands::Next(args) => block_on(ops::run(args)),
         Commands::Store(args) => block_on(store_commands::handle_store(args)),
         Commands::Find(args) => find_command::handle_find(args),
