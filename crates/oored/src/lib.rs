@@ -8,6 +8,7 @@ mod app_icon;
 pub mod app_store_connect;
 pub mod app_store_connect_keys;
 pub mod app_store_publish;
+mod app_store_screenshots;
 pub mod apple_api;
 pub mod approval_requests;
 pub mod artifact_install;

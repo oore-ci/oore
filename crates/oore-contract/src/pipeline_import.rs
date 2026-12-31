@@ -289,7 +289,7 @@ pub fn import_form_settings(yaml: &str, context: ImportContext<'_>) -> Result<Fo
                 "publish.play: the pipeline has no saved Google Play upload, and none can be added; keep publish.play in the file".to_string(),
             ),
             (Some(settings), _) if !same_play_upload(&spec, settings) => unsupported.push(
-                "publish.play: the file's service_account, preflight, listing_dir, in_app_update_priority or upload_mapping differs from the pipeline's saved Google Play upload; keep publish.play in the file".to_string(),
+                "publish.play: the file's service_account, preflight, listing_dir, screenshots, in_app_update_priority or upload_mapping differs from the pipeline's saved Google Play upload; keep publish.play in the file".to_string(),
             ),
             (Some(_), Some(expected)) if !same_play(&spec, &expected) => unsupported.push(format!(
                 "publish.play: the pipeline's saved Google Play upload goes to {}; keep publish.play in the file",
@@ -619,6 +619,8 @@ fn same_play_upload(file: &PlayPublishSpec, settings: &GooglePlayPublishConfig) 
         && file
             .upload_mapping
             .is_none_or(|upload| upload == settings.upload_mapping)
+        // The saved settings have no such field.
+        && !file.screenshots
 }
 
 fn describe_play(spec: &PlayPublishSpec) -> String {

@@ -494,30 +494,141 @@ async fn settle_for_linux(
     {
         return Ok(());
     }
-    let (macs, linux): (i64, i64) = sqlx::query_as(
-        "SELECT COALESCE(SUM(EXISTS (SELECT 1 FROM json_each(labels) WHERE value = 'macos')), 0), \
-                COALESCE(SUM(EXISTS (SELECT 1 FROM json_each(labels) WHERE value = 'linux')), 0) \
-         FROM runners",
-    )
-    .fetch_one(pool)
-    .await?;
+    let (macs, linux) = registered_hosts(pool).await?;
     if macs > 0 || linux == 0 {
+        if macs == 0 {
+            // The first runner to join decides, as if it had been here.
+            snapshot[ANY_RUNNER] = serde_json::json!(true);
+        }
         return Ok(());
     }
     snapshot["runs_on"] = serde_json::json!(["linux"]);
-    let left_out: Vec<&str> = platforms
+    let left_out: Vec<BuildPlatform> = platforms
         .iter()
         .filter(|platform| **platform != BuildPlatform::Android)
-        .map(oore_contract::pipeline_config::platform_title)
+        .cloned()
         .collect();
     // Also when the pipeline knows of Android alone: the file at this commit
     // may have gained an iOS target since, and the runner would refuse it.
     snapshot["selected_platforms"] = serde_json::json!([BuildPlatform::Android]);
     if !left_out.is_empty() {
+        let titles: Vec<&str> = left_out
+            .iter()
+            .map(oore_contract::pipeline_config::platform_title)
+            .collect();
         snapshot["platform_note"] = serde_json::json!(format!(
             "Android only: {} needs a Mac runner, and none is connected. Add one in Settings > Runners to build it",
-            left_out.join(" and ")
+            titles.join(" and ")
         ));
+        snapshot["left_out_platforms"] = serde_json::json!(left_out);
+    }
+    Ok(())
+}
+
+/// How many Mac and Linux runners are registered, connected or not.
+async fn registered_hosts(pool: &sqlx::SqlitePool) -> sqlx::Result<(i64, i64)> {
+    sqlx::query_as(
+        "SELECT COALESCE(SUM(EXISTS (SELECT 1 FROM json_each(labels) WHERE value = 'macos')), 0), \
+                COALESCE(SUM(EXISTS (SELECT 1 FROM json_each(labels) WHERE value = 'linux')), 0) \
+         FROM runners",
+    )
+    .fetch_one(pool)
+    .await
+}
+
+/// The snapshot key of a build queued while no runner was registered.
+const ANY_RUNNER: &str = "queued_without_runners";
+
+/// Lets a registered Mac decide for the builds queued before any runner was:
+/// they wait for a Mac from here on, also while it is registered again.
+pub(crate) async fn let_a_mac_decide(connection: &mut sqlx::SqliteConnection) -> sqlx::Result<()> {
+    let flag = format!("$.{ANY_RUNNER}");
+    sqlx::query(
+        "UPDATE builds SET config_snapshot = json_remove(config_snapshot, ?1) \
+         WHERE status = 'queued' AND json_valid(config_snapshot) \
+           AND json_extract(config_snapshot, ?1) \
+           AND EXISTS (SELECT 1 FROM runners, json_each(runners.labels) WHERE value = 'macos')",
+    )
+    .bind(flag)
+    .execute(connection)
+    .await?;
+    Ok(())
+}
+
+/// Settles the builds that wait for a Mac again, for a Linux runner that asks
+/// for work while no Mac is registered: they were queued before it joined, or
+/// the last Mac was removed since. Otherwise they wait for good.
+///
+/// A build that would lose a platform moves only if no runner was registered
+/// when it was queued. One queued while there was a Mac keeps waiting for a
+/// Mac, which may just be on its way back.
+pub(crate) async fn settle_waiting_builds(
+    pool: &sqlx::SqlitePool,
+    runner_id: &str,
+) -> sqlx::Result<()> {
+    let waiting: Vec<(String, String)> = sqlx::query_as(
+        "SELECT id, config_snapshot FROM builds \
+         WHERE status = 'queued' AND json_valid(config_snapshot) \
+           AND (approval_state IS NULL OR approval_state != 'pending') \
+           AND json_extract(config_snapshot, '$.runs_on') = '[\"macos\"]' \
+           AND EXISTS (SELECT 1 FROM runners, json_each(runners.labels) \
+                       WHERE runners.id = ?1 AND value = 'linux') \
+           AND NOT EXISTS (SELECT 1 FROM runners, json_each(runners.labels) \
+                           WHERE value = 'macos')",
+    )
+    .bind(runner_id)
+    .fetch_all(pool)
+    .await?;
+    for (build_id, raw) in waiting {
+        let Ok(mut snapshot) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        let Some(config) = snapshot
+            .get("ui_execution_config")
+            .and_then(|config| serde_json::from_value(config.clone()).ok())
+        else {
+            continue;
+        };
+        let without_runners = snapshot
+            .as_object_mut()
+            .and_then(|snapshot| snapshot.remove(ANY_RUNNER))
+            .is_some();
+        settle_for_linux(pool, &mut snapshot, &config).await?;
+        let moved = snapshot["runs_on"] == serde_json::json!(["linux"]);
+        if !moved || (!without_runners && snapshot.get("left_out_platforms").is_some()) {
+            continue;
+        }
+        let reason = with_platform_note(
+            "Moved to a Linux runner: no Mac runner is connected",
+            &snapshot,
+        );
+        let now = now_unix();
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        // Unless it was canceled, or settled for another runner, meanwhile.
+        let settled = sqlx::query(
+            "UPDATE builds SET config_snapshot = ?1, updated_at = ?2 \
+             WHERE id = ?3 AND status = 'queued' AND config_snapshot = ?4",
+        )
+        .bind(snapshot.to_string())
+        .bind(now)
+        .bind(&build_id)
+        .bind(&raw)
+        .execute(&mut *tx)
+        .await?;
+        if settled.rows_affected() == 1 {
+            record_build_event(
+                &mut *tx,
+                &build_id,
+                Some("queued"),
+                "queued",
+                Some("system"),
+                Some(&reason),
+                now,
+            )
+            .await?;
+            info!(build_id, "a build that waited for a Mac goes to Linux");
+        }
+        tx.commit().await?;
     }
     Ok(())
 }
@@ -1820,6 +1931,14 @@ pub async fn create_build(
         require_google_play_secret(&pool, &project_id, &req.pipeline_id).await?;
     }
 
+    let code = if commit_sha.is_none() {
+        OF_THE_BRANCH
+    } else {
+        OF_THE_COMMIT
+    };
+    let every_platform = selected_platforms
+        .as_ref()
+        .is_none_or(|selected| selected.len() == pipeline.execution_config.platforms.len());
     if commit_sha.is_none() {
         commit_sha = Some(
             crate::integrations::resolve_branch_commit(
@@ -1888,6 +2007,8 @@ pub async fn create_build(
         .map_err(map_store_error("Failed to look for runners"))?;
     if rehearsal {
         config_snapshot["rehearsal"] = serde_json::json!(true);
+    } else if every_platform {
+        config_snapshot[LIKE_A_PUSH] = serde_json::json!(code);
     }
 
     let snapshot_str = config_snapshot.to_string();
@@ -2881,6 +3002,17 @@ pub(crate) async fn queue_rerun_by(
             );
         }
     }
+    // Says who was registered when the source build was queued, not this one.
+    let anyone = registered_hosts(pool)
+        .await
+        .map_err(map_store_error("Failed to look up the runners"))?
+        != (0, 0);
+    if let Some(snapshot) = config_snapshot.as_object_mut() {
+        snapshot.remove(ANY_RUNNER);
+        if !anyone {
+            snapshot.insert(ANY_RUNNER.to_string(), true.into());
+        }
+    }
     if let Some(send) = send {
         send.write_to(&mut config_snapshot);
     }
@@ -3091,16 +3223,33 @@ async fn pipeline_file_at(
     config_path: &str,
     commit_sha: &str,
 ) -> Result<Option<RepositoryConfig>, String> {
-    use crate::repository_workflows::{PipelineFile, load_pipeline_file};
-    match load_pipeline_file(
-        pool,
-        encryption_key,
-        project_id,
-        config_path,
-        Some(commit_sha),
-    )
-    .await
-    {
+    use crate::repository_workflows::{PipelineFile, commit_is_served, load_pipeline_file};
+    let read = async || {
+        load_pipeline_file(
+            pool,
+            encryption_key,
+            project_id,
+            config_path,
+            Some(commit_sha),
+        )
+        .await
+    };
+    let mut file = read().await;
+    if !matches!(
+        file,
+        Err(_)
+            | Ok(Some(
+                PipelineFile::Parsed { .. } | PipelineFile::Invalid { .. }
+            ))
+    ) {
+        match commit_is_served(pool, encryption_key, project_id, config_path, commit_sha).await {
+            // Once more, as the commit may have arrived since the first look.
+            Ok(true) => file = read().await,
+            Ok(false) => return Err(format!("the source does not serve commit {commit_sha}")),
+            Err((status, body)) => return Err(format!("{status}: {}", body.0.error)),
+        }
+    }
+    match file {
         Ok(Some(PipelineFile::Parsed { config, .. })) => Ok(Some(*config)),
         Ok(Some(PipelineFile::Invalid { path, error })) => {
             info!(
@@ -3112,8 +3261,60 @@ async fn pipeline_file_at(
             Ok(None)
         }
         Ok(_) => Ok(None),
+        // Too large, or not text: a retry would read the same. The build says
+        // what is wrong with the file.
+        Err(error) if crate::repository_workflows::file_is_unreadable(&error) => Ok(None),
         Err((status, body)) => Err(format!("{status}: {}", body.0.error)),
     }
+}
+
+/// The snapshot key of a build started by hand that does what a push does:
+/// every platform, and no rehearsal. It says which code the build has.
+const LIKE_A_PUSH: &str = "like_a_push";
+/// The branch as it was when the build was started.
+const OF_THE_BRANCH: &str = "branch";
+/// The commit the build was asked for.
+const OF_THE_COMMIT: &str = "commit";
+
+/// Whether the pipeline built `branch` for a delivery that came after
+/// `webhook_id`, or on a schedule or by hand since. Building the older commit
+/// now would put it after the newer one, cancel that build and publish over
+/// it. A build of another commit, or of a part, does not count: the push
+/// would be lost.
+async fn built_since(
+    pool: &sqlx::SqlitePool,
+    webhook_id: &str,
+    pipeline_id: &str,
+    workflow: Option<&str>,
+    event_type: &str,
+    branch: Option<&str>,
+    commit_sha: &str,
+) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM integration_webhooks late \
+             JOIN builds b ON b.pipeline_id = ?2 AND b.branch = ?5 \
+              AND json_extract(b.config_snapshot, '$.workflow') IS ?3 \
+             LEFT JOIN integration_webhooks newer ON newer.id = b.webhook_id \
+             WHERE late.id = ?1 AND CASE b.trigger_type \
+                 WHEN 'webhook' THEN b.trigger_event = ?4 \
+                      AND (newer.received_at, newer.rowid) > (late.received_at, late.rowid) \
+                 WHEN 'schedule' THEN b.status != 'canceled' AND b.created_at >= late.received_at \
+                 WHEN 'manual' THEN b.source_build_id IS NULL AND b.status != 'canceled' \
+                      AND b.created_at >= late.received_at \
+                      AND CASE json_extract(b.config_snapshot, '$.like_a_push') \
+                          WHEN 'branch' THEN 1 \
+                          WHEN 'commit' THEN lower(b.commit_sha) = lower(?6) \
+                          ELSE 0 END \
+                 ELSE 0 END)",
+    )
+    .bind(webhook_id)
+    .bind(pipeline_id)
+    .bind(workflow)
+    .bind(event_type)
+    .bind(branch)
+    .bind(commit_sha)
+    .fetch_one(pool)
+    .await
 }
 
 /// Trigger builds from a webhook event.
@@ -3175,6 +3376,18 @@ pub async fn trigger_build_from_webhook(
     // The first pipeline that could not be matched for want of its file;
     // returned after every other pipeline had its chance to build.
     let mut deferred: Option<ApiFailure> = None;
+    // Kept waiting for its source for so long that newer deliveries went ahead.
+    let late = tag.is_none()
+        && sqlx::query_scalar::<_, i64>(
+            "SELECT received_at FROM integration_webhooks WHERE id = ?1",
+        )
+        .bind(webhook_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(map_store_error("Failed to load the webhook"))?
+        .is_some_and(|received| {
+            now - received > crate::integrations::webhooks::WEBHOOK_ORDER_HOLD_SECS
+        });
     let file_event = match (canonical_event.as_str(), tag, branch) {
         (_, Some(tag), _) => Some(TriggerEvent::Tag { tag }),
         ("push", None, Some(branch)) => Some(TriggerEvent::Push { branch }),
@@ -3258,16 +3471,16 @@ pub async fn trigger_build_from_webhook(
                             None => vec![(None, config.triggers(None).cloned())],
                         },
                         Ok(None) => vec![(pipeline.workflow.clone(), None)],
-                        // A pipeline that picks a workflow builds from a v2
-                        // file, whose `on` may be far narrower than its
-                        // trigger settings. Skip it and fail the delivery
-                        // once every other pipeline has had its chance, so
-                        // the retry builds it without guessing.
-                        Err(error) if pipeline.workflow.is_some() => {
+                        // The file's `on` may be far narrower than the trigger
+                        // settings, which by default build every push. Skip
+                        // the pipeline and fail the delivery once every other
+                        // pipeline has had its chance, so the retry builds it
+                        // without guessing.
+                        Err(error) => {
                             warn!(
                                 pipeline_id = %pipeline_id,
                                 error = %error,
-                                "could not read the pipeline file for a pipeline with a workflow; the delivery will be retried"
+                                "could not read the pipeline file; the delivery will be retried"
                             );
                             deferred.get_or_insert_with(|| {
                                 bad_gateway(
@@ -3278,14 +3491,6 @@ pub async fn trigger_build_from_webhook(
                                 )
                             });
                             continue;
-                        }
-                        Err(error) => {
-                            warn!(
-                                pipeline_id = %pipeline_id,
-                                error = %error,
-                                "could not read the pipeline file; its trigger settings apply"
-                            );
-                            vec![(None, None)]
                         }
                     }
                 }
@@ -3346,6 +3551,27 @@ pub async fn trigger_build_from_webhook(
                     }
                 }
 
+                if late
+                    && built_since(
+                        pool,
+                        webhook_id,
+                        &pipeline_id,
+                        workflow.as_deref(),
+                        event_type,
+                        branch,
+                        commit_sha,
+                    )
+                    .await
+                    .map_err(map_store_error("Failed to look up newer builds"))?
+                {
+                    info!(
+                        pipeline_id = %pipeline_id,
+                        webhook_id,
+                        "the branch was built since this delivery arrived, skipping pipeline"
+                    );
+                    continue;
+                }
+
                 let build_id = Uuid::new_v4().to_string();
                 let key = (project_id.clone(), pipeline.config_path.trim().to_string());
                 let file = pipeline_files
@@ -3385,7 +3611,8 @@ pub async fn trigger_build_from_webhook(
                         now,
                         trigger_type: "webhook",
                         source_build_id: None,
-                        cancel_previous: pipeline.concurrency.cancel_previous,
+                        // What runs now may be newer than a late push.
+                        cancel_previous: pipeline.concurrency.cancel_previous && !late,
                         approval_required,
                         queued_reason: &with_platform_note(
                             &format!("webhook: {event_type}"),
@@ -3606,6 +3833,18 @@ mod tests {
         );
         assert!(snapshot.get("platform_note").is_none());
 
+        // Nobody has joined yet: whoever does first decides.
+        exec(&pool, "DELETE FROM runners").await;
+        let snapshot = settle(&both, None).await;
+        assert_eq!(snapshot["runs_on"], serde_json::json!(["macos"]));
+        assert_eq!(snapshot[ANY_RUNNER], true);
+        exec(
+            &pool,
+            "INSERT INTO runners (id, name, token_hash, status, labels, created_at, updated_at) \
+             VALUES ('lin', 'linux', 'hash2', 'online', '[\"linux\"]', 0, 0)",
+        )
+        .await;
+
         // Nothing here builds on Linux, and a named machine is the user's choice.
         let snapshot = settle(&both, Some("ios")).await;
         assert_eq!(snapshot["runs_on"], serde_json::json!(["macos"]));
@@ -3615,6 +3854,257 @@ mod tests {
         };
         let snapshot = settle(&labelled, None).await;
         assert!(snapshot.get("selected_platforms").is_none());
+    }
+
+    #[tokio::test]
+    async fn waiting_builds_go_to_linux_once_it_is_all_there_is() {
+        let pool = pool("{}", "{}", 30).await;
+        exec(&pool, "UPDATE runners SET labels = '[\"macos\"]'").await;
+        let queue = async |id: &str, platforms: &[&str], more: serde_json::Value| {
+            let mut snapshot = serde_json::json!({
+                "runs_on": ["macos"],
+                "repository_id": "r1",
+                "ui_execution_config": { "platforms": platforms },
+            });
+            for (key, value) in more.as_object().unwrap() {
+                snapshot[key] = value.clone();
+            }
+            sqlx::query(
+                "INSERT INTO builds (id, project_id, pipeline_id, build_number, status, trigger_type, \
+                     config_snapshot, queued_at, created_at, updated_at) \
+                 VALUES (?1, 'p1', 'pl1', (SELECT COUNT(*) + 1 FROM builds), 'queued', 'manual', ?2, 0, 0, 0)",
+            )
+            .bind(id)
+            .bind(snapshot.to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+        };
+        let none = serde_json::json!({});
+        let early = serde_json::json!({ ANY_RUNNER: true });
+        let android_picked = serde_json::json!({ "selected_platforms": ["android"] });
+        queue("android", &["android", "ios"], android_picked.clone()).await;
+        queue("both", &["android", "ios"], none.clone()).await;
+        queue("both-early", &["android", "ios"], early.clone()).await;
+        queue("gated-early", &["android", "ios"], early.clone()).await;
+        exec(
+            &pool,
+            "UPDATE builds SET approval_state = 'pending' WHERE id = 'gated-early'",
+        )
+        .await;
+        queue("ios-early", &["ios"], early.clone()).await;
+        queue("running", &["android", "ios"], android_picked).await;
+        exec(
+            &pool,
+            "UPDATE builds SET status = 'running' WHERE id = 'running'",
+        )
+        .await;
+        exec(
+            &pool,
+            "INSERT INTO runners (id, name, token_hash, status, labels, created_at, updated_at) \
+             VALUES ('lin', 'linux', 'hash2', 'online', '[\"linux\"]', 0, 0)",
+        )
+        .await;
+        let on_linux = async || -> Vec<String> {
+            sqlx::query_scalar(
+                "SELECT id FROM builds \
+                 WHERE json_extract(config_snapshot, '$.runs_on') = '[\"linux\"]' ORDER BY id",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+        };
+
+        // A Mac is registered, connected or not: everything waits for it.
+        settle_waiting_builds(&pool, "lin").await.unwrap();
+        assert!(on_linux().await.is_empty());
+
+        // The last Mac is removed. What it would have built for iOS as well
+        // still waits for one, unless there never was one.
+        exec(&pool, "DELETE FROM runners WHERE id = 'run1'").await;
+        settle_waiting_builds(&pool, "lin").await.unwrap();
+        settle_waiting_builds(&pool, "lin").await.unwrap();
+        assert_eq!(on_linux().await, ["android", "both-early"]);
+        let events: Vec<(String, String)> =
+            sqlx::query_as("SELECT build_id, reason FROM build_events ORDER BY build_id")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(events.len(), 2, "one event for each move: {events:?}");
+        assert_eq!(
+            events[0].1,
+            "Moved to a Linux runner: no Mac runner is connected"
+        );
+        assert!(
+            events[1].1.contains("Android only: iOS needs a Mac runner"),
+            "{events:?}"
+        );
+
+        // A build that waits for approval settles once it has it.
+        exec(&pool, "UPDATE builds SET approval_state = 'approved'").await;
+        settle_waiting_builds(&pool, "lin").await.unwrap();
+        assert_eq!(on_linux().await, ["android", "both-early", "gated-early"]);
+    }
+
+    #[tokio::test]
+    async fn a_rerun_waits_for_the_mac_that_was_there_when_it_was_queued() {
+        let repo = tempfile::tempdir().unwrap();
+        commit_files(repo.path(), &[("README.md", Some("x"))]);
+        let pool = local_pool(repo.path(), false).await;
+        exec(&pool, "INSERT INTO pipelines (id, project_id, name, config_path, trigger_config, created_at, updated_at) \
+             VALUES ('pl1', 'p1', 'release', '../none.yaml', '{}', 0, 0)").await;
+        // Day 1: nobody has joined. The first build is queued.
+        let config: PipelineExecutionConfig =
+            serde_json::from_value(serde_json::json!({ "platforms": ["android", "ios"] })).unwrap();
+        let mut snapshot = serde_json::json!({
+            "runs_on": ["macos"], "repository_id": "r1",
+            "repo_url": repo.path().to_str().unwrap(),
+            "ui_execution_config": { "platforms": ["android", "ios"] },
+        });
+        settle_for_linux(&pool, &mut snapshot, &config)
+            .await
+            .unwrap();
+        assert_eq!(snapshot[ANY_RUNNER], true);
+        sqlx::query(
+            "INSERT INTO builds (id, project_id, pipeline_id, build_number, status, trigger_type, \
+                 config_snapshot, queued_at, created_at, updated_at) \
+             VALUES ('orig', 'p1', 'pl1', 1, 'queued', 'manual', ?1, 0, 0, 0)",
+        )
+        .bind(snapshot.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+        // A Mac joins and builds it for both platforms.
+        exec(
+            &pool,
+            "INSERT INTO runners (id, name, token_hash, status, labels, created_at, updated_at) \
+             VALUES ('mac', 'mac', 'hash', 'online', '[\"macos\"]', 0, 0)",
+        )
+        .await;
+        assert!(
+            crate::runners::claim_eligible_direct_runner_build(
+                &pool,
+                "orig",
+                "mac",
+                "runner:mac",
+                "hash"
+            )
+            .await
+            .unwrap()
+        );
+        exec(
+            &pool,
+            "UPDATE builds SET status = 'succeeded', runner_id = NULL WHERE id = 'orig'",
+        )
+        .await;
+        // Weeks later, with the Mac registered, someone re-runs it.
+        exec(&pool, "INSERT INTO integration_webhooks (id, integration_id, provider_delivery_id, event_type, payload, received_at) \
+             VALUES ('wh1', 'i1', 'd1', 'check_run', '{}', 0)").await;
+        let rerun = queue_rerun_by(
+            &pool,
+            &[0; 32],
+            RerunBy::CommitCheck {
+                actor: None,
+                webhook_id: "wh1",
+            },
+            "orig".to_string(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        // The Mac is re-registered (removed, to be added again); a Linux runner polls meanwhile.
+        exec(&pool, "DELETE FROM runners WHERE id = 'mac'").await;
+        exec(
+            &pool,
+            "INSERT INTO runners (id, name, token_hash, status, labels, created_at, updated_at) \
+             VALUES ('lin', 'linux', 'hash2', 'online', '[\"linux\"]', 0, 0)",
+        )
+        .await;
+        settle_waiting_builds(&pool, "lin").await.unwrap();
+        let raw: String = sqlx::query_scalar("SELECT config_snapshot FROM builds WHERE id = ?1")
+            .bind(&rerun.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let after: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            after["runs_on"],
+            serde_json::json!(["macos"]),
+            "a build queued while a Mac existed must keep waiting for a Mac"
+        );
+
+        // Rerun while nobody is registered: the first to join takes it.
+        exec(&pool, "UPDATE builds SET status = 'canceled'").await;
+        exec(&pool, "DELETE FROM runners").await;
+        exec(&pool, "INSERT INTO integration_webhooks (id, integration_id, provider_delivery_id, event_type, payload, received_at) \
+             VALUES ('wh2', 'i1', 'd2', 'check_run', '{}', 0)").await;
+        let again = queue_rerun_by(
+            &pool,
+            &[0; 32],
+            RerunBy::CommitCheck {
+                actor: None,
+                webhook_id: "wh2",
+            },
+            rerun.id,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(again.config_snapshot[ANY_RUNNER], true);
+    }
+
+    async fn push_with_file(contents: &[u8]) -> (Result<usize, String>, i64) {
+        let repo = tempfile::tempdir().unwrap();
+        commit_files(repo.path(), &[("README.md", Some("x"))]);
+        std::fs::write(repo.path().join(".oore.yaml"), contents).unwrap();
+        let commit = commit_files(repo.path(), &[]);
+        let pool = local_pool(repo.path(), false).await;
+        exec(&pool, "INSERT INTO pipelines (id, project_id, name, config_path, trigger_config, created_at, updated_at) \
+             VALUES ('pl1', 'p1', 'release', '.oore.yaml', '{\"events\":[\"push\"],\"branches\":[\"*\"]}', 0, 0)").await;
+        exec(&pool, "INSERT INTO integration_webhooks (id, integration_id, provider_delivery_id, event_type, payload, received_at) \
+             VALUES ('wh1', 'i1', 'd1', 'push', '{}', 0)").await;
+        let mut last = Ok(0);
+        // The delivery and two retries.
+        for _ in 0..3 {
+            last = trigger_build_from_webhook(
+                &pool,
+                &[0; 32],
+                &WebhookBuildTrigger {
+                    webhook_id: "wh1",
+                    integration_id: "i1",
+                    repo_full_name: "app",
+                    event_type: "push",
+                    branch: Some("main"),
+                    tag: None,
+                    target_branch: None,
+                    commit_sha: &commit,
+                    actor: Some("octocat"),
+                    changes: ChangeSet::Unknown,
+                },
+            )
+            .await
+            .map(|builds| builds.len())
+            .map_err(|(status, body)| format!("{status}: {}", body.0.error));
+        }
+        let builds: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM builds")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        (last, builds)
+    }
+
+    #[tokio::test]
+    async fn a_push_builds_with_a_file_no_retry_can_read() {
+        let big = "#".repeat(200_000);
+        for (what, contents) in [
+            ("invalid YAML", &b"version: 2\ntargets: [oops\n"[..]),
+            ("not UTF-8", b"version: 2\n# caf\xe9\n"),
+            ("too large", big.as_bytes()),
+        ] {
+            assert_eq!(push_with_file(contents).await, (Ok(0), 1), "{what}");
+        }
     }
 
     async fn exec(pool: &sqlx::SqlitePool, sql: &str) {
@@ -3645,8 +4135,10 @@ mod tests {
         ])
         .await;
         sqlx::query(
-            "INSERT INTO pipelines (id, project_id, name, trigger_config, approval_policy, timeout_minutes, created_at, updated_at) \
-             VALUES ('pl1', 'p1', 'release', ?1, ?2, ?3, 0, 0)",
+            // No file can have this path, so there is none to read and the
+            // trigger settings apply.
+            "INSERT INTO pipelines (id, project_id, name, config_path, trigger_config, approval_policy, timeout_minutes, created_at, updated_at) \
+             VALUES ('pl1', 'p1', 'release', '../none.yaml', ?1, ?2, ?3, 0, 0)",
         )
         .bind(trigger_config)
         .bind(approval_policy)
@@ -3693,10 +4185,11 @@ mod tests {
         let webhook_id = format!("wh-{delivery}");
         sqlx::query(
             "INSERT INTO integration_webhooks (id, integration_id, provider_delivery_id, event_type, payload, received_at) \
-             VALUES (?1, 'i1', ?2, 'push', '{}', 0)",
+             VALUES (?1, 'i1', ?2, 'push', '{}', ?3)",
         )
         .bind(&webhook_id)
         .bind(delivery)
+        .bind(now_unix())
         .execute(pool)
         .await
         .unwrap();
@@ -3718,6 +4211,153 @@ mod tests {
         )
         .await
         .unwrap()
+    }
+
+    /// A push that waited ten minutes for its pipeline file, tried again.
+    async fn deliver_late(pool: &sqlx::SqlitePool, commit: &str) -> usize {
+        sqlx::query(
+            "INSERT INTO integration_webhooks (id, integration_id, provider_delivery_id, event_type, payload, received_at) \
+             VALUES ('wh-late', 'i1', 'late', 'push', '{}', ?1)",
+        )
+        .bind(now_unix() - 600)
+        .execute(pool)
+        .await
+        .unwrap();
+        trigger_build_from_webhook(
+            pool,
+            &[0; 32],
+            &WebhookBuildTrigger {
+                webhook_id: "wh-late",
+                integration_id: "i1",
+                repo_full_name: "acme/app",
+                event_type: "push",
+                branch: Some("main"),
+                tag: None,
+                target_branch: None,
+                commit_sha: commit,
+                actor: Some("octocat"),
+                changes: ChangeSet::Unknown,
+            },
+        )
+        .await
+        .unwrap()
+        .len()
+    }
+
+    /// A build of main that started a minute ago, and with it whether the
+    /// late push of commit "aaaa" builds.
+    async fn a_late_push_builds_after(
+        trigger_type: &str,
+        commit: &str,
+        snapshot: serde_json::Value,
+    ) -> bool {
+        let pool = pool(PUSH_TO_MAIN, "{}", 60).await;
+        exec(
+            &pool,
+            "UPDATE pipelines SET concurrency = '{\"cancel_previous\":true}'",
+        )
+        .await;
+        sqlx::query(
+            "INSERT INTO builds (id, project_id, pipeline_id, build_number, status, trigger_type, branch, commit_sha, \
+                 config_snapshot, queued_at, created_at, updated_at) \
+             VALUES ('other', 'p1', 'pl1', 1, 'queued', ?1, 'main', ?2, ?3, ?4, ?4, ?4)",
+        )
+        .bind(trigger_type)
+        .bind(commit)
+        .bind(snapshot.to_string())
+        .bind(now_unix() - 60)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let builds = deliver_late(&pool, "aaaa").await;
+        let other: String = sqlx::query_scalar("SELECT status FROM builds WHERE id = 'other'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(other, "queued", "a late push cancels nothing");
+        builds == 1
+    }
+
+    #[tokio::test]
+    async fn a_late_push_gives_way_only_to_a_build_with_its_code_or_newer() {
+        let json = |raw: &str| serde_json::from_str::<serde_json::Value>(raw).unwrap();
+        for (trigger_type, commit, snapshot, builds) in [
+            ("schedule", "bbbb", "{}", false),
+            ("manual", "bbbb", r#"{"like_a_push":"branch"}"#, false),
+            ("manual", "AAAA", r#"{"like_a_push":"commit"}"#, false),
+            ("manual", "0000", r#"{"like_a_push":"commit"}"#, true),
+            // A rehearsal, or some of the platforms.
+            ("manual", "aaaa", r#"{"rehearsal":true}"#, true),
+            (
+                "manual",
+                "aaaa",
+                r#"{"selected_platforms":["android"]}"#,
+                true,
+            ),
+        ] {
+            assert_eq!(
+                a_late_push_builds_after(trigger_type, commit, json(snapshot)).await,
+                builds,
+                "{trigger_type} {commit} {snapshot}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_build_a_mac_joined_for_keeps_ios_while_the_mac_is_registered_again() {
+        let pool = pool("{}", "{}", 30).await;
+        exec(&pool, "DELETE FROM runners").await;
+        let snapshot = serde_json::json!({
+            "runs_on": ["macos"], "repository_id": "r1", ANY_RUNNER: true,
+            "ui_execution_config": { "platforms": ["android", "ios"] },
+        });
+        sqlx::query(
+            "INSERT INTO builds (id, project_id, pipeline_id, build_number, status, trigger_type, \
+                 config_snapshot, queued_at, created_at, updated_at) \
+             VALUES ('b1', 'p1', 'pl1', 1, 'queued', 'manual', ?1, 0, 0, 0)",
+        )
+        .bind(snapshot.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+        let let_a_mac_decide = async || {
+            let mut connection = pool.acquire().await.unwrap();
+            super::let_a_mac_decide(&mut connection).await.unwrap();
+        };
+        let waits_since_before_any_runner = async || {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT json_extract(config_snapshot, '$.queued_without_runners') IS NOT NULL FROM builds",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        };
+        exec(
+            &pool,
+            "INSERT INTO runners (id, name, token_hash, status, labels, created_at, updated_at) \
+             VALUES ('lin', 'linux', 'h2', 'online', '[\"linux\"]', 0, 0)",
+        )
+        .await;
+        let_a_mac_decide().await;
+        assert!(waits_since_before_any_runner().await, "no Mac joined");
+        exec(
+            &pool,
+            "INSERT INTO runners (id, name, token_hash, status, labels, created_at, updated_at) \
+             VALUES ('mac', 'mac', 'h1', 'online', '[\"macos\"]', 0, 0)",
+        )
+        .await;
+        let_a_mac_decide().await;
+        assert!(!waits_since_before_any_runner().await);
+
+        exec(&pool, "DELETE FROM runners WHERE id = 'mac'").await;
+        settle_waiting_builds(&pool, "lin").await.unwrap();
+        let runs_on: String = sqlx::query_scalar(
+            "SELECT json_extract(config_snapshot, '$.runs_on') FROM builds WHERE id = 'b1'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(runs_on, "[\"macos\"]");
     }
 
     async fn run_build_ids(

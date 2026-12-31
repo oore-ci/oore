@@ -537,6 +537,11 @@ struct BuildContext {
     started_at: Option<i64>,
     finished_at: Option<i64>,
     platforms: Vec<String>,
+    /// Platforms left out after the build was queued, when its checks may
+    /// have been posted.
+    left_out: Vec<String>,
+    /// Why, as the build says it.
+    left_out_note: String,
     /// The `.oore.yaml` v2 workflow the pipeline builds, from the snapshot.
     workflow: Option<String>,
     /// The steps the runner reported, in the order they ran.
@@ -574,6 +579,8 @@ struct PlatformReport {
     details_url: Option<String>,
     /// An artifact is over a size budget that fails the check.
     over_budget: bool,
+    /// The build does not make this platform after all.
+    left_out: bool,
 }
 
 /// Platforms the build was asked to produce, from its config snapshot.
@@ -656,6 +663,15 @@ async fn load_context(pool: &SqlitePool, build_id: &str) -> anyhow::Result<Optio
         started_at: row.get("started_at"),
         finished_at: row.get("finished_at"),
         platforms: snapshot_platforms(&snapshot),
+        left_out: snapshot
+            .get("left_out_platforms")
+            .and_then(|value| serde_json::from_value(value.clone()).ok())
+            .unwrap_or_default(),
+        left_out_note: snapshot
+            .get("platform_note")
+            .and_then(|value| value.as_str())
+            .unwrap_or_default()
+            .to_string(),
         workflow: snapshot
             .get("workflow")
             .and_then(|value| value.as_str())
@@ -1424,9 +1440,52 @@ fn platform_reports(
                 summary,
                 details_url,
                 over_budget,
+                left_out: false,
             }
         })
         .collect()
+}
+
+/// Ends the checks of platforms that were left out after the build was
+/// queued, which would otherwise stay queued on the commit. Only checks this
+/// build posted: another build may have made the platform.
+///
+/// They end as canceled, not as skipped, which GitHub counts as passed where
+/// a branch requires the check
+/// (<https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/collaborating-on-repositories-with-code-quality-features/troubleshooting-required-status-checks>).
+async fn left_out_reports(
+    pool: &SqlitePool,
+    ctx: &BuildContext,
+    base: Option<&Url>,
+) -> anyhow::Result<Vec<PlatformReport>> {
+    let mut reports = Vec::new();
+    for platform in &ctx.left_out {
+        let posted: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM scm_check_runs WHERE pipeline_id = ?1 \
+             AND commit_sha = ?2 AND platform = ?3 AND build_id = ?4)",
+        )
+        .bind(&ctx.pipeline_id)
+        .bind(&ctx.commit_sha)
+        .bind(platform)
+        .bind(&ctx.build_id)
+        .fetch_one(pool)
+        .await?;
+        if !posted {
+            continue;
+        }
+        let title = format!("Build #{} left this platform out", ctx.build_number);
+        reports.push(PlatformReport {
+            platform: platform.clone(),
+            name: format!("{} ({})", ctx.pipeline_name, platform_label(platform)),
+            description: title.clone(),
+            summary: format!("{}.\n", ctx.left_out_note),
+            title,
+            details_url: base.map(|base| web_url(base, &format!("/builds/{}", ctx.build_id), None)),
+            over_budget: false,
+            left_out: true,
+        });
+    }
+    Ok(reports)
 }
 
 fn rfc3339(timestamp: i64) -> Option<String> {
@@ -1470,6 +1529,11 @@ fn github_check_run(ctx: &BuildContext, report: &PlatformReport) -> serde_json::
     });
     if let Some(details_url) = &report.details_url {
         run["details_url"] = details_url.as_str().into();
+    }
+    if report.left_out {
+        run["status"] = "completed".into();
+        run["conclusion"] = "cancelled".into();
+        return run;
     }
     match phase(ctx.status) {
         Phase::Queued => run["status"] = "queued".into(),
@@ -1561,13 +1625,14 @@ async fn report_build(
     } else {
         None
     };
-    let reports = platform_reports(
+    let mut reports = platform_reports(
         &ctx,
         base.as_ref(),
         &artifacts,
         sizes.as_ref(),
         analysis.as_ref(),
     );
+    reports.extend(left_out_reports(pool, &ctx, base.as_ref()).await?);
 
     match ctx.provider.as_str() {
         "github" => {
@@ -1622,7 +1687,11 @@ async fn report_build(
                     &ctx.repository_external_id,
                     &gitlab::CommitStatus {
                         sha: &ctx.commit_sha,
-                        state: gitlab_state(ctx.status, report.over_budget),
+                        state: if report.left_out {
+                            "canceled"
+                        } else {
+                            gitlab_state(ctx.status, report.over_budget)
+                        },
                         name: &name,
                         git_ref: ctx.branch.as_deref(),
                         target_url: report.details_url.as_deref(),
@@ -2451,6 +2520,71 @@ mod tests {
         );
 
         assert_eq!(reported_status(&pool).await.as_deref(), Some("failed"));
+    }
+
+    /// Leaves iOS out of a queued build, as `settle_waiting_builds` does.
+    async fn leave_ios_out(pool: &SqlitePool, id: &str) {
+        sqlx::query(
+            "UPDATE builds SET config_snapshot = json_set(config_snapshot, \
+                 '$.selected_platforms', json('[\"android\"]'), \
+                 '$.left_out_platforms', json('[\"ios\"]'), \
+                 '$.platform_note', 'Android only: iOS needs a Mac runner') WHERE id = ?1",
+        )
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_check_of_a_platform_left_out_later_ends_as_canceled() {
+        let (base, received) = capture_server().await;
+        let key = vec![7u8; 32];
+        let pool = gitlab_pool(&base, &key).await;
+        insert_build(&pool, "b1", 1, 100).await;
+        report_due_builds(&pool, &key, &base).await.unwrap();
+        leave_ios_out(&pool, "b1").await;
+        set_status(&pool, "b1", "succeeded").await;
+        report_due_builds(&pool, &key, &base).await.unwrap();
+
+        // A build that never posted a check for iOS says nothing about it:
+        // another one may have built it.
+        insert_build(&pool, "b2", 2, 200).await;
+        leave_ios_out(&pool, "b2").await;
+        set_status(&pool, "b2", "succeeded").await;
+        report_due_builds(&pool, &key, &base).await.unwrap();
+
+        let posts: Vec<(String, String)> = received
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, _, body)| {
+                (
+                    body["name"].as_str().unwrap().to_string(),
+                    body["state"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        let post = |name: &str, state: &str| (format!("Oore: Release ({name})"), state.to_string());
+        assert_eq!(
+            posts,
+            [
+                post("Android", "pending"),
+                post("iOS", "pending"),
+                post("Android", "success"),
+                post("iOS", "canceled"),
+                post("Android", "success"),
+            ]
+        );
+
+        // On GitHub a skipped check would count as passed.
+        let mut ctx = load_context(&pool, "b1").await.unwrap().unwrap();
+        ctx.status = BuildStatus::Running;
+        let reports = left_out_reports(&pool, &ctx, None).await.unwrap();
+        let run = github_check_run(&ctx, &reports[0]);
+        assert_eq!(run["name"], "Release (iOS)");
+        assert_eq!(run["status"], "completed");
+        assert_eq!(run["conclusion"], "cancelled");
     }
 
     #[tokio::test]

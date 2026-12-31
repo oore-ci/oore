@@ -11,7 +11,8 @@
 //!
 //! Served: `edits` insert, get, delete, validate and commit; bundles upload
 //! (`uploadType=media` only) and list; deobfuscation file upload; tracks get,
-//! list, update and patch; listings get, list, update, patch, delete and
+//! list, update and patch; images list, upload and deleteall; listings get,
+//! list, update, patch, delete and
 //! delete all.
 //!
 //! The reference gives the shapes and the rules, and almost none of the
@@ -193,6 +194,25 @@ impl Listing {
     }
 }
 
+/// A picture of the store listing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Image {
+    pub id: String,
+    pub sha256: String,
+    sha1: String,
+}
+
+impl Image {
+    fn wire(&self) -> Value {
+        json!({
+            "id": self.id,
+            "url": format!("https://play-lh.googleusercontent.com/stand-in/{}", self.id),
+            "sha1": self.sha1,
+            "sha256": self.sha256,
+        })
+    }
+}
+
 /// A deobfuscation file attached to a version code.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mapping {
@@ -219,6 +239,9 @@ struct Content {
     bundles: Vec<Bundle>,
     tracks: BTreeMap<String, Vec<Release>>,
     listings: BTreeMap<String, Listing>,
+    /// By language and `AppImageType`.
+    images: BTreeMap<(String, String), Vec<Image>>,
+    images_made: u64,
     mappings: Vec<Mapping>,
 }
 
@@ -808,6 +831,14 @@ impl Play {
                     .delete(delete_listing),
             )
             .route(
+                &format!("{APP}/edits/{{edit}}/listings/{{language}}/{{image_type}}"),
+                get(list_images).delete(delete_images),
+            )
+            .route(
+                &format!("{UPLOAD}/edits/{{edit}}/listings/{{language}}/{{image_type}}"),
+                post(upload_image),
+            )
+            .route(
                 &format!("{UPLOAD}/edits/{{edit}}/bundles"),
                 // Real bundles are tens of megabytes; axum stops at two.
                 post(upload_bundle).layer(DefaultBodyLimit::max(200 * 1024 * 1024)),
@@ -932,6 +963,14 @@ impl Play {
     /// The live store listing in `language`.
     pub fn listing(&self, package: &str, language: &str) -> Option<Listing> {
         self.app_mut(package, |app| app.live.listings.get(language).cloned())
+    }
+
+    /// The live pictures of one type in `language`, in the order shown.
+    pub fn images(&self, package: &str, language: &str, image_type: &str) -> Vec<Image> {
+        let key = (language.to_string(), image_type.to_string());
+        self.app_mut(package, |app| {
+            app.live.images.get(&key).cloned().unwrap_or_default()
+        })
     }
 
     /// Every committed edit of the app, oldest first.
@@ -1248,10 +1287,14 @@ async fn list_bundles(
 }
 
 /// What an upload must carry, by the upload guide: `uploadType=media` and a
-/// `Content-Type` the method accepts, which is `application/octet-stream`
-/// for both uploads served here. The stand-in does not serve resumable and
-/// multipart uploads, and says so with a 501.
-fn check_upload(query: &[(String, String)], headers: &HeaderMap) -> Result<(), Response> {
+/// `Content-Type` the method accepts: `accept` is a media type, or a prefix
+/// such as `image/`. The stand-in does not serve resumable and multipart
+/// uploads, and says so with a 501.
+fn check_upload(
+    query: &[(String, String)],
+    headers: &HeaderMap,
+    accept: &str,
+) -> Result<(), Response> {
     let upload_type = query
         .iter()
         .find(|(name, _)| name == "uploadType" || name == "upload_protocol")
@@ -1273,9 +1316,10 @@ fn check_upload(query: &[(String, String)], headers: &HeaderMap) -> Result<(), R
         }
     }
     let content_type = header_text(headers, "content-type").unwrap_or_default();
-    if content_type.split(';').next().map(str::trim) != Some("application/octet-stream") {
+    let media_type = content_type.split(';').next().unwrap_or_default().trim();
+    if media_type != accept && !(accept.ends_with('/') && media_type.starts_with(accept)) {
         return Err(invalid(&format!(
-            "Media type '{content_type}' is not supported. Valid media types: [application/octet-stream]"
+            "Media type '{content_type}' is not supported. Valid media types: [{accept}]"
         )));
     }
     Ok(())
@@ -1296,7 +1340,7 @@ async fn upload_bundle(
     body: Bytes,
 ) -> Response {
     answer(play.on_edit(&headers, &package, &edit, Access::Release, |_, state, _| {
-        check_upload(&query, &headers)?;
+        check_upload(&query, &headers, "application/octet-stream")?;
         let manifest = bundle::read_manifest(&body)
             .map_err(|problem| invalid(&format!("Invalid request - {problem}.")))?;
         if manifest.package != package {
@@ -1341,7 +1385,7 @@ async fn upload_mapping(
     body: Bytes,
 ) -> Response {
     answer(play.on_edit(&headers, &package, &edit, Access::Release, |_, state, _| {
-        check_upload(&query, &headers)?;
+        check_upload(&query, &headers, "application/octet-stream")?;
         if !matches!(kind.as_str(), "proguard" | "nativeCode") {
             return Err(invalid(&format!(
                 "Invalid value at 'deobfuscation_file_type' (type.googleapis.com/google.play.publishingapi.v3.DeobfuscationFileType), \"{kind}\""
@@ -1655,4 +1699,139 @@ async fn delete_listings(
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(refusal) => refusal,
     }
+}
+
+type ImagePath = Path<(String, String, String, String)>;
+
+/// The `AppImageType` values, with the most pictures each takes: up to 8
+/// screenshots for each type of device
+/// (<https://support.google.com/googleplay/android-developer/answer/9866151>)
+/// and one of everything else.
+const IMAGE_TYPES: [(&str, usize); 8] = [
+    ("phoneScreenshots", 8),
+    ("sevenInchScreenshots", 8),
+    ("tenInchScreenshots", 8),
+    ("tvScreenshots", 8),
+    ("wearScreenshots", 8),
+    ("icon", 1),
+    ("featureGraphic", 1),
+    ("tvBanner", 1),
+];
+/// `maxSize` of `edits.images.upload` in Google's discovery document.
+const MAX_IMAGE_BYTES: usize = 15_728_640;
+
+fn most_images(image_type: &str) -> Result<usize, Response> {
+    IMAGE_TYPES
+        .iter()
+        .find(|(name, _)| *name == image_type)
+        .map(|(_, most)| *most)
+        .ok_or_else(|| {
+            invalid(&format!(
+                "Invalid value at 'image_type' (AppImageType), \"{image_type}\""
+            ))
+        })
+}
+
+/// `edits.images.list`: "There must be a store listing for the specified
+/// language."
+async fn list_images(
+    State(play): State<Play>,
+    Path((package, edit, language, image_type)): ImagePath,
+    headers: HeaderMap,
+) -> Response {
+    answer(
+        play.on_edit(&headers, &package, &edit, Access::View, |_, state, _| {
+            most_images(&image_type)?;
+            if !state.content.listings.contains_key(&language) {
+                return Err(no_such_listing(&language));
+            }
+            Ok(images_wire(
+                "images",
+                state.content.images.get(&(language, image_type)),
+            ))
+        }),
+    )
+}
+
+/// Google leaves an empty list out of its JSON.
+fn images_wire(name: &str, images: Option<&Vec<Image>>) -> Value {
+    match images {
+        Some(images) if !images.is_empty() => {
+            json!({ name: images.iter().map(Image::wire).collect::<Vec<_>>() })
+        }
+        _ => json!({}),
+    }
+}
+
+/// `edits.images.deleteall`: "Providing a language that is not supported by
+/// the App is a no-op", and so is a type with no images.
+async fn delete_images(
+    State(play): State<Play>,
+    Path((package, edit, language, image_type)): ImagePath,
+    headers: HeaderMap,
+) -> Response {
+    answer(
+        play.on_edit(&headers, &package, &edit, Access::Release, |_, state, _| {
+            most_images(&image_type)?;
+            let gone = state.content.images.remove(&(language, image_type));
+            Ok(images_wire("deleted", gone.as_ref()))
+        }),
+    )
+}
+
+/// `edits.images.upload`: "Uploads an image of the specified language and
+/// image type, and adds to the edit."
+///
+/// "Providing a language that is not supported by the App is a no-op": the
+/// stand-in then answers with an empty object, whose shape Google does not
+/// document. Not documented either: the refusals of a file that is no
+/// picture and of one picture too many.
+async fn upload_image(
+    State(play): State<Play>,
+    Path((package, edit, language, image_type)): ImagePath,
+    Query(query): Query<Vec<(String, String)>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    answer(
+        play.on_edit(&headers, &package, &edit, Access::Release, |_, state, _| {
+            let most = most_images(&image_type)?;
+            check_upload(&query, &headers, "image/")?;
+            if body.len() > MAX_IMAGE_BYTES {
+                return Err(refusal(
+                    413,
+                    "INVALID_ARGUMENT",
+                    "uploadTooLarge",
+                    "The image is too large.",
+                ));
+            }
+            if !(body.starts_with(b"\x89PNG\r\n\x1a\n") || body.starts_with(&[0xff, 0xd8, 0xff])) {
+                return Err(invalid("The image is not a PNG or JPEG file."));
+            }
+            if !state.content.listings.contains_key(&language) {
+                return Ok(json!({}));
+            }
+            state.content.images_made += 1;
+            let image = Image {
+                id: format!("stand-in-image-{}", state.content.images_made),
+                sha1: hex(
+                    ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, &body).as_ref(),
+                ),
+                sha256: hex(ring::digest::digest(&ring::digest::SHA256, &body).as_ref()),
+            };
+            let wire = image.wire();
+            let images = state
+                .content
+                .images
+                .entry((language, image_type.clone()))
+                .or_default();
+            if images.len() >= most {
+                return Err(invalid(&format!(
+                    "Too many images of type {image_type}: the limit is {most}."
+                )));
+            }
+            images.push(image);
+            Ok(json!({ "image": wire }))
+        }),
+    )
 }
