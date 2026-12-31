@@ -14,8 +14,9 @@ use std::collections::BTreeSet;
 use oore_contract::{
     BuildPlatform, IosExportMethod, ListPipelineWorkflowSettingsResponse,
     ListProjectEnvironmentsResponse, ListSecretsResponse, ListSigningIdentitiesResponse,
-    PipelineDetailResponse, PipelinePlan, PipelineWorkflowSettings, PlanRequest, ReleaseStore,
-    RepositoryConfig, SigningIdentity, SigningIdentityKind, parse_secret_references,
+    PipelineDetailResponse, PipelinePlan, PipelineWorkflowSettings, PlanRequest,
+    ProjectStoresResponse, PublishStore, ReleaseStore, RepositoryConfig, SigningIdentity,
+    SigningIdentityKind, parse_secret_references,
 };
 
 use crate::build_commands::{Api, ApiConnectionArgs};
@@ -224,6 +225,49 @@ pub(crate) struct ProjectCredentials {
     /// The app's environments by key and store, when the session may list
     /// them.
     pub environments: Option<Vec<(String, ReleaseStore)>>,
+    /// Why a Google Play upload that names no account has none to use.
+    pub play_gap: Option<PlayGap>,
+}
+
+/// An app without a Google Play account its uploads can fall back on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PlayGap {
+    pub reason: String,
+    /// Pipelines that keep an account of their own, when none was named to
+    /// check for. Their uploads still work.
+    pub spared: Vec<String>,
+}
+
+/// Google Play uploads take the pipeline's saved account, else the one the
+/// app is connected with.
+fn play_gap(
+    stores: &ProjectStoresResponse,
+    pipeline_id: Option<&str>,
+    secrets: &BTreeSet<String>,
+) -> Option<PlayGap> {
+    let reason = match &stores.google_play {
+        None => "the app has no Google Play account connected".to_string(),
+        Some(play)
+            if play.service_account_secret_present
+                || secrets.contains(&play.service_account_secret) =>
+        {
+            return None;
+        }
+        Some(play) => format!(
+            "the key '{}' of the app's Google Play connection is not stored",
+            play.service_account_secret
+        ),
+    };
+    let mut own = stores
+        .overrides
+        .iter()
+        .filter(|own| own.store == PublishStore::GooglePlay);
+    let spared = match pipeline_id {
+        Some(id) if own.any(|own| own.pipeline_id == id) => return None,
+        Some(_) => Vec::new(),
+        None => own.map(|own| own.pipeline_name.clone()).collect(),
+    };
+    Some(PlayGap { reason, spared })
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -248,6 +292,25 @@ fn or_list(items: &[&str]) -> String {
         [] => String::new(),
         [only] => (*only).to_string(),
         [rest @ .., last] => format!("{} or {last}", rest.join(", ")),
+    }
+}
+
+/// Says that the upload at `source` has no account to go through.
+fn report_play_gap(outcome: &mut CheckOutcome, gap: &PlayGap, source: &str) {
+    let problem = format!("{source} has no account to upload with: {}", gap.reason);
+    if gap.spared.is_empty() {
+        push_once(
+            &mut outcome.errors,
+            format!("{problem}; connect Google Play on the app's Releases tab"),
+        );
+    } else {
+        push_once(
+            &mut outcome.notes,
+            format!(
+                "{problem}; only these pipelines keep an account of their own: {}. Name one with `--pipeline` to check it",
+                gap.spared.join(", ")
+            ),
+        );
     }
 }
 
@@ -322,8 +385,21 @@ pub(crate) fn check_credentials(
                         store_label(expected)
                     ),
                 ),
+                Some((_, ReleaseStore::GooglePlay)) if publishes => {
+                    if let Some(gap) = &project.play_gap {
+                        report_play_gap(&mut outcome, gap, &planned.source);
+                    }
+                }
                 Some(_) => {}
             }
+        }
+        if publishes
+            && let Some(gap) = &project.play_gap
+            && let Some(play) = &plan.publish.play
+            && play.error.is_none()
+            && play.spec.service_account.is_none()
+        {
+            report_play_gap(&mut outcome, gap, &play.source);
         }
         // As the daemon does when it creates the build: an identity the
         // pipeline picks replaces the one the file names.
@@ -572,6 +648,14 @@ async fn load_project_credentials(
             .map(|environment| (environment.key, environment.store))
             .collect()
     });
+    let stores: ProjectStoresResponse = api
+        .send(
+            api.client
+                .get(format!("{base}/v1/projects/{project_id}/stores")),
+            "store connection lookup",
+        )
+        .await?;
+    credentials.play_gap = play_gap(&stores, pipeline_id, &credentials.secrets);
     Ok(credentials)
 }
 
@@ -792,6 +876,7 @@ workflows:
             workflow_settings: Vec::new(),
             instance_listed: true,
             environments: None,
+            play_gap: None,
         };
         let outcome = check_credentials(&config, &plans, &project, "proj-1");
         assert_eq!(outcome.errors, Vec::<String>::new());
@@ -821,6 +906,7 @@ workflows:
             workflow_settings: Vec::new(),
             instance_listed: true,
             environments: None,
+            play_gap: None,
         };
         let mut errors = |workflow: &str, picked: &str, publish_enabled| {
             project.workflow_settings = vec![PipelineWorkflowSettings {
@@ -874,6 +960,7 @@ workflows:
             workflow_settings: Vec::new(),
             instance_listed: true,
             environments: None,
+            play_gap: None,
         };
         let outcome = check_credentials(&config, &plans, &project, "proj-1");
         assert_eq!(
@@ -1043,5 +1130,80 @@ workflows:
         let unlisted = check_credentials(&config, &plans, &ProjectCredentials::default(), "p");
         assert!(unlisted.errors.is_empty());
         assert_eq!(unlisted.notes.len(), 2, "{:?}", unlisted.notes);
+    }
+
+    #[test]
+    fn a_google_play_upload_needs_an_account_from_the_file_the_app_or_the_pipeline() {
+        let config = parse_repository_config(
+            "version: 2
+workflows:
+  file: { targets: { android: { build: x, publish: { play: { track: internal } } } } }
+  track: { targets: { android: { build: x, publish: { environment: beta } } } }
+  names: { targets: { android: { build: x, publish: { play: { track: internal, service_account: OWN } } } } }
+",
+        )
+        .unwrap();
+        let plans = plan_every_workflow(&config).unwrap();
+        let stores = |google_play| -> ProjectStoresResponse {
+            serde_json::from_value(serde_json::json!({
+                "project_id": "proj-1", "google_play": google_play, "app_store": null, "uploads": [],
+                "overrides": [
+                    { "pipeline_id": "ios", "pipeline_name": "iOS", "store": "app_store", "detail": "" },
+                    { "pipeline_id": "old", "pipeline_name": "Old", "store": "google_play", "detail": "" },
+                ],
+            }))
+            .unwrap()
+        };
+        let connected = |present| {
+            serde_json::json!({
+                "service_account_secret": "PLAY", "service_account_secret_present": present, "shared": false,
+                "status": { "reading": false }, "updated_at": 0,
+            })
+        };
+        let check = |stores: &ProjectStoresResponse, pipeline, secret: &str, enabled| {
+            let secrets = BTreeSet::from(["OWN".to_string(), secret.to_string()]);
+            let project = ProjectCredentials {
+                play_gap: play_gap(stores, pipeline, &secrets),
+                secrets,
+                instance_listed: true,
+                environments: Some(vec![("beta".into(), ReleaseStore::GooglePlay)]),
+                workflow_settings: ["file", "track"]
+                    .map(|workflow| PipelineWorkflowSettings {
+                        workflow: workflow.to_string(),
+                        publish_enabled: enabled,
+                        ..PipelineWorkflowSettings::default()
+                    })
+                    .into(),
+                ..ProjectCredentials::default()
+            };
+            let outcome = check_credentials(&config, &plans, &project, "proj-1");
+            (outcome.errors, outcome.notes)
+        };
+        let fine = (Vec::new(), Vec::new());
+
+        let none = stores(serde_json::Value::Null);
+        let (errors, notes) = check(&none, Some("ios"), "", None);
+        assert_eq!(
+            errors,
+            [
+                "workflows.file.targets.android.publish.play has no account to upload with: the app has no Google Play account connected; connect Google Play on the app's Releases tab",
+                "workflows.track.targets.android.publish.environment has no account to upload with: the app has no Google Play account connected; connect Google Play on the app's Releases tab",
+            ]
+        );
+        assert!(notes.is_empty());
+        assert_eq!(check(&none, Some("ios"), "", Some(false)), fine);
+        assert_eq!(check(&none, Some("old"), "", None), fine);
+        // No pipeline named, and one of them would upload.
+        let (errors, notes) = check(&none, None, "", None);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert!(notes[0].contains("of their own: Old."), "{notes:?}");
+
+        assert_eq!(check(&stores(connected(true)), Some("ios"), "", None), fine);
+        let gone = stores(connected(false));
+        let (errors, _) = check(&gone, Some("ios"), "", None);
+        assert!(errors[0].contains("the key 'PLAY'"), "{errors:?}");
+        // The pipeline has a secret of that name.
+        assert_eq!(check(&gone, Some("ios"), "PLAY", None), fine);
     }
 }

@@ -4,7 +4,7 @@
 use reqwest::Method;
 use serde_json::{Value, json};
 
-use crate::api::{Api, App};
+use crate::api::{Api, App, Pipeline};
 use crate::fixtures::{Repo, android_pipeline};
 use crate::harness::Oore;
 
@@ -218,6 +218,100 @@ async fn a_pipeline_that_picks_no_workflow_gets_the_verdict_of_its_build() {
     let (status, answer) = owner.send(Method::POST, &builds, Some(&start)).await;
     assert_eq!(answer["code"], "invalid_signing", "{status} {answer}");
     assert!(!output.status.success());
+}
+
+/// An upload that names no account takes the pipeline's saved one, else the
+/// app's. With neither, the build would only fail once it publishes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_google_play_upload_without_an_account_fails_validation_and_the_build() {
+    const NO_ACCOUNT: &str = "the app has no Google Play account connected";
+    let oore = Oore::start().await;
+    let owner = oore.sign_in_owner().await;
+    oore.start_runner(&owner, "builder-1").await;
+    let yaml = "version: 2\nworkflows:\n  file:\n    targets:\n      android: { build: sh build.sh, \
+                artifacts: ['out/*.txt'], publish: { play: { track: internal } } }\n  track:\n    \
+                targets:\n      android: { build: sh build.sh, artifacts: ['out/*.txt'], \
+                publish: { environment: beta } }\n";
+    let script = b"mkdir -p out\necho done > out/app.txt\n";
+    let repo = Repo::create(
+        oore.new_dir("repo"),
+        &[(".oore.yaml", yaml.as_bytes()), ("build.sh", script)],
+    );
+    let app = owner.create_app("Demo", &repo.path).await;
+    let track =
+        json!({ "key": "beta", "name": "Beta", "store": "google_play", "track": "internal" });
+    owner
+        .post(&format!("/v1/projects/{}/environments", app.id), track)
+        .await;
+    let file = repo.path.join(".oore.yaml");
+    let file = file.to_str().unwrap();
+    let check = async |more: &[&str]| {
+        let args = ["pipeline", "validate", file, "--app", app.id.as_str()];
+        let token = ["--token", owner.token().unwrap()];
+        let output = oore
+            .run_oore_cli("cli", &[&args[..], &token, more].concat())
+            .await;
+        let said = String::from_utf8_lossy(&output.stderr).into_owned();
+        (output.status.success(), said)
+    };
+    let build_log = async |pipeline: &Pipeline| {
+        let queued = owner.start_build(&app, pipeline).await;
+        let build = owner.wait_for_build_to_end(&queued.id).await;
+        assert_eq!(build.status, "failed");
+        owner.build_log(&build.id).await.join("\n")
+    };
+
+    let mut pipelines = Vec::new();
+    for (workflow, refusal) in [
+        ("file", "names no Google Play service account"),
+        ("track", "Oore sent no Google Play settings"),
+    ] {
+        let pipeline = owner.create_pipeline(&app, workflow, ".oore.yaml").await;
+        let picks = json!({ "workflow": workflow });
+        let path = format!("/v1/pipelines/{}", pipeline.id);
+        owner.send(Method::PATCH, &path, Some(&picks)).await;
+        let (valid, said) = check(&["--pipeline", &pipeline.id]).await;
+        assert!(!valid && said.contains(NO_ACCOUNT), "{said}");
+        let log = build_log(&pipeline).await;
+        assert!(log.contains(refusal), "{log}");
+        pipelines.push(pipeline);
+    }
+    let (valid, said) = check(&[]).await;
+    assert!(!valid && said.contains(NO_ACCOUNT), "{said}");
+
+    // Pipelines from before the file could publish keep their own account,
+    // which the API no longer sets.
+    owner.create_app_secret(&app, "OLD_KEY", "{}").await;
+    let database = format!("sqlite://{}", oore.data_dir().join("oore.db").display());
+    let database = sqlx::SqlitePool::connect(&database).await.unwrap();
+    sqlx::query(
+        "INSERT INTO pipeline_publish_targets \
+           (id, pipeline_id, store, enabled, config, created_at, updated_at) \
+         VALUES ('own', ?1, 'google_play', 1, ?2, 0, 0)",
+    )
+    .bind(&pipelines[0].id)
+    .bind(r#"{"enabled":true,"service_account_secret":"OLD_KEY","track":"internal"}"#)
+    .execute(&database)
+    .await
+    .unwrap();
+    let (valid, said) = check(&["--pipeline", &pipelines[0].id]).await;
+    assert!(valid, "{said}");
+    let log = build_log(&pipelines[0]).await;
+    assert!(
+        !log.contains("names no Google Play service account"),
+        "{log}"
+    );
+    let (valid, said) = check(&["--pipeline", &pipelines[1].id]).await;
+    assert!(!valid && said.contains(NO_ACCOUNT), "{said}");
+    // Which pipeline runs the file is not known, so it is not refused.
+    let (valid, said) = check(&[]).await;
+    assert!(valid && said.contains("of their own: file."), "{said}");
+
+    owner
+        .connect_google_play(&app, "PLAY_KEY", "{}", "com.example.demo")
+        .await;
+    let (valid, said) = check(&["--pipeline", &pipelines[1].id]).await;
+    assert!(valid && !said.contains(NO_ACCOUNT), "{said}");
 }
 
 /// Stores a keystore for the app, and returns its ID.
