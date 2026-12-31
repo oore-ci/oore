@@ -117,7 +117,7 @@ async fn an_exhausted_rate_limit_delays_the_report_and_does_not_lose_it() {
     let mirror = Mirror::new();
     let (demo, sha, build_id) = demo_with_a_running_build(&github, &mirror).await;
 
-    github.exhaust_rate_limit(demo.installed.id, Duration::from_secs(3));
+    github.exhaust_rate_limit_from_first_refusal(demo.installed.id, Duration::from_secs(3));
     demo.gate.open(&sha);
     demo.owner.wait_for_build_to_succeed(&build_id).await;
 
@@ -134,7 +134,7 @@ async fn a_secondary_rate_limit_is_waited_out_for_as_long_as_github_says() {
     let (demo, sha, build_id) = demo_with_a_running_build(&github, &mirror).await;
 
     github.answer_rate_limits_with_429(true);
-    github.trip_secondary_limit(Some(Duration::from_secs(3)));
+    github.trip_secondary_limit_from_first_refusal(Duration::from_secs(3));
     demo.gate.open(&sha);
     demo.owner.wait_for_build_to_succeed(&build_id).await;
 
