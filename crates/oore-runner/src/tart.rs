@@ -1793,6 +1793,30 @@ mod tests {
         assert!(properties.contains("cp '/s/gradle.properties' '/l/gradle.properties'"));
     }
 
+    #[test]
+    fn a_vm_leaves_the_gradle_build_cache_to_the_app() {
+        let root = TempDir::new("oore-tart-gradle-properties");
+        let path = |rel: &str| root.join(rel).to_str().unwrap().to_string();
+        let guest_file = || {
+            run_sh_ok(&gradle_properties_script(&path("host"), &path("guest")));
+            fs::read_to_string(root.join("guest/gradle.properties")).unwrap()
+        };
+
+        // The guest gets the host's file as it is.
+        root.write("host/gradle.properties", "systemProp.a=b\n");
+        assert_eq!(guest_file(), "systemProp.a=b\n");
+
+        // A warm image keeps the file an earlier runner wrote.
+        fs::remove_file(root.join("host/gradle.properties")).unwrap();
+        root.write(
+            "guest/gradle.properties",
+            "org.gradle.jvmargs=-Xmx2g\norg.gradle.caching=true\n",
+        );
+        for _ in 0..2 {
+            assert_eq!(guest_file(), "org.gradle.jvmargs=-Xmx2g\n");
+        }
+    }
+
     /// Runs the copy scripts against temp directories where rsync sits at the
     /// macOS path the scripts call.
     #[test]
@@ -1931,23 +1955,6 @@ mod tests {
             fs::read_to_string(fresh.join("transforms/w1/transformed/out")).unwrap(),
             "A"
         );
-
-        // A warm image keeps the file an earlier runner wrote.
-        fs::remove_file(root.join("gradle-share/gradle.properties")).unwrap();
-        root.write(
-            "gradle-local/gradle.properties",
-            "org.gradle.jvmargs=-Xmx2g\norg.gradle.caching=true\n",
-        );
-        for _ in 0..2 {
-            run_sh_ok(&gradle_properties_script(
-                &path("gradle-share"),
-                &path("gradle-local"),
-            ));
-            assert_eq!(
-                fs::read_to_string(root.join("gradle-local/gradle.properties")).unwrap(),
-                "org.gradle.jvmargs=-Xmx2g\n"
-            );
-        }
 
         // Android SDK: only packages the image lacked are saved, and restored later.
         root.write("sdk/platforms/android-36/package.xml", "image");

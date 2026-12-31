@@ -10542,6 +10542,36 @@ mod tests {
     }
 
     #[test]
+    fn a_step_that_changes_folder_gives_flutter_the_variables_file() {
+        let workspace = TempDir::new("oore-define-file");
+        workspace.write("d.env", "API=live\n");
+        workspace.write("apps/mobile/pubspec.yaml", "name: app\n");
+        // Reads the file it is given, as Flutter does, from where it runs.
+        workspace.write_exec(
+            "bin/flutter",
+            "#!/bin/sh\nfor arg; do case $arg in --dart-define-from-file=*) cat \"${arg#*=}\";; esac; done\n",
+        );
+        let path = format!("{}:/usr/bin:/bin", workspace.join("bin").display());
+        for step in [
+            "flutter build apk",
+            "cd apps/mobile && flutter build apk --debug",
+            "(cd apps/mobile && flutter build apk)\nflutter build appbundle >/dev/null",
+            "cd apps\ncd mobile\nflutter build apk",
+        ] {
+            let (command, _) =
+                super::normalize_stage_command_for_execution("build", step, Some("d.env"), None)
+                    .unwrap();
+            let output = std::process::Command::new(super::repository_shell())
+                .args(["-c", &command])
+                .current_dir(workspace.path())
+                .env("PATH", &path)
+                .output()
+                .unwrap();
+            assert_eq!(output.stdout, b"API=live\n", "{step}: {output:?}");
+        }
+    }
+
+    #[test]
     fn a_contradicting_export_method_fails_instead_of_being_dropped() {
         let adapted = super::adapt_ios_command_for_signing(
             "flutter build ipa --release --export-method app-store",
@@ -11072,6 +11102,43 @@ mod build_lifecycle_tests {
         let both = end_of_build(6, 1).await;
         assert!(both.contains('s'), "{both}");
         assert!(both.ends_with("LS"), "{both}");
+    }
+
+    #[tokio::test]
+    async fn a_build_that_stops_outside_a_step_says_why_in_its_log() {
+        let (url, server) = test_support::mock_http(|_, request| {
+            let body = if request.line.contains("/secrets ") {
+                r#"{"secrets":[]}"#
+            } else {
+                r#"{"status":"running"}"#
+            };
+            Some((200, body.to_string()))
+        })
+        .await;
+        // The project has no repository, so the checkout step never starts.
+        let job = test_support::claimed_job("b1", serde_json::json!({}), None);
+        let config = test_config(&url);
+        let client = runner_http_client().unwrap();
+        execute_claimed_job(&job, &client, &url, &config, None, &mut None)
+            .await
+            .unwrap();
+
+        let requests = server.await;
+        let result = requests
+            .iter()
+            .rfind(|request| request.line.contains("/status "))
+            .unwrap();
+        let result: serde_json::Value = serde_json::from_str(&result.body).unwrap();
+        assert_eq!(result["status"], "failed");
+        assert_eq!(result["steps"], serde_json::json!([]));
+        let reason = result["error_message"].as_str().unwrap();
+        assert!(!reason.is_empty());
+        assert!(
+            requests
+                .iter()
+                .any(|request| request.line.contains("/logs ") && request.body.contains(reason)),
+            "the log does not say: {reason}"
+        );
     }
 
     #[tokio::test]
