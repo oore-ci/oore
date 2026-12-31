@@ -311,7 +311,7 @@ async fn upload_fault(
 async fn remove_failed_upload(state: &AppState, artifact_id: &str, file_path: &str) {
     let storage = state.storage.read().await.clone();
     let removed = tokio::time::timeout(
-        crate::storage::S3_CHECK_LIMIT,
+        crate::storage::UPLOAD_END_LIMIT,
         storage.delete_object(file_path),
     );
     match removed.await {
