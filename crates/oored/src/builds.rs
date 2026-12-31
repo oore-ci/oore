@@ -1049,11 +1049,40 @@ fn invalid_input(message: &str) -> ApiFailure {
 fn push_viewer_scope(viewer: Option<&str>, conditions: &mut Vec<String>, binds: &mut Vec<String>) {
     if let Some(user_id) = viewer {
         binds.push(user_id.to_string());
-        conditions.push(format!(
-            "EXISTS (SELECT 1 FROM project_members pm WHERE pm.project_id = builds.project_id AND pm.user_id = ?{})",
-            binds.len()
-        ));
+        conditions.push(format!("{VIEWER_SCOPE_PER_BUILD}{})", binds.len()));
     }
+}
+
+/// The member check asked once per build: right for a page, which stops after
+/// a few rows of an index in date order.
+const VIEWER_SCOPE_PER_BUILD: &str = "EXISTS (SELECT 1 FROM project_members pm \
+     WHERE pm.project_id = builds.project_id AND pm.user_id = ?";
+
+/// The same builds, found from the viewer's apps: right for a query that
+/// reads every matching build, such as a count. For a page it is slower.
+const VIEWER_SCOPE_BY_APP: &str = "builds.project_id IN \
+     (SELECT pm.project_id FROM project_members pm WHERE pm.user_id = ?";
+
+/// `conditions` for a query that reads every matching build, when nothing
+/// but `plain` narrows them. With another filter SQLite starts from that
+/// filter's index, and the per-build check is the faster one: a count by
+/// date took twice as long from the apps.
+fn whole_set_conditions(conditions: &[String], plain: &[&str]) -> Vec<String> {
+    let only_scope = conditions.iter().all(|condition| {
+        condition.starts_with(VIEWER_SCOPE_PER_BUILD) || plain.contains(&condition.as_str())
+    });
+    if !only_scope {
+        return conditions.to_vec();
+    }
+    conditions
+        .iter()
+        .map(
+            |condition| match condition.strip_prefix(VIEWER_SCOPE_PER_BUILD) {
+                Some(bind) => format!("{VIEWER_SCOPE_BY_APP}{bind}"),
+                None => condition.clone(),
+            },
+        )
+        .collect()
 }
 
 fn push_eq_filter(
@@ -1972,7 +2001,10 @@ pub async fn list_builds(
 
     let where_clause = where_sql(&conditions);
 
-    let count_query = format!("SELECT COUNT(*) FROM builds {where_clause}");
+    let count_query = format!(
+        "SELECT COUNT(*) FROM builds {}",
+        where_sql(&whole_set_conditions(&conditions, &[PAGE_INDEX_CONDITION]))
+    );
     let mut page_binds = bind_values.clone();
     let merged = merged_status_page(
         &params,
@@ -2016,6 +2048,8 @@ pub struct ListBuildActorsQuery {
     pub limit: Option<i64>,
 }
 
+const ACTOR_IS_KNOWN: &str = "builds.trigger_actor IS NOT NULL";
+
 /// Distinct actors of the builds `viewer` can see, most recently active first.
 async fn query_build_actors(
     pool: &sqlx::SqlitePool,
@@ -2027,7 +2061,7 @@ async fn query_build_actors(
         return Err(invalid_input("limit must be greater than zero"));
     }
     let limit = limit.min(200);
-    let mut conditions = vec!["builds.trigger_actor IS NOT NULL".to_string()];
+    let mut conditions = vec![ACTOR_IS_KNOWN.to_string()];
     let mut binds = Vec::new();
     push_viewer_scope(viewer, &mut conditions, &mut binds);
     // An API token limited to chosen apps lists only their people.
@@ -2054,7 +2088,7 @@ async fn query_build_actors(
         "SELECT builds.trigger_actor FROM builds WHERE {} \
          GROUP BY builds.trigger_actor \
          ORDER BY MAX(builds.created_at) DESC, builds.trigger_actor LIMIT ?{}",
-        conditions.join(" AND "),
+        whole_set_conditions(&conditions, &[ACTOR_IS_KNOWN]).join(" AND "),
         binds.len() + 1
     );
     let mut query = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql));
