@@ -92,7 +92,15 @@ impl Op for WhoAmI {
             token: out.token.map(|token| TokenView {
                 only_apps: app_names(&token),
                 name: token.name,
-                abilities: token.abilities,
+                // Over MCP, a token from before abilities reads and builds.
+                abilities: token
+                    .abilities
+                    .into_iter()
+                    .filter(|ability| {
+                        token.abilities_chosen
+                            || matches!(ability, TokenAbility::Read | TokenAbility::Build)
+                    })
+                    .collect(),
                 asks_first_for: token.approval_abilities,
                 expires_at: token.expires_at,
             }),
@@ -115,6 +123,9 @@ impl Op for WhoAmI {
         };
         text.push_str(&format!("Token:      {}\n", token.name));
         text.push_str(&format!("May:        {}\n", words(&token.abilities)));
+        if !token.abilities_chosen {
+            text.push_str("            only read and build over MCP: nobody chose its abilities\n");
+        }
         if !token.approval_abilities.is_empty() {
             let asks = words(&token.approval_abilities);
             text.push_str(&format!("Asks first: {asks}\n"));

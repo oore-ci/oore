@@ -117,13 +117,19 @@ async fn describe_token(
             name,
         });
     }
+    // A role that never gets an ability cannot use it from a token either.
+    let role = oore_contract::TokenAbility::implied_by_role(&session.role);
+    let usable = |held: &[oore_contract::TokenAbility]| {
+        let held = held.iter().copied();
+        held.filter(|ability| role.contains(ability)).collect()
+    };
     Ok(CurrentToken {
         id: grant.id.clone(),
         name: grant.name.clone(),
         role: session.role.clone(),
-        abilities: grant.abilities.clone(),
+        abilities: usable(&grant.abilities),
         abilities_chosen: grant.abilities_chosen,
-        approval_abilities: grant.approval_abilities.clone(),
+        approval_abilities: usable(&grant.approval_abilities),
         apps,
         // `validate_api_token_hash` stands in the largest number for never.
         expires_at: Some(session.expires_at).filter(|at| *at != i64::MAX),

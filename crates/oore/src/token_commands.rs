@@ -2,10 +2,14 @@
 //! without the web UI. On a Local Only host, `oore login` then
 //! `oore token create` sets up an agent with no browser.
 
+use std::collections::BTreeSet;
+use std::io::Write as _;
+
 use anyhow::Context as _;
 use clap::{Args, Subcommand, ValueEnum};
 use oore_contract::{
-    ApiTokenSummary, CreateApiTokenResponse, ListApiTokensResponse, UserProfileResponse,
+    ApiTokenSummary, CreateApiTokenResponse, CurrentToken, ListApiTokensResponse,
+    TokenAbility as Ability, UserProfileResponse,
 };
 use serde_json::{Value, json};
 
@@ -315,7 +319,9 @@ fn print_created(created: &Value) -> anyhow::Result<()> {
     );
     eprintln!("Copy it now. Oore shows it only once. Agents read it from OORE_TOKEN.");
     // Only the token goes to stdout, so `$(oore token create ...)` captures it.
-    println!("{}", token.token);
+    let mut stdout = std::io::stdout().lock();
+    writeln!(stdout, "{}", token.token)?;
+    stdout.flush()?;
     Ok(())
 }
 
@@ -509,6 +515,17 @@ async fn rotate(args: TokenRotateArgs) -> anyhow::Result<()> {
         .with_hint("Sign in with `oore login`, or pass another token with --token.")
         .into());
     }
+    if let Some(why) = me
+        .token
+        .as_ref()
+        .and_then(|token| signer_narrows(token, old))
+    {
+        return Err(CliError::usage(format!(
+            "the token you signed in with cannot do this: {why}"
+        ))
+        .with_hint("Sign in with `oore login`, or pass another token with --token.")
+        .into());
+    }
     let now = chrono::Utc::now().timestamp();
     let body = rotated_body(old, &me.user.id, args.expires.as_deref(), now)?;
     if !args.keep_old {
@@ -528,18 +545,10 @@ async fn rotate(args: TokenRotateArgs) -> anyhow::Result<()> {
         "token create",
     )
     .await?;
-    // The new token exists now and is shown only here, so it is printed
-    // whatever happens to the old one.
-    let revoked = if args.keep_old {
-        Ok(false)
-    } else {
-        let url = api_url(&api, &["api-tokens", id])?;
-        call(&api, reqwest::Method::DELETE, url, None, "token revoke")
-            .await
-            .map(|_| true)
-    };
+    // The new token is shown only here, so it is out before the old one
+    // ends.
     if args.json {
-        created["replaces"] = json!({ "id": id, "revoked": matches!(revoked, Ok(true)) });
+        created["replaces"] = json!({ "id": id });
         print_json(&created)?;
     } else {
         print_created(&created)?;
@@ -548,14 +557,29 @@ async fn rotate(args: TokenRotateArgs) -> anyhow::Result<()> {
         {
             eprintln!("It ends that early because the token you signed in with does.");
         }
-        match revoked {
-            Ok(true) => eprintln!("Revoked the old token {id}."),
-            _ => eprintln!("The old token {id} still works. End it with `oore token revoke {id}`."),
-        }
     }
-    revoked
-        .map(|_| ())
-        .context("the new token was made, but the old one was not revoked")
+    let still_works =
+        format!("The old token {id} still works. End it with `oore token revoke {id}`.");
+    if !same_limits(&created, &body) {
+        return Err(anyhow::Error::from(
+            CliError::new(
+                exit::FAILED,
+                "narrower_token",
+                "the new token may do less than the old one, so the old one was kept",
+            )
+            .with_hint(still_works),
+        ));
+    }
+    if args.keep_old {
+        eprintln!("{still_works}");
+        return Ok(());
+    }
+    let url = api_url(&api, &["api-tokens", id])?;
+    call(&api, reqwest::Method::DELETE, url, None, "token revoke")
+        .await
+        .context("the new token was made, but the old one was not revoked")?;
+    eprintln!("Revoked the old token {id}.");
+    Ok(())
 }
 
 async fn revoke(args: TokenRevokeArgs) -> anyhow::Result<()> {
@@ -578,6 +602,39 @@ async fn revoke(args: TokenRevokeArgs) -> anyhow::Result<()> {
     }
     println!("Revoked token {id}.");
     Ok(())
+}
+
+/// Why a token made with `signer` would not be the same as `old`. The API
+/// hands the limits of the token that asks on to the one it makes.
+fn signer_narrows(signer: &CurrentToken, old: &ApiTokenSummary) -> Option<&'static str> {
+    if signer.approval_abilities.contains(&Ability::Manage) {
+        return Some("it asks a person before it makes a token, and nobody would see the new one");
+    }
+    let reaches = |id: &String| signer.apps.iter().any(|app| &app.id == id);
+    if !signer.apps.is_empty()
+        && (old.project_ids.is_empty() || !old.project_ids.iter().all(reaches))
+    {
+        return Some("it reaches fewer apps than the token to replace");
+    }
+    let adds_a_gate = signer.approval_abilities.iter().any(|ability| {
+        old.abilities.contains(ability) && !old.approval_abilities.contains(ability)
+    });
+    adds_a_gate.then_some("it asks a person first for more than the token to replace does")
+}
+
+/// Whether the token that was made may do what was asked for. Checked on the
+/// answer too, for a daemon that does not describe the token in use.
+fn same_limits(created: &Value, asked: &Value) -> bool {
+    let set = |value: &Value| -> BTreeSet<String> {
+        let items = value.as_array().into_iter().flatten();
+        items
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect()
+    };
+    created["role"] == asked["role"]
+        && ["abilities", "approval_abilities", "project_ids"]
+            .iter()
+            .all(|key| set(&created[key]) == set(&asked[key]))
 }
 
 #[cfg(test)]
@@ -687,6 +744,52 @@ mod tests {
             assert!(rotated_body(&old(json!({change: true})), "u1", None, now).is_err());
         }
         assert!(rotated_body(&old(json!({"abilities_chosen": false})), "u1", None, now).is_err());
+    }
+
+    #[test]
+    fn a_narrower_token_does_not_replace_a_wider_one() {
+        let old = |apps: Value| -> ApiTokenSummary {
+            serde_json::from_value(json!({
+                "id": "t1", "name": "agent", "prefix": "oore_1", "role": "owner",
+                "created_by": "u1", "created_by_email": "a@example.com",
+                "created_at": 1, "is_expired": false, "is_revoked": false,
+                "abilities": ["read", "build"], "project_ids": apps,
+            }))
+            .unwrap()
+        };
+        let signer = |gates: Value, apps: &[&str]| -> CurrentToken {
+            let apps: Vec<Value> = apps.iter().map(|id| json!({"id": id})).collect();
+            serde_json::from_value(json!({
+                "id": "s", "name": "s", "role": "owner", "abilities": ["read", "build", "manage"],
+                "abilities_chosen": true, "approval_abilities": gates, "apps": apps,
+                "mcp_only": false,
+            }))
+            .unwrap()
+        };
+        let refused = |gates, apps: &[&str], old_apps| {
+            signer_narrows(&signer(gates, apps), &old(old_apps)).is_some()
+        };
+        assert!(!refused(json!([]), &[], json!([])));
+        assert!(!refused(json!([]), &["a", "b"], json!(["a"])));
+        assert!(refused(json!([]), &["a"], json!([])));
+        assert!(refused(json!([]), &["a"], json!(["a", "b"])));
+        assert!(refused(json!(["build"]), &[], json!([])));
+        assert!(refused(json!(["manage"]), &[], json!([])));
+        assert!(!refused(json!(["release_manage"]), &[], json!([])));
+
+        let asked =
+            json!({"role": "owner", "abilities": ["read", "build"], "approval_abilities": []});
+        let made = json!({"role": "owner", "abilities": ["build", "read"], "approval_abilities": [], "project_ids": []});
+        assert!(same_limits(&made, &asked));
+        for (key, value) in [
+            ("project_ids", json!(["a"])),
+            ("approval_abilities", json!(["build"])),
+            ("role", json!("developer")),
+        ] {
+            let mut made = made.clone();
+            made[key] = value;
+            assert!(!same_limits(&made, &asked), "{key}");
+        }
     }
 
     #[test]

@@ -178,6 +178,11 @@ pub(crate) const CATALOG: &[CodeAdvice] = &[
     ),
     advice("payload_too_large", false, "Send a smaller body."),
     advice(
+        "idempotency_in_progress",
+        true,
+        "Send the same request with the same key again in a moment. It answers with what the first one did.",
+    ),
+    advice(
         "rate_limited",
         true,
         "Wait a little, then send the request again.",

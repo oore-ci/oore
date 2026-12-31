@@ -337,7 +337,7 @@ fn ability_of(effect: Effect) -> Ability {
 /// Why a tool that exists is not in the caller's list. An agent that read
 /// about it in a guide learns what to ask a person for.
 fn not_listed(tool: &str, needed: Ability, session: &SessionInfo) -> ToolError {
-    if session.role == "qa_viewer" {
+    if !Ability::implied_by_role(&session.role).contains(&needed) {
         ToolError::role_not_allowed(tool, &session.role)
     } else {
         ToolError::tool_not_allowed(tool, needed)

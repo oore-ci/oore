@@ -50,7 +50,7 @@ impl ToolError {
                 "This is admin data, and the token may not read it.",
                 Some(403),
                 Some(
-                    "A person gives a token the read_admin ability when making it, or ticks it when connecting the app.",
+                    "A person gives a token the read_admin ability when making it, or ticks it when connecting the app. Some of this data is also only for owners and admins.",
                 ),
             )
         }

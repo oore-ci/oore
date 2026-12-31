@@ -456,8 +456,8 @@ async fn whoami_says_what_the_token_may_do() {
         .post(format!("{}/v1/api-tokens", d.base))
         .bearer_auth(&d.dev)
         .json(&json!({
-            "name": "agent", "abilities": ["build", "release_manage"],
-            "approval_abilities": ["release_manage"], "project_ids": ["p1"],
+            "name": "agent", "abilities": ["build", "release_operate", "release_manage"],
+            "approval_abilities": ["release_operate", "release_manage"], "project_ids": ["p1"],
             "expires_at": 4_102_444_800_i64,
         }))
         .send()
@@ -474,8 +474,9 @@ async fn whoami_says_what_the_token_may_do() {
             "role": "developer",
             "token": {
                 "name": "agent",
-                "abilities": ["read", "build", "release_manage"],
-                "asks_first_for": ["release_manage"],
+                // A developer never manages releases, whatever the token holds.
+                "abilities": ["read", "build", "release_operate"],
+                "asks_first_for": ["release_operate"],
                 "only_apps": ["Kite"],
                 "expires_at": 4_102_444_800_i64,
             },
@@ -492,6 +493,17 @@ async fn whoami_says_what_the_token_may_do() {
         .unwrap();
     let me = call(&d, made["token"].as_str().unwrap(), "whoami", json!({})).await;
     assert_eq!(me["structuredContent"]["token"]["only_apps"], json!(["p1"]));
+
+    // From before abilities: over MCP it reads and builds, no more.
+    sqlx::query(
+        "UPDATE api_tokens SET abilities = NULL, approval_abilities = NULL WHERE name = 'agent'",
+    )
+    .execute(&d.pool)
+    .await
+    .unwrap();
+    let me = call(&d, made["token"].as_str().unwrap(), "whoami", json!({})).await;
+    let abilities = &me["structuredContent"]["token"]["abilities"];
+    assert_eq!(*abilities, json!(["read", "build"]));
 }
 
 #[tokio::test]
@@ -676,18 +688,14 @@ async fn release_tools_need_a_token_with_the_ability() {
         assert!(!operate.contains(&tool.to_string()), "{tool} listed");
     }
     // A tool that is not listed cannot be called either, and says why.
-    let refused = ask(
-        &d,
-        &operator,
-        &rpc(
-            "tools/call",
-            json!({"name": "resume_release", "arguments": {"release_id": "r1"}}),
-        ),
-    )
-    .await;
-    let refused = failure(&refused["result"]);
+    let release = json!({"release_id": "r1"});
+    let builder = token_with(&d, &d.dev, json!(["build"])).await;
+    let refused = failure(&call(&d, &builder, "pause_release", release.clone()).await);
     assert_eq!(refused["code"], "tool_not_allowed", "{refused}");
-    assert_eq!(refused["needs_ability"], "release_manage");
+    assert_eq!(refused["needs_ability"], "release_operate");
+    // No ability helps a developer to resume one.
+    let refused = failure(&call(&d, &operator, "resume_release", release).await);
+    assert_eq!(refused["code"], "insufficient_role", "{refused}");
     // One that does not exist stays a protocol error.
     let unknown = rpc(
         "tools/call",

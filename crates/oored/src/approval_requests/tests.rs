@@ -611,9 +611,22 @@ fn summaries_name_the_call() {
         super::summarize("PUT", "/v1/release-freezes", b""),
         "Freeze releases"
     );
+    for (fraction, percent) in [
+        ("0.025", "2.5%"),
+        ("0.07", "7%"),
+        ("0.9999", "99.99%"),
+        ("0.0004", "0.04%"),
+        ("1", "100%"),
+    ] {
+        let body = format!(r#"{{"fraction":{fraction}}}"#);
+        assert_eq!(
+            super::summarize("POST", "/v1/releases/r1/raise", body.as_bytes()),
+            format!("Raise a store release to {percent}")
+        );
+    }
     assert_eq!(
-        super::summarize("POST", "/v1/releases/r1/raise", br#"{"fraction":0.025}"#),
-        "Raise a store release to 2.5%"
+        super::summarize("POST", "/v1/releases/r1/release_now", b""),
+        "Release a store release now"
     );
     // A path that is not in the API contract still says what was asked for.
     assert_eq!(

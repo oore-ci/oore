@@ -371,13 +371,24 @@ pub(crate) fn summarize(method: &str, path: &str, body: &[u8]) -> String {
         }
         ("POST", ["v1", "releases"]) => Some("Start a store release".to_string()),
         ("POST", ["v1", "releases", _, action]) => {
-            let mut summary = format!("{} a store release", capitalize(&words(action)));
+            let mut summary = match *action {
+                "attach_schedule" => "Attach a schedule to a store release".to_string(),
+                "detach_schedule" => "Detach the schedule of a store release".to_string(),
+                "release_now" => "Release a store release now".to_string(),
+                "mark_rejected" => "Mark a store release as rejected".to_string(),
+                "mark_sent_for_review" => "Mark a store release as sent for review".to_string(),
+                "pull_from_review" => "Pull a store release from review".to_string(),
+                action => format!("{} a store release", capitalize(&words(action))),
+            };
             if *action == "raise"
                 && let Some(fraction) = serde_json::from_slice::<serde_json::Value>(body)
                     .ok()
                     .and_then(|b| b["fraction"].as_f64())
             {
-                summary.push_str(&format!(" to {}", oore_ops::text::percent(fraction)));
+                // Exact, so that nobody approves 99.99% as 100%. Rounded only
+                // to drop what floating point adds.
+                let percent = (fraction * 1e8).round() / 1e6;
+                summary.push_str(&format!(" to {percent}%"));
             }
             Some(summary)
         }
