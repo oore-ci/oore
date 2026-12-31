@@ -1288,9 +1288,33 @@ async fn identity_by(
         }))
 }
 
+/// A build whose names cannot all be resolved. Its gates still hold.
+#[derive(Debug)]
+pub(crate) struct Unresolved {
+    /// What to fix, for the user.
+    pub message: String,
+    /// What could be resolved, the approval gate and turned-off uploads above
+    /// all.
+    pub binding: Box<WorkflowBinding>,
+}
+
+impl Unresolved {
+    /// The settings could not be read, so the build waits and uploads nothing.
+    fn held(message: &str) -> Self {
+        Self {
+            message: message.to_string(),
+            binding: Box::new(WorkflowBinding {
+                approval_required: Some(true),
+                publish_disabled: true,
+                ..WorkflowBinding::default()
+            }),
+        }
+    }
+}
+
 /// Resolve the identities a build of `workflow` signs with: the pipeline's
 /// workflow settings first, then the names the file gives in `signing`.
-/// `Err` is a message for the user: a name the library does not hold, an
+/// `Err` has a message for the user: a name the library does not hold, an
 /// identity of the wrong kind, or an ad hoc identity for an App Store upload.
 pub(crate) async fn resolve_workflow_binding(
     pool: &SqlitePool,
@@ -1300,13 +1324,13 @@ pub(crate) async fn resolve_workflow_binding(
     file_signing: &SigningSpec,
     needs_app_store_export: bool,
     environments: &[PlannedPublish<EnvironmentPublishSpec>],
-) -> Result<WorkflowBinding, String> {
+) -> Result<WorkflowBinding, Unresolved> {
     let settings = match workflow {
         Some(workflow) => load_workflow_settings(pool, pipeline_id, workflow)
             .await
             .map_err(|e| {
                 error!(error = %e, "failed to load workflow settings");
-                "Failed to load the workflow settings".to_string()
+                Unresolved::held("Failed to load the workflow settings")
             })?,
         None => None,
     }
@@ -1322,6 +1346,9 @@ pub(crate) async fn resolve_workflow_binding(
         ..WorkflowBinding::default()
     };
     binding.app_store_upload = needs_app_store_export && !binding.publish_disabled;
+    // The first name that cannot be resolved. The rest are still looked up, so
+    // that every approval the build needs is known.
+    let mut problem: Option<String> = None;
     // A key that fails the file's own checks fails the publish step instead.
     for planned in environments.iter().filter(|p| p.error.is_none()) {
         let key = &planned.spec.environment;
@@ -1336,25 +1363,27 @@ pub(crate) async fn resolve_workflow_binding(
         .await
         .map_err(|e| {
             error!(error = %e, "failed to load an environment");
-            "Failed to load the app's environments".to_string()
+            Unresolved::held("Failed to load the app's environments")
         })?;
         let Some((id, store, approval_required)) = row else {
-            return Err(format!(
+            problem.get_or_insert_with(|| format!(
                 "{scope} publishes {platform} to the environment '{key}', which this app does not have; add it as a track with `oore api create_project_environment`, or fix {}",
                 planned.source
             ));
+            continue;
         };
         let expected = match planned.spec.platform {
             oore_contract::BuildPlatform::Ios => "app_store",
             _ => "google_play",
         };
         if store != expected {
-            return Err(format!(
+            problem.get_or_insert_with(|| format!(
                 "{scope} publishes {platform} to the environment '{key}', which releases to {}; pick an environment on {} for {}",
                 store_label(&store),
                 store_label(expected),
                 planned.source
             ));
+            continue;
         }
         if binding.publish_disabled {
             continue;
@@ -1389,10 +1418,10 @@ pub(crate) async fn resolve_workflow_binding(
         }
         .map_err(|e| {
             error!(error = %e, "failed to load a signing identity");
-            "Failed to load the signing identities".to_string()
+            Unresolved::held("Failed to load the signing identities")
         })?;
         let Some(identity) = lookup else {
-            return Err(match named {
+            problem.get_or_insert_with(|| match named {
                 Some(name) if picked.is_none() => format!(
                     "{scope} signs {platform} with '{name}', which is not in the project's signing identities; add it under Signing files on the app's Settings tab, or fix signing.{platform}"
                 ),
@@ -1400,29 +1429,64 @@ pub(crate) async fn resolve_workflow_binding(
                     "{scope}'s {platform} signing files were deleted; add them again on the app's Settings tab, and name them under `signing` in `.oore.yaml`"
                 ),
             });
+            continue;
         };
         if identity.kind != kind {
-            return Err(format!(
-                "{scope} signs {platform} with '{}', which is an {} identity",
-                named.unwrap_or("the picked identity"),
-                identity.kind.as_str()
-            ));
+            problem.get_or_insert_with(|| {
+                format!(
+                    "{scope} signs {platform} with '{}', which is an {} identity",
+                    named.unwrap_or("the picked identity"),
+                    identity.kind.as_str()
+                )
+            });
+            continue;
         }
         if kind == SigningIdentityKind::IosDistribution
             && needs_app_store_export
             && !binding.publish_disabled
             && identity.export_method == Some(IosExportMethod::AdHoc)
         {
-            return Err(format!(
+            problem.get_or_insert_with(|| format!(
                 "{scope} uploads to App Store Connect, but its iOS signing identity holds ad hoc profiles; use an identity with App Store profiles"
             ));
+            continue;
         }
         match platform {
             "android" => binding.android_identity_id = Some(identity.id),
             _ => binding.ios_identity_id = Some(identity.id),
         }
     }
-    Ok(binding)
+    match problem {
+        None => Ok(binding),
+        Some(message) => Err(Unresolved {
+            message,
+            binding: Box::new(binding),
+        }),
+    }
+}
+
+/// The strictest gates a pipeline saved for any of its workflows, for a build
+/// whose workflow is not known because its file could not be read.
+pub(crate) async fn strictest_gates(
+    pool: &SqlitePool,
+    pipeline_id: &str,
+) -> Result<WorkflowBinding, Unresolved> {
+    let (approval, publish_disabled): (bool, bool) = sqlx::query_as(
+        "SELECT COALESCE(MAX(approval_required = 1), 0), COALESCE(MAX(publish_enabled = 0), 0) \
+         FROM pipeline_workflow_settings WHERE pipeline_id = ?1",
+    )
+    .bind(pipeline_id)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| {
+        error!(error = %e, "failed to load workflow settings");
+        Unresolved::held("Failed to load the workflow settings")
+    })?;
+    Ok(WorkflowBinding {
+        approval_required: approval.then_some(true),
+        publish_disabled,
+        ..WorkflowBinding::default()
+    })
 }
 
 async fn snapshot_identity(
@@ -1956,7 +2020,8 @@ mod tests {
             &[],
         )
         .await
-        .unwrap_err();
+        .unwrap_err()
+        .message;
         assert!(
             err.contains("'elsewhere', which is not in the project's signing identities"),
             "{err}"
@@ -1971,7 +2036,8 @@ mod tests {
             &[],
         )
         .await
-        .unwrap_err();
+        .unwrap_err()
+        .message;
         assert!(err.contains("holds ad hoc profiles"), "{err}");
         let err = resolve_workflow_binding(
             &pool,
@@ -1983,7 +2049,8 @@ mod tests {
             &[],
         )
         .await
-        .unwrap_err();
+        .unwrap_err()
+        .message;
         assert!(err.contains("ios_distribution identity"), "{err}");
 
         // Workflow settings replace the file's names and can stop publishing.
@@ -2295,14 +2362,26 @@ mod tests {
             bind(vec![env(BuildPlatform::Android, "staging")])
                 .await
                 .unwrap_err()
+                .message
                 .contains("'staging', which this app does not have")
         );
         assert!(
             bind(vec![env(BuildPlatform::Ios, "beta")])
                 .await
                 .unwrap_err()
+                .message
                 .contains("which releases to Google Play; pick an environment on the App Store")
         );
+
+        // A name that cannot be resolved does not lift another one's approval.
+        let unresolved = bind(vec![
+            env(BuildPlatform::Ios, "gone"),
+            env(BuildPlatform::Android, "production"),
+        ])
+        .await
+        .unwrap_err();
+        assert!(unresolved.message.contains("'gone'"));
+        assert_eq!(unresolved.binding.approval_required, Some(true));
 
         let mut snapshot = serde_json::json!({});
         bind(vec![

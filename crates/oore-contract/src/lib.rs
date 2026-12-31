@@ -4986,7 +4986,12 @@ pub fn parse_vm_image_yaml(raw: &str) -> Result<VmImageConfig, String> {
         ));
     }
     if let Some(base) = &config.base
-        && (base.trim().is_empty() || base.chars().any(char::is_whitespace))
+        && (base.is_empty()
+            // It starts with a letter or digit, as every image name does.
+            || !base.starts_with(|c: char| c.is_ascii_alphanumeric())
+            || !base
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '/' | ':' | '@')))
     {
         errors.push("base must be a Tart image name or OCI reference".to_string());
     }
@@ -6015,6 +6020,10 @@ pub struct GooglePlayPublishConfig {
     /// `fastlane/metadata/android`. Sent with every upload.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub listing_dir: Option<String>,
+    /// Upload the listing's pictures too. Only `.oore.yaml` turns it on, in
+    /// the runner, so it is never sent or stored.
+    #[serde(skip)]
+    pub screenshots: bool,
     /// Upload R8/ProGuard `mapping.txt` when the build produced one.
     #[serde(default = "default_true")]
     pub upload_mapping: bool,
@@ -6076,6 +6085,7 @@ impl GooglePlayPublishConfig {
             release_notes_locale: default_release_notes_locale(),
             release_notes_dir: None,
             listing_dir: None,
+            screenshots: false,
             upload_mapping: true,
             in_app_update_priority: None,
             rollout_policy: None,
@@ -7487,6 +7497,14 @@ pub struct AppStoreReleaseNote {
     pub whats_new: String,
 }
 
+/// The `kind` in the metadata of the build artifact that carries App Store
+/// screenshots from the runner to the daemon: a tar file with
+/// `<language>/<ScreenshotDisplayType>/<file>` entries in store order.
+pub const APP_STORE_SCREENSHOTS_KIND: &str = "app_store_screenshots";
+/// The largest App Store screenshot Oore sends. Apple names no limit; a
+/// lossless one of the largest iPad is about 15 MB.
+pub const MAX_APP_STORE_SCREENSHOT_BYTES: u64 = 50 * 1024 * 1024;
+
 /// One language of an App Store listing, read from the repository. Absent
 /// fields are left as they are in App Store Connect.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -7554,6 +7572,10 @@ pub struct AppStorePublishConfig {
     /// `fastlane/metadata`. Each submitted version gets it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub listing_dir: Option<String>,
+    /// Upload the listing's pictures too. Only `.oore.yaml` turns it on, in
+    /// the runner, so it is never sent or stored.
+    #[serde(skip)]
+    pub screenshots: bool,
     /// The listing the runner read from `listing_dir` for this upload.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub listing: Vec<AppStoreListing>,
@@ -10072,6 +10094,19 @@ mod tests {
         assert!(super::parse_vm_image_yaml("version: 1\nbrew: ['jq; rm -rf /']\n").is_err());
         assert!(super::parse_vm_image_yaml("version: 2\n").is_err());
         assert!(super::parse_vm_image_yaml("version: 1\nflutter: 3.47.7\n").is_err());
+        for base in [
+            "ghcr.io/cirruslabs/macos-tahoe-base@sha256:4aaa751fa7538902d73c767f27a066fc",
+            "my-base_1.2",
+        ] {
+            let file = format!("version: 1\nbase: '{base}'\n");
+            assert!(super::parse_vm_image_yaml(&file).is_ok(), "{base}");
+        }
+        for base in [
+            "--help", "-x", "", "a b", "base;id", "$(id)", "../vm", ".hidden",
+        ] {
+            let file = format!("version: 1\nbase: '{base}'\n");
+            assert!(super::parse_vm_image_yaml(&file).is_err(), "{base}");
+        }
     }
 
     #[test]
@@ -10576,6 +10611,7 @@ pub(crate) mod publish_test_helpers {
             release_notes_locale: "en-US".to_string(),
             release_notes_dir: None,
             listing_dir: None,
+            screenshots: false,
             upload_mapping: true,
             in_app_update_priority: None,
             rollout_policy: None,
@@ -10600,6 +10636,7 @@ pub(crate) mod publish_test_helpers {
             earliest_release_date: None,
             release_notes_dir: None,
             listing_dir: None,
+            screenshots: false,
             listing: Vec::new(),
             cancel_previous_submission: false,
             preflight: PublishPreflight::default(),

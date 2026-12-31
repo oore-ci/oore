@@ -30,7 +30,7 @@ fn next_ipa() -> Ipa {
 
 /// A `.oore.yaml` whose iOS build writes the stand-in IPA and publishes as
 /// `publish` says: the YAML of the target's `publish`.
-fn pipeline_that_builds(ipa: &Ipa, publish: &str) -> String {
+pub fn pipeline_that_builds(ipa: &Ipa, publish: &str) -> String {
     let lines: Vec<String> = stand_in_ipa(ipa)
         .lines()
         .map(|line| format!("'{line}'"))
@@ -64,15 +64,28 @@ async fn with_a_real_runner(publish: &str) -> Stage {
 }
 
 async fn with_a_real_runner_and_key(publish: &str, role: Role) -> Stage {
-    let file = pipeline_that_builds(&next_ipa(), publish);
-    let stage = Stage::start_with_files(
-        &[
-            (".oore.yaml", file.as_bytes()),
-            ("notes/en-US.txt", b"Faster sync.\n"),
-        ],
+    start(
+        publish,
+        &[(
+            "notes/en-US.txt",
+            b"Faster sync.
+",
+        )],
         role,
     )
-    .await;
+    .await
+}
+
+/// The same, with `files` in the repository beside its `.oore.yaml`.
+pub async fn with_files_and_a_real_runner(publish: &str, files: &[(&str, &[u8])]) -> Stage {
+    start(publish, files, Role::Admin).await
+}
+
+async fn start(publish: &str, files: &[(&str, &[u8])], role: Role) -> Stage {
+    let file = pipeline_that_builds(&next_ipa(), publish);
+    let mut all: Vec<(&str, &[u8])> = vec![(".oore.yaml", file.as_bytes())];
+    all.extend(files);
+    let stage = Stage::start_with_files(&all, role).await;
     stage.apple.add_live_version(&stage.apple_app, "1.0.0", "1");
     let runner = runner_for_ios(&stage.oore, &stage.owner).await;
     write_fake_xcrun(&runner.tools_dir, &stage.apple);
@@ -80,28 +93,28 @@ async fn with_a_real_runner_and_key(publish: &str, role: Role) -> Stage {
 }
 
 /// Runs the pipeline to its end.
-async fn build(stage: &Stage) -> Build {
+pub async fn build(stage: &Stage) -> Build {
     let build = stage.owner.start_build(&stage.app, &stage.pipeline).await;
     stage.owner.wait_for_build_to_end(&build.id).await
 }
 
-async fn log_of(stage: &Stage, build: &Build) -> String {
+pub async fn log_of(stage: &Stage, build: &Build) -> String {
     stage.owner.build_log(&build.id).await.join("\n")
 }
 
 /// The one release Oore recorded for a build.
-async fn release_of(stage: &Stage, build: &Build) -> Value {
+pub async fn release_of(stage: &Stage, build: &Build) -> Value {
     let releases = stage.owner.releases_of_build(&build.id).await;
     assert_eq!(releases.len(), 1, "one release for the build: {releases:?}");
     releases[0].clone()
 }
 
-fn left_processing(release: &Value) -> bool {
+pub fn left_processing(release: &Value) -> bool {
     release["state"] != "processing"
 }
 
 /// How often the runner ran `altool --upload-app` and reached Apple.
-fn uploads(stage: &Stage) -> usize {
+pub fn uploads(stage: &Stage) -> usize {
     stage
         .apple
         .served

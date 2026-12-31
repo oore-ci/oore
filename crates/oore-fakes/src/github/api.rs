@@ -378,6 +378,11 @@ impl State {
                 if let Some(seconds) = retry_after {
                     refusal.headers.push(("retry-after", seconds.to_string()));
                 }
+                if let Some(seconds) = retry_after
+                    && std::mem::take(&mut self.secondary_from_first_refusal)
+                {
+                    self.secondary = Some((Some(now + seconds as i64), retry_after));
+                }
                 return Err(refusal);
             }
         }
@@ -409,6 +414,11 @@ impl State {
         };
         if self.window(&bucket.0).used >= bucket.1 {
             *counts = false;
+            if let Some(seconds) = self.rates_from_first_refusal.remove(&bucket.0)
+                && let Some(window) = self.rates.get_mut(&bucket.0)
+            {
+                window.reset_at = now + seconds;
+            }
             return Err(error(
                 limited_status,
                 &format!("API rate limit exceeded for {whose}."),
