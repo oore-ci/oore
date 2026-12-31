@@ -768,6 +768,19 @@ async fn enabling_someone_who_never_signed_in_restores_the_invitation() {
 }
 
 #[tokio::test]
+async fn an_email_is_invited_once_however_it_is_capitalised() {
+    let daemon = daemon().await;
+    for (email, expected) in [("Dana@example.com", 201), ("dana@EXAMPLE.com", 409)] {
+        let body = serde_json::json!({ "email": email, "role": "developer" });
+        let (status, answer) = daemon
+            .inner
+            .request("POST", Some(&daemon.owner), "/v1/users/invite", Some(body))
+            .await;
+        assert_eq!(status, expected, "{answer}");
+    }
+}
+
+#[tokio::test]
 async fn an_empty_description_or_branch_clears_it() {
     let daemon = daemon().await;
     let patch = async |body: Value| {

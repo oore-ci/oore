@@ -15,4 +15,4 @@ From a terminal: `oore user invite dana@example.com --role developer --app Kite`
 
 More apps later: the app's **Settings > Access > Add**, or `oore app member add dana@example.com --app Kite`. To end all access: `oore user disable dana@example.com`.
 
-Who has access: `[list_users]`, and per app `[list_project_members]`.
+Who has access: `oore user list`, and per app `oore app member list --app Kite`. For agents: `[list_users]` and `[list_project_members]`.

@@ -20,10 +20,11 @@ pub(crate) struct ApprovalArgs {
 enum ApprovalSubcommand {
     /// List the calls that wait for a person. A token sees its own.
     List(ListArgs),
-    /// Let a waiting call run once, as the token that asked.
-    Approve(DecideArgs),
+    /// Let a waiting call run once, as the token that asked. Asks in a
+    /// terminal, so a script or an agent cannot answer for you.
+    Approve(ApproveArgs),
     /// Refuse a waiting call.
-    Deny(DecideArgs),
+    Deny(DenyArgs),
 }
 
 #[derive(Debug, Args)]
@@ -41,7 +42,20 @@ struct ListArgs {
 }
 
 #[derive(Debug, Args)]
-struct DecideArgs {
+struct ApproveArgs {
+    /// The request's ID, from `oore approval list`.
+    approval_request_id: String,
+
+    #[command(flatten)]
+    connection: ApiConnectionArgs,
+
+    /// Print the answered request as JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct DenyArgs {
     /// The request's ID, from `oore approval list`.
     approval_request_id: String,
 
@@ -60,8 +74,19 @@ struct DecideArgs {
 pub(crate) async fn handle(args: ApprovalArgs) -> anyhow::Result<()> {
     match args.command {
         ApprovalSubcommand::List(args) => list(args).await,
-        ApprovalSubcommand::Approve(args) => decide(args, true).await,
-        ApprovalSubcommand::Deny(args) => decide(args, false).await,
+        ApprovalSubcommand::Approve(args) => {
+            if !std::io::stdin().is_terminal() {
+                return Err(CliError::usage("a person approves this, in a terminal")
+                    .with_hint("Or open Approvals in Oore.")
+                    .into());
+            }
+            let api = Api::connect(&args.connection)?;
+            decide(&api, &args.approval_request_id, true, false, args.json).await
+        }
+        ApprovalSubcommand::Deny(args) => {
+            let api = Api::connect(&args.connection)?;
+            decide(&api, &args.approval_request_id, false, args.yes, args.json).await
+        }
     }
 }
 
@@ -161,14 +186,13 @@ fn outcome(request: &ApprovalRequest) -> anyhow::Result<()> {
     Err(anyhow::Error::from(error).context("you approved it, but it did not work"))
 }
 
-async fn decide(args: DecideArgs, approve: bool) -> anyhow::Result<()> {
-    let api = Api::connect(&args.connection)?;
-    let id = args.approval_request_id.trim();
+async fn decide(api: &Api, id: &str, approve: bool, yes: bool, json: bool) -> anyhow::Result<()> {
+    let id = id.trim();
     let what = "approval request";
-    let request = get(&api, api_url(&api, &["approval-requests", id])?, what).await?;
+    let request = get(api, api_url(api, &["approval-requests", id])?, what).await?;
     let request: ApprovalRequest = decode(&request, what)?;
     // With --json, stderr is for the error object alone, unless it asks.
-    if !args.json || (!args.yes && std::io::stdin().is_terminal()) {
+    if !json || (!yes && std::io::stdin().is_terminal()) {
         let _ = write!(std::io::stderr(), "{}", describe(&request));
     }
     let question = if approve {
@@ -176,16 +200,16 @@ async fn decide(args: DecideArgs, approve: bool) -> anyhow::Result<()> {
     } else {
         "Refuse this call?"
     };
-    confirm(args.yes, question)?;
+    confirm(yes, question)?;
     let verb = if approve { "approve" } else { "deny" };
-    let url = api_url(&api, &["approval-requests", id, verb])?;
+    let url = api_url(api, &["approval-requests", id, verb])?;
     let what = format!("approval request {verb}");
-    let answered = call(&api, reqwest::Method::POST, url, None, &what).await?;
+    let answered = call(api, reqwest::Method::POST, url, None, &what).await?;
     let request: ApprovalRequest = decode(&answered, &what)?;
     if approve {
         outcome(&request)?;
     }
-    if args.json {
+    if json {
         return print_json(&answered);
     }
     let said = if approve {

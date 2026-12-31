@@ -5,12 +5,13 @@ use clap::{Args, Subcommand, ValueEnum};
 use oore_contract::{
     AddProjectMemberResponse, CreateServiceAccountResponse, InviteUserResponse, ListUsersResponse,
     ProjectMember, ProjectMemberCandidate, UpdateProjectMemberResponse, UpdateUserRoleResponse,
-    User, UserKind,
+    User,
 };
 use reqwest::Method;
 use serde_json::{Value, json};
 
 use crate::admin_api::{api_url, call, confirm, decode, get, get_all, print_json, print_table};
+use crate::approval_wait::wait_for_approval;
 use crate::build_commands::{Api, ApiConnectionArgs};
 use crate::cli_contract::{CliError, exit};
 
@@ -123,6 +124,10 @@ struct InviteArgs {
     #[command(flatten)]
     connection: ApiConnectionArgs,
 
+    /// If a person must approve this first, wait for the answer.
+    #[arg(long)]
+    wait: bool,
+
     /// Print the user and their app memberships as JSON.
     #[arg(long)]
     json: bool,
@@ -139,6 +144,10 @@ struct CreateServiceAccountArgs {
 
     #[command(flatten)]
     connection: ApiConnectionArgs,
+
+    /// If a person must approve this first, wait for the answer.
+    #[arg(long)]
+    wait: bool,
 
     /// Print the account as JSON.
     #[arg(long)]
@@ -157,6 +166,10 @@ struct UserSetRoleArgs {
     #[command(flatten)]
     connection: ApiConnectionArgs,
 
+    /// If a person must approve this first, wait for the answer.
+    #[arg(long)]
+    wait: bool,
+
     /// Print the user as JSON.
     #[arg(long)]
     json: bool,
@@ -174,6 +187,10 @@ struct DisableArgs {
     #[command(flatten)]
     connection: ApiConnectionArgs,
 
+    /// If a person must approve this first, wait for the answer.
+    #[arg(long)]
+    wait: bool,
+
     /// Print `{"disabled": true}` as JSON.
     #[arg(long)]
     json: bool,
@@ -186,6 +203,10 @@ struct EnableArgs {
 
     #[command(flatten)]
     connection: ApiConnectionArgs,
+
+    /// If a person must approve this first, wait for the answer.
+    #[arg(long)]
+    wait: bool,
 
     /// Print the user as JSON.
     #[arg(long)]
@@ -242,6 +263,10 @@ struct MemberAddArgs {
     #[command(flatten)]
     connection: ApiConnectionArgs,
 
+    /// If a person must approve this first, wait for the answer.
+    #[arg(long)]
+    wait: bool,
+
     /// Print the membership as JSON.
     #[arg(long)]
     json: bool,
@@ -263,6 +288,10 @@ struct MemberSetRoleArgs {
     #[command(flatten)]
     connection: ApiConnectionArgs,
 
+    /// If a person must approve this first, wait for the answer.
+    #[arg(long)]
+    wait: bool,
+
     /// Print the membership as JSON.
     #[arg(long)]
     json: bool,
@@ -283,6 +312,10 @@ struct MemberRemoveArgs {
 
     #[command(flatten)]
     connection: ApiConnectionArgs,
+
+    /// If a person must approve this first, wait for the answer.
+    #[arg(long)]
+    wait: bool,
 
     /// Print `{"removed": true}` as JSON.
     #[arg(long)]
@@ -316,17 +349,17 @@ trait Named {
     fn email(&self) -> &str;
     fn name(&self) -> Option<&str>;
 
-    /// The email, or a service account's name.
-    fn label(&self) -> &str {
+    fn is_service_account(&self) -> bool {
+        self.email().starts_with("service-account+") && self.email().ends_with("@oore.invalid")
+    }
+
+    /// The email, or which service account it is.
+    fn label(&self) -> String {
         match self.name() {
-            Some(name) if is_service_account(self.email()) => name,
-            _ => self.email(),
+            Some(name) if self.is_service_account() => format!("service account {name}"),
+            _ => self.email().to_string(),
         }
     }
-}
-
-fn is_service_account(email: &str) -> bool {
-    email.starts_with("service-account+") && email.ends_with("@oore.invalid")
 }
 
 impl Named for User {
@@ -365,15 +398,55 @@ impl Named for ProjectMemberCandidate {
     }
 }
 
-/// The one `wanted` names. A person's display name does not count: anyone can
-/// choose theirs.
-fn pick<T: Named>(people: Vec<T>, wanted: &str) -> Option<T> {
+/// The one `wanted` names. An ID or an email never matches a name, which can
+/// be made to look like someone else's; nor does a person's own name.
+fn pick<T: Named>(people: Vec<T>, wanted: &str) -> anyhow::Result<Option<T>> {
     let wanted = wanted.trim();
-    people.into_iter().find(|person| {
-        person.user_id() == wanted
-            || person.email().eq_ignore_ascii_case(wanted)
-            || (is_service_account(person.email()) && person.label().eq_ignore_ascii_case(wanted))
-    })
+    let is_id = uuid::Uuid::parse_str(wanted).is_ok();
+    let same = |person: &T| {
+        if is_id {
+            person.user_id().eq_ignore_ascii_case(wanted)
+        } else if wanted.contains('@') {
+            person.email().eq_ignore_ascii_case(wanted)
+        } else {
+            person.is_service_account()
+                && person
+                    .name()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(wanted))
+        }
+    };
+    let mut found: Vec<T> = people.into_iter().filter(same).collect();
+    // Two accounts can differ only in the case of their email.
+    if found.len() > 1
+        && let Some(exact) = found.iter().position(|person| person.email() == wanted)
+    {
+        return Ok(Some(found.swap_remove(exact)));
+    }
+    if found.len() > 1 {
+        let ids: Vec<&str> = found.iter().map(Named::user_id).collect();
+        let message = format!("several accounts match {wanted}: {}", ids.join(", "));
+        return Err(CliError::new(exit::FAILED, "ambiguous_name", message)
+            .with_hint("Pass the ID.")
+            .into());
+    }
+    Ok(found.pop())
+}
+
+/// Refuses text that would make a list or a prompt say something else.
+fn plain(text: &str, what: &str) -> anyhow::Result<String> {
+    let text = text.trim();
+    if text.is_empty() || text.chars().any(char::is_control) {
+        return Err(CliError::usage(format!("{what} is empty or has control characters")).into());
+    }
+    Ok(text.to_string())
+}
+
+/// A tester can only be a viewer in an app.
+fn check_app_role(account_role: &str, role: AppRole) -> anyhow::Result<()> {
+    if account_role == "qa_viewer" && role != AppRole::Viewer {
+        return Err(CliError::usage("a tester (qa-viewer) can only be a viewer in an app").into());
+    }
+    Ok(())
 }
 
 fn not_found(code: &str, message: String, hint: &str) -> anyhow::Error {
@@ -386,7 +459,7 @@ async fn find_user(api: &Api, wanted: &str) -> anyhow::Result<User> {
     let what = "user lookup";
     let listed = get_all(api, api_url(api, &["users"])?, "users", what).await?;
     let users: Vec<User> = decode(&listed["users"], what)?;
-    pick(users, wanted).ok_or_else(|| {
+    pick(users, wanted)?.ok_or_else(|| {
         not_found(
             "user_not_found",
             format!("no user {} on this Oore", wanted.trim()),
@@ -402,7 +475,7 @@ async fn members(api: &Api, app_id: &str) -> anyhow::Result<Vec<ProjectMember>> 
 }
 
 async fn find_member(api: &Api, app_id: &str, wanted: &str) -> anyhow::Result<ProjectMember> {
-    pick(members(api, app_id).await?, wanted).ok_or_else(|| {
+    pick(members(api, app_id).await?, wanted)?.ok_or_else(|| {
         not_found(
             "member_not_found",
             format!("{} was not added to this app", wanted.trim()),
@@ -450,27 +523,49 @@ async fn list_users(args: UserListArgs) -> anyhow::Result<()> {
                 (_, Some(count)) => count.to_string(),
                 (_, None) => "-".to_string(),
             };
-            let kind = match user.kind {
-                UserKind::Person => "person",
-                UserKind::Service => "service account",
-            };
             vec![
                 user.id.clone(),
-                user.label().to_string(),
+                user.label(),
                 user.role.clone(),
                 user.status.clone(),
-                kind.to_string(),
                 apps,
             ]
         })
         .collect();
-    print_table(&["ID", "USER", "ROLE", "STATUS", "KIND", "APPS"], &rows);
+    print_table(&["ID", "USER", "ROLE", "STATUS", "APPS"], &rows);
     Ok(())
 }
 
+/// What to do next when the invitation itself did not go through.
+fn explain_invite(error: anyhow::Error, email: &str, apps: &[String]) -> anyhow::Error {
+    match error.downcast::<CliError>() {
+        Ok(refused) if refused.code == "email_exists" => refused
+            .with_hint(
+                "Give them an app with `oore app member add`, change what they may do with \
+                 `oore user set-role`, or let them back in with `oore user enable`.",
+            )
+            .into(),
+        Ok(held) if held.code == "waiting_for_approval" && !apps.is_empty() => {
+            let hint = format!(
+                "Only the invitation waits. Once a person approves it, add {email} to {} with \
+                 `oore app member add`. With --wait this command does both.",
+                apps.join(", ")
+            );
+            held.with_hint(hint).into()
+        }
+        Ok(other) => other.into(),
+        Err(error) => error,
+    }
+}
+
 async fn invite(args: InviteArgs) -> anyhow::Result<()> {
+    wait_for_approval(args.wait);
     if args.role == AccountRole::Admin && !args.apps.is_empty() {
         return Err(CliError::usage("an admin opens every app; leave out --app").into());
+    }
+    let email = plain(&args.email, "the email")?;
+    if email.contains([',', ' ']) {
+        return Err(CliError::usage("invite one email at a time").into());
     }
     let api = Api::connect(&args.connection)?;
     // Every app is found before anyone is invited.
@@ -481,22 +576,31 @@ async fn invite(args: InviteArgs) -> anyhow::Result<()> {
             app_ids.push((id, app));
         }
     }
-    let body = json!({ "email": args.email.trim(), "role": args.role.as_str() });
+    let body = json!({ "email": email, "role": args.role.as_str() });
     let url = api_url(&api, &["users", "invite"])?;
-    let invited = call(&api, Method::POST, url, Some(&body), "invitation").await?;
+    let invited = call(&api, Method::POST, url, Some(&body), "invitation").await;
+    let invited = invited.map_err(|error| explain_invite(error, &email, &args.apps))?;
     let user = decode::<InviteUserResponse>(&invited, "invitation")?.user;
 
     let role = AppRole::usual_for(args.role.as_str());
     let mut memberships = Vec::new();
+    let mut missed = Vec::new();
+    let mut failure = None;
     for (app_id, app) in &app_ids {
-        let added = add_to_app(&api, app_id, &user.id, role).await;
-        let mut added = added.map_err(|error| {
-            error.context(format!(
-                "{} is invited, but was not added to {app}; finish with `oore app member add`",
-                user.email
-            ))
-        })?;
-        memberships.push(added["member"].take());
+        match add_to_app(&api, app_id, &user.id, role).await {
+            Ok(mut added) => memberships.push(added["member"].take()),
+            Err(error) => {
+                missed.push(*app);
+                failure.get_or_insert(error);
+            }
+        }
+    }
+    if let Some(error) = failure {
+        return Err(error.context(format!(
+            "{} is invited, but was not added to {}; run `oore app member add` for each",
+            user.email,
+            missed.join(", ")
+        )));
     }
     if args.json {
         return print_json(&json!({ "user": invited["user"], "members": memberships }));
@@ -518,8 +622,10 @@ async fn invite(args: InviteArgs) -> anyhow::Result<()> {
 }
 
 async fn create_service_account(args: CreateServiceAccountArgs) -> anyhow::Result<()> {
+    wait_for_approval(args.wait);
     let api = Api::connect(&args.connection)?;
-    let body = json!({ "name": args.name.trim(), "role": args.role.as_str() });
+    let name = plain(&args.name, "the name")?;
+    let body = json!({ "name": name, "role": args.role.as_str() });
     let what = "service account";
     let url = api_url(&api, &["service-accounts"])?;
     let created = call(&api, Method::POST, url, Some(&body), what).await?;
@@ -527,7 +633,7 @@ async fn create_service_account(args: CreateServiceAccountArgs) -> anyhow::Resul
         return print_json(&created);
     }
     let user = decode::<CreateServiceAccountResponse>(&created, what)?.user;
-    println!("Created service account {} ({}).", user.label(), user.id);
+    println!("Created {} ({}).", user.label(), user.id);
     println!(
         "Give it a token with `oore token create --name <NAME> --service-account {}`.",
         user.id
@@ -536,6 +642,7 @@ async fn create_service_account(args: CreateServiceAccountArgs) -> anyhow::Resul
 }
 
 async fn set_user_role(args: UserSetRoleArgs) -> anyhow::Result<()> {
+    wait_for_approval(args.wait);
     let api = Api::connect(&args.connection)?;
     let user = find_user(&api, &args.user).await?;
     let body = json!({ "role": args.role.as_str() });
@@ -555,6 +662,7 @@ async fn set_user_role(args: UserSetRoleArgs) -> anyhow::Result<()> {
 }
 
 async fn disable(args: DisableArgs) -> anyhow::Result<()> {
+    wait_for_approval(args.wait);
     let api = Api::connect(&args.connection)?;
     let user = find_user(&api, &args.user).await?;
     let question = format!(
@@ -572,6 +680,7 @@ async fn disable(args: DisableArgs) -> anyhow::Result<()> {
 }
 
 async fn enable(args: EnableArgs) -> anyhow::Result<()> {
+    wait_for_approval(args.wait);
     let api = Api::connect(&args.connection)?;
     let user = find_user(&api, &args.user).await?;
     let url = api_url(&api, &["users", &user.id, "enable"])?;
@@ -601,8 +710,12 @@ async fn list_members(args: MemberListArgs) -> anyhow::Result<()> {
         .map(|member| {
             vec![
                 member.user_id.clone(),
-                member.label().to_string(),
-                member.role.to_string(),
+                member.label(),
+                match member.user_role.as_str() {
+                    "owner" | "admin" => format!("every app, as {}", member.user_role),
+                    "qa_viewer" => AppRole::Viewer.as_str().to_string(),
+                    _ => member.role.to_string(),
+                },
             ]
         })
         .collect();
@@ -611,6 +724,7 @@ async fn list_members(args: MemberListArgs) -> anyhow::Result<()> {
 }
 
 async fn add_member(args: MemberAddArgs) -> anyhow::Result<()> {
+    wait_for_approval(args.wait);
     let api = Api::connect(&args.connection)?;
     let app_id = crate::ops::app_id(&api, &args.app).await?;
     let what = "app member lookup";
@@ -618,8 +732,8 @@ async fn add_member(args: MemberAddArgs) -> anyhow::Result<()> {
     let url = api_url(&api, &["projects", &app_id, "members", "candidates"])?;
     let listed = get(&api, url, what).await?;
     let candidates: Vec<ProjectMemberCandidate> = decode(&listed["candidates"], what)?;
-    let Some(user) = pick(candidates, &args.user) else {
-        if let Some(member) = pick(members(&api, &app_id).await?, &args.user) {
+    let Some(user) = pick(candidates, &args.user)? else {
+        if let Some(member) = pick(members(&api, &app_id).await?, &args.user)? {
             let message = format!(
                 "{} is already {} in {}",
                 member.label(),
@@ -627,7 +741,7 @@ async fn add_member(args: MemberAddArgs) -> anyhow::Result<()> {
                 args.app
             );
             return Err(CliError::new(exit::FAILED, "already_member", message)
-                .with_hint("Change it with `oore app member set-role`.")
+                .with_hint("Change the role with `oore app member set-role`. If they are disabled, `oore user enable` lets them back in.")
                 .into());
         }
         return Err(not_found(
@@ -637,6 +751,7 @@ async fn add_member(args: MemberAddArgs) -> anyhow::Result<()> {
         ));
     };
     let role = args.role.unwrap_or(AppRole::usual_for(&user.role));
+    check_app_role(&user.role, role)?;
     let added = add_to_app(&api, &app_id, &user.id, role).await?;
     if args.json {
         return print_json(&added);
@@ -652,9 +767,21 @@ async fn add_member(args: MemberAddArgs) -> anyhow::Result<()> {
 }
 
 async fn set_member_role(args: MemberSetRoleArgs) -> anyhow::Result<()> {
+    wait_for_approval(args.wait);
     let api = Api::connect(&args.connection)?;
     let app_id = crate::ops::app_id(&api, &args.app).await?;
     let member = find_member(&api, &app_id, &args.user).await?;
+    check_app_role(&member.user_role, args.role)?;
+    if matches!(member.user_role.as_str(), "owner" | "admin") {
+        let message = format!(
+            "{} is an {} and opens every app",
+            member.label(),
+            member.user_role
+        );
+        return Err(CliError::new(exit::FAILED, "invalid_user", message)
+            .with_hint("Change what they may do with `oore user set-role`.")
+            .into());
+    }
     let body = json!({ "role": args.role.as_str() });
     let url = api_url(&api, &["projects", &app_id, "members", &member.user_id])?;
     let what = "app member role";
@@ -674,6 +801,7 @@ async fn set_member_role(args: MemberSetRoleArgs) -> anyhow::Result<()> {
 }
 
 async fn remove_member(args: MemberRemoveArgs) -> anyhow::Result<()> {
+    wait_for_approval(args.wait);
     let api = Api::connect(&args.connection)?;
     let app_id = crate::ops::app_id(&api, &args.app).await?;
     let member = find_member(&api, &app_id, &args.user).await?;
@@ -703,18 +831,34 @@ mod tests {
     }
 
     #[test]
-    fn a_person_cannot_be_mistaken_for_another_by_display_name() {
+    fn nobody_can_be_mistaken_for_another_by_a_chosen_name() {
+        let dana = "11111111-1111-4111-8111-111111111111";
         let people = || {
             vec![
-                candidate("u1", "mallory@example.com", "dana@example.com"),
-                candidate("u2", "Dana@example.com", "deploy-bot"),
-                candidate("u3", "service-account+u3@oore.invalid", "Deploy-Bot"),
+                candidate("u1", "service-account+u1@oore.invalid", "dana@example.com"),
+                candidate("u2", "service-account+u2@oore.invalid", dana),
+                candidate("u3", "mallory@example.com", "deploy-bot"),
+                candidate("u4", "service-account+u4@oore.invalid", "Deploy-Bot"),
+                candidate(dana, "Dana@example.com", "Dana"),
             ]
         };
-        let found = |wanted: &str| pick(people(), wanted).map(|person| person.id);
-        assert_eq!(found(" dana@example.com ").as_deref(), Some("u2"));
-        assert_eq!(found("deploy-bot").as_deref(), Some("u3"));
-        assert_eq!(found("u1").as_deref(), Some("u1"));
-        assert_eq!(found("dana"), None);
+        let found = |wanted: &str| pick(people(), wanted).unwrap().map(|person| person.id);
+        assert_eq!(found(" dana@example.com ").as_deref(), Some(dana));
+        assert_eq!(found(dana).as_deref(), Some(dana));
+        assert_eq!(found("deploy-bot").as_deref(), Some("u4"));
+        assert_eq!(found("Dana"), None);
+    }
+
+    #[test]
+    fn emails_that_differ_only_in_case_are_never_guessed_between() {
+        let people = || {
+            vec![
+                candidate("u1", "dana@example.com", ""),
+                candidate("u2", "Dana@example.com", ""),
+            ]
+        };
+        let exact = pick(people(), "Dana@example.com").unwrap().unwrap();
+        assert_eq!(exact.id, "u2");
+        assert!(pick(people(), "DANA@example.com").is_err());
     }
 }

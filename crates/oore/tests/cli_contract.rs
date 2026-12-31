@@ -357,11 +357,13 @@ fn a_rejected_login_token_exits_4() {
 #[test]
 fn a_user_is_named_by_email_not_by_the_name_another_person_chose() {
     let mallory = r#"{"id":"u1","email":"mallory@example.com","display_name":"dana@example.com","role":"developer","status":"active","created_at":1,"updated_at":1}"#;
+    // A service account is not found by a name that looks like an email.
+    let bot = r#"{"id":"u3","email":"service-account+u3@oore.invalid","display_name":"dana@example.com","kind":"service","role":"developer","status":"active","created_at":1,"updated_at":1}"#;
     let dana = r#"{"id":"u2","email":"dana@example.com","role":"qa_viewer","status":"active","created_at":1,"updated_at":1}"#;
     let (url, heads) = server(
         "200 OK",
         &[
-            &format!(r#"{{"users":[{mallory},{dana}],"total":2}}"#),
+            &format!(r#"{{"users":[{bot},{mallory},{dana}],"total":3}}"#),
             &format!(r#"{{"user":{dana}}}"#),
         ],
     );
@@ -373,4 +375,15 @@ fn a_user_is_named_by_email_not_by_the_name_another_person_chose() {
     heads.recv().unwrap();
     let change = heads.recv().unwrap();
     assert!(change.starts_with("PATCH /v1/users/u2/role "), "{change}");
+}
+
+#[test]
+fn approving_needs_a_person_at_a_terminal() {
+    let args = ["approval", "approve", "a1", "--json"];
+    let output = oore(&args, &[("OORE_URL", "http://127.0.0.1:9")]);
+    assert_eq!(output.status.code(), Some(64), "{output:?}");
+    let error = stderr_json(&output)["error"].to_string();
+    assert!(error.contains("a person approves this"), "{error}");
+    let yes = oore(&["approval", "approve", "a1", "--yes"], &[]);
+    assert_eq!(yes.status.code(), Some(64), "{yes:?}");
 }

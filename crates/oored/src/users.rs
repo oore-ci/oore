@@ -327,11 +327,12 @@ pub async fn invite_user(
 
     let pool = &state.db;
 
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE email = ?1")
-        .bind(&req.email)
-        .fetch_one(pool)
-        .await
-        .map_err(map_store_error("Failed to check user"))?;
+    let count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE lower(email) = lower(?1)")
+            .bind(&req.email)
+            .fetch_one(pool)
+            .await
+            .map_err(map_store_error("Failed to check user"))?;
 
     if count > 0 {
         return Err(conflict(

@@ -600,6 +600,7 @@ Add someone who has an account to an app.
 | `--role <ROLE>` | What they may do in the app. Without it a developer joins as developer and a tester as viewer. One of `maintainer`, `developer`, `viewer`. |
 | `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
 | `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
+| `--wait` | If a person must approve this first, wait for the answer. |
 | `--json` | Print the membership as JSON. |
 
 ## `oore app member set-role`
@@ -613,6 +614,7 @@ Change what a member may do in an app.
 | `--app <APP>` | The app, by name or ID. Required. |
 | `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
 | `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
+| `--wait` | If a person must approve this first, wait for the answer. |
 | `--json` | Print the membership as JSON. |
 
 ## `oore app member remove`
@@ -626,6 +628,7 @@ Take an app away from a member. Their account stays.
 | `-y, --yes` | Remove without asking. Required when no terminal is attached. |
 | `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
 | `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
+| `--wait` | If a person must approve this first, wait for the answer. |
 | `--json` | Print `{"removed": true}` as JSON. |
 
 ## `oore artifact download`
@@ -846,12 +849,11 @@ List the calls that wait for a person. A token sees its own.
 
 ## `oore approval approve`
 
-Let a waiting call run once, as the token that asked.
+Let a waiting call run once, as the token that asked. Asks in a terminal, so a script or an agent cannot answer for you.
 
 | Flag | What it does |
 | --- | --- |
 | `<APPROVAL_REQUEST_ID>` | The request's ID, from `oore approval list`. Required. |
-| `-y, --yes` | Do not ask. Required when no terminal is attached. |
 | `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
 | `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
 | `--json` | Print the answered request as JSON. |
@@ -1020,6 +1022,7 @@ Give someone an account, and the apps they work on. Oore sends no email.
 | `--app <APP>` | An app to add them to, by name or ID. Repeat for several. A developer joins as developer, a tester as viewer. |
 | `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
 | `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
+| `--wait` | If a person must approve this first, wait for the answer. |
 | `--json` | Print the user and their app memberships as JSON. |
 
 ## `oore user create-service-account`
@@ -1032,6 +1035,7 @@ Create a service account: it cannot sign in, and acts through API tokens.
 | `--role <ROLE>` | What it may do on this Oore. Required. One of `admin`, `developer`, `qa-viewer`. |
 | `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
 | `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
+| `--wait` | If a person must approve this first, wait for the answer. |
 | `--json` | Print the account as JSON. |
 
 ## `oore user set-role`
@@ -1044,6 +1048,7 @@ Change what a user may do on this Oore.
 | `<ROLE>` | The new role. Required. One of `admin`, `developer`, `qa-viewer`. |
 | `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
 | `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
+| `--wait` | If a person must approve this first, wait for the answer. |
 | `--json` | Print the user as JSON. |
 
 ## `oore user disable`
@@ -1056,6 +1061,7 @@ Stop a user's access at once. Ends their sessions and revokes their API tokens.
 | `-y, --yes` | Disable without asking. Required when no terminal is attached. |
 | `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
 | `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
+| `--wait` | If a person must approve this first, wait for the answer. |
 | `--json` | Print `{"disabled": true}` as JSON. |
 
 ## `oore user enable`
@@ -1067,6 +1073,7 @@ Let a disabled user back in. Revoked API tokens stay revoked.
 | `<USER>` | The user, by email or ID, or a service account by name. Required. |
 | `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
 | `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
+| `--wait` | If a person must approve this first, wait for the answer. |
 | `--json` | Print the user as JSON. |
 
 ## `oore release list`
