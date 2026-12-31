@@ -38,6 +38,9 @@ pub enum CrashlyticsError {
     NoSuchApp,
     /// The text is no Firebase app ID.
     InvalidAppId,
+    /// Google did not accept the access token (401): the key was deleted,
+    /// the account disabled, or the token is no longer good.
+    SignInRefused(String),
     /// Google refused the request for another reason.
     Refused(String),
     /// Google could not be reached or was busy; a later read may work.
@@ -71,7 +74,9 @@ impl std::fmt::Display for CrashlyticsError {
             Self::InvalidAppId => f.write_str(
                 "This is not a Firebase app ID, such as 1:1234567890:android:321abc456def7890",
             ),
-            Self::Refused(reason) => write!(f, "Crashlytics refused the request: {reason}"),
+            Self::SignInRefused(reason) | Self::Refused(reason) => {
+                write!(f, "Crashlytics refused the request: {reason}")
+            }
             Self::Unavailable(reason) => write!(f, "Crashlytics did not answer: {reason}"),
         }
     }
@@ -266,7 +271,7 @@ fn refusal(status: reqwest::StatusCode, body: &str, project: &str) -> Crashlytic
         // A 401 is about who asks, not about what they may read: the key
         // was deleted, the account disabled, or the token is no longer good.
         // A role would not help.
-        401 => CrashlyticsError::Refused(format!(
+        401 => CrashlyticsError::SignInRefused(format!(
             "Google did not accept the service account's sign-in (401). Its key may have been \
              deleted or the account disabled in Google Cloud; store a new key if so. Google says: {reason}"
         )),

@@ -176,7 +176,9 @@ pub(crate) fn explain_crashlytics(
         CrashlyticsError::NoSuchApp | CrashlyticsError::InvalidAppId => {
             problem(Code::AppNotFound, "Firebase has no app with this ID")
         }
-        CrashlyticsError::Refused(_) => problem(Code::Other, "Crashlytics refused the request"),
+        CrashlyticsError::SignInRefused(_) | CrashlyticsError::Refused(_) => {
+            problem(Code::Other, "Crashlytics refused the request")
+        }
         CrashlyticsError::Unavailable(_) => retried("Crashlytics"),
     };
     StoreProblem {
