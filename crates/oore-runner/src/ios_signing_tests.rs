@@ -2,6 +2,7 @@
 //! certificate and profile sign what, what is cleaned up, and what a log shows.
 
 use oore_contract::{IosSigningMode, RunnerIosProvisioningProfile};
+use std::os::unix::fs::PermissionsExt;
 
 use super::test_support::TempDir;
 use super::*;
@@ -176,9 +177,14 @@ fn journal(keychain_path: PathBuf) -> IosCleanupJournal {
 fn a_keychain_that_cannot_be_removed_is_not_forgotten() {
     let dir = TempDir::new("oore-ios-cleanup");
     let journal_path = dir.join("cleanup-journal.json");
-    // A folder in its place cannot be deleted as a keychain.
-    let keychain = dir.join("oore-ci-build.keychain-db");
-    fs::create_dir(&keychain).unwrap();
+    // Nothing in a folder without write permission can be deleted.
+    let signing_dir = dir.join("signing");
+    fs::create_dir(&signing_dir).unwrap();
+    let keychain = signing_dir.join("oore-ci-build.keychain-db");
+    fs::write(&keychain, "not a keychain").unwrap();
+    let permit =
+        |mode| fs::set_permissions(&signing_dir, fs::Permissions::from_mode(mode)).unwrap();
+    permit(0o500);
     let journal = journal(keychain.clone());
     write_ios_cleanup_journal(&journal_path, &journal).unwrap();
     let lock_path = dir.join("lock");
@@ -193,7 +199,8 @@ fn a_keychain_that_cannot_be_removed_is_not_forgotten() {
     assert!(journal_path.exists());
     std::assert_matches!(next_build.try_lock(), Err(fs::TryLockError::WouldBlock));
 
-    fs::remove_dir(&keychain).unwrap();
+    permit(0o700);
+    let _ = fs::remove_file(&keychain);
     cleanup.cleanup().unwrap();
     assert!(!journal_path.exists());
     next_build.try_lock().unwrap();
@@ -206,6 +213,7 @@ fn left_behind(root: &TempDir, keychain: impl FnOnce(&Path) -> PathBuf) -> PathB
     fs::create_dir_all(&signing_dir).unwrap();
     let journal = journal(keychain(&signing_dir));
     write_ios_cleanup_journal(&workspace.join(IOS_CLEANUP_JOURNAL), &journal).unwrap();
+    fs::write(signing_marker(&workspace).unwrap(), "").unwrap();
     workspace
 }
 
@@ -240,10 +248,7 @@ fn cleaning_up_after_a_stopped_runner_leaves_other_keychains_alone() {
     let login = root.write("login.keychain-db", "the account's own");
     left_behind(&root, |_| login.clone());
 
-    let refused = reconcile_stale_workspaces_with(root.path(), |workspace, journal| {
-        validate_ios_cleanup_journal(workspace, journal)?;
-        cleanup_ios_signing_state(journal)
-    });
-    refused.unwrap_err();
+    reconcile_stale_workspaces_with(root.path(), |_, journal| cleanup_ios_signing_state(journal))
+        .unwrap();
     assert_eq!(fs::read(&login).unwrap(), b"the account's own");
 }

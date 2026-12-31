@@ -127,6 +127,8 @@ pub async fn validate_download_token(
          WHERE t.token_hash = ?1 \
            AND a.state = 'available' \
            AND t.revoked_at IS NULL \
+           AND NOT EXISTS (SELECT 1 FROM artifact_download_tokens share \
+                           WHERE share.token_hash = t.made_from AND share.revoked_at IS NOT NULL) \
            AND t.expires_at > ?2 \
            AND (t.single_use = 0 OR t.used_at IS NULL)",
     )
@@ -353,7 +355,11 @@ pub async fn revoke_scoped_token_handler(
     }
 
     let now = now_unix();
-    sqlx::query("UPDATE artifact_download_tokens SET revoked_at = ?1 WHERE id = ?2")
+    // The install links opened from it end with it.
+    sqlx::query(
+        "UPDATE artifact_download_tokens SET revoked_at = ?1 \
+         WHERE id = ?2 OR made_from = (SELECT token_hash FROM artifact_download_tokens WHERE id = ?2)",
+    )
         .bind(now)
         .bind(&token_id)
         .execute(&pool)

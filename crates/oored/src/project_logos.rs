@@ -778,8 +778,8 @@ mod tests {
             .route("/api/v4/projects/7/repository/tree", get(tree))
             .route("/api/v4/projects/7/repository/files/{path}/raw", get(raw))
             .route(
-                "/api/v4/projects/7/repository/commits/{branch}",
-                get(|| async { Json(serde_json::json!({ "id": "abc123" })) }),
+                "/api/v4/projects/7/repository/branches/{branch}",
+                get(|| async { Json(serde_json::json!({ "commit": { "id": "abc123" } })) }),
             )
             .route("/api/v4/projects/7/avatar", get(picture));
         let port = crate::store::test_db::serve(app).await;

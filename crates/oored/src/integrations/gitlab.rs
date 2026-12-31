@@ -1030,6 +1030,7 @@ pub(crate) async fn fetch_repository_avatar(
     Ok((content_type, body))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn resolve_branch_commit(
     pool: &sqlx::SqlitePool,
     encryption_key: &[u8],
@@ -1038,14 +1039,16 @@ pub(crate) async fn resolve_branch_commit(
     auth_mode: &str,
     repository_external_id: &str,
     branch: &str,
+    any_revision: bool,
 ) -> Result<super::BranchHead, ApiFailure> {
     let host_url = normalize_gitlab_host_url(host_url)?;
     let token = access_token(pool, encryption_key, integration_id).await?;
     let request = with_gitlab_auth(
         gitlab_http_client()?.get(format!(
-            "{}/api/v4/projects/{}/repository/commits/{}",
+            "{}/api/v4/projects/{}/repository/{}/{}",
             host_url,
             urlencoding::encode(repository_external_id),
+            if any_revision { "commits" } else { "branches" },
             urlencoding::encode(branch)
         )),
         auth_mode,
@@ -1079,17 +1082,27 @@ pub(crate) async fn resolve_branch_commit(
         ));
     }
 
+    // A branch is read from the branches API, anything else from the commits one.
     #[derive(Deserialize)]
     struct CommitResponse {
         id: String,
         title: Option<String>,
     }
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Answer {
+        Branch { commit: CommitResponse },
+        Commit(CommitResponse),
+    }
     response
-        .json::<CommitResponse>()
+        .json::<Answer>()
         .await
-        .map(|response| super::BranchHead {
-            sha: response.id,
-            title: response.title.filter(|title| !title.trim().is_empty()),
+        .map(|answer| {
+            let (Answer::Branch { commit } | Answer::Commit(commit)) = answer;
+            super::BranchHead {
+                sha: commit.id,
+                title: commit.title.filter(|title| !title.trim().is_empty()),
+            }
         })
         .map_err(log_bad_gateway(
             "gitlab_parse_error",
