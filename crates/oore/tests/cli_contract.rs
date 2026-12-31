@@ -446,3 +446,14 @@ fn a_rejected_login_token_exits_4() {
     assert_eq!(output.status.code(), Some(4), "{output:?}");
     assert_eq!(stderr_json(&output)["code"], "unauthorized");
 }
+
+#[test]
+fn approving_needs_a_person_at_a_terminal() {
+    let args = ["approval", "approve", "a1", "--json"];
+    let output = oore(&args, &[("OORE_URL", "http://127.0.0.1:9")]);
+    assert_eq!(output.status.code(), Some(64), "{output:?}");
+    let error = stderr_json(&output)["error"].to_string();
+    assert!(error.contains("a person approves this"), "{error}");
+    let yes = oore(&["approval", "approve", "a1", "--yes"], &[]);
+    assert_eq!(yes.status.code(), Some(64), "{yes:?}");
+}

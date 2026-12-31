@@ -153,7 +153,7 @@ impl Api {
             .bearer_auth(&self.token)
             .send()
             .await
-            .with_context(|| format!("failed to reach daemon at {}", self.daemon_url))
+            .map_err(|error| CliError::unreachable(&self.daemon_url, &error).into())
     }
 
     pub(crate) async fn send<T: serde::de::DeserializeOwned>(

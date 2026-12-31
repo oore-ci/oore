@@ -21,7 +21,7 @@ use std::fs::{self, File};
 use std::future::Future;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -280,7 +280,7 @@ impl Oore {
         path
     }
 
-    fn data_dir(&self) -> PathBuf {
+    pub fn data_dir(&self) -> PathBuf {
         self.root().join(DATA_DIR)
     }
 
@@ -318,15 +318,7 @@ impl Oore {
     /// the JSON it printed, or `Null` when it printed something else. Panics
     /// if the command fails.
     pub async fn oore_cli(&self, home: &str, args: &[&str]) -> Value {
-        let mut command = Command::new(oore_binary());
-        command.args(args);
-        child_env(&mut command, &self.root(), home, &self.stand_in_env);
-        command.env("OORE_DAEMON_URL", &self.url);
-        let output = tokio::process::Command::from(command)
-            .stdin(Stdio::null())
-            .output()
-            .await
-            .unwrap_or_else(|error| panic!("failed to run oore {args:?}: {error}"));
+        let output = self.run_oore_cli(home, args).await;
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
             output.status.success(),
@@ -339,6 +331,19 @@ impl Oore {
             .find('{')
             .and_then(|start| serde_json::from_str(&stdout[start..]).ok())
             .unwrap_or(Value::Null)
+    }
+
+    /// Runs `oore <args>` like [`Self::oore_cli`], for a command that may fail.
+    pub async fn run_oore_cli(&self, home: &str, args: &[&str]) -> Output {
+        let mut command = Command::new(oore_binary());
+        command.args(args);
+        child_env(&mut command, &self.root(), home, &self.stand_in_env);
+        command.env("OORE_DAEMON_URL", &self.url);
+        tokio::process::Command::from(command)
+            .stdin(Stdio::null())
+            .output()
+            .await
+            .unwrap_or_else(|error| panic!("failed to run oore {args:?}: {error}"))
     }
 
     /// Registers a runner with `oore runner register`, starts it with `oore

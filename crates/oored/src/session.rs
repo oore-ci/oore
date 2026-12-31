@@ -172,6 +172,9 @@ pub struct RequestGate {
     /// Who approved this call, when it is an approved replay.
     approver: Option<Approver>,
     gated: std::sync::Mutex<Option<GatedCall>>,
+    /// The ability the last permission check missed, when the role alone
+    /// would have passed it.
+    missing: std::sync::Mutex<Option<Ability>>,
     last_project: std::sync::Mutex<Option<String>>,
 }
 
@@ -202,6 +205,11 @@ impl RequestGate {
     /// The first gated check this request stopped at, if any.
     pub fn gated(&self) -> Option<GatedCall> {
         self.gated.lock().ok().and_then(|g| g.clone())
+    }
+
+    /// The ability that would have let the last refused check pass.
+    pub fn missing(&self) -> Option<Ability> {
+        self.missing.lock().ok().and_then(|missing| *missing)
     }
 
     fn record(&self, ability: Ability, check: GateCheck) {
@@ -282,6 +290,16 @@ pub fn current_ability_check(ability: Ability) -> AbilityCheck {
 pub fn record_gated(ability: Ability, check: GateCheck) {
     if let Some(gate) = current_gate() {
         gate.record(ability, check);
+    }
+}
+
+/// Record why the last permission check refused: the token lacks `ability`,
+/// or, with `None`, the role does not allow it whatever the token holds.
+pub fn record_refusal(ability: Option<Ability>) {
+    if let Some(gate) = current_gate()
+        && let Ok(mut missing) = gate.missing.lock()
+    {
+        *missing = ability;
     }
 }
 

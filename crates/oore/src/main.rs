@@ -51,6 +51,7 @@ use tokio::net::{TcpListener, UnixStream};
 
 mod admin_api;
 mod api_command;
+mod approval_commands;
 mod approval_wait;
 mod build_commands;
 mod build_logs;
@@ -231,6 +232,8 @@ enum Commands {
     Notes(notes_commands::NotesArgs),
     /// Create, list and revoke API tokens for agents and scripts
     Token(token_commands::TokenArgs),
+    /// Answer the calls that wait for a person: list, approve, deny
+    Approval(approval_commands::ApprovalArgs),
     /// Set, list and delete secrets for the instance, an app or a pipeline
     Secret(secret_commands::SecretArgs),
     /// List, add and remove an app's signing identities
@@ -912,7 +915,8 @@ struct PipelineValidateArgs {
     /// the stored session.
     #[arg(long = "app", alias = "project", value_name = "APP")]
     app: Option<String>,
-    /// With --app, also look for secrets in this pipeline's scope.
+    /// With --app, also look for secrets in this pipeline's scope, and
+    /// check only the workflow it picks, with the settings it has for it.
     #[arg(long, value_name = "PIPELINE", requires = "app")]
     pipeline: Option<String>,
     #[command(flatten)]
@@ -2984,7 +2988,7 @@ async fn send_daemon_json<T: serde::de::DeserializeOwned>(
     let response = request
         .send()
         .await
-        .with_context(|| format!("failed to reach daemon at {daemon_url}"))?;
+        .map_err(|error| cli_contract::CliError::unreachable(daemon_url, &error))?;
     read_daemon_json(response, daemon_url, parse_ctx, fail_prefix).await
 }
 
@@ -3077,7 +3081,7 @@ async fn fetch_runner_list(
         .bearer_auth(token)
         .send()
         .await
-        .with_context(|| format!("failed to reach daemon at {daemon_url}"))?;
+        .map_err(|error| cli_contract::CliError::unreachable(daemon_url, &error))?;
     if response.status() == reqwest::StatusCode::FORBIDDEN {
         return Ok(None);
     }
@@ -3773,7 +3777,7 @@ async fn handle_login(args: LoginArgs, quiet: bool) -> anyhow::Result<()> {
         })
         .send()
         .await
-        .with_context(|| format!("failed to reach daemon at {daemon_url}"))?;
+        .map_err(|error| cli_contract::CliError::unreachable(&daemon_url, &error))?;
 
     if !response.status().is_success() {
         let status = response.status();
@@ -4548,9 +4552,8 @@ async fn ensure_runner_service_config(
         anyhow::bail!("runner name must be between 1 and 255 characters");
     }
 
-    let capabilities: ManagedRunnerCapabilities =
-        serde_json::from_value(oore_runner::detect_capabilities().await)
-            .context("runner capabilities did not match the operator protocol")?;
+    let capabilities = managed_runner_capabilities(oore_runner::detect_capabilities().await)
+        .context("runner capabilities did not match the operator protocol")?;
     let response = call_idempotent_operator_once_more(
         &daemon_url,
         args.state_file.as_deref(),
@@ -5129,12 +5132,29 @@ fn handle_config_get(args: ConfigGetArgs) -> anyhow::Result<()> {
     }
 }
 
+/// What the operator protocol takes of the runner's capabilities. It is a
+/// closed document, and the runner reports the rest (its tools, Tart, the
+/// distribution) with its first heartbeat.
+fn managed_runner_capabilities(
+    mut detected: serde_json::Value,
+) -> serde_json::Result<ManagedRunnerCapabilities> {
+    if let Some(fields) = detected.as_object_mut() {
+        fields.retain(|name, _| {
+            matches!(
+                name.as_str(),
+                "os" | "os_version" | "arch" | "xcode_version" | "version" | "protocol_version"
+            )
+        });
+    }
+    serde_json::from_value(detected)
+}
+
 fn command_output(cmd: impl AsRef<std::ffi::OsStr>, args: &[&str]) -> Option<std::process::Output> {
     std::process::Command::new(cmd).args(args).output().ok()
 }
 
 fn command_version(cmd: impl AsRef<std::ffi::OsStr>, args: &[&str]) -> Option<String> {
-    command_output(cmd, args)
+    command_output(cmd.as_ref(), args)
         .filter(|out| out.status.success())
         .and_then(|out| {
             let bytes = if out.stdout.is_empty() {
@@ -5144,7 +5164,7 @@ fn command_version(cmd: impl AsRef<std::ffi::OsStr>, args: &[&str]) -> Option<St
             };
             String::from_utf8(bytes).ok()
         })
-        .and_then(|s| s.lines().next().map(|line| line.trim().to_string()))
+        .and_then(|output| oore_runner::version_line(cmd.as_ref(), &output))
 }
 
 fn doctor_check(
@@ -11787,6 +11807,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         },
         Commands::Notes(args) => block_on(notes_commands::handle_notes(args)),
         Commands::Token(args) => block_on(token_commands::handle(args)),
+        Commands::Approval(args) => block_on(approval_commands::handle(args)),
         Commands::Secret(args) => block_on(secret_commands::handle(args)),
         Commands::Signing(args) => block_on(signing_commands::handle(args)),
         Commands::Tester(args) => block_on(tester_commands::handle(args)),
@@ -11884,6 +11905,15 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     use super::*;
+
+    /// The first run on a Mac enrolls the local runner with what it detects.
+    #[tokio::test]
+    async fn the_operator_protocol_takes_what_the_runner_detects() {
+        let detected = oore_runner::detect_capabilities().await;
+        let capabilities = managed_runner_capabilities(detected.clone()).unwrap();
+        assert_eq!(detected["os"], capabilities.os);
+        assert_eq!(detected["version"], capabilities.version);
+    }
 
     /// Commands that print no result to parse: a long-running service, a
     /// shell script, the MCP stdio bridge, and the hidden helpers updates
