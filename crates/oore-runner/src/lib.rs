@@ -9643,11 +9643,44 @@ pub(crate) mod test_support {
         }
     }
 
-    pub(crate) fn unreachable_url() -> String {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        drop(listener);
-        url
+    /// The address of a backend that refuses every connection. It holds its
+    /// port for as long as it lives: a port that was only free once goes to
+    /// the next server that asks for one, of this or of another test process,
+    /// and that server then gets the requests meant to fail.
+    pub(crate) struct UnreachableUrl {
+        url: String,
+        _port: tokio::net::TcpSocket,
+    }
+
+    impl std::ops::Deref for UnreachableUrl {
+        type Target = str;
+
+        fn deref(&self) -> &str {
+            &self.url
+        }
+    }
+
+    pub(crate) fn unreachable_url() -> UnreachableUrl {
+        // Bound, but not listening.
+        let port = tokio::net::TcpSocket::new_v4().unwrap();
+        port.bind(([127, 0, 0, 1], 0).into()).unwrap();
+        UnreachableUrl {
+            url: format!("http://{}", port.local_addr().unwrap()),
+            _port: port,
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_url_refuses_connections_and_keeps_its_port() {
+        let url = unreachable_url();
+        let address = url.strip_prefix("http://").unwrap();
+        for _ in 0..2 {
+            let refused = tokio::net::TcpStream::connect(address).await.unwrap_err();
+            assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused);
+            // No server can take the port and answer in its place.
+            let taken = TcpListener::bind(address).await.unwrap_err();
+            assert_eq!(taken.kind(), std::io::ErrorKind::AddrInUse);
+        }
     }
 
     pub(crate) struct CapturedRequest {

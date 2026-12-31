@@ -2329,7 +2329,8 @@ mod tests {
         if !from_warm_image {
             vm.derived_data_sync = Some(("/ditto-or-copy".to_string(), "/local".to_string()));
         }
-        let config = crate::test_support::runner_config(&crate::test_support::unreachable_url());
+        let url = crate::test_support::unreachable_url();
+        let config = crate::test_support::runner_config(&url);
         let client = crate::runner_http_client().unwrap();
         let rjob = crate::RunnerJob::new(&client, &config.daemon_url, &config, "b1", "");
         let build_vm = crate::BuildVm {
