@@ -3,9 +3,7 @@
 
 use anyhow::Context as _;
 use clap::Args;
-use oore_ops::{
-    Act, BoxFuture, Command, Cx, Effect, Events, Method, Op, OpError, Request, ServerEvent,
-};
+use oore_ops::{Act, BoxFuture, Cx, Effect, Events, Method, Op, OpError, Request, ServerEvent};
 use serde_json::Value;
 
 use crate::build_commands::{Api, ApiConnectionArgs, api_failure};
@@ -197,9 +195,9 @@ pub(crate) fn into_cli(error: OpError) -> anyhow::Error {
         };
         let mut cli = CliError::new(exit, error.code, error.message);
         cli.hint = error.hint.map(|hint| {
-            oore_ops::name_operations(&hint, |meta| match meta.command {
-                Command::Is(command) => format!("`oore {command}`"),
-                Command::None(_) => meta.title.to_lowercase(),
+            oore_ops::name_operations(&hint, |meta| match meta.command.shell() {
+                Some(command) => format!("`{command}`"),
+                None => meta.title.to_lowercase(),
             })
         });
         cli.into()
@@ -301,7 +299,7 @@ impl Events for EventStream {
 mod tests {
     use clap::CommandFactory as _;
 
-    use super::*;
+    use oore_ops::Command;
 
     /// An operation without a command must say why in its META, and one with
     /// a command must take the same arguments there.

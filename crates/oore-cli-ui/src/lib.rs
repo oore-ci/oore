@@ -160,14 +160,19 @@ impl Terminal {
     }
 
     /// Prints a titled block of human-readable information.
+    ///
+    /// A link or command too long for the box is printed without one: the box would break
+    /// it in pieces, and a link or command in pieces can't be opened or copied.
     pub fn note(self, title: impl Display, message: impl Display) -> io::Result<()> {
-        if self.decorated {
+        let message = message.to_string();
+        let columns = usize::from(console::Term::stderr().size().1);
+        if self.decorated && fits_in_box(&message, columns) {
             cliclack::note(title, message)
         } else {
             let title = style(title).bold().for_stderr();
             eprintln!();
             eprintln!("{title}");
-            for line in message.to_string().lines() {
+            for line in message.lines() {
                 if line.is_empty() {
                     eprintln!();
                 } else {
@@ -293,6 +298,15 @@ fn brand_label() -> impl Display {
     style(" oore ").black().on_color256(172).bold().for_stderr()
 }
 
+/// Whether a note's box, which takes six columns for itself, holds every link
+/// and command whole. Those are indented or a single word; prose may wrap.
+fn fits_in_box(message: &str, columns: usize) -> bool {
+    message
+        .lines()
+        .filter(|line| line.starts_with(' ') || !line.contains(' '))
+        .all(|line| console::measure_text_width(line) + 6 <= columns)
+}
+
 fn terminal_is_dumb(term: Option<&str>) -> bool {
     match term {
         Some(value) => value.trim().is_empty() || value.eq_ignore_ascii_case("dumb"),
@@ -361,5 +375,29 @@ impl Theme for OoreTheme {
             _ => Style::new().apply_to(Emoji("", "")),
         }
         .to_string()
+    }
+}
+
+#[cfg(test)]
+mod note_tests {
+    use super::fits_in_box;
+
+    #[test]
+    fn a_setup_link_is_never_broken_by_the_box() {
+        let link = format!(
+            "http://127.0.0.1:4173/setup?backend=http%3A%2F%2F127.0.0.1%3A4173#bootstrap_token={}",
+            "a".repeat(64)
+        );
+        assert!(!fits_in_box(
+            &format!("Open\n  {link}\n\nIt works once."),
+            80
+        ));
+        assert!(fits_in_box(
+            &format!("Open\n  {link}\n\nIt works once."),
+            200
+        ));
+        assert!(fits_in_box(&"prose wraps ".repeat(20), 80));
+        assert!(fits_in_box(&"x".repeat(74), 80));
+        assert!(!fits_in_box(&"x".repeat(75), 80));
     }
 }
