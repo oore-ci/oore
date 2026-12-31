@@ -4548,9 +4548,8 @@ async fn ensure_runner_service_config(
         anyhow::bail!("runner name must be between 1 and 255 characters");
     }
 
-    let capabilities: ManagedRunnerCapabilities =
-        serde_json::from_value(oore_runner::detect_capabilities().await)
-            .context("runner capabilities did not match the operator protocol")?;
+    let capabilities = managed_runner_capabilities(oore_runner::detect_capabilities().await)
+        .context("runner capabilities did not match the operator protocol")?;
     let response = call_idempotent_operator_once_more(
         &daemon_url,
         args.state_file.as_deref(),
@@ -5127,6 +5126,23 @@ fn handle_config_get(args: ConfigGetArgs) -> anyhow::Result<()> {
         }
         _ => anyhow::bail!("{} is not set", args.key),
     }
+}
+
+/// What the operator protocol takes of the runner's capabilities. It is a
+/// closed document, and the runner reports the rest (its tools, Tart, the
+/// distribution) with its first heartbeat.
+fn managed_runner_capabilities(
+    mut detected: serde_json::Value,
+) -> serde_json::Result<ManagedRunnerCapabilities> {
+    if let Some(fields) = detected.as_object_mut() {
+        fields.retain(|name, _| {
+            matches!(
+                name.as_str(),
+                "os" | "os_version" | "arch" | "xcode_version" | "version" | "protocol_version"
+            )
+        });
+    }
+    serde_json::from_value(detected)
 }
 
 fn command_output(cmd: impl AsRef<std::ffi::OsStr>, args: &[&str]) -> Option<std::process::Output> {
@@ -11865,6 +11881,15 @@ mod tests {
     use std::collections::BTreeSet;
 
     use super::*;
+
+    /// The first run on a Mac enrolls the local runner with what it detects.
+    #[tokio::test]
+    async fn the_operator_protocol_takes_what_the_runner_detects() {
+        let detected = oore_runner::detect_capabilities().await;
+        let capabilities = managed_runner_capabilities(detected.clone()).unwrap();
+        assert_eq!(detected["os"], capabilities.os);
+        assert_eq!(detected["version"], capabilities.version);
+    }
 
     /// Commands that print no result to parse: a long-running service, a
     /// shell script, the MCP stdio bridge, and the hidden helpers updates
