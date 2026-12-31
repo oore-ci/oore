@@ -90,7 +90,7 @@ fn picture_paths(dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
         Ok(entries) => {
             for entry in entries {
                 let path = entry?.path();
-                if path.is_file() && is_picture_name(&path) {
+                if !path.is_dir() && is_picture_name(&path) {
                     paths.push(path);
                 }
             }
@@ -352,7 +352,7 @@ pub(crate) fn read_app_store_screenshots(
             let display_type = display_type(&file_name, picture.width, picture.height)
                 .with_context(|| {
                     format!(
-                        "{shown} is {}, which is no App Store screenshot size. Sizes: https://developer.apple.com/help/app-store-connect/reference/app-information/screenshot-specifications/",
+                        "{shown} is {}, which is no screenshot size App Store Connect's API takes. Sizes: https://developer.apple.com/help/app-store-connect/reference/app-information/screenshot-specifications/",
                         picture.size()
                     )
                 })?;
@@ -534,7 +534,12 @@ mod tests {
                 .to_string()
         };
         let error = refused(&|root| rgb(root, "screenshots/en-US/1.png", 1000, 2000));
-        assert!(error.contains("no App Store screenshot size"), "{error}");
+        assert!(error.contains("no screenshot size"), "{error}");
+        let error = refused(&|root| {
+            fs::create_dir_all(root.join("screenshots/en-US")).unwrap();
+            std::os::unix::fs::symlink("gone.png", root.join("screenshots/en-US/1.png")).unwrap();
+        });
+        assert!(error.contains("failed to read"), "{error}");
         let error = refused(&|root| {
             let path = "screenshots/en-US/1.png";
             picture(root, path, 750, 1334, ExtendedColorType::Rgba8);
