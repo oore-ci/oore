@@ -268,7 +268,10 @@ pub async fn list_api_tokens_handler(
     let pool = state.db.clone();
     let now = now_unix();
 
-    let is_admin = auth.0.role == "owner" || auth.0.role == "admin";
+    // A token limited to chosen apps sees only its person's tokens, as it
+    // can only revoke those.
+    let is_admin = (auth.0.role == "owner" || auth.0.role == "admin")
+        && crate::session::current_project_limit().is_none();
 
     let limit = params.limit.unwrap_or(20).clamp(1, 100);
     let offset = params.offset.unwrap_or(0).max(0);
@@ -743,11 +746,12 @@ pub async fn revoke_api_token_handler(
 
     let pool = state.db.clone();
 
-    let row = sqlx::query("SELECT created_by, revoked_at FROM api_tokens WHERE id = ?1")
-        .bind(&token_id)
-        .fetch_optional(&pool)
-        .await
-        .map_err(log_internal_err("db_error", "Failed to query API token"))?;
+    let row =
+        sqlx::query("SELECT created_by, revoked_at, project_ids FROM api_tokens WHERE id = ?1")
+            .bind(&token_id)
+            .fetch_optional(&pool)
+            .await
+            .map_err(log_internal_err("db_error", "Failed to query API token"))?;
 
     let row = row.ok_or_else(|| not_found("not_found", "API token not found"))?;
 
@@ -758,12 +762,22 @@ pub async fn revoke_api_token_handler(
         return Ok(Json(RevokeApiTokenResponse { revoked: true }));
     }
 
-    let is_admin = auth.0.role == "owner" || auth.0.role == "admin";
+    // A token limited to chosen apps revokes only its person's tokens.
+    let is_admin = (auth.0.role == "owner" || auth.0.role == "admin")
+        && crate::session::current_project_limit().is_none();
     if !is_admin && created_by != auth.0.user_id {
         return Err(forbidden(
             "permission_denied",
             "You can only revoke your own API tokens",
         ));
+    }
+
+    // Nor a token of its person's that reaches further than it does itself.
+    if let Some(limit) = crate::session::current_project_limit() {
+        let reach = decode_project_ids(row.get::<Option<String>, _>("project_ids").as_deref());
+        if reach.is_empty() || !reach.iter().all(|app| limit.contains(app)) {
+            return Err(rbac::limited_to_apps());
+        }
     }
 
     let now = now_unix();
@@ -870,6 +884,18 @@ mod tests {
                 json!({"email": "x@example.com", "role": "developer"}),
             )
             .await;
+        assert_eq!(refused["code"], "token_limited_to_apps", "{refused}");
+        let everywhere = d.token(json!({"name": "e", "abilities": ["read"]})).await;
+        let (_, refused) = d
+            .send(
+                "POST",
+                everywhere["token"].as_str().unwrap(),
+                "/v1/users/invite",
+                json!({"email": "x@example.com", "role": "developer"}),
+            )
+            .await;
+        let hint = refused["hint"].as_str().unwrap();
+        assert!(hint.contains("--ability manage"), "{hint}");
         assert_eq!(refused["needs_ability"], "manage", "{refused}");
 
         // The hint is the same for an app outside the token's list and for

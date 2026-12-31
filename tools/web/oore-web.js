@@ -2706,10 +2706,15 @@ function openWebUpdateLog(installRoot) {
   return { log, logPath: writable ? logPath : null }
 }
 
-function buildBackendHeaders(request, config) {
+// The daemon sees every request come from this process, on its own machine.
+// It is told who connected, as the last address in X-Forwarded-For.
+export function buildBackendHeaders(request, config, peerAddress) {
   const headers = new Headers(request.headers)
   headers.delete('host')
   headers.delete('content-length')
+  const peer = (peerAddress || '').replace(/^::ffff:/i, '') || 'unknown'
+  const claimed = headers.get('x-forwarded-for')
+  headers.set('x-forwarded-for', claimed ? `${claimed}, ${peer}` : peer)
   applyTrustedProxyHeaders(request, headers, config)
   return headers
 }
@@ -2718,9 +2723,10 @@ async function authorizeOwner(
   request,
   backendUrl,
   config,
+  peerAddress,
   signal = AbortSignal.timeout(5000),
 ) {
-  const headers = buildBackendHeaders(request, config)
+  const headers = buildBackendHeaders(request, config, peerAddress)
   const requestInit = { headers }
   if (signal) requestInit.signal = signal
   const response = await fetch(new URL('/v1/users/me', backendUrl), requestInit)
@@ -3057,7 +3063,7 @@ export function applyTrustedProxyHeaders(request, headers, config) {
 
 async function proxyRequest(request, backendUrl, url, config, peerAddress) {
   const upstream = new URL(`${url.pathname}${url.search}`, backendUrl)
-  const headers = buildBackendHeaders(request, config)
+  const headers = buildBackendHeaders(request, config, peerAddress)
 
   // Bun asks for compressed answers on its own when the client did not.
   if (!headers.has('accept-encoding'))
@@ -3345,7 +3351,12 @@ async function main() {
       if (url.pathname === '/__oore_web_update') {
         let authorization
         try {
-          authorization = await authorizeOwner(request, backendUrl, config)
+          authorization = await authorizeOwner(
+            request,
+            backendUrl,
+            config,
+            server.requestIP(request)?.address,
+          )
         } catch {
           return Response.json(
             { error: 'Could not verify the current owner session' },

@@ -1918,10 +1918,16 @@ fn load_cli_config() -> anyhow::Result<CliConfigFile> {
     if !path.exists() {
         return Ok(CliConfigFile::default());
     }
-    let raw = fs::read_to_string(&path)
-        .with_context(|| format!("failed to read CLI config {}", path.display()))?;
-    serde_json::from_str::<CliConfigFile>(&raw)
-        .with_context(|| format!("failed to parse CLI config {}", path.display()))
+    // The file holds only the server's address and the sign-in, so deleting it
+    // always repairs it, also when another user of the machine owns it.
+    let broken = |what: &str| {
+        format!(
+            "failed to {what} CLI config {}. Delete that file, then run `oore login` again",
+            path.display()
+        )
+    };
+    let raw = fs::read_to_string(&path).with_context(|| broken("read"))?;
+    serde_json::from_str::<CliConfigFile>(&raw).with_context(|| broken("parse"))
 }
 
 fn save_cli_config(cfg: &CliConfigFile) -> anyhow::Result<PathBuf> {
@@ -2822,16 +2828,48 @@ async fn handle_runner_invite(args: RunnerInviteArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn is_web_address(url: &str) -> bool {
+    url::Url::parse(url)
+        .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some())
+        && !url.starts_with('-')
+}
+
 /// Open a URL in the default browser (macOS-only in V1).
 fn open_browser(url: &str) -> bool {
+    // Only web addresses go to the browser.
+    if !is_web_address(url) {
+        return false;
+    }
     std::process::Command::new("open")
         .arg(url)
         .status()
         .is_ok_and(|status| status.success())
 }
 
+fn same_server(one: &url::Url, other: &url::Url) -> bool {
+    one.scheme() == other.scheme()
+        && one.host_str() == other.host_str()
+        && one.port_or_known_default() == other.port_or_known_default()
+}
+
 fn endpoint_http_client_builder(endpoint: &str) -> reqwest::ClientBuilder {
-    let builder = reqwest::Client::builder().default_headers(cli_contract::extra_headers());
+    let builder = reqwest::Client::builder()
+        .default_headers(cli_contract::extra_headers())
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            // The extra headers belong to this server, so a redirect to
+            // another one is not followed.
+            let stays = attempt
+                .previous()
+                .last()
+                .is_some_and(|previous| same_server(previous, attempt.url()));
+            if !stays {
+                attempt.stop()
+            } else if attempt.previous().len() > 10 {
+                attempt.error("too many redirects")
+            } else {
+                attempt.follow()
+            }
+        }));
     let bypass_system_proxies = url::Url::parse(endpoint).ok().is_some_and(|url| {
         matches!(url.scheme(), "http" | "https")
             && url.host_str().is_some_and(sys_util::is_loopback_host)
@@ -13402,5 +13440,119 @@ mod tests {
         let failed = ask(address, "error=%3Cb%3E&state=s1").await;
         assert!(failed.contains("<p>&lt;b&gt;</p>"), "{failed}");
         assert!(wait.await.unwrap().is_err());
+    }
+}
+
+#[cfg(test)]
+mod open_browser_tests {
+    #[test]
+    fn only_a_web_address_is_opened() {
+        for url in [
+            "https://oore.example.com/device?code=AB",
+            "http://127.0.0.1:8787/setup",
+        ] {
+            assert!(super::is_web_address(url), "{url}");
+        }
+        for url in ["file:///tmp/page.html", "/tmp/page.html", "ssh://host", ""] {
+            assert!(!super::is_web_address(url), "{url}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod redirect_header_tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    /// Answers each connection with `answer` and sends what it was asked.
+    async fn serve(answer: String) -> (u16, tokio::sync::mpsc::UnboundedReceiver<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut asked = vec![0; 8192];
+                let read = stream.read(&mut asked).await.unwrap_or(0);
+                let _ = sender.send(String::from_utf8_lossy(&asked[..read]).to_lowercase());
+                let _ = stream.write_all(answer.as_bytes()).await;
+            }
+        });
+        (port, receiver)
+    }
+
+    fn client(endpoint: &str) -> reqwest::Client {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("x-proxy-secret", "s3cret".parse().unwrap());
+        super::endpoint_http_client_builder(endpoint)
+            .default_headers(headers)
+            .build()
+            .unwrap()
+    }
+
+    const OK: &str = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok";
+
+    fn redirect(to: &str) -> String {
+        format!(
+            "HTTP/1.1 302 Found\r\nlocation: {to}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+        )
+    }
+
+    #[tokio::test]
+    async fn a_redirect_to_another_server_is_not_followed() {
+        let (other, mut other_asked) = serve(OK.to_owned()).await;
+        // `localhost` and another port: another server both ways.
+        for target in [
+            format!("http://127.0.0.1:{other}/take"),
+            format!("http://localhost:{other}/take"),
+        ] {
+            let (first, mut first_asked) = serve(redirect(&target)).await;
+            let endpoint = format!("http://127.0.0.1:{first}");
+            let response = client(&endpoint)
+                .get(format!("{endpoint}/v1/builds"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 302, "{target}");
+            assert!(
+                first_asked
+                    .recv()
+                    .await
+                    .unwrap()
+                    .contains("x-proxy-secret: s3cret")
+            );
+            assert!(other_asked.try_recv().is_err(), "{target} was asked");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_redirect_on_the_same_server_is_followed_with_the_headers() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (sender, mut asked) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buffer = vec![0; 8192];
+                let read = stream.read(&mut buffer).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buffer[..read]).to_lowercase();
+                let answer = if request.starts_with("get /login") {
+                    OK.to_owned()
+                } else {
+                    redirect("/login")
+                };
+                let _ = sender.send(request);
+                let _ = stream.write_all(answer.as_bytes()).await;
+            }
+        });
+        let endpoint = format!("http://127.0.0.1:{port}");
+        let response = client(&endpoint)
+            .get(format!("{endpoint}/v1/builds"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        asked.recv().await.unwrap();
+        let second = asked.recv().await.unwrap();
+        assert!(second.starts_with("get /login"), "{second}");
+        assert!(second.contains("x-proxy-secret: s3cret"), "{second}");
     }
 }
