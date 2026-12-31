@@ -52,16 +52,16 @@ Rules that kept earlier numbers honest:
 master at e827240. Every pair of answers was identical. The gains are on
 `huge` only; at office size nothing here was slow.
 
-| Who | Endpoint | Old, huge | New, huge | Old, office | New, office |
-|---|---|---|---|---|---|
-| owner | `/v1/credentials?apps=true` | 4,118 (4,107-4,151) | 165 (160-183) | 21.2 (20.2-25.8) | 18.5 (17.0-20.8) |
-| owner | `/v1/audit-logs` (median of 9) | 40.9 (19.6-72.2) | 8.6 (7.4-31.7) | 8.0 (6.6-13.6) | 6.9 (6.2-12.2) |
-| developer | `/v1/builds` | 38.3 (16.0-49.4) | 9.3 (8.3-26.3) | 7.4 (7.1-14.7) | 7.0 (6.4-14.7) |
-| developer | `/v1/builds?limit=200` | 53.2 (29.1-77.3) | 23.1 (19.0-55.7) | 17.4 (16.0-39.8) | 17.1 (14.7-42.2) |
-| developer | `/v1/builds/actors` | 99.4 (95.4-393) | 20.4 (18.8-326) | 9.3 (9.0-21.4) | 5.9 (5.6-24.0) |
-| developer | `/v1/builds?branch=main` | 47.0 (36.8-48.9) | 45.5 (35.3-610) | 9.7 (7.8-10.3) | 9.4 (7.8-24.7) |
-| developer | `/v1/builds?status=failed` | 28.3 (24.0-29.4) | 27.3 (23.1-190) | 8.8 (8.1-10.2) | 8.8 (7.7-13.2) |
-| developer | `/v1/builds?created_after=` a week ago | 11.8 (11.0-12.9) | 11.8 (10.9-14.9) | 6.3 (6.1-7.1) | 6.3 (5.8-7.1) |
+| Who       | Endpoint                               | Old, huge           | New, huge        | Old, office      | New, office      |
+| --------- | -------------------------------------- | ------------------- | ---------------- | ---------------- | ---------------- |
+| owner     | `/v1/credentials?apps=true`            | 4,118 (4,107-4,151) | 165 (160-183)    | 21.2 (20.2-25.8) | 18.5 (17.0-20.8) |
+| owner     | `/v1/audit-logs` (median of 9)         | 40.9 (19.6-72.2)    | 8.6 (7.4-31.7)   | 8.0 (6.6-13.6)   | 6.9 (6.2-12.2)   |
+| developer | `/v1/builds`                           | 38.3 (16.0-49.4)    | 9.3 (8.3-26.3)   | 7.4 (7.1-14.7)   | 7.0 (6.4-14.7)   |
+| developer | `/v1/builds?limit=200`                 | 53.2 (29.1-77.3)    | 23.1 (19.0-55.7) | 17.4 (16.0-39.8) | 17.1 (14.7-42.2) |
+| developer | `/v1/builds/actors`                    | 99.4 (95.4-393)     | 20.4 (18.8-326)  | 9.3 (9.0-21.4)   | 5.9 (5.6-24.0)   |
+| developer | `/v1/builds?branch=main`               | 47.0 (36.8-48.9)    | 45.5 (35.3-610)  | 9.7 (7.8-10.3)   | 9.4 (7.8-24.7)   |
+| developer | `/v1/builds?status=failed`             | 28.3 (24.0-29.4)    | 27.3 (23.1-190)  | 8.8 (8.1-10.2)   | 8.8 (7.7-13.2)   |
+| developer | `/v1/builds?created_after=` a week ago | 11.8 (11.0-12.9)    | 11.8 (10.9-14.9) | 6.3 (6.1-7.1)    | 6.3 (5.8-7.1)    |
 
 Filtered lists are unchanged on purpose: counting from the developer's apps
 was slower than master with a date filter, so only unfiltered totals use it.
