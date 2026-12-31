@@ -67,7 +67,7 @@ pub(crate) async fn settle(api: &Api, approval: Value) -> anyhow::Result<(u16, S
             "waiting_for_approval",
             format!("waiting for approval: {place}"),
         )
-        .with_hint("A person approves it in Oore. Run again with --wait to wait for the answer.")
+        .with_hint("Ask a person to approve it, under Approvals in Oore. Run again with --wait to wait for the answer.")
         .into());
     }
 

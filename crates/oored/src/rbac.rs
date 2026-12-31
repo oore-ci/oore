@@ -1,7 +1,9 @@
 use crate::util::{ApiFailure, forbidden};
 use std::collections::HashSet;
 
-use crate::session::{Ability, AbilityCheck, GateCheck, current_ability_check, record_gated};
+use crate::session::{
+    Ability, AbilityCheck, GateCheck, current_ability_check, record_gated, record_refusal,
+};
 
 /// The token ability an instance-level action needs.
 pub fn ability_for(action: &str) -> Ability {
@@ -45,12 +47,16 @@ impl CasbinEnforcer {
     /// the ability the pair needs (see `ability_for`).
     pub async fn check(&self, role: &str, resource: &str, action: &str) -> bool {
         if !self.role_allows(role, resource, action) {
+            record_refusal(None);
             return false;
         }
         let ability = ability_for(action);
         match current_ability_check(ability) {
             AbilityCheck::Allowed => true,
-            AbilityCheck::Denied => false,
+            AbilityCheck::Denied => {
+                record_refusal(Some(ability));
+                false
+            }
             AbilityCheck::Gated => {
                 record_gated(
                     ability,

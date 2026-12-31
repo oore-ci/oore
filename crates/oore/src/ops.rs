@@ -3,13 +3,13 @@
 
 use anyhow::Context as _;
 use clap::Args;
-use oore_ops::{Act, BoxFuture, Cx, Effect, Events, Method, Op, OpError, Request, ServerEvent};
+use oore_ops::{Act, BoxFuture, Cx, Events, Method, Op, OpError, Request, ServerEvent};
 use serde_json::Value;
 
 use crate::build_commands::{Api, ApiConnectionArgs, api_failure};
 use crate::build_logs::SseParser;
 use crate::cli_contract::{CliError, exit, exit_for_status, print_json};
-use crate::release_commands::{MANAGE_HINT, OPERATE_HINT, dry_run_plan, print_plan};
+use crate::release_commands::{dry_run_plan, print_plan};
 
 /// How often to check on something when `--interval` does not say.
 const POLL: std::time::Duration = std::time::Duration::from_secs(10);
@@ -84,19 +84,7 @@ where
         return print_plan(&plan, args.json);
     }
     crate::admin_api::confirm(args.yes, &plan.question)?;
-    let out: T::Out = cx.api.read(request).await.map_err(|error| {
-        let refused = error.status == Some(403);
-        let error = into_cli(error);
-        match (error.downcast_ref::<CliError>(), T::META.effect) {
-            (Some(cli), Effect::ReleaseOperate) if refused => {
-                cli.clone().with_hint(OPERATE_HINT).into()
-            }
-            (Some(cli), Effect::ReleaseManage) if refused => {
-                cli.clone().with_hint(MANAGE_HINT).into()
-            }
-            _ => error,
-        }
-    })?;
+    let out: T::Out = cx.api.read(request).await.map_err(into_cli)?;
     if args.json {
         print_json(&out)?;
     } else {
@@ -166,6 +154,7 @@ fn from_cli(error: anyhow::Error) -> OpError {
     OpError {
         status: described.status,
         hint: described.hint,
+        retryable: described.retryable,
         cause: Some(error),
         ..OpError::new(described.code, described.message)
     }
@@ -194,6 +183,7 @@ pub(crate) fn into_cli(error: OpError) -> anyhow::Error {
             _ => error.status.map_or(exit::FAILED, exit_for_status),
         };
         let mut cli = CliError::new(exit, error.code, error.message);
+        cli.retryable = error.retryable;
         cli.hint = error.hint.map(|hint| {
             oore_ops::name_operations(&hint, |meta| match meta.command.shell() {
                 Some(command) => format!("`{command}`"),

@@ -2,7 +2,7 @@ use oore_contract::ProjectRole;
 
 use crate::session::{
     Ability, AbilityCheck, AuthSource, GateCheck, current_ability_check, current_allows_project,
-    current_gate, last_project, note_project, record_gated,
+    current_gate, last_project, note_project, record_gated, record_refusal,
 };
 use crate::util::{ApiFailure, forbidden, map_store_error, not_found};
 
@@ -241,13 +241,17 @@ pub fn check_project_permission(
     permission: ProjectPermission,
 ) -> bool {
     if !role_allows(effective_role, permission) {
+        record_refusal(None);
         return false;
     }
     // An API token also needs the ability behind the permission.
     let ability = permission.ability();
     match current_ability_check(ability) {
         AbilityCheck::Allowed => true,
-        AbilityCheck::Denied => false,
+        AbilityCheck::Denied => {
+            record_refusal(Some(ability));
+            false
+        }
         AbilityCheck::Gated => {
             record_gated(
                 ability,
