@@ -12,12 +12,16 @@ use oore_contract::{
 use sqlx::Row;
 
 use crate::AppState;
+use crate::background::TERMINAL_BUILD_STATUSES;
 use crate::extractors::AuthUser;
 use crate::project_rbac::ProjectPermission;
 use crate::rbac::check_permission;
 use crate::util::{ApiFailure, ApiResult, bad_request, log_internal_err, now_unix};
 
 const RETENTION_PERMISSION_RESOURCE: &str = "instance_settings";
+
+/// 100 years. No build is that old, so a larger number is a mistake.
+const MAX_RETENTION_DAYS: i64 = 36_500;
 
 fn default_policy() -> RetentionPolicy {
     RetentionPolicy {
@@ -39,6 +43,7 @@ fn validate_retention_limits(
     max_builds_per_project: Option<i64>,
     max_artifact_size_bytes: Option<i64>,
     artifact_ttl_days: Option<i64>,
+    keep_statuses: &[String],
 ) -> Result<(), ApiFailure> {
     for (field, value) in [
         ("max_age_days", max_age_days),
@@ -53,8 +58,48 @@ fn validate_retention_limits(
             ));
         }
     }
+    for (field, value) in [
+        ("max_age_days", max_age_days),
+        ("artifact_ttl_days", artifact_ttl_days),
+    ] {
+        if value.is_some_and(|value| value > MAX_RETENTION_DAYS) {
+            return Err(bad_request(
+                "validation_error",
+                format!("{field} must be at most {MAX_RETENTION_DAYS}"),
+            ));
+        }
+    }
+    if !keep_statuses.iter().all(|status| is_kept_status(status)) {
+        return Err(bad_request(
+            "validation_error",
+            format!(
+                "keep_statuses may only contain: {}, {EXPIRED}",
+                TERMINAL_BUILD_STATUSES.join(", ")
+            ),
+        ));
+    }
 
     Ok(())
+}
+
+/// Keeps builds that expired before Oore recorded what they had ended with.
+const EXPIRED: &str = "expired";
+
+fn is_kept_status(status: &str) -> bool {
+    TERMINAL_BUILD_STATUSES.contains(&status) || status == EXPIRED
+}
+
+/// A stored policy as a client may send it back. Any word and any number
+/// could be stored before: a word that keeps nothing is left out, and a day
+/// count past the limit, which no build reaches either way, reads as the
+/// limit.
+fn sendable(days: &mut Option<i64>, keep_statuses: Option<&mut Vec<String>>) {
+    if let Some(days) = days {
+        *days = (*days).min(MAX_RETENTION_DAYS);
+    }
+    if let Some(keep) = keep_statuses {
+        keep.retain(|status| is_kept_status(status));
+    }
 }
 
 async fn project_pool_with_permission(
@@ -172,10 +217,12 @@ pub async fn get_retention_policy(
 
     let pool = &state.db;
 
-    let policy = load_global_policy(pool).await.map_err(log_internal_err(
+    let mut policy = load_global_policy(pool).await.map_err(log_internal_err(
         "internal_error",
         "Failed to load retention policy",
     ))?;
+    sendable(&mut policy.max_age_days, Some(&mut policy.keep_statuses));
+    sendable(&mut policy.artifact_ttl_days, None);
 
     Ok(Json(RetentionPolicyResponse { policy }))
 }
@@ -205,6 +252,7 @@ pub async fn update_retention_policy(
         req.max_builds_per_project,
         req.max_artifact_size_bytes,
         req.artifact_ttl_days,
+        &req.keep_statuses,
     )?;
 
     let now = now_unix();
@@ -278,18 +326,25 @@ pub async fn get_project_retention(
     let pool =
         project_pool_with_permission(&state, &auth, &project_id, ProjectPermission::Read).await?;
 
-    let global = load_global_policy(&pool).await.map_err(log_internal_err(
+    let mut global = load_global_policy(&pool).await.map_err(log_internal_err(
         "internal_error",
         "Failed to load retention policy",
     ))?;
+    sendable(&mut global.max_age_days, Some(&mut global.keep_statuses));
+    sendable(&mut global.artifact_ttl_days, None);
 
-    let project_override =
+    let mut project_override =
         load_project_override(&pool, &project_id)
             .await
             .map_err(log_internal_err(
                 "internal_error",
                 "Failed to load project retention override",
             ))?;
+
+    if let Some(ovr) = project_override.as_mut() {
+        sendable(&mut ovr.max_age_days, ovr.keep_statuses.as_mut());
+        sendable(&mut ovr.artifact_ttl_days, None);
+    }
 
     if let Some(ovr) = project_override {
         let effective = merge_override(&global, &ovr);
@@ -320,6 +375,7 @@ pub async fn update_project_retention(
         req.max_builds_per_project,
         req.max_artifact_size_bytes,
         req.artifact_ttl_days,
+        req.keep_statuses.as_deref().unwrap_or_default(),
     )?;
 
     let now = now_unix();
@@ -432,4 +488,252 @@ pub async fn get_last_cleanup(
     });
 
     Ok(Json(RetentionCleanupSummaryResponse { last_cleanup }))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use crate::store::test_db::TestDaemon;
+
+    const INSTANCE: &str = "/v1/settings/retention";
+    const APP: &str = "/v1/projects/p1/retention";
+
+    /// Two apps. Everyone but `outsider` is on p1; `outsider` runs p2.
+    async fn daemon() -> TestDaemon {
+        TestDaemon::start_with_setup(
+            &[
+                "INSERT INTO users (id, email, oidc_subject, role, created_at, updated_at) \
+                 VALUES ('admin', 'a@example.com', 'a', 'admin', 0, 0), \
+                        ('maintainer', 'm@example.com', 'm', 'developer', 0, 0), \
+                        ('developer', 'd@example.com', 'd', 'developer', 0, 0), \
+                        ('viewer', 'v@example.com', 'v', 'developer', 0, 0), \
+                        ('qa', 'q@example.com', 'q', 'qa_viewer', 0, 0), \
+                        ('outsider', 'o@example.com', 'o', 'developer', 0, 0)",
+                "INSERT INTO projects (id, name, created_by, created_at, updated_at) \
+                 VALUES ('p1', 'Kite', 'admin', 0, 0), ('p2', 'Coin', 'admin', 0, 0)",
+                "INSERT INTO project_members (id, project_id, user_id, role, created_by, created_at, updated_at) \
+                 VALUES ('m1', 'p1', 'maintainer', 'maintainer', 'admin', 0, 0), \
+                        ('m2', 'p1', 'developer', 'developer', 'admin', 0, 0), \
+                        ('m3', 'p1', 'viewer', 'viewer', 'admin', 0, 0), \
+                        ('m4', 'p1', 'qa', 'maintainer', 'admin', 0, 0), \
+                        ('m5', 'p2', 'outsider', 'maintainer', 'admin', 0, 0)",
+            ],
+            Some(None),
+        )
+        .await
+    }
+
+    async fn call(
+        daemon: &TestDaemon,
+        user: &str,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+    ) -> (u16, Value) {
+        let token = daemon.session(user).await;
+        daemon.request(method, Some(&token), path, body).await
+    }
+
+    fn instance_policy(max_builds: i64) -> Value {
+        json!({ "enabled": true, "cleanup_target": "full", "max_builds_per_project": max_builds })
+    }
+
+    /// An older release took any number of days, and the web app sends back
+    /// what it read.
+    #[tokio::test]
+    async fn a_stored_limit_over_100_years_can_be_saved_back() {
+        let daemon = daemon().await;
+        let (status, _) = call(&daemon, "admin", "PUT", INSTANCE, Some(instance_policy(50))).await;
+        assert_eq!(status, 200);
+        let (status, _) = call(
+            &daemon,
+            "admin",
+            "PUT",
+            APP,
+            Some(json!({"max_builds_per_project": 20})),
+        )
+        .await;
+        assert_eq!(status, 200);
+        sqlx::query("UPDATE retention_policy SET artifact_ttl_days = 40000")
+            .execute(&daemon.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE project_retention_overrides SET artifact_ttl_days = 40000")
+            .execute(&daemon.pool)
+            .await
+            .unwrap();
+        let (_, instance) = call(&daemon, "admin", "GET", INSTANCE, None).await;
+        let (_, app) = call(&daemon, "admin", "GET", APP, None).await;
+        let mut failed = Vec::new();
+        for (path, body) in [
+            (INSTANCE, &instance["policy"]),
+            (APP, &app["override_fields"]),
+        ] {
+            let (status, answer) = call(&daemon, "admin", "PUT", path, Some(body.clone())).await;
+            if status != 200 {
+                failed.push(format!("{path}: {status} {answer}"));
+            }
+        }
+        assert!(failed.is_empty(), "{failed:#?}");
+    }
+
+    #[tokio::test]
+    async fn only_who_runs_the_instance_or_the_app_decides_what_cleanup_deletes() {
+        let daemon = daemon().await;
+        let (status, set) =
+            call(&daemon, "admin", "PUT", INSTANCE, Some(instance_policy(50))).await;
+        assert_eq!(status, 200, "{set}");
+        let own = json!({ "max_builds_per_project": 20 });
+        let (status, set) = call(&daemon, "maintainer", "PUT", APP, Some(own)).await;
+        assert_eq!(status, 200, "{set}");
+
+        let one = json!({ "enabled": true, "max_builds_per_project": 1 });
+        for (user, refusal) in [
+            ("developer", 403),
+            ("viewer", 403),
+            ("qa", 403),
+            ("outsider", 404),
+        ] {
+            for (method, body) in [("PUT", Some(one.clone())), ("DELETE", None)] {
+                let (status, _) = call(&daemon, user, method, APP, body).await;
+                assert_eq!(status, refusal, "{user} {method}");
+            }
+        }
+        assert_eq!(call(&daemon, "outsider", "GET", APP, None).await.0, 404);
+        // Running an app says nothing about the others.
+        for (method, path, body) in [
+            ("GET", INSTANCE, None),
+            ("PUT", INSTANCE, Some(instance_policy(1))),
+            ("GET", "/v1/settings/retention/last-cleanup", None),
+        ] {
+            let (status, _) = call(&daemon, "maintainer", method, path, body).await;
+            assert_eq!(status, 403, "{method} {path}");
+        }
+
+        let (_, instance) = call(&daemon, "admin", "GET", INSTANCE, None).await;
+        assert_eq!(instance["policy"]["max_builds_per_project"], 50);
+        let (_, app) = call(&daemon, "viewer", "GET", APP, None).await;
+        assert_eq!(app["effective"]["max_builds_per_project"], 20);
+    }
+
+    #[tokio::test]
+    async fn only_results_a_build_can_end_with_can_be_kept() {
+        let daemon = daemon().await;
+        let results = json!(["succeeded", "failed", "canceled", "timed_out"]);
+        let set = async |keep: Value| {
+            let mut instance = instance_policy(50);
+            instance["keep_statuses"] = keep.clone();
+            let mut answers = Vec::new();
+            for (path, body) in [
+                (INSTANCE, instance),
+                (APP, json!({ "keep_statuses": keep })),
+            ] {
+                answers.push(call(&daemon, "admin", "PUT", path, Some(body)).await);
+            }
+            answers
+        };
+        // `expired` keeps builds that expired before Oore recorded what they
+        // had ended with.
+        for keep in [json!([]), json!(["expired"]), results.clone()] {
+            for (status, answer) in set(keep).await {
+                assert_eq!(status, 200, "{answer}");
+            }
+        }
+        for word in ["success", "Succeeded", "running", "Expired", ""] {
+            for (status, answer) in set(json!(["failed", word])).await {
+                assert_eq!(status, 400, "{word:?}: {answer}");
+                assert_eq!(answer["code"], "validation_error");
+            }
+        }
+        let (_, instance) = call(&daemon, "admin", "GET", INSTANCE, None).await;
+        assert_eq!(instance["policy"]["keep_statuses"], results);
+        let (_, app) = call(&daemon, "admin", "GET", APP, None).await;
+        assert_eq!(app["override_fields"]["keep_statuses"], results);
+
+        // What could be stored before: a word that never kept a build, and
+        // an age no build reaches. Reading leaves the word out and gives the
+        // age as the limit, so that a client can send back what it read, and
+        // a word that does keep builds stays.
+        for table in ["retention_policy", "project_retention_overrides"] {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "UPDATE {table} SET max_age_days = 40000, \
+                 keep_statuses = '[\"success\",\"expired\",\"failed\"]'"
+            )))
+            .execute(&daemon.pool)
+            .await
+            .unwrap();
+        }
+        sqlx::query("UPDATE retention_policy SET artifact_ttl_days = 40000")
+            .execute(&daemon.pool)
+            .await
+            .unwrap();
+        let kept = json!(["expired", "failed"]);
+        let (_, instance) = call(&daemon, "admin", "GET", INSTANCE, None).await;
+        assert_eq!(instance["policy"]["keep_statuses"], kept);
+        assert_eq!(instance["policy"]["max_age_days"], 36_500);
+        assert_eq!(instance["policy"]["artifact_ttl_days"], 36_500);
+        let (_, app) = call(&daemon, "admin", "GET", APP, None).await;
+        for part in ["effective", "override_fields"] {
+            assert_eq!(app[part]["keep_statuses"], kept, "{app}");
+            assert_eq!(app[part]["max_age_days"], 36_500, "{app}");
+        }
+        for (path, body) in [
+            (INSTANCE, &instance["policy"]),
+            (APP, &app["override_fields"]),
+        ] {
+            let (status, answer) = call(&daemon, "admin", "PUT", path, Some(body.clone())).await;
+            assert_eq!(status, 200, "{answer}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_limit_that_would_delete_everything_is_refused() {
+        let daemon = daemon().await;
+        call(&daemon, "admin", "PUT", INSTANCE, Some(instance_policy(50))).await;
+        for field in [
+            "max_age_days",
+            "max_builds_per_project",
+            "max_artifact_size_bytes",
+            "artifact_ttl_days",
+        ] {
+            for limit in [0, -1] {
+                let mut instance = instance_policy(50);
+                instance[field] = json!(limit);
+                let app = json!({ "enabled": true, field: limit });
+                for (path, body) in [(INSTANCE, instance), (APP, app)] {
+                    let (status, error) = call(&daemon, "admin", "PUT", path, Some(body)).await;
+                    assert_eq!(status, 400, "{path} {field}={limit}");
+                    assert_eq!(error["code"], "validation_error");
+                }
+            }
+        }
+        // Later than any build could be from: no limit at all by mistake.
+        for field in ["max_age_days", "artifact_ttl_days"] {
+            for (days, accepted) in [(36_500, 200), (36_501, 400), (i64::MAX, 400)] {
+                let mut instance = instance_policy(50);
+                instance[field] = json!(days);
+                let app = json!({ field: days });
+                for (path, body) in [(INSTANCE, instance), (APP, app)] {
+                    let (status, answer) = call(&daemon, "admin", "PUT", path, Some(body)).await;
+                    assert_eq!(status, accepted, "{path} {field}={days}: {answer}");
+                    if accepted == 400 {
+                        assert_eq!(answer["code"], "validation_error");
+                    }
+                }
+            }
+        }
+        call(&daemon, "admin", "DELETE", APP, None).await;
+        call(&daemon, "admin", "PUT", INSTANCE, Some(instance_policy(50))).await;
+        // The cleanup would run without a pause.
+        let mut tight = instance_policy(50);
+        tight["cleanup_interval_secs"] = json!(0);
+        let (status, _) = call(&daemon, "admin", "PUT", INSTANCE, Some(tight)).await;
+        assert_eq!(status, 400);
+
+        let (_, app) = call(&daemon, "admin", "GET", APP, None).await;
+        assert_eq!(app["has_override"], false);
+        assert_eq!(app["effective"]["max_builds_per_project"], 50);
+        assert_eq!(app["effective"]["max_age_days"], Value::Null);
+    }
 }

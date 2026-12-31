@@ -153,7 +153,10 @@ impl Op for WaitForBuild {
             if steps.follow(cx, &build, pause).await? {
                 build = match self.fetch(cx, id, None).await {
                     Err(error) if passes(&error, &mut misses) => build,
-                    answer => answer?,
+                    answer => {
+                        misses = 0;
+                        answer?
+                    }
                 };
                 continue;
             }
@@ -361,11 +364,15 @@ mod tests {
         }
     }
 
+    /// A `quiet` event is a log that stays open with nothing new in it.
     struct Told(VecDeque<ServerEvent>);
 
     impl Events for Told {
         fn next(&mut self) -> BoxFuture<'_, Option<ServerEvent>> {
-            Box::pin(std::future::ready(self.0.pop_front()))
+            match self.0.pop_front() {
+                Some(event) if event.event == "quiet" => Box::pin(std::future::pending()),
+                event => Box::pin(std::future::ready(event)),
+            }
         }
     }
 
@@ -466,15 +473,48 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_server_error_or_two_does_not_end_the_wait() {
-        // As a busy daemon answered 500 once, nine minutes into a build.
-        let api = Script::new(vec![
-            build("running", 1),
-            Value::Null,
-            Value::Null,
-            build("succeeded", 2),
-        ]);
-        let (out, _) = run(&wait(false), &api, None).await;
-        assert!(matches!(out, Waited::Settled { .. }));
+        // As a busy daemon answered 500 once, nine minutes into a build. The
+        // wait looks the build up one way while it follows the live log, and
+        // another way without a log to follow.
+        for log_is_open in [false, true] {
+            let api = Script::new(vec![
+                build("running", 1),
+                Value::Null,
+                Value::Null,
+                build("succeeded", 2),
+            ]);
+            if log_is_open {
+                let quiet = || ServerEvent {
+                    event: "quiet".into(),
+                    data: String::new(),
+                    id: None,
+                };
+                *api.events.lock().unwrap() = [[quiet(), quiet(), quiet()].into()].into();
+            }
+            let (out, _) = run(&wait(false), &api, None).await;
+            assert!(matches!(out, Waited::Settled { .. }));
+        }
+
+        // Errors that are far apart are never "in a row", with or without a
+        // log to follow.
+        for log_is_open in [false, true] {
+            let mut answers = Vec::new();
+            for change in 1..=(MISSES_ALLOWED as i64 + 1) {
+                answers.extend([build("running", change), Value::Null]);
+            }
+            answers.push(build("succeeded", 99));
+            let api = Script::new(answers);
+            if log_is_open {
+                let quiet = |_| ServerEvent {
+                    event: "quiet".into(),
+                    data: String::new(),
+                    id: None,
+                };
+                *api.events.lock().unwrap() = [(0..40).map(quiet).collect()].into();
+            }
+            let (out, _) = run(&wait(false), &api, None).await;
+            assert!(matches!(out, Waited::Settled { .. }), "{log_is_open}");
+        }
 
         // A server that stays down is still an error.
         let mut misses = 0;

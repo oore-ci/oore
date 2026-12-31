@@ -281,8 +281,7 @@ mod tests {
 
         let launcher = install_root.join("bin/oore-web");
         fs::create_dir(launcher.parent().unwrap()).unwrap();
-        fs::write(&launcher, "#!/bin/sh\nexit 3\n").unwrap();
-        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::sys_util::write_script(&launcher, "#!/bin/sh\nexit 3\n");
         assert!(lock_error(&install_root).contains("frontend update recovery failed"));
 
         fs::write(
@@ -303,8 +302,7 @@ mod tests {
         fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
         fs::write(root.join(".oore-web-update-transaction"), b"").unwrap();
         let script = root.join("bin/oore-web");
-        fs::write(&script, launcher).unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::sys_util::write_script(&script, launcher);
         (parent, root)
     }
 
