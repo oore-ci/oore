@@ -486,9 +486,14 @@ fn verify_github_signature(signature_header: &str, body: &[u8], secret: &[u8]) -
     constant_time_eq(computed.as_bytes(), expected.as_bytes())
 }
 
+/// The most changed files GitHub lists for one commit
+/// (<https://docs.github.com/en/rest/commits/commits#get-a-commit>).
+const MAX_GITHUB_COMMIT_FILES: usize = 3000;
+
 /// Files added, modified or removed across a push's commits. `None` when the
 /// payload does not list every commit (`total_commits` above the list) or
-/// lists none, as for a new branch pushed without new commits.
+/// every file of one, or lists no commits, as for a new branch pushed without
+/// new commits.
 fn push_changed_files(
     payload: &serde_json::Value,
     total_commits: Option<u64>,
@@ -503,10 +508,16 @@ fn push_changed_files(
     }
     let mut files = std::collections::BTreeSet::new();
     for commit in commits {
+        let mut listed = 0;
         for key in ["added", "modified", "removed"] {
             for file in commit.get(key)?.as_array()? {
                 files.insert(file.as_str()?.to_string());
+                listed += 1;
             }
+        }
+        // The rest of a larger commit is left out without a word.
+        if listed >= MAX_GITHUB_COMMIT_FILES {
+            return None;
         }
     }
     Some(files.into_iter().collect())
@@ -1408,6 +1419,14 @@ mod tests {
         );
         // GitLab lists 20 commits and reports the total.
         assert_eq!(push_changed_files(&payload, Some(21)), None);
+        // GitHub stops at 3000 files, so the one a path filter waits for may
+        // be missing.
+        let with_files = |count: usize| {
+            let files: Vec<String> = (0..count).map(|n| format!("assets/{n}.png")).collect();
+            serde_json::json!({ "commits": [{ "added": files, "modified": [], "removed": [] }] })
+        };
+        assert!(push_changed_files(&with_files(2999), None).is_some());
+        assert_eq!(push_changed_files(&with_files(3000), None), None);
         assert_eq!(
             push_changed_files(&serde_json::json!({ "commits": [] }), None),
             None
@@ -1456,10 +1475,12 @@ mod tests {
         ] {
             sqlx::query(sqlx::AssertSqlSafe(sql)).execute(&pool).await.unwrap();
         }
+        // No file can have this path, so there is none to read and the trigger
+        // settings apply.
         for pipeline in ["pl1", "pl2"] {
             sqlx::query(
-                "INSERT INTO pipelines (id, project_id, name, trigger_config, created_at, updated_at) \
-                 VALUES (?1, 'p1', ?1, '{\"events\":[\"push\",\"tag_push\"],\"branches\":[\"*\"],\"tags\":[\"*\"]}', 0, 0)",
+                "INSERT INTO pipelines (id, project_id, name, config_path, trigger_config, created_at, updated_at) \
+                 VALUES (?1, 'p1', ?1, '../none.yaml', '{\"events\":[\"push\",\"tag_push\"],\"branches\":[\"*\"],\"tags\":[\"*\"]}', 0, 0)",
             )
             .bind(pipeline)
             .execute(&pool)
@@ -1525,64 +1546,58 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_unreadable_file_retries_only_pipelines_with_a_workflow() {
+    async fn a_file_that_cannot_be_read_retries_the_delivery_and_builds_nothing_by_guess() {
         // No GitHub credentials, so reading the pipeline file fails.
         let pool = pool("github").await;
         let payload = github_push_payload();
-
-        // Without a workflow, the trigger settings apply as before.
-        receive(&pool, "wh1").await;
-        let event = normalize_github_event("push", "wh1", "i1", &payload);
-        process_webhook_event(&pool, &[0; 32], "wh1", &event)
-            .await
-            .unwrap();
-        assert_eq!(webhook_status(&pool, "wh1").await, "processed");
-        assert_eq!(
-            builds_per_pipeline(&pool).await,
-            [("pl1".to_string(), 1), ("pl2".to_string(), 1)]
-        );
-
-        // A pipeline with a workflow builds from a v2 file whose `on` is
-        // unknown, so it is skipped and the delivery fails for a retry. The
-        // workflow-less pipeline after it still builds on this attempt.
-        sqlx::query("UPDATE pipelines SET workflow = 'release' WHERE id = 'pl1'")
+        // The file's `on` may leave this push out, so its pipeline is skipped
+        // and the delivery fails for a retry, with a workflow or without. The
+        // pipeline after it, which has no file, still builds on this attempt.
+        for (webhook_id, workflow, built) in [("wh1", None, 0), ("wh2", Some("release"), 1)] {
+            sqlx::query(
+                "UPDATE pipelines SET config_path = '.oore.yaml', workflow = ?1 WHERE id = 'pl1'",
+            )
+            .bind(workflow)
             .execute(&pool)
             .await
             .unwrap();
-        receive(&pool, "wh2").await;
-        let event = normalize_github_event("push", "wh2", "i1", &payload);
-        let error = process_webhook_event(&pool, &[0; 32], "wh2", &event)
-            .await
-            .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("Could not read the pipeline file"),
-            "{error:#}"
-        );
-        record_webhook_processing_error(&pool, "wh2", &error)
-            .await
-            .unwrap();
-        assert_eq!(webhook_status(&pool, "wh2").await, "received");
-        assert_eq!(
-            builds_per_pipeline(&pool).await,
-            [("pl1".to_string(), 1), ("pl2".to_string(), 2)]
-        );
+            receive(&pool, webhook_id).await;
+            let event = normalize_github_event("push", webhook_id, "i1", &payload);
+            let error = process_webhook_event(&pool, &[0; 32], webhook_id, &event)
+                .await
+                .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("Could not read the pipeline file"),
+                "{error:#}"
+            );
+            record_webhook_processing_error(&pool, webhook_id, &error)
+                .await
+                .unwrap();
+            assert_eq!(webhook_status(&pool, webhook_id).await, "received");
+            let expected: &[_] = &[("pl1".to_string(), built), ("pl2".to_string(), built + 1)];
+            let expected = if built == 0 { &expected[1..] } else { expected };
+            assert_eq!(builds_per_pipeline(&pool).await, expected);
 
-        // Once the pipeline no longer needs its file, the retry builds it
-        // without building the other pipeline twice.
-        sqlx::query("UPDATE pipelines SET workflow = NULL WHERE id = 'pl1'")
-            .execute(&pool)
-            .await
-            .unwrap();
-        process_webhook_event(&pool, &[0; 32], "wh2", &event)
-            .await
-            .unwrap();
-        assert_eq!(webhook_status(&pool, "wh2").await, "processed");
-        assert_eq!(
-            builds_per_pipeline(&pool).await,
-            [("pl1".to_string(), 2), ("pl2".to_string(), 2)]
-        );
+            // Once the file no longer stands in the way, the retry builds the
+            // pipeline without building the other one twice.
+            sqlx::query("UPDATE pipelines SET config_path = '../none.yaml', workflow = NULL")
+                .execute(&pool)
+                .await
+                .unwrap();
+            process_webhook_event(&pool, &[0; 32], webhook_id, &event)
+                .await
+                .unwrap();
+            assert_eq!(webhook_status(&pool, webhook_id).await, "processed");
+            assert_eq!(
+                builds_per_pipeline(&pool).await,
+                [
+                    ("pl1".to_string(), built + 1),
+                    ("pl2".to_string(), built + 1)
+                ]
+            );
+        }
     }
 
     #[tokio::test]

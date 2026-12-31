@@ -224,10 +224,6 @@ async fn a_push_to_a_repository_the_app_lost_starts_no_build() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "When GitHub fails while Oore reads the pipeline file for a push, Oore falls back to \
-            the pipeline's own trigger settings, which by default build every push: a branch \
-            the file excludes is built. Deliberate in builds.rs (`its trigger settings apply`), \
-            but it starts a build the file says not to start; not fixed, reported."]
 async fn a_push_the_file_excludes_is_not_built_while_github_cannot_serve_the_file() {
     let github = GitHub::start().await;
     let mirror = Mirror::new();

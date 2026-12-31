@@ -502,22 +502,111 @@ async fn settle_for_linux(
     .fetch_one(pool)
     .await?;
     if macs > 0 || linux == 0 {
+        if macs == 0 {
+            // The first runner to join decides, as if it had been here.
+            snapshot[ANY_RUNNER] = serde_json::json!(true);
+        }
         return Ok(());
     }
     snapshot["runs_on"] = serde_json::json!(["linux"]);
-    let left_out: Vec<&str> = platforms
+    let left_out: Vec<BuildPlatform> = platforms
         .iter()
         .filter(|platform| **platform != BuildPlatform::Android)
-        .map(oore_contract::pipeline_config::platform_title)
+        .cloned()
         .collect();
     // Also when the pipeline knows of Android alone: the file at this commit
     // may have gained an iOS target since, and the runner would refuse it.
     snapshot["selected_platforms"] = serde_json::json!([BuildPlatform::Android]);
     if !left_out.is_empty() {
+        let titles: Vec<&str> = left_out
+            .iter()
+            .map(oore_contract::pipeline_config::platform_title)
+            .collect();
         snapshot["platform_note"] = serde_json::json!(format!(
             "Android only: {} needs a Mac runner, and none is connected. Add one in Settings > Runners to build it",
-            left_out.join(" and ")
+            titles.join(" and ")
         ));
+        snapshot["left_out_platforms"] = serde_json::json!(left_out);
+    }
+    Ok(())
+}
+
+/// The snapshot key of a build queued while no runner was registered.
+const ANY_RUNNER: &str = "queued_without_runners";
+
+/// Settles the builds that wait for a Mac again, for a Linux runner that asks
+/// for work while no Mac is registered: they were queued before it joined, or
+/// the last Mac was removed since. Otherwise they wait for good.
+///
+/// A build that would lose a platform moves only if no runner was registered
+/// when it was queued. One queued while there was a Mac keeps waiting for a
+/// Mac, which may just be on its way back.
+pub(crate) async fn settle_waiting_builds(
+    pool: &sqlx::SqlitePool,
+    runner_id: &str,
+) -> sqlx::Result<()> {
+    let waiting: Vec<(String, String)> = sqlx::query_as(
+        "SELECT id, config_snapshot FROM builds \
+         WHERE status = 'queued' AND json_valid(config_snapshot) \
+           AND json_extract(config_snapshot, '$.runs_on') = '[\"macos\"]' \
+           AND EXISTS (SELECT 1 FROM runners, json_each(runners.labels) \
+                       WHERE runners.id = ?1 AND value = 'linux') \
+           AND NOT EXISTS (SELECT 1 FROM runners, json_each(runners.labels) \
+                           WHERE value = 'macos')",
+    )
+    .bind(runner_id)
+    .fetch_all(pool)
+    .await?;
+    for (build_id, raw) in waiting {
+        let Ok(mut snapshot) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        let Some(config) = snapshot
+            .get("ui_execution_config")
+            .and_then(|config| serde_json::from_value(config.clone()).ok())
+        else {
+            continue;
+        };
+        let without_runners = snapshot
+            .as_object_mut()
+            .and_then(|snapshot| snapshot.remove(ANY_RUNNER))
+            .is_some();
+        settle_for_linux(pool, &mut snapshot, &config).await?;
+        let moved = snapshot["runs_on"] == serde_json::json!(["linux"]);
+        if !moved || (!without_runners && snapshot.get("left_out_platforms").is_some()) {
+            continue;
+        }
+        let reason = with_platform_note(
+            "Moved to a Linux runner: no Mac runner is connected",
+            &snapshot,
+        );
+        let now = now_unix();
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        // Unless it was canceled, or settled for another runner, meanwhile.
+        let settled = sqlx::query(
+            "UPDATE builds SET config_snapshot = ?1, updated_at = ?2 \
+             WHERE id = ?3 AND status = 'queued' AND config_snapshot = ?4",
+        )
+        .bind(snapshot.to_string())
+        .bind(now)
+        .bind(&build_id)
+        .bind(&raw)
+        .execute(&mut *tx)
+        .await?;
+        if settled.rows_affected() == 1 {
+            record_build_event(
+                &mut *tx,
+                &build_id,
+                Some("queued"),
+                "queued",
+                Some("system"),
+                Some(&reason),
+                now,
+            )
+            .await?;
+            info!(build_id, "a build that waited for a Mac goes to Linux");
+        }
+        tx.commit().await?;
     }
     Ok(())
 }
@@ -3220,16 +3309,16 @@ pub async fn trigger_build_from_webhook(
                             None => vec![(None, config.triggers(None).cloned())],
                         },
                         Ok(None) => vec![(pipeline.workflow.clone(), None)],
-                        // A pipeline that picks a workflow builds from a v2
-                        // file, whose `on` may be far narrower than its
-                        // trigger settings. Skip it and fail the delivery
-                        // once every other pipeline has had its chance, so
-                        // the retry builds it without guessing.
-                        Err(error) if pipeline.workflow.is_some() => {
+                        // The file's `on` may be far narrower than the trigger
+                        // settings, which by default build every push. Skip
+                        // the pipeline and fail the delivery once every other
+                        // pipeline has had its chance, so the retry builds it
+                        // without guessing.
+                        Err(error) => {
                             warn!(
                                 pipeline_id = %pipeline_id,
                                 error = %error,
-                                "could not read the pipeline file for a pipeline with a workflow; the delivery will be retried"
+                                "could not read the pipeline file; the delivery will be retried"
                             );
                             deferred.get_or_insert_with(|| {
                                 bad_gateway(
@@ -3240,14 +3329,6 @@ pub async fn trigger_build_from_webhook(
                                 )
                             });
                             continue;
-                        }
-                        Err(error) => {
-                            warn!(
-                                pipeline_id = %pipeline_id,
-                                error = %error,
-                                "could not read the pipeline file; its trigger settings apply"
-                            );
-                            vec![(None, None)]
                         }
                     }
                 }
@@ -3582,6 +3663,18 @@ mod tests {
         );
         assert!(snapshot.get("platform_note").is_none());
 
+        // Nobody has joined yet: whoever does first decides.
+        exec(&pool, "DELETE FROM runners").await;
+        let snapshot = settle(&both, None).await;
+        assert_eq!(snapshot["runs_on"], serde_json::json!(["macos"]));
+        assert_eq!(snapshot[ANY_RUNNER], true);
+        exec(
+            &pool,
+            "INSERT INTO runners (id, name, token_hash, status, labels, created_at, updated_at) \
+             VALUES ('lin', 'linux', 'hash2', 'online', '[\"linux\"]', 0, 0)",
+        )
+        .await;
+
         // Nothing here builds on Linux, and a named machine is the user's choice.
         let snapshot = settle(&both, Some("ios")).await;
         assert_eq!(snapshot["runs_on"], serde_json::json!(["macos"]));
@@ -3591,6 +3684,85 @@ mod tests {
         };
         let snapshot = settle(&labelled, None).await;
         assert!(snapshot.get("selected_platforms").is_none());
+    }
+
+    #[tokio::test]
+    async fn waiting_builds_go_to_linux_once_it_is_all_there_is() {
+        let pool = pool("{}", "{}", 30).await;
+        exec(&pool, "UPDATE runners SET labels = '[\"macos\"]'").await;
+        let queue = async |id: &str, platforms: &[&str], more: serde_json::Value| {
+            let mut snapshot = serde_json::json!({
+                "runs_on": ["macos"],
+                "repository_id": "r1",
+                "ui_execution_config": { "platforms": platforms },
+            });
+            for (key, value) in more.as_object().unwrap() {
+                snapshot[key] = value.clone();
+            }
+            sqlx::query(
+                "INSERT INTO builds (id, project_id, pipeline_id, build_number, status, trigger_type, \
+                     config_snapshot, queued_at, created_at, updated_at) \
+                 VALUES (?1, 'p1', 'pl1', (SELECT COUNT(*) + 1 FROM builds), 'queued', 'manual', ?2, 0, 0, 0)",
+            )
+            .bind(id)
+            .bind(snapshot.to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+        };
+        let none = serde_json::json!({});
+        let early = serde_json::json!({ ANY_RUNNER: true });
+        let android_picked = serde_json::json!({ "selected_platforms": ["android"] });
+        queue("android", &["android", "ios"], android_picked.clone()).await;
+        queue("both", &["android", "ios"], none.clone()).await;
+        queue("both-early", &["android", "ios"], early.clone()).await;
+        queue("ios-early", &["ios"], early.clone()).await;
+        queue("running", &["android", "ios"], android_picked).await;
+        exec(
+            &pool,
+            "UPDATE builds SET status = 'running' WHERE id = 'running'",
+        )
+        .await;
+        exec(
+            &pool,
+            "INSERT INTO runners (id, name, token_hash, status, labels, created_at, updated_at) \
+             VALUES ('lin', 'linux', 'hash2', 'online', '[\"linux\"]', 0, 0)",
+        )
+        .await;
+        let on_linux = async || -> Vec<String> {
+            sqlx::query_scalar(
+                "SELECT id FROM builds \
+                 WHERE json_extract(config_snapshot, '$.runs_on') = '[\"linux\"]' ORDER BY id",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+        };
+
+        // A Mac is registered, connected or not: everything waits for it.
+        settle_waiting_builds(&pool, "lin").await.unwrap();
+        assert!(on_linux().await.is_empty());
+
+        // The last Mac is removed. What it would have built for iOS as well
+        // still waits for one, unless there never was one.
+        exec(&pool, "DELETE FROM runners WHERE id = 'run1'").await;
+        settle_waiting_builds(&pool, "lin").await.unwrap();
+        settle_waiting_builds(&pool, "lin").await.unwrap();
+        assert_eq!(on_linux().await, ["android", "both-early"]);
+        let events: Vec<(String, String)> =
+            sqlx::query_as("SELECT build_id, reason FROM build_events ORDER BY build_id")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(events.len(), 2, "one event for each move: {events:?}");
+        assert_eq!(
+            events[0].1,
+            "Moved to a Linux runner: no Mac runner is connected"
+        );
+        assert!(
+            events[1].1.contains("Android only: iOS needs a Mac runner"),
+            "{events:?}"
+        );
     }
 
     async fn exec(pool: &sqlx::SqlitePool, sql: &str) {
@@ -3621,8 +3793,10 @@ mod tests {
         ])
         .await;
         sqlx::query(
-            "INSERT INTO pipelines (id, project_id, name, trigger_config, approval_policy, timeout_minutes, created_at, updated_at) \
-             VALUES ('pl1', 'p1', 'release', ?1, ?2, ?3, 0, 0)",
+            // No file can have this path, so there is none to read and the
+            // trigger settings apply.
+            "INSERT INTO pipelines (id, project_id, name, config_path, trigger_config, approval_policy, timeout_minutes, created_at, updated_at) \
+             VALUES ('pl1', 'p1', 'release', '../none.yaml', ?1, ?2, ?3, 0, 0)",
         )
         .bind(trigger_config)
         .bind(approval_policy)
