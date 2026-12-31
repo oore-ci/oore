@@ -1,0 +1,237 @@
+//! App Store screenshots from the repository: the real runner reads them,
+//! and the daemon sets them on the version before Apple is asked to review.
+
+use std::fs;
+
+use oore_fakes::Fault;
+use oore_fakes::apple::{Processed, Review};
+use serde_json::Value;
+
+use crate::asc::AppStoreApi;
+use crate::fixtures::picture;
+use crate::harness::wait_for;
+use crate::real_upload::{
+    build, left_processing, log_of, pipeline_that_builds, release_of, uploads,
+    with_files_and_a_real_runner,
+};
+use crate::runner::Ipa;
+use crate::stage::{BUNDLE_ID, Stage, id};
+
+const PUBLISH: &str = "{ app_store: { submit_for_review: true, listing_dir: fastlane/metadata, release_notes_dir: notes } }";
+const DIR: &str = "fastlane/screenshots";
+/// What Apple calls the display of [`shot`]'s size.
+const DISPLAY: &str = "APP_IPHONE_35";
+
+/// A screenshot of the smallest phone, told apart by its shade.
+fn shot(shade: u8) -> Vec<u8> {
+    picture(640, 960, shade, false)
+}
+
+/// The screenshots, each named by its path under [`DIR`], as files of the
+/// repository.
+fn in_repo(shots: &[(&str, Vec<u8>)]) -> Vec<(String, Vec<u8>)> {
+    shots
+        .iter()
+        .map(|(path, bytes)| (format!("{DIR}/{path}"), bytes.clone()))
+        .collect()
+}
+
+fn borrowed(files: &[(String, Vec<u8>)]) -> impl Iterator<Item = (&str, &[u8])> {
+    files
+        .iter()
+        .map(|(path, bytes)| (path.as_str(), bytes.as_slice()))
+}
+
+async fn stage_with(shots: &[(&str, Vec<u8>)]) -> Stage {
+    let shots = in_repo(shots);
+    let mut files: Vec<(&str, &[u8])> = vec![
+        ("notes/en-US.txt", b"Faster sync."),
+        ("notes/de-DE.txt", b"Schneller."),
+        ("fastlane/metadata/de-DE/description.txt", b"Eine App."),
+        ("fastlane/metadata/de-DE/keywords.txt", b"app"),
+        (
+            "fastlane/metadata/de-DE/support_url.txt",
+            b"https://example.com",
+        ),
+    ];
+    files.extend(borrowed(&shots));
+    with_files_and_a_real_runner(PUBLISH, &files).await
+}
+
+/// Commits `version` with these screenshots.
+fn commit(stage: &Stage, version: &str, number: &str, shots: &[(&str, Vec<u8>)]) -> Ipa {
+    let ipa = Ipa::new(BUNDLE_ID, version, number);
+    let file = pipeline_that_builds(&ipa, PUBLISH);
+    let shots = in_repo(shots);
+    let mut files: Vec<(&str, &[u8])> = vec![(".oore.yaml", file.as_bytes())];
+    files.extend(borrowed(&shots));
+    stage.repo.commit("next version", &files);
+    ipa
+}
+
+/// Builds and uploads, and lets Apple process the build. Returns the release.
+async fn upload(stage: &Stage, ipa: &Ipa) -> Value {
+    let ended = build(stage).await;
+    let log = log_of(stage, &ended).await;
+    assert_eq!(ended.status, "succeeded", "{}\n{log}", ended.json);
+    let release = release_of(stage, &ended).await;
+    let at_apple = stage.build_at_apple(ipa);
+    stage.apple.finish_processing(&at_apple, Processed::Valid);
+    release
+}
+
+async fn reaches_review(stage: &Stage, release: &Value) {
+    let detail = stage
+        .follow(id(release), "submitted", |release| {
+            release["state"] == "in_review"
+        })
+        .await;
+    assert_eq!(detail["release"]["store_status"], "WAITING_FOR_REVIEW");
+}
+
+fn version(stage: &Stage, name: &str) -> String {
+    stage
+        .apple
+        .find_version(&stage.apple_app, name)
+        .expect("the version")
+}
+
+/// The processed screenshots of a language, in the order shown.
+fn shown(stage: &Stage, version_name: &str, locale: &str) -> Vec<String> {
+    stage
+        .apple
+        .screenshots(&version(stage, version_name), locale, DISPLAY)
+        .into_iter()
+        .map(|(name, state)| {
+            assert_eq!(state, "COMPLETE", "{name}");
+            name
+        })
+        .collect()
+}
+
+fn reserved(stage: &Stage) -> usize {
+    let requests = &stage.apple.served.shared.requests;
+    requests.count("POST", "/v1/appScreenshots")
+}
+
+fn has_a_build(stage: &Stage, version_name: &str) -> bool {
+    let version = stage
+        .apple
+        .resource("appStoreVersions", &version(stage, version_name))
+        .expect("the version");
+    !version["relationships"]["build"].is_null()
+}
+
+/// Four versions of one app: the first brings screenshots, the second the
+/// same ones, the third changes one language, the fourth has one Apple would
+/// refuse.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_store_shows_the_repositorys_screenshots_and_keeps_the_rest() {
+    let stage = stage_with(&[
+        ("en-US/2.png", shot(2)),
+        ("en-US/10.png", shot(1)),
+        ("de-DE/1.png", shot(1)),
+    ])
+    .await;
+    let finish = async |release: &Value| {
+        reaches_review(&stage, release).await;
+        let submissions = stage.apple.submissions(&stage.apple_app);
+        let last = submissions.last().unwrap()["id"].as_str().unwrap();
+        stage.apple.review(last, Review::Approve);
+        stage
+            .follow(id(release), "live", |release| {
+                !matches!(release["state"].as_str(), Some("in_review" | "processing"))
+            })
+            .await;
+    };
+
+    let release = upload(&stage, &Ipa::new(BUNDLE_ID, "1.1.0", "7")).await;
+    finish(&release).await;
+    assert_eq!(shown(&stage, "1.1.0", "en-US"), ["10.png", "2.png"]);
+    assert_eq!(shown(&stage, "1.1.0", "de-DE"), ["1.png"]);
+    assert_eq!(reserved(&stage), 3);
+
+    let ipa = commit(&stage, "1.2.0", "8", &[]);
+    let release = upload(&stage, &ipa).await;
+    finish(&release).await;
+    assert_eq!(shown(&stage, "1.2.0", "en-US"), ["10.png", "2.png"]);
+    assert_eq!(reserved(&stage), 3, "nothing changed");
+
+    // The German ones leave the repository; the store keeps them.
+    fs::remove_dir_all(stage.repo.path.join(DIR).join("de-DE")).unwrap();
+    fs::remove_file(stage.repo.path.join(DIR).join("en-US/10.png")).unwrap();
+    let ipa = commit(&stage, "1.3.0", "9", &[("en-US/3.png", shot(3))]);
+    let release = upload(&stage, &ipa).await;
+    finish(&release).await;
+    assert_eq!(shown(&stage, "1.3.0", "en-US"), ["2.png", "3.png"]);
+    assert_eq!(shown(&stage, "1.3.0", "de-DE"), ["1.png"]);
+
+    let sent = uploads(&stage);
+    let clear = picture(640, 960, 4, true);
+    commit(&stage, "1.4.0", "10", &[("en-US/4.png", clear)]);
+    let failed = build(&stage).await;
+    assert_eq!(failed.step("publish-app-store").as_deref(), Some("failed"));
+    let log = log_of(&stage, &failed).await;
+    assert!(log.contains("4.png has an alpha channel"), "{log}");
+    assert_eq!(uploads(&stage), sent, "Apple got no build");
+}
+
+/// The connection breaks in the second of three screenshots. The version has
+/// no build then, so nobody can submit it, and the next pass sends only what
+/// is missing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn screenshots_that_broke_halfway_are_finished_before_the_review() {
+    let stage = stage_with(&[
+        ("en-US/1.png", shot(1)),
+        ("en-US/2.png", shot(2)),
+        ("en-US/3.png", shot(3)),
+    ])
+    .await;
+    let faults = &stage.apple.served.shared.faults;
+    let second_part = Fault::on("PUT", "/stand-in/screenshots/*/64").once();
+    faults.plant(second_part.clone());
+    faults.plant(second_part.reply(500, ""));
+
+    let release = upload(&stage, &Ipa::new(BUNDLE_ID, "1.1.0", "7")).await;
+    // Without asking for a retry, which would finish it at once.
+    let requests = &stage.apple.served.shared.requests;
+    wait_for("the broken upload", async || {
+        let parts = requests.matching("PUT", "/stand-in/screenshots/*");
+        parts.iter().any(|asked| asked.status == 500).then_some(())
+    })
+    .await;
+    let detail = stage.owner.release(id(&release)).await;
+    assert_eq!(detail["release"]["state"], "processing", "{detail}");
+    assert!(!has_a_build(&stage, "1.1.0"));
+    assert!(stage.apple.submissions(&stage.apple_app).is_empty());
+
+    reaches_review(&stage, &release).await;
+    assert_eq!(shown(&stage, "1.1.0", "en-US"), ["1.png", "2.png", "3.png"]);
+    assert_eq!(reserved(&stage), 4, "the first one was kept");
+}
+
+/// Apple refuses a screenshot while processing it. The release says which
+/// and why, stays out of review, and goes on once Apple takes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_screenshot_apple_cannot_process_holds_the_release_and_says_why() {
+    let stage = stage_with(&[("en-US/1.png", shot(1)), ("en-US/2.png", shot(2))]).await;
+    stage
+        .apple
+        .fail_screenshot("2.png", Some("The colour space is not supported."));
+
+    let release = upload(&stage, &Ipa::new(BUNDLE_ID, "1.1.0", "7")).await;
+    let detail = stage.follow(id(&release), "blocked", left_processing).await;
+    assert_eq!(detail["release"]["state"], "blocked", "{detail}");
+    let why = detail["release"].to_string();
+    assert!(
+        why.contains("2.png") && why.contains("The colour space is not supported."),
+        "{why}"
+    );
+    assert!(!has_a_build(&stage, "1.1.0"));
+    assert!(stage.apple.submissions(&stage.apple_app).is_empty());
+
+    stage.apple.fail_screenshot("2.png", None);
+    stage.owner.release_action(id(&release), "retry").await;
+    reaches_review(&stage, &release).await;
+    assert_eq!(shown(&stage, "1.1.0", "en-US"), ["1.png", "2.png"]);
+}

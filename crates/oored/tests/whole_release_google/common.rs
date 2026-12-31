@@ -23,6 +23,8 @@ pub struct Setup {
     pub owner: Api,
     pub app: App,
     pub pipeline: Pipeline,
+    /// The app's repository.
+    pub repo: Repo,
 }
 
 /// An Oore that reaches `google` instead of Google, signed in as its owner.
@@ -87,6 +89,7 @@ pub async fn oore_with_a_pipeline_and_no_runner(google: &Google, play: &str) -> 
         owner,
         app,
         pipeline,
+        repo,
     }
 }
 
