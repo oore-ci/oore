@@ -313,7 +313,8 @@ pub async fn invite_user(
 ) -> Result<(StatusCode, Json<InviteUserResponse>), ApiFailure> {
     check_permission(&state.enforcer, &auth.0.role, "users", "invite").await?;
 
-    if req.email.is_empty() || !req.email.contains('@') || req.email.len() > 256 {
+    let email = req.email.trim();
+    if email.is_empty() || !email.contains('@') || email.len() > 256 {
         return Err(bad_request("invalid_email", "Invalid email address"));
     }
 
@@ -327,11 +328,13 @@ pub async fn invite_user(
 
     let pool = &state.db;
 
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE email = ?1")
-        .bind(&req.email)
-        .fetch_one(pool)
-        .await
-        .map_err(map_store_error("Failed to check user"))?;
+    // Sign-in matches an email whatever its case, so one address is one account.
+    let count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE lower(email) = lower(?1)")
+            .bind(email)
+            .fetch_one(pool)
+            .await
+            .map_err(map_store_error("Failed to check user"))?;
 
     if count > 0 {
         return Err(conflict(
@@ -348,9 +351,9 @@ pub async fn invite_user(
          VALUES (?1, ?2, ?3, ?4, ?5, 'invited', ?6, ?7, ?7)",
     )
     .bind(&user_id)
-    .bind(&req.email)
+    .bind(email)
     .bind(format!("pending-{user_id}")) // placeholder oidc_subject until first login
-    .bind(&req.email)
+    .bind(email)
     .bind(role)
     .bind(&auth.0.user_id)
     .bind(now)
@@ -359,7 +362,7 @@ pub async fn invite_user(
     .map_err(map_store_error("Failed to create user"))?;
 
     let details = serde_json::json!({
-        "email": req.email,
+        "email": email,
         "role": role,
         "invited_by": auth.0.email,
     })
@@ -374,11 +377,11 @@ pub async fn invite_user(
     )
     .await;
 
-    info!(email = %req.email, role = %role, invited_by = %auth.0.email, "user invited");
+    info!(email = %email, role = %role, invited_by = %auth.0.email, "user invited");
 
     let user = User {
         id: user_id,
-        email: req.email,
+        email: email.to_string(),
         display_name: None,
         role: role.to_string(),
         status: "invited".to_string(),
@@ -1047,17 +1050,35 @@ mod tests {
         let d = daemon().await;
         let owner = d.session("own").await;
         let before = d.users().await;
-        for email in ["dev@example.com", "new@example.com"] {
+        for email in [
+            "dev@example.com",
+            "new@example.com",
+            "DEV@example.com",
+            " dev@example.com ",
+            "\tNew@Example.com\n",
+        ] {
             let (status, answer) = d.invite(&owner, email, "admin").await;
             assert_eq!(status, 409, "{answer}");
             assert_eq!(answer["code"], "email_exists");
         }
-        for email in ["", "not-an-address"] {
+        for email in ["", "  ", "not-an-address"] {
             let (status, answer) = d.invite(&owner, email, "developer").await;
             assert_eq!(status, 400, "{answer}");
             assert_eq!(answer["code"], "invalid_email");
         }
         assert_eq!(d.users().await, before);
+
+        // A new address keeps its capitals, but not the space around it.
+        let (status, answer) = d.invite(&owner, " Mina@Example.com ", "developer").await;
+        assert_eq!(status, 201, "{answer}");
+        assert_eq!(answer["user"]["email"], "Mina@Example.com");
+        let stored: String = sqlx::query_scalar(
+            "SELECT email FROM users WHERE oidc_subject = 'pending-' || id AND id != 'new'",
+        )
+        .fetch_one(&d.pool)
+        .await
+        .unwrap();
+        assert_eq!(stored, "Mina@Example.com");
     }
 
     #[tokio::test]

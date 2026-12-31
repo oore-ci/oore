@@ -660,7 +660,8 @@ async fn link_person_by_email(
     let row = sqlx::query(
         "SELECT id, email, role, status FROM users \
          WHERE lower(email) = lower(?1) AND kind = 'person' \
-           AND (status = 'invited' OR (status = 'active' AND oidc_subject IN (?2, ?3)))",
+           AND (status = 'invited' OR (status = 'active' AND oidc_subject IN (?2, ?3))) \
+         ORDER BY (email = ?1) DESC, created_at, id LIMIT 1",
     )
     .bind(email)
     .bind(local_subject_for_email(email))
@@ -1299,6 +1300,30 @@ mod tests {
         );
         assert_eq!(link("other@example.com", "sub-4").await, None);
         assert_eq!(link("off@example.com", "sub-5").await, None);
+    }
+
+    #[tokio::test]
+    async fn of_two_accounts_with_one_email_the_same_one_is_always_linked() {
+        // Invitations used to allow a second spelling of an address.
+        for (email, expected) in [
+            // Spelled the same, though not the oldest.
+            ("Dev@example.com", "same"),
+            // Otherwise the oldest, then the first id.
+            ("dev@example.com", "a-old"),
+        ] {
+            let pool = crate::store::test_db::pool_with_sql(&[
+                "INSERT INTO users (id, email, oidc_subject, role, status, created_at, updated_at) \
+                 VALUES ('young', 'DEV@example.com', 'pending-young', 'developer', 'invited', 9, 0), \
+                        ('b-old', 'dEv@example.com', 'pending-b', 'developer', 'invited', 1, 0), \
+                        ('a-old', 'deV@example.com', 'pending-a', 'developer', 'invited', 1, 0), \
+                        ('same', 'Dev@example.com', 'pending-same', 'developer', 'invited', 5, 0)",
+            ])
+            .await;
+            let linked = link_person_by_email(&pool, email, "sub-1", None)
+                .await
+                .unwrap();
+            assert_eq!(linked.unwrap().0, expected, "{email}");
+        }
     }
 
     #[tokio::test]
