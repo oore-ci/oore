@@ -23,7 +23,8 @@ concurrency:
 
 # Each timeout is about twice the slowest good run of the job, so that a job
 # that hangs or has become much slower shows. Look for the cause before raising
-# one.
+# one. A fork's pull request builds Rust from nothing on GitHub's machines, so
+# it gets longer.
 jobs:
   changes:
     name: Detect changes
@@ -183,7 +184,7 @@ jobs:
     # tree, and the release that it starts needs both Macs at this moment.
     if: needs.changes.result == 'success' && needs.changes.outputs.rust == 'true' && !(github.event_name == 'push' && github.ref == 'refs/heads/alpha')
     runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'macos-latest' || vars.RUNNER_MACOS || 'oore-mac' }}
-    timeout-minutes: 15
+    timeout-minutes: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 60 || 15 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -218,7 +219,7 @@ jobs:
     # Real daemons and runners against the stand-ins of crates/oore-fakes.
     # On Linux, so the Macs that test and release are left alone.
     runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-latest' || vars.RUNNER_LINUX || 'oore-linux' }}
-    timeout-minutes: 15
+    timeout-minutes: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 30 || 15 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
