@@ -10,7 +10,7 @@ use oore_contract::{
     InboxItem, InboxItemKind, InboxResponse, ListApprovalRequestsResponse,
 };
 use oore_ops::args::Id;
-use oore_ops::build::{ShowBuild, headline, is_held};
+use oore_ops::build::{ShowBuild, headline, is_held, resolve_to_end};
 
 use crate::admin_api::{api_url, call, confirm, decode, format_time, get, get_all, print_table};
 use crate::build_commands::{Api, ApiConnectionArgs};
@@ -165,6 +165,8 @@ async fn answer_build(
     yes: bool,
     json: bool,
 ) -> anyhow::Result<()> {
+    let build_id = resolve_to_end(&crate::ops::context(api), &build_id).await;
+    let build_id = Id::from(build_id.map_err(crate::ops::into_cli)?.as_str());
     let build = crate::ops::answer(api, &ShowBuild { build_id })
         .await?
         .build;

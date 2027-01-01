@@ -437,7 +437,7 @@ fn problem(status: &Value) -> String {
     };
     match status.problem {
         Some(problem) => match problem.fix_url {
-            Some(url) => format!("{} Fix it at {url}", problem.message),
+            Some(url) => format!("{}. Fix it at {url}", problem.message.trim_end_matches('.')),
             None => problem.message,
         },
         None if status.reading => "reading the store now".into(),

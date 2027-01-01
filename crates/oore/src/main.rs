@@ -902,8 +902,7 @@ enum BuildSubcommand {
     Why(build_logs::BuildWhyArgs),
     #[command(about = CancelBuild::META.about)]
     Cancel(ops::OpArgs<CancelBuild>),
-    /// Let a build that waits for approval run. Asks in a terminal, so a
-    /// script or an agent cannot answer for you.
+    /// Let a build that waits for approval run. Asks in a terminal.
     Approve(approval_commands::BuildApproveArgs),
     /// Refuse a build that waits for approval. It ends without running.
     Reject(approval_commands::BuildRejectArgs),

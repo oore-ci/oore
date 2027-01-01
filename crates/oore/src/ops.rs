@@ -182,14 +182,11 @@ pub(crate) async fn app_or_here(
     };
     let repository =
         crate::here::repository().ok_or_else(|| unnamed("name the app with --app".into()))?;
-    match oore_ops::app::resolve(api, repository).await {
-        Ok(app) => Ok(app),
-        Err(error) if error.code == "not_found" => Err(unnamed(format!(
-            "{repository}, the repository here, is not an app in Oore"
-        ))
-        .into()),
-        Err(error) => Err(into_cli(error)),
-    }
+    let found = oore_ops::app::of_repository(api, repository).await;
+    found.map_err(into_cli)?.ok_or_else(|| {
+        let message = format!("{repository}, the repository here, is not an app in Oore");
+        unnamed(message).into()
+    })
 }
 
 /// The ID of the pipeline that `value` names, by ID or name.

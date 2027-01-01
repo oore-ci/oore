@@ -14,6 +14,7 @@ use oore_contract::{Build, BuildApprovalState, BuildStatus};
 
 pub use diagnose::DiagnoseBuild;
 pub use files::{GetInstallLinks, ListArtifacts};
+pub use find::resolve_to_end;
 pub(crate) use find::{calls_to_find_a_build, resolve};
 pub use list::ListBuilds;
 pub use log::ReadBuildLog;
