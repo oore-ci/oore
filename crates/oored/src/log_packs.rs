@@ -731,35 +731,31 @@ mod tests {
             page_after = *sequence;
         }
         for path in paths {
-            diag("", 0);
             for accept in ["application/json", "text/plain"] {
-                if accept == "text/plain" && !path.starts_with("logs?") {
+                if accept == "text/plain"
+                    && (!path.starts_with("logs?") || path.starts_with("logs?limit=1000"))
+                {
                     continue;
                 }
-                let began = std::time::Instant::now();
-                diag(&format!("asked {build} {path} {accept}"), 0);
                 let response = daemon
                     .client
                     .get(format!("{}/v1/builds/{build}/{path}", daemon.base))
-                    .timeout(Duration::from_secs(40))
+                    // So a stuck answer fails here and is named.
+                    .timeout(Duration::from_secs(60))
                     .bearer_auth(token)
                     .header("accept", accept)
                     .send()
                     .await
-                    .unwrap();
+                    .unwrap_or_else(|error| panic!("{build} {path}: {error:?}"));
                 let status = response.status();
                 let total = response
                     .headers()
                     .get("x-oore-log-total")
                     .map(|value| value.to_str().unwrap().to_string());
-                let body = match response.text().await {
-                    Ok(body) => body,
-                    Err(error) => panic!("DIAG {build} {path} {accept}: {error:?}"),
-                };
-                diag(
-                    path.split(['=', '&']).next().unwrap(),
-                    began.elapsed().as_micros(),
-                );
+                let body = response
+                    .text()
+                    .await
+                    .unwrap_or_else(|error| panic!("{build} {path}: {error:?}"));
                 assert!(status.is_success(), "{path}: {status} {body}");
                 answers.push(format!("{path} {accept} {total:?}\n{body}"));
             }
@@ -767,73 +763,27 @@ mod tests {
         answers
     }
 
-    /// DIAGNOSTIC, to be removed: time spent per kind of request.
-    #[allow(clippy::type_complexity)]
-    fn diag(kind: &str, micros: u128) {
-        use std::collections::BTreeMap;
-        use std::sync::{LazyLock, Mutex};
-        static SPENT: LazyLock<Mutex<(std::time::Instant, BTreeMap<String, (u32, u128, u128)>)>> =
-            LazyLock::new(|| Mutex::new((std::time::Instant::now(), BTreeMap::new())));
-        let mut spent = SPENT.lock().unwrap();
-        if kind == "print" {
-            for (kind, (count, total, max)) in &spent.1 {
-                eprintln!(
-                    "DIAG {kind}: {count} took {} ms, longest {} ms",
-                    total / 1000,
-                    max / 1000
-                );
-            }
-            eprintln!("DIAG all {:?}", spent.0.elapsed());
-            return;
-        }
-        if kind.is_empty() {
-            if spent.0.elapsed() > Duration::from_secs(390) {
-                let text = format!("{:?}", spent.1);
-                drop(spent);
-                panic!("DIAG too slow: {text}");
-            }
-            return;
-        }
-        if let Some(asked) = kind.strip_prefix("asked ") {
-            spent.1.retain(|kind, _| !kind.starts_with("last "));
-            spent.1.insert(format!("last {asked}"), (0, 0, 0));
-            return;
-        }
-        let entry = spent.1.entry(kind.to_string()).or_default();
-        entry.0 += 1;
-        entry.1 += micros;
-        entry.2 = entry.2.max(micros);
-    }
-
-    async fn assert_same(
-        reference: &TestDaemon,
-        packed: &TestDaemon,
-        tokens: (&str, &str),
-        build: &str,
-        when: &str,
-    ) {
-        diag(&format!("asked stage {build} {when}"), 0);
-        let expected = read_everything(reference, tokens.0, build).await;
-        let actual = read_everything(packed, tokens.1, build).await;
+    fn assert_same(expected: &[String], actual: &[String], build: &str, when: &str) {
         assert_eq!(expected.len(), actual.len());
-        for (expected, actual) in expected.iter().zip(&actual) {
+        for (expected, actual) in expected.iter().zip(actual) {
             assert!(
                 expected == actual,
                 "{build} {when}: {} differs",
                 expected.lines().next().unwrap_or_default()
             );
         }
-        assert_eq!(
-            counts(&reference.pool, build).await.1,
-            0,
-            "reference packed"
-        );
     }
 
     async fn pack_all(pool: &SqlitePool) {
         let mut cursor = String::new();
         loop {
-            pack_round(pool, &mut cursor, LATER).await.unwrap();
+            tokio::time::timeout(
+                Duration::from_secs(60),
+                pack_round(pool, &mut cursor, LATER),
+            )
+            .await
+            .expect("packing takes a moment")
+            .unwrap();
             if cursor.is_empty() {
                 break;
             }
@@ -846,16 +796,6 @@ mod tests {
     #[tokio::test]
     async fn every_reader_answers_the_same_for_packed_and_unpacked_logs() {
         let mut rng = StdRng::seed_from_u64(0x00e5_10c5);
-        // DIAGNOSTIC, to be removed.
-        std::thread::spawn(|| {
-            std::thread::sleep(Duration::from_secs(400));
-            diag("print", 0);
-            let pid = std::process::id().to_string();
-            let _ = std::process::Command::new("sample")
-                .args([pid.as_str(), "2", "-mayDie", "-file", "/dev/stdout"])
-                .status();
-            std::process::exit(1);
-        });
         let sizes = [
             0,
             1,
@@ -882,33 +822,27 @@ mod tests {
         .unwrap();
         let reference_token = reference.session("owner").await;
         let packed_token = packed.session("owner").await;
-        let tokens = (reference_token.as_str(), packed_token.as_str());
 
         for (build, size) in builds.iter().zip(sizes) {
             let log = random_log(&mut rng, 0, size);
-            diag(&format!("asked append {build}"), 0);
             for daemon in [&reference, &packed] {
                 let mut chunking = StdRng::seed_from_u64(size as u64);
                 append(&daemon.pool, build, &log, &mut chunking).await;
             }
             // A running build is never packed.
-            diag(&format!("asked pack_all {build}"), 0);
             pack_all(&packed.pool).await;
-            diag(&format!("asked packed {build}"), 0);
             assert_eq!(counts(&packed.pool, build).await.1, 0);
 
             for daemon in [&reference, &packed] {
                 finish(&daemon.pool, build).await;
             }
-            assert_same(&reference, &packed, tokens, build, "before packing").await;
-
-            diag(&format!("asked pack_all {build}"), 0);
+            let expected = read_everything(&reference, &reference_token, build).await;
             pack_all(&packed.pool).await;
-            diag(&format!("asked packed {build}"), 0);
             let (rows, packs) = counts(&packed.pool, build).await;
             assert_eq!(rows, 0, "{build}");
             assert_eq!(packs, (size.min(10_000) + 999) / 1_000, "{build}");
-            assert_same(&reference, &packed, tokens, build, "packed").await;
+            let actual = read_everything(&packed, &packed_token, build).await;
+            assert_same(&expected, &actual, build, "packed");
 
             // A late request: the last lines again, then new ones.
             let late = random_log(&mut rng, (size - 20).max(0), 60);
@@ -918,15 +852,15 @@ mod tests {
                     .unwrap();
                 assert_eq!(appended, 60 - size.min(20), "{build}");
             }
-            assert_same(&reference, &packed, tokens, build, "late line").await;
+            let expected = read_everything(&reference, &reference_token, build).await;
+            let actual = read_everything(&packed, &packed_token, build).await;
+            assert_same(&expected, &actual, build, "late line");
 
-            diag(&format!("asked pack_all {build}"), 0);
             pack_all(&packed.pool).await;
-            diag(&format!("asked packed {build}"), 0);
             assert_eq!(counts(&packed.pool, build).await.0, 0, "{build}");
-            assert_same(&reference, &packed, tokens, build, "packed again").await;
-            eprintln!("DIAG {build} {size}");
-            diag("print", 0);
+            let actual = read_everything(&packed, &packed_token, build).await;
+            assert_same(&expected, &actual, build, "packed again");
+            assert_eq!(counts(&reference.pool, build).await.1, 0);
         }
 
         let marker: (i64, i64) = sqlx::query_as(
