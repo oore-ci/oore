@@ -651,7 +651,9 @@ mod tests {
         let mut rest = chunks;
         while !rest.is_empty() {
             let (now, later) = rest.split_at(rng.gen_range(1..=700).min(rest.len()));
+            doing(format!("{build} append"));
             store_log_chunks(pool, build, now, 0).await.unwrap();
+            doing(format!("{build} appended"));
             rest = later;
         }
     }
@@ -670,7 +672,9 @@ mod tests {
     /// The answer of every reader of a build's log, as text.
     async fn read_everything(daemon: &TestDaemon, token: &str, build: &str) -> Vec<String> {
         let mut answers = Vec::new();
+        doing(format!("{build} load_step_log_rows"));
         let all = load_step_log_rows(&daemon.pool, build).await.unwrap();
+        doing(format!("{build} pages"));
         let sequences: Vec<i64> = all.iter().map(|row| row.sequence).collect();
         answers.push(
             all.iter()
@@ -732,30 +736,26 @@ mod tests {
         }
         for path in paths {
             for accept in ["application/json", "text/plain"] {
-                if accept == "text/plain"
-                    && (!path.starts_with("logs?") || path.starts_with("logs?limit=1000"))
-                {
+                if accept == "text/plain" && !path.starts_with("logs?") {
                     continue;
                 }
+                doing(format!("{build} {} {path} {accept}: answer", daemon.base));
                 let response = daemon
                     .client
                     .get(format!("{}/v1/builds/{build}/{path}", daemon.base))
-                    // So a stuck answer fails here and is named.
-                    .timeout(Duration::from_secs(60))
                     .bearer_auth(token)
                     .header("accept", accept)
                     .send()
                     .await
-                    .unwrap_or_else(|error| panic!("{build} {path}: {error:?}"));
+                    .unwrap();
                 let status = response.status();
                 let total = response
                     .headers()
                     .get("x-oore-log-total")
                     .map(|value| value.to_str().unwrap().to_string());
-                let body = response
-                    .text()
-                    .await
-                    .unwrap_or_else(|error| panic!("{build} {path}: {error:?}"));
+                doing(format!("{build} {} {path} {accept}: body", daemon.base));
+                let body = response.text().await.unwrap();
+                doing(format!("{build} after {path}"));
                 assert!(status.is_success(), "{path}: {status} {body}");
                 answers.push(format!("{path} {accept} {total:?}\n{body}"));
             }
@@ -763,27 +763,42 @@ mod tests {
         answers
     }
 
-    fn assert_same(expected: &[String], actual: &[String], build: &str, when: &str) {
+    /// DIAGNOSTIC, to be removed: what the test is doing.
+    static DOING: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+    fn doing(what: String) {
+        *DOING.lock().unwrap() = what;
+    }
+
+    async fn assert_same(
+        reference: &TestDaemon,
+        packed: &TestDaemon,
+        tokens: (&str, &str),
+        build: &str,
+        when: &str,
+    ) {
+        let expected = read_everything(reference, tokens.0, build).await;
+        let actual = read_everything(packed, tokens.1, build).await;
         assert_eq!(expected.len(), actual.len());
-        for (expected, actual) in expected.iter().zip(actual) {
+        for (expected, actual) in expected.iter().zip(&actual) {
             assert!(
                 expected == actual,
                 "{build} {when}: {} differs",
                 expected.lines().next().unwrap_or_default()
             );
         }
+        assert_eq!(
+            counts(&reference.pool, build).await.1,
+            0,
+            "reference packed"
+        );
     }
 
     async fn pack_all(pool: &SqlitePool) {
         let mut cursor = String::new();
         loop {
-            tokio::time::timeout(
-                Duration::from_secs(60),
-                pack_round(pool, &mut cursor, LATER),
-            )
-            .await
-            .expect("packing takes a moment")
-            .unwrap();
+            doing(format!("pack_round from {cursor:?}"));
+            pack_round(pool, &mut cursor, LATER).await.unwrap();
+            doing(format!("pack_round done {cursor:?}"));
             if cursor.is_empty() {
                 break;
             }
@@ -796,6 +811,38 @@ mod tests {
     #[tokio::test]
     async fn every_reader_answers_the_same_for_packed_and_unpacked_logs() {
         let mut rng = StdRng::seed_from_u64(0x00e5_10c5);
+        std::thread::spawn(|| {
+            let started = std::time::Instant::now();
+            let (mut last, mut since) = (String::new(), std::time::Instant::now());
+            loop {
+                std::thread::sleep(Duration::from_secs(1));
+                let now = DOING.lock().unwrap().clone();
+                if now != last {
+                    (last, since) = (now, std::time::Instant::now());
+                }
+                if since.elapsed().as_secs() > 90 {
+                    eprintln!("STUCK after {:?}, for 90 s at: {last}", started.elapsed());
+                    let pid = std::process::id().to_string();
+                    for command in [
+                        format!("lsof -nP -a -p {pid} -iTCP"),
+                        "netstat -anv -p tcp | grep 127.0.0.1 | head -60".to_string(),
+                        format!("sample {pid} 3 -mayDie -file /dev/stderr 1>&2"),
+                    ] {
+                        let out = std::process::Command::new("sh")
+                            .args(["-c", &command])
+                            .output();
+                        if let Ok(out) = out {
+                            eprintln!(
+                                "$ {command}\n{}{}",
+                                String::from_utf8_lossy(&out.stdout),
+                                String::from_utf8_lossy(&out.stderr)
+                            );
+                        }
+                    }
+                    std::process::exit(7);
+                }
+            }
+        });
         let sizes = [
             0,
             1,
@@ -822,6 +869,7 @@ mod tests {
         .unwrap();
         let reference_token = reference.session("owner").await;
         let packed_token = packed.session("owner").await;
+        let tokens = (reference_token.as_str(), packed_token.as_str());
 
         for (build, size) in builds.iter().zip(sizes) {
             let log = random_log(&mut rng, 0, size);
@@ -836,15 +884,16 @@ mod tests {
             for daemon in [&reference, &packed] {
                 finish(&daemon.pool, build).await;
             }
-            let expected = read_everything(&reference, &reference_token, build).await;
+            assert_same(&reference, &packed, tokens, build, "before packing").await;
+
             pack_all(&packed.pool).await;
             let (rows, packs) = counts(&packed.pool, build).await;
             assert_eq!(rows, 0, "{build}");
             assert_eq!(packs, (size.min(10_000) + 999) / 1_000, "{build}");
-            let actual = read_everything(&packed, &packed_token, build).await;
-            assert_same(&expected, &actual, build, "packed");
+            assert_same(&reference, &packed, tokens, build, "packed").await;
 
             // A late request: the last lines again, then new ones.
+            doing(format!("{build} late lines"));
             let late = random_log(&mut rng, (size - 20).max(0), 60);
             for daemon in [&reference, &packed] {
                 let appended = store_log_chunks(&daemon.pool, build, &late, 0)
@@ -852,15 +901,11 @@ mod tests {
                     .unwrap();
                 assert_eq!(appended, 60 - size.min(20), "{build}");
             }
-            let expected = read_everything(&reference, &reference_token, build).await;
-            let actual = read_everything(&packed, &packed_token, build).await;
-            assert_same(&expected, &actual, build, "late line");
+            assert_same(&reference, &packed, tokens, build, "late line").await;
 
             pack_all(&packed.pool).await;
             assert_eq!(counts(&packed.pool, build).await.0, 0, "{build}");
-            let actual = read_everything(&packed, &packed_token, build).await;
-            assert_same(&expected, &actual, build, "packed again");
-            assert_eq!(counts(&reference.pool, build).await.1, 0);
+            assert_same(&reference, &packed, tokens, build, "packed again").await;
         }
 
         let marker: (i64, i64) = sqlx::query_as(
