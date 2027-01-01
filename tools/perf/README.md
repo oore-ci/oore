@@ -97,3 +97,21 @@ database file shrinks only after `VACUUM`.
 
 To go back to a daemon from before migration 141, stop `oored`, copy `oore.db`,
 and run `python3 tools/unpack-build-logs.py oore.db`.
+
+## Results, 1 January 2027
+
+Same machine and method, median of 7 (huge) or 15 (office). Old is master at
+6b4f4471. Every pair of answers was identical.
+
+| Who       | Endpoint                        | Old, huge        | New, huge        | Old, office      | New, office      |
+| --------- | ------------------------------- | ---------------- | ---------------- | ---------------- | ---------------- |
+| owner     | `/v1/builds?q=` without a match | 776 (520-2,655)  | 118 (112-3,635)  | 36.4 (26.4-44.9) | 13.5 (12.3-53.9) |
+| developer | `/v1/builds?q=` without a match | 640 (520-869)    | 147 (108-208)    | 37.0 (27.4-48.6) | 14.3 (12.7-56.3) |
+| owner     | `/v1/builds?q=main`             | 296 (196-332)    | 104 (101-131)    | 21.5 (16.4-26.5) | 16.5 (14.9-22.5) |
+| owner     | `/v1/builds?commit_sha=`        | 182 (177-195)    | 108 (103-112)    | 14.8 (12.2-19.6) | 11.9 (10.2-13.7) |
+| owner     | `/v1/feedback/recent`           | 31.7 (29.9-83.4) | 20.5 (20.0-74.4) | 18.0 (16.1-24.0) | 8.3 (6.7-13.4)   |
+| developer | `/v1/feedback/recent?days=30`   | 52.8 (48.1-72.2) | 38.0 (37.1-54.2) | 17.1 (15.6-22.2) | 9.5 (7.7-11.4)   |
+
+`/v1/pipelines/{id}/publish/readiness`, against a stand-in for App Store
+Connect that answers after 150 ms: 1,308 (1,308-1,311) to 652 (652-666), with
+the same seven calls.
