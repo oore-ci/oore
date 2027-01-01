@@ -169,7 +169,8 @@ pub(crate) async fn app_id(api: &Api, value: &str) -> anyhow::Result<String> {
     Ok(app.map_err(into_cli)?.id)
 }
 
-/// The app that is named, or that of the repository this runs in.
+/// The app that is named, that of the repository this runs in, or outside a
+/// repository the only one there is.
 pub(crate) async fn app_or_here(
     api: &Api,
     named: Option<&str>,
@@ -180,8 +181,10 @@ pub(crate) async fn app_or_here(
     let unnamed = |message: String| {
         CliError::usage(message).with_hint("Pass --app. `oore app list` shows the apps.")
     };
-    let repository =
-        crate::here::repository().ok_or_else(|| unnamed("name the app with --app".into()))?;
+    let Some(repository) = crate::here::repository() else {
+        let only = oore_ops::app::only(api).await.map_err(into_cli)?;
+        return only.ok_or_else(|| unnamed("this folder does not say which app".into()).into());
+    };
     let found = oore_ops::app::of_repository(api, repository).await;
     found.map_err(into_cli)?.ok_or_else(|| {
         let message = format!("{repository}, the repository here, is not an app in Oore");

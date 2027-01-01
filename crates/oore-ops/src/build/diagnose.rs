@@ -1,11 +1,11 @@
 use oore_contract::{
-    BuildDetailResponse, BuildDiagnosis, BuildDiagnosisStep, BuildDiagnosisTest,
-    BuildFailureHintResponse, BuildTestResultsResponse,
+    BuildDetailResponse, BuildDiagnosis, BuildDiagnosisStep, BuildDiagnosisTest, BuildFailureHint,
+    BuildFailureHintResponse, BuildTestResultsResponse, ListRunnersResponse,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use super::{calls_to_find_a_build, is_failure, is_finished, resolve};
+use super::{calls_to_find_a_build, is_failure, is_finished, is_held, resolve};
 use crate::api::{Api, OpError, Request};
 use crate::args::{Bounded, Id};
 use crate::logs::{LogFilter, fetch_chunks, log_lines};
@@ -29,12 +29,14 @@ impl Op for DiagnoseBuild {
     const META: Meta = Meta {
         tool: "diagnose_build",
         command: Command::Is("build why"),
-        title: "Explain a failed build",
+        title: "Explain a failed or waiting build",
         about: "Explain why a build failed: the step, the likely cause and fix, the failed tests \
-                and the last lines of the log.",
-        for_agents: "Start here for any failed build.",
+                and the last lines of the log. For a queued build, what it waits for.",
+        for_agents: "Start here for any failed or stuck build.",
         calls: calls_to_find_a_build![
             "get_build_diagnosis",
+            // What a queued build waits for.
+            "list_runners",
             // For a daemon without the one above.
             "get_build",
             "get_build_failure_hint",
@@ -52,12 +54,16 @@ impl Op for DiagnoseBuild {
         let build_id = &resolve(cx, &self.build_id).await?;
         let request = Request::get(&["v1", "builds", build_id, "diagnosis"], "build diagnosis")
             .query("tail", self.tail);
-        match cx.api.read_if_supported(request).await? {
-            Some(diagnosis) => Ok(diagnosis),
+        let mut diagnosis = match cx.api.read_if_supported(request).await? {
+            Some(diagnosis) => diagnosis,
             // A missing route or a missing build; the build lookup in here
             // tells which.
-            None => diagnose_from_parts(cx.api, build_id, self.tail.get() as usize).await,
+            None => diagnose_from_parts(cx.api, build_id, self.tail.get() as usize).await?,
+        };
+        if diagnosis.status == "queued" {
+            diagnosis.hint = what_it_waits_for(cx.api, build_id).await?;
         }
+        Ok(diagnosis)
     }
 
     fn view(&self, out: BuildDiagnosis) -> BuildDiagnosis {
@@ -67,6 +73,69 @@ impl Op for DiagnoseBuild {
     fn text(&self, out: &BuildDiagnosis) -> String {
         render(out)
     }
+}
+
+/// Why no runner took a queued build yet, as far as the caller may see.
+async fn what_it_waits_for(
+    api: &dyn Api,
+    build_id: &str,
+) -> Result<Option<BuildFailureHint>, OpError> {
+    let hint = |cause: String, fix: Option<String>| {
+        Some(BuildFailureHint {
+            step: None,
+            line: String::new(),
+            sequence: 0,
+            category: "other".into(),
+            cause,
+            fix,
+        })
+    };
+    let detail: BuildDetailResponse = api
+        .read(Request::get(&["v1", "builds", build_id], "build lookup"))
+        .await?;
+    if is_held(&detail.build) {
+        let fix = "Someone who may approve it does so under Approvals in Oore, or with `oore build approve`.";
+        return Ok(hint("It waits for approval.".into(), Some(fix.into())));
+    }
+    // Not everyone may see the runners.
+    let request = Request::get(&["v1", "runners"], "runner list").query("limit", 100);
+    let runners: Option<ListRunnersResponse> = api.read(request).await.ok();
+    if let Some(runners) = runners {
+        if runners.total == 0 {
+            let fix = "Settings > Runners > Add runner shows the command for the machine that should build.";
+            return Ok(hint("There is no runner yet.".into(), Some(fix.into())));
+        }
+        if runners.online_total == 0 {
+            let fix = "Start one. `oore status` on its machine says what is wrong.";
+            return Ok(hint("Every runner is offline.".into(), Some(fix.into())));
+        }
+        // The labels the scheduler matches, fixed when the build was queued.
+        let needs: Vec<String> =
+            serde_json::from_value(detail.build.config_snapshot["runs_on"].clone())
+                .unwrap_or_default();
+        let fits = runners.runners.iter().any(|runner| {
+            matches!(runner.status.as_str(), "online" | "busy")
+                && needs.iter().all(|label| runner.labels.contains(label))
+        });
+        if !fits && runners.runners.len() as i64 == runners.total {
+            return Ok(hint(
+                format!(
+                    "No online runner has {} {}.",
+                    if needs.len() == 1 { "the label" } else { "all of the labels" },
+                    needs.join(", ")
+                ),
+                Some("Start one that has them, or change `runs_on` of the pipeline and run the build again.".into()),
+            ));
+        }
+    }
+    Ok(detail.queue.and_then(|queue| {
+        let cause = match queue.ahead {
+            0 => "It is next in line.".to_string(),
+            1 => "One build is ahead of it.".to_string(),
+            ahead => format!("{ahead} builds are ahead of it."),
+        };
+        hint(cause, None)
+    }))
 }
 
 /// Builds the diagnosis from the separate calls, for a daemon without
@@ -167,6 +236,16 @@ fn render(diagnosis: &BuildDiagnosis) -> String {
         } else {
             "; it has not finished.\n"
         });
+        if let Some(hint) = (diagnosis.status == "queued")
+            .then_some(diagnosis.hint.as_ref())
+            .flatten()
+        {
+            out.push_str(&hint.cause);
+            out.push('\n');
+            if let Some(fix) = &hint.fix {
+                out.push_str(&format!("Fix: {fix}\n"));
+            }
+        }
         return out;
     }
     match &diagnosis.failed_step {
@@ -228,7 +307,73 @@ fn render(diagnosis: &BuildDiagnosis) -> String {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::{Value, json};
+
     use super::*;
+    use crate::BoxFuture;
+
+    /// A queued build, the runners (none when the caller may not see them)
+    /// and the labels it asks for.
+    struct Queued {
+        runners: Option<Value>,
+        runs_on: Value,
+    }
+
+    impl Api for Queued {
+        fn send(&self, request: Request) -> BoxFuture<'_, Result<Value, OpError>> {
+            let target = request.target();
+            let answer = if target.contains("/runners") {
+                self.runners
+                    .clone()
+                    .ok_or_else(|| OpError::new("insufficient_role", "no"))
+            } else {
+                Ok(json!({
+                    "build": {
+                        "id": "b1", "project_id": "a1", "pipeline_id": "p1", "build_number": 1,
+                        "status": "queued", "trigger_type": "manual", "config_snapshot": {"runs_on": self.runs_on},
+                        "queued_at": 0, "created_at": 0, "updated_at": 0,
+                    },
+                    "events": [],
+                    "queue": {"ahead": 2, "running": 1},
+                }))
+            };
+            Box::pin(std::future::ready(answer))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_queued_build_says_what_it_waits_for() {
+        let runner = |status: &str| {
+            json!({"id": "r1", "name": "Mac", "status": status, "capabilities": {},
+                   "labels": ["macos"], "created_at": 0, "updated_at": 0})
+        };
+        let list = |runners: Vec<Value>, online: i64| {
+            Some(json!({"total": runners.len(), "runners": runners, "online_total": online}))
+        };
+        for (runners, runs_on, cause) in [
+            (list(vec![], 0), json!([]), "There is no runner yet."),
+            (
+                list(vec![runner("offline")], 0),
+                json!([]),
+                "Every runner is offline.",
+            ),
+            (
+                list(vec![runner("online")], 1),
+                json!(["linux"]),
+                "No online runner has the label linux.",
+            ),
+            (
+                list(vec![runner("busy")], 1),
+                json!(["macos"]),
+                "2 builds are ahead of it.",
+            ),
+            (None, json!([]), "2 builds are ahead of it."),
+        ] {
+            let api = Queued { runners, runs_on };
+            let hint = what_it_waits_for(&api, "b1").await.unwrap().unwrap();
+            assert_eq!(hint.cause, cause);
+        }
+    }
 
     #[test]
     fn a_diagnosis_reads_cause_fix_tests_and_tail() {

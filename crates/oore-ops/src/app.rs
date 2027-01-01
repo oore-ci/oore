@@ -190,6 +190,12 @@ pub async fn of_repository(api: &dyn Api, repository: &str) -> Result<Option<Pro
     .with_hint("Name one of them."))
 }
 
+/// The app, when there is just one.
+pub async fn only(api: &dyn Api) -> Result<Option<Project>, OpError> {
+    let mut apps = list(api, None).await?;
+    Ok(apps.pop().filter(|_| apps.is_empty()))
+}
+
 /// The app of the repository the caller works in, when it is known and is an
 /// app here.
 pub(crate) async fn here(cx: &Cx<'_>) -> Result<Option<Project>, OpError> {
@@ -284,6 +290,15 @@ mod tests {
             here: Some("acme/kite"),
             report: &|_, _| Ok(()),
         }
+    }
+
+    #[tokio::test]
+    async fn only_answers_when_there_is_one_app() {
+        let one = Apps(&[("Kite", "acme/kite")]);
+        assert_eq!(only(&one).await.unwrap().unwrap().id, "Kite");
+        let two = Apps(&[("Kite", "acme/kite"), ("Coin", "acme/coin")]);
+        assert!(only(&two).await.unwrap().is_none());
+        assert!(only(&Apps(&[])).await.unwrap().is_none());
     }
 
     #[tokio::test]
