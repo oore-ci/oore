@@ -14,7 +14,9 @@ case "$component" in
     ;;
   *) echo "Expected web or docs" >&2; exit 1 ;;
 esac
-repo="oore-ci/oore-$component"
+# The sibling repositories live in the same organization as this one.
+core="${GITHUB_REPOSITORY:?GITHUB_REPOSITORY is required}"
+repo="${core%%/*}/oore-$component"
 branch="automation/oore-$component"
 ref="refs/heads/$branch"
 pin="tools/$component.commit"
@@ -33,10 +35,10 @@ fi
 # A manual docs preview may target an unmerged core SHA. Only the push
 # validates docs main against the default core branch.
 run="$(public "actions/workflows/validate.yml/runs?branch=main&head_sha=$target&per_page=30" |
-  jq -r --arg sha "$target" --arg repo "$repo" '[.workflow_runs[] | select(
+  jq -r --arg sha "$target" --arg repo "$repo" --arg component "$component" '[.workflow_runs[] | select(
     .head_sha == $sha and .head_branch == "main" and
     .head_repository.full_name == $repo and
-    (.event == "push" or ($repo == "oore-ci/oore-web" and .event == "workflow_dispatch"))
+    (.event == "push" or ($component == "web" and .event == "workflow_dispatch"))
   )] | max_by(.id) | if .conclusion == "success" then .id else empty end')"
 if [[ -z "$run" ]]; then
   echo "Waiting for successful $component validation of $target."
@@ -65,7 +67,7 @@ if [[ -n "$previous" ]]; then
   }
 fi
 
-pr="$(gh pr list --repo oore-ci/oore --head "$branch" --base master --state all --json number,state,isCrossRepository,body --jq '[.[] | select(.isCrossRepository == false)][0] // {}')"
+pr="$(gh pr list --repo "$core" --head "$branch" --base master --state all --json number,state,isCrossRepository,body --jq '[.[] | select(.isCrossRepository == false)][0] // {}')"
 state="$(jq -r '.state // empty' <<<"$pr")"
 if [[ "$state" == CLOSED && "$(jq -r '.body // empty' <<<"$pr")" == *" to $target."* ]]; then
   echo "This proposal was closed. Waiting for a new $component revision."
@@ -96,7 +98,7 @@ body="Update the $component pin from $current to $target.
 Core validates $checks. Merge after review. This branch is maintained automatically."
 if [[ "$state" == OPEN ]]; then
   number="$(jq -er .number <<<"$pr")"
-  gh api --method PATCH "repos/oore-ci/oore/pulls/$number" -f body="$body" --silent
+  gh api --method PATCH "repos/$core/pulls/$number" -f body="$body" --silent
 else
-  gh pr create --repo oore-ci/oore --head "$branch" --base master --title "$title" --body "$body"
+  gh pr create --repo "$core" --head "$branch" --base master --title "$title" --body "$body"
 fi

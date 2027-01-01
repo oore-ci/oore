@@ -705,7 +705,7 @@ pub fn handle_init(args: InitArgs) -> anyhow::Result<()> {
         );
     }
     println!(
-        "Next: commit and push it, then add the app in Oore. Oore finds the file and builds from it."
+        "Next: commit and push it, then run `oore app add` here or add the app in the web app. Oore finds the file and builds from it."
     );
     if platforms.contains(&BuildPlatform::Ios) {
         println!("iOS builds need signing: add a certificate and profiles to the pipeline first.");

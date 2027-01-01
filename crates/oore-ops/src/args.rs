@@ -166,9 +166,86 @@ impl JsonSchema for Percent {
     }
 }
 
+/// A moment in the past: how long ago (`30m`, `12h`, `7d`, `2w`) or the start
+/// of a day in UTC (`2026-12-31`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Since(SinceWhen);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SinceWhen {
+    Ago(i64),
+    At(i64),
+}
+
+impl Since {
+    /// In Unix seconds, counted from `now`.
+    pub fn unix(&self, now: i64) -> i64 {
+        match self.0 {
+            SinceWhen::Ago(seconds) => (now - seconds).max(0),
+            SinceWhen::At(at) => at,
+        }
+    }
+}
+
+impl FromStr for Since {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        const WANTED: &str = "use how long ago, such as 12h or 7d, or a day, such as 2026-12-31";
+        let value = value.trim();
+        if let Ok(day) = value.parse::<chrono::NaiveDate>() {
+            let at = day.and_time(chrono::NaiveTime::MIN).and_utc().timestamp();
+            return match at >= 0 {
+                true => Ok(Self(SinceWhen::At(at))),
+                false => Err(WANTED),
+            };
+        }
+        let unit = match value.chars().last() {
+            Some('m') => 60,
+            Some('h') => 3_600,
+            Some('d') => 86_400,
+            Some('w') => 604_800,
+            _ => return Err(WANTED),
+        };
+        let count: u32 = value[..value.len() - 1].parse().map_err(|_| WANTED)?;
+        Ok(Self(SinceWhen::Ago(i64::from(count) * unit)))
+    }
+}
+
+impl<'de> Deserialize<'de> for Since {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(D::Error::custom)
+    }
+}
+
+impl JsonSchema for Since {
+    fn inline_schema() -> bool {
+        true
+    }
+    fn schema_name() -> Cow<'static, str> {
+        "Since".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({"type": "string"})
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn since_takes_a_while_ago_or_a_day() {
+        let at = |value: &str| value.parse::<Since>().map(|since| since.unix(1_000_000));
+        assert_eq!(at("30m"), Ok(998_200));
+        assert_eq!(at("1w"), Ok(395_200));
+        assert_eq!(at("1970-01-02"), Ok(86_400));
+        for wrong in ["", "7", "d", "-1d", "7é", "1969-12-31", "yesterday"] {
+            assert!(at(wrong).is_err(), "{wrong}");
+        }
+    }
 
     #[test]
     fn a_percentage_is_above_0_and_at_most_100() {

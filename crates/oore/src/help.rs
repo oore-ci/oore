@@ -61,6 +61,17 @@ const EXAMPLES: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "pipeline update",
+        &[
+            "oore pipeline update Kite/Nightly --disable",
+            "oore pipeline update Kite/Release --config-file .oore.release.yaml",
+        ],
+    ),
+    (
+        "runner update",
+        &["oore runner update \"Mac mini\" --labels release,xcode-26 --max-builds 2"],
+    ),
+    (
         "import",
         &[
             "oore import",
@@ -129,6 +140,10 @@ const EXAMPLES: &[(&str, &[&str])] = &[
     (
         "build install-link",
         &["oore build install-link latest --platform android"],
+    ),
+    (
+        "build approve",
+        &["oore build approve 12", "oore build approve Kite#12"],
     ),
     ("build share", &["oore build share latest --group QA"]),
     (
