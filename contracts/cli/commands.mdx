@@ -975,18 +975,18 @@ Revoke an API token. Anything using it stops working at once.
 
 ## `oore approval list`
 
-List the builds and the calls of tokens that wait for a person. A token sees its own calls.
+List the builds, release steps and calls of tokens that wait for a person. A token sees its own calls.
 
 | Flag | What it does |
 | --- | --- |
 | `--all` | Include answered and expired calls. |
 | `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
 | `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
-| `--json` | Print the calls as the daemon answers them, and the builds under `builds`, as JSON. |
+| `--json` | Print the calls as the daemon answers them, with the builds under `builds` and the releases under `promotions`, as JSON. |
 
 ## `oore approval approve`
 
-Let a waiting call run once, as the token that asked. Asks in a terminal, so a script or an agent cannot answer for you.
+Let a waiting call run once, as the token that asked, or a release move to the track it waits for. Asks in a terminal.
 
 | Flag | What it does |
 | --- | --- |
@@ -997,7 +997,7 @@ Let a waiting call run once, as the token that asked. Asks in a terminal, so a s
 
 ## `oore approval deny`
 
-Refuse a waiting call.
+Refuse a waiting call or release.
 
 | Flag | What it does |
 | --- | --- |

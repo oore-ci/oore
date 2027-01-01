@@ -1,13 +1,15 @@
 //! `oore approval list|approve|deny` and `oore build approve|reject`: answer
 //! what waits for a person, without the web UI. That is the calls that tokens
-//! may make only once a person says yes, and the builds a pipeline holds.
+//! may make only once a person says yes, and the builds and release steps that
+//! are held.
 
 use std::io::{IsTerminal as _, Write as _};
 
 use clap::{Args, Subcommand};
 use oore_contract::{
     ApprovalRequest, ApprovalRequestStatus, Build, BuildApprovalRequest, BuildApprovalResponse,
-    InboxItem, InboxItemKind, InboxResponse, ListApprovalRequestsResponse,
+    EnvironmentPromotion, InboxItem, InboxItemKind, InboxResponse, ListApprovalRequestsResponse,
+    PromotionDecisionRequest,
 };
 use oore_ops::args::Id;
 use oore_ops::build::{ShowBuild, headline, is_held, resolve_to_end};
@@ -24,13 +26,13 @@ pub(crate) struct ApprovalArgs {
 
 #[derive(Debug, Subcommand)]
 enum ApprovalSubcommand {
-    /// List the builds and the calls of tokens that wait for a person. A token
-    /// sees its own calls.
+    /// List the builds, release steps and calls of tokens that wait for a
+    /// person. A token sees its own calls.
     List(ListArgs),
-    /// Let a waiting call run once, as the token that asked. Asks in a
-    /// terminal, so a script or an agent cannot answer for you.
+    /// Let a waiting call run once, as the token that asked, or a release move
+    /// to the track it waits for. Asks in a terminal.
     Approve(ApproveArgs),
-    /// Refuse a waiting call.
+    /// Refuse a waiting call or release.
     Deny(DenyArgs),
 }
 
@@ -43,8 +45,8 @@ struct ListArgs {
     #[command(flatten)]
     connection: ApiConnectionArgs,
 
-    /// Print the calls as the daemon answers them, and the builds under
-    /// `builds`, as JSON.
+    /// Print the calls as the daemon answers them, with the builds under
+    /// `builds` and the releases under `promotions`, as JSON.
     #[arg(long)]
     json: bool,
 }
@@ -225,13 +227,57 @@ fn describe_build(build: &Build) -> String {
     text
 }
 
-/// The builds this person may let go.
-async fn held_builds(api: &Api) -> anyhow::Result<Vec<InboxItem>> {
+/// The ID of the promotion that an inbox item asks about.
+fn promotion_id(item: &InboxItem) -> Option<&str> {
+    item.id.strip_prefix("promotion:")
+}
+
+/// The builds and the promotions this person may let go.
+async fn held(api: &Api) -> anyhow::Result<(Vec<InboxItem>, Vec<InboxItem>)> {
     let request = api.client.get(api.url("/v1/users/me/inbox"));
     let inbox: Option<InboxResponse> = api.send_unless_forbidden(request, "inbox").await?;
     let mut items = inbox.map(|inbox| inbox.items).unwrap_or_default();
-    items.retain(|item| item.kind == InboxItemKind::Approval && item.build_id.is_some());
-    Ok(items)
+    items.retain(|item| item.kind == InboxItemKind::Approval);
+    let (promotions, mut builds): (Vec<_>, Vec<_>) = items
+        .into_iter()
+        .partition(|item| promotion_id(item).is_some());
+    builds.retain(|item| item.build_id.is_some());
+    Ok((builds, promotions))
+}
+
+/// Answers a release that waits for its next track.
+async fn answer_promotion(
+    api: &Api,
+    item: &InboxItem,
+    id: &str,
+    approve: bool,
+    yes: bool,
+    json: bool,
+) -> anyhow::Result<()> {
+    let row = held_row(item);
+    if !json || (!yes && std::io::stdin().is_terminal()) {
+        let _ = writeln!(std::io::stderr(), "{} {}", row[3], row[2]);
+    }
+    let (question, verb) = match approve {
+        true => ("Let this release go to the store?", "approve"),
+        false => ("Refuse this? Nothing changes at the store.", "reject"),
+    };
+    confirm(yes, question)?;
+    let path = ["projects", &item.project_id, "promotions", id, verb];
+    let what = format!("promotion {verb}");
+    let body = serde_json::to_value(PromotionDecisionRequest::default())?;
+    let url = api_url(api, &path)?;
+    let answered = call(api, reqwest::Method::POST, url, Some(&body), &what).await?;
+    let promotion: EnvironmentPromotion = decode(&answered, &what)?;
+    if let Some(error) = promotion.error.filter(|_| approve) {
+        let error = CliError::new(exit::FAILED, "promotion_failed", one_line(&error));
+        return Err(anyhow::Error::from(error).context("you approved it, but it did not work"));
+    }
+    if json {
+        return print_json(&answered);
+    }
+    println!("{}", if approve { "Approved." } else { "Denied." });
+    Ok(())
 }
 
 async fn list(args: ListArgs) -> anyhow::Result<()> {
@@ -241,17 +287,18 @@ async fn list(args: ListArgs) -> anyhow::Result<()> {
     url.query_pairs_mut().append_pair("status", status);
     let what = "approval request list";
     let mut response = get_all(&api, url, "approval_requests", what).await?;
-    let builds = held_builds(&api).await?;
+    let (builds, promotions) = held(&api).await?;
     if args.json {
         response["builds"] = serde_json::to_value(&builds)?;
+        response["promotions"] = serde_json::to_value(&promotions)?;
         return print_json(&response);
     }
     let found: ListApprovalRequestsResponse = decode(&response, what)?;
-    if found.approval_requests.is_empty() && builds.is_empty() {
+    if found.approval_requests.is_empty() && builds.is_empty() && promotions.is_empty() {
         println!("Nothing waits for approval.");
         return Ok(());
     }
-    let mut rows: Vec<Vec<String>> = builds.iter().map(build_row).collect();
+    let mut rows: Vec<Vec<String>> = builds.iter().chain(&promotions).map(held_row).collect();
     let calls = found.approval_requests.iter().map(|request| {
         vec![
             request.id.clone(),
@@ -271,15 +318,16 @@ async fn list(args: ListArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn build_row(item: &InboxItem) -> Vec<String> {
+fn held_row(item: &InboxItem) -> Vec<String> {
     let title = item.title.strip_suffix(" waits for your approval");
     let title = title.unwrap_or(&item.title);
     let what = match item.detail.is_empty() {
         true => title.to_string(),
         false => format!("{title}, {}", item.detail),
     };
+    let id = promotion_id(item).or(item.build_id.as_deref());
     vec![
-        item.build_id.clone().unwrap_or_default(),
+        id.unwrap_or_default().to_string(),
         "pending".to_string(),
         one_line(&what),
         one_line(&item.project_name),
@@ -352,6 +400,13 @@ fn outcome(request: &ApprovalRequest) -> anyhow::Result<()> {
 
 async fn decide(api: &Api, id: &str, approve: bool, yes: bool, json: bool) -> anyhow::Result<()> {
     let id = id.trim();
+    let (_, promotions) = held(api).await?;
+    if let Some(item) = promotions
+        .iter()
+        .find(|item| promotion_id(item) == Some(id))
+    {
+        return answer_promotion(api, item, id, approve, yes, json).await;
+    }
     let what = "approval request";
     let request = get(api, api_url(api, &["approval-requests", id])?, what).await?;
     let request: ApprovalRequest = decode(&request, what)?;
@@ -440,9 +495,19 @@ mod tests {
             "project_id": "p1", "project_name": "Kite",
         }))
         .unwrap();
-        let row = build_row(&item);
+        let row = held_row(&item);
         assert_eq!(row[0], "b1");
         assert_eq!(row[2], "Build #12, Android · main [2K");
         assert_eq!(row[3], "Kite");
+
+        let item: InboxItem = serde_json::from_value(json!({
+            "id": "promotion:pr1", "kind": "approval", "release_id": "r1", "at": 0,
+            "title": "2.1.0 to Beta waits for your approval", "detail": "Google Play · beta",
+            "project_id": "p1", "project_name": "Kite",
+        }))
+        .unwrap();
+        let row = held_row(&item);
+        assert_eq!(row[0], "pr1");
+        assert_eq!(row[2], "2.1.0 to Beta, Google Play · beta");
     }
 }
