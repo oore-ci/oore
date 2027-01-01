@@ -19,12 +19,65 @@
 - Never take destructive, production, or external actions beyond the user's authorization.
 - Report meaningful blockers, outcomes, and evidence without noisy progress.
 
+## Layout
+
+| Path                            | Holds                                                                |
+| ------------------------------- | -------------------------------------------------------------------- |
+| `crates/oored`                  | Daemon: HTTP API, scheduler, MCP server at `/mcp`, SQLite migrations |
+| `crates/oore`                   | The `oore` CLI, including the runner command                         |
+| `crates/oore-runner`            | Build execution (library)                                            |
+| `crates/oore-ops`               | Operations shared by the CLI and MCP                                 |
+| `crates/oore-contract`          | API types, OpenAPI export, pipeline file                             |
+| `crates/oore-google-play`       | Google Play and Firebase clients                                     |
+| `crates/oore-import`            | `oore import` from other CI systems                                  |
+| `crates/oore-cli-ui`            | Terminal presentation                                                |
+| `crates/oore-fakes`             | Stand-ins for Apple, Google, GitHub and GitLab (tests only)          |
+| `contracts/`                    | OpenAPI, CLI reference, guides, pipeline schema                      |
+| `tools/`, `scripts/`, `docker/` | Release and dev tooling, installer, images                           |
+
+The web app is oore-ci/oore-web, the docs oore-ci/oore-docs, the website
+oore-ci/oore-website and the TypeScript client oore-ci/oore-client-js.
+Decisions and their reasons are in `docs/adr/`.
+
+## Commands
+
+| Task                         | Command                                                            |
+| ---------------------------- | ------------------------------------------------------------------ |
+| First checkout               | `make setup` (clones the pinned web and docs next to this one)     |
+| Daemon and web UI            | `make dev`                                                         |
+| Rust checks                  | `make validate-rust`                                               |
+| The stricter lint CI runs    | `make lint-rust-full`                                              |
+| Whole releases on stand-ins  | `make test-whole-release`                                          |
+| Hunt flaky tests             | `make flake-hunt ROUNDS=16 COPIES=8`                               |
+| Measure daemon speed         | `make perf-instance`, `make perf-compare` (`tools/perf/README.md`) |
+| One Rust test                | `cargo test -p <crate> --locked <name>`                            |
+| Workflows, shell, tool tests | `make validate-ci` (needs actionlint and ShellCheck)               |
+| Web app and client match     | `make validate-frontend`                                           |
+| Docs site                    | `make validate-docs`                                               |
+| Regenerate contracts         | `make gen-docs-reference`                                          |
+
+Skills in `.claude/skills/` cover choosing checks, changing the API, adding a
+CLI command or MCP tool, and releases.
+
+## Traps
+
+- Never edit a migration that has been released. Add the next number in
+  `crates/oored/migrations`, after checking open pull requests for the same one.
+- A transaction that reads and then writes opens with `BEGIN IMMEDIATE`, or a
+  busy database answers `database is locked` at once.
+- Tests copy an already migrated database (`test_db::pool()`). Never assert
+  wall-clock time.
+- Draft pull requests skip CI. Marking one ready starts it.
+
 ## Product boundaries
 
 - Keep frontend and backend code separate.
-- Use OIDC for non-loopback access.
-- Allow passwordless local login only on loopback.
-- Target macOS for the V1 backend runtime.
+- Remote mode signs people in with OIDC or a trusted proxy.
+- Passwordless local login needs a loopback client. In a container, or for
+  recovery in Remote mode, it needs a one-time link instead.
+- The backend runs on macOS, or on Linux in the Docker images. Linux also runs
+  the CLI, the Web node and host runners for Android. iOS and macOS builds need
+  a Mac.
 - Keep `ci.oore.build` as a UI-only hosted service.
 - Keep `oored` for daemon lifecycle commands.
 - Keep `oore` for setup, administration, and operator commands.
@@ -38,6 +91,7 @@
 - The Astro and Fumadocs site lives in oore-ci/oore-docs. Pin its reviewed SHA in `tools/docs.commit`.
 - Keep contract files in `contracts/`. Build the pinned docs with the release revision’s contracts.
 - The website lives in oore-ci/oore-website. Keep installer and Pages routing here.
+- `publish-sites.yml` puts the main branch of oore-website and oore-docs live. Neither needs a release.
 
 ## Backend
 
@@ -58,6 +112,9 @@
 
 ## Maintenance
 
+- This file and `.claude/skills/` are tracked. Fix them in the change that makes
+  them wrong.
 - Add a root Make target for each build, test, lint, or development command.
 - Use conventional commit messages.
-- Run `make validate` before handoff.
+- Run `make validate` before handoff. If the machine cannot run a part of it,
+  say which.

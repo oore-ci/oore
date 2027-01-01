@@ -42,6 +42,30 @@ struct MatchingEnvironment {
     approval_required: bool,
 }
 
+/// What a build's snapshot says about publishing.
+const PUBLISHING_KEYS: [&str; 7] = [
+    "publish_disabled",
+    "publish_environments",
+    "environment_approval",
+    "app_store_review",
+    "testflight_groups",
+    "play_upload",
+    "app_store_upload",
+];
+
+/// Leaves a copied snapshot as a workflow with publishing switched off
+/// leaves it: no store or environment gets the build.
+pub(crate) fn publish_nothing(snapshot: &mut Value) {
+    let Some(fields) = snapshot.as_object_mut() else {
+        return;
+    };
+    for key in PUBLISHING_KEYS {
+        fields.remove(key);
+    }
+    fields.remove(SNAPSHOT_KEY);
+    fields.insert("publish_disabled".to_string(), json!(true));
+}
+
 impl Sending {
     /// Replaces everything the source build's own file and pipeline said
     /// about publishing.
@@ -49,15 +73,7 @@ impl Sending {
         let Some(fields) = snapshot.as_object_mut() else {
             return;
         };
-        for key in [
-            "publish_disabled",
-            "publish_environments",
-            "environment_approval",
-            "app_store_review",
-            "testflight_groups",
-            "play_upload",
-            "app_store_upload",
-        ] {
+        for key in PUBLISHING_KEYS {
             fields.remove(key);
         }
         let (platform, upload) = match self.to.store {
@@ -572,6 +588,25 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(stands(&pool).await[0], (GooglePlay, Sent));
+    }
+
+    #[test]
+    fn a_snapshot_told_to_publish_nothing_keeps_no_upload() {
+        let mut snapshot = json!({
+            "repository_id": "r1",
+            "publish_environments": { "android": "production" },
+            "environment_approval": true,
+            "app_store_review": { "submit": true },
+            "testflight_groups": ["Everyone"],
+            "play_upload": true,
+            "app_store_upload": true,
+            SNAPSHOT_KEY: { "store": "google_play" },
+        });
+        publish_nothing(&mut snapshot);
+        assert_eq!(
+            snapshot,
+            json!({ "repository_id": "r1", "publish_disabled": true })
+        );
     }
 
     #[tokio::test]

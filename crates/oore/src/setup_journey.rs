@@ -1340,7 +1340,7 @@ async fn complete_access_in_browser(
         let tunnel = ssh_tunnel_command(&options.web_listen, &options.daemon_listen)?;
         terminal.note(
             "Run this on your computer",
-            format!("{tunnel}\n\nThen open\n  {web_url}"),
+            format!("  {tunnel}\n\nThen open\n  {web_url}"),
         )?;
     } else if !super::open_browser(web_url.as_str()) {
         terminal.note("Browser did not open", format!("Open\n  {web_url}"))?;

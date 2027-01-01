@@ -194,11 +194,15 @@ async fn a_source_that_started_builds_can_be_disconnected() {
     ] {
         sqlx::query(sql).execute(&pool).await.unwrap();
     }
+    record_credential_health(&pool, "src", "oauth_app", "refresh_failed")
+        .await
+        .unwrap();
     assert!(
         crate::integrations::delete_integration_records(&pool, "src")
             .await
             .unwrap()
     );
+    assert_eq!(open_incidents(&pool).await, 0, "nobody can repair it now");
     let webhook: Option<String> =
         sqlx::query_scalar("SELECT webhook_id FROM builds WHERE id = 'b1'")
             .fetch_one(&pool)
@@ -207,14 +211,103 @@ async fn a_source_that_started_builds_can_be_disconnected() {
     assert_eq!(webhook, None);
 }
 
+async fn open_incidents(pool: &SqlitePool) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM operator_incidents WHERE status = 'open'")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_request_that_meets_an_ended_token_goes_again_with_the_renewed_one() {
+    let (pool, gitlab) = source().await;
+    // Oore's clock says the token is good for another day.
+    sqlx::query("UPDATE integration_credentials SET expires_at = ?1")
+        .bind(now_unix() + 86_400)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let host: String = sqlx::query_scalar("SELECT host_url FROM integrations")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let commit = async || {
+        resolve_branch_commit(&pool, &KEY, "src", &host, "oauth_app", "42", "main", true).await
+    };
+    assert_eq!(commit().await.unwrap().sha, "a".repeat(40));
+    assert_eq!(saved_token(&pool).await, "fresh");
+
+    // While GitLab cannot renew it, the 401 stands and the source stays on.
+    let sealed = crypto::encrypt("expired", &KEY).unwrap();
+    sqlx::query("UPDATE integration_credentials SET encrypted_value = ?1 WHERE credential_type = 'access_token'")
+        .bind(sealed)
+        .execute(&pool)
+        .await
+        .unwrap();
+    gitlab.token_status.store(503, Ordering::SeqCst);
+    assert!(commit().await.is_err());
+    assert_eq!(status(&pool).await, "active");
+}
+
+/// The saved access token of `src`.
+async fn saved_token(pool: &SqlitePool) -> String {
+    let sealed: String = sqlx::query_scalar(
+        "SELECT encrypted_value FROM integration_credentials \
+         WHERE integration_id = 'src' AND credential_type = 'access_token'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    crypto::decrypt(&sealed, &KEY).unwrap()
+}
+
 #[tokio::test]
 async fn one_forbidden_project_does_not_turn_the_source_off() {
     let (pool, _gitlab) = source().await;
-    let classify =
-        async |code| classify_authenticated_gitlab_response(&pool, "src", "oauth_app", code).await;
+    let sent = Sent {
+        encryption_key: &KEY,
+        token: "fresh",
+    };
+    let classify = async |code| {
+        classify_authenticated_gitlab_response(&pool, "src", "oauth_app", sent, code).await
+    };
     assert_eq!(classify(StatusCode::FORBIDDEN).await.unwrap(), None);
     assert_eq!(status(&pool).await, "active");
-    assert!(classify(StatusCode::UNAUTHORIZED).await.unwrap().is_some());
+    // Nor does a 401 while `GET /user` still takes the token.
+    assert_eq!(classify(StatusCode::UNAUTHORIZED).await.unwrap(), None);
+    assert_eq!(status(&pool).await, "active");
+}
+
+#[tokio::test]
+async fn a_refused_oauth_token_is_renewed_once_before_the_source_is_turned_off() {
+    let (pool, gitlab) = source().await;
+    let sent = Sent {
+        encryption_key: &KEY,
+        token: "expired",
+    };
+    let classify = async || {
+        let code = StatusCode::UNAUTHORIZED;
+        classify_authenticated_gitlab_response(&pool, "src", "oauth_app", sent, code).await
+    };
+    // GitLab refuses `expired` at `GET /user` too, and renews it.
+    assert_eq!(classify().await.unwrap(), None);
+    assert_eq!(status(&pool).await, "active");
+    assert_eq!(saved_token(&pool).await, "fresh");
+
+    // A late 401 for the old token finds the new pair and spends no refresh
+    // token: GitLab would refuse this one.
+    gitlab.token_status.store(400, Ordering::SeqCst);
+    assert_eq!(classify().await.unwrap(), None);
+    assert_eq!(status(&pool).await, "active");
+
+    // A token GitLab refuses and will not renew turns the source off.
+    let (pool, gitlab) = source().await;
+    gitlab.token_status.store(400, Ordering::SeqCst);
+    let classify = async || {
+        let code = StatusCode::UNAUTHORIZED;
+        classify_authenticated_gitlab_response(&pool, "src", "oauth_app", sent, code).await
+    };
+    assert!(classify().await.unwrap().is_some());
     assert_eq!(status(&pool).await, "error");
 }
 
@@ -230,7 +323,11 @@ async fn an_expiry_warning_stays_until_the_token_is_checked_again() {
     record_credential_health(&pool, "src", "personal_token", "expiring")
         .await
         .unwrap();
-    classify_authenticated_gitlab_response(&pool, "src", "personal_token", StatusCode::OK)
+    let sent = Sent {
+        encryption_key: &KEY,
+        token: "fresh",
+    };
+    classify_authenticated_gitlab_response(&pool, "src", "personal_token", sent, StatusCode::OK)
         .await
         .unwrap();
     assert_eq!(open().await, 1);

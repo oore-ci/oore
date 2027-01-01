@@ -604,7 +604,6 @@ fn row_to_pipeline(row: &sqlx::sqlite::SqliteRow) -> Pipeline {
         project_id: row.get("project_id"),
         name: row.get("name"),
         config_path: row.get("config_path"),
-        config_path_explicit: true,
         execution_config,
         trigger_config,
         concurrency,
@@ -698,7 +697,6 @@ pub async fn create_pipeline(
     let concurrency = req.concurrency.unwrap_or_default();
     refuse_errors("invalid_concurrency", &validate_concurrency(&concurrency))?;
 
-    // `config_path_explicit` is deprecated and ignored: the path is the file.
     let config_path = req
         .config_path
         .unwrap_or_else(|| ".oore.yaml".to_string())
@@ -785,7 +783,6 @@ pub async fn create_pipeline(
         project_id,
         name: name.to_string(),
         config_path,
-        config_path_explicit: true,
         execution_config,
         trigger_config,
         concurrency,
@@ -1264,7 +1261,6 @@ pub async fn update_pipeline(
         pipeline.name = trimmed.to_string();
     }
 
-    // `config_path_explicit` is deprecated and ignored: the path is the file.
     if let Some(config_path) = req.config_path {
         pipeline.config_path = config_path.trim().to_string();
     }
@@ -1411,16 +1407,10 @@ pub async fn delete_pipeline(
     auth: AuthUser,
     Path(pipeline_id): Path<String>,
 ) -> ApiResult<OkResponse> {
-    check_permission(&state.enforcer, &auth.0.role, "pipelines", "delete").await?;
-
     let pool = &state.db;
-    require_pipeline_project_permission(
-        pool,
-        &auth.0,
-        &pipeline_id,
-        ProjectPermission::ManagePipelines,
-    )
-    .await?;
+    // Like deleting the app: a developer edits pipelines but does not delete them.
+    require_pipeline_project_permission(pool, &auth.0, &pipeline_id, ProjectPermission::Delete)
+        .await?;
     let DeletedPipelineFiles {
         artifact_paths,
         screenshot_keys,
@@ -1506,23 +1496,11 @@ async fn delete_pipeline_rows(
         ));
     }
 
-    // Deleting the builds deletes their releases. Keep one the daemon is still
-    // driving; a halted release only moves when someone resumes it.
-    let releases_in_progress: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM releases r JOIN builds b ON b.id = r.build_id \
-         WHERE b.pipeline_id = ?1 AND r.state NOT IN ('complete', 'failed', 'halted')",
+    crate::releases::refuse_while_releasing(
+        &mut tx,
+        crate::releases::ReleaseOwner::Pipeline(pipeline_id),
     )
-    .bind(pipeline_id)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(map_store_error("Failed to delete pipeline"))?;
-    if releases_in_progress > 0 {
-        return Err(conflict(
-            "releases_in_progress",
-            "Cannot delete a pipeline while one of its releases is in progress. \
-             Halt or complete the release, or wait for the store to finish, first.",
-        ));
-    }
+    .await?;
 
     // The artifact rows go with their builds, so collect the stored files to
     // delete once the transaction commits.

@@ -231,7 +231,11 @@ async fn query_audit_logs(
     let (where_clause, binds) = audit_log_filters(params);
     let from = "FROM audit_logs a LEFT JOIN users u ON a.actor_id = u.id";
 
-    let count_query = format!("SELECT COUNT(*) {from} {where_clause}");
+    // Only a text search looks at the actor's row; without one the join
+    // costs a lookup per entry and changes no count.
+    let searched = params.q.as_deref().is_some_and(|q| !q.trim().is_empty());
+    let count_from = if searched { from } else { "FROM audit_logs a" };
+    let count_query = format!("SELECT COUNT(*) {count_from} {where_clause}");
     let mut count = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(count_query));
     for value in &binds {
         count = count.bind(value);

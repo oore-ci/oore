@@ -28,15 +28,13 @@ pub(crate) const ANDROID: &str = "android";
 pub(crate) const IOS: &str = "ios";
 const LIST_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// A token that reads Crashlytics, and whose it is, from the service account
-/// that `reference` points at.
-pub(crate) async fn access_token(
+/// The service account key that `reference` points at.
+pub(crate) async fn account_key(
     state: &AppState,
-    http: &reqwest::Client,
     project_id: &str,
     reference: &str,
-) -> (Option<String>, anyhow::Result<String>) {
-    let key = resolve_secret_value(
+) -> anyhow::Result<zeroize::Zeroizing<String>> {
+    resolve_secret_value(
         &state.db,
         &state.encryption_key,
         project_id,
@@ -46,9 +44,20 @@ pub(crate) async fn access_token(
     .await
     .and_then(|key| {
         key.ok_or_else(|| NotConnected("The service account key is no longer stored".into()).into())
-    });
-    let key = match key {
-        Ok(key) => zeroize::Zeroizing::new(key),
+    })
+    .map(zeroize::Zeroizing::new)
+}
+
+/// A token that reads Crashlytics, and whose it is, from the service account
+/// that `reference` points at.
+pub(crate) async fn access_token(
+    state: &AppState,
+    http: &reqwest::Client,
+    project_id: &str,
+    reference: &str,
+) -> (Option<String>, anyhow::Result<String>) {
+    let key = match account_key(state, project_id, reference).await {
+        Ok(key) => key,
         Err(error) => return (None, Err(error)),
     };
     let email = oore_google_play::service_account_email(&key).ok();

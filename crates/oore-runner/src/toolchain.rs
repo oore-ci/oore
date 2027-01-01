@@ -36,7 +36,7 @@ pub async fn refresh() -> Vec<RunnerToolchainCheck> {
 
 /// First line of a command's output, stdout before stderr, when it exits 0.
 async fn command_version(program: impl AsRef<std::ffi::OsStr>, args: &[&str]) -> Option<String> {
-    let mut command = tokio::process::Command::new(program);
+    let mut command = tokio::process::Command::new(program.as_ref());
     command
         .args(args)
         .stdin(std::process::Stdio::null())
@@ -53,10 +53,22 @@ async fn command_version(program: impl AsRef<std::ffi::OsStr>, args: &[&str]) ->
     } else {
         output.stdout
     };
-    String::from_utf8(text)
-        .ok()?
-        .lines()
-        .map(str::trim)
+    version_line(program.as_ref(), &String::from_utf8(text).ok()?)
+}
+
+/// The line of a version command's output that names the version.
+pub fn version_line(program: &std::ffi::OsStr, output: &str) -> Option<String> {
+    let mut lines = output.lines().map(str::trim);
+    if program == "flutter" {
+        // On its first run Flutter downloads the Dart SDK and prints that progress first.
+        return lines
+            .find(|line| {
+                line.strip_prefix("Flutter ")
+                    .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+            })
+            .map(str::to_string);
+    }
+    lines
         // The JVM prints this before its version when JAVA_TOOL_OPTIONS is set.
         .find(|line| !line.is_empty() && !line.starts_with("Picked up "))
         .map(str::to_string)
@@ -212,8 +224,8 @@ async fn check_all() -> Vec<RunnerToolchainCheck> {
             &[],
             Warning,
             Some(os_pick(
-                "Not on the runner's PATH. Builds on this Mac need it; VM builds use the image's.",
-                "Not on the runner's PATH. Builds on this runner need it.",
+                "Not on the runner's PATH. Flutter builds on this Mac need it; VM builds use the image's.",
+                "Not on the runner's PATH. Flutter builds on this runner need it.",
             ).to_string()),
             Some(os_pick(
                 "Install Flutter (https://docs.flutter.dev/get-started/install/macos) and add it to the PATH of the account the runner runs as.",
@@ -327,6 +339,19 @@ async fn check_all() -> Vec<RunnerToolchainCheck> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flutter_version_is_read_past_its_first_run_download() {
+        let output = "  % Total    % Received % Xferd\n100  214M  100  214M\nFlutter assets will be downloaded from a mirror.\nFlutter 3.47.7 • channel stable\nEngine\n";
+        assert_eq!(
+            version_line("flutter".as_ref(), output).as_deref(),
+            Some("Flutter 3.47.7 • channel stable")
+        );
+        assert_eq!(
+            version_line("git".as_ref(), "git version 2.56.1\n").as_deref(),
+            Some("git version 2.56.1")
+        );
+    }
 
     #[test]
     fn checks_reach_the_backend_as_capabilities() {

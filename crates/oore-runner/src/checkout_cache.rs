@@ -408,7 +408,10 @@ mod tests {
         assert!(held.is_some());
         assert!(lock(dir.path(), Duration::ZERO).await.unwrap().is_none());
         drop(held);
-        assert!(lock(dir.path(), Duration::ZERO).await.unwrap().is_some());
+        // A process another test is starting can hold a copy of the lock
+        // file for a moment, from fork until exec.
+        let again = lock(dir.path(), Duration::from_secs(10)).await.unwrap();
+        assert!(again.is_some());
     }
 
     #[test]

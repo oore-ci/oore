@@ -167,6 +167,10 @@
               "description": "Repository directory with the store listing in fastlane's layout, such as `fastlane/metadata/android`. Sent with every upload.",
               "type": "string"
             },
+            "screenshots": {
+              "description": "`true` replaces the store's screenshots, icon and graphics with the pictures under `images` in `listing_dir`, for `track: production` without `draft`. Left out, the store's pictures stay as they are.",
+              "type": "boolean"
+            },
             "in_app_update_priority": {
               "description": "How urgent the update is for Google's in-app updates, 0 to 5.",
               "type": "integer",
@@ -239,6 +243,10 @@
             "listing_dir": {
               "description": "Repository directory with the store listing in fastlane's layout, such as `fastlane/metadata`, for destination app_store. Each submitted version gets it.",
               "type": "string"
+            },
+            "screenshots": {
+              "description": "`true` replaces the version's screenshots with those in the `screenshots` directory beside `listing_dir`, for destination app_store. Left out, the store's screenshots stay as they are.",
+              "type": "boolean"
             },
             "uses_non_exempt_encryption": {
               "description": "The export compliance answer for a build whose Info.plist has no `ITSAppUsesNonExemptEncryption`. Left out, the answer is no.",
@@ -377,7 +385,7 @@
                 "required": ["tests"],
                 "properties": {
                   "tests": {
-                    "description": "Path to the step's test results, such as `flutter test --machine` output.",
+                    "description": "Path to the step's test results (JUnit `.xml`, or the `.json` report of dart test, Jest or Vitest), or a pattern such as `modules/**/results/*.xml`.",
                     "type": "string"
                   }
                 }

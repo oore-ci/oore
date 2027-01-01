@@ -19,6 +19,8 @@ use super::exposure::{self, Exposure};
 pub struct Allowed<'a> {
     pub tool: &'a (dyn Fn(Effect) -> bool + Sync),
     pub read_admin: bool,
+    /// The caller's role.
+    pub role: &'a str,
     pub change: bool,
 }
 
@@ -120,7 +122,14 @@ fn by_name(name: &str, allowed: Allowed<'_>) -> Option<Value> {
             return Some(out);
         }
         let whole = operation.describe();
-        for key in ["about", "parameters", "required", "body", "returns"] {
+        for key in [
+            "about",
+            "parameters",
+            "required",
+            "body",
+            "takes_idempotency_key",
+            "returns",
+        ] {
             if let Some(value) = whole.get(key) {
                 out[key] = value.clone();
             }
@@ -228,6 +237,7 @@ mod tests {
     const ALL: Allowed<'static> = Allowed {
         tool: &|_| true,
         read_admin: true,
+        role: "owner",
         change: true,
     };
 
@@ -320,6 +330,7 @@ mod tests {
             ("how do I sign ios", "signing-ios"),
             ("send notifications to slack", "notifications"),
             ("write .oore.yaml", "pipeline-file"),
+            ("move from bitrise", "switch-ci"),
         ] {
             let names = names(question, 5);
             if !names.iter().any(|name| name == expected) {
@@ -357,6 +368,7 @@ mod tests {
         let little = Allowed {
             tool: &|effect| effect == Effect::Read,
             read_admin: false,
+            role: "owner",
             change: false,
         };
         let needs = |name: &str| find(name, 1, little)["found"][0]["needs"].clone();

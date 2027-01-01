@@ -2,11 +2,22 @@
 //! hand it to TestFlight or an App Store version, submit it for review and
 //! drive Apple's phased release. Provisioning calls live in `apple_api`.
 
+use std::time::Duration;
+
 use oore_contract::TestflightUsage;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::app_store_screenshots;
 use crate::apple_api::{self, AppleApiCredentials};
+
+/// How long a submission waits for a pass that sets the version's
+/// screenshots, which mostly takes less.
+const SCREENSHOTS_WAIT: Duration = Duration::from_secs(60);
+
+/// How long one part of an uploaded file may take, longer than the client's
+/// limit for an API call.
+const UPLOAD_PART_TIME_LIMIT: Duration = Duration::from_secs(120);
 
 /// A failed App Store Connect call, worded for release history. The flag
 /// says whether Apple refused the request (a 4xx answer such as a 409 for a
@@ -30,6 +41,34 @@ impl AscError {
         self.1
     }
 
+    /// Whether every other call would fail as well: Apple could not be
+    /// reached, asked to wait, or did not take the key.
+    pub fn is_not_about_the_request(&self) -> bool {
+        !self.is_refusal() || self.0.contains(" failed (401 ")
+    }
+
+    /// Whether App Store Connect answered 404.
+    fn is_not_found(&self) -> bool {
+        self.0.contains(" failed (404 ")
+    }
+
+    /// Says what a key needs to change things, after a 403: a key that reads
+    /// everything can still lack the role
+    /// (<https://developer.apple.com/help/app-store-connect/reference/role-permissions>).
+    /// An agreement nobody signed gives a 403 as well, and says so.
+    fn or_name_the_role(self) -> Self {
+        if !self.0.contains(" failed (403 ") || self.0.to_lowercase().contains("agreement") {
+            return self;
+        }
+        Self(
+            format!(
+                "{}\nThe key's role may not allow this. Use an App Store Connect API key with the App Manager role.",
+                self.0
+            ),
+            self.1,
+        )
+    }
+
     /// Whether App Store Connect turned the call down with a 429.
     pub fn is_rate_limited(&self) -> bool {
         self.0.contains(" failed (429 ")
@@ -47,10 +86,10 @@ impl std::error::Error for AscError {}
 pub(crate) type AscResult<T> = Result<T, AscError>;
 
 #[derive(Debug, Deserialize)]
-struct Resource {
-    id: String,
+pub(crate) struct Resource {
+    pub(crate) id: String,
     #[serde(default)]
-    attributes: Value,
+    pub(crate) attributes: Value,
 }
 
 #[derive(Debug, Deserialize)]
@@ -134,6 +173,18 @@ pub fn version_is_editable(state: &str) -> bool {
 /// take a new version string instead of a second version being created.
 const EDITABLE_VERSION_STATES: &str =
     "PREPARE_FOR_SUBMISSION,DEVELOPER_REJECTED,REJECTED,METADATA_REJECTED,INVALID_BINARY";
+
+/// Whether a version in `state` has been released.
+fn version_is_released(state: &str) -> bool {
+    matches!(
+        state,
+        "PROCESSING_FOR_DISTRIBUTION"
+            | "PROCESSING_FOR_APP_STORE"
+            | "READY_FOR_DISTRIBUTION"
+            | "READY_FOR_SALE"
+            | "PREORDER_READY_FOR_SALE"
+    )
+}
 
 /// Version states that mean the version is already with App Review.
 fn version_is_submitted(state: &str) -> bool {
@@ -303,6 +354,9 @@ pub struct AscPhasedRelease {
 pub struct AppStoreConnect<'a> {
     client: &'a reqwest::Client,
     creds: &'a AppleApiCredentials,
+    /// Where Oore keeps which versions have half changed screenshots, which
+    /// it does not submit.
+    pool: &'a sqlx::SqlitePool,
 }
 
 fn attr_str(resource: &Resource, key: &str) -> Option<String> {
@@ -326,8 +380,16 @@ fn parse_processing(raw: Option<&str>) -> BuildProcessing {
 }
 
 impl<'a> AppStoreConnect<'a> {
-    pub fn new(client: &'a reqwest::Client, creds: &'a AppleApiCredentials) -> Self {
-        Self { client, creds }
+    pub fn new(
+        client: &'a reqwest::Client,
+        creds: &'a AppleApiCredentials,
+        pool: &'a sqlx::SqlitePool,
+    ) -> Self {
+        Self {
+            client,
+            creds,
+            pool,
+        }
     }
 
     fn token(&self) -> AscResult<String> {
@@ -346,12 +408,16 @@ impl<'a> AppStoreConnect<'a> {
             .await
             .map_err(|error| AscError::new(format!("{scope} failed: {error}")))?;
         let status = response.status();
+        let clock = apple_api::clock_hint(status, response.headers(), crate::util::now_unix());
         let body = response.text().await.unwrap_or_default();
         if !status.is_success() {
-            let message = format!(
+            let mut message = format!(
                 "{scope} failed ({status}): {}",
                 apple_api::parse_apple_error(&body)
             );
+            if let Some(clock) = clock {
+                message = format!("{message}\n{clock}");
+            }
             // Rate limits and timeouts clear up on their own.
             let transient = status.is_server_error()
                 || status == reqwest::StatusCode::TOO_MANY_REQUESTS
@@ -365,7 +431,7 @@ impl<'a> AppStoreConnect<'a> {
         Ok((!body.trim().is_empty()).then_some(body))
     }
 
-    async fn get<T: for<'de> Deserialize<'de>>(
+    pub(crate) async fn get<T: for<'de> Deserialize<'de>>(
         &self,
         scope: &str,
         path: &str,
@@ -383,22 +449,40 @@ impl<'a> AppStoreConnect<'a> {
         })
     }
 
+    /// Reads the one resource a relationship points to, or `None` when there
+    /// is none. Apple says so either with `data: null` or with a 404, which
+    /// its reference lists for these paths.
+    async fn get_to_one(
+        &self,
+        scope: &str,
+        path: &str,
+        query: &[(&str, &str)],
+    ) -> AscResult<Option<Resource>> {
+        match self.get::<OptionalEnvelope>(scope, path, query).await {
+            Ok(envelope) => Ok(envelope.data),
+            Err(error) if error.is_not_found() => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     async fn post(&self, scope: &str, path: &str, body: Value) -> AscResult<Option<Resource>> {
         let body = self
             .send(
                 scope,
                 self.client.post(apple_api::endpoint(path)).json(&body),
             )
-            .await?;
+            .await
+            .map_err(AscError::or_name_the_role)?;
         Ok(body
             .and_then(|raw| serde_json::from_str::<OneEnvelope>(&raw).ok())
             .map(|envelope| envelope.data))
     }
 
-    async fn delete(&self, scope: &str, path: &str) -> AscResult<()> {
+    pub(crate) async fn delete(&self, scope: &str, path: &str) -> AscResult<()> {
         self.send(scope, self.client.delete(apple_api::endpoint(path)))
             .await
             .map(|_| ())
+            .map_err(AscError::or_name_the_role)
     }
 
     async fn patch(&self, scope: &str, path: &str, body: Value) -> AscResult<()> {
@@ -408,9 +492,10 @@ impl<'a> AppStoreConnect<'a> {
         )
         .await
         .map(|_| ())
+        .map_err(AscError::or_name_the_role)
     }
 
-    async fn patch_attributes(
+    pub(crate) async fn patch_attributes(
         &self,
         scope: &str,
         kind: &str,
@@ -419,6 +504,22 @@ impl<'a> AppStoreConnect<'a> {
     ) -> AscResult<()> {
         let body = json!({ "data": { "type": kind, "id": id, "attributes": attributes } });
         self.patch(scope, &format!("/v1/{kind}/{id}"), body).await
+    }
+
+    /// Replaces what a resource (its type and id) links to, order included.
+    pub(crate) async fn replace_links(
+        &self,
+        scope: &str,
+        (kind, id): (&str, &str),
+        linked: &str,
+        ids: &[String],
+    ) -> AscResult<()> {
+        let data: Vec<Value> = ids
+            .iter()
+            .map(|id| json!({ "type": linked, "id": id }))
+            .collect();
+        let path = format!("/v1/{kind}/{id}/relationships/{linked}");
+        self.patch(scope, &path, json!({ "data": data })).await
     }
 
     /// What TestFlight counts for a build, or `None` while it has nothing.
@@ -558,34 +659,153 @@ impl<'a> AppStoreConnect<'a> {
                 .await;
         }
         attributes["locale"] = json!(locale);
-        let relationships =
-            json!({ relationship: { "data": { "type": parent_type, "id": parent_id } } });
-        self.post(
+        self.create(
             &format!("{scope} creation"),
-            &format!("/v1/{kind}"),
-            json!({
-                "data": { "type": kind, "attributes": attributes, "relationships": relationships }
-            }),
+            kind,
+            attributes,
+            (relationship, parent_type, parent_id),
         )
         .await
         .map(|_| ())
     }
 
+    /// Creates a resource under its parent (its relationship name, type and
+    /// id) and returns it.
+    pub(crate) async fn create(
+        &self,
+        scope: &str,
+        kind: &str,
+        attributes: Value,
+        (relationship, parent_type, parent_id): (&str, &str, &str),
+    ) -> AscResult<Resource> {
+        let relationships =
+            json!({ relationship: { "data": { "type": parent_type, "id": parent_id } } });
+        self.post(
+            scope,
+            &format!("/v1/{kind}"),
+            json!({
+                "data": { "type": kind, "attributes": attributes, "relationships": relationships }
+            }),
+        )
+        .await?
+        .ok_or_else(|| AscError::new(format!("{scope} returned no {kind}")))
+    }
+
+    /// The languages of a version, each with its localization's id.
+    pub(crate) async fn version_localizations(
+        &self,
+        version_id: &str,
+    ) -> AscResult<Vec<(String, String)>> {
+        let localizations: ListEnvelope = self
+            .get(
+                "App Store localization lookup",
+                &format!("/v1/appStoreVersions/{version_id}/appStoreVersionLocalizations"),
+                &[
+                    ("fields[appStoreVersionLocalizations]", "locale"),
+                    ("limit", "200"),
+                ],
+            )
+            .await?;
+        Ok(localizations
+            .data
+            .into_iter()
+            .filter_map(|one| Some((attr_str(&one, "locale")?, one.id)))
+            .collect())
+    }
+
+    /// Sends one part of a file where App Store Connect said to. That is
+    /// another service, which must not see the API's token.
+    pub(crate) async fn send_part(
+        &self,
+        method: &str,
+        url: &str,
+        headers: impl Iterator<Item = (String, String)>,
+        bytes: Vec<u8>,
+    ) -> AscResult<()> {
+        const SCOPE: &str = "Screenshot upload";
+        let method = reqwest::Method::from_bytes(method.as_bytes())
+            .map_err(|_| AscError::new(format!("{SCOPE} has an unknown method")))?;
+        let mut request = self
+            .client
+            .request(method, url)
+            .timeout(UPLOAD_PART_TIME_LIMIT)
+            .body(bytes);
+        for (name, value) in headers {
+            request = request.header(name, value);
+        }
+        // The address lets anyone write the file, so it stays out of errors.
+        let response = request
+            .send()
+            .await
+            .map_err(|error| AscError::new(format!("{SCOPE} failed: {}", error.without_url())))?;
+        let status = response.status();
+        if status.is_success() {
+            Ok(())
+        } else {
+            Err(AscError::new(format!("{SCOPE} failed ({status})")))
+        }
+    }
+
     /// The id of the build attached to the version, if any.
     pub async fn version_build_id(&self, version_id: &str) -> AscResult<Option<String>> {
-        let build: OptionalEnvelope = self
-            .get(
+        let build = self
+            .get_to_one(
                 "App Store version build lookup",
                 &format!("/v1/appStoreVersions/{version_id}/build"),
                 &[("fields[builds]", "version")],
             )
             .await?;
-        Ok(build.data.map(|build| build.id))
+        Ok(build.map(|build| build.id))
     }
 
     /// Releases an approved version that waits for the developer
-    /// (`PENDING_DEVELOPER_RELEASE`) or for its scheduled date.
+    /// (`PENDING_DEVELOPER_RELEASE`) or for its scheduled date. Fine when it
+    /// is released already: Apple's answer to an earlier try may be lost.
     pub async fn release_version(&self, version_id: &str) -> AscResult<()> {
+        let asked = self.request_release(version_id).await;
+        self.unless_version_is(version_id, version_is_released, asked)
+            .await
+    }
+
+    /// [`AscApi::submit_for_review`] for a person who asked for it: no error
+    /// when the version is with App Review after all.
+    pub async fn resubmit(
+        &self,
+        app_id: &str,
+        version_id: &str,
+        cancel_previous: bool,
+    ) -> AscResult<()> {
+        let mut asked = self
+            .submit_for_review(app_id, version_id, cancel_previous)
+            .await;
+        // The other submission is out of the way; nothing was submitted yet.
+        if matches!(&asked, Err(error) if error.0 == CANCELED_PREVIOUS_SUBMISSION) {
+            asked = self
+                .submit_for_review(app_id, version_id, cancel_previous)
+                .await;
+        }
+        self.unless_version_is(version_id, version_is_submitted, asked)
+            .await
+    }
+
+    /// `asked`, but no error when the version is where the request was to
+    /// take it.
+    async fn unless_version_is(
+        &self,
+        version_id: &str,
+        there: impl Fn(&str) -> bool,
+        asked: AscResult<()>,
+    ) -> AscResult<()> {
+        let Err(error) = asked else {
+            return Ok(());
+        };
+        match self.version_state(version_id).await {
+            Ok(state) if there(&state) => Ok(()),
+            _ => Err(error),
+        }
+    }
+
+    async fn request_release(&self, version_id: &str) -> AscResult<()> {
         self.post(
             "App Store version release",
             "/v1/appStoreVersionReleaseRequests",
@@ -619,8 +839,15 @@ impl<'a> AppStoreConnect<'a> {
     }
 
     /// Takes the version out of App Review by canceling the review
-    /// submission that holds it (a developer reject).
+    /// submission that holds it (a developer reject). Fine when it is out of
+    /// review already: Apple's answer to an earlier try may be lost.
     pub async fn cancel_review(&self, app_id: &str, version_id: &str) -> AscResult<()> {
+        let asked = self.cancel_submission_of(app_id, version_id).await;
+        self.unless_version_is(version_id, |state| state == "DEVELOPER_REJECTED", asked)
+            .await
+    }
+
+    async fn cancel_submission_of(&self, app_id: &str, version_id: &str) -> AscResult<()> {
         let submissions: ListEnvelope = self
             .get(
                 "Review submission lookup",
@@ -706,28 +933,27 @@ impl<'a> AppStoreConnect<'a> {
         let Some(info) = info else {
             return Ok(Vec::new());
         };
-        let declaration: OptionalEnvelope = self
-            .get(
+        let declaration = self
+            .get_to_one(
                 "Age rating lookup",
                 &format!("/v1/appInfos/{}/ageRatingDeclaration", info.id),
                 &[],
             )
             .await?;
         Ok(declaration
-            .data
             .map_or_default(|declaration| unanswered_age_rating_questions(&declaration.attributes)))
     }
 
     /// The review contact fields the version leaves empty.
     pub async fn review_detail_gaps(&self, version_id: &str) -> AscResult<Vec<String>> {
-        let detail: OptionalEnvelope = self
-            .get(
+        let detail = self
+            .get_to_one(
                 "App Review details lookup",
                 &format!("/v1/appStoreVersions/{version_id}/appStoreReviewDetail"),
                 &[],
             )
             .await?;
-        let Some(detail) = detail.data else {
+        let Some(detail) = detail else {
             return Ok(vec!["App Review contact information".to_string()]);
         };
         Ok([
@@ -881,14 +1107,14 @@ impl AscApi for AppStoreConnect<'_> {
     }
 
     async fn phased_release(&self, version_id: &str) -> AscResult<Option<AscPhasedRelease>> {
-        let phased: OptionalEnvelope = self
-            .get(
+        let phased = self
+            .get_to_one(
                 "Phased release lookup",
                 &format!("/v1/appStoreVersions/{version_id}/appStoreVersionPhasedRelease"),
                 &[],
             )
             .await?;
-        Ok(phased.data.map(|phased| AscPhasedRelease {
+        Ok(phased.map(|phased| AscPhasedRelease {
             state: attr_str(&phased, "phasedReleaseState").unwrap_or_default(),
             current_day_number: phased
                 .attributes
@@ -942,8 +1168,8 @@ impl AscApi for AppStoreConnect<'_> {
     }
 
     async fn beta_detail(&self, build_id: &str) -> AscResult<AscBetaDetail> {
-        let detail: OptionalEnvelope = self
-            .get(
+        let detail = self
+            .get_to_one(
                 "TestFlight state lookup",
                 &format!("/v1/builds/{build_id}/buildBetaDetail"),
                 &[(
@@ -952,7 +1178,7 @@ impl AscApi for AppStoreConnect<'_> {
                 )],
             )
             .await?;
-        Ok(detail.data.map_or_default(|detail| AscBetaDetail {
+        Ok(detail.map_or_default(|detail| AscBetaDetail {
             internal: attr_str(&detail, "internalBuildState"),
             external: attr_str(&detail, "externalBuildState"),
         }))
@@ -1216,9 +1442,18 @@ impl AscApi for AppStoreConnect<'_> {
         version_id: &str,
         cancel_previous: bool,
     ) -> AscResult<()> {
+        let lock = app_store_screenshots::version_lock(version_id);
+        let _unchanged = tokio::time::timeout(SCREENSHOTS_WAIT, lock.lock())
+            .await
+            .map_err(|_| {
+                AscError::new(
+                    "Oore is setting the version's screenshots; try again in a few minutes",
+                )
+            })?;
         if version_is_submitted(&self.version_state(version_id).await?) {
             return Ok(());
         }
+        app_store_screenshots::check_whole(self.pool, version_id).await?;
         // A rejected version waits in a submission with unresolved issues;
         // submitting that one again is a resubmission.
         let open: ListEnvelope = self
@@ -1342,6 +1577,18 @@ pub fn phased_release_fraction(day: Option<i64>) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_change_the_key_may_not_make_names_the_role_it_takes() {
+        let said = |answer: &str| AscError::refused(answer).or_name_the_role().to_string();
+        assert!(said("Review submission failed (403 Forbidden): no").contains("App Manager role"));
+        for other in [
+            "Review submission failed (403 Forbidden): A required agreement is missing",
+            "Review submission failed (409 Conflict): no",
+        ] {
+            assert_eq!(said(other), other);
+        }
+    }
 
     #[test]
     fn processing_state_maps_terminal_values() {

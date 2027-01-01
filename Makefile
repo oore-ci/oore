@@ -7,11 +7,11 @@
 	fix format format-check format-rust format-rust-check \
 	gen-cli-reference gen-docs-reference gen-error-codes gen-openapi install-actionlint install-local \
 	lint lint-docs lint-rust lint-rust-full lint-web lint-web-runtime \
-	package-release-assets preview-docs preview-web \
+	package-release-assets perf-compare perf-instance preview-docs preview-web \
 	register-runner release-smoke run-daemon run-runner setup-token setup-web setup-docs sync-docs-reference \
 	rust-target-size clean-rust-debug-dry-run clean-rust-debug \
 	check-client-openapi smoke-install \
-	test-deployment-headers test-docs test-rust test-tools test-web test-web-runtime \
+	test-deployment-headers test-docs test-rust flake-hunt test-tools test-whole-release test-web test-web-runtime \
 	validate validate-ci validate-docs validate-frontend validate-rust \
 	validate-shell validate-web-dist validate-web-launcher validate-workflows
 
@@ -43,6 +43,9 @@ PAGES_COMMIT_HASH ?=
 PAGES_COMMIT_MESSAGE ?=
 RELEASE_INDEX_SOURCE ?= dist/github-releases.json
 RELEASE_INDEX_OUTPUT ?= dist/release-index
+# Not a link to update. Installed CLIs and web servers recorded this name and
+# refuse an index whose download URLs name another repository. GitHub redirects
+# it to wherever the repository lives.
 RELEASE_INDEX_REPOSITORY ?= oore-ci/oore.build
 WEB_RELEASE_ENTRY ?= tools/web/oore-web.js
 # Local development may use a sibling checkout. Releases only consume artifacts.
@@ -141,7 +144,7 @@ lint-web-runtime:
 	bun run oxlint --type-aware tools/web
 
 test-web: test-web-runtime
-	cd "$(WEB_DIR)" && bun --conditions=browser --conditions=development test ./src ./tools
+	cd "$(WEB_DIR)" && bun --conditions=browser --conditions=development test --isolate ./src ./tools
 
 test-web-runtime:
 	bun test ./tools/web/
@@ -219,7 +222,7 @@ test-deployment-headers:
 # Rust
 # Static checks do not need incremental compiler state. This prevents repeated checks from growing target/debug/incremental
 # and avoids invalidating Cargo fingerprints between Clippy, OpenAPI export, and tests.
-check-rust test-rust lint-rust lint-rust-full check-openapi gen-error-codes smoke-install: export CARGO_INCREMENTAL = 0
+check-rust test-rust test-whole-release lint-rust lint-rust-full check-openapi gen-error-codes smoke-install: export CARGO_INCREMENTAL = 0
 
 gen-error-codes:
 	OORE_UPDATE_ERROR_CODES=1 cargo test -p oored --locked --lib error_catalog::tests::docs_error_code_table_is_current
@@ -235,6 +238,17 @@ test-rust:
 	cargo test --workspace --locked --lib --bins --tests
 	# The MCP tests again, through `oore mcp`, with what was just built.
 	OORE_BRIDGE="$(abspath $(or $(CARGO_TARGET_DIR),target))/debug/oore" cargo test --workspace --locked --lib --bins --tests mcp::tests
+
+# The suite many times, several copies at once, to find tests that fail
+# only under load. `make flake-hunt ROUNDS=16 COPIES=8`.
+flake-hunt:
+	tools/flake-hunt.sh $(or $(ROUNDS),16) $(or $(COPIES),8)
+
+# Whole releases on the real daemon and runner, against the stand-ins of
+# crates/oore-fakes. `test-rust` runs only the quick first set.
+test-whole-release:
+	cargo build -p oore --locked
+	cargo test -p oored --locked --features whole-release-tests --test 'whole_release*'
 
 run-daemon:
 	OORED_DATA_DIR=$(OORED_DEV_DATA_DIR) OORE_SETUP_STATE_FILE=$(OORE_DEV_SETUP_STATE_FILE) RUST_LOG=$(OORED_LOG_LEVEL) cargo run -p oored --bin oored -- run --listen $(OORED_DEV_LISTEN_ADDR)
@@ -281,6 +295,13 @@ format-rust:
 
 format-rust-check:
 	cargo fmt --check
+
+# Synthetic instances and side-by-side timing: see tools/perf/README.md.
+perf-instance:
+	tools/perf/instance.sh "$(DIR)" "$(SIZE)" $(OORED)
+
+perf-compare:
+	python3 tools/perf/compare.py "$(OLD)" "$(NEW)" "$(DB)" $(RUNS)
 
 lint-rust:
 	cargo clippy --workspace --locked -- -D warnings

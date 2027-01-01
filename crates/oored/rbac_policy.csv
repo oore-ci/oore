@@ -8,7 +8,6 @@ p, owner, users, delete
 p, owner, users, enable
 p, owner, projects, write
 p, owner, pipelines, read
-p, owner, pipelines, delete
 p, owner, runners, read
 p, owner, runners, write
 p, owner, runners, delete
@@ -26,7 +25,6 @@ p, admin, users, delete
 p, admin, users, enable
 p, admin, projects, write
 p, admin, pipelines, read
-p, admin, pipelines, delete
 p, admin, runners, read
 p, admin, runners, write
 p, admin, runners, delete

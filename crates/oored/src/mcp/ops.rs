@@ -247,6 +247,7 @@ mod tests {
             let arguments = match entry.meta.tool {
                 "get_build" | "diagnose_build" | "wait_for_build" => json!({"build_id": "b1"}),
                 "list_apps" => json!({"search": "kite"}),
+                "whoami" => json!({}),
                 "next_steps" => json!({"app": "Kite"}),
                 "list_pipelines" => json!({"app": "Kite"}),
                 "list_workflows" | "get_store_readiness" => json!({"pipeline": "Android"}),

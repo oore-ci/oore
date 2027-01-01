@@ -7,6 +7,9 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use futures_util::{StreamExt, TryStreamExt, stream};
+use oore_contract::app_starter::{
+    self, AppFiles, AppFramework, AppStarter, DetectedApp, StarterCommand,
+};
 use oore_contract::{
     BuildPlatform, DiscoverRepositoryWorkflowsResponse, PipelineExecutionConfig, PlanRequest,
     ProjectAppDetection, RepositoryConfig, RepositoryWorkflowExecutionPreview,
@@ -376,11 +379,24 @@ async fn found_bytes(
     provider: &str,
     max_bytes: usize,
 ) -> Result<Option<Vec<u8>>, ApiFailure> {
-    if response.status() == StatusCode::NOT_FOUND {
+    let status = response.status();
+    if status == StatusCode::NOT_FOUND {
         return Ok(None);
     }
-    if !response.status().is_success() {
-        return Err(provider_error(provider, response.status()));
+    if !status.is_success() {
+        return Err(provider_error(provider, status));
+    }
+    // Neither API answers these reads with a web page. A proxy or a
+    // maintenance page does.
+    let is_page = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .is_some_and(|kind| kind.as_bytes().starts_with(b"text/html"));
+    if is_page {
+        return Err(bad_gateway(
+            "source_api_error",
+            format!("{provider} answered with a web page instead of the file"),
+        ));
     }
     response_bytes(response, max_bytes).await.map(Some)
 }
@@ -1280,6 +1296,81 @@ pub(crate) async fn load_pipeline_file(
     Ok(Some(PipelineFile::Missing))
 }
 
+/// Whether the project's source serves `commit`. A missing file is only known
+/// to be missing from a commit that is there: GitHub and GitLab also answer
+/// 404 for a commit they do not have yet, and for a repository they no longer
+/// show. `true` when `config_path` is one that is never read.
+pub(crate) async fn commit_is_served(
+    pool: &sqlx::SqlitePool,
+    encryption_key: &[u8],
+    project_id: &str,
+    config_path: &str,
+    commit: &str,
+) -> Result<bool, ApiFailure> {
+    if config_path_candidates(config_path)
+        .iter()
+        .all(|path| validate_repository_config_path(path).is_err())
+    {
+        return Ok(true);
+    }
+    let source = load_project_source(pool, project_id).await?;
+    let commit = validate_reference(commit)?;
+    let (response, provider) = match source.provider {
+        ScmProvider::Github => {
+            // The files at the top, as `ref` also takes the tag object that a
+            // push of an annotated tag names. The commits API does not.
+            let mut url = github_api_url();
+            url.path_segments_mut()
+                .expect("GitHub API URL supports path segments")
+                .extend(["repos"])
+                .extend(source.full_name.split('/'))
+                .push("contents");
+            url.query_pairs_mut().append_pair("ref", &commit);
+            let accept = "application/vnd.github+json";
+            let response = github_request(pool, encryption_key, &source, url, accept).await?;
+            (response, "GitHub")
+        }
+        ScmProvider::Gitlab => {
+            let token = crate::integrations::gitlab::access_token(
+                pool,
+                encryption_key,
+                &source.integration_id,
+            )
+            .await?;
+            let url = gitlab_api_url(
+                &source.host_url,
+                &[
+                    "projects",
+                    &source.repository_external_id,
+                    "repository",
+                    "commits",
+                    &commit,
+                ],
+            )?;
+            let response = gitlab_request(source_client()?, &source, &token, url).await?;
+            (response, "GitLab")
+        }
+        ScmProvider::LocalGit => {
+            let status = tokio::process::Command::new("git")
+                .args(["-C", &source.repository_external_id, "cat-file", "-e"])
+                .arg(format!("{commit}^{{commit}}"))
+                .stderr(Stdio::null())
+                .status()
+                .await
+                .map_err(log_internal_err(
+                    "git_error",
+                    "Failed to inspect the local repository",
+                ))?;
+            return Ok(status.success());
+        }
+    };
+    match response.status() {
+        StatusCode::NOT_FOUND => Ok(false),
+        status if status.is_success() => Ok(true),
+        status => Err(provider_error(provider, status)),
+    }
+}
+
 /// The ref [`load_pipeline_file`] reads when none is asked for.
 pub(crate) async fn project_default_reference(
     pool: &sqlx::SqlitePool,
@@ -1337,7 +1428,7 @@ pub async fn discover_repository_workflows(
     // provider 404s. Resolve only the empty result so the latter stays a normal
     // empty discovery response while invalid refs get an actionable error.
     if workflows.is_empty() && source.provider != ScmProvider::LocalGit {
-        crate::integrations::resolve_branch_commit(
+        crate::integrations::resolve_revision_commit(
             &pool,
             &state.encryption_key,
             &source.repository_id,
@@ -1372,11 +1463,11 @@ const PLATFORM_MARKERS: [(BuildPlatform, &[&str]); 3] = [
 ];
 
 /// Whether a read failed on a file that is there: too large, or not text.
-fn file_is_unreadable((status, error): &ApiFailure) -> bool {
+pub(crate) fn file_is_unreadable((status, error): &ApiFailure) -> bool {
     *status == StatusCode::PAYLOAD_TOO_LARGE
         || matches!(
             error.code.as_str(),
-            "source_response_too_large" | "invalid_workflow_encoding"
+            "source_response_too_large" | "workflow_too_large" | "invalid_workflow_encoding"
         )
 }
 
@@ -1478,6 +1569,261 @@ async fn detect_github_app(
     Ok(((pubspec?, platforms), workflows))
 }
 
+/// The app of a repository without a Flutter one, by the few files that tell.
+async fn find_other_app(
+    pool: &sqlx::SqlitePool,
+    key: &[u8],
+    source: &ProjectSource,
+    reference: &str,
+) -> Result<Option<DetectedApp>, ApiFailure> {
+    let read = async |names: Vec<String>, files: &mut AppFiles| {
+        let texts = futures_util::future::try_join_all(names.iter().map(async |name| {
+            read_repository_file(pool, key, source, name, reference)
+                .await
+                .or_else(unreadable_is_absent)
+        }))
+        .await?;
+        for (name, text) in names.into_iter().zip(texts) {
+            if let Some(text) = text {
+                files.insert(name, text);
+            }
+        }
+        Ok::<_, ApiFailure>(())
+    };
+    let mut files = AppFiles::new();
+    read(app_starter::READ_FILES.map(String::from).into(), &mut files).await?;
+    if files.contains_key("package.json") {
+        let found = futures_util::future::try_join_all(
+            app_starter::PRESENT_FILES
+                .map(|name| repository_file_exists(pool, key, source, name, reference)),
+        )
+        .await?;
+        for (name, _) in app_starter::PRESENT_FILES
+            .iter()
+            .zip(found)
+            .filter(|(_, found)| *found)
+        {
+            files.insert(name.to_string(), String::new());
+        }
+        if let Some(app) = app_starter::detect(&files) {
+            return Ok(Some(app));
+        }
+    }
+    read(app_starter::gradle_module_files(&files), &mut files).await?;
+    Ok(app_starter::detect(&files))
+}
+
+/// The first builds of a Flutter app below the top of its repository. Those
+/// of one at the top are the web app's own.
+fn flutter_starter(platform: BuildPlatform) -> AppStarter {
+    let (build, artifacts) = match platform {
+        BuildPlatform::Android => (
+            "flutter build apk --debug",
+            "build/app/outputs/flutter-apk/*.apk",
+        ),
+        BuildPlatform::Ios => (
+            "flutter build ios --release --no-codesign",
+            "build/ios/iphoneos/*.app",
+        ),
+        BuildPlatform::Macos => (
+            "flutter build macos --release",
+            "build/macos/Build/Products/Release/*.app",
+        ),
+    };
+    AppStarter {
+        platform,
+        prepare: vec![StarterCommand {
+            name: "Get packages".to_string(),
+            run: "flutter pub get".to_string(),
+        }],
+        build: build.to_string(),
+        artifacts: vec![artifacts.to_string()],
+    }
+}
+
+/// How far below the top of a repository an app is looked for.
+const APP_SEARCH_DEPTH: usize = 4;
+/// Folders looked into, each with a few reads from the source provider.
+const MAX_APP_FOLDERS: usize = 20;
+
+/// The folders below the top that may hold an app, nearest first, from the
+/// paths of the repository's files alone.
+fn app_folders(paths: &HashSet<&str>) -> Vec<String> {
+    /// Folders that hold what an app is built from or into.
+    const NOT_APP_FOLDERS: [&str; 6] = ["node_modules", "build", "Pods", "vendor", "dist", "out"];
+    let has_any = |folder: &str, names: &[&str]| {
+        names
+            .iter()
+            .any(|name| paths.contains(format!("{folder}/{name}").as_str()))
+    };
+    let mut folders: Vec<String> = paths
+        .iter()
+        .filter_map(|path| path.rsplit_once('/'))
+        .filter(|(folder, name)| match *name {
+            "pubspec.yaml" => PLATFORM_MARKERS
+                .iter()
+                .any(|(_, markers)| has_any(folder, markers)),
+            // Most packages of a monorepo are no app. An Expo app may have
+            // no Android folder, but it has its settings.
+            "package.json" => has_any(
+                folder,
+                &[
+                    "android/app/build.gradle",
+                    "android/app/build.gradle.kts",
+                    "app.json",
+                    "app.config.js",
+                    "app.config.ts",
+                ],
+            ),
+            "settings.gradle" | "settings.gradle.kts" => true,
+            _ => false,
+        })
+        .map(|(folder, _)| folder)
+        .filter(|folder| {
+            folder.split('/').count() <= APP_SEARCH_DEPTH
+                && !folder
+                    .split('/')
+                    .any(|part| part.starts_with('.') || NOT_APP_FOLDERS.contains(&part))
+        })
+        .map(str::to_string)
+        .collect();
+    folders.sort_by(|a, b| {
+        (a.split('/').count(), a.as_str()).cmp(&(b.split('/').count(), b.as_str()))
+    });
+    folders.dedup();
+    folders
+}
+
+/// Whether a folder's name says its app only shows something off.
+fn is_sample_folder(folder: &str) -> bool {
+    folder.split('/').any(|part| {
+        let part = part.to_ascii_lowercase();
+        ["example", "sample", "demo", "test", "benchmark", "template"]
+            .iter()
+            .any(|word| part.contains(word))
+    })
+}
+
+/// The app of a repository that has none at its top: the only one below, or
+/// the only one there that is no example. With several, nobody can tell which
+/// one is meant, so there is none.
+async fn find_app_below(
+    pool: &sqlx::SqlitePool,
+    key: &[u8],
+    source: &ProjectSource,
+    reference: &str,
+) -> Result<Option<DetectedApp>, ApiFailure> {
+    let listed = list_repository_files(pool, key, source, reference).await?;
+    let paths: HashSet<&str> = listed.iter().map(|file| file.path.as_str()).collect();
+    let mut found: Vec<(String, DetectedApp)> = Vec::new();
+    for folder in app_folders(&paths).into_iter().take(MAX_APP_FOLDERS) {
+        // An app's `android` folder is a Gradle project of its own.
+        let inside = |(app, _): &(String, DetectedApp)| {
+            folder
+                .strip_prefix(app.as_str())
+                .is_some_and(|rest| rest.starts_with('/'))
+        };
+        if found.iter().any(inside) {
+            continue;
+        }
+        if let Some(app) = read_app_in(pool, key, source, reference, &folder, &paths).await?
+            && !app.starters.is_empty()
+        {
+            found.push((folder, app));
+        }
+    }
+    if found.len() > 1 {
+        found.retain(|(folder, _)| !is_sample_folder(folder));
+    }
+    Ok(match found.len() {
+        1 => found.pop().map(|(_, app)| app),
+        _ => None,
+    })
+}
+
+/// The app in `folder`, with starters that start there.
+async fn read_app_in(
+    pool: &sqlx::SqlitePool,
+    key: &[u8],
+    source: &ProjectSource,
+    reference: &str,
+    folder: &str,
+    paths: &HashSet<&str>,
+) -> Result<Option<DetectedApp>, ApiFailure> {
+    let path_of = |folder: &str, name: &str| {
+        if folder.is_empty() {
+            name.to_string()
+        } else {
+            format!("{folder}/{name}")
+        }
+    };
+    let is_in = |folder: &str, name: &str| paths.contains(path_of(folder, name).as_str());
+    let is_there = |name: &str| is_in(folder, name);
+    let read_in = async |folder: &str, name: &str| {
+        if !is_in(folder, name) {
+            return Ok(None);
+        }
+        read_repository_file(pool, key, source, &path_of(folder, name), reference)
+            .await
+            .or_else(unreadable_is_absent)
+    };
+    let read = async |name: &str| read_in(folder, name).await;
+    if let Some(pubspec) = read("pubspec.yaml").await?
+        && let (name, true) = read_pubspec(&pubspec)
+    {
+        let app = DetectedApp {
+            framework: AppFramework::Flutter,
+            name,
+            starters: PLATFORM_MARKERS
+                .into_iter()
+                .filter(|(_, markers)| markers.iter().any(|marker| is_there(marker)))
+                .map(|(platform, _)| flutter_starter(platform))
+                .collect(),
+        };
+        return Ok(Some(app.in_folder(folder, None)));
+    }
+    let mut files = AppFiles::new();
+    for name in app_starter::PRESENT_FILES {
+        if is_there(name) {
+            files.insert(name.to_string(), String::new());
+        }
+    }
+    for name in app_starter::READ_FILES {
+        if let Some(text) = read(name).await? {
+            files.insert(name.to_string(), text);
+        }
+    }
+    for name in app_starter::gradle_module_files(&files) {
+        if let Some(text) = read(&name).await? {
+            files.insert(name, text);
+        }
+    }
+    let Some(app) = app_starter::detect(&files) else {
+        return Ok(None);
+    };
+    let locked = |above: &&str| {
+        app_starter::LOCK_FILES
+            .iter()
+            .any(|name| is_in(above, name))
+    };
+    let above = app
+        .is_unlocked(&files)
+        .then(|| app_starter::folders_above(folder).find(locked))
+        .flatten();
+    let Some(above) = above else {
+        return Ok(Some(app.in_folder(folder, None)));
+    };
+    let mut workspace: AppFiles = app_starter::LOCK_FILES
+        .into_iter()
+        .filter(|name| is_in(above, name))
+        .map(|name| (name.to_string(), String::new()))
+        .collect();
+    if let Some(package) = read_in(above, "package.json").await? {
+        workspace.insert("package.json".to_string(), package);
+    }
+    Ok(Some(app.in_folder(folder, Some((above, &workspace)))))
+}
+
 /// `GET /v1/projects/{project_id}/app-detection` — what app the repository
 /// holds, to propose its first pipelines.
 pub async fn detect_project_app(
@@ -1512,11 +1858,46 @@ pub async fn detect_project_app(
             (found, workflows)
         }
     };
-    let ((pubspec, platforms), workflows) = detected;
-    let (app_name, flutter) = pubspec
+    let ((pubspec, mut platforms), workflows) = detected;
+    let (app_name, mut flutter) = pubspec
         .as_deref()
         .map(read_pubspec)
         .unwrap_or((None, false));
+    let mut other = if flutter {
+        None
+    } else {
+        find_other_app(&pool, key, &source, &reference).await?
+    };
+    // A Flutter package has no app at its top either, but often an example.
+    let nothing_to_build = match &other {
+        Some(app) => app.starters.is_empty(),
+        None => !flutter || platforms.is_empty(),
+    };
+    if nothing_to_build {
+        let below = find_app_below(&pool, key, &source, &reference)
+            .await
+            .unwrap_or_else(|(status, error)| {
+                tracing::warn!(%project_id, %status, error = %error.error, "app detection could not look below the top folder");
+                None
+            });
+        if let Some(app) = below {
+            // The starters of this app carry its folder, so the web app must
+            // not offer the ones it has for a Flutter app at the top.
+            flutter = false;
+            platforms = app
+                .starters
+                .iter()
+                .map(|starter| starter.platform.clone())
+                .collect();
+            other = Some(app);
+        }
+    }
+    let framework = match &other {
+        Some(app) => Some(app.framework),
+        None => flutter.then_some(AppFramework::Flutter),
+    };
+    let (other_name, starters) =
+        other.map_or_else(Default::default, |app| (app.name, app.starters));
     let (workflows, _) = workflows.unwrap_or_else(|(status, error)| {
         tracing::warn!(%project_id, %status, error = %error.error, "app detection could not read the config files");
         Default::default()
@@ -1530,9 +1911,11 @@ pub async fn detect_project_app(
     Ok(Json(ProjectAppDetection {
         reference,
         flutter,
-        app_name,
+        app_name: other_name.or(app_name),
         platforms,
         config_files,
+        framework,
+        starters,
     }))
 }
 
@@ -1579,7 +1962,127 @@ mod file_tests {
 
 #[cfg(test)]
 mod detection_tests {
-    use super::read_pubspec;
+    use std::process::Command;
+
+    use super::*;
+
+    const FLUTTER: &str = "name: shop\ndependencies:\n  flutter:\n    sdk: flutter\n";
+
+    /// What [`find_app_below`] finds in a repository of these files: the
+    /// framework and its first starter.
+    async fn below(files: &[(&str, &str)]) -> Option<(AppFramework, AppStarter)> {
+        let dir = tempfile::tempdir().unwrap();
+        for (path, text) in files {
+            let path = dir.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["add", "-A", "-f"],
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "-m",
+                "app",
+            ],
+        ] {
+            let mut git = Command::new("git");
+            git.arg("-C").arg(dir.path()).args(args);
+            assert!(git.status().unwrap().success());
+        }
+        let source = ProjectSource {
+            repository_id: String::new(),
+            provider: ScmProvider::LocalGit,
+            integration_id: String::new(),
+            installation_external_id: String::new(),
+            repository_external_id: dir.path().display().to_string(),
+            full_name: String::new(),
+            host_url: String::new(),
+            auth_mode: String::new(),
+            default_reference: None,
+        };
+        let pool = sqlx::SqlitePool::connect_lazy("sqlite::memory:").unwrap();
+        find_app_below(&pool, &[0; 32], &source, "main")
+            .await
+            .unwrap()
+            .map(|app| (app.framework, app.starters[0].clone()))
+    }
+
+    #[tokio::test]
+    async fn an_app_in_a_subfolder_gets_builds_that_start_there() {
+        // The app beside a package without one, a server and an example.
+        let (framework, starter) = below(&[
+            ("apps/shop/pubspec.yaml", FLUTTER),
+            ("apps/shop/android/app/build.gradle", ""),
+            ("apps/shop/android/settings.gradle", "include ':app'"),
+            ("packages/ui/pubspec.yaml", FLUTTER),
+            ("packages/ui/example/pubspec.yaml", FLUTTER),
+            ("packages/ui/example/android/app/build.gradle", ""),
+            ("server/package.json", "{}"),
+        ])
+        .await
+        .unwrap();
+        assert_eq!(framework, AppFramework::Flutter);
+        assert_eq!(starter.prepare[0].run, "cd apps/shop && flutter pub get");
+        assert_eq!(starter.build, "cd apps/shop && flutter build apk --debug");
+        assert_eq!(
+            starter.artifacts,
+            ["apps/shop/build/app/outputs/flutter-apk/*.apk"]
+        );
+
+        let (framework, starter) = below(&[
+            (
+                "mobile/package.json",
+                r#"{"dependencies":{"react-native":"0.84"}}"#,
+            ),
+            ("mobile/yarn.lock", ""),
+            ("mobile/android/app/build.gradle", ""),
+            ("node_modules/x/settings.gradle", "include ':app'"),
+        ])
+        .await
+        .unwrap();
+        assert_eq!(framework, AppFramework::ReactNative);
+        assert_eq!(
+            starter.prepare[0].run,
+            "cd mobile && yarn install --frozen-lockfile"
+        );
+
+        let (framework, starter) = below(&[
+            ("client/settings.gradle.kts", "include(\":app\")"),
+            (
+                "client/app/build.gradle.kts",
+                "android { defaultConfig { applicationId = \"a.b\" } }",
+            ),
+        ])
+        .await
+        .unwrap();
+        assert_eq!(framework, AppFramework::Android);
+        assert_eq!(starter.build, "cd client && ./gradlew :app:assembleDebug");
+    }
+
+    #[tokio::test]
+    async fn two_apps_leave_the_choice_to_the_person() {
+        let app = |folder: &str| {
+            [
+                (format!("{folder}/pubspec.yaml"), FLUTTER),
+                (format!("{folder}/android/app/build.gradle"), ""),
+            ]
+        };
+        let files = [app("apps/buyer"), app("apps/seller")].concat();
+        let files: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(path, text)| (path.as_str(), *text))
+            .collect();
+        assert!(below(&files).await.is_none());
+        assert!(below(&files[..2]).await.is_some());
+    }
 
     #[test]
     fn a_flutter_pubspec_names_the_app() {

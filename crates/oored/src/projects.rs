@@ -859,6 +859,12 @@ pub async fn delete_project(
         ));
     }
 
+    crate::releases::refuse_while_releasing(
+        &mut tx,
+        crate::releases::ReleaseOwner::App(&project_id),
+    )
+    .await?;
+
     let artifact_paths: Vec<String> = sqlx::query_scalar(
         "SELECT DISTINCT a.file_path FROM artifacts a \
          JOIN builds b ON b.id = a.build_id WHERE b.project_id = ?1",
@@ -952,6 +958,9 @@ fn delete_project_files(
         );
     })
 }
+
+#[cfg(test)]
+mod delete_tests;
 
 #[cfg(test)]
 mod tests {

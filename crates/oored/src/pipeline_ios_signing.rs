@@ -28,7 +28,7 @@ use crate::apple_api::{self, AppleApiCredentials};
 use crate::crypto::{self, decrypt_opt, encrypt_opt};
 use crate::runners::{RunnerAuth, require_active_job_signing_grant};
 use crate::util::{
-    ApiFailure, ApiResult, bad_gateway, bad_request, internal_err, log_internal_err,
+    ApiFailure, ApiResult, bad_gateway, bad_request, conflict, internal_err, log_internal_err,
     map_store_error, now_unix,
 };
 
@@ -586,6 +586,52 @@ async fn parse_p12_metadata(
     })
     .await
     .map_err(|e| anyhow::anyhow!("parse_p12_metadata task panicked: {e}"))?
+}
+
+/// When the last distribution certificate of the p12 ends. One exported after
+/// a renewal can hold the old certificate next to the new one, and Apple's own
+/// certificates too, which the runner tells apart by name as well.
+async fn last_certificate_end(
+    p12_bytes: Vec<u8>,
+    p12_password: String,
+) -> anyhow::Result<Option<i64>> {
+    tokio::task::spawn_blocking(move || {
+        const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
+        let scratch = SigningScratch::new()?;
+        let (cert_path, _) = extract_p12_parts(&scratch, &p12_bytes, &p12_password, false)?;
+        let certificates = fs::read_to_string(cert_path)?;
+        let mut last = None;
+        for certificate in certificates.split(BEGIN).skip(1) {
+            let path = scratch.write_secret(
+                "one.pem",
+                format!("{BEGIN}{certificate}"),
+                "temporary certificate",
+            )?;
+            let output = run_openssl_ok(
+                &[
+                    "x509",
+                    "-in",
+                    &path.to_string_lossy(),
+                    "-noout",
+                    "-subject",
+                    "-enddate",
+                ],
+                "failed to execute openssl x509",
+                "failed to inspect p12 certificate end",
+            )?;
+            let output = String::from_utf8_lossy(&output);
+            let line = |name: &str| output.lines().find_map(|line| line.strip_prefix(name));
+            if !line("subject=").is_some_and(|subject| subject.contains("Distribution")) {
+                continue;
+            }
+            let end = line("notAfter=")
+                .and_then(parse_openssl_time)
+                .ok_or_else(|| anyhow::anyhow!("the p12 certificate names no end"))?;
+            last = last.max(Some(end));
+        }
+        Ok(last)
+    })
+    .await?
 }
 
 /// Imports the p12 into a scratch keychain and checks that it yields a signing
@@ -1851,7 +1897,7 @@ pub(crate) async fn register_device_for_pipeline(
     .await?;
 
     let client = reqwest::Client::new();
-    let remote = apple_api::register_device(&client, &creds, &udid, name, "IOS").await?;
+    let remote = apple_api::register_device(&client, &creds, &udid, name).await?;
 
     let now = now_unix();
     let row_id = sqlx::query_scalar(
@@ -1951,6 +1997,80 @@ pub async fn get_job_ios_signing(
         .map(Json)
 }
 
+const USE_AN_IDENTITY: &str = "Add a valid one to the app's signing library, name it under `signing` in the workflow file, then run the build again.";
+const REPLACE_IN_LIBRARY: &str =
+    "Replace it in the app's signing library, then run the build again.";
+
+fn expired_on(expired_at: i64) -> String {
+    DateTime::<Utc>::from_timestamp(expired_at, 0).map_or_else(
+        || "has expired".to_string(),
+        |date| format!("expired on {}", date.format("%Y-%m-%d")),
+    )
+}
+
+fn certificate_expired(filename: &str, expired_at: i64, fix: &str) -> ApiFailure {
+    conflict(
+        "signing_expired",
+        format!(
+            "The iOS distribution certificate {filename} {}. {fix}",
+            expired_on(expired_at)
+        ),
+    )
+}
+
+/// `expired` holds each profile's bundle ID and end.
+fn profiles_expired(expired: &[(String, i64)], fix: &str) -> ApiFailure {
+    let named: Vec<String> = expired
+        .iter()
+        .map(|(bundle_id, at)| format!("the one for {bundle_id} {}", expired_on(*at)))
+        .collect();
+    conflict(
+        "signing_expired",
+        format!(
+            "iOS signing has no provisioning profiles that are still valid: {}. {fix}",
+            named.join(", ")
+        ),
+    )
+}
+
+/// Fails the build when its certificate has expired or no profile is left that
+/// is valid, and leaves out an expired profile next to a valid one. The dates
+/// come from the files: `stored_ends`, by bundle ID, counts only for a profile
+/// that cannot be read here.
+async fn without_expired_files(
+    mut bundle: RunnerIosSigningBundle,
+    stored_ends: &HashMap<String, i64>,
+    fix: &str,
+) -> Result<RunnerIosSigningBundle, ApiFailure> {
+    let now = now_unix();
+    if let Ok(p12) = decode_b64(&bundle.p12_base64)
+        && let Ok(Some(end)) = last_certificate_end(p12, bundle.p12_password.clone()).await
+        && end <= now
+    {
+        return Err(certificate_expired(&bundle.p12_filename, end, fix));
+    }
+    let mut expired = Vec::new();
+    let mut valid = Vec::new();
+    for profile in bundle.provisioning_profiles {
+        let read = match decode_b64(&profile.profile_base64) {
+            Ok(bytes) => parse_provisioning_profile(bytes)
+                .await
+                .ok()
+                .and_then(|parsed| parsed.expires_at),
+            Err(_) => None,
+        };
+        match read.or_else(|| stored_ends.get(&profile.bundle_id).copied()) {
+            Some(end) if end <= now => expired.push((profile.bundle_id, end)),
+            _ => valid.push(profile),
+        }
+    }
+    if valid.is_empty() && !expired.is_empty() {
+        return Err(profiles_expired(&expired, fix));
+    }
+    bundle.provisioning_profiles = valid;
+    Ok(bundle)
+}
+
 /// The iOS signing a build of `pipeline_id` gets: its workflow's identity,
 /// else the identity the pipeline picks, else the pipeline's own files.
 pub(crate) async fn job_ios_signing(
@@ -1965,7 +2085,7 @@ pub(crate) async fn job_ios_signing(
         crate::signing_identities::job_ios_bundle(pool, encryption_key, job_id).await?
     {
         return Ok(RunnerIosSigningResponse {
-            bundle: Some(bundle),
+            bundle: Some(without_expired_files(bundle, &HashMap::new(), REPLACE_IN_LIBRARY).await?),
         });
     }
 
@@ -1985,7 +2105,7 @@ pub(crate) async fn job_ios_signing(
             crate::signing_identities::pipeline_ios_bundle(pool, encryption_key, identity_id)
                 .await?;
         return Ok(RunnerIosSigningResponse {
-            bundle: Some(bundle),
+            bundle: Some(without_expired_files(bundle, &HashMap::new(), REPLACE_IN_LIBRARY).await?),
         });
     }
 
@@ -1995,7 +2115,7 @@ pub(crate) async fn job_ios_signing(
         .clone()
         .ok_or_else(|| missing("iOS signing is enabled but team_id is missing"))?;
     let p12_filename = settings.p12_filename.clone().ok_or_else(|| {
-        missing("iOS signing is enabled but p12 filename is missing (run iOS signing sync)")
+        missing("iOS signing is enabled but p12 filename is missing; name an identity under `signing` in the workflow file")
     })?;
     let p12_base64 = decrypt_secret(
         settings.p12_encrypted.as_deref(),
@@ -2003,7 +2123,7 @@ pub(crate) async fn job_ios_signing(
         "Failed to load iOS certificate",
     )?
     .ok_or_else(|| {
-        missing("iOS signing is enabled but p12 payload is missing (run iOS signing sync)")
+        missing("iOS signing is enabled but p12 payload is missing; name an identity under `signing` in the workflow file")
     })?;
     let p12_password = decrypt_secret(
         settings.p12_password_encrypted.as_deref(),
@@ -2011,29 +2131,25 @@ pub(crate) async fn job_ios_signing(
         "Failed to load iOS certificate password",
     )?
     .ok_or_else(|| {
-        missing("iOS signing is enabled but p12 password is missing (run iOS signing sync)")
+        missing("iOS signing is enabled but p12 password is missing; name an identity under `signing` in the workflow file")
     })?;
 
     let p12_bytes = decode_b64(&p12_base64).map_err(log_internal_err(
         "incomplete_signing_profile",
-        "Stored iOS signing certificate payload is invalid; run iOS signing sync",
+        "Stored iOS signing certificate payload is invalid; name an identity under `signing` in the workflow file",
     ))?;
     parse_p12_metadata(p12_bytes, p12_password.clone())
         .await
-        .map_err(log_internal_err("incomplete_signing_profile", "Stored iOS signing certificate password does not match certificate payload; run iOS signing sync"))?;
+        .map_err(log_internal_err("incomplete_signing_profile", "Stored iOS signing certificate password does not match certificate payload; name an identity under `signing` in the workflow file"))?;
 
     let active_bundle_ids: HashSet<String> = parse_bundle_ids(&settings.bundle_ids_json)
         .into_iter()
         .collect();
-    let now = now_unix();
     let profile_rows: Vec<_> = load_ios_profiles(pool, pipeline_id)
         .await
         .map_err(map_store_error("Failed to load iOS provisioning profiles"))?
         .into_iter()
-        .filter(|row| {
-            active_bundle_ids.contains(&row.bundle_id)
-                && row.expires_at.is_none_or(|expires_at| expires_at > now)
-        })
+        .filter(|row| active_bundle_ids.contains(&row.bundle_id))
         .collect();
     if profile_rows.is_empty() {
         return Err(missing(
@@ -2041,6 +2157,10 @@ pub(crate) async fn job_ios_signing(
         ));
     }
 
+    let stored_ends: HashMap<String, i64> = profile_rows
+        .iter()
+        .filter_map(|row| Some((row.bundle_id.clone(), row.expires_at?)))
+        .collect();
     let mut provisioning_profiles = Vec::with_capacity(profile_rows.len());
     for row in profile_rows {
         let profile_filename = row.profile_filename.unwrap_or_else(|| {
@@ -2069,20 +2189,23 @@ pub(crate) async fn job_ios_signing(
         });
     }
 
+    let bundle = RunnerIosSigningBundle {
+        enabled: true,
+        mode: parse_mode(&settings.mode),
+        team_id,
+        export_method: IosExportMethod::from_stored(&settings.export_method),
+        p12_filename,
+        p12_base64,
+        p12_password,
+        provisioning_profiles,
+    };
     Ok(RunnerIosSigningResponse {
-        bundle: Some(RunnerIosSigningBundle {
-            enabled: true,
-            mode: parse_mode(&settings.mode),
-            team_id,
-            export_method: IosExportMethod::from_stored(&settings.export_method),
-            p12_filename,
-            p12_base64,
-            p12_password,
-            provisioning_profiles,
-        }),
+        bundle: Some(without_expired_files(bundle, &stored_ends, USE_AN_IDENTITY).await?),
     })
 }
 
+#[cfg(test)]
+mod job_tests;
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2093,9 +2216,19 @@ mod tests {
     const KEY: [u8; 32] = [7u8; 32];
 
     /// A self-signed certificate and key as a .p12, like one Apple issues.
-    fn test_p12(serial: &str) -> (Vec<u8>, String) {
+    pub(super) fn test_p12(serial: &str) -> (Vec<u8>, String) {
+        p12_with_life(serial, false)
+    }
+
+    /// `test_p12`, but one that expired in the year 2000.
+    pub(super) fn expired_p12(serial: &str) -> (Vec<u8>, String) {
+        p12_with_life(serial, true)
+    }
+
+    fn p12_with_life(serial: &str, expired: bool) -> (Vec<u8>, String) {
         let dir = tempfile::tempdir().unwrap();
         let key = dir.path().join("key.pem");
+        let request = dir.path().join("request.pem");
         let cert = dir.path().join("cert.pem");
         let p12 = dir.path().join("cert.p12");
         let run = |args: &[&str]| {
@@ -2104,21 +2237,67 @@ mod tests {
         };
         run(&[
             "req",
-            "-x509",
+            "-new",
             "-newkey",
             "rsa:2048",
             "-nodes",
-            "-days",
-            "30",
             "-subj",
             "/CN=iPhone Distribution: Test",
-            "-set_serial",
-            &format!("0x{serial}"),
             "-keyout",
             key.to_str().unwrap(),
             "-out",
-            cert.to_str().unwrap(),
+            request.to_str().unwrap(),
         ]);
+        if expired {
+            // `x509 -days 0` would do on OpenSSL, but the LibreSSL of a Mac
+            // refuses it. `ca` takes the dates on both.
+            let file = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+            fs::write(file("index.txt"), "").unwrap();
+            fs::write(file("serial"), format!("{serial}\n")).unwrap();
+            fs::create_dir(file("certs")).unwrap();
+            let config = format!(
+                "[ca]\ndefault_ca = test\n[test]\ndatabase = {}\nserial = {}\n\
+                 new_certs_dir = {}\ndefault_md = sha256\npolicy = any\n\
+                 [any]\ncommonName = supplied\n",
+                file("index.txt"),
+                file("serial"),
+                file("certs"),
+            );
+            fs::write(file("ca.cnf"), config).unwrap();
+            run(&[
+                "ca",
+                "-config",
+                &file("ca.cnf"),
+                "-selfsign",
+                "-keyfile",
+                key.to_str().unwrap(),
+                "-in",
+                request.to_str().unwrap(),
+                "-startdate",
+                "20000101000000Z",
+                "-enddate",
+                "20000102000000Z",
+                "-batch",
+                "-notext",
+                "-out",
+                cert.to_str().unwrap(),
+            ]);
+        } else {
+            run(&[
+                "x509",
+                "-req",
+                "-in",
+                request.to_str().unwrap(),
+                "-signkey",
+                key.to_str().unwrap(),
+                "-days",
+                "30",
+                "-set_serial",
+                &format!("0x{serial}"),
+                "-out",
+                cert.to_str().unwrap(),
+            ]);
+        }
         run(&[
             "pkcs12",
             "-export",
@@ -2207,7 +2386,10 @@ mod tests {
 
     impl FakeTeam {
         async fn new(serial: &str) -> Self {
-            let (p12, password) = test_p12(serial);
+            Self::issuing(test_p12(serial), serial).await
+        }
+
+        async fn issuing((p12, password): (Vec<u8>, String), serial: &str) -> Self {
             let metadata = parse_p12_metadata(p12.clone(), password.clone())
                 .await
                 .unwrap();
@@ -2287,6 +2469,54 @@ mod tests {
         pool
     }
 
+    /// Nothing can change these settings any more, but a pipeline saved with
+    /// them keeps signing its builds.
+    #[tokio::test]
+    async fn a_pipeline_saved_with_files_from_apple_still_signs_its_builds() {
+        let pool = ios_pool().await;
+        sqlx::raw_sql(
+            "CREATE TABLE IF NOT EXISTS builds (id TEXT PRIMARY KEY, config_snapshot TEXT); \
+             INSERT INTO builds (id, config_snapshot) VALUES ('b1', '{}');",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        insert_signing(&pool, &KEY, "pl1", None).await;
+        let (p12, password) = test_p12("77");
+        let p12 = base64::engine::general_purpose::STANDARD.encode(p12);
+        let enc = |value: &str| crypto::encrypt(value, &KEY).unwrap();
+        sqlx::query(
+            "UPDATE pipeline_ios_signing_settings SET team_id = 'TEAM123456', \
+             bundle_ids_json = '[\"com.coin\"]', p12_filename = 'dist.p12', \
+             p12_encrypted = ?1, p12_password_encrypted = ?2 WHERE pipeline_id = 'pl1'",
+        )
+        .bind(enc(&p12))
+        .bind(enc(&password))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO pipeline_ios_provisioning_profiles \
+             (id, pipeline_id, bundle_id, profile_filename, profile_encrypted, created_at, updated_at) \
+             VALUES ('pp1', 'pl1', 'com.coin', 'coin.mobileprovision', ?1, 0, 0)",
+        )
+        .bind(enc("UFJPRg=="))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let bundle = job_ios_signing(&pool, &KEY, "pl1", "b1")
+            .await
+            .unwrap()
+            .bundle
+            .expect("the build gets the pipeline's own files");
+        assert_eq!(bundle.mode, IosSigningMode::Api);
+        assert_eq!(bundle.team_id, "TEAM123456");
+        assert_eq!(bundle.p12_base64, p12);
+        assert_eq!(bundle.provisioning_profiles.len(), 1);
+        assert_eq!(bundle.provisioning_profiles[0].profile_base64, "UFJPRg==");
+    }
+
     #[tokio::test]
     async fn pipelines_sharing_a_key_share_one_distribution_certificate() {
         let pool = ios_pool().await;
@@ -2330,6 +2560,40 @@ mod tests {
         team.issued.lock().unwrap().clear();
         obtain(&pool, "pl3", "shared-issuer", &team).await;
         assert_eq!(team.created.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn an_expired_certificate_of_the_team_is_not_reused() {
+        let pool = ios_pool().await;
+        insert_signing(&pool, &KEY, "pl1", Some("team")).await;
+        insert_signing(&pool, &KEY, "pl2", Some("team")).await;
+        // Apple still lists it.
+        let team = FakeTeam::issuing(expired_p12("E1E2E3"), "E1E2E3").await;
+        obtain(&pool, "pl1", "shared-issuer", &team).await;
+        obtain(&pool, "pl2", "shared-issuer", &team).await;
+        assert_eq!(team.created.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn only_an_expired_certificate_that_oore_made_is_thrown_away() {
+        let inspect = async |mode, (p12, password): (Vec<u8>, String)| {
+            let mut warnings = Vec::new();
+            let p12 = Some(encode_b64(&p12));
+            let kept = inspect_stored_p12("pl1", mode, p12, Some(password), &mut warnings)
+                .await
+                .unwrap()
+                .p12_base64
+                .is_some();
+            (kept, warnings.join("\n"))
+        };
+        let (kept, warnings) = inspect(IosSigningMode::Api, expired_p12("E4E5E6")).await;
+        assert!(!kept);
+        assert!(warnings.contains("has expired"), "{warnings}");
+        let (kept, _) = inspect(IosSigningMode::Api, test_p12("E4E5E6")).await;
+        assert!(kept);
+        // Nobody but the owner can bring back one they uploaded.
+        let (kept, _) = inspect(IosSigningMode::Hybrid, expired_p12("E4E5E6")).await;
+        assert!(kept);
     }
 
     #[test]

@@ -44,6 +44,8 @@ uuid.workspace = true
 ring.workspace = true
 base64.workspace = true
 image.workspace = true
+md-5.workspace = true
+tar.workspace = true
 sqlx = { workspace = true, features = ["macros", "migrate"] }
 zeroize.workspace = true
 aws-sdk-s3.workspace = true
@@ -64,3 +66,30 @@ security-framework.workspace = true
 [dev-dependencies]
 sqlx = { workspace = true, features = ["sqlite-deserialize"] }
 tokio = { workspace = true, features = ["test-util"] }
+# The whole-release tests (tests/whole_release) run the real binaries against
+# the stand-ins. They name the features they use, so a stand-in they do not
+# use yet cannot break this build.
+oore-fakes = { path = "../oore-fakes" }
+
+[features]
+# Builds the slow whole-release test targets. Changes nothing in the daemon.
+whole-release-tests = []
+
+# The whole-release tests of one service each run tens of real builds and wait
+# on Oore's own retry timers, so they take up to half a minute. They are left
+# out of `cargo test` and run in their own CI job: `make test-whole-release`.
+[[test]]
+name = "whole_release_apple"
+required-features = ["whole-release-tests"]
+
+[[test]]
+name = "whole_release_github"
+required-features = ["whole-release-tests"]
+
+[[test]]
+name = "whole_release_gitlab"
+required-features = ["whole-release-tests"]
+
+[[test]]
+name = "whole_release_google"
+required-features = ["whole-release-tests"]

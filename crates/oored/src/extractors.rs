@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use axum::extract::{FromRequestParts, Request, State};
+use axum::http::StatusCode;
 use axum::http::request::Parts;
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -19,7 +20,9 @@ impl AuthUser {
     /// These checks guard instance administration, so an API token also
     /// needs the `manage` ability.
     pub fn require_role(&self, allowed: &[&str]) -> Result<(), ApiFailure> {
-        use crate::session::{Ability, AbilityCheck, GateCheck, ability_check, record_gated};
+        use crate::session::{
+            Ability, AbilityCheck, GateCheck, ability_check, record_gated, record_refusal,
+        };
         let refused = || {
             Err(forbidden(
                 "insufficient_role",
@@ -27,15 +30,28 @@ impl AuthUser {
             ))
         };
         if !allowed.contains(&self.0.role.as_str()) {
+            record_refusal(None);
             return refused();
         }
         let admin_only = !allowed.contains(&"developer") && !allowed.contains(&"qa_viewer");
         if !admin_only {
             return Ok(());
         }
+        // What only owners and admins may do belongs to the whole instance.
+        if self
+            .0
+            .token
+            .as_deref()
+            .is_some_and(|grant| !grant.project_ids.is_empty())
+        {
+            return Err(crate::rbac::limited_to_apps());
+        }
         match ability_check(self.0.token.as_deref(), Ability::Manage) {
             AbilityCheck::Allowed => Ok(()),
-            AbilityCheck::Denied => refused(),
+            AbilityCheck::Denied => {
+                record_refusal(Some(Ability::Manage));
+                refused()
+            }
             AbilityCheck::Gated => {
                 record_gated(
                     Ability::Manage,
@@ -48,6 +64,20 @@ impl AuthUser {
         }
     }
 
+    /// Require a token to hold `manage`: for changes to the caller's own
+    /// things, such as notification settings, which no role guards. A
+    /// read-only token changes nothing.
+    pub fn require_manage(&self) -> Result<(), ApiFailure> {
+        use crate::session::{Ability, AbilityCheck, ability_check};
+        match ability_check(self.0.token.as_deref(), Ability::Manage) {
+            AbilityCheck::Allowed => Ok(()),
+            AbilityCheck::Denied | AbilityCheck::Gated => Err(forbidden(
+                "insufficient_role",
+                "This token cannot change anything",
+            )),
+        }
+    }
+
     /// Require the user to be the owner.
     pub fn require_owner(&self) -> Result<(), ApiFailure> {
         self.require_role(&["owner"])
@@ -57,6 +87,16 @@ impl AuthUser {
     pub fn require_admin_or_above(&self) -> Result<(), ApiFailure> {
         self.require_role(&["owner", "admin"])
     }
+}
+
+/// What about the caller's API token may be why the request was refused, put
+/// on the response for `error_catalog::enrich_api_errors` to explain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TokenLimit {
+    /// It lacks this ability, and its role would have been enough.
+    Ability(crate::session::Ability),
+    /// It is limited to chosen apps.
+    Apps,
 }
 
 /// The signed-in caller, resolved once per request by `scope_request_auth`.
@@ -147,7 +187,21 @@ pub async fn scope_request_auth(
         ),
     };
     let gate = Arc::new(gate);
-    crate::session::scope_request(grant, gate, next.run(request)).await
+    let is_limited_to_apps = grant
+        .as_ref()
+        .is_some_and(|grant| !grant.project_ids.is_empty());
+    let mut response =
+        crate::session::scope_request(grant, Arc::clone(&gate), next.run(request)).await;
+    let limit = match response.status() {
+        StatusCode::FORBIDDEN => gate.missing().map(TokenLimit::Ability),
+        // Said of every 404, so it does not tell which apps exist.
+        StatusCode::NOT_FOUND if is_limited_to_apps => Some(TokenLimit::Apps),
+        _ => None,
+    };
+    if let Some(limit) = limit {
+        response.extensions_mut().insert(limit);
+    }
+    response
 }
 
 impl FromRequestParts<Arc<AppState>> for AuthUser {

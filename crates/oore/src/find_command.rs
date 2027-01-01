@@ -154,9 +154,10 @@ fn first_sentence(text: &str) -> &str {
 pub(crate) fn guide_text(guide: &Guide) -> String {
     let api = |operation: &Operation| format!("oore api {}", operation.id);
     guide.text(
-        |meta| match meta.command {
-            oore_ops::Command::Is(command) => format!("oore {command}"),
-            oore_ops::Command::None(_) => meta.title.to_lowercase(),
+        |meta| {
+            meta.command
+                .shell()
+                .unwrap_or_else(|| meta.title.to_lowercase())
         },
         api,
     )
@@ -214,6 +215,23 @@ pub(crate) fn handle_docs(args: DocsArgs) -> anyhow::Result<()> {
 mod tests {
     use super::*;
 
+    /// `oore docs signing-android` said "Check with `check a pipeline file`".
+    #[test]
+    fn guides_name_commands_a_terminal_has() {
+        for guide in guides::GUIDES.iter() {
+            guide.text(
+                |meta| {
+                    let command = meta.command.shell();
+                    assert!(command.is_some(), "{}: {}", guide.topic, meta.tool);
+                    command.unwrap_or_default()
+                },
+                |api| api.id.clone(),
+            );
+        }
+        let guide = guides::find("signing-android").expect("the guide");
+        assert!(guide_text(guide).contains("Check with `oore pipeline validate`"));
+    }
+
     #[test]
     fn plain_words_find_the_command() {
         let cli = crate::help::command();
@@ -244,6 +262,7 @@ mod tests {
             ("send a build to testers", "oore build share"),
             ("download the apk", "oore artifact download"),
             ("nightly builds", "oore docs pipeline-file"),
+            ("move from codemagic", "oore docs switch-ci"),
             ("run a build", "oore build run"),
             ("restart a build", "oore build rerun"),
             ("publish to production", "oore docs releases"),

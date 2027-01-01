@@ -56,6 +56,11 @@ pub static GUIDES: LazyLock<Vec<Guide>> = LazyLock::new(|| {
             &["app"]
         ),
         guide!(
+            "switch-ci",
+            "import migrate migration move convert codemagic bitrise github actions fastlane fastfile from another ci",
+            &["import"]
+        ),
+        guide!(
             "pipeline-file",
             "oore.yaml yaml workflow steps config trigger schedule cron nightly push tag test flavor",
             &["pipeline"]
@@ -108,7 +113,7 @@ pub static GUIDES: LazyLock<Vec<Guide>> = LazyLock::new(|| {
         guide!(
             "people",
             "invite user teammate colleague member role access permission add",
-            &[]
+            &["user", "app member"]
         ),
         guide!(
             "notifications",

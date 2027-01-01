@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 
 use crate::admin_api::{self, api_url, call, confirm, decode, format_time, get, print_json};
 use crate::build_commands::{Api, ApiConnectionArgs};
+use crate::cli_contract::check_usage;
 use crate::ops::{self, OpArgs, into_cli};
 
 #[derive(Debug, Args)]
@@ -180,7 +181,7 @@ async fn save_group(
 
 async fn create_group(args: GroupCreateArgs) -> anyhow::Result<()> {
     let name = args.name.trim();
-    anyhow::ensure!(!name.is_empty(), "--name must not be empty");
+    check_usage(!name.is_empty(), "--name must not be empty")?;
     let api = Api::connect(&args.connection)?;
     let member_ids = resolve_users(&api, &args.members).await?;
     let saved = save_group(&api, None, name, &member_ids).await?;

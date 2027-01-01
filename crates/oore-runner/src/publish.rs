@@ -3,9 +3,9 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use anyhow::{Context, bail};
+use anyhow::{Context, bail, ensure};
 use oore_contract::{
     GooglePlayPublishConfig, GooglePlayReleaseNotesSource, PublishPreflight, PublishStore,
     ReadinessLevel, RehearsalCheck, RunnerPublishResult,
@@ -13,70 +13,12 @@ use oore_contract::{
 use oore_google_play::{
     CommitOutcome, Listing, LocalizedText, MAX_FULL_DESCRIPTION_CHARS, MAX_RELEASE_NOTES_CHARS,
     MAX_SHORT_DESCRIPTION_CHARS, MAX_TITLE_CHARS, PlayEdits, ReleaseStatus, TrackRelease,
-    access_token, is_play_rejection, play_track_name, read_aab_manifest,
+    access_token, is_play_rejection, outcome_if_committed, play_track_name, read_aab_manifest,
 };
 
+use crate::android_outputs::{BuildFiles, find_bundle, mapping_for_bundle};
+use crate::store_images::{PlayImages, read_play_images};
 use crate::store_version::{VersionNumbering, ensure_play_version_code, fetch_play_version_codes};
-
-const BUNDLE_OUTPUT_DIR: &str = "build/app/outputs/bundle";
-const MAPPING_OUTPUT_DIR: &str = "build/app/outputs/mapping";
-
-fn collect_files_with_extension(dir: &Path, extension: &str, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        let path = entry.path();
-        if file_type.is_dir() {
-            collect_files_with_extension(&path, extension, out);
-        } else if file_type.is_file() && path.extension().is_some_and(|ext| ext == extension) {
-            out.push(path);
-        }
-    }
-}
-
-/// Pick the bundle to upload: the only AAB, or the only release AAB.
-pub(crate) fn find_bundle(workspace: &Path) -> anyhow::Result<PathBuf> {
-    let mut bundles = Vec::new();
-    collect_files_with_extension(&workspace.join(BUNDLE_OUTPUT_DIR), "aab", &mut bundles);
-    bundles.sort();
-    if bundles.len() > 1 {
-        bundles.retain(|path| {
-            path.parent()
-                .and_then(Path::file_name)
-                .and_then(|name| name.to_str())
-                .is_some_and(|variant| variant.to_ascii_lowercase().ends_with("release"))
-        });
-    }
-    match bundles.as_slice() {
-        [bundle] => Ok(bundle.clone()),
-        [] => bail!(
-            "No release App Bundle found under {BUNDLE_OUTPUT_DIR}. Build one with `flutter build appbundle`."
-        ),
-        many => bail!(
-            "Found {} release App Bundles ({}); build a single flavor per pipeline to publish",
-            many.len(),
-            many.iter()
-                .filter_map(|path| path.strip_prefix(workspace).ok())
-                .map(|path| path.display().to_string())
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-    }
-}
-
-/// `build/app/outputs/mapping/<variant>/mapping.txt` for the bundle's variant.
-fn mapping_for_bundle(workspace: &Path, bundle: &Path) -> Option<PathBuf> {
-    let variant = bundle.parent()?.file_name()?;
-    let mapping = workspace
-        .join(MAPPING_OUTPUT_DIR)
-        .join(variant)
-        .join("mapping.txt");
-    mapping.is_file().then_some(mapping)
-}
 
 fn truncate_release_notes(text: &str) -> String {
     let text = text.trim();
@@ -183,6 +125,28 @@ pub(crate) fn read_listing_field(
         );
     }
     Ok(Some(text.to_string()))
+}
+
+/// The pictures to send with the listing, checked. None unless the file
+/// turns `screenshots` on.
+fn listing_images(
+    workspace: &Path,
+    config: &GooglePlayPublishConfig,
+) -> anyhow::Result<PlayImages> {
+    if !config.screenshots {
+        return Ok(PlayImages::default());
+    }
+    // The file cannot say otherwise, but the saved settings can make it a
+    // draft.
+    ensure!(
+        play_track_name(&config.track) == "production" && !config.draft,
+        "`screenshots` needs a release to production that is not a draft: Google Play has one store listing for all tracks, so this upload would change the public pictures"
+    );
+    let dir = config
+        .listing_dir
+        .as_deref()
+        .context("`screenshots` needs `listing_dir`, the folder with the store listing")?;
+    read_play_images(workspace, dir)
 }
 
 /// Reads the store listing in fastlane's layout: `<dir>/<locale>/title.txt`,
@@ -292,7 +256,13 @@ async fn stage_and_commit<T>(
         Err(error) => error,
     };
     if !is_play_rejection(&error) && landed.await.unwrap_or(false) {
-        return Ok((staged, Committed::ReplyLost));
+        return Ok((
+            staged,
+            match outcome_if_committed(&error) {
+                CommitOutcome::HeldForReview => Committed::HeldForReview,
+                CommitOutcome::SentForReview => Committed::ReplyLost,
+            },
+        ));
     }
     let _ = edits.delete().await;
     Err(error)
@@ -302,7 +272,7 @@ async fn stage_and_commit<T>(
 /// Progress lines go to `log`; they pass through the build's secret masker.
 pub(crate) async fn publish_to_google_play(
     http: &reqwest::Client,
-    workspace: &Path,
+    files: BuildFiles<'_>,
     secrets: &BTreeMap<String, String>,
     changelog: Option<&str>,
     config: &GooglePlayPublishConfig,
@@ -312,6 +282,10 @@ pub(crate) async fn publish_to_google_play(
         impl Future<Output = anyhow::Result<()>>,
     >,
 ) -> anyhow::Result<RunnerPublishResult> {
+    let BuildFiles {
+        workspace,
+        artifact_patterns,
+    } = files;
     let service_account = secrets
         .get(&config.service_account_secret)
         .with_context(|| {
@@ -321,7 +295,7 @@ pub(crate) async fn publish_to_google_play(
             )
         })?;
 
-    let bundle = find_bundle(workspace)?;
+    let bundle = find_bundle(workspace, artifact_patterns)?;
     let manifest = read_aab_manifest(&bundle)?;
     if let Some(expected) = &config.package_name
         && expected != &manifest.package_name
@@ -338,9 +312,10 @@ pub(crate) async fn publish_to_google_play(
         Some(dir) => read_play_listing_dir(workspace, dir)?,
         None => Vec::new(),
     };
+    let images = listing_images(workspace, config)?;
     let mapping = config
         .upload_mapping
-        .then(|| mapping_for_bundle(workspace, &bundle))
+        .then(|| mapping_for_bundle(&bundle))
         .flatten();
     log.push(format!(
         "[oore-publish] {} versionCode {} ({}) → track {track}",
@@ -391,6 +366,16 @@ pub(crate) async fn publish_to_google_play(
             staged_log.push(format!(
                 "[oore-publish] Updated the store listing for {}",
                 languages.join(", ")
+            ));
+        }
+        for set in &images.sets {
+            let changed = edits.replace_images(set).await?;
+            staged_log.push(format!(
+                "[oore-publish] {} {} for {} ({})",
+                if changed { "Replaced" } else { "Kept" },
+                set.image_type,
+                set.language,
+                set.files.len()
             ));
         }
         edits
@@ -503,11 +488,15 @@ fn rehearsal_check(
 /// Stops at the first check that fails, since later ones depend on it.
 pub(crate) async fn rehearse_google_play(
     http: &reqwest::Client,
-    workspace: &Path,
+    files: BuildFiles<'_>,
     secrets: &BTreeMap<String, String>,
     changelog: Option<&str>,
     config: &GooglePlayPublishConfig,
 ) -> Vec<RehearsalCheck> {
+    let BuildFiles {
+        workspace,
+        artifact_patterns,
+    } = files;
     let mut checks = Vec::new();
     let block = |code: &str, title: &str, error: anyhow::Error| {
         rehearsal_check(
@@ -541,7 +530,7 @@ pub(crate) async fn rehearse_google_play(
         return checks;
     };
     let bundle = check_or_return!(
-        find_bundle(workspace),
+        find_bundle(workspace, artifact_patterns),
         "play_bundle",
         "No App Bundle to upload"
     );
@@ -591,6 +580,11 @@ pub(crate) async fn rehearse_google_play(
         ),
         None => Vec::new(),
     };
+    let images = check_or_return!(
+        listing_images(workspace, config),
+        "play_listing",
+        "Google Play would refuse the store pictures"
+    );
     let token = check_or_return!(
         access_token(http, service_account).await,
         "play_access",
@@ -639,6 +633,12 @@ pub(crate) async fn rehearse_google_play(
                 .await
                 .context("Google Play refused the store listing")?;
         }
+        for set in &images.sets {
+            edits
+                .replace_images(set)
+                .await
+                .context("Google Play refused the store pictures")?;
+        }
         edits
             .update_track(
                 &track,
@@ -684,6 +684,7 @@ pub(crate) async fn rehearse_google_play(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     fn config() -> GooglePlayPublishConfig {
         serde_json::from_value(serde_json::json!({
@@ -725,7 +726,7 @@ mod tests {
     #[test]
     fn picks_the_release_bundle_and_its_mapping() {
         let root = workspace("bundle");
-        assert!(find_bundle(&root).is_err());
+        assert!(find_bundle(&root, &[]).is_err());
         touch(
             &root,
             "build/app/outputs/bundle/release/app-release.aab",
@@ -733,12 +734,12 @@ mod tests {
         );
         touch(&root, "build/app/outputs/bundle/debug/app-debug.aab", "");
         touch(&root, "build/app/outputs/mapping/release/mapping.txt", "");
-        let bundle = find_bundle(&root).unwrap();
+        let bundle = find_bundle(&root, &[]).unwrap();
         assert!(bundle.ends_with("release/app-release.aab"));
-        assert!(mapping_for_bundle(&root, &bundle).is_some());
+        assert!(mapping_for_bundle(&bundle).is_some());
 
         touch(&root, "build/app/outputs/bundle/stagingRelease/app.aab", "");
-        let error = find_bundle(&root).unwrap_err().to_string();
+        let error = find_bundle(&root, &[]).unwrap_err().to_string();
         assert!(error.contains("Found 2 release App Bundles"), "{error}");
         fs::remove_dir_all(&root).ok();
     }
@@ -939,11 +940,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_lost_reply_to_the_commit_play_holds_is_a_held_release() {
+        let (result, seen) = run_stage_and_commit(
+            vec![
+                OPEN_EDIT,
+                (
+                    400,
+                    r#"{"error":{"message":"Please set the query parameter changesNotSentForReview to true."}}"#,
+                ),
+                (0, ""),
+            ],
+            async { anyhow::Ok(42) },
+            std::future::pending(),
+            Ok(()),
+            true,
+        )
+        .await;
+        assert_eq!(result.unwrap(), (42, Committed::HeldForReview), "{seen:?}");
+    }
+
+    #[tokio::test]
     async fn missing_service_account_secret_fails_before_any_upload() {
         let root = workspace("secret");
         let error = publish_to_google_play(
             &reqwest::Client::new(),
-            &root,
+            BuildFiles {
+                workspace: &root,
+                artifact_patterns: &[],
+            },
             &BTreeMap::new(),
             None,
             &config(),
@@ -958,5 +982,19 @@ mod tests {
         .to_string();
         assert!(error.contains("PLAY_SERVICE_ACCOUNT"), "{error}");
         fs::remove_dir_all(&root).ok();
+    }
+
+    /// The saved settings can make the file's production release a draft.
+    #[test]
+    fn a_draft_never_brings_pictures() {
+        let config = GooglePlayPublishConfig {
+            track: "production".to_string(),
+            draft: true,
+            screenshots: true,
+            listing_dir: Some("m".to_string()),
+            ..config()
+        };
+        let error = listing_images(Path::new("."), &config).err().unwrap();
+        assert!(error.to_string().contains("not a draft"), "{error}");
     }
 }

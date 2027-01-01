@@ -76,6 +76,13 @@ Run `make dev-docs` to preview the current core reference files or
 refresh the ignored reference inputs from this checkout. Run
 `make sync-docs-reference` to refresh a running dev server.
 
+### Publishing
+
+**Publish sites** puts docs `main` live on docs.oore.build a few minutes after
+its CI passes, with the contracts from core `master`. It does not wait for a release
+or for the pin below. Say which version a feature arrives in when the docs for
+it merge before its stable release.
+
 ### Rolling docs updates
 
 **Sync Oore Docs** checks the tip of `oore-ci/oore-docs` main every 30 minutes.

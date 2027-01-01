@@ -102,8 +102,20 @@ async fn token(
     }
 }
 
+/// A token for a caller that makes several calls of its own with it, and
+/// whether it was made for an earlier call. When Google answers 401 to one of
+/// them, the caller must [`forget`] the token, or every later caller gets the
+/// same one until it is an hour old.
+pub(crate) async fn kept(
+    http: &reqwest::Client,
+    service_account_json: &str,
+    scope: &'static str,
+) -> anyhow::Result<(Zeroizing<String>, bool)> {
+    token(http, service_account_json, scope).await
+}
+
 /// Drops `secret`, unless a newer token already took its place.
-async fn forget(service_account_json: &str, scope: &'static str, secret: &str) {
+pub(crate) async fn forget(service_account_json: &str, scope: &'static str, secret: &str) {
     let slot = slot(service_account_json, scope);
     let mut slot = slot.lock().await;
     if matches!(&*slot, Some(Answer::Token { secret: kept, .. }) if kept.as_str() == secret) {
@@ -228,6 +240,7 @@ pub(crate) mod tests {
 
     /// A service account key whose tokens come from `base`.
     pub(crate) fn service_account(base: &str, email: &str) -> String {
+        oore_google_play::trust_token_uri_for_tests(&format!("{base}/token"));
         json!({
             "client_email": email,
             "private_key": TEST_RSA_KEY,

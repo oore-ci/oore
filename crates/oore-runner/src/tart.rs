@@ -577,8 +577,9 @@ fn workspace_in_script(share: &str, workspace: &str) -> String {
 /// does not change, and tool state and build intermediates the host never
 /// reads. Steps run in the guest, so only artifacts, archives, test reports and
 /// signing inputs need to reach the host, and these directories hold most of a
-/// build's files. The others are anchored at the workspace root.
-const WORKSPACE_OUT_EXCLUDES: [&str; 10] = [
+/// build's files. `build/intermediates/` is any Gradle module's; the others are
+/// anchored at the workspace root.
+const WORKSPACE_OUT_EXCLUDES: [&str; 11] = [
     ".git",
     "/.dart_tool/",
     "/android/.gradle/",
@@ -586,6 +587,7 @@ const WORKSPACE_OUT_EXCLUDES: [&str; 10] = [
     "/ios/Pods/",
     "/ios/.symlinks/",
     "/build/*/intermediates/",
+    "build/intermediates/",
     "/build/*/tmp/",
     "/build/*/kotlin/",
     "/build/ios/XCBuildData/",
@@ -1791,6 +1793,30 @@ mod tests {
         assert!(properties.contains("cp '/s/gradle.properties' '/l/gradle.properties'"));
     }
 
+    #[test]
+    fn a_vm_leaves_the_gradle_build_cache_to_the_app() {
+        let root = TempDir::new("oore-tart-gradle-properties");
+        let path = |rel: &str| root.join(rel).to_str().unwrap().to_string();
+        let guest_file = || {
+            run_sh_ok(&gradle_properties_script(&path("host"), &path("guest")));
+            fs::read_to_string(root.join("guest/gradle.properties")).unwrap()
+        };
+
+        // The guest gets the host's file as it is.
+        root.write("host/gradle.properties", "systemProp.a=b\n");
+        assert_eq!(guest_file(), "systemProp.a=b\n");
+
+        // A warm image keeps the file an earlier runner wrote.
+        fs::remove_file(root.join("host/gradle.properties")).unwrap();
+        root.write(
+            "guest/gradle.properties",
+            "org.gradle.jvmargs=-Xmx2g\norg.gradle.caching=true\n",
+        );
+        for _ in 0..2 {
+            assert_eq!(guest_file(), "org.gradle.jvmargs=-Xmx2g\n");
+        }
+    }
+
     /// Runs the copy scripts against temp directories where rsync sits at the
     /// macOS path the scripts call.
     #[test]
@@ -1929,23 +1955,6 @@ mod tests {
             fs::read_to_string(fresh.join("transforms/w1/transformed/out")).unwrap(),
             "A"
         );
-
-        // A warm image keeps the file an earlier runner wrote.
-        fs::remove_file(root.join("gradle-share/gradle.properties")).unwrap();
-        root.write(
-            "gradle-local/gradle.properties",
-            "org.gradle.jvmargs=-Xmx2g\norg.gradle.caching=true\n",
-        );
-        for _ in 0..2 {
-            run_sh_ok(&gradle_properties_script(
-                &path("gradle-share"),
-                &path("gradle-local"),
-            ));
-            assert_eq!(
-                fs::read_to_string(root.join("gradle-local/gradle.properties")).unwrap(),
-                "org.gradle.jvmargs=-Xmx2g\n"
-            );
-        }
 
         // Android SDK: only packages the image lacked are saved, and restored later.
         root.write("sdk/platforms/android-36/package.xml", "image");
@@ -2106,6 +2115,7 @@ mod tests {
             "build/app/tmp/kotlin-classes/x.class",
             "build/app/kotlin/compileReleaseKotlin/x",
             "build/firebase_core/intermediates/x",
+            "app/build/intermediates/dex/x.dex",
             "build/ios/XCBuildData/build.db",
         ];
         for rel in kept.iter().chain(&skipped) {
@@ -2326,7 +2336,8 @@ mod tests {
         if !from_warm_image {
             vm.derived_data_sync = Some(("/ditto-or-copy".to_string(), "/local".to_string()));
         }
-        let config = crate::test_support::runner_config(&crate::test_support::unreachable_url());
+        let url = crate::test_support::unreachable_url();
+        let config = crate::test_support::runner_config(&url);
         let client = crate::runner_http_client().unwrap();
         let rjob = crate::RunnerJob::new(&client, &config.daemon_url, &config, "b1", "");
         let build_vm = crate::BuildVm {

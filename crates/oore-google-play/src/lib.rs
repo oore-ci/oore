@@ -3,33 +3,82 @@
 //! Covers service account authentication and the Edits flow: insert an edit,
 //! upload a bundle and its deobfuscation file, set a track release, commit.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 mod aab;
+mod apk;
 pub mod crashlytics;
 pub mod firebase;
+mod installs;
 mod pace;
 
 pub use aab::{AabManifest, read_aab_manifest};
+pub use apk::{ApkVersion, read_apk_version};
+pub use installs::{InstallDays, REPORTS_SCOPE, installs_by_version, reports_bucket};
 pub use pace::Pace;
 
-const API_BASE: &str = "https://androidpublisher.googleapis.com/androidpublisher/v3/applications";
-const UPLOAD_BASE: &str =
-    "https://androidpublisher.googleapis.com/upload/androidpublisher/v3/applications";
+/// A Google API host, or the stand-in a test named for all of them.
+pub(crate) fn google_origin(real: &'static str) -> &'static str {
+    oore_contract::service_urls::Service::GoogleApis.origin(real)
+}
+
+/// Where the Android Publisher API takes edits.
+pub fn play_api_base() -> String {
+    let origin = google_origin("https://androidpublisher.googleapis.com");
+    format!("{origin}/androidpublisher/v3/applications")
+}
+
+fn play_upload_base() -> String {
+    let origin = google_origin("https://androidpublisher.googleapis.com");
+    format!("{origin}/upload/androidpublisher/v3/applications")
+}
+
+fn reporting_base() -> String {
+    let origin = google_origin("https://playdeveloperreporting.googleapis.com");
+    format!("{origin}/v1beta1/apps")
+}
+
+static TEST_TOKEN_URIS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// For tests in other crates that stand in for Google's token endpoint on a
+/// port of their own. No key, setting or request reaches this.
+#[doc(hidden)]
+pub fn trust_token_uri_for_tests(token_uri: &str) {
+    if let Ok(mut trusted) = TEST_TOKEN_URIS.lock() {
+        trusted.push(token_uri.to_string());
+    }
+}
+
+/// Whether a key's `token_uri` is one of Google's token endpoints.
+fn is_google_token_uri(token_uri: &str, default_token_uri: &str) -> bool {
+    token_uri == default_token_uri
+        || TEST_TOKEN_URIS
+            .lock()
+            .is_ok_and(|trusted| trusted.iter().any(|uri| uri == token_uri))
+        || matches!(
+            token_uri,
+            "https://oauth2.googleapis.com/token"
+                | "https://accounts.google.com/o/oauth2/token"
+                | "https://www.googleapis.com/oauth2/v4/token"
+        )
+}
+
+fn default_token_uri() -> String {
+    format!("{}/token", google_origin("https://oauth2.googleapis.com"))
+}
 /// Scope for the Android Publisher API (edits, tracks, uploads).
 pub const PUBLISHER_SCOPE: &str = "https://www.googleapis.com/auth/androidpublisher";
 /// Scope for the Play Developer Reporting API (vitals such as crash rate).
 pub const REPORTING_SCOPE: &str = "https://www.googleapis.com/auth/playdeveloperreporting";
-const REPORTING_BASE: &str = "https://playdeveloperreporting.googleapis.com/v1beta1/apps";
 /// Reporting API daily metrics are bucketed in Pacific time.
 const REPORTING_TIME_ZONE: &str = "America/Los_Angeles";
 const CRASH_RATE_LOOKBACK_DAYS: i64 = 7;
-const DEFAULT_TOKEN_URI: &str = "https://oauth2.googleapis.com/token";
 
 /// Attempts for a Play call that fails with 429 or a 5xx, which Google
 /// documents as retryable.
@@ -107,11 +156,12 @@ pub struct TokenRefused {
 
 impl std::fmt::Display for TokenRefused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "Google rejected the service account ({}): {}",
-            self.status, self.message
-        )
+        let what = if is_retryable_status(self.status) {
+            "Google could not check the service account now"
+        } else {
+            "Google rejected the service account"
+        };
+        write!(f, "{what} ({}): {}", self.status, self.message)
     }
 }
 
@@ -156,7 +206,13 @@ pub async fn request_access_token(
     scope: &str,
 ) -> anyhow::Result<AccessToken> {
     let key: ServiceAccountKey = serde_json::from_str(service_account_json).context(NOT_A_KEY)?;
-    let token_uri = key.token_uri.as_deref().unwrap_or(DEFAULT_TOKEN_URI);
+    let default_token_uri = default_token_uri();
+    let token_uri = key.token_uri.as_deref().unwrap_or(&default_token_uri);
+    // The signed request goes only to Google.
+    anyhow::ensure!(
+        is_google_token_uri(token_uri, &default_token_uri),
+        InvalidKey("the service account token_uri is not Google's token endpoint")
+    );
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     let claims = JwtClaims {
         iss: &key.client_email,
@@ -174,25 +230,30 @@ pub async fn request_access_token(
         &signing_key,
     )?;
 
-    // The assertion is base64url, so it needs no form encoding.
-    let response = http
-        .post(token_uri)
-        .header("content-type", "application/x-www-form-urlencoded")
-        .body(format!(
-            "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion={assertion}"
-        ))
-        .send()
-        .await
-        .context("failed to reach the Google token endpoint")?;
-    let status = response.status();
-    let body = response.text().await?;
-    if !status.is_success() {
-        return Err(TokenRefused {
-            status,
-            message: google_error_message(&body),
+    // The assertion is base64url, so it needs no form encoding. Asking for a
+    // second token changes nothing, so a lost answer is asked for again.
+    let body = play_send(
+        || {
+            Ok(http
+                .post(token_uri)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(format!(
+                    "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion={assertion}"
+                )))
+        },
+        "get an access token",
+        Repeat::UnlessSlow,
+        PLAY_ATTEMPTS,
+    )
+    .await
+    .map_err(|error| match error.downcast::<PlayApiError>() {
+        Ok(refused) => TokenRefused {
+            status: refused.status,
+            message: refused.message,
         }
-        .into());
-    }
+        .into(),
+        Err(lost) => lost.context("failed to reach the Google token endpoint"),
+    })?;
     #[derive(Deserialize)]
     struct TokenResponse {
         access_token: String,
@@ -275,6 +336,16 @@ pub struct Listing {
     pub full_description: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub video: Option<String>,
+}
+
+/// The pictures of one type in one language, in the order Play shows them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListingImages {
+    pub language: String,
+    /// Play's `AppImageType`, such as `phoneScreenshots`.
+    pub image_type: &'static str,
+    /// Each file with its media type.
+    pub files: Vec<(PathBuf, &'static str)>,
 }
 
 /// Longest listing fields Play takes.
@@ -380,17 +451,81 @@ pub fn is_play_rejection(error: &anyhow::Error) -> bool {
     error.downcast_ref::<PlayApiError>().is_some()
 }
 
+/// Marks a commit that asked Play to hold the changes and got no answer.
+#[derive(Debug)]
+struct HeldCommitFailed;
+
+impl std::fmt::Display for HeldCommitFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Google Play did not answer the commit that holds the changes for review")
+    }
+}
+
+/// What a commit that failed with `error` did if it went through after all.
+pub fn outcome_if_committed(error: &anyhow::Error) -> CommitOutcome {
+    if error.is::<HeldCommitFailed>() {
+        CommitOutcome::HeldForReview
+    } else {
+        CommitOutcome::SentForReview
+    }
+}
+
+/// Whether an upload that failed with `error` is worth another try. One that
+/// ran out of its time would only run out of it again.
+fn upload_may_work_again(error: &anyhow::Error) -> bool {
+    if let Some(answer) = error.downcast_ref::<PlayApiError>() {
+        return is_retryable_status(answer.status);
+    }
+    error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<reqwest::Error>())
+        .any(|lost| lost.is_connect() || !lost.is_timeout())
+}
+
+async fn sha256_of(path: &Path) -> anyhow::Result<String> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let mut file = std::fs::File::open(&path)
+            .with_context(|| format!("failed to read {}", path.display()))?;
+        let mut hash = Sha256::new();
+        std::io::copy(&mut file, &mut hash)?;
+        Ok(hex::encode(hash.finalize()))
+    })
+    .await?
+}
+
 fn is_retryable_status(status: reqwest::StatusCode) -> bool {
     status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
 }
 
+/// When to repeat a request that got no answer.
+#[derive(Clone, Copy, PartialEq)]
+enum Repeat {
+    /// Google may have done it, and must not do it twice.
+    Never,
+    /// Repeating is harmless, but one that ran out of time is not worth
+    /// waiting for again: someone may have pressed a button.
+    UnlessSlow,
+    Always,
+}
+
+impl Repeat {
+    fn after(self, lost: &reqwest::Error) -> bool {
+        match self {
+            Self::Never => false,
+            Self::UnlessSlow => !lost.is_timeout(),
+            Self::Always => true,
+        }
+    }
+}
+
 /// Sends the request `build` makes, up to `attempts` times: again after a
-/// 429 or 5xx, and after a lost connection too when `idempotent`. Returns
-/// the reply body.
+/// 429 or 5xx, and after a lost connection as `repeat` says. Returns the
+/// reply body.
 async fn play_send(
     build: impl Fn() -> anyhow::Result<reqwest::RequestBuilder>,
     action: &str,
-    idempotent: bool,
+    repeat: Repeat,
     attempts: u32,
 ) -> anyhow::Result<String> {
     let mut attempt = 1;
@@ -420,14 +555,14 @@ async fn play_send(
                         .into());
                     }
                     Ok(_) => {}
-                    Err(error) if last || !idempotent => {
+                    Err(error) if last || !repeat.after(&error) => {
                         return Err(anyhow::Error::new(error)
                             .context(format!("lost Google Play's reply to {action}")));
                     }
                     Err(_) => {}
                 }
             }
-            Err(error) if last || !idempotent => {
+            Err(error) if last || !repeat.after(&error) => {
                 return Err(anyhow::Error::new(error)
                     .context(format!("failed to reach Google Play to {action}")));
             }
@@ -452,17 +587,31 @@ fn retry_after(response: &reqwest::Response) -> Option<Duration> {
 
 /// Send `request` and parse its JSON reply. A failure names `action`, the
 /// HTTP status and Google's own error message, plus a hint on 401 and 403.
-/// A 429 or 5xx is retried; so is a lost connection on a GET, PUT or DELETE.
+/// A 429 or 5xx is retried; so is a lost connection on anything but a POST.
 async fn play_json<T: serde::de::DeserializeOwned>(
     request: reqwest::RequestBuilder,
     action: &str,
 ) -> anyhow::Result<T> {
-    let body = match request.try_clone().and_then(|clone| clone.build().ok()) {
-        Some(built) => {
-            let idempotent = matches!(
-                *built.method(),
-                reqwest::Method::GET | reqwest::Method::PUT | reqwest::Method::DELETE
-            );
+    let repeats = request
+        .try_clone()
+        .and_then(|clone| clone.build().ok())
+        .is_some_and(|built| built.method() != reqwest::Method::POST);
+    let repeat = if repeats {
+        Repeat::Always
+    } else {
+        Repeat::Never
+    };
+    play_json_as(request, action, repeat).await
+}
+
+/// [`play_json`], repeating a request without an answer as `repeat` says.
+async fn play_json_as<T: serde::de::DeserializeOwned>(
+    request: reqwest::RequestBuilder,
+    action: &str,
+    repeat: Repeat,
+) -> anyhow::Result<T> {
+    let body = match request.try_clone() {
+        Some(_) => {
             play_send(
                 || {
                     request
@@ -470,7 +619,7 @@ async fn play_json<T: serde::de::DeserializeOwned>(
                         .context("Google Play request could not be repeated")
                 },
                 action,
-                idempotent,
+                repeat,
                 PLAY_ATTEMPTS,
             )
             .await?
@@ -486,7 +635,7 @@ async fn play_json<T: serde::de::DeserializeOwned>(
                         .context("Google Play request could not be repeated")
                 },
                 action,
-                false,
+                Repeat::Never,
                 1,
             )
             .await?
@@ -525,13 +674,28 @@ async fn file_body(path: &Path) -> anyhow::Result<(reqwest::Body, u64)> {
     Ok((reqwest::Body::wrap_stream(chunks), length))
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BundleAtPlay {
+    version_code: i64,
+    #[serde(default)]
+    sha256: String,
+}
+
 impl<'a> PlayEdits<'a> {
     pub async fn insert(
         http: &'a reqwest::Client,
         token: &str,
         package_name: &str,
     ) -> anyhow::Result<Self> {
-        Self::insert_at(http, API_BASE, UPLOAD_BASE, token, package_name).await
+        Self::insert_at(
+            http,
+            &play_api_base(),
+            &play_upload_base(),
+            token,
+            package_name,
+        )
+        .await
     }
 
     /// [`PlayEdits::insert`] against other API hosts, for tests.
@@ -546,11 +710,14 @@ impl<'a> PlayEdits<'a> {
         struct Edit {
             id: String,
         }
-        let edit: Edit = play_json(
+        // An edit changes nothing until it is committed, and one whose answer
+        // was lost expires.
+        let edit: Edit = play_json_as(
             http.post(format!("{api_base}/{package_name}/edits"))
                 .bearer_auth(token)
                 .json(&serde_json::json!({})),
             "open an edit",
+            Repeat::UnlessSlow,
         )
         .await?;
         Ok(Self {
@@ -577,13 +744,21 @@ impl<'a> PlayEdits<'a> {
         )
     }
 
-    /// Streams the file at `path` to `url`, again after a 429 or 5xx.
-    async fn upload_file<T: serde::de::DeserializeOwned>(
+    /// Streams the file at `path` to `url`, again after a 429, a 5xx or a
+    /// lost connection. `landed` finds what a try that failed left at Google
+    /// after all.
+    async fn upload_file<T, L>(
         &self,
         url: &str,
         path: &Path,
+        media_type: &str,
         action: &str,
-    ) -> anyhow::Result<T> {
+        landed: impl Fn() -> L,
+    ) -> anyhow::Result<T>
+    where
+        T: serde::de::DeserializeOwned,
+        L: Future<Output = anyhow::Result<Option<T>>>,
+    {
         let mut attempt = 1;
         loop {
             let (body, length) = file_body(path).await?;
@@ -591,18 +766,21 @@ impl<'a> PlayEdits<'a> {
                 .post(url)
                 .timeout(upload_time_limit(length))
                 .bearer_auth(&self.token)
-                .header("content-type", "application/octet-stream")
+                .header("content-type", media_type)
                 .header("content-length", length)
                 .body(body);
             match play_json(request, action).await {
-                Err(error)
-                    if attempt < PLAY_ATTEMPTS
-                        && error
-                            .downcast_ref::<PlayApiError>()
-                            .is_some_and(|error| is_retryable_status(error.status)) =>
-                {
+                Err(error) if attempt < PLAY_ATTEMPTS && upload_may_work_again(&error) => {
                     tokio::time::sleep(PLAY_RETRY_DELAY * 2u32.pow(attempt - 1)).await;
+                    // Failing to look, it asks: Google refuses a second copy.
+                    if let Ok(Some(there)) = landed().await {
+                        return Ok(there);
+                    }
                     attempt += 1;
+                }
+                Err(error) if attempt > 1 => {
+                    // "Already used" can be the answer to a second copy.
+                    return landed().await.ok().flatten().ok_or(error);
                 }
                 result => return result,
             }
@@ -617,7 +795,21 @@ impl<'a> PlayEdits<'a> {
             version_code: i64,
         }
         let bundle: Bundle = self
-            .upload_file(&self.upload("/bundles"), path, "upload the bundle")
+            .upload_file(
+                &self.upload("/bundles"),
+                path,
+                "application/octet-stream",
+                "upload the bundle",
+                || async {
+                    // Google refuses a second upload of the same bundle.
+                    let sha256 = sha256_of(path).await?;
+                    let there = self.bundles().await?.into_iter();
+                    Ok(there
+                        .filter(|bundle| bundle.sha256.eq_ignore_ascii_case(&sha256))
+                        .map(|BundleAtPlay { version_code, .. }| Bundle { version_code })
+                        .next())
+                },
+            )
             .await?;
         Ok(bundle.version_code)
     }
@@ -628,7 +820,9 @@ impl<'a> PlayEdits<'a> {
             .upload_file(
                 &self.upload(&format!("/apks/{version_code}/deobfuscationFiles/proguard")),
                 path,
+                "application/octet-stream",
                 "upload mapping.txt",
+                || async { Ok(None) },
             )
             .await?;
         Ok(())
@@ -657,6 +851,92 @@ impl<'a> PlayEdits<'a> {
         Ok(())
     }
 
+    /// The SHA-256 of each picture of one type in one language, in order.
+    /// Empty too when Play has no listing in that language.
+    async fn image_hashes(&self, path: &str) -> anyhow::Result<Vec<String>> {
+        #[derive(Deserialize)]
+        struct Image {
+            #[serde(default)]
+            sha256: String,
+        }
+        #[derive(Default, Deserialize)]
+        struct Images {
+            #[serde(default)]
+            images: Vec<Image>,
+        }
+        let listed: anyhow::Result<Images> = play_json(
+            self.http.get(self.api(path)).bearer_auth(&self.token),
+            "list the store pictures",
+        )
+        .await;
+        match listed {
+            Ok(images) => Ok(images.images.into_iter().map(|i| i.sha256).collect()),
+            Err(error)
+                if error
+                    .downcast_ref::<PlayApiError>()
+                    .is_some_and(|error| error.status == reqwest::StatusCode::NOT_FOUND) =>
+            {
+                Ok(Vec::new())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Replaces the pictures of one type in one language with `images`.
+    /// Returns `false` when Play already shows exactly these.
+    pub async fn replace_images(&self, images: &ListingImages) -> anyhow::Result<bool> {
+        let ListingImages {
+            language,
+            image_type,
+            files,
+        } = images;
+        let path = format!("/listings/{language}/{image_type}");
+        let mut wanted = Vec::with_capacity(files.len());
+        for (file, _) in files {
+            let bytes = tokio::fs::read(file)
+                .await
+                .with_context(|| format!("failed to read {}", file.display()))?;
+            wanted.push(hex::encode(Sha256::digest(&bytes)));
+        }
+        if self.image_hashes(&path).await? == wanted {
+            return Ok(false);
+        }
+        let _: serde_json::Value = play_json(
+            self.http.delete(self.api(&path)).bearer_auth(&self.token),
+            "remove the old store pictures",
+        )
+        .await?;
+        for (index, (file, media_type)) in files.iter().enumerate() {
+            let _: serde_json::Value = self
+                .upload_file(
+                    &self.upload(&path),
+                    file,
+                    media_type,
+                    "upload a store picture",
+                    || async {
+                        // Play keeps a second copy, so look for the first.
+                        let there = self.image_hashes(&path).await?.len();
+                        Ok((there > index).then_some(serde_json::Value::Null))
+                    },
+                )
+                .await
+                .with_context(|| {
+                    let name = file.file_name().unwrap_or_default().display();
+                    format!("{image_type} {name} for {language} was not uploaded")
+                })?;
+        }
+        // Play answers an upload for a language it has no listing in as if
+        // it had worked, and keeps nothing.
+        let kept = self.image_hashes(&path).await?.len();
+        if kept != files.len() {
+            bail!(
+                "Google Play kept {kept} of {} {image_type} for {language}. Check that the app has a store listing in that language, or add its title.txt, short_description.txt and full_description.txt.",
+                files.len()
+            );
+        }
+        Ok(true)
+    }
+
     /// Replace the track's releases with `release`.
     pub async fn update_track(&self, track: &str, release: &TrackRelease) -> anyhow::Result<()> {
         let _: serde_json::Value = play_json(
@@ -680,13 +960,17 @@ impl<'a> PlayEdits<'a> {
     ///
     /// On an error the edit stays open for the caller to delete. An error
     /// for which [`is_play_rejection`] is false may hide a commit that went
-    /// through.
+    /// through, with the outcome [`outcome_if_committed`] gives.
     pub async fn commit(&self) -> anyhow::Result<CommitOutcome> {
         match play_json::<serde_json::Value>(self.commit_request(false), "commit the edit").await {
             Ok(_) => Ok(CommitOutcome::SentForReview),
             Err(error) if wants_changes_not_sent_for_review(&error.to_string()) => {
-                let _: serde_json::Value =
-                    play_json(self.commit_request(true), "commit the edit").await?;
+                let _: serde_json::Value = play_json(self.commit_request(true), "commit the edit")
+                    .await
+                    .map_err(|error| match is_play_rejection(&error) {
+                        true => error,
+                        false => error.context(HeldCommitFailed),
+                    })?;
                 Ok(CommitOutcome::HeldForReview)
             }
             Err(error) => Err(error),
@@ -697,12 +981,13 @@ impl<'a> PlayEdits<'a> {
     /// answers with the same refusal a commit would get, so a problem shows
     /// before anything changes in Play Console.
     pub async fn validate(&self) -> anyhow::Result<()> {
-        let _: serde_json::Value = play_json(
+        let _: serde_json::Value = play_json_as(
             self.http
                 .post(self.api(":validate"))
                 .bearer_auth(&self.token)
                 .json(&serde_json::json!({})),
             "validate the edit",
+            Repeat::UnlessSlow,
         )
         .await?;
         Ok(())
@@ -725,22 +1010,22 @@ impl<'a> PlayEdits<'a> {
 
     /// The version code of every bundle uploaded to the app, on any track or none.
     pub async fn list_bundles(&self) -> anyhow::Result<Vec<i64>> {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Bundle {
-            version_code: i64,
-        }
+        let bundles = self.bundles().await?;
+        Ok(bundles.iter().map(|bundle| bundle.version_code).collect())
+    }
+
+    async fn bundles(&self) -> anyhow::Result<Vec<BundleAtPlay>> {
         #[derive(Deserialize)]
         struct Bundles {
             #[serde(default)]
-            bundles: Vec<Bundle>,
+            bundles: Vec<BundleAtPlay>,
         }
         let bundles: Bundles = play_json(
             self.http.get(self.api("/bundles")).bearer_auth(&self.token),
             "list bundles",
         )
         .await?;
-        Ok(bundles.bundles.iter().map(|b| b.version_code).collect())
+        Ok(bundles.bundles)
     }
 
     // Google's front end answers a bodyless POST with 411 Length Required,
@@ -826,7 +1111,8 @@ pub async fn crash_rate(
     let start = end.days_before(CRASH_RATE_LOOKBACK_DAYS)?;
     let response: serde_json::Value = play_json(
         http.post(format!(
-            "{REPORTING_BASE}/{package_name}/crashRateMetricSet:query"
+            "{}/{package_name}/crashRateMetricSet:query",
+            reporting_base()
         ))
         .bearer_auth(reporting_token)
         .json(&serde_json::json!({
@@ -853,8 +1139,13 @@ fn latest_crash_rate(response: &serde_json::Value, version_code: i64) -> Option<
         .filter(|row| {
             row["dimensions"].as_array().is_some_and(|dimensions| {
                 dimensions.iter().any(|dimension| {
+                    // An int64 dimension, which Google sends as text in
+                    // `int64Value`. `stringValue` is read too, in case.
+                    let value = &dimension["int64Value"];
                     dimension["dimension"] == "versionCode"
-                        && dimension["stringValue"].as_str() == Some(&code)
+                        && (value.as_str() == Some(&code)
+                            || value.as_i64() == Some(version_code)
+                            || dimension["stringValue"].as_str() == Some(&code))
                 })
             })
         })
@@ -919,7 +1210,7 @@ async fn latest_daily_date(
     action: &str,
 ) -> anyhow::Result<Option<ReportingDate>> {
     let response: serde_json::Value = play_json(
-        http.get(format!("{REPORTING_BASE}/{package_name}/{metric_set}"))
+        http.get(format!("{}/{package_name}/{metric_set}", reporting_base()))
             .bearer_auth(reporting_token),
         action,
     )
@@ -965,7 +1256,8 @@ pub async fn app_vitals_rate(
     pace.turn().await;
     let response: serde_json::Value = play_json(
         http.post(format!(
-            "{REPORTING_BASE}/{package_name}/{metric_set}:query"
+            "{}/{package_name}/{metric_set}:query",
+            reporting_base()
         ))
         .bearer_auth(reporting_token)
         .json(&serde_json::json!({
@@ -1004,7 +1296,8 @@ pub async fn version_vitals_rates(
     pace.turn().await;
     let response: serde_json::Value = play_json(
         http.post(format!(
-            "{REPORTING_BASE}/{package_name}/{metric_set}:query"
+            "{}/{package_name}/{metric_set}:query",
+            reporting_base()
         ))
         .bearer_auth(reporting_token)
         .json(&serde_json::json!({
@@ -1154,7 +1447,8 @@ pub async fn top_error_issues(
     pace.turn().await;
     let response: serde_json::Value = play_json(
         http.get(format!(
-            "{REPORTING_BASE}/{package_name}/errorIssues:search"
+            "{}/{package_name}/errorIssues:search",
+            reporting_base()
         ))
         .query(&query)
         .bearer_auth(reporting_token),
@@ -1197,13 +1491,13 @@ mod tests {
             token: "token".to_string(),
             package_name: "com.example".to_string(),
             edit_id: "e1".to_string(),
-            api_base: API_BASE.to_string(),
-            upload_base: UPLOAD_BASE.to_string(),
+            api_base: play_api_base(),
+            upload_base: play_upload_base(),
         };
         let request = edits.commit_request(false).build().unwrap();
         assert_eq!(
             request.url().as_str(),
-            format!("{API_BASE}/com.example/edits/e1:commit")
+            format!("{}/com.example/edits/e1:commit", play_api_base())
         );
         let body = request.body().and_then(|body| body.as_bytes()).unwrap();
         assert_eq!(body, b"{}");
@@ -1521,6 +1815,8 @@ mod tests {
         let (base, server) = mock_play(vec![
             (200, r#"{"id":"e1"}"#),
             (503, "{}"),
+            // The first try left nothing behind.
+            (200, r#"{"bundles":[{"versionCode":41,"sha256":"00"}]}"#),
             (200, r#"{"versionCode":42}"#),
         ])
         .await;
@@ -1530,7 +1826,12 @@ mod tests {
             .unwrap();
         assert_eq!(edits.upload_bundle(&path).await.unwrap(), 42);
         let seen = server.await.unwrap();
-        for upload in &seen[1..] {
+        assert!(
+            seen[2]
+                .line
+                .starts_with("GET /com.example/edits/e1/bundles ")
+        );
+        for upload in [&seen[1], &seen[3]] {
             assert!(
                 upload
                     .line
@@ -1546,5 +1847,75 @@ mod tests {
             assert_eq!(upload.body_len, size);
         }
         let _ = tokio::fs::remove_file(&path).await;
+    }
+
+    #[tokio::test]
+    async fn a_silent_google_is_asked_again_only_for_what_nobody_waits_for() {
+        for (repeat, tries) in [
+            (Repeat::Never, 1),
+            (Repeat::UnlessSlow, 1),
+            (Repeat::Always, 2),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let silent = tokio::spawn(async move {
+                let mut open = Vec::new();
+                loop {
+                    open.push(listener.accept().await.unwrap());
+                    if open.len() > 5 {
+                        return;
+                    }
+                }
+            });
+            let http = reqwest::Client::builder()
+                .timeout(Duration::from_millis(100))
+                .build()
+                .unwrap();
+            let asked = std::cell::Cell::new(0);
+            let ask = || {
+                asked.set(asked.get() + 1);
+                Ok(http.post(&url))
+            };
+            assert!(play_send(ask, "ask", repeat, 2).await.is_err());
+            assert_eq!(asked.get(), tries);
+            silent.abort();
+        }
+    }
+}
+
+#[cfg(test)]
+mod token_uri_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_key_names_googles_token_endpoint() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let elsewhere = format!("http://{}/token", listener.local_addr().unwrap());
+        for token_uri in [elsewhere.as_str(), "http://oauth2.googleapis.com/token"] {
+            let key = serde_json::json!({
+                "client_email": "a@b.iam.gserviceaccount.com",
+                "private_key": "not read before the address is checked",
+                "token_uri": token_uri,
+            });
+            let error = request_access_token(&reqwest::Client::new(), &key.to_string(), "s")
+                .await
+                .err()
+                .expect("the key is refused");
+            assert!(
+                error.to_string().contains("token_uri is not Google's"),
+                "{token_uri}: {error:#}"
+            );
+        }
+        // Nothing connected.
+        let connected =
+            tokio::time::timeout(std::time::Duration::from_millis(200), listener.accept()).await;
+        assert!(connected.is_err());
+
+        let default = default_token_uri();
+        assert!(is_google_token_uri(&default, &default));
+        assert!(is_google_token_uri(
+            "https://accounts.google.com/o/oauth2/token",
+            &default
+        ));
     }
 }

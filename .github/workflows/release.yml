@@ -175,13 +175,10 @@ jobs:
   website:
     needs: [source, publish-release]
     uses: ./.github/workflows/website.yml
-    with:
-      revision: ${{ needs.source.outputs.commit }}
-      preview: ${{ contains(inputs.tag, '-') }}
 
   deploy:
     name: Deploy Pages
-    needs: [source, acceptance, release, publish-release, website, web, docs]
+    needs: [source, acceptance, release, publish-release, web, docs]
     env:
       DOCS_DIST: ${{ needs.docs.outputs.dist }}
       WEB_DIST: ${{ needs.web.outputs.dist }}
@@ -203,15 +200,6 @@ jobs:
             tools/require-current-release.sh
             tools/resolve-tag-commit.sh
             tools/deploy-pages-with-retry.sh
-            tools/stage-website.sh
-            tools/sync-install-scripts.sh
-            tools/release-lib.sh
-            tools/release-signing-key.pub
-            tools/website/
-            scripts/install.sh
-            scripts/uninstall.sh
-            scripts/google-key.sh
-            docker/compose.yaml
           sparse-checkout-cone-mode: false
           path: trusted
 
@@ -244,21 +232,6 @@ jobs:
           name: release-demo-dist-${{ needs.source.outputs.commit }}
           path: ${{ env.DEMO_DIST }}
 
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: contains(inputs.tag, '-')
-        with:
-          name: website-preview
-          path: dist/website
-
-      - name: Stage preview installer and routing
-        if: contains(inputs.tag, '-')
-        run: |
-          bash trusted/tools/stage-website.sh dist/website
-          # Pre-extraction tags deploy from their old Makefile path.
-          if [[ ! -f tools/website.commit ]]; then
-            mv dist/website apps/site/dist
-          fi
-
       - name: Keep the self-hosted Vite manifest off Pages
         run: |
           if [[ -d "$WEB_DIST/.vite" ]]; then
@@ -288,7 +261,6 @@ jobs:
           export PAGES_PROJECT_DOCS="oore-docs"
           export PAGES_PROJECT_WEB="oore-ci"
           export PAGES_PROJECT_DEMO="oore-demo"
-          export PAGES_PROJECT_SITE="oore"
           export PAGES_BRANCH="$pages_branch"
           PAGES_COMMIT_HASH="$RELEASE_COMMIT"
           export PAGES_COMMIT_HASH
@@ -296,7 +268,11 @@ jobs:
           export WRANGLER="./node_modules/.bin/wrangler"
 
           # Deploy serially so one release does not burst Cloudflare's Pages API.
-          bash trusted/tools/deploy-pages-with-retry.sh deploy-docs-dist
+          # publish-sites.yml puts docs.oore.build live from docs main, so a
+          # release only adds a channel preview of the docs it was built with.
+          if [ "$pages_branch" != "stable" ]; then
+            bash trusted/tools/deploy-pages-with-retry.sh deploy-docs-dist
+          fi
           bash trusted/tools/deploy-pages-with-retry.sh deploy-web-dist
 
           # Old deploy-demo-dist targets read the same path as deploy-web-dist.
@@ -305,12 +281,6 @@ jobs:
             mv "$DEMO_DIST" apps/web/dist
           fi
           bash trusted/tools/deploy-pages-with-retry.sh deploy-demo-dist
-
-          # Stable site publication stays behind the signed-installer job.
-          # Alpha and beta need a candidate preview for site acceptance.
-          if [ "$pages_branch" != "stable" ]; then
-            bash trusted/tools/deploy-pages-with-retry.sh deploy-site-dist
-          fi
 
   # Our Mac runners share one machine, so two jobs would only compete for its
   # cores and build every macro twice. One Cargo run builds both targets.
@@ -1059,6 +1029,31 @@ jobs:
           # Google makes no Android build tools for Linux on Arm.
           push runner oore-android linux/amd64
 
+      # Compose files in use name ghcr.io/oore-ci. Without this copy they
+      # would stay on the last image published there, with no error.
+      - name: Copy the images to their first address
+        if: steps.docker.outputs.build && github.repository_owner != 'oore-ci'
+        env:
+          FIRST_ADDRESS_TOKEN: ${{ secrets.OORE_CI_PACKAGES_TOKEN }}
+        run: |
+          set -euo pipefail
+          [[ -n "$FIRST_ADDRESS_TOKEN" ]] || {
+            echo '::error::Set OORE_CI_PACKAGES_TOKEN (write:packages), or installs using ghcr.io/oore-ci stop getting updates.'
+            exit 1
+          }
+          docker login ghcr.io --username devaryakjha --password-stdin <<< "$FIRST_ADDRESS_TOKEN"
+          case "$RELEASE_TAG" in
+            *-alpha.*) channel=alpha ;;
+            *-beta.*) channel=beta ;;
+            *) channel=latest ;;
+          esac
+          for image in oore oore-android; do
+            docker buildx imagetools create \
+              --tag "ghcr.io/oore-ci/$image:${RELEASE_TAG#v}" \
+              --tag "ghcr.io/oore-ci/$image:$channel" \
+              "ghcr.io/$GITHUB_REPOSITORY_OWNER/$image:${RELEASE_TAG#v}"
+          done
+
   release-index:
     name: Build release index
     needs: [source, publish-release]
@@ -1188,7 +1183,7 @@ jobs:
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: website-stable
+          name: website-dist
           path: trusted/dist/website
 
       - name: Stage protected installer and routing

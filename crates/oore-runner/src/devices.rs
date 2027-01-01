@@ -13,6 +13,8 @@ use oore_contract::pipeline_config::{DevicePlatform, DeviceSpec};
 
 /// Device state and failure screenshots, relative to the build workspace.
 pub(crate) const DEVICES_SUBDIR: &str = ".oore/devices";
+/// More than any device name; a build cannot make the runner read more.
+const DEVICE_NAME_LIMIT: u64 = 1024;
 pub(crate) const CAPTURES_SUBDIR: &str = ".oore/device-captures";
 
 const WRAPPER: &str = include_str!("device_wrapper.sh");
@@ -60,11 +62,14 @@ pub(crate) fn state_file(workspace: &Path, step_stem: &str) -> PathBuf {
 /// the wrapper recorded it in the host workspace. Falls back to the
 /// configured device when the wrapper never got that far.
 pub(crate) fn take_device_name(workspace: &Path, step_stem: &str, device: &DeviceSpec) -> String {
-    let path = workspace
-        .join(DEVICES_SUBDIR)
-        .join(format!("{step_stem}.device"));
-    let recorded = std::fs::read_to_string(&path).ok();
-    let _ = std::fs::remove_file(&path);
+    // The file is read without following a link anywhere in its path.
+    let recorded = crate::take_workspace_file(
+        workspace,
+        &format!("{DEVICES_SUBDIR}/{step_stem}.device"),
+        DEVICE_NAME_LIMIT,
+        true,
+    )
+    .and_then(|bytes| String::from_utf8(bytes).ok());
     recorded
         .map(|name| name.trim().to_string())
         .filter(|name| !name.is_empty())
@@ -275,10 +280,7 @@ esac
 
     fn executable(path: &Path, body: &str) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, body).unwrap();
-        let mut perms = std::fs::metadata(path).unwrap().permissions();
-        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
-        std::fs::set_permissions(path, perms).unwrap();
+        crate::test_support::write_script(path, body);
     }
 
     /// The Android lifecycle against a fake SDK: AVD in the workspace, a

@@ -42,6 +42,7 @@ use oore_ops::next::NextSteps;
 use oore_ops::pipeline::{CheckStoreReadiness, ListPipelines, ListWorkflows};
 use oore_ops::release::PromoteBuild;
 use oore_ops::tester::ShareBuild;
+use oore_ops::whoami::WhoAmI;
 use oore_runner::RunnerConfig;
 use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
@@ -51,6 +52,7 @@ use tokio::net::{TcpListener, UnixStream};
 
 mod admin_api;
 mod api_command;
+mod approval_commands;
 mod approval_wait;
 mod build_commands;
 mod build_logs;
@@ -60,6 +62,7 @@ mod device_login;
 mod find_command;
 mod help;
 mod here;
+mod import_command;
 mod init_command;
 mod install_lock;
 mod install_manifest;
@@ -69,6 +72,7 @@ mod managed_services;
 mod mcp_bridge;
 mod notes_commands;
 mod ops;
+mod people_commands;
 mod pipeline_credentials;
 mod release_commands;
 mod secret_commands;
@@ -198,8 +202,10 @@ enum Commands {
     Config(ConfigArgs),
     /// Check the host and selected build-platform toolchains
     Doctor(DoctorArgs),
-    /// Write a starter .oore.yaml for the Flutter app in a folder
+    /// Write a starter .oore.yaml for the app in a folder
     Init(WithJson<init_command::InitArgs>),
+    /// Write .oore.yaml from a Codemagic, Bitrise, GitHub Actions or fastlane setup, and list what is left to do
+    Import(import_command::ImportArgs),
     /// Validate repository pipeline files and list a pipeline's workflows
     Pipeline(PipelineArgs),
     /// List, start, follow and explain builds
@@ -211,6 +217,8 @@ enum Commands {
     Artifact(build_commands::ArtifactArgs),
     /// Call any Oore API operation, by method and path or by operation ID
     Api(api_command::ApiArgs),
+    #[command(about = WhoAmI::META.about)]
+    Whoami(ops::OpArgs<WhoAmI>),
     #[command(about = NextSteps::META.about)]
     Next(ops::OpArgs<NextSteps>),
     /// Connect an app to Google Play, the App Store or Firebase
@@ -228,12 +236,16 @@ enum Commands {
     Notes(notes_commands::NotesArgs),
     /// Create, list and revoke API tokens for agents and scripts
     Token(token_commands::TokenArgs),
+    /// Answer the calls that wait for a person: list, approve, deny
+    Approval(approval_commands::ApprovalArgs),
     /// Set, list and delete secrets for the instance, an app or a pipeline
     Secret(secret_commands::SecretArgs),
     /// List, add and remove an app's signing identities
     Signing(signing_commands::SigningArgs),
     /// Manage tester groups
     Tester(tester_commands::TesterArgs),
+    /// List, invite and disable users, and set what they may do
+    User(people_commands::UserArgs),
     /// Read and drive store releases, tracks and release freezes
     Release(release_commands::ReleaseArgs),
     #[command(about = PromoteBuild::META.about)]
@@ -857,6 +869,11 @@ enum ProjectSubcommand {
     List(ops::OpArgs<ListApps>),
     /// Add a repository as an app, with a pipeline for each Oore file in it
     Add(store_commands::AppAddArgs),
+    /// List, add and remove the people who can open an app
+    #[command(
+        after_help = "Changing them takes an owner, an admin, or a maintainer who is signed in. A maintainer's API token cannot."
+    )]
+    Member(people_commands::MemberArgs),
 }
 
 #[derive(Debug, Args)]
@@ -909,7 +926,8 @@ struct PipelineValidateArgs {
     /// the stored session.
     #[arg(long = "app", alias = "project", value_name = "APP")]
     app: Option<String>,
-    /// With --app, also look for secrets in this pipeline's scope.
+    /// With --app, also look for secrets in this pipeline's scope, and
+    /// check only the workflow it picks, with the settings it has for it.
     #[arg(long, value_name = "PIPELINE", requires = "app")]
     pipeline: Option<String>,
     #[command(flatten)]
@@ -956,8 +974,21 @@ struct PipelineMigrateArgs {
 }
 
 fn read_pipeline_config(path: &Path) -> anyhow::Result<oore_contract::RepositoryConfig> {
-    let raw =
-        fs::read_to_string(path).with_context(|| format!("failed to read {}", path.display()))?;
+    let raw = fs::read_to_string(path).map_err(|error| {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            return anyhow::Error::new(error).context(format!("failed to read {}", path.display()));
+        }
+        let message = format!("there is no pipeline file at {}", path.display());
+        cli_contract::CliError::new(
+            cli_contract::exit::NOT_FOUND,
+            "pipeline_file_not_found",
+            message,
+        )
+        .with_hint(
+            "Pass its path, run this in the app's repository, or write one with `oore init`.",
+        )
+        .into()
+    })?;
     parse_repository_config(&raw).map_err(anyhow::Error::msg)
 }
 
@@ -1887,10 +1918,16 @@ fn load_cli_config() -> anyhow::Result<CliConfigFile> {
     if !path.exists() {
         return Ok(CliConfigFile::default());
     }
-    let raw = fs::read_to_string(&path)
-        .with_context(|| format!("failed to read CLI config {}", path.display()))?;
-    serde_json::from_str::<CliConfigFile>(&raw)
-        .with_context(|| format!("failed to parse CLI config {}", path.display()))
+    // The file holds only the server's address and the sign-in, so deleting it
+    // always repairs it, also when another user of the machine owns it.
+    let broken = |what: &str| {
+        format!(
+            "failed to {what} CLI config {}. Delete that file, then run `oore login` again",
+            path.display()
+        )
+    };
+    let raw = fs::read_to_string(&path).with_context(|| broken("read"))?;
+    serde_json::from_str::<CliConfigFile>(&raw).with_context(|| broken("parse"))
 }
 
 fn save_cli_config(cfg: &CliConfigFile) -> anyhow::Result<PathBuf> {
@@ -2167,31 +2204,40 @@ async fn persist_trusted_proxy_settings(
     Ok(())
 }
 
+/// Makes `owner_email` the active owner. An account whose email differs only
+/// by letter case is the same person, as in the daemon's `upsert_owner`.
 async fn upsert_owner_user(
-    executor: impl sqlx::Executor<'_, Database = sqlx::Sqlite>,
+    connection: &mut sqlx::SqliteConnection,
     owner_email: &str,
     subject: &str,
     now: i64,
 ) -> anyhow::Result<()> {
-    let user_id = uuid::Uuid::new_v4().to_string();
-    sqlx::query(
-        "INSERT INTO users (id, email, oidc_subject, display_name, role, status, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, 'owner', 'active', ?5, ?5)
-         ON CONFLICT(email) DO UPDATE SET
-            oidc_subject = excluded.oidc_subject,
-            display_name = excluded.display_name,
-            role = 'owner',
-            status = 'active',
-            updated_at = excluded.updated_at",
+    let updated = sqlx::query(
+        "UPDATE users SET oidc_subject = ?2, display_name = ?1, role = 'owner', \
+            status = 'active', updated_at = ?3 \
+         WHERE id = (SELECT id FROM users WHERE lower(email) = lower(?1) \
+                     ORDER BY (email = ?1) DESC, rowid LIMIT 1)",
     )
-    .bind(&user_id)
     .bind(owner_email)
     .bind(subject)
-    .bind(owner_email)
     .bind(now)
-    .execute(executor)
+    .execute(&mut *connection)
     .await
-    .context("failed to create owner user")?;
+    .context("failed to create owner user")?
+    .rows_affected();
+    if updated == 0 {
+        sqlx::query(
+            "INSERT INTO users (id, email, oidc_subject, display_name, role, status, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?2, 'owner', 'active', ?4, ?4)",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(owner_email)
+        .bind(subject)
+        .bind(now)
+        .execute(&mut *connection)
+        .await
+        .context("failed to create owner user")?;
+    }
     Ok(())
 }
 
@@ -2380,7 +2426,7 @@ async fn handle_setup_init(args: SetupInitArgs, quiet: bool) -> anyhow::Result<(
         oidc_subject: Some(owner_subject.clone()),
         created_at: now,
     });
-    upsert_owner_user(&mut *transaction, &owner_email, &owner_subject, now).await?;
+    upsert_owner_user(&mut transaction, &owner_email, &owner_subject, now).await?;
     state.setup_state = SetupState::Ready;
     state.setup_session = None;
     state.bootstrap_token = None;
@@ -2791,16 +2837,48 @@ async fn handle_runner_invite(args: RunnerInviteArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn is_web_address(url: &str) -> bool {
+    url::Url::parse(url)
+        .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some())
+        && !url.starts_with('-')
+}
+
 /// Open a URL in the default browser (macOS-only in V1).
 fn open_browser(url: &str) -> bool {
+    // Only web addresses go to the browser.
+    if !is_web_address(url) {
+        return false;
+    }
     std::process::Command::new("open")
         .arg(url)
         .status()
         .is_ok_and(|status| status.success())
 }
 
+fn same_server(one: &url::Url, other: &url::Url) -> bool {
+    one.scheme() == other.scheme()
+        && one.host_str() == other.host_str()
+        && one.port_or_known_default() == other.port_or_known_default()
+}
+
 fn endpoint_http_client_builder(endpoint: &str) -> reqwest::ClientBuilder {
-    let builder = reqwest::Client::builder().default_headers(cli_contract::extra_headers());
+    let builder = reqwest::Client::builder()
+        .default_headers(cli_contract::extra_headers())
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            // The extra headers belong to this server, so a redirect to
+            // another one is not followed.
+            let stays = attempt
+                .previous()
+                .last()
+                .is_some_and(|previous| same_server(previous, attempt.url()));
+            if !stays {
+                attempt.stop()
+            } else if attempt.previous().len() > 10 {
+                attempt.error("too many redirects")
+            } else {
+                attempt.follow()
+            }
+        }));
     let bypass_system_proxies = url::Url::parse(endpoint).ok().is_some_and(|url| {
         matches!(url.scheme(), "http" | "https")
             && url.host_str().is_some_and(sys_util::is_loopback_host)
@@ -2981,7 +3059,7 @@ async fn send_daemon_json<T: serde::de::DeserializeOwned>(
     let response = request
         .send()
         .await
-        .with_context(|| format!("failed to reach daemon at {daemon_url}"))?;
+        .map_err(|error| cli_contract::CliError::unreachable(daemon_url, &error))?;
     read_daemon_json(response, daemon_url, parse_ctx, fail_prefix).await
 }
 
@@ -3074,7 +3152,7 @@ async fn fetch_runner_list(
         .bearer_auth(token)
         .send()
         .await
-        .with_context(|| format!("failed to reach daemon at {daemon_url}"))?;
+        .map_err(|error| cli_contract::CliError::unreachable(daemon_url, &error))?;
     if response.status() == reqwest::StatusCode::FORBIDDEN {
         return Ok(None);
     }
@@ -3770,7 +3848,7 @@ async fn handle_login(args: LoginArgs, quiet: bool) -> anyhow::Result<()> {
         })
         .send()
         .await
-        .with_context(|| format!("failed to reach daemon at {daemon_url}"))?;
+        .map_err(|error| cli_contract::CliError::unreachable(&daemon_url, &error))?;
 
     if !response.status().is_success() {
         let status = response.status();
@@ -4545,9 +4623,8 @@ async fn ensure_runner_service_config(
         anyhow::bail!("runner name must be between 1 and 255 characters");
     }
 
-    let capabilities: ManagedRunnerCapabilities =
-        serde_json::from_value(oore_runner::detect_capabilities().await)
-            .context("runner capabilities did not match the operator protocol")?;
+    let capabilities = managed_runner_capabilities(oore_runner::detect_capabilities().await)
+        .context("runner capabilities did not match the operator protocol")?;
     let response = call_idempotent_operator_once_more(
         &daemon_url,
         args.state_file.as_deref(),
@@ -5126,12 +5203,29 @@ fn handle_config_get(args: ConfigGetArgs) -> anyhow::Result<()> {
     }
 }
 
+/// What the operator protocol takes of the runner's capabilities. It is a
+/// closed document, and the runner reports the rest (its tools, Tart, the
+/// distribution) with its first heartbeat.
+fn managed_runner_capabilities(
+    mut detected: serde_json::Value,
+) -> serde_json::Result<ManagedRunnerCapabilities> {
+    if let Some(fields) = detected.as_object_mut() {
+        fields.retain(|name, _| {
+            matches!(
+                name.as_str(),
+                "os" | "os_version" | "arch" | "xcode_version" | "version" | "protocol_version"
+            )
+        });
+    }
+    serde_json::from_value(detected)
+}
+
 fn command_output(cmd: impl AsRef<std::ffi::OsStr>, args: &[&str]) -> Option<std::process::Output> {
     std::process::Command::new(cmd).args(args).output().ok()
 }
 
 fn command_version(cmd: impl AsRef<std::ffi::OsStr>, args: &[&str]) -> Option<String> {
-    command_output(cmd, args)
+    command_output(cmd.as_ref(), args)
         .filter(|out| out.status.success())
         .and_then(|out| {
             let bytes = if out.stdout.is_empty() {
@@ -5141,7 +5235,7 @@ fn command_version(cmd: impl AsRef<std::ffi::OsStr>, args: &[&str]) -> Option<St
             };
             String::from_utf8(bytes).ok()
         })
-        .and_then(|s| s.lines().next().map(|line| line.trim().to_string()))
+        .and_then(|output| oore_runner::version_line(cmd.as_ref(), &output))
 }
 
 fn doctor_check(
@@ -5220,13 +5314,46 @@ fn managed_runner_service_doctor_result(
     warn("managed runner service is not installed".to_string())
 }
 
+/// `state` is what `systemctl is-active` prints for the runner's unit.
+fn linux_runner_service_doctor_result(
+    systemd: bool,
+    installed: bool,
+    state: &str,
+) -> DoctorCheckResult {
+    let unit = linux_runner_service::UNIT_NAME;
+    let (status, detail, hint) = match state {
+        _ if !systemd => (
+            "skipped",
+            "this machine does not run systemd; a runner here runs with `oore runner start`"
+                .to_string(),
+            None,
+        ),
+        _ if !installed => (
+            "skipped",
+            "this machine has no runner service; `oore runner join` installs one".to_string(),
+            None,
+        ),
+        "active" => ("ok", format!("{unit} is running"), None),
+        state => (
+            "warning",
+            format!("{unit} is installed but not running (systemd says \"{state}\")"),
+            Some(
+                "run `sudo systemctl restart oore-runner.service`, then read `journalctl -u oore-runner.service`",
+            ),
+        ),
+    };
+    doctor_check("runner_service", status, Some(detail), hint)
+}
+
 fn add_managed_runner_service_check(checks: &mut Vec<DoctorCheckResult>) {
     if std::env::consts::OS != "macos" {
-        checks.push(doctor_check(
-            "runner_service",
-            "skipped",
-            Some("managed runner services are supported on macOS".to_string()),
-            None,
+        let state = command_output("systemctl", &["is-active", linux_runner_service::UNIT_NAME])
+            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+            .unwrap_or_default();
+        checks.push(linux_runner_service_doctor_result(
+            linux_runner_service::runs_systemd(),
+            linux_runner_service::unit_path().is_file(),
+            &state,
         ));
         return;
     }
@@ -5434,7 +5561,7 @@ fn run_doctor_checks(args: DoctorArgs) -> anyhow::Result<()> {
     for (name, fallback) in [
         (
             "flutter",
-            "not installed; host builds need it, VM builds use the image's",
+            "not installed; Flutter builds on the host need it, VM builds use the image's",
         ),
         (
             "tart",
@@ -6453,6 +6580,21 @@ fn sqlite_integrity_check(path: &Path) -> anyhow::Result<()> {
     })
 }
 
+/// Fails when the database was made with another key: the daemon would refuse
+/// to start on the pair. A database without a key check value passes.
+fn ensure_backup_key_matches(database: &Path, key: &Path) -> anyhow::Result<()> {
+    let key = fs::read(key).context("failed to read backup key")?;
+    run_sqlite_task(database, "ro", "SQLite snapshot", |pool| async move {
+        if let Some(check) = load_encryption_key_check(&pool).await? {
+            anyhow::ensure!(
+                key_check_matches(&check, &key),
+                "the encryption key does not match the database, so oored could not start with them"
+            );
+        }
+        Ok(())
+    })
+}
+
 fn unpack_backup(input: &Path, destination: &Path) -> anyhow::Result<BackupManifest> {
     let file = fs::File::open(input)
         .with_context(|| format!("failed to open backup {}", input.display()))?;
@@ -6565,6 +6707,8 @@ fn unpack_backup(input: &Path, destination: &Path) -> anyhow::Result<BackupManif
     }
     let database = destination.join(BACKUP_DATABASE_FILE);
     sqlite_integrity_check(&database)?;
+    ensure_backup_key_matches(&database, &destination.join(BACKUP_KEY_FILE))
+        .context("the backup cannot be restored")?;
     if archive_has_runner {
         let config =
             validate_private_staged_runner_config(&destination.join(BACKUP_MANAGED_RUNNER_FILE))?;
@@ -6608,6 +6752,8 @@ fn create_backup_archive_in_stage(
     let staged_key = stage.join(BACKUP_KEY_FILE);
     fs::copy(key, &staged_key).context("failed to copy encryption key into backup")?;
     set_private_permissions(&staged_key)?;
+    ensure_backup_key_matches(&snapshot, &staged_key)
+        .with_context(|| format!("cannot back up with encryption key {}", key.display()))?;
 
     let mut archive_has_runner = false;
     if let Some(managed_runner) = managed_runner.as_ref() {
@@ -11754,6 +11900,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 })
             }
         }
+        Commands::Import(args) => import_command::handle_import(args),
         Commands::Pipeline(pipeline) => match pipeline.command {
             PipelineSubcommand::Validate(args) => handle_pipeline_validate(args),
             PipelineSubcommand::Plan(args) => handle_pipeline_plan(args),
@@ -11764,9 +11911,11 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         },
         Commands::Notes(args) => block_on(notes_commands::handle_notes(args)),
         Commands::Token(args) => block_on(token_commands::handle(args)),
+        Commands::Approval(args) => block_on(approval_commands::handle(args)),
         Commands::Secret(args) => block_on(secret_commands::handle(args)),
         Commands::Signing(args) => block_on(signing_commands::handle(args)),
         Commands::Tester(args) => block_on(tester_commands::handle(args)),
+        Commands::User(args) => block_on(people_commands::handle_user(args)),
         Commands::Release(args) => block_on(release_commands::handle(args)),
         Commands::Promote(args) => block_on(ops::act(args)),
         Commands::Mcp(args) => block_on(mcp_bridge::handle(args)),
@@ -11788,6 +11937,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Commands::App(project) => match project.command {
             ProjectSubcommand::List(args) => block_on(ops::run(args)),
             ProjectSubcommand::Add(args) => block_on(store_commands::handle_app_add(args)),
+            ProjectSubcommand::Member(args) => block_on(people_commands::handle_member(args)),
         },
         Commands::Artifact(artifact) => match artifact.command {
             build_commands::ArtifactSubcommand::Download(args) => {
@@ -11795,6 +11945,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             }
         },
         Commands::Api(args) => block_on(api_command::handle_api(args)),
+        Commands::Whoami(args) => block_on(ops::run(args)),
         Commands::Next(args) => block_on(ops::run(args)),
         Commands::Store(args) => block_on(store_commands::handle_store(args)),
         Commands::Find(args) => find_command::handle_find(args),
@@ -11858,9 +12009,33 @@ fn run(cli: Cli) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use super::*;
+
+    #[test]
+    fn doctor_says_how_the_linux_runner_service_is() {
+        let status = |systemd, installed, state| {
+            let check = linux_runner_service_doctor_result(systemd, installed, state);
+            (check.status, check.install_hint.is_some())
+        };
+        assert_eq!(status(false, true, ""), ("skipped".to_string(), false));
+        assert_eq!(
+            status(true, false, "inactive"),
+            ("skipped".to_string(), false)
+        );
+        assert_eq!(status(true, true, "active"), ("ok".to_string(), false));
+        assert_eq!(status(true, true, "failed"), ("warning".to_string(), true));
+    }
+
+    /// The first run on a Mac enrolls the local runner with what it detects.
+    #[tokio::test]
+    async fn the_operator_protocol_takes_what_the_runner_detects() {
+        let detected = oore_runner::detect_capabilities().await;
+        let capabilities = managed_runner_capabilities(detected.clone()).unwrap();
+        assert_eq!(detected["os"], capabilities.os);
+        assert_eq!(detected["version"], capabilities.version);
+    }
 
     /// Commands that print no result to parse: a long-running service, a
     /// shell script, the MCP stdio bridge, and the hidden helpers updates
@@ -11948,6 +12123,50 @@ mod tests {
         .await
         .unwrap();
         pool
+    }
+
+    #[tokio::test]
+    async fn setup_makes_an_owner_of_the_account_known_in_another_letter_case() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::raw_sql(
+            "CREATE TABLE users (id TEXT PRIMARY KEY, email TEXT NOT NULL UNIQUE, \
+               oidc_subject TEXT NOT NULL UNIQUE, display_name TEXT, role TEXT NOT NULL, \
+               status TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+             INSERT INTO users VALUES ('old', 'Zed@example.com', 'invited:1', NULL, 'developer', 'invited', 1, 1);",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let mut connection = pool.acquire().await.unwrap();
+        let accounts =
+            async |connection: &mut sqlx::SqliteConnection| -> Vec<(String, String, String)> {
+                sqlx::query_as("SELECT id, role, status FROM users ORDER BY rowid")
+                    .fetch_all(connection)
+                    .await
+                    .unwrap()
+            };
+
+        upsert_owner_user(&mut connection, "zed@example.com", "local::zed", 9)
+            .await
+            .unwrap();
+        let owner = ("old".to_string(), "owner".to_string(), "active".to_string());
+        assert_eq!(
+            accounts(&mut connection).await,
+            std::slice::from_ref(&owner)
+        );
+
+        // Someone new gets an account of their own.
+        upsert_owner_user(&mut connection, "amy@example.com", "local::amy", 9)
+            .await
+            .unwrap();
+        let after = accounts(&mut connection).await;
+        assert_eq!(after.len(), 2);
+        assert_eq!(after[0], owner);
+        assert_eq!(after[1].1, "owner");
     }
 
     #[tokio::test]
@@ -12587,6 +12806,280 @@ mod tests {
         }
     }
 
+    /// Every file in `dir` with its bytes.
+    fn files_in(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .map(|path| (path.clone(), fs::read(&path).unwrap()))
+            .collect()
+    }
+
+    /// A backup of the fixture, and beside it the state of a daemon that wrote
+    /// on and was killed: its last rows are only in the write-ahead log.
+    async fn backup_and_later_state() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        use sqlx::{ConnectOptions, Connection};
+
+        let (dir, database, key) = backup_fixture().await;
+        let backup = dir.path().join("b.tar.gz");
+        let state = dir.path().join("state");
+        fs::create_dir(&state).unwrap();
+        {
+            let (database, backup) = (database.clone(), backup.clone());
+            in_background(move || create_backup_archive(&database, &key, &backup).unwrap()).await;
+        }
+        let mut daemon = SqliteConnectOptions::new()
+            .filename(&database)
+            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+            .connect()
+            .await
+            .unwrap();
+        sqlx::query("UPDATE lines SET content = 'later'")
+            .execute(&mut daemon)
+            .await
+            .unwrap();
+        for suffix in ["", "-wal"] {
+            fs::copy(
+                sqlite_sidecar_path(&database, suffix),
+                sqlite_sidecar_path(&state.join("oore.db"), suffix),
+            )
+            .unwrap();
+        }
+        daemon.close().await.unwrap();
+        fs::write(state.join("encryption.key"), [8u8; 32]).unwrap();
+        (dir, backup, state)
+    }
+
+    /// Unpacks `backup` and puts it in place of `database` and `key`.
+    fn restore(backup: &Path, database: &Path, key: &Path) -> anyhow::Result<()> {
+        let stage = restore_stage(database, ".restore-stage-").unwrap();
+        unpack_backup(backup, stage.path()).unwrap();
+        commit_prepared_backup_restore(stage.path(), database, key, false, false).map(|_| ())
+    }
+
+    #[tokio::test]
+    async fn a_backup_holds_what_was_committed_while_the_daemon_writes() {
+        use sqlx::{ConnectOptions, Connection};
+
+        let (dir, database, key) = backup_fixture().await;
+        let mut daemon = SqliteConnectOptions::new()
+            .filename(&database)
+            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+            .connect()
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO lines VALUES (5001, 'committed')")
+            .execute(&mut daemon)
+            .await
+            .unwrap();
+        let mut unfinished = daemon.begin().await.unwrap();
+        sqlx::query("DELETE FROM lines WHERE id <= 5000")
+            .execute(&mut *unfinished)
+            .await
+            .unwrap();
+
+        let unpacked = dir.path().join("unpacked");
+        fs::create_dir(&unpacked).unwrap();
+        {
+            let (backup, unpacked) = (dir.path().join("b.tar.gz"), unpacked.clone());
+            in_background(move || {
+                create_backup_archive(&database, &key, &backup).unwrap();
+                unpack_backup(&backup, &unpacked).unwrap();
+            })
+            .await;
+        }
+        unfinished.rollback().await.unwrap();
+
+        let copy = unpacked.join("oore.db");
+        assert_eq!(
+            query::<i64>(&copy, "SELECT count(*) FROM lines").await,
+            [5001]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_restore_brings_back_the_backup_and_nothing_written_since() {
+        const LATER: &str = "SELECT count(*) FROM lines WHERE content = 'later'";
+        let (_dir, backup, state) = backup_and_later_state().await;
+        let database = state.join("oore.db");
+        let key = state.join("encryption.key");
+        // Read a copy: opening the database itself would empty its log.
+        let copy = state.with_file_name("copy.db");
+        for suffix in ["", "-wal"] {
+            fs::copy(
+                sqlite_sidecar_path(&database, suffix),
+                sqlite_sidecar_path(&copy, suffix),
+            )
+            .unwrap();
+        }
+        assert_eq!(query::<i64>(&copy, LATER).await, [5000]);
+
+        {
+            let (database, key) = (database.clone(), key.clone());
+            in_background(move || restore(&backup, &database, &key).unwrap()).await;
+        }
+
+        // Neither the old log nor a leftover of the restore is there.
+        assert_eq!(
+            files_in(&state).into_keys().collect::<Vec<_>>(),
+            [key.clone(), database.clone()]
+        );
+        assert_eq!(fs::read(&key).unwrap(), [7u8; 32]);
+        assert_eq!(query::<i64>(&database, LATER).await, [0]);
+        assert_eq!(
+            query::<i64>(&database, "SELECT count(*) FROM lines").await,
+            [5000]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_restore_that_fails_leaves_the_state_as_it_was() {
+        let (dir, backup, state) = backup_and_later_state().await;
+        in_background(move || {
+            let database = state.join("oore.db");
+            let before = files_in(&state);
+
+            // Another key than the one the backup was made with.
+            let stage = dir.path().join("stage");
+            fs::create_dir(&stage).unwrap();
+            unpack_backup(&backup, &stage).unwrap();
+            fs::write(stage.join(BACKUP_KEY_FILE), [9u8; 32]).unwrap();
+            let changed = dir.path().join("changed.tar.gz");
+            let names = [BACKUP_DATABASE_FILE, BACKUP_KEY_FILE, BACKUP_MANIFEST_FILE];
+            write_backup_archive(&stage, &names, &changed).unwrap();
+            let key = state.join("encryption.key");
+            assert!(restore_verified_backup(&changed, &database, &key).is_err());
+            assert!(files_in(&state) == before);
+
+            // The database is staged, but the key cannot be.
+            let stage = restore_stage(&database, ".restore-stage-").unwrap();
+            unpack_backup(&backup, stage.path()).unwrap();
+            fs::remove_file(stage.path().join(BACKUP_KEY_FILE)).unwrap();
+            assert!(
+                commit_prepared_backup_restore(stage.path(), &database, &key, false, false)
+                    .is_err()
+            );
+            drop(stage);
+            assert!(files_in(&state) == before);
+
+            // The log is gone when its turn comes to move aside, after the
+            // database: here because the key was at the same path.
+            let log = sqlite_sidecar_path(&database, "-wal");
+            assert!(restore(&backup, &database, &log).is_err());
+            assert!(files_in(&state) == before);
+        })
+        .await;
+    }
+
+    /// Stores in `database` that its secrets are encrypted with `key`.
+    async fn check_key_with(database: &Path, key: &[u8]) {
+        let check = encrypt(
+            oore_contract::data_paths::ENCRYPTION_KEY_CHECK_PLAINTEXT,
+            key,
+        )
+        .unwrap();
+        let pool = SqlitePoolOptions::new()
+            .connect_with(SqliteConnectOptions::new().filename(database))
+            .await
+            .unwrap();
+        sqlx::raw_sql(
+            "CREATE TABLE IF NOT EXISTS encryption_key_check \
+             (id INTEGER PRIMARY KEY, check_ciphertext TEXT NOT NULL, created_at INTEGER NOT NULL); \
+             DELETE FROM encryption_key_check",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO encryption_key_check VALUES (1, ?1, 0)")
+            .bind(check)
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_backup_is_made_only_with_the_key_of_the_database() {
+        let (dir, database, key) = backup_fixture().await;
+        let backups = dir.path().join("backups");
+        let backup = backups.join("b.tar.gz");
+        let create = async || {
+            let (database, key, backup) = (database.clone(), key.clone(), backup.clone());
+            in_background(move || create_backup_archive(&database, &key, &backup)).await
+        };
+
+        check_key_with(&database, &[9u8; 32]).await;
+        let refused = create().await.expect_err("the key of another database");
+        assert!(
+            format!("{refused:#}").contains("does not match"),
+            "{refused:#}"
+        );
+        assert_eq!(files_in(&backups), BTreeMap::new());
+
+        // The key the database was made with, then a database from before the
+        // daemon stored a check.
+        check_key_with(&database, &[7u8; 32]).await;
+        for prepare in [
+            "SELECT 1",
+            "DELETE FROM encryption_key_check",
+            "DROP TABLE encryption_key_check",
+        ] {
+            query::<i64>(&database, prepare).await;
+            create().await.unwrap();
+            let archive = backup.clone();
+            in_background(move || {
+                let stage = tempfile::tempdir().unwrap();
+                unpack_backup(&archive, stage.path()).unwrap();
+            })
+            .await;
+            fs::remove_file(&backup).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_backup_with_the_key_of_another_database_is_never_restored() {
+        let (dir, backup, state) = backup_and_later_state().await;
+        // Made before backups were checked for this: whole, by its manifest.
+        let stage = dir.path().join("stage");
+        fs::create_dir(&stage).unwrap();
+        let mut manifest = {
+            let (backup, stage) = (backup.clone(), stage.clone());
+            in_background(move || unpack_backup(&backup, &stage).unwrap()).await
+        };
+        check_key_with(&stage.join(BACKUP_DATABASE_FILE), &[9u8; 32]).await;
+        in_background(move || {
+            manifest.files.insert(
+                BACKUP_DATABASE_FILE.to_string(),
+                sha256_file(&stage.join(BACKUP_DATABASE_FILE)).unwrap(),
+            );
+            fs::write(
+                stage.join(BACKUP_MANIFEST_FILE),
+                serde_json::to_vec(&manifest).unwrap(),
+            )
+            .unwrap();
+            let mismatched = dir.path().join("mismatched.tar.gz");
+            let names = [BACKUP_DATABASE_FILE, BACKUP_KEY_FILE, BACKUP_MANIFEST_FILE];
+            write_backup_archive(&stage, &names, &mismatched).unwrap();
+
+            let before = files_in(&state);
+            let restored = restore_verified_backup(
+                &mismatched,
+                &state.join("oore.db"),
+                &state.join("encryption.key"),
+            );
+            let verified = backup_verify(BackupVerifyArgs {
+                input: mismatched,
+                json: false,
+            });
+            assert!(files_in(&state) == before, "the current state was replaced");
+            for refused in [restored.map(|_| ()), verified] {
+                let error = refused.expect_err("a backup the daemon cannot start on");
+                assert!(format!("{error:#}").contains("does not match"), "{error:#}");
+            }
+        })
+        .await;
+    }
+
     #[test]
     fn a_backup_that_cannot_be_packed_leaves_no_partial_file() {
         let dir = tempfile::tempdir().unwrap();
@@ -13000,5 +13493,119 @@ mod tests {
         let failed = ask(address, "error=%3Cb%3E&state=s1").await;
         assert!(failed.contains("<p>&lt;b&gt;</p>"), "{failed}");
         assert!(wait.await.unwrap().is_err());
+    }
+}
+
+#[cfg(test)]
+mod open_browser_tests {
+    #[test]
+    fn only_a_web_address_is_opened() {
+        for url in [
+            "https://oore.example.com/device?code=AB",
+            "http://127.0.0.1:8787/setup",
+        ] {
+            assert!(super::is_web_address(url), "{url}");
+        }
+        for url in ["file:///tmp/page.html", "/tmp/page.html", "ssh://host", ""] {
+            assert!(!super::is_web_address(url), "{url}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod redirect_header_tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    /// Answers each connection with `answer` and sends what it was asked.
+    async fn serve(answer: String) -> (u16, tokio::sync::mpsc::UnboundedReceiver<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut asked = vec![0; 8192];
+                let read = stream.read(&mut asked).await.unwrap_or(0);
+                let _ = sender.send(String::from_utf8_lossy(&asked[..read]).to_lowercase());
+                let _ = stream.write_all(answer.as_bytes()).await;
+            }
+        });
+        (port, receiver)
+    }
+
+    fn client(endpoint: &str) -> reqwest::Client {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("x-proxy-secret", "s3cret".parse().unwrap());
+        super::endpoint_http_client_builder(endpoint)
+            .default_headers(headers)
+            .build()
+            .unwrap()
+    }
+
+    const OK: &str = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok";
+
+    fn redirect(to: &str) -> String {
+        format!(
+            "HTTP/1.1 302 Found\r\nlocation: {to}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+        )
+    }
+
+    #[tokio::test]
+    async fn a_redirect_to_another_server_is_not_followed() {
+        let (other, mut other_asked) = serve(OK.to_owned()).await;
+        // `localhost` and another port: another server both ways.
+        for target in [
+            format!("http://127.0.0.1:{other}/take"),
+            format!("http://localhost:{other}/take"),
+        ] {
+            let (first, mut first_asked) = serve(redirect(&target)).await;
+            let endpoint = format!("http://127.0.0.1:{first}");
+            let response = client(&endpoint)
+                .get(format!("{endpoint}/v1/builds"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 302, "{target}");
+            assert!(
+                first_asked
+                    .recv()
+                    .await
+                    .unwrap()
+                    .contains("x-proxy-secret: s3cret")
+            );
+            assert!(other_asked.try_recv().is_err(), "{target} was asked");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_redirect_on_the_same_server_is_followed_with_the_headers() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (sender, mut asked) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buffer = vec![0; 8192];
+                let read = stream.read(&mut buffer).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buffer[..read]).to_lowercase();
+                let answer = if request.starts_with("get /login") {
+                    OK.to_owned()
+                } else {
+                    redirect("/login")
+                };
+                let _ = sender.send(request);
+                let _ = stream.write_all(answer.as_bytes()).await;
+            }
+        });
+        let endpoint = format!("http://127.0.0.1:{port}");
+        let response = client(&endpoint)
+            .get(format!("{endpoint}/v1/builds"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        asked.recv().await.unwrap();
+        let second = asked.recv().await.unwrap();
+        assert!(second.starts_with("get /login"), "{second}");
+        assert!(second.contains("x-proxy-secret: s3cret"), "{second}");
     }
 }

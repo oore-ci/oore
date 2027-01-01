@@ -35,7 +35,8 @@ const MONITOR_BATCH_SIZE: i64 = 100;
 const RETENTION_BATCH_SIZE: usize = 100;
 const RETENTION_RUN_BUDGET_SECS: u64 = 30;
 const RETENTION_BACKLOG_RETRY_SECS: i64 = 60;
-const TERMINAL_BUILD_STATUSES: [&str; 4] = ["succeeded", "failed", "canceled", "timed_out"];
+pub(crate) const TERMINAL_BUILD_STATUSES: [&str; 4] =
+    ["succeeded", "failed", "canceled", "timed_out"];
 
 /// Whether release `r` keeps its build: still in progress, or the newest
 /// complete release on its store track, which is the version users get.
@@ -736,7 +737,7 @@ async fn collect_retention_candidates(
                 pool,
                 project_id,
                 &eligible,
-                now - max_age_days * 86400,
+                now.saturating_sub(max_age_days.saturating_mul(86400)),
                 RETENTION_BATCH_SIZE,
             )
             .await?,
@@ -1490,6 +1491,37 @@ mod tests {
         assert_eq!(build_status(&pool, "b1").await, None);
     }
 
+    #[tokio::test]
+    async fn a_log_goes_with_its_build_and_not_with_the_files() {
+        // The count limit leaves only the newest build, b4.
+        for (target, left) in [
+            ("artifacts_only", &["b1", "b2", "b3", "b4"][..]),
+            ("full", &["b4"]),
+        ] {
+            let pool = pool().await;
+            sqlx::query(
+                "INSERT INTO build_logs (id, build_id, sequence, content, created_at) \
+                 SELECT id, id, 1, 'line', 0 FROM builds",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            set_policy(&pool, "count", target).await;
+            cleanup(&pool).await;
+            let logs: Vec<String> =
+                sqlx::query_scalar("SELECT build_id FROM build_logs ORDER BY build_id")
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(logs, left, "{target}");
+            let files: Vec<String> = sqlx::query_scalar("SELECT build_id FROM artifacts")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+            assert_eq!(files, ["b4"], "{target}");
+        }
+    }
+
     async fn statuses(pool: &SqlitePool) -> Vec<(String, String, Option<String>)> {
         sqlx::query_as("SELECT id, status, expired_from FROM builds ORDER BY build_number")
             .fetch_all(pool)
@@ -1722,5 +1754,184 @@ mod tests {
         assert!(!dir.path().join("artifacts/b4/late.ipa").exists());
         assert_eq!(state("recent").await.unwrap(), "pending");
         assert!(dir.path().join("artifacts/b4/recent.ipa").exists());
+    }
+
+    /// Two apps, each with a build and its file from 40, 20, 10 and 1 days
+    /// ago, named like `p1-40`.
+    async fn two_apps() -> (
+        crate::store::test_db::TestDaemon,
+        Arc<RwLock<StorageBackend>>,
+        tempfile::TempDir,
+    ) {
+        let daemon = crate::store::test_db::TestDaemon::start_with_setup(
+            &[
+                "INSERT INTO users (id, email, oidc_subject, role, created_at, updated_at) \
+                 VALUES ('admin', 'a@example.com', 'a', 'admin', 0, 0)",
+                "INSERT INTO projects (id, name, created_by, created_at, updated_at) \
+                 VALUES ('p1', 'Kite', 'admin', 0, 0), ('p2', 'Coin', 'admin', 0, 0)",
+                "INSERT INTO pipelines (id, project_id, name, created_at, updated_at) \
+                 VALUES ('p1', 'p1', 'Release', 0, 0), ('p2', 'p2', 'Release', 0, 0)",
+            ],
+            Some(None),
+        )
+        .await;
+        let (storage, dir) = folder();
+        for project in ["p1", "p2"] {
+            for days in [40, 20, 10, 1_i64] {
+                let id = format!("{project}-{days}");
+                sqlx::query(
+                    "INSERT INTO builds (id, project_id, pipeline_id, build_number, status, \
+                     trigger_type, queued_at, finished_at, created_at, updated_at) \
+                     VALUES (?1, ?2, ?2, 100 - ?3, 'succeeded', 'manual', ?4, ?4, ?4, ?4)",
+                )
+                .bind(&id)
+                .bind(project)
+                .bind(days)
+                .bind(now_unix() - days * DAY)
+                .execute(&daemon.pool)
+                .await
+                .unwrap();
+                sqlx::query(
+                    "INSERT INTO artifacts (id, build_id, name, file_path, file_size, created_at) \
+                     VALUES (?1, ?1, 'app.aab', ?1, 100, 0)",
+                )
+                .bind(&id)
+                .execute(&daemon.pool)
+                .await
+                .unwrap();
+                storage
+                    .put_object(&id, vec![0; 100], "application/octet-stream")
+                    .await
+                    .unwrap();
+            }
+        }
+        (daemon, Arc::new(RwLock::new(storage)), dir)
+    }
+
+    #[tokio::test]
+    async fn cleanup_deletes_exactly_what_each_apps_limits_say() {
+        const ALL: [&str; 8] = [
+            "p1-1", "p1-10", "p1-20", "p1-40", "p2-1", "p2-10", "p2-20", "p2-40",
+        ];
+        let (daemon, storage, dir) = two_apps().await;
+        let token = daemon.session("admin").await;
+        let send = async |method: &str, path: &str, body: Option<serde_json::Value>| {
+            let (status, answer) = daemon.request(method, Some(&token), path, body).await;
+            assert_eq!(status, 200, "{method} {path}: {answer}");
+            answer
+        };
+        // The builds left after a run; their files must be the ones left too.
+        let left_after_a_run = async || -> Vec<String> {
+            run_retention_cleanup(&daemon.pool, &storage).await.unwrap();
+            let builds: Vec<String> = sqlx::query_scalar("SELECT id FROM builds ORDER BY id")
+                .fetch_all(&daemon.pool)
+                .await
+                .unwrap();
+            let mut files: Vec<String> = std::fs::read_dir(dir.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            files.sort();
+            assert_eq!(files, builds);
+            builds
+        };
+        let policy = |enabled: bool, dry_run: bool| {
+            Some(serde_json::json!({
+                "enabled": enabled, "dry_run": dry_run,
+                "max_age_days": 15, "cleanup_target": "full",
+            }))
+        };
+        let instance = "/v1/settings/retention";
+        let last_cleanup = "/v1/settings/retention/last-cleanup";
+
+        send("PUT", instance, policy(false, false)).await;
+        assert_eq!(left_after_a_run().await, ALL);
+        assert!(send("GET", last_cleanup, None).await["last_cleanup"].is_null());
+
+        // p2 keeps its builds longer than the instance says.
+        let own = serde_json::json!({ "max_age_days": 30 });
+        send("PUT", "/v1/projects/p2/retention", Some(own)).await;
+        send("PUT", instance, policy(true, true)).await;
+        assert_eq!(left_after_a_run().await, ALL);
+        let report = &send("GET", last_cleanup, None).await["last_cleanup"];
+        assert_eq!(report["dry_run"], true);
+        assert_eq!(report["builds_expired"], 3);
+        assert_eq!(report["bytes_reclaimed"], 300);
+
+        send("PUT", instance, policy(true, false)).await;
+        assert_eq!(
+            left_after_a_run().await,
+            ["p1-1", "p1-10", "p2-1", "p2-10", "p2-20"]
+        );
+
+        // Without limits of its own, p2 follows the instance again.
+        let answer = send("DELETE", "/v1/projects/p2/retention", None).await;
+        assert_eq!(answer["effective"]["max_age_days"], 15);
+        assert_eq!(left_after_a_run().await, ["p1-1", "p1-10", "p2-1", "p2-10"]);
+    }
+
+    #[tokio::test]
+    async fn builds_that_have_not_ended_are_never_cleaned_up() {
+        for limit in ["age", "count", "size"] {
+            for target in ["artifacts_only", "full"] {
+                let pool = pool().await;
+                sqlx::query(
+                    "UPDATE builds SET finished_at = NULL, \
+                     status = CASE id WHEN 'b1' THEN 'running' ELSE 'queued' END \
+                     WHERE id IN ('b1', 'b2')",
+                )
+                .execute(&pool)
+                .await
+                .unwrap();
+                set_policy(&pool, limit, target).await;
+                cleanup(&pool).await;
+                assert_eq!(
+                    statuses(&pool).await[..2],
+                    [row("b1", "running", None), row("b2", "queued", None)],
+                    "{limit} limit, {target} cleanup"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_age_limit_no_build_can_reach_deletes_nothing() {
+        // Stored before the API refused such numbers. The second is the first
+        // whose cutoff wraps around into the future.
+        for days in [i64::MAX, 106_751_991_188_120, 36_501] {
+            for table in ["retention_policy", "project_retention_overrides"] {
+                let (daemon, storage, dir) = two_apps().await;
+                let instance_days = if table == "retention_policy" {
+                    days
+                } else {
+                    30
+                };
+                sqlx::query(
+                    "INSERT INTO retention_policy (id, enabled, max_age_days, cleanup_target, \
+                     created_at, updated_at) VALUES (1, 1, ?1, 'full', 0, 0)",
+                )
+                .bind(instance_days)
+                .execute(&daemon.pool)
+                .await
+                .unwrap();
+                if table == "project_retention_overrides" {
+                    sqlx::query(
+                        "INSERT INTO project_retention_overrides (project_id, max_age_days, \
+                         created_at, updated_at) VALUES ('p1', ?1, 0, 0), ('p2', ?1, 0, 0)",
+                    )
+                    .bind(days)
+                    .execute(&daemon.pool)
+                    .await
+                    .unwrap();
+                }
+                run_retention_cleanup(&daemon.pool, &storage).await.unwrap();
+                let builds: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM builds")
+                    .fetch_one(&daemon.pool)
+                    .await
+                    .unwrap();
+                assert_eq!(builds, 8, "{table} {days}");
+                assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 8);
+            }
+        }
     }
 }

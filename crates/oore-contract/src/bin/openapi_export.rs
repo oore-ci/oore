@@ -792,7 +792,7 @@ define_api! {
             delete delete_project "/v1/projects/{project_id}" => "Delete project",
                 params = [project_id],
                 res = [(200, OkResponse, "Project deleted"), e404, err(409, "Project has active builds")];
-            get detect_project_app "/v1/projects/{project_id}/app-detection" => "Detect the app in the repository" | "Reads `pubspec.yaml`, the platform folders and Oore config files on\nthe project's default branch through its source provider, so the web\nUI can propose the app's first pipelines.",
+            get detect_project_app "/v1/projects/{project_id}/app-detection" => "Detect the app in the repository" | "Reads `pubspec.yaml`, `package.json` or the Gradle settings, the\nplatform folders and Oore config files on the project's default\nbranch through its source provider, so the web UI can propose the\napp's first pipelines.",
                 params = [project_id],
                 res = [(200, ProjectAppDetection, "What Oore found in the repository"), err(403, "Read permission required"), err(404, "Project or project source not found"), err(502, "Source provider request failed")];
             put add_project_favorite "/v1/projects/{project_id}/favorite" => "Pin an app" | "Pins the app for the signed-in person: it sorts first in the app\nlist, and its store releases reach their notifications.",
@@ -1123,7 +1123,7 @@ define_api! {
                 res = [(200, BuildAnalysisResponse, "Analyzer summary"), e404_build];
         }
         tag "Releases" {
-            get get_store_vitals "/v1/store-vitals" => "Get crash rates and other store vitals" | "Google Play crash and ANR rates with top issues and rates per app\nversion, and App Store hang rate and launch time, for every app the caller's projects released to a\nstore. The daemon reads the stores every few hours with the projects'\npublishing credentials and serves its latest copy.",
+            get get_store_vitals "/v1/store-vitals" => "Get crash rates and other store vitals" | "Google Play crash and ANR rates with top issues, rates per app version\nand the devices that have each version installed, and App Store hang rate and launch time, for every app the caller's projects released to a\nstore. The daemon reads the stores every few hours with the projects'\npublishing credentials and serves its latest copy.",
                 res = [(200, StoreVitalsResponse, "Store vitals")];
             post refresh_store_vitals "/v1/store-vitals/refresh" => "Refresh store vitals" | "Asks the daemon to read the stores now for the caller's apps, for\nexample right after granting a missing permission. Waits up to 20\nseconds for the reads and returns what has been read by then. Apps read\nin the last 30 seconds are not read again. One call reads up to 20 store\nentries; `refresh` in the answer says how many were read and how many wait.\nWith `wait: false` it answers at once and reads every app, its Firebase\napps and its store releases in the background; the `store` event says\nwhen each is read.",
                 body = (Option<RefreshStoreVitalsRequest>, "Optional app"),

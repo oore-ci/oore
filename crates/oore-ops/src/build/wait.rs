@@ -126,6 +126,7 @@ impl Op for WaitForBuild {
         let mut headline_told = String::new();
         let mut steps = Steps::default();
         let mut build = self.fetch(cx, id, None).await?;
+        let mut misses = 0;
         loop {
             let headline = headline(&build);
             if headline != headline_told {
@@ -150,7 +151,13 @@ impl Op for WaitForBuild {
             }
             let pause = cx.poll.min(left);
             if steps.follow(cx, &build, pause).await? {
-                build = self.fetch(cx, id, None).await?;
+                build = match self.fetch(cx, id, None).await {
+                    Err(error) if passes(&error, &mut misses) => build,
+                    answer => {
+                        misses = 0;
+                        answer?
+                    }
+                };
                 continue;
             }
             // The daemon holds the request until the build changes. One that
@@ -158,8 +165,11 @@ impl Op for WaitForBuild {
             let started = Instant::now();
             let seen = build.updated_at;
             build = match self.fetch(cx, id, Some((left.min(HOLD), seen))).await {
-                Err(error) if error.status == Some(429) => build,
-                answer => answer?,
+                Err(error) if error.status == Some(429) || passes(&error, &mut misses) => build,
+                answer => {
+                    misses = 0;
+                    answer?
+                }
             };
             if build.updated_at == seen && !self.is_done(&build) {
                 tokio::time::sleep(pause.saturating_sub(started.elapsed())).await;
@@ -223,6 +233,21 @@ impl Op for WaitForBuild {
             message: headline(out.build()),
         })
     }
+}
+
+/// Server errors in a row that a wait sits out. A busy server answers 500
+/// for a moment, and a wait of half an hour should not end on that.
+const MISSES_ALLOWED: u32 = 5;
+
+/// Whether a failed lookup is one to ask again after: the server's own
+/// trouble, and not yet too many in a row.
+fn passes(error: &OpError, misses: &mut u32) -> bool {
+    let servers = error.status.is_some_and(|status| status >= 500);
+    if servers && *misses < MISSES_ALLOWED {
+        *misses += 1;
+        return true;
+    }
+    false
 }
 
 impl WaitForBuild {
@@ -339,11 +364,15 @@ mod tests {
         }
     }
 
+    /// A `quiet` event is a log that stays open with nothing new in it.
     struct Told(VecDeque<ServerEvent>);
 
     impl Events for Told {
         fn next(&mut self) -> BoxFuture<'_, Option<ServerEvent>> {
-            Box::pin(std::future::ready(self.0.pop_front()))
+            match self.0.pop_front() {
+                Some(event) if event.event == "quiet" => Box::pin(std::future::pending()),
+                event => Box::pin(std::future::ready(event)),
+            }
         }
     }
 
@@ -355,9 +384,15 @@ mod tests {
                 1 => builds[0].clone(),
                 _ => builds.pop_front().unwrap(),
             };
-            Box::pin(std::future::ready(Ok(
-                json!({"build": build, "events": []}),
-            )))
+            // A null in the script is a server that could not answer.
+            let answer = if build.is_null() {
+                let mut error = OpError::new("store_error", "Failed to fetch build events");
+                error.status = Some(500);
+                Err(error)
+            } else {
+                Ok(json!({"build": build, "events": []}))
+            };
+            Box::pin(std::future::ready(answer))
         }
 
         fn events(&self, _: Request, _: Option<i64>) -> BoxFuture<'_, Option<Box<dyn Events>>> {
@@ -434,6 +469,62 @@ mod tests {
                 "/v1/builds/b1?wait=50&since_updated_at=2",
             ]
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_server_error_or_two_does_not_end_the_wait() {
+        // As a busy daemon answered 500 once, nine minutes into a build. The
+        // wait looks the build up one way while it follows the live log, and
+        // another way without a log to follow.
+        for log_is_open in [false, true] {
+            let api = Script::new(vec![
+                build("running", 1),
+                Value::Null,
+                Value::Null,
+                build("succeeded", 2),
+            ]);
+            if log_is_open {
+                let quiet = || ServerEvent {
+                    event: "quiet".into(),
+                    data: String::new(),
+                    id: None,
+                };
+                *api.events.lock().unwrap() = [[quiet(), quiet(), quiet()].into()].into();
+            }
+            let (out, _) = run(&wait(false), &api, None).await;
+            assert!(matches!(out, Waited::Settled { .. }));
+        }
+
+        // Errors that are far apart are never "in a row", with or without a
+        // log to follow.
+        for log_is_open in [false, true] {
+            let mut answers = Vec::new();
+            for change in 1..=(MISSES_ALLOWED as i64 + 1) {
+                answers.extend([build("running", change), Value::Null]);
+            }
+            answers.push(build("succeeded", 99));
+            let api = Script::new(answers);
+            if log_is_open {
+                let quiet = |_| ServerEvent {
+                    event: "quiet".into(),
+                    data: String::new(),
+                    id: None,
+                };
+                *api.events.lock().unwrap() = [(0..40).map(quiet).collect()].into();
+            }
+            let (out, _) = run(&wait(false), &api, None).await;
+            assert!(matches!(out, Waited::Settled { .. }), "{log_is_open}");
+        }
+
+        // A server that stays down is still an error.
+        let mut misses = 0;
+        let mut down = OpError::new("store_error", "down");
+        down.status = Some(503);
+        assert!((0..MISSES_ALLOWED).all(|_| passes(&down, &mut misses)));
+        assert!(!passes(&down, &mut misses));
+        let mut missing = OpError::new("not_found", "Build not found");
+        missing.status = Some(404);
+        assert!(!passes(&missing, &mut 0));
     }
 
     #[tokio::test(start_paused = true)]

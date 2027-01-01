@@ -12,7 +12,7 @@ use crate::admin_api::{
     self, SecretSource, api_url, call, confirm, decode, format_time, get, print_json,
 };
 use crate::build_commands::{Api, ApiConnectionArgs};
-use crate::cli_contract::CliError;
+use crate::cli_contract::{CliError, check_usage};
 use crate::ops;
 
 #[derive(Debug, Args)]
@@ -180,7 +180,7 @@ async fn list(args: SecretListArgs) -> anyhow::Result<()> {
 
 async fn set(args: SecretSetArgs) -> anyhow::Result<()> {
     let name = args.name.trim();
-    anyhow::ensure!(!name.is_empty(), "the secret name must not be empty");
+    check_usage(!name.is_empty(), "the secret name must not be empty")?;
     let source = match (&args.file, &args.from_env) {
         (Some(path), _) => SecretSource::File(path),
         (None, Some(var)) => SecretSource::Env(var),

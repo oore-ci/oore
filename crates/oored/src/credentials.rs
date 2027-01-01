@@ -153,14 +153,17 @@ impl AccountUse {
                 (secret.id == self.secret || secret.name == self.secret)
                     && Some(secret.id.as_str()) != without
             })
-            .filter(|secret| match secret.scope {
-                Scope::Instance => true,
-                Scope::Project => secret.project_id.as_ref() == Some(&self.project_id),
-                Scope::Pipeline => {
-                    self.pipeline_id.is_some() && secret.pipeline_id == self.pipeline_id
-                }
-            })
+            .filter(|secret| self.sees(secret))
             .max_by_key(|secret| secret.scope)
+    }
+
+    /// Whether a secret of the right name is in reach of this use.
+    fn sees(&self, secret: &SecretPlace) -> bool {
+        match secret.scope {
+            Scope::Instance => true,
+            Scope::Project => secret.project_id.as_ref() == Some(&self.project_id),
+            Scope::Pipeline => self.pipeline_id.is_some() && secret.pipeline_id == self.pipeline_id,
+        }
     }
 }
 
@@ -245,6 +248,51 @@ fn users_of(
         })
         .map(AccountUse::describe)
         .collect()
+}
+
+/// What every secret is used by, in the order of `secrets`. The same answers
+/// as `users_of(secret, secrets, uses, false)` for each, with each use
+/// resolved once through an index instead of once per secret: a list of all
+/// apps otherwise costs secrets x uses x secrets.
+fn users_of_each(secrets: &[SecretPlace], uses: &[AccountUse]) -> Vec<Vec<CredentialUse>> {
+    use std::collections::{HashMap, HashSet};
+    let mut named: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (index, secret) in secrets.iter().enumerate() {
+        named.entry(secret.id.as_str()).or_default().push(index);
+        if secret.name != secret.id {
+            named.entry(secret.name.as_str()).or_default().push(index);
+        }
+    }
+    // Candidates stay in the order of `secrets`, so a tie between equal
+    // scopes goes to the same secret as in `AccountUse::reads`.
+    let read: Vec<Option<usize>> = uses
+        .iter()
+        .map(|using| {
+            named
+                .get(using.secret.as_str())
+                .into_iter()
+                .flatten()
+                .copied()
+                .filter(|&index| using.sees(&secrets[index]))
+                // The last of the narrowest, as `max_by_key` picks.
+                .max_by_key(|&index| (secrets[index].scope, index))
+        })
+        .collect();
+    let app_reads: HashSet<(&str, usize)> = uses
+        .iter()
+        .zip(&read)
+        .filter(|(using, _)| using.pipeline_id.is_none() && !using.firebase)
+        .filter_map(|(using, read)| read.map(|index| (using.project_id.as_str(), index)))
+        .collect();
+    let mut users: Vec<Vec<CredentialUse>> = vec![Vec::new(); secrets.len()];
+    for (using, read) in uses.iter().zip(&read) {
+        let Some(index) = *read else { continue };
+        if using.follows_app && app_reads.contains(&(using.project_id.as_str(), index)) {
+            continue;
+        }
+        users[index].push(using.describe());
+    }
+    users
 }
 
 /// "Google Play for Coin", "the pipeline Coin Release".
@@ -375,10 +423,14 @@ async fn list(state: &AppState, holder: Holder<'_>) -> anyhow::Result<ListCreden
         Holder::Organization | Holder::Everyone => secret_places(pool, Holder::Everyone).await?,
     };
     let uses = account_uses(pool, holder.app()).await?;
+    let mut users = users_of_each(&seen, &uses).into_iter();
     let mut credentials: Vec<Credential> = seen
         .iter()
-        .filter(|secret| !matches!(holder, Holder::Organization) || secret.scope == Scope::Instance)
-        .map(|secret| {
+        .map(|secret| (secret, users.next().unwrap_or_default()))
+        .filter(|(secret, _)| {
+            !matches!(holder, Holder::Organization) || secret.scope == Scope::Instance
+        })
+        .map(|(secret, used_by)| {
             let email = account_email(secret, &state.encryption_key);
             Credential {
                 id: secret.id.clone(),
@@ -401,7 +453,7 @@ async fn list(state: &AppState, holder: Holder<'_>) -> anyhow::Result<ListCreden
                     && seen
                         .iter()
                         .any(|other| other.scope == Scope::Project && other.name == secret.name),
-                used_by: users_of(secret, &seen, &uses, false),
+                used_by,
                 named_in: Vec::new(),
                 created_at: secret.created_at,
                 updated_at: secret.updated_at,
@@ -433,6 +485,9 @@ pub async fn list_instance_credentials(
     Query(query): Query<InstanceCredentialsQuery>,
 ) -> ApiResult<ListCredentialsResponse> {
     check_permission(&state.enforcer, &auth.0.role, "instance_settings", "read").await?;
+    if query.apps && crate::session::current_project_limit().is_some() {
+        return Err(crate::rbac::limited_to_apps());
+    }
     let holder = if query.apps {
         Holder::Everyone
     } else {

@@ -37,6 +37,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt};
 use zeroize::Zeroize;
 
 mod analyzer;
+mod android_outputs;
 mod app_store_preflight;
 mod app_store_upload;
 mod caches;
@@ -47,10 +48,11 @@ mod log_upload;
 mod metrics;
 mod publish;
 mod repository_notes;
+mod store_images;
 mod tart;
 mod test_reports;
 mod toolchain;
-pub use toolchain::android_sdk_root;
+pub use toolchain::{android_sdk_root, version_line};
 
 use ios_entitlements::{Entitlements, ProjectSettings};
 use log_upload::{LogUpload, LogWriter};
@@ -367,8 +369,20 @@ fn prepare_runner_workspace_root() -> anyhow::Result<PathBuf> {
     fs::canonicalize(&path).context("failed to resolve runner workspace root")
 }
 
+/// The shell that runs a pipeline's commands. On a Mac `/bin/sh` is bash.
+/// On most Linux systems it is dash, which stops at `[[`, `source` and
+/// arrays, so the same file would build on one runner and not the other.
+fn repository_shell() -> &'static str {
+    const BASH: &str = "/bin/bash";
+    if cfg!(target_os = "linux") && Path::new(BASH).exists() {
+        BASH
+    } else {
+        "/bin/sh"
+    }
+}
+
 fn repository_shell_command(script: &str, workspace: &Path) -> tokio::process::Command {
-    let mut command = tokio::process::Command::new("/bin/sh");
+    let mut command = tokio::process::Command::new(repository_shell());
     command
         .args(["-c", script])
         .current_dir(workspace)
@@ -377,6 +391,22 @@ fn repository_shell_command(script: &str, workspace: &Path) -> tokio::process::C
         // the script started, not just the shell.
         .process_group(0);
     command
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod shell_tests {
+    use super::repository_shell_command;
+
+    #[tokio::test]
+    async fn a_linux_runner_runs_what_a_mac_runner_does() {
+        let dir = std::env::temp_dir();
+        let script = "[[ a == a ]] && list=(one two) && test \"${list[1]}\" = two";
+        let status = repository_shell_command(script, &dir)
+            .status()
+            .await
+            .unwrap();
+        assert!(status.success());
+    }
 }
 
 /// Stops a step: SIGTERM to its process group, then SIGKILL to whatever is
@@ -890,38 +920,37 @@ fn android_signing_prepared_marker(source: &str, variant: AndroidSigningBuildTyp
     )
 }
 
-fn is_android_flutter_build_command(command: &str) -> bool {
-    let trimmed = command.trim_start();
-    trimmed.starts_with("flutter build apk") || trimmed.starts_with("flutter build appbundle")
+/// The managed keys of a build, by build type.
+#[derive(Debug, Default)]
+struct AndroidSigningKeys {
+    debug: Option<AndroidSigningInputs>,
+    release: Option<AndroidSigningInputs>,
 }
 
-fn android_signing_variant_for_command(command: &str) -> Option<AndroidSigningBuildType> {
-    is_android_flutter_build_command(command).then(|| {
-        if command.contains("--debug") {
-            AndroidSigningBuildType::Debug
-        } else {
-            AndroidSigningBuildType::Release
-        }
-    })
-}
+impl AndroidSigningKeys {
+    fn from_response(response: &RunnerAndroidSigningResponse) -> anyhow::Result<Self> {
+        let inputs = |profile: &Option<RunnerAndroidSigningProfile>| {
+            profile
+                .as_ref()
+                .map(signing_inputs_from_runner_profile)
+                .transpose()
+        };
+        Ok(Self {
+            debug: inputs(&response.debug)?,
+            release: inputs(&response.release)?,
+        })
+    }
 
-fn determine_android_signing_variant(
-    build_commands: &[String],
-) -> anyhow::Result<Option<AndroidSigningBuildType>> {
-    let mut current: Option<AndroidSigningBuildType> = None;
-    for variant in build_commands
-        .iter()
-        .filter_map(|cmd| android_signing_variant_for_command(cmd))
-    {
-        match current {
-            None => current = Some(variant),
-            Some(existing) if existing == variant => {}
-            Some(_) => anyhow::bail!(
-                "mixed Android build variants detected in one build (debug and release). Use one variant per pipeline run."
-            ),
+    fn get(&self, build_type: AndroidSigningBuildType) -> Option<&AndroidSigningInputs> {
+        match build_type {
+            AndroidSigningBuildType::Debug => self.debug.as_ref(),
+            AndroidSigningBuildType::Release => self.release.as_ref(),
         }
     }
-    Ok(current)
+
+    fn is_empty(&self) -> bool {
+        self.debug.is_none() && self.release.is_none()
+    }
 }
 
 fn signing_inputs_from_runner_profile(
@@ -949,16 +978,6 @@ fn zeroize_ios_signing_bundle(bundle: &mut RunnerIosSigningBundle) {
     }
 }
 
-fn select_runner_signing_profile(
-    response: &RunnerAndroidSigningResponse,
-    variant: AndroidSigningBuildType,
-) -> Option<&RunnerAndroidSigningProfile> {
-    match variant {
-        AndroidSigningBuildType::Debug => response.debug.as_ref(),
-        AndroidSigningBuildType::Release => response.release.as_ref(),
-    }
-}
-
 struct PrivateSigningDirectory {
     path: PathBuf,
 }
@@ -971,14 +990,10 @@ impl Drop for PrivateSigningDirectory {
     }
 }
 
-fn android_artifact_extension(command: &str) -> Option<&'static str> {
-    if !is_android_flutter_build_command(command) {
-        None
-    } else if command.split_whitespace().any(|part| part == "appbundle") {
-        Some("aab")
-    } else {
-        Some("apk")
-    }
+fn package_extension(path: &Path) -> &str {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or_default()
 }
 
 #[derive(Debug, Clone)]
@@ -1217,22 +1232,35 @@ fn scrub_managed_runner_env(command: &mut tokio::process::Command) {
     command.env_remove(RUNNER_SERVICE_ACK_PATH_ENV);
 }
 
+/// The files to sign, by the build type whose key signs them. A command that
+/// packages an app and leaves nothing to sign fails the build: the app would
+/// otherwise go out unsigned, or signed with a key nobody chose.
 fn android_artifacts_for_signing(
     workspace: &Path,
-    extension: &str,
-) -> anyhow::Result<Vec<PathBuf>> {
-    let outputs = workspace.join("build/app/outputs");
-    let mut artifacts: Vec<_> = walk_artifact_candidates(&outputs)
-        .into_iter()
-        .filter(|path| path.extension().and_then(|value| value.to_str()) == Some(extension))
-        .collect();
-    artifacts.sort();
+    patterns: &[String],
+    build_commands: &[&str],
+) -> anyhow::Result<Vec<(AndroidSigningBuildType, Vec<PathBuf>)>> {
+    let packages = android_outputs::packages(workspace, patterns);
+    let build_types = build_commands
+        .iter()
+        .map(|command| android_outputs::command_build_type(command))
+        .collect::<Vec<_>>();
     anyhow::ensure!(
-        !artifacts.is_empty(),
-        "no .{extension} artifact was produced under {}",
-        outputs.display()
+        !packages.is_empty() || build_types.iter().all(Option::is_none),
+        "This build has an Android signing key, but made no .apk or .aab file to sign. The android target's artifacts name the files Oore signs, such as app/build/outputs/bundle/release/*.aab. They are now: {}",
+        patterns.join(", ")
     );
-    Ok(artifacts)
+    let debug_commands = !build_types.is_empty()
+        && build_types
+            .iter()
+            .all(|build_type| *build_type == Some(AndroidSigningBuildType::Debug));
+    let (debug, release) = packages.into_iter().partition(|path| {
+        android_outputs::output_build_type(path, debug_commands) == AndroidSigningBuildType::Debug
+    });
+    Ok(vec![
+        (AndroidSigningBuildType::Release, release),
+        (AndroidSigningBuildType::Debug, debug),
+    ])
 }
 
 /// What the `android-sign` step did: Gradle normally signs with the managed
@@ -1313,10 +1341,10 @@ fn managed_certificate_sha256(
 fn signed_with_managed_key(
     toolchain: &AndroidSigningToolchain,
     artifact: &Path,
-    extension: &str,
     managed_sha256: &str,
     inputs: &AndroidSigningInputs,
 ) -> bool {
+    let extension = package_extension(artifact);
     let artifact = artifact.display().to_string();
     if extension == "apk" {
         run_android_signer_command(
@@ -1348,15 +1376,11 @@ fn signed_with_managed_key(
 }
 
 fn sign_android_artifacts(
-    workspace: &Path,
     signing_workspace: &Path,
-    command: &str,
+    artifacts: Vec<PathBuf>,
     inputs: &AndroidSigningInputs,
     toolchain: &AndroidSigningToolchain,
 ) -> anyhow::Result<AndroidSigningReport> {
-    let extension = android_artifact_extension(command)
-        .ok_or_else(|| anyhow::anyhow!("unsupported Android signing command"))?;
-    let artifacts = android_artifacts_for_signing(workspace, extension)?;
     let signing_dir = create_private_workspace_in(signing_workspace, "android-signer")?;
     let _cleanup = PrivateSigningDirectory {
         path: signing_dir.clone(),
@@ -1369,12 +1393,14 @@ fn sign_android_artifacts(
     let key_pass = format!("env:{ANDROID_SIGNER_KEY_PASSWORD_ENV}");
     let mut resigned = 0;
     for (index, artifact) in artifacts.iter().enumerate() {
-        if managed_sha256.as_deref().is_some_and(|digest| {
-            signed_with_managed_key(toolchain, artifact, extension, digest, inputs)
-        }) {
+        if managed_sha256
+            .as_deref()
+            .is_some_and(|digest| signed_with_managed_key(toolchain, artifact, digest, inputs))
+        {
             continue;
         }
         resigned += 1;
+        let extension = package_extension(artifact);
         let signed_artifact = signing_dir.join(format!("signed-{index}.{extension}"));
         let signed_str = signed_artifact.display().to_string();
         let artifact_str = artifact.display().to_string();
@@ -1507,7 +1533,7 @@ fn check_host_flutter(requested: &str, found: Result<String, String>) -> Result<
             "Host build: using the runner's Flutter {found}, matching the requested {requested}"
         )),
         (true, Ok(found)) => Err(format!(
-            "Host build needs Flutter {pinned}, but the runner's flutter is {found}. Install {pinned} on the runner host (see Runner prerequisites in the docs) or set isolation: vm"
+            "Host build needs Flutter {pinned}, but the runner's flutter is {found}. Install {pinned} on the runner host (see Runner prerequisites in the docs), pin {found} in .fvmrc or under app.flutter in the pipeline file, or set isolation: vm"
         )),
         (true, Err(reason)) => Err(format!(
             "Host build needs Flutter {pinned}, but {reason}. Install {pinned} on the runner host (see Runner prerequisites in the docs) or set isolation: vm"
@@ -1527,11 +1553,7 @@ fn check_host_flutter(requested: &str, found: Result<String, String>) -> Result<
 /// agent's channel and writes the keystore only to a private directory on the
 /// VM's own disk, never to the shared workspace. Its last line of stdout is
 /// `oore-resigned=<count>`.
-fn android_vm_signing_script(
-    guest_artifacts: &[String],
-    extension: &str,
-    inputs: &AndroidSigningInputs,
-) -> String {
+fn android_vm_signing_script(guest_artifacts: &[String], inputs: &AndroidSigningInputs) -> String {
     use tart::shell_quote as q;
     let keystore = base64::engine::general_purpose::STANDARD.encode(&inputs.keystore_bytes);
     let alias = q(&inputs.key_alias);
@@ -1552,6 +1574,7 @@ resigned=0
         key = q(&inputs.key_password),
     );
     for (index, artifact) in guest_artifacts.iter().enumerate() {
+        let extension = package_extension(Path::new(artifact));
         let artifact = q(artifact);
         let signed = format!("\"$dir/signed-{index}.{extension}\"");
         // Gradle normally signed with the managed key already; anything else
@@ -1611,7 +1634,7 @@ fn parse_vm_resigned_count(stdout: &str) -> Option<usize> {
 /// properties, the ones fastlane passes as `-P` flags and Android Studio uses
 /// for "Generate signed bundle". They override the app's own signingConfig,
 /// so no Gradle change is needed and no keys have to be committed. They go in
-/// the workspace's `android/gradle.properties` for the build step only: a
+/// the workspace's the project's `gradle.properties` for the build step only: a
 /// project `gradle.properties` reaches every module without argv or env,
 /// whereas `ORG_GRADLE_PROJECT_android.injected...` would not, since `gradlew`
 /// runs under `/bin/sh`, which drops variable names that contain dots.
@@ -1653,12 +1676,23 @@ fn escape_properties_value(value: &str) -> String {
     escaped
 }
 
-/// The Gradle project of a Flutter app, if the workspace has a real one.
+/// The files that mark the root of a Gradle build.
+const GRADLE_SETTINGS_FILES: [&str; 2] = ["settings.gradle", "settings.gradle.kts"];
+
+/// The workspace's Gradle project, if it has a real one: the root of a native
+/// app, or the `android` folder of a Flutter, React Native or Capacitor app.
 /// A symlinked `android` folder or `gradle.properties` is skipped, so the
 /// runner never writes credentials through a link out of the workspace;
 /// the `android-sign` step then signs after the build instead.
 fn gradle_properties_for_injection(workspace: &Path) -> Option<PathBuf> {
-    let android = workspace.join("android");
+    let native = GRADLE_SETTINGS_FILES
+        .iter()
+        .any(|name| workspace.join(name).is_file());
+    let android = if native {
+        workspace.to_path_buf()
+    } else {
+        workspace.join("android")
+    };
     if !fs::symlink_metadata(&android).is_ok_and(|meta| meta.is_dir()) {
         return None;
     }
@@ -1672,7 +1706,7 @@ fn gradle_properties_for_injection(workspace: &Path) -> Option<PathBuf> {
 }
 
 /// Host side of the Gradle signing hand-off: the keystore sits in a private
-/// directory outside the workspace, and `android/gradle.properties` gets its
+/// directory outside the workspace, and the project's `gradle.properties` gets its
 /// original content back when this is dropped, right after the build step.
 struct GradleSigningInjection {
     properties_path: PathBuf,
@@ -1736,13 +1770,12 @@ impl Drop for GradleSigningInjection {
 
 /// The VM side of [`GradleSigningInjection`]: writes the keystore to a
 /// private directory on the guest's own disk, keeps a copy of the guest's
-/// `android/gradle.properties` there, and appends the injected properties.
+/// the project's `gradle.properties` there, and appends the injected properties.
 /// Prints the directory, or nothing when the workspace has no plain Gradle
 /// project to inject into.
 fn vm_gradle_signing_apply_script(guest_workspace: &str, inputs: &AndroidSigningInputs) -> String {
     use tart::shell_quote as q;
     let keystore = base64::engine::general_purpose::STANDARD.encode(&inputs.keystore_bytes);
-    let android = format!("{guest_workspace}/android");
     let block = gradle_injected_signing_properties("@KEYSTORE@", inputs);
     let (before, after) = block
         .split_once("@KEYSTORE@")
@@ -1750,7 +1783,8 @@ fn vm_gradle_signing_apply_script(guest_workspace: &str, inputs: &AndroidSigning
     format!(
         r#"set -e
 umask 077
-android={android}
+android={guest}
+if [ ! -f "$android/{gradle}" ] && [ ! -f "$android/{kotlin}" ]; then android="$android/android"; fi
 props="$android/gradle.properties"
 if [ -L "$android" ] || [ ! -d "$android" ] || [ -L "$props" ] || {{ [ -e "$props" ] && [ ! -f "$props" ]; }}; then
   exit 0
@@ -1759,24 +1793,26 @@ dir="$(mktemp -d)"
 printf %s {keystore} | base64 --decode > "$dir/keystore.jks"
 if [ -f "$props" ]; then cp -p "$props" "$dir/gradle.properties.orig"; fi
 {{ printf %s {before}; printf %s "$dir/keystore.jks"; printf %s {after}; }} >> "$props"
+printf %s "$props" > "$dir/properties-path"
 printf '%s\n' "$dir"
 "#,
-        android = q(&android),
+        guest = q(guest_workspace),
+        gradle = GRADLE_SETTINGS_FILES[0],
+        kotlin = GRADLE_SETTINGS_FILES[1],
         keystore = q(&keystore),
         before = q(before),
         after = q(after),
     )
 }
 
-fn vm_gradle_signing_restore_script(guest_workspace: &str, dir: &str) -> String {
+fn vm_gradle_signing_restore_script(dir: &str) -> String {
     use tart::shell_quote as q;
     format!(
-        r#"props={props}
-dir={dir}
+        r#"dir={dir}
+props="$(cat "$dir/properties-path")"
 if [ -f "$dir/gradle.properties.orig" ]; then cp -p "$dir/gradle.properties.orig" "$props"; else rm -f "$props"; fi
 rm -rf "$dir"
 "#,
-        props = q(&format!("{guest_workspace}/android/gradle.properties")),
         dir = q(dir),
     )
 }
@@ -1810,11 +1846,11 @@ async fn apply_vm_gradle_signing(
 
 async fn restore_vm_gradle_signing(vm: &tart::TartVm, dir: &str) -> anyhow::Result<()> {
     let output = vm
-        .run_script(&vm_gradle_signing_restore_script(vm.guest_workspace(), dir))
+        .run_script(&vm_gradle_signing_restore_script(dir))
         .await?;
     anyhow::ensure!(
         output.status.success(),
-        "failed to restore android/gradle.properties in the VM ({}): {}",
+        "failed to restore gradle.properties in the VM ({}): {}",
         output.status,
         String::from_utf8_lossy(&output.stderr).trim()
     );
@@ -1824,12 +1860,9 @@ async fn restore_vm_gradle_signing(vm: &tart::TartVm, dir: &str) -> anyhow::Resu
 async fn sign_android_artifacts_in_vm(
     vm: &tart::TartVm,
     workspace: &Path,
-    command: &str,
+    artifacts: Vec<PathBuf>,
     inputs: &AndroidSigningInputs,
 ) -> anyhow::Result<AndroidSigningReport> {
-    let extension = android_artifact_extension(command)
-        .ok_or_else(|| anyhow::anyhow!("unsupported Android signing command"))?;
-    let artifacts = android_artifacts_for_signing(workspace, extension)?;
     let guest_artifacts = artifacts
         .iter()
         .map(|artifact| {
@@ -1839,7 +1872,7 @@ async fn sign_android_artifacts_in_vm(
             Ok(format!("{}/{}", vm.guest_workspace(), relative.display()))
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
-    let mut script = android_vm_signing_script(&guest_artifacts, extension, inputs);
+    let mut script = android_vm_signing_script(&guest_artifacts, inputs);
     let output = vm.run_script(&script).await;
     script.zeroize();
     let output = output?;
@@ -1856,6 +1889,58 @@ async fn sign_android_artifacts_in_vm(
         artifacts,
         resigned,
     })
+}
+
+/// What the Android commands of a build left to sign.
+struct AndroidBuildOutputs<'a> {
+    workspace: &'a Path,
+    patterns: &'a [String],
+    commands: &'a [&'a str],
+}
+
+/// The `android-sign` step: checks, and signs where Gradle did not, every
+/// Android file the build made. Returns its log lines.
+async fn sign_android_build(
+    keys: &AndroidSigningKeys,
+    outputs: AndroidBuildOutputs<'_>,
+    vm: Option<&tart::TartVm>,
+    signing_workspace: &Path,
+    toolchain: &AndroidSigningToolchain,
+) -> anyhow::Result<Vec<String>> {
+    let AndroidBuildOutputs {
+        workspace,
+        patterns,
+        commands,
+    } = outputs;
+    let mut lines = Vec::new();
+    for (build_type, artifacts) in android_artifacts_for_signing(workspace, patterns, commands)? {
+        if artifacts.is_empty() {
+            continue;
+        }
+        let Some(inputs) = keys.get(build_type) else {
+            let name = match build_type {
+                AndroidSigningBuildType::Debug => "debug",
+                AndroidSigningBuildType::Release => "release",
+            };
+            lines.push(format!(
+                "[oore-signing] Left {} {name} Android file(s) as built: no {name} key is set",
+                artifacts.len()
+            ));
+            continue;
+        };
+        let report = match vm {
+            Some(vm) => sign_android_artifacts_in_vm(vm, workspace, artifacts, inputs).await?,
+            None => sign_android_artifacts(signing_workspace, artifacts, inputs, toolchain)?,
+        };
+        lines.push(report.log_line());
+    }
+    if lines.is_empty() {
+        lines.push(
+            "[oore-signing] Found no .apk or .aab to sign in the android target's artifacts"
+                .to_string(),
+        );
+    }
+    Ok(lines)
 }
 
 #[derive(Debug, Clone)]
@@ -2084,7 +2169,24 @@ fn cleanup_ios_signing_state(journal: &IosCleanupJournal) -> anyhow::Result<()> 
         }
     }
 
-    if journal.keychain_path.exists() {
+    // Only the keychain file the runner made, in its own folder, is deleted
+    // here. Whatever else lies there goes with the workspace.
+    let plain = |path: &Path, folder: bool| {
+        fs::symlink_metadata(path).is_ok_and(|metadata| {
+            if folder {
+                metadata.is_dir()
+            } else {
+                metadata.is_file()
+            }
+        })
+    };
+    let signing_dir = journal.keychain_path.parent();
+    let is_keychain = plain(&journal.keychain_path, false)
+        && signing_dir.is_some_and(|dir| plain(dir, true))
+        && signing_dir
+            .and_then(Path::parent)
+            .is_some_and(|dir| plain(dir, true));
+    if is_keychain {
         if let Err(error) = run_security(["delete-keychain", &keychain_path]) {
             errors.push(format!("failed to delete build keychain: {error:#}"));
         }
@@ -2402,6 +2504,27 @@ fn install_ios_signing_bundle(
     }
 }
 
+/// A folder itself, not a link to one. A walk through a build's output
+/// follows no links.
+fn is_folder_not_link(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
+}
+
+/// Refuses a path in the workspace that passes through a link, at any level
+/// below the workspace itself.
+fn ensure_no_link_below(workspace: &Path, path: &Path) -> anyhow::Result<()> {
+    let mut current = workspace.to_path_buf();
+    for part in path.strip_prefix(workspace)?.components() {
+        current.push(part);
+        anyhow::ensure!(
+            !fs::symlink_metadata(&current)?.file_type().is_symlink(),
+            "{} is a link, so what the build left there is not signed",
+            current.display()
+        );
+    }
+    Ok(())
+}
+
 fn collect_paths_with_extension(
     root: &Path,
     extension: &str,
@@ -2411,7 +2534,7 @@ fn collect_paths_with_extension(
         .map_err(|error| anyhow::anyhow!("failed to inspect {}: {error}", root.display()))?
     {
         let path = entry?.path();
-        if path.is_dir() {
+        if is_folder_not_link(&path) {
             if matches!(
                 path.file_name().and_then(|value| value.to_str()),
                 Some(".git" | ".dart_tool" | "Pods")
@@ -2447,7 +2570,8 @@ fn find_direct_path_with_extension(root: &Path, extension: &str) -> anyhow::Resu
         .filter_map(Result::ok)
         .map(|entry| entry.path())
         .find(|path| {
-            path.is_dir() && path.extension().and_then(|value| value.to_str()) == Some(extension)
+            is_folder_not_link(path)
+                && path.extension().and_then(|value| value.to_str()) == Some(extension)
         })
         .ok_or_else(|| {
             anyhow::anyhow!(
@@ -2516,7 +2640,10 @@ fn profile_path_for_bundle<'a>(
         .find(|(candidate, _)| candidate == bundle_id)
         .map(|(_, path)| path.as_path())
         .ok_or_else(|| {
-            anyhow::anyhow!("no stored provisioning profile matches bundle ID {bundle_id}")
+            anyhow::anyhow!(
+                "no valid provisioning profile matches bundle ID {bundle_id}; \
+                 add one to the app's signing library, or replace one that expired"
+            )
         })
 }
 
@@ -2602,6 +2729,7 @@ async fn read_ios_project_settings(
         .map(|app| app.join("ios"))
         .context("the archive is not in a Flutter build directory")?;
     let project = find_direct_path_with_extension(&ios_dir, "xcodeproj")?;
+    ensure_no_link_below(workspace, &project)?;
     let scheme = read_apple_bundle_value(&archive, "SchemeName").unwrap_or_default();
     let script = ios_entitlements::settings_script(
         ios_dir.strip_prefix(workspace)?,
@@ -2660,12 +2788,14 @@ fn collect_nested_code(root: &Path, output: &mut Vec<PathBuf>) -> anyhow::Result
     {
         let path = entry?.path();
         let ext = path.extension().and_then(|value| value.to_str());
-        if path.is_dir() {
+        if is_folder_not_link(&path) {
             collect_nested_code(&path, output)?;
             if matches!(ext, Some("framework" | "xpc")) {
                 output.push(path);
             }
-        } else if ext == Some("dylib") {
+        } else if ext == Some("dylib")
+            && fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_file())
+        {
             output.push(path);
         }
     }
@@ -2689,7 +2819,9 @@ fn provision_and_sign_bundle(
 ) -> anyhow::Result<String> {
     let bundle_id = read_apple_bundle_identifier(bundle)?;
     let profile = profile_path_for_bundle(materialization, &bundle_id)?;
-    fs::copy(profile, bundle.join("embedded.mobileprovision"))
+    let embedded = bundle.join("embedded.mobileprovision");
+    remove_file_if_exists(&embedded)
+        .and_then(|()| fs::copy(profile, &embedded))
         .map_err(|error| anyhow::anyhow!("failed to embed profile for {bundle_id}: {error}"))?;
     let entitlements_path = entitlements_dir.join(format!(
         "{}.plist",
@@ -2711,6 +2843,7 @@ fn manually_sign_ios_archive(
 ) -> anyhow::Result<SignedIosArchive> {
     let archive = find_newest_path_with_extension(workspace, "xcarchive")?;
     let app = find_direct_path_with_extension(&archive.join("Products/Applications"), "app")?;
+    ensure_no_link_below(workspace, &app)?;
     let entitlements_dir = materialization.signing_dir.join("entitlements");
     fs::create_dir_all(&entitlements_dir)?;
 
@@ -2938,7 +3071,19 @@ fn normalize_stage_command_for_execution(
         && let Some(define_file) = dart_define_file
         && is_flutter_build_command(&normalized)
     {
-        normalized = with_dart_define_file(&normalized, define_file)?;
+        // The file is at the top of the workspace, where the step starts. A
+        // step that goes to the app's folder first, as in a monorepo, would
+        // look for it there.
+        let moves = normalized
+            .split(|c: char| c.is_whitespace() || "(;&|".contains(c))
+            .any(|word| matches!(word, "cd" | "pushd"));
+        normalized = if moves {
+            let from_top = format!("\"$oore_top\"/{define_file}");
+            let edited = with_dart_define_file(&normalized, &from_top)?;
+            format!("oore_top=\"$PWD\"; {edited}")
+        } else {
+            with_dart_define_file(&normalized, define_file)?
+        };
     }
     let mut ios_applied = false;
     if stage_name == "build"
@@ -2987,14 +3132,22 @@ fn open_dir_no_follow(path: &Path) -> std::io::Result<fs::File> {
         .open(path)
 }
 
+/// Opens `name` in `parent`, which must be neither a link nor, unless it is
+/// a file, something to wait for: a named pipe opens at once.
 #[cfg(unix)]
-fn openat_no_follow(parent: &fs::File, name: &str, directory: bool) -> std::io::Result<fs::File> {
+fn openat_no_follow(
+    parent: &fs::File,
+    name: impl AsRef<std::ffi::OsStr>,
+    directory: bool,
+) -> std::io::Result<fs::File> {
     use std::ffi::CString;
     use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
 
-    let name = CString::new(name).expect("static path component");
+    let name = CString::new(name.as_ref().as_bytes())?;
     let flags = libc::O_RDONLY
         | libc::O_CLOEXEC
+        | libc::O_NONBLOCK
         | libc::O_NOFOLLOW
         | if directory { libc::O_DIRECTORY } else { 0 };
     // SAFETY: The parent descriptor is live, and `name` is a valid C string.
@@ -3006,6 +3159,277 @@ fn openat_no_follow(parent: &fs::File, name: &str, directory: bool) -> std::io::
         Ok(unsafe { fs::File::from_raw_fd(descriptor) })
     }
 }
+
+/// Reads a file a build left in its workspace, at most `limit` bytes of it,
+/// and deletes it when `remove` is set. No part of the path is followed
+/// through a link: every folder is opened from the one before.
+/// Returns nothing for a link, a pipe, a folder or a file over the limit.
+#[cfg(unix)]
+pub(crate) fn take_workspace_file(
+    workspace: &Path,
+    relative: &str,
+    limit: u64,
+    remove: bool,
+) -> Option<Vec<u8>> {
+    use std::os::fd::AsRawFd;
+
+    let (folders, name) = match relative.rsplit_once('/') {
+        Some((folders, name)) => (folders, name),
+        None => ("", relative),
+    };
+    if relative.split('/').any(|part| part == "..") {
+        return None;
+    }
+    let mut directory = open_dir_no_follow(workspace).ok()?;
+    for folder in folders.split('/').filter(|folder| !folder.is_empty()) {
+        directory = openat_no_follow(&directory, folder, true).ok()?;
+    }
+    let read = || {
+        let file = openat_no_follow(&directory, name, false).ok()?;
+        if !file.metadata().ok()?.is_file() {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        file.take(limit + 1).read_to_end(&mut bytes).ok()?;
+        (bytes.len() as u64 <= limit).then_some(bytes)
+    };
+    let bytes = read();
+    if remove && let Ok(name) = std::ffi::CString::new(name) {
+        // Removes the name in the folder that was opened.
+        // SAFETY: The directory descriptor is live, and `name` is a valid C string.
+        unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), 0) };
+    }
+    bytes
+}
+
+#[cfg(not(unix))]
+pub(crate) fn take_workspace_file(
+    workspace: &Path,
+    relative: &str,
+    limit: u64,
+    remove: bool,
+) -> Option<Vec<u8>> {
+    let path = workspace.join(relative);
+    let read = || {
+        let metadata = fs::symlink_metadata(&path).ok()?;
+        if !metadata.is_file() || metadata.len() > limit {
+            return None;
+        }
+        let resolved = path.canonicalize().ok()?;
+        if !resolved.starts_with(workspace.canonicalize().ok()?) {
+            return None;
+        }
+        fs::read(resolved).ok()
+    };
+    let bytes = read();
+    if remove {
+        let _ = fs::remove_file(&path);
+    }
+    bytes
+}
+
+/// Deletes a folder a build may have filled, whatever it holds: folders with
+/// no permissions, links (deleted, never followed) and trees deeper than a
+/// path or the stack can hold. It keeps one folder open at a time, lists each
+/// folder once, and climbs back through `..`, checking it is the folder it
+/// came down from. What cannot be deleted, or was added after its folder was
+/// listed, is left and reported; the rest still goes.
+#[cfg(unix)]
+fn remove_tree(path: &Path) -> std::io::Result<()> {
+    use std::ffi::{CStr, CString};
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+
+    /// Every name in the folder, other than `.` and `..`.
+    fn list(directory: &fs::File) -> std::io::Result<Vec<CString>> {
+        // SAFETY: a copy of a live descriptor; `fdopendir` owns it on success.
+        let copy = unsafe { libc::fcntl(directory.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+        if copy < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `copy` is a live descriptor.
+        let stream = unsafe { libc::fdopendir(copy) };
+        if stream.is_null() {
+            let error = std::io::Error::last_os_error();
+            // SAFETY: `fdopendir` failed, so the copy is still ours to close.
+            unsafe { libc::close(copy) };
+            return Err(error);
+        }
+        let mut names = Vec::new();
+        loop {
+            // SAFETY: `stream` is live until `closedir`; the entry is copied
+            // before the next call.
+            let entry = unsafe { libc::readdir(stream) };
+            if entry.is_null() {
+                break;
+            }
+            // SAFETY: `d_name` is a C string inside the live entry.
+            let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+            if name.to_bytes() != b"." && name.to_bytes() != b".." {
+                names.push(name.to_owned());
+            }
+        }
+        // SAFETY: `stream` came from `fdopendir` and is closed once.
+        unsafe { libc::closedir(stream) };
+        Ok(names)
+    }
+    fn open_at(directory: &fs::File, name: &CStr, flags: libc::c_int) -> std::io::Result<fs::File> {
+        let flags = flags | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_DIRECTORY;
+        // SAFETY: The descriptor is live, and `name` is a valid C string.
+        let descriptor = unsafe { libc::openat(directory.as_raw_fd(), name.as_ptr(), flags) };
+        if descriptor < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `openat` returned a new descriptor, which this `File` now owns.
+        Ok(unsafe { fs::File::from_raw_fd(descriptor) })
+    }
+    /// Opens a folder in `directory` to list and empty it. A link is refused,
+    /// and no mode is ever changed through one.
+    fn open_folder(directory: &fs::File, name: &CStr) -> std::io::Result<fs::File> {
+        let folder = match open_at(directory, name, libc::O_RDONLY) {
+            Ok(folder) => folder,
+            Err(error) if error.kind() == ErrorKind::PermissionDenied => {
+                // No permissions at all. Linux opens the folder itself without
+                // reading it and changes the mode of what it opened.
+                #[cfg(target_os = "linux")]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let handle = open_at(directory, name, libc::O_PATH)?;
+                    fs::set_permissions(
+                        format!("/proc/self/fd/{}", handle.as_raw_fd()),
+                        fs::Permissions::from_mode(0o700),
+                    )?;
+                }
+                #[cfg(not(target_os = "linux"))]
+                // SAFETY: The descriptor is live, and `name` is a valid C string.
+                unsafe {
+                    libc::fchmodat(
+                        directory.as_raw_fd(),
+                        name.as_ptr(),
+                        0o700,
+                        libc::AT_SYMLINK_NOFOLLOW,
+                    );
+                }
+                open_at(directory, name, libc::O_RDONLY)?
+            }
+            Err(error) => return Err(error),
+        };
+        // Another volume mounted in the tree is not the build's to empty.
+        if folder.metadata()?.dev() != directory.metadata()?.dev() {
+            return Err(std::io::Error::other("a folder on another volume"));
+        }
+        // SAFETY: The descriptor is live. A failure shows when its entries stay.
+        unsafe { libc::fchmod(folder.as_raw_fd(), 0o700) };
+        Ok(folder)
+    }
+    fn unlink_at(directory: &fs::File, name: &CStr, folder: bool) -> std::io::Result<()> {
+        let flags = if folder { libc::AT_REMOVEDIR } else { 0 };
+        // SAFETY: The descriptor is live, and `name` is a valid C string.
+        if unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), flags) } == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+    /// A folder above the one being emptied: what it is, the names still to
+    /// delete in it, and the name of the folder below.
+    struct Above {
+        device: u64,
+        inode: u64,
+        pending: Vec<CString>,
+        below: CString,
+    }
+
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if !metadata.is_dir() {
+        return fs::remove_file(path);
+    }
+    let _ = fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o700));
+    let mut current = open_dir_no_follow(path)?;
+    let mut pending = list(&current)?;
+    let mut above: Vec<Above> = Vec::new();
+    let mut first_error = None;
+    loop {
+        let Some(name) = pending.pop() else {
+            let Some(level) = above.pop() else {
+                break;
+            };
+            let parent = open_at(&current, c"..", libc::O_RDONLY)?;
+            let metadata = parent.metadata()?;
+            if (metadata.dev(), metadata.ino()) != (level.device, level.inode) {
+                return Err(std::io::Error::other(
+                    "a folder moved while its workspace was being deleted",
+                ));
+            }
+            current = parent;
+            pending = level.pending;
+            if let Err(error) = unlink_at(&current, &level.below, true) {
+                first_error.get_or_insert(error);
+            }
+            continue;
+        };
+        if unlink_at(&current, &name, false).is_ok() || unlink_at(&current, &name, true).is_ok() {
+            continue;
+        }
+        // A folder that is not empty, or something that cannot be deleted.
+        let entered = open_folder(&current, &name).and_then(|folder| {
+            let names = list(&folder)?;
+            Ok((folder, names))
+        });
+        match entered {
+            Ok((folder, names)) => {
+                let metadata = current.metadata()?;
+                above.push(Above {
+                    device: metadata.dev(),
+                    inode: metadata.ino(),
+                    pending: std::mem::replace(&mut pending, names),
+                    below: name,
+                });
+                current = folder;
+            }
+            Err(error) => {
+                first_error.get_or_insert(error);
+            }
+        }
+    }
+    drop(current);
+    if let Some(error) = first_error {
+        return Err(error);
+    }
+    let name = CString::new(path.as_os_str().as_bytes()).map_err(|_| ErrorKind::InvalidInput)?;
+    // SAFETY: `name` is a valid C string.
+    if unsafe { libc::rmdir(name.as_ptr()) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(unix))]
+fn remove_tree(path: &Path) -> std::io::Result<()> {
+    match fs::remove_dir_all(path) {
+        Err(error) if error.kind() != ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
+
+/// Marks a workspace as the one the runner keeps signing state in. It lies
+/// beside the workspaces.
+fn signing_marker(workspace: &Path) -> Option<PathBuf> {
+    let name = workspace.file_name()?.to_str()?;
+    Some(
+        workspace
+            .parent()?
+            .join(format!("{SIGNING_MARKER_PREFIX}{name}")),
+    )
+}
+
+const SIGNING_MARKER_PREFIX: &str = ".signing-";
 
 struct OpenIosCleanupJournal {
     journal: IosCleanupJournal,
@@ -3149,40 +3573,77 @@ fn reconcile_stale_workspaces_with(
     for entry in entries {
         let entry = entry?;
         let file_name = entry.file_name();
-        if !file_name.to_str().is_some_and(is_runner_workspace_name) {
+        let Some(file_name) = file_name.to_str() else {
+            continue;
+        };
+        if let Some(marked) = file_name.strip_prefix(SIGNING_MARKER_PREFIX) {
+            // A marker whose workspace is gone marks nothing.
+            if !parent.join(marked).exists() {
+                let _ = fs::remove_file(entry.path());
+            }
+            continue;
+        }
+        if !is_runner_workspace_name(file_name) {
             continue;
         }
         let workspace = entry.path();
-        let metadata = fs::symlink_metadata(&workspace)?;
+        let Ok(metadata) = fs::symlink_metadata(&workspace) else {
+            continue;
+        };
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
             if metadata.uid() != uid {
                 continue;
             }
-            anyhow::ensure!(
-                metadata.is_dir() && is_private_owned(&metadata, uid),
-                "runner workspace {} is not a private directory",
-                workspace.display()
-            );
         }
-        #[cfg(not(unix))]
-        anyhow::ensure!(
-            metadata.is_dir(),
-            "runner workspace {} is not a directory",
-            workspace.display()
-        );
+        // A process that outlived its build, such as a Gradle daemon, can make
+        // the deleted folder again with ordinary permissions. Only this account
+        // can write in the private parent, so it is removed like any other.
+        let marker = signing_marker(&workspace);
+        let is_signing = metadata.is_dir()
+            && marker.as_ref().is_some_and(|marker| {
+                fs::symlink_metadata(marker).is_ok_and(|metadata| metadata.is_file())
+            });
 
-        if let Some(journal) = open_ios_cleanup_journal(&workspace)? {
-            reconcile_journal(&workspace, &journal.journal)?;
-            journal.remove()?;
+        // Only the signing workspace has a cleanup journal of the runner's.
+        // What cannot be deleted is reported and tried again at the next pass.
+        if is_signing {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&workspace, fs::Permissions::from_mode(0o700))?;
+            }
+            match open_ios_cleanup_journal(&workspace) {
+                Ok(Some(journal)) => {
+                    if let Err(error) = validate_ios_cleanup_journal(&workspace, &journal.journal) {
+                        eprintln!(
+                            "Warning: ignoring an iOS cleanup journal in {} that the runner did not write: {error:#}",
+                            workspace.display()
+                        );
+                    } else {
+                        reconcile_journal(&workspace, &journal.journal)?;
+                        journal.remove()?;
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => eprintln!(
+                    "Warning: ignoring an unreadable iOS cleanup journal in {}: {error:#}",
+                    workspace.display()
+                ),
+            }
         }
-        fs::remove_dir_all(&workspace).with_context(|| {
-            format!(
-                "failed to remove stale runner workspace {}",
+        match remove_tree(&workspace) {
+            Ok(()) => {
+                if let Some(marker) = marker {
+                    let _ = remove_file_if_exists(&marker);
+                }
+            }
+            Err(error) => eprintln!(
+                "Warning: failed to remove stale runner workspace {}: {error}",
                 workspace.display()
-            )
-        })?;
+            ),
+        }
     }
     Ok(())
 }
@@ -3190,8 +3651,7 @@ fn reconcile_stale_workspaces_with(
 fn reconcile_stale_runner_mutations() -> anyhow::Result<()> {
     // ponytail: one process per runner account; add a process lease if replicas become supported.
     let runner_root = prepare_runner_workspace_root()?;
-    reconcile_stale_workspaces_with(&runner_root, |workspace, journal| {
-        validate_ios_cleanup_journal(workspace, journal)?;
+    reconcile_stale_workspaces_with(&runner_root, |_, journal| {
         cleanup_ios_signing_state(journal)
     })
 }
@@ -3960,6 +4420,16 @@ async fn execute_claimed_job(
     .await;
     *finished_build = cache_observation.map(|observation| (observation, result.is_ok()));
 
+    // A build that stops outside a step says why in its log, where people
+    // look: a step that failed has already said so there.
+    if let Err(error) = &result
+        && error.downcast_ref::<BuildTerminated>().is_none()
+        && steps.last().is_none_or(|step| step.status != "failed")
+    {
+        rjob.stderr(&mut log_seq, &format!("==> The build stopped: {error:#}"))
+            .await;
+    }
+
     let final_report = match &result {
         Ok(()) => Some(StatusReport {
             status: "succeeded",
@@ -4076,6 +4546,9 @@ fn remove_possible_secrets(dir: &Path) -> std::io::Result<()> {
 /// Deletes a build's workspace when dropped.
 struct WorkspaceCleanup {
     path: PathBuf,
+    /// Whether this is the signing workspace, which stays while its journal
+    /// says the keychain is still to be cleaned up.
+    signing: bool,
 }
 
 impl WorkspaceCleanup {
@@ -4085,11 +4558,12 @@ impl WorkspaceCleanup {
     /// The output waits in a workspace of its own, so the runner deletes it at
     /// the next start if it stops before.
     fn delete_all_but_output(self, runner_id: &str) -> Option<WorkspaceCleanup> {
-        if self.path.join(IOS_CLEANUP_JOURNAL).exists() {
+        if self.signing && self.path.join(IOS_CLEANUP_JOURNAL).exists() {
             return None;
         }
         let output = WorkspaceCleanup {
             path: create_private_workspace_in(self.path.parent()?, runner_id).ok()?,
+            signing: false,
         };
         try_mark_no_spotlight_index(&output.path);
         let mut moved = 0;
@@ -4121,20 +4595,25 @@ impl WorkspaceCleanup {
 
 impl Drop for WorkspaceCleanup {
     fn drop(&mut self) {
-        if self.path.join(IOS_CLEANUP_JOURNAL).exists() {
+        if self.signing && self.path.join(IOS_CLEANUP_JOURNAL).exists() {
             eprintln!(
                 "Warning: retaining workspace {} for iOS signing reconciliation",
                 self.path.display()
             );
             return;
         }
-        if self.path.exists()
-            && let Err(e) = fs::remove_dir_all(&self.path)
-        {
-            eprintln!(
+        match remove_tree(&self.path) {
+            Ok(()) => {
+                if self.signing
+                    && let Some(marker) = signing_marker(&self.path)
+                {
+                    let _ = remove_file_if_exists(&marker);
+                }
+            }
+            Err(e) => eprintln!(
                 "Warning: failed to clean up workspace {}: {e}",
                 self.path.display()
-            );
+            ),
         }
     }
 }
@@ -4420,8 +4899,12 @@ fn read_fvmrc_version(workspace: &Path) -> anyhow::Result<Option<String>> {
 
 /// The version name from `pubspec.yaml` (`version: 1.4.0+12` gives `1.4.0`),
 /// when the workspace root has one.
+/// The most the runner reads of a settings file in a build's workspace.
+const WORKSPACE_CONFIG_LIMIT: u64 = 1024 * 1024;
+
 fn read_pubspec_version_name(workspace: &Path) -> Option<String> {
-    pubspec_version_name(&fs::read_to_string(workspace.join("pubspec.yaml")).ok()?)
+    let raw = take_workspace_file(workspace, "pubspec.yaml", WORKSPACE_CONFIG_LIMIT, false)?;
+    pubspec_version_name(&String::from_utf8(raw).ok()?)
 }
 
 fn pubspec_version_name(raw: &str) -> Option<String> {
@@ -4572,6 +5055,91 @@ fn require_runner_labels(
     Ok(())
 }
 
+/// Whether this runner is inside a whole-release test: App Store Connect is
+/// replaced by a stand-in on this machine. Only then may a build without a
+/// Mac and without signing reach the upload step, with a text file a test
+/// wrote in place of a signed IPA, so that the runner's own preflight,
+/// `xcrun altool` call and report are tested.
+///
+/// It cannot matter in production: [`Service::stand_in`] is `Some` only for a
+/// plain `http://` loopback address in the runner's environment, which no
+/// installation sets, and the file taken is text that is no IPA to Apple.
+///
+/// [`Service::stand_in`]: oore_contract::service_urls::Service::stand_in
+fn app_store_stand_in_is_set() -> bool {
+    oore_contract::service_urls::Service::AppStoreConnect
+        .stand_in()
+        .is_some()
+}
+
+/// The one collected `.ipa` a whole-release test's build wrote for the
+/// stand-in `altool`, with what a signing runner would attach to it. The file
+/// is text: a first line `stand-in IPA`, then `bundle_id=`, `version=` and
+/// `build_number=` lines. Only called when [`app_store_stand_in_is_set`].
+fn stand_in_signed_ipa(
+    workspace: &Path,
+    artifact_patterns: &[String],
+) -> Option<(PathBuf, serde_json::Value)> {
+    let mut found = walk_artifact_candidates(workspace)
+        .into_iter()
+        .filter(|path| path.extension().is_some_and(|extension| extension == "ipa"))
+        .filter(|path| {
+            path.strip_prefix(workspace)
+                .ok()
+                .and_then(Path::to_str)
+                .is_some_and(|relative| {
+                    artifact_patterns
+                        .iter()
+                        .any(|pattern| artifact_pattern_matches(pattern, relative))
+                })
+        })
+        .filter_map(|path| {
+            // A real IPA is a zip archive, far larger and not text.
+            let small = fs::metadata(&path).is_ok_and(|file| file.len() <= 4096);
+            let text = small.then(|| fs::read_to_string(&path).ok()).flatten()?;
+            let mut lines = text.lines();
+            (lines.next() == Some("stand-in IPA")).then_some(())?;
+            let field = |name: &str| {
+                text.lines()
+                    .find_map(|line| line.strip_prefix(name)?.strip_prefix('='))
+                    .map(str::to_string)
+            };
+            let metadata = serde_json::json!({
+                "ios_app": {
+                    "bundle_identifier": field("bundle_id")?,
+                    "version": field("version")?,
+                    "build_number": field("build_number")?,
+                },
+                "ios_signing": {
+                    "source": "stand_in",
+                    "effective_export_method": "app-store-connect",
+                },
+            });
+            Some((path, metadata))
+        });
+    let only = found.next()?;
+    found.next().is_none().then_some(only)
+}
+
+const REQUIRE_VM_ENV: &str = "OORE_RUNNER_REQUIRE_VM";
+
+/// Whether this runner's owner allows builds only in a VM.
+fn runner_requires_vm() -> bool {
+    std::env::var(REQUIRE_VM_ENV).is_ok_and(|value| matches!(value.trim(), "1" | "true" | "yes"))
+}
+
+/// A build on the host runs as the runner's own account, with its keychain,
+/// caches and token in reach. The repository's file chooses the isolation, so
+/// a runner that must not run code that way says so itself. Checked before
+/// any command of the build runs.
+fn require_allowed_isolation(requires_vm: bool, isolation: BuildIsolation) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !requires_vm || isolation == BuildIsolation::Vm,
+        "This runner runs builds only in a VM ({REQUIRE_VM_ENV} is set), and this build asks for isolation: host. Set isolation: vm in the pipeline file, or run it on a runner that allows host builds"
+    );
+    Ok(())
+}
+
 /// Runners on Linux build Android on the host. Stop before any command runs
 /// when the plan needs a Mac, which the scheduler prevents unless a
 /// repository file asks for more than the pipeline does.
@@ -4679,7 +5247,15 @@ fn resolve_execution_plan(
         fallback = select_v1_platforms(fallback, &selected).map_err(anyhow::Error::msg)?;
     }
     let fallback_flutter = fallback.flutter_version.clone();
-    let plan = plan_execution_config(&fallback, true, build_play_bundle);
+    let mut plan = plan_execution_config(&fallback, true, build_play_bundle);
+    // Settings that build another kind of app: `flutter pub get` is the only
+    // step left that Oore adds, and it would fail.
+    let own_builds = !plan
+        .steps_in(StepPhase::Build)
+        .any(|step| step.source == "default");
+    if own_builds && !workspace.join("pubspec.yaml").exists() {
+        plan.steps.retain(|step| step.source != "default");
+    }
     Ok(ResolvedExecutionPlan::from_plan(
         plan,
         fvmrc_version,
@@ -4915,8 +5491,6 @@ async fn execute_build(
         file_size_budgets,
     )
     .await;
-    let build_output =
-        cleanup.and_then(|cleanup| cleanup.delete_all_but_output(&rjob.config.runner_id));
     // A build that ended before its last step still has its VM. A canceled
     // or timed-out build may have stopped tools mid-write, so its caches are
     // not saved.
@@ -4927,6 +5501,9 @@ async fn execute_build(
             .is_some_and(|error| error.downcast_ref::<BuildTerminated>().is_some());
         shutdown_build_vm(vm, !terminated, false, rjob, log_seq).await;
     }
+    // Only once the VM is gone, so that nothing changes meanwhile.
+    let build_output =
+        cleanup.and_then(|cleanup| cleanup.delete_all_but_output(&rjob.config.runner_id));
     // Error text reaches the build record and the runner log, so mask it too.
     let result = result.map_err(|error| {
         if error.downcast_ref::<BuildTerminated>().is_some() {
@@ -5063,7 +5640,8 @@ async fn execute_step_retry(
     // When the build took a retried upload's destination from `.oore.yaml`,
     // the file at the build's commit decides it again; retrying without it
     // could upload to the settings' track instead of the file's. Otherwise
-    // only release notes kept in the repository need the source.
+    // only release notes or a store listing kept in the repository need the
+    // source.
     let publish_from_file = job
         .config_snapshot
         .get(oore_contract::RETRY_PUBLISH_FROM_FILE)
@@ -5073,7 +5651,15 @@ async fn execute_step_retry(
         || (retry_steps.iter().any(|step| step == PUBLISH_PLAY_STEP)
             && publish_plan.google_play.as_ref().is_some_and(|play| {
                 play.release_notes == oore_contract::GooglePlayReleaseNotesSource::RepoFiles
-            }));
+                    || play.listing_dir.is_some()
+            }))
+        || (retry_steps
+            .iter()
+            .any(|step| step == PUBLISH_APP_STORE_STEP)
+            && publish_plan
+                .app_store
+                .as_ref()
+                .is_some_and(|app_store| app_store.config.listing_dir.is_some()));
     if needs_source {
         run_checkout(job, rjob, None, log_seq, workspace, authority, steps).await?;
     }
@@ -5165,6 +5751,7 @@ async fn execute_step_retry(
         log_seq,
         PublishInputs {
             workspace,
+            artifact_patterns: &[],
             signing_workspace,
             secrets: &secrets,
             signed_ipa_path: ipa.as_ref().map(|(path, _)| path.as_path()),
@@ -5329,6 +5916,7 @@ async fn execute_build_steps(
     try_mark_no_spotlight_index(&workspace);
     *cleanup = Some(WorkspaceCleanup {
         path: workspace.clone(),
+        signing: false,
     });
     let signing_workspace =
         match create_private_workspace_in(&runner_workspace_root, &rjob.config.runner_id) {
@@ -5336,8 +5924,14 @@ async fn execute_build_steps(
             Err(error) => return (vec![], Err(error.into())),
         };
     try_mark_no_spotlight_index(&signing_workspace);
+    if let Some(marker) = signing_marker(&signing_workspace)
+        && let Err(error) = write_private_atomic(&marker, &marker.with_extension("tmp"), b"", true)
+    {
+        return (vec![], Err(error.into()));
+    }
     let _signing_cleanup = WorkspaceCleanup {
         path: signing_workspace.clone(),
+        signing: true,
     };
     let authority = Arc::new(BuildAuthorityState::default());
 
@@ -5423,13 +6017,24 @@ async fn execute_build_steps(
     };
     let execution_plan = match resolve_execution_plan(&workspace, snapshot, build_play_bundle)
         .and_then(|plan| {
-            require_host_can_build(std::env::consts::OS, &plan.platforms, plan.isolation)?;
+            // A whole-release test builds its stand-in IPA on any host.
+            let os = if app_store_stand_in_is_set() {
+                "macos"
+            } else {
+                std::env::consts::OS
+            };
+            require_host_can_build(os, &plan.platforms, plan.isolation)?;
+            require_allowed_isolation(runner_requires_vm(), plan.isolation)?;
             Ok(plan)
         })
         .and_then(|plan| apply_secret_references(plan, &secrets))
     {
         Ok(plan) => plan,
-        Err(e) => return (steps, Err(e)),
+        Err(e) => {
+            // No step runs, so the log would end after the checkout.
+            rjob.stderr(log_seq, &format!("[oore-plan] {e:#}")).await;
+            return (steps, Err(e));
+        }
     };
     *file_size_budgets = Some(execution_plan.size_budgets.clone());
     let version_code =
@@ -5485,49 +6090,32 @@ async fn execute_build_steps(
     )
     .await;
 
-    let mut signing_source: Option<&str> = None;
-    let mut signing_variant: Option<AndroidSigningBuildType> = None;
-    let mut signing_inputs: Option<AndroidSigningInputs> = None;
     let build_commands: Vec<String> = execution_plan
         .steps
         .iter()
         .filter(|step| step.phase == StepPhase::Build)
         .map(|step| step.run.clone())
         .collect();
-    match determine_android_signing_variant(&build_commands) {
-        Ok(Some(variant)) => {
-            signing_variant = Some(variant);
-            match rjob
-                .fetch_signed::<RunnerAndroidSigningResponse>("android-signing", "Android signing")
-                .await
-            {
-                Ok(server_profiles) => {
-                    if let Some(profile) = select_runner_signing_profile(&server_profiles, variant)
-                    {
-                        match signing_inputs_from_runner_profile(profile) {
-                            Ok(inputs) => {
-                                signing_inputs = Some(inputs);
-                                signing_source = Some("pipeline_profile");
-                                println!(
-                                    "Reserved Android signing profile for Gradle-injected signing ({variant:?})"
-                                );
-                            }
-                            Err(e) => return (steps, Err(e)),
-                        }
-                    }
-                }
-                Err(e) => {
-                    return (
-                        steps,
-                        Err(anyhow::anyhow!(
-                            "Failed to load Android signing profile for this build: {e}"
-                        )),
-                    );
-                }
-            }
-        }
-        Ok(None) => {}
-        Err(e) => return (steps, Err(e)),
+    let android_commands: Vec<&str> = execution_plan
+        .steps
+        .iter()
+        .filter(|step| android_outputs::builds_android(step, &execution_plan.platforms))
+        .map(|step| step.run.as_str())
+        .collect();
+    let mut android_steps_left = android_commands.len();
+    let mut android_keys = AndroidSigningKeys::default();
+    if !android_commands.is_empty() {
+        android_keys = match rjob
+            .fetch_signed::<RunnerAndroidSigningResponse>("android-signing", "Android signing")
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!("Failed to load Android signing profile for this build: {error}")
+            })
+            .and_then(|response| AndroidSigningKeys::from_response(&response))
+        {
+            Ok(keys) => keys,
+            Err(error) => return (steps, Err(error)),
+        };
     }
 
     if !ios_signing_checked_before_checkout
@@ -5593,6 +6181,14 @@ async fn execute_build_steps(
             step_env.push((key.to_string(), value.clone()));
         }
     }
+    // A runner whose `flutter` fetches versions, as the Docker image's does,
+    // reads the pinned one from here. Before pipeline env, which may differ.
+    if execution_plan.flutter_version != DEFAULT_FLUTTER_VERSION {
+        step_env.push((
+            "FLUTTER_VERSION".to_string(),
+            execution_plan.flutter_version.clone(),
+        ));
+    }
     for pair in &execution_plan.env {
         step_env.push((pair.key.clone(), pair.value.clone()));
     }
@@ -5611,11 +6207,17 @@ async fn execute_build_steps(
         caches::add_gradle_build_cache(&mut step_env, inherited);
     }
 
-    if let (Some(source), Some(variant), Some(_)) =
-        (signing_source, signing_variant, &signing_inputs)
-    {
-        rjob.stdout(log_seq, &android_signing_prepared_marker(source, variant))
+    for build_type in [
+        AndroidSigningBuildType::Debug,
+        AndroidSigningBuildType::Release,
+    ] {
+        if android_keys.get(build_type).is_some() {
+            rjob.stdout(
+                log_seq,
+                &android_signing_prepared_marker("pipeline_profile", build_type),
+            )
             .await;
+        }
     }
 
     // Flutter expects dart-defines to be materialized in a file. When pipeline
@@ -5656,6 +6258,14 @@ async fn execute_build_steps(
         Some(define_file.to_string())
     };
 
+    // The daemon left a platform out, for example iOS where no Mac is connected.
+    if let Some(note) = job
+        .config_snapshot
+        .get("platform_note")
+        .and_then(|note| note.as_str())
+    {
+        rjob.stdout(log_seq, note).await;
+    }
     let vm = match execution_plan.isolation {
         BuildIsolation::Host => {
             // A VM build reports its DerivedData once the VM restored it.
@@ -5666,17 +6276,33 @@ async fn execute_build_steps(
                 rjob.stdout(log_seq, &line).await;
             }
             let started = now_unix();
-            let found = host_flutter_version(&workspace, &step_env).await;
-            let check = check_host_flutter(&execution_plan.flutter_version, found);
+            // Another kind of app has nothing to do with the runner's Flutter,
+            // which some runners fetch only when it is first called.
+            let uses_flutter = execution_plan
+                .flutter_version
+                .starts_with(|c: char| c.is_ascii_digit())
+                || workspace.join("pubspec.yaml").exists()
+                || execution_plan
+                    .steps
+                    .iter()
+                    .any(|step| step.run.contains("flutter"));
+            let check = if uses_flutter {
+                let found = host_flutter_version(&workspace, &step_env).await;
+                check_host_flutter(&execution_plan.flutter_version, found)
+            } else {
+                Ok(String::new())
+            };
             let message = match &check {
                 Ok(message) | Err(message) => message.clone(),
             };
-            rjob.log(
-                log_seq,
-                if check.is_ok() { "stdout" } else { "stderr" },
-                &message,
-            )
-            .await;
+            if !message.is_empty() {
+                rjob.log(
+                    log_seq,
+                    if check.is_ok() { "stdout" } else { "stderr" },
+                    &message,
+                )
+                .await;
+            }
             if check.is_err() {
                 steps.push(finished_step(
                     "flutter-version",
@@ -5800,6 +6426,7 @@ async fn execute_build_steps(
     let mut report_path_prefixes = vec![workspace.clone()];
     report_path_prefixes.extend(guest_workspace);
 
+    let mut sent_test_reports = test_reports::SentReports::default();
     let mut ios_signing_command_applied = false;
     let ios_signing_expected = ios_signing_bundle.is_some();
     let mut ios_artifact_metadata: Option<serde_json::Value> = None;
@@ -5841,6 +6468,11 @@ async fn execute_build_steps(
                 &normalized_command,
                 &step_test_reports_dir.join(format!("{step_stem}.json")),
             );
+            let normalized_command = test_reports::with_script_test_reporter(
+                &normalized_command,
+                &workspace,
+                &step_test_reports_dir.join(format!("{step_stem}.json")),
+            );
             let command_preview = render_command_preview(&normalized_command, &step_env);
             // A device step runs its command inside the device wrapper; the
             // log shows the command itself.
@@ -5861,9 +6493,11 @@ async fn execute_build_steps(
             // android-sign step after it only checks, or signs as a fallback.
             let mut host_gradle_signing = None;
             let mut vm_gradle_signing = None;
-            if stage_name == "build"
-                && android_artifact_extension(command).is_some()
-                && let Some(inputs) = signing_inputs.as_ref()
+            let android_step =
+                android_outputs::builds_android(plan_step, &execution_plan.platforms);
+            if android_step
+                && let Some(inputs) = android_outputs::command_build_type(command)
+                    .and_then(|build_type| android_keys.get(build_type))
             {
                 let applied = match &vm {
                     Some(vm) => apply_vm_gradle_signing(&vm.vm, inputs).await.map(|dir| {
@@ -5878,10 +6512,10 @@ async fn execute_build_steps(
                 };
                 let line = match applied {
                     Ok(true) => {
-                        "[oore-signing] Gradle signs this build with the managed keystore (injected through android/gradle.properties for this step)"
+                        "[oore-signing] Gradle signs this build with the managed keystore (injected through gradle.properties for this step)"
                     }
                     Ok(false) => {
-                        "[oore-signing] No android/ Gradle project at the workspace root; the android-sign step signs after the build"
+                        "[oore-signing] No Gradle project at the workspace root or in android/; the android-sign step signs after the build"
                     }
                     Err(error) => return (steps, Err(error)),
                 };
@@ -5904,7 +6538,7 @@ async fn execute_build_steps(
                 Err(e) => return (steps, Err(e)),
             };
             let step_status = rjob.run_streamed(child, log_seq, &authority).await;
-            // Put android/gradle.properties back before anything copies or
+            // Put gradle.properties back before anything copies or
             // reads the workspace.
             drop(host_gradle_signing);
             if let (Some(vm), Some(dir)) = (vm, vm_gradle_signing.as_deref())
@@ -5950,7 +6584,7 @@ async fn execute_build_steps(
             };
             if let Some(report) = plan_step.test_report.as_deref()
                 && let Err(error) =
-                    copy_declared_test_report(&workspace, report, &test_reports_dir, &step_name)
+                    copy_declared_test_reports(&workspace, report, &test_reports_dir, &step_name)
             {
                 rjob.stderr(log_seq, &format!("[oore-tests] {error}")).await;
             }
@@ -5958,6 +6592,7 @@ async fn execute_build_steps(
                 rjob,
                 log_seq,
                 &test_reports_dir,
+                &mut sent_test_reports,
                 &report_path_prefixes,
                 &step_name,
                 plan_step
@@ -6047,10 +6682,9 @@ Install the required tooling on the runner, set isolation: vm, or override build
             if let Some(error) = sync_error {
                 return (steps, Err(error));
             }
-            if stage_name == "build"
-                && android_artifact_extension(command).is_some()
-                && let Some(inputs) = signing_inputs.as_ref()
-            {
+            // After the last Android command, every file is there to sign.
+            android_steps_left -= usize::from(android_step);
+            if android_step && android_steps_left == 0 && !android_keys.is_empty() {
                 let signing_step_name = "android-sign";
                 let signing_started = now_unix();
                 rjob.stdout(
@@ -6061,18 +6695,18 @@ Install the required tooling on the runner, set isolation: vm, or override build
                     ),
                 )
                 .await;
-                let signing_result = match &vm {
-                    Some(vm) => {
-                        sign_android_artifacts_in_vm(&vm.vm, &workspace, command, inputs).await
-                    }
-                    None => sign_android_artifacts(
-                        &workspace,
-                        &signing_workspace,
-                        command,
-                        inputs,
-                        &android_signing_toolchain,
-                    ),
-                };
+                let signing_result = sign_android_build(
+                    &android_keys,
+                    AndroidBuildOutputs {
+                        workspace: &workspace,
+                        patterns: &execution_plan.artifact_patterns,
+                        commands: &android_commands,
+                    },
+                    vm.map(|vm| &vm.vm),
+                    &signing_workspace,
+                    &android_signing_toolchain,
+                )
+                .await;
                 let signing_succeeded = signing_result.is_ok();
                 steps.push(finished_step(
                     signing_step_name,
@@ -6082,7 +6716,11 @@ Install the required tooling on the runner, set isolation: vm, or override build
                     now_unix(),
                 ));
                 match signing_result {
-                    Ok(report) => rjob.stdout(log_seq, &report.log_line()).await,
+                    Ok(lines) => {
+                        for line in lines {
+                            rjob.stdout(log_seq, &line).await;
+                        }
+                    }
                     Err(error) => {
                         rjob.stderr(log_seq, &format!("[oore-signing] {error:#}"))
                             .await;
@@ -6228,7 +6866,7 @@ Install the required tooling on the runner, set isolation: vm, or override build
             }
         }
         if stage_name == "build" {
-            signing_inputs.take();
+            android_keys = AndroidSigningKeys::default();
             if let Some(mut bundle) = ios_signing_bundle.take() {
                 zeroize_ios_signing_bundle(&mut bundle);
             }
@@ -6267,6 +6905,14 @@ Install the required tooling on the runner, set isolation: vm, or override build
             )),
         );
     }
+    if signed_ipa_path.is_none()
+        && app_store_stand_in_is_set()
+        && let Some((path, metadata)) =
+            stand_in_signed_ipa(&workspace, &execution_plan.artifact_patterns)
+    {
+        signed_ipa_path = Some(path);
+        ios_artifact_metadata = Some(metadata);
+    }
 
     let artifacts_started = now_unix();
     let artifact_result = scan_and_upload_artifacts(
@@ -6283,9 +6929,24 @@ Install the required tooling on the runner, set isolation: vm, or override build
         &execution_plan.publish,
     ));
     if let Err(error) = artifact_result {
+        // The step logs nothing else, so its log is the reason it failed.
+        for (stream, line) in [
+            (
+                "stdout",
+                step_start_marker("artifacts", "Collect the files the workflow names"),
+            ),
+            ("stderr", format!("[oore-artifacts] {error:#}")),
+            ("stdout", step_end_marker("artifacts", "failed", Some(1))),
+        ] {
+            rjob.log(log_seq, stream, &line).await;
+        }
         return (steps, Err(error));
     }
-    if let Some((name, code)) = built_app_version(&workspace, ios_artifact_metadata.as_ref()) {
+    if let Some((name, code)) = built_app_version(
+        &workspace,
+        &execution_plan.artifact_patterns,
+        ios_artifact_metadata.as_ref(),
+    ) {
         report_build_identity(
             rjob,
             &oore_contract::ReportBuildIdentityRequest {
@@ -6304,6 +6965,7 @@ Install the required tooling on the runner, set isolation: vm, or override build
         log_seq,
         PublishInputs {
             workspace: &workspace,
+            artifact_patterns: &execution_plan.artifact_patterns,
             signing_workspace: &signing_workspace,
             secrets: &secrets,
             signed_ipa_path: signed_ipa_path.as_deref(),
@@ -6342,6 +7004,8 @@ fn artifacts_step_result(
 /// What the store uploads read: the build's outputs and the job's secrets.
 struct PublishInputs<'a> {
     workspace: &'a Path,
+    /// The files the workflow names, among them the App Bundle to upload.
+    artifact_patterns: &'a [String],
     signing_workspace: &'a Path,
     secrets: &'a std::collections::BTreeMap<String, String>,
     signed_ipa_path: Option<&'a Path>,
@@ -6387,6 +7051,7 @@ const REHEARSE_APP_STORE_STEP: &str = "rehearse-app-store";
 
 struct RehearsalInputs<'a> {
     workspace: &'a Path,
+    artifact_patterns: &'a [String],
     signing_workspace: &'a Path,
     secrets: &'a std::collections::BTreeMap<String, String>,
     signed_ipa_path: Option<&'a Path>,
@@ -6443,6 +7108,13 @@ async fn rehearse_app_store(
             format!("{error:#}"),
         ));
     }
+    if let Err(error) = app_store_screenshots(workspace, &plan.config) {
+        checks.push(rehearsal_block(
+            "asc_listing",
+            "App Store Connect would refuse the screenshots",
+            format!("{error:#}"),
+        ));
+    }
     let key_dir = signing_workspace.join(".oore").join("asc-keys");
     checks.push(
         match app_store_upload::validate_ipa(ipa, &plan.credentials, &key_dir).await {
@@ -6485,6 +7157,7 @@ async fn run_rehearsal_steps(
 ) -> anyhow::Result<()> {
     let RehearsalInputs {
         workspace,
+        artifact_patterns,
         signing_workspace,
         secrets,
         signed_ipa_path,
@@ -6543,7 +7216,10 @@ async fn run_rehearsal_steps(
                 Ok(Some(play)) => {
                     publish::rehearse_google_play(
                         rjob.client,
-                        workspace,
+                        android_outputs::BuildFiles {
+                            workspace,
+                            artifact_patterns,
+                        },
                         secrets,
                         plan.changelog.as_deref(),
                         play,
@@ -6563,7 +7239,7 @@ async fn run_rehearsal_steps(
                     if let Some(metadata) = ios_artifact_metadata
                         && signed_ipa_path.is_some()
                     {
-                        let (findings, skipped) =
+                        let (findings, skipped, _) =
                             app_store_number_preflight(rjob, workspace, metadata).await;
                         number_checks.extend(findings.into_iter().map(|finding| RehearsalCheck {
                             code: finding.code.to_string(),
@@ -6754,6 +7430,7 @@ async fn run_publish_steps(
 ) -> anyhow::Result<()> {
     let PublishInputs {
         workspace,
+        artifact_patterns,
         signing_workspace,
         secrets,
         signed_ipa_path,
@@ -6784,6 +7461,7 @@ async fn run_publish_steps(
             steps,
             RehearsalInputs {
                 workspace,
+                artifact_patterns,
                 signing_workspace,
                 secrets,
                 signed_ipa_path,
@@ -6838,6 +7516,24 @@ async fn run_publish_steps(
         }
         Err(_) => None,
     };
+    // A screenshot Apple would refuse stops the build before Google Play has
+    // the Android half of the release.
+    if google_play.is_some()
+        && runs(PUBLISH_APP_STORE_STEP)
+        && built(BuildPlatform::Ios)
+        && let Ok(Some(app_store)) = &publish_plan.app_store
+        && let Err(error) = app_store_screenshots(workspace, &app_store.config)
+    {
+        return Err(fail_publish_step(
+            rjob,
+            log_seq,
+            steps,
+            (PUBLISH_APP_STORE_STEP, APP_STORE_TITLE),
+            format!("{error:#}"),
+            file_publish.testflight.is_some(),
+        )
+        .await);
+    }
     if let Some(play) = google_play.as_ref() {
         let step_name = PUBLISH_PLAY_STEP;
         let started = now_unix();
@@ -6846,7 +7542,10 @@ async fn run_publish_steps(
         let mut lines = Vec::new();
         let result = publish::publish_to_google_play(
             rjob.client,
-            workspace,
+            android_outputs::BuildFiles {
+                workspace,
+                artifact_patterns,
+            },
             secrets,
             publish_plan.changelog.as_deref(),
             play,
@@ -6915,12 +7614,13 @@ async fn run_publish_steps(
             (Some(ipa), Some(metadata)) => 'upload: {
                 let key_dir = signing_workspace.join(".oore").join("asc-keys");
                 let mut findings = app_store_upload::preflight_findings(workspace);
-                let (number_findings, skipped) =
-                    if app_store.config.preflight == oore_contract::PublishPreflight::Off {
-                        (Vec::new(), None)
-                    } else {
-                        app_store_number_preflight(rjob, workspace, metadata).await
-                    };
+                let check_number =
+                    app_store.config.preflight != oore_contract::PublishPreflight::Off;
+                let (number_findings, skipped, number_was_free) = if check_number {
+                    app_store_number_preflight(rjob, workspace, metadata).await
+                } else {
+                    (Vec::new(), None, false)
+                };
                 findings.extend(number_findings.into_iter().map(|finding| finding.detail));
                 if let Some(skipped) = skipped {
                     rjob.stdout(
@@ -6955,6 +7655,20 @@ async fn run_publish_steps(
                     },
                     None => None,
                 };
+                let build_number = metadata
+                    .pointer("/ios_app/build_number")
+                    .and_then(serde_json::Value::as_str);
+                if let Err(error) = send_app_store_screenshots(
+                    rjob,
+                    log_seq,
+                    workspace,
+                    signing_workspace,
+                    &app_store.config,
+                )
+                .await
+                {
+                    break 'upload Err(error.context("failed to send the App Store screenshots"));
+                }
                 // Once altool starts, Apple may get the build; don't start
                 // it for a build that has already stopped.
                 match rjob.check_active(authority).await {
@@ -6962,7 +7676,7 @@ async fn run_publish_steps(
                         "The build stopped before the App Store Connect upload started; nothing was uploaded",
                     )),
                     Ok(()) => tokio::select! {
-                        uploaded = app_store_upload::upload_ipa(ipa, &app_store.credentials, &key_dir) => {
+                        uploaded = app_store_upload::upload_ipa(ipa, build_number, number_was_free, &app_store.credentials, &key_dir) => {
                             uploaded.and_then(|message| {
                                 app_store_upload::publish_result(metadata, &app_store.config, release_notes)
                                     .map(|result| (message, RunnerPublishResult { listing, ..result }))
@@ -7001,6 +7715,63 @@ async fn run_publish_steps(
         .await?;
     }
 
+    Ok(())
+}
+
+/// The repository's screenshots for an App Store upload, checked. `None`
+/// unless the file turns `screenshots` on for an upload to the App Store.
+fn app_store_screenshots(
+    workspace: &Path,
+    config: &oore_contract::AppStorePublishConfig,
+) -> anyhow::Result<Option<store_images::AppStoreScreenshots>> {
+    if !config.screenshots || config.destination != oore_contract::AppStoreDestination::AppStore {
+        return Ok(None);
+    }
+    let dir = config
+        .listing_dir
+        .as_deref()
+        .context("`screenshots` needs `listing_dir`, the folder with the store listing")?;
+    store_images::read_app_store_screenshots(workspace, dir).map(Some)
+}
+
+/// Stores the repository's App Store screenshots with the build, for the
+/// daemon to set on the version before it asks for review: the version may
+/// not exist yet, and Apple takes minutes to process the upload.
+async fn send_app_store_screenshots(
+    rjob: RunnerJob<'_>,
+    log_seq: &mut BuildLogCursor,
+    workspace: &Path,
+    signing_workspace: &Path,
+    config: &oore_contract::AppStorePublishConfig,
+) -> anyhow::Result<()> {
+    let Some(found) = app_store_screenshots(workspace, config)? else {
+        return Ok(());
+    };
+    let shots = &found.shots;
+    let archive = signing_workspace
+        .join(".oore")
+        .join(store_images::APP_STORE_ARCHIVE_NAME);
+    store_images::pack_app_store_screenshots(&found, &archive)?;
+    upload_artifact_file(
+        rjob,
+        &archive,
+        "generic",
+        store_images::APP_STORE_ARCHIVE_NAME,
+        serde_json::json!({ "kind": oore_contract::APP_STORE_SCREENSHOTS_KIND }),
+    )
+    .await?;
+    for set in shots.chunk_by(|a, b| (&a.locale, a.display_type) == (&b.locale, b.display_type)) {
+        rjob.stdout(
+            log_seq,
+            &format!(
+                "[oore-publish] {} for {} ({}) go with the version when Oore prepares it for review",
+                set[0].display_type,
+                set[0].locale,
+                set.len()
+            ),
+        )
+        .await;
+    }
     Ok(())
 }
 
@@ -7111,12 +7882,20 @@ fn read_vm_image_config(
     workspace: &Path,
 ) -> anyhow::Result<Option<(String, oore_contract::VmImageConfig)>> {
     let path = workspace.join(oore_contract::VM_IMAGE_CONFIG_PATH);
-    let raw = match fs::read_to_string(&path) {
-        Ok(raw) => raw,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(error).with_context(|| format!("failed to read {}", path.display()));
-        }
+    // The file has to be the repository's own, not a link.
+    let read = take_workspace_file(
+        workspace,
+        oore_contract::VM_IMAGE_CONFIG_PATH,
+        WORKSPACE_CONFIG_LIMIT,
+        false,
+    );
+    let raw = match read.map(String::from_utf8) {
+        Some(Ok(raw)) => raw,
+        None if fs::symlink_metadata(&path).is_err() => return Ok(None),
+        _ => anyhow::bail!(
+            "failed to read {}: it must be a text file of at most 1 MB in the repository, not a link",
+            path.display()
+        ),
     };
     let config = oore_contract::parse_vm_image_yaml(&raw)
         .map_err(|error| anyhow::anyhow!("Invalid {}: {error}", path.display()))?;
@@ -7545,11 +8324,16 @@ async fn push_shared_image(
 /// IPA's own number, then what App Store Connect already has, read through
 /// the daemon with the pipeline's key. Returns the findings and, when App
 /// Store Connect could not be read, a note saying those checks were skipped.
+/// Last, whether App Store Connect was read and does not have the number.
 async fn app_store_number_preflight(
     rjob: RunnerJob<'_>,
     workspace: &Path,
     metadata: &serde_json::Value,
-) -> (Vec<app_store_preflight::NumberFinding>, Option<String>) {
+) -> (
+    Vec<app_store_preflight::NumberFinding>,
+    Option<String>,
+    bool,
+) {
     let app = &metadata["ios_app"];
     let field = |key: &str| app[key].as_str().unwrap_or_default().trim().to_string();
     let (bundle_id, version, build_number) = (
@@ -7560,7 +8344,7 @@ async fn app_store_number_preflight(
     let source = app_store_preflight::build_number_source(workspace, &build_number);
     let mut findings = app_store_preflight::local_findings(source, &version, &build_number);
     if bundle_id.is_empty() || version.is_empty() || !findings.is_empty() {
-        return (findings, None);
+        return (findings, None, false);
     }
     let read = async {
         let resp = rjob
@@ -7588,6 +8372,7 @@ async fn app_store_number_preflight(
                 Some(format!(
                     "Could not check App Store Connect for {version} ({build_number}): {error:#}"
                 )),
+                false,
             );
         }
     };
@@ -7597,6 +8382,7 @@ async fn app_store_number_preflight(
             Some(format!(
                 "Could not check App Store Connect for {version} ({build_number}): {reason}"
             )),
+            false,
         );
     }
     findings.extend(app_store_preflight::store_findings(
@@ -7605,7 +8391,8 @@ async fn app_store_number_preflight(
         &build_number,
         &store,
     ));
-    (findings, None)
+    let free = store.app_found && findings.is_empty();
+    (findings, None, free)
 }
 
 /// Waits between attempts to record a store upload: about two minutes in all,
@@ -7650,19 +8437,8 @@ async fn remove_leftover_device(workspace: &Path, step_stem: &str) {
     let _ = tokio::time::timeout(Duration::from_secs(60), command.status()).await;
 }
 
-/// The capture a device step saved. The step controls the workspace, so a
-/// link, or a path that leaves the workspace, is refused: the runner would
-/// upload one of its own files.
-fn device_capture_path(workspace: &Path, file_name: &str) -> Option<PathBuf> {
-    let path = workspace.join(devices::CAPTURES_SUBDIR).join(file_name);
-    if !fs::symlink_metadata(&path).ok()?.is_file() {
-        return None;
-    }
-    let resolved = path.canonicalize().ok()?;
-    resolved
-        .starts_with(workspace.canonicalize().ok()?)
-        .then_some(resolved)
-}
+/// The largest failure screenshot the runner uploads.
+const DEVICE_CAPTURE_LIMIT: u64 = 64 * 1024 * 1024;
 
 /// Uploads the screenshot a failed device step saved, as a build artifact,
 /// since the build stops before the artifacts step.
@@ -7673,9 +8449,25 @@ async fn upload_device_capture(
     step_stem: &str,
 ) {
     let file_name = format!("{step_stem}.png");
-    let Some(path) = device_capture_path(workspace, &file_name) else {
+    // The upload reads a copy, which the build no longer changes.
+    let relative = format!("{}/{file_name}", devices::CAPTURES_SUBDIR);
+    let Some(bytes) = take_workspace_file(workspace, &relative, DEVICE_CAPTURE_LIMIT, true) else {
         return;
     };
+    let Some(copy) = workspace
+        .parent()
+        .and_then(|parent| create_private_workspace_in(parent, &rjob.config.runner_id).ok())
+        .map(|path| WorkspaceCleanup {
+            path,
+            signing: false,
+        })
+    else {
+        return;
+    };
+    let path = copy.path.join(&file_name);
+    if fs::write(&path, bytes).is_err() {
+        return;
+    }
     let name = format!("device-failure-{file_name}");
     let line = match upload_artifact_file(
         rjob,
@@ -7689,39 +8481,74 @@ async fn upload_device_capture(
         Ok(()) => format!("[oore-device] Uploaded the failure screenshot as the artifact {name}"),
         Err(error) => format!("[oore-device] Could not upload the failure screenshot: {error:#}"),
     };
-    let _ = fs::remove_file(&path);
+    drop(copy);
     rjob.stdout(log_seq, &line).await;
 }
 
-/// Copy the report a v2 step declares in `reports.tests` into the reports
-/// directory the runner reads after every step.
-fn copy_declared_test_report(
+/// Copy the reports a v2 step declares in `reports.tests`, a file or a
+/// pattern, into the reports directory the runner reads after every step.
+fn copy_declared_test_reports(
     workspace: &Path,
     report: &str,
     reports_dir: &Path,
     step_name: &str,
 ) -> Result<(), String> {
+    let stem = format!("{}-declared", report_file_stem(step_name));
+    if !report.contains(['*', '?']) {
+        return copy_declared_test_report(workspace, report, reports_dir, step_name, &stem);
+    }
+    let files: Vec<String> = walk_artifact_candidates(workspace)
+        .iter()
+        .filter_map(|path| path.strip_prefix(workspace).ok()?.to_str())
+        .filter(|path| artifact_pattern_matches(report, path))
+        .map(str::to_string)
+        .collect();
+    if files.is_empty() {
+        return Err(format!(
+            "step '{step_name}' declares reports.tests {report}, but no file matches it"
+        ));
+    }
+    let failed: Vec<String> = files
+        .iter()
+        .enumerate()
+        .filter_map(|(index, file)| {
+            let stem = format!("{stem}-{index}");
+            copy_declared_test_report(workspace, file, reports_dir, step_name, &stem).err()
+        })
+        .collect();
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(failed.join("; "))
+    }
+}
+
+fn copy_declared_test_report(
+    workspace: &Path,
+    report: &str,
+    reports_dir: &Path,
+    step_name: &str,
+    stem: &str,
+) -> Result<(), String> {
     let source = workspace.join(report);
-    if !source.is_file() {
+    if fs::symlink_metadata(&source).is_err() {
         return Err(format!(
             "step '{step_name}' declares reports.tests {report}, but the file was not written"
         ));
     }
-    let resolved = match (source.canonicalize(), workspace.canonicalize()) {
-        (Ok(s), Ok(w)) if s.starts_with(&w) => s,
-        _ => {
-            return Err(format!(
-                "step '{step_name}' declares reports.tests {report}, which resolves outside the workspace"
-            ));
-        }
-    };
-    // The collector skips larger reports anyway; do not copy them first.
-    if fs::metadata(&resolved).map_or(0, |meta| meta.len()) > test_reports::MAX_REPORT_FILE_BYTES {
+    // The report is read once, with no link followed. The collector skips
+    // larger reports anyway.
+    let Some(bytes) = take_workspace_file(
+        workspace,
+        report,
+        test_reports::MAX_REPORT_FILE_BYTES,
+        false,
+    ) else {
         return Err(format!(
-            "step '{step_name}' declares reports.tests {report}, which is larger than {} MiB and is skipped",
+            "step '{step_name}' declares reports.tests {report}, which is a link, leaves the workspace or is larger than {} MiB, and is skipped",
             test_reports::MAX_REPORT_FILE_BYTES / (1024 * 1024)
         ));
-    }
+    };
     let extension = source
         .extension()
         .and_then(|ext| ext.to_str())
@@ -7731,10 +8558,7 @@ fn copy_declared_test_report(
             "could not read reports.tests {report}: the reports directory is a link"
         ));
     }
-    let target = reports_dir.join(format!(
-        "{}-declared.{extension}",
-        report_file_stem(step_name)
-    ));
+    let target = reports_dir.join(format!("{stem}.{extension}"));
     // The step may have left a link at the target. Remove it and create a new
     // file, so the copy never writes through it.
     fs::create_dir_all(reports_dir)
@@ -7743,12 +8567,11 @@ fn copy_declared_test_report(
             _ => Ok(()),
         })
         .and_then(|_| {
-            let mut from = fs::File::open(&resolved)?;
             let mut to = OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&target)?;
-            std::io::copy(&mut from, &mut to)
+            to.write_all(&bytes)
         })
         .map(|_| ())
         .map_err(|error| format!("could not read reports.tests {report}: {error}"))
@@ -7760,15 +8583,25 @@ async fn report_step_tests(
     rjob: RunnerJob<'_>,
     log_seq: &mut BuildLogCursor,
     reports_dir: &Path,
+    sent: &mut test_reports::SentReports,
     workspaces: &[PathBuf],
     step_name: &str,
     device: Option<String>,
 ) {
     let masker = &log_seq.masker;
-    let (report, unreadable) =
-        test_reports::collect_test_reports(reports_dir, workspaces, step_name, |text| {
-            masker.mask(text)
-        });
+    // The first one is the workspace on this machine.
+    let gradle_reports = workspaces
+        .first()
+        .map(|workspace| test_reports::gradle_reports(workspace))
+        .unwrap_or_default();
+    let (report, unreadable) = test_reports::collect_test_reports(
+        reports_dir,
+        workspaces,
+        step_name,
+        &gradle_reports,
+        sent,
+        |text| masker.mask(text),
+    );
     for file in unreadable {
         let line = format!(
             "[oore-tests] Could not read {file}: it is not a complete JSON or JUnit report under {} MiB",
@@ -8818,6 +9651,28 @@ fn app_bundle_metadata(path: &Path) -> serde_json::Value {
     })
 }
 
+/// The apps a build made that no artifact pattern names, for its error.
+fn unnamed_apps_hint(workspace: &Path) -> String {
+    let mut apps: Vec<String> = walk_artifact_candidates(workspace)
+        .iter()
+        .filter(|path| matches!(package_extension(path), "apk" | "aab" | "ipa"))
+        .filter_map(|path| path.strip_prefix(workspace).ok()?.to_str())
+        .filter(|path| {
+            !path
+                .split('/')
+                .any(|part| part == "intermediates" || part == "node_modules")
+        })
+        .map(str::to_string)
+        .collect();
+    apps.sort();
+    apps.truncate(5);
+    if apps.is_empty() {
+        String::new()
+    } else {
+        format!(". The build made {}", apps.join(", "))
+    }
+}
+
 async fn scan_and_upload_artifacts(
     workspace: &std::path::Path,
     rjob: RunnerJob<'_>,
@@ -8842,6 +9697,11 @@ async fn scan_and_upload_artifacts(
         if !artifact_patterns
             .iter()
             .any(|pattern| artifact_pattern_matches(pattern, &relative))
+            // Signing leaves these out too, so they would go out unsigned.
+            || (android_outputs::is_unfinished_package(&relative)
+                && !artifact_patterns
+                    .iter()
+                    .any(|pattern| pattern.contains("intermediates")))
             || !seen.insert(relative)
         {
             continue;
@@ -8853,9 +9713,12 @@ async fn scan_and_upload_artifacts(
                 .and_then(|name| name.to_str())
                 .unwrap_or("app.app");
             // A device and a simulator bundle can share a name.
-            let package_dir = workspace
-                .join(".oore-artifacts")
-                .join(artifacts.len().to_string());
+            let packages = workspace.join(".oore-artifacts");
+            // The packages stay in the workspace.
+            if fs::symlink_metadata(&packages).is_ok() && !is_folder_not_link(&packages) {
+                fs::remove_file(&packages)?;
+            }
+            let package_dir = packages.join(artifacts.len().to_string());
             fs::create_dir_all(&package_dir)?;
             let package_path = package_dir.join(format!("{bundle_name}.zip"));
             let status = tokio::process::Command::new("ditto")
@@ -8891,8 +9754,9 @@ async fn scan_and_upload_artifacts(
 
     if artifacts.is_empty() {
         anyhow::bail!(
-            "artifact patterns matched no files: {}",
-            artifact_patterns.join(", ")
+            "artifact patterns matched no files: {}{}",
+            artifact_patterns.join(", "),
+            unnamed_apps_hint(workspace)
         );
     }
 
@@ -9116,18 +9980,39 @@ fn parse_head_commit_identity(raw: &str) -> oore_contract::ReportBuildIdentityRe
 }
 
 /// The version name and number the built app carries: the release App
-/// Bundle's manifest, else the signed IPA's Info.plist.
+/// Bundle's manifest, else the signed IPA's Info.plist, else the APKs, when
+/// they all carry the same one.
 fn built_app_version(
     workspace: &Path,
+    artifact_patterns: &[String],
     ios_artifact_metadata: Option<&serde_json::Value>,
 ) -> Option<(Option<String>, i64)> {
-    if let Ok(manifest) = publish::find_bundle(workspace)
+    if let Ok(manifest) = android_outputs::find_bundle(workspace, artifact_patterns)
         .and_then(|bundle| oore_google_play::read_aab_manifest(&bundle))
         && manifest.version_code > 0
     {
         return Some((manifest.version_name, manifest.version_code));
     }
-    let app = ios_artifact_metadata?.get("ios_app")?;
+    ios_artifact_metadata
+        .and_then(built_ios_version)
+        .or_else(|| built_apk_version(workspace, artifact_patterns))
+}
+
+fn built_apk_version(
+    workspace: &Path,
+    artifact_patterns: &[String],
+) -> Option<(Option<String>, i64)> {
+    let mut versions = android_outputs::packages(workspace, artifact_patterns)
+        .into_iter()
+        .filter(|path| package_extension(path) == "apk")
+        .map(|path| oore_google_play::read_apk_version(&path).ok());
+    let version = versions.next()??;
+    (version.code > 0 && versions.all(|other| other.as_ref() == Some(&version)))
+        .then_some((version.name, version.code))
+}
+
+fn built_ios_version(metadata: &serde_json::Value) -> Option<(Option<String>, i64)> {
+    let app = metadata.get("ios_app")?;
     let code = app
         .get("build_number")?
         .as_str()?
@@ -9246,11 +10131,33 @@ pub(crate) mod test_support {
 
         #[cfg(unix)]
         pub(crate) fn write_exec(&self, rel: impl AsRef<Path>, content: &str) -> PathBuf {
-            use std::os::unix::fs::PermissionsExt;
-            let path = self.write(rel, content);
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let path = self.0.join(rel);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            write_script(&path, content);
             path
         }
+    }
+
+    /// Writes an executable script through a child process. Written from here,
+    /// the file is open for writing in this process for a moment, and a test on
+    /// another thread that starts a program in that moment hands the open file to
+    /// it. Running the script then fails with "Text file busy".
+    pub(crate) fn write_script(path: &std::path::Path, body: &str) {
+        use std::io::Write as _;
+        let mut writer = std::process::Command::new("/bin/sh")
+            .args(["-c", "cat > \"$0\" && chmod 755 \"$0\""])
+            .arg(path)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .expect("start a shell to write the script");
+        let mut stdin = writer.stdin.take().expect("the shell's input");
+        stdin
+            .write_all(body.as_bytes())
+            .expect("send the script to the shell");
+        drop(stdin);
+        assert!(writer.wait().expect("wait for the shell").success());
     }
 
     impl Drop for TempDir {
@@ -9287,11 +10194,52 @@ pub(crate) mod test_support {
         }
     }
 
-    pub(crate) fn unreachable_url() -> String {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        drop(listener);
-        url
+    /// The address of a backend that refuses every connection. It holds its
+    /// port for as long as it lives: a port that was only free once goes to
+    /// the next server that asks for one, of this or of another test process,
+    /// and that server then gets the requests meant to fail.
+    pub(crate) struct UnreachableUrl {
+        url: String,
+        _port: tokio::net::TcpSocket,
+    }
+
+    impl std::ops::Deref for UnreachableUrl {
+        type Target = str;
+
+        fn deref(&self) -> &str {
+            &self.url
+        }
+    }
+
+    pub(crate) fn unreachable_url() -> UnreachableUrl {
+        // Bound, but not listening.
+        let port = tokio::net::TcpSocket::new_v4().unwrap();
+        port.bind(([127, 0, 0, 1], 0).into()).unwrap();
+        UnreachableUrl {
+            url: format!("http://{}", port.local_addr().unwrap()),
+            _port: port,
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_url_refuses_connections_and_keeps_its_port() {
+        let url = unreachable_url();
+        let address = url.strip_prefix("http://").unwrap();
+        for _ in 0..2 {
+            // Linux refuses the connection. macOS reports that it timed out,
+            // and does so at once.
+            let refused = tokio::net::TcpStream::connect(address).await.unwrap_err();
+            assert!(
+                matches!(
+                    refused.kind(),
+                    std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::TimedOut
+                ),
+                "{refused:?}"
+            );
+            // No server can take the port and answer in its place.
+            let taken = TcpListener::bind(address).await.unwrap_err();
+            assert_eq!(taken.kind(), std::io::ErrorKind::AddrInUse);
+        }
     }
 
     pub(crate) struct CapturedRequest {
@@ -9399,6 +10347,9 @@ pub(crate) mod test_support {
         false
     }
 }
+
+#[cfg(test)]
+mod ios_signing_tests;
 
 #[cfg(test)]
 mod ios_signing_lock_tests {
@@ -9538,6 +10489,30 @@ mod tests {
     }
 
     #[test]
+    fn settings_for_another_framework_get_no_flutter_step() {
+        let workspace = TempDir::new("oore-other-framework");
+        let snapshot = json!({ "ui_execution_config": {
+            "platforms": ["android"],
+            "commands": { "pre_build": ["npm ci"], "build": [], "post_build": [] },
+            "platform_commands": { "android": "cd android && ./gradlew app:assembleRelease" },
+            "artifact_patterns": ["android/app/build/outputs/apk/**/*.apk"],
+        }});
+        let steps = || {
+            let plan = resolve_execution_plan(workspace.path(), &snapshot, false).unwrap();
+            plan.steps
+                .iter()
+                .map(|step| step.run.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            steps(),
+            ["npm ci", "cd android && ./gradlew app:assembleRelease"]
+        );
+        workspace.write("pubspec.yaml", "name: a\n");
+        assert_eq!(steps()[0], "flutter pub get");
+    }
+
+    #[test]
     fn v2_files_run_named_steps_through_the_same_plan() {
         let workspace = TempDir::new("oore-v2-plan-test");
         workspace.write(
@@ -9605,7 +10580,7 @@ mod tests {
         let reports = workspace.join(super::test_reports::TEST_REPORTS_SUBDIR);
         workspace.write("build/tests.json", "{}");
 
-        super::copy_declared_test_report(
+        super::copy_declared_test_reports(
             workspace.path(),
             "build/tests.json",
             &reports,
@@ -9614,7 +10589,7 @@ mod tests {
         .unwrap();
         assert!(reports.join("Unit-tests-declared.json").is_file());
 
-        let error = super::copy_declared_test_report(
+        let error = super::copy_declared_test_reports(
             workspace.path(),
             "build/missing.xml",
             &reports,
@@ -9623,17 +10598,37 @@ mod tests {
         .unwrap_err();
         assert!(error.contains("was not written"), "{error}");
 
+        workspace.write("a/test-results/TEST-A.xml", "<testsuite/>");
+        workspace.write("b/test-results/TEST-B.xml", "<testsuite/>");
+        super::copy_declared_test_reports(
+            workspace.path(),
+            "**/test-results/*.xml",
+            &reports,
+            "All",
+        )
+        .unwrap();
+        assert!(reports.join("All-declared-0.xml").is_file());
+        assert!(reports.join("All-declared-1.xml").is_file());
+        let error =
+            super::copy_declared_test_reports(workspace.path(), "none/*.xml", &reports, "All")
+                .unwrap_err();
+        assert!(error.contains("no file matches it"), "{error}");
+
         // Oversized reports are skipped, not copied. A sparse file keeps the
         // test cheap.
         std::fs::File::create(workspace.join("build/huge.json"))
             .unwrap()
             .set_len(super::test_reports::MAX_REPORT_FILE_BYTES + 1)
             .unwrap();
-        let error =
-            super::copy_declared_test_report(workspace.path(), "build/huge.json", &reports, "Huge")
-                .unwrap_err();
+        let error = super::copy_declared_test_reports(
+            workspace.path(),
+            "build/huge.json",
+            &reports,
+            "Huge",
+        )
+        .unwrap_err();
         assert!(
-            error.contains("larger than 64 MiB and is skipped"),
+            error.contains("larger than 64 MiB, and is skipped"),
             "{error}"
         );
         assert!(!reports.join("Huge-declared.json").exists());
@@ -9652,7 +10647,7 @@ mod tests {
         let outside = TempDir::new("oore-declared-report-outside");
         let victim = outside.write("victim.json", "original");
         let copy = |workspace: &TempDir| {
-            super::copy_declared_test_report(
+            super::copy_declared_test_reports(
                 workspace.path(),
                 "tests.json",
                 &workspace.join(super::test_reports::TEST_REPORTS_SUBDIR),
@@ -9686,12 +10681,14 @@ mod tests {
             symlink(outside.join(to), &link).unwrap();
             let reports = workspace.join(super::test_reports::TEST_REPORTS_SUBDIR);
             let result =
-                super::copy_declared_test_report(workspace.path(), "tests.json", &reports, "Unit");
+                super::copy_declared_test_reports(workspace.path(), "tests.json", &reports, "Unit");
             assert!(result.is_err(), "copied through {}", link.display());
             super::test_reports::collect_test_reports(
                 &reports,
                 &[workspace.path().to_path_buf()],
                 "Unit",
+                &[],
+                &mut super::test_reports::SentReports::default(),
                 str::to_string,
             );
             assert!(kept.exists(), "removed through {}", link.display());
@@ -9708,21 +10705,25 @@ mod tests {
         let workspace = TempDir::new("oore-capture-ws");
         let captures = workspace.join(super::devices::CAPTURES_SUBDIR);
         workspace.write(".oore/device-captures/ok.png", "png");
-        assert!(super::device_capture_path(workspace.path(), "ok.png").is_some());
+        let take = |name: &str| {
+            super::take_workspace_file(
+                workspace.path(),
+                &format!("{}/{name}", super::devices::CAPTURES_SUBDIR),
+                1024,
+                true,
+            )
+        };
+        assert_eq!(take("ok.png").as_deref(), Some(&b"png"[..]));
+        workspace.write(".oore/device-captures/big.png", "x".repeat(1025));
+        assert_eq!(take("big.png"), None, "over the limit");
 
         symlink(&secret, captures.join("ui.png")).unwrap();
-        assert_eq!(
-            super::device_capture_path(workspace.path(), "ui.png"),
-            None,
-            "linked file"
-        );
+        assert_eq!(take("ui.png"), None, "linked file");
+        assert!(secret.exists(), "only the link goes");
         std::fs::remove_dir_all(&captures).unwrap();
         symlink(outside.path(), &captures).unwrap();
-        assert_eq!(
-            super::device_capture_path(workspace.path(), "ui.png"),
-            None,
-            "linked directory"
-        );
+        assert_eq!(take("ui.png"), None, "linked directory");
+        assert!(secret.exists(), "nothing outside is deleted");
     }
 
     #[cfg(unix)]
@@ -9853,7 +10854,6 @@ mod tests {
                 "/Users/admin/oore-workspace/build/app/outputs/flutter-apk/app-release.apk"
                     .to_string(),
             ],
-            "apk",
             &inputs,
         );
         assert!(
@@ -9866,7 +10866,6 @@ mod tests {
 
         let bundle = super::android_vm_signing_script(
             &["/w/build/app/outputs/bundle/release/app-release.aab".to_string()],
-            "aab",
             &inputs,
         );
         assert!(bundle.contains("jarsigner -keystore \"$dir/keystore.jks\""));
@@ -9878,6 +10877,13 @@ mod tests {
     fn linux_runners_refuse_builds_that_need_a_mac() {
         let android = [BuildPlatform::Android];
         assert!(require_host_can_build("linux", &android, BuildIsolation::Host).is_ok());
+        // A runner whose owner allows only VM builds refuses the rest.
+        assert!(super::require_allowed_isolation(false, BuildIsolation::Host).is_ok());
+        assert!(super::require_allowed_isolation(true, BuildIsolation::Vm).is_ok());
+        let error = super::require_allowed_isolation(true, BuildIsolation::Host)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("OORE_RUNNER_REQUIRE_VM"), "{error}");
         assert!(require_host_can_build("macos", &[BuildPlatform::Ios], BuildIsolation::Vm).is_ok());
         let error = require_host_can_build(
             "linux",
@@ -9891,6 +10897,42 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("isolation: vm"), "{error}");
+    }
+
+    #[test]
+    fn a_stand_in_ipa_is_taken_only_when_it_is_the_one_collected_and_says_so() {
+        let patterns = ["build/ios/ipa/*.ipa".to_string()];
+        let text = "stand-in IPA\nbundle_id=com.shop\nversion=1.2.0\nbuild_number=7\n";
+        let workspace = TempDir::new("oore-stand-in-ipa");
+        workspace.write("build/ios/ipa/Runner.ipa", text);
+        workspace.write("elsewhere/Other.ipa", text);
+        let (path, metadata) =
+            super::stand_in_signed_ipa(workspace.path(), &patterns).expect("the stand-in IPA");
+        assert_eq!(path, workspace.join("build/ios/ipa/Runner.ipa"));
+        assert_eq!(
+            metadata,
+            json!({
+                "ios_app": {
+                    "bundle_identifier": "com.shop",
+                    "version": "1.2.0",
+                    "build_number": "7",
+                },
+                "ios_signing": {
+                    "source": "stand_in",
+                    "effective_export_method": "app-store-connect",
+                },
+            })
+        );
+
+        // A second one, or a file that does not say it is a stand-in.
+        workspace.write("build/ios/ipa/Second.ipa", text);
+        assert!(super::stand_in_signed_ipa(workspace.path(), &patterns).is_none());
+        let workspace = TempDir::new("oore-real-ipa");
+        workspace.write(
+            "build/ios/ipa/Runner.ipa",
+            "PK\u{3}\u{4}bundle_id=com.shop\n",
+        );
+        assert!(super::stand_in_signed_ipa(workspace.path(), &patterns).is_none());
     }
 
     #[test]
@@ -10010,9 +11052,17 @@ mod tests {
                 "flutter build apk {define} && flutter build appbundle > log.txt 2>&1 {define} # both"
             )
         );
+        // A step that changes folder still finds the file at the top.
+        let from_top = "--dart-define-from-file=\"$oore_top\"/d.env";
         assert_eq!(
             run("(cd app && flutter build apk)\necho 'done; ok'\n", None),
-            format!("(cd app && flutter build apk {define})\necho 'done; ok'\n")
+            format!(
+                "oore_top=\"$PWD\"; (cd app && flutter build apk {from_top})\necho 'done; ok'\n"
+            )
+        );
+        assert_eq!(
+            run("cd apps/mobile && flutter build apk --debug", None),
+            format!("oore_top=\"$PWD\"; cd apps/mobile && flutter build apk --debug {from_top}")
         );
         // A signed iOS build keeps the commands around it.
         assert_eq!(
@@ -10062,6 +11112,36 @@ mod tests {
             run("flutter build apk --name=a\\\\", None),
             format!("flutter build apk --name=a\\\\ {define}")
         );
+    }
+
+    #[test]
+    fn a_step_that_changes_folder_gives_flutter_the_variables_file() {
+        let workspace = TempDir::new("oore-define-file");
+        workspace.write("d.env", "API=live\n");
+        workspace.write("apps/mobile/pubspec.yaml", "name: app\n");
+        // Reads the file it is given, as Flutter does, from where it runs.
+        workspace.write_exec(
+            "bin/flutter",
+            "#!/bin/sh\nfor arg; do case $arg in --dart-define-from-file=*) cat \"${arg#*=}\";; esac; done\n",
+        );
+        let path = format!("{}:/usr/bin:/bin", workspace.join("bin").display());
+        for step in [
+            "flutter build apk",
+            "cd apps/mobile && flutter build apk --debug",
+            "(cd apps/mobile && flutter build apk)\nflutter build appbundle >/dev/null",
+            "cd apps\ncd mobile\nflutter build apk",
+        ] {
+            let (command, _) =
+                super::normalize_stage_command_for_execution("build", step, Some("d.env"), None)
+                    .unwrap();
+            let output = std::process::Command::new(super::repository_shell())
+                .args(["-c", &command])
+                .current_dir(workspace.path())
+                .env("PATH", &path)
+                .output()
+                .unwrap();
+            assert_eq!(output.stdout, b"API=live\n", "{step}: {output:?}");
+        }
     }
 
     #[test]
@@ -10370,14 +11450,8 @@ mod secret_tests {
             key_alias: "upload".into(),
             key_password: "store-secret".into(),
         };
-        let report = sign_android_artifacts(
-            &root.join("workspace"),
-            root.path(),
-            "flutter build appbundle --release",
-            &inputs,
-            &toolchain,
-        )
-        .unwrap();
+        let report =
+            sign_android_artifacts(root.path(), vec![bundle.clone()], &inputs, &toolchain).unwrap();
         assert_eq!(
             report,
             AndroidSigningReport {
@@ -10389,21 +11463,15 @@ mod secret_tests {
 
         // Signed with the managed key already, as Gradle does with the
         // injected properties: checked, not signed again.
-        let report = sign_android_artifacts(
-            &root.join("workspace"),
-            root.path(),
-            "flutter build appbundle --release",
-            &inputs,
-            &toolchain,
-        )
-        .unwrap();
+        let report =
+            sign_android_artifacts(root.path(), vec![bundle.clone()], &inputs, &toolchain).unwrap();
         assert_eq!(report.resigned, 0);
         assert_eq!(fs::read(&bundle).unwrap(), signed_once);
 
         // The VM script makes the same check with the guest's tools.
         #[cfg(unix)]
         {
-            let script = android_vm_signing_script(&[bundle.display().to_string()], "aab", &inputs);
+            let script = android_vm_signing_script(&[bundle.display().to_string()], &inputs);
             let output = Command::new("/bin/sh")
                 .arg("-c")
                 .arg(&script)
@@ -10607,6 +11675,43 @@ mod build_lifecycle_tests {
         let both = end_of_build(6, 1).await;
         assert!(both.contains('s'), "{both}");
         assert!(both.ends_with("LS"), "{both}");
+    }
+
+    #[tokio::test]
+    async fn a_build_that_stops_outside_a_step_says_why_in_its_log() {
+        let (url, server) = test_support::mock_http(|_, request| {
+            let body = if request.line.contains("/secrets ") {
+                r#"{"secrets":[]}"#
+            } else {
+                r#"{"status":"running"}"#
+            };
+            Some((200, body.to_string()))
+        })
+        .await;
+        // The project has no repository, so the checkout step never starts.
+        let job = test_support::claimed_job("b1", serde_json::json!({}), None);
+        let config = test_config(&url);
+        let client = runner_http_client().unwrap();
+        execute_claimed_job(&job, &client, &url, &config, None, &mut None)
+            .await
+            .unwrap();
+
+        let requests = server.await;
+        let result = requests
+            .iter()
+            .rfind(|request| request.line.contains("/status "))
+            .unwrap();
+        let result: serde_json::Value = serde_json::from_str(&result.body).unwrap();
+        assert_eq!(result["status"], "failed");
+        assert_eq!(result["steps"], serde_json::json!([]));
+        let reason = result["error_message"].as_str().unwrap();
+        assert!(!reason.is_empty());
+        assert!(
+            requests
+                .iter()
+                .any(|request| request.line.contains("/logs ") && request.body.contains(reason)),
+            "the log does not say: {reason}"
+        );
     }
 
     #[tokio::test]
@@ -10974,6 +12079,7 @@ mod workspace_cleanup_tests {
 
         let cleanup = WorkspaceCleanup {
             path: workspace.clone(),
+            signing: false,
         };
         let output = cleanup.delete_all_but_output("r1").unwrap();
         assert_eq!(
@@ -10992,8 +12098,16 @@ mod workspace_cleanup_tests {
         assert!(files(&next).is_empty());
 
         // A runner that stopped here deletes the output at its next start.
+        // So it does a workspace that an outliving Gradle daemon made again.
+        fs::create_dir(&workspace).unwrap_or_default();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&workspace, fs::Permissions::from_mode(0o755)).unwrap();
+        }
         reconcile_stale_workspaces_with(root.path(), |_, _| Ok(())).unwrap();
         assert!(!output.path.exists());
+        assert!(!workspace.exists());
         drop(output);
         assert_eq!(files(elsewhere.path()), ["kept.key"]);
     }
@@ -11003,7 +12117,11 @@ mod workspace_cleanup_tests {
         let root = TempDir::new("oore-workspace-drop");
         let path = create_project_workspace_in(root.path(), "r1", "p1").unwrap();
         write(&path, "build/a.class");
-        let output = WorkspaceCleanup { path }.delete_all_but_output("r1");
+        let output = WorkspaceCleanup {
+            path,
+            signing: false,
+        }
+        .delete_all_but_output("r1");
         assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
         drop(output);
         assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
@@ -11012,10 +12130,13 @@ mod workspace_cleanup_tests {
     #[test]
     fn a_workspace_with_a_signing_journal_stays_whole() {
         let root = TempDir::new("oore-workspace-journal");
-        let path = create_project_workspace_in(root.path(), "r1", "p1").unwrap();
+        let path = create_private_workspace_in(root.path(), "r1").unwrap();
         write(&path, IOS_CLEANUP_JOURNAL);
         write(&path, "build/a.class");
-        let cleanup = WorkspaceCleanup { path: path.clone() };
+        let cleanup = WorkspaceCleanup {
+            path: path.clone(),
+            signing: true,
+        };
         assert!(cleanup.delete_all_but_output("r1").is_none());
         assert_eq!(files(&path).len(), 2);
     }
@@ -11258,6 +12379,7 @@ mod file_publish_tests {
             &mut log_seq,
             PublishInputs {
                 workspace: dir,
+                artifact_patterns: &[],
                 signing_workspace: dir,
                 secrets: &Default::default(),
                 signed_ipa_path: None,
@@ -11540,7 +12662,7 @@ mod gradle_signing_tests {
 
         let restore = Command::new("/bin/sh")
             .arg("-c")
-            .arg(vm_gradle_signing_restore_script(&guest, &dir))
+            .arg(vm_gradle_signing_restore_script(&dir))
             .output()
             .unwrap();
         assert!(restore.status.success(), "{restore:?}");
@@ -11619,11 +12741,32 @@ mod built_app_version_tests {
             "ios_app": {"version": "2.5.1", "build_number": "12"}
         });
         assert_eq!(
-            built_app_version(&workspace, Some(&metadata)),
+            built_app_version(&workspace, &[], Some(&metadata)),
             Some((Some("2.5.1".to_string()), 12))
         );
-        assert_eq!(built_app_version(&workspace, None), None);
+        assert_eq!(built_app_version(&workspace, &[], None), None);
         let unnumbered = serde_json::json!({"ios_app": {"version": "2.5.1", "build_number": "x"}});
-        assert_eq!(built_app_version(&workspace, Some(&unnumbered)), None);
+        assert_eq!(built_app_version(&workspace, &[], Some(&unnumbered)), None);
+    }
+
+    #[test]
+    fn apks_give_the_version_when_they_agree() {
+        let workspace = crate::test_support::TempDir::new("oore-built-apk-version");
+        let apk = include_bytes!("../../oore-google-play/testdata/manifest-only.apk");
+        let patterns = ["app/build/outputs/**/*.apk".to_string()];
+        for variant in ["free", "paid"] {
+            workspace.write(format!("app/build/outputs/apk/{variant}/app.apk"), "");
+            std::fs::write(
+                workspace.join(format!("app/build/outputs/apk/{variant}/app.apk")),
+                apk,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            built_app_version(workspace.path(), &patterns, None),
+            Some((Some("4.2.0".to_string()), 4_210_007))
+        );
+        workspace.write("app/build/outputs/apk/other/app.apk", "not an app");
+        assert_eq!(built_app_version(workspace.path(), &patterns, None), None);
     }
 }

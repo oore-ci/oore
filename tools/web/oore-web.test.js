@@ -6,6 +6,7 @@ import { gunzipSync } from 'node:zlib'
 import { test } from 'bun:test'
 import {
   applyTrustedProxyHeaders,
+  buildBackendHeaders,
   clearWebUpdateStatusCache,
   evaluateSystemdWebUnit,
   getWebUpdateStatus,
@@ -479,4 +480,29 @@ test('webUpdateConflictReason blocks concurrent updates and pending restarts', (
   assert.ok(webUpdateConflictReason('restarting'))
   assert.equal(webUpdateConflictReason('idle'), null)
   assert.equal(webUpdateConflictReason('failed'), null)
+})
+
+test('the daemon is told who connected, after whatever the client claimed', () => {
+  const config = {
+    trustedProxySecret: '',
+    trustedProxyUserEmailHeader: 'x-oore-user-email',
+    upstreamTrustedProxySecret: '',
+    upstreamTrustedProxySecretHeader: 'x-oore-web-trusted-proxy-secret',
+  }
+  const sent = (headers, peer) =>
+    buildBackendHeaders(
+      new Request('http://oore.example.com/v1/auth/local/login', { headers }),
+      config,
+      peer,
+    ).get('x-forwarded-for')
+  assert.equal(sent({}, '203.0.113.9'), '203.0.113.9')
+  assert.equal(sent({}, '::ffff:203.0.113.9'), '203.0.113.9')
+  assert.equal(sent({}, '127.0.0.1'), '127.0.0.1')
+  // The connecting address comes last.
+  assert.equal(
+    sent({ 'x-forwarded-for': '127.0.0.1' }, '203.0.113.9'),
+    '127.0.0.1, 203.0.113.9',
+  )
+  // A client this server cannot name is not local to the daemon.
+  assert.equal(sent({}, undefined), 'unknown')
 })

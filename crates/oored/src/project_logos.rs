@@ -277,7 +277,7 @@ async fn keep(
     repository_id: &str,
     seen: Result<Seen, String>,
 ) -> Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let same: bool = sqlx::query_scalar(
         "SELECT COUNT(*) > 0 FROM projects WHERE id = ?1 AND repository_id = ?2",
     )
@@ -778,8 +778,8 @@ mod tests {
             .route("/api/v4/projects/7/repository/tree", get(tree))
             .route("/api/v4/projects/7/repository/files/{path}/raw", get(raw))
             .route(
-                "/api/v4/projects/7/repository/commits/{branch}",
-                get(|| async { Json(serde_json::json!({ "id": "abc123" })) }),
+                "/api/v4/projects/7/repository/branches/{branch}",
+                get(|| async { Json(serde_json::json!({ "commit": { "id": "abc123" } })) }),
             )
             .route("/api/v4/projects/7/avatar", get(picture));
         let port = crate::store::test_db::serve(app).await;

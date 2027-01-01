@@ -8540,7 +8540,7 @@
           "Projects"
         ],
         "summary": "Detect the app in the repository",
-        "description": "Reads `pubspec.yaml`, the platform folders and Oore config files on\nthe project's default branch through its source provider, so the web\nUI can propose the app's first pipelines.",
+        "description": "Reads `pubspec.yaml`, `package.json` or the Gradle settings, the\nplatform folders and Oore config files on the project's default\nbranch through its source provider, so the web UI can propose the\napp's first pipelines.",
         "operationId": "detect_project_app",
         "parameters": [
           {
@@ -19135,7 +19135,7 @@
           "Releases"
         ],
         "summary": "Get crash rates and other store vitals",
-        "description": "Google Play crash and ANR rates with top issues and rates per app\nversion, and App Store hang rate and launch time, for every app the caller's projects released to a\nstore. The daemon reads the stores every few hours with the projects'\npublishing credentials and serves its latest copy.",
+        "description": "Google Play crash and ANR rates with top issues, rates per app version\nand the devices that have each version installed, and App Store hang rate and launch time, for every app the caller's projects released to a\nstore. The daemon reads the stores every few hours with the projects'\npublishing credentials and serves its latest copy.",
         "operationId": "get_store_vitals",
         "responses": {
           "200": {
@@ -20810,6 +20810,17 @@
             ],
             "description": "What to do next, in plain words, when Oore knows."
           },
+          "needs_ability": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/TokenAbility",
+                "description": "The ability the API token would need. Only when the token's owner may\ndo this and the token is what stands in the way."
+              }
+            ]
+          },
           "retryable": {
             "type": [
               "boolean",
@@ -20908,6 +20919,10 @@
             ],
             "format": "int64"
           },
+          "mcp_only": {
+            "type": "boolean",
+            "description": "Whether an app got it by signing in to the MCP server, so it works\nonly there."
+          },
           "name": {
             "type": "string"
           },
@@ -20927,6 +20942,50 @@
           "service_account": {
             "type": "boolean",
             "description": "Whether the token acts as a service account (`created_by`) rather\nthan a person."
+          }
+        }
+      },
+      "AppFramework": {
+        "type": "string",
+        "description": "What an app is built with, as far as its build commands differ.",
+        "enum": [
+          "flutter",
+          "react_native",
+          "expo",
+          "capacitor",
+          "android"
+        ]
+      },
+      "AppStarter": {
+        "type": "object",
+        "description": "A first build that needs no signing.",
+        "required": [
+          "platform",
+          "prepare",
+          "build",
+          "artifacts"
+        ],
+        "properties": {
+          "artifacts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The files the build leaves, as artifact patterns."
+          },
+          "build": {
+            "type": "string",
+            "description": "The command that builds the app."
+          },
+          "platform": {
+            "$ref": "#/components/schemas/BuildPlatform"
+          },
+          "prepare": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/StarterCommand"
+            },
+            "description": "Commands that run before the build, in order."
           }
         }
       },
@@ -25159,14 +25218,6 @@
               "null"
             ]
           },
-          "config_path_explicit": {
-            "type": [
-              "boolean",
-              "null"
-            ],
-            "description": "Deprecated and ignored: `config_path` always names the file.",
-            "deprecated": true
-          },
           "execution_config": {
             "oneOf": [
               {
@@ -25766,6 +25817,86 @@
           },
           "purpose": {
             "$ref": "#/components/schemas/CredentialPurpose"
+          }
+        }
+      },
+      "CurrentToken": {
+        "type": "object",
+        "description": "The API token a request was sent with, as `GET /v1/users/me` describes it.\nIt never holds the token itself.",
+        "required": [
+          "id",
+          "name",
+          "role",
+          "abilities",
+          "abilities_chosen",
+          "approval_abilities",
+          "apps",
+          "mcp_only"
+        ],
+        "properties": {
+          "abilities": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TokenAbility"
+            }
+          },
+          "abilities_chosen": {
+            "type": "boolean",
+            "description": "Whether `abilities` was chosen when the token was made, rather than\nimplied by its role. Release tools over MCP need that."
+          },
+          "approval_abilities": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TokenAbility"
+            },
+            "description": "Abilities whose calls wait for a person to approve them."
+          },
+          "apps": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CurrentTokenApp"
+            },
+            "description": "The apps the token is limited to. Empty means every app its owner\nreaches."
+          },
+          "expires_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Unix time the token stops working. Left out when it never does."
+          },
+          "id": {
+            "type": "string"
+          },
+          "mcp_only": {
+            "type": "boolean",
+            "description": "Whether an app got it by signing in to the MCP server, so it works\nonly there."
+          },
+          "name": {
+            "type": "string"
+          },
+          "role": {
+            "$ref": "#/components/schemas/UserRole",
+            "description": "The role the token acts with, which can be below its owner's."
+          }
+        }
+      },
+      "CurrentTokenApp": {
+        "type": "object",
+        "required": [
+          "id"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Left out when the app is gone or the token's owner left it."
           }
         }
       },
@@ -29505,7 +29636,6 @@
           "project_id",
           "name",
           "config_path",
-          "config_path_explicit",
           "execution_config",
           "trigger_config",
           "concurrency",
@@ -29526,11 +29656,6 @@
           "config_path": {
             "type": "string",
             "description": "The repository file this pipeline builds from. When it is\n`.oore.yaml` and missing, a legacy `.oore.yml` is read instead."
-          },
-          "config_path_explicit": {
-            "type": "boolean",
-            "description": "Deprecated: always true. `config_path` always names the file.",
-            "deprecated": true
           },
           "created_at": {
             "type": "integer",
@@ -30398,7 +30523,7 @@
               "string",
               "null"
             ],
-            "description": "The `name` in `pubspec.yaml`."
+            "description": "The app's name in `pubspec.yaml`, `package.json` or `settings.gradle`."
           },
           "config_files": {
             "type": "array",
@@ -30411,6 +30536,17 @@
             "type": "boolean",
             "description": "The repository has a `pubspec.yaml` that depends on Flutter."
           },
+          "framework": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AppFramework",
+                "description": "What the app is built with. Absent when Oore does not know it."
+              }
+            ]
+          },
           "platforms": {
             "type": "array",
             "items": {
@@ -30421,6 +30557,13 @@
           "reference": {
             "type": "string",
             "description": "The branch or commit Oore read."
+          },
+          "starters": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AppStarter"
+            },
+            "description": "First builds Oore proposes for an app that is not a Flutter one."
           }
         }
       },
@@ -30769,6 +30912,13 @@
               "string",
               "null"
             ]
+          },
+          "reports_bucket": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The Cloud Storage bucket with the developer account's monthly reports,\nread for the devices that have each version installed."
           },
           "service_account_secret": {
             "type": "string",
@@ -34126,6 +34276,13 @@
           }
         }
       },
+      "SignedInWith": {
+        "type": "string",
+        "enum": [
+          "session",
+          "api_token"
+        ]
+      },
       "SigningIdentity": {
         "type": "object",
         "description": "A named signing identity. Key material is never returned.",
@@ -34632,6 +34789,22 @@
           }
         }
       },
+      "StarterCommand": {
+        "type": "object",
+        "description": "A command with the name logs and checks show.",
+        "required": [
+          "name",
+          "run"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "run": {
+            "type": "string"
+          }
+        }
+      },
       "StepPhase": {
         "type": "string",
         "description": "Where a step sits relative to the platform builds. Android signing and the\niOS export seam apply to `build` steps only.",
@@ -34725,6 +34898,17 @@
               "null"
             ],
             "description": "Why the last read failed, such as missing credentials or access."
+          },
+          "installs": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/StoreInstalls",
+                "description": "Who has which version installed. Google Play only; absent until the\napp's connection names a `reports_bucket` and it has been read."
+              }
+            ]
           },
           "issues": {
             "type": "array",
@@ -34852,6 +35036,49 @@
           "users": {
             "type": "integer",
             "format": "int64"
+          }
+        }
+      },
+      "StoreInstalls": {
+        "type": "object",
+        "description": "How many devices have the app installed, from Google Play's monthly\nreports. They are three to seven days behind.",
+        "required": [
+          "days",
+          "versions"
+        ],
+        "properties": {
+          "days": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The last 14 days counted, `YYYY-MM-DD`, oldest first. Empty until a\nreport has been read."
+          },
+          "devices": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Devices with any version on the newest of `days`."
+          },
+          "problem": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/StoreProblem",
+                "description": "Why the last read failed. The numbers are then from an earlier one."
+              }
+            ]
+          },
+          "versions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/StoreVersionInstalls"
+            },
+            "description": "The 20 versions on most devices and the newest one, newest first."
           }
         }
       },
@@ -35047,6 +35274,44 @@
               "type": "string"
             },
             "description": "Apps that could not be read, with why."
+          }
+        }
+      },
+      "StoreVersionInstalls": {
+        "type": "object",
+        "description": "How many devices have one app version installed.",
+        "required": [
+          "version_code",
+          "devices",
+          "shares"
+        ],
+        "properties": {
+          "devices": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Devices that have it on the newest day and were on in the 30 days\nbefore."
+          },
+          "shares": {
+            "type": "array",
+            "items": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "format": "double"
+            },
+            "description": "Its part of all devices with the app, for each of `days`, 0..1."
+          },
+          "version_code": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "version_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Known when a build or release of the app has this version code."
           }
         }
       },
@@ -36208,14 +36473,6 @@
               "null"
             ]
           },
-          "config_path_explicit": {
-            "type": [
-              "boolean",
-              "null"
-            ],
-            "description": "Deprecated and ignored: `config_path` always names the file.",
-            "deprecated": true
-          },
           "enabled": {
             "type": [
               "boolean",
@@ -36448,6 +36705,13 @@
               "string",
               "null"
             ]
+          },
+          "reports_bucket": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The bucket with the developer account's monthly reports, as Play\nConsole copies it (`gs://pubsite_prod_rev_…`). Omitted keeps the one\nthat is saved; empty forgets it."
           },
           "service_account_secret": {
             "type": [
@@ -36927,6 +37191,28 @@
           "user"
         ],
         "properties": {
+          "signed_in_with": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SignedInWith",
+                "description": "How this request was signed in. Left out by servers from before\n`token`, which cannot say what a token may do."
+              }
+            ]
+          },
+          "token": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CurrentToken",
+                "description": "What the API token of this request may do. Left out for a sign-in\nsession, which may do everything its role allows."
+              }
+            ]
+          },
           "user": {
             "$ref": "#/components/schemas/User"
           }
@@ -36998,14 +37284,6 @@
               "string",
               "null"
             ]
-          },
-          "config_path_explicit": {
-            "type": [
-              "boolean",
-              "null"
-            ],
-            "description": "Deprecated and ignored: `config_path` always names the file.",
-            "deprecated": true
           },
           "execution_config": {
             "oneOf": [

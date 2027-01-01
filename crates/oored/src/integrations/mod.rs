@@ -271,12 +271,42 @@ async fn load_linked_repository(
 }
 
 /// The commit `branch` points at in the linked repository, with its subject.
+/// Only a branch is found: a build starts from what this returns.
 pub(crate) async fn resolve_branch_head(
     pool: &sqlx::SqlitePool,
     encryption_key: &[u8],
     repository_id: &str,
     branch: &str,
 ) -> Result<BranchHead, ApiFailure> {
+    resolve_head(pool, encryption_key, repository_id, branch, false).await
+}
+
+/// The commit a branch, a tag or a hash names, for looking at the
+/// repository. Nothing is built from it.
+pub(crate) async fn resolve_revision_commit(
+    pool: &sqlx::SqlitePool,
+    encryption_key: &[u8],
+    repository_id: &str,
+    revision: &str,
+) -> Result<String, ApiFailure> {
+    resolve_head(pool, encryption_key, repository_id, revision, true)
+        .await
+        .map(|head| head.sha)
+}
+
+async fn resolve_head(
+    pool: &sqlx::SqlitePool,
+    encryption_key: &[u8],
+    repository_id: &str,
+    branch: &str,
+    any_revision: bool,
+) -> Result<BranchHead, ApiFailure> {
+    if !any_revision && !is_branch_name(branch) {
+        return Err(bad_request(
+            "invalid_ref",
+            format!("'{branch}' is not the name of a branch"),
+        ));
+    }
     let row = load_linked_repository(pool, repository_id).await?;
 
     let provider: String = row.get("provider");
@@ -305,6 +335,7 @@ pub(crate) async fn resolve_branch_head(
                 &installation_id,
                 &full_name,
                 branch,
+                any_revision,
             )
             .await
         }
@@ -320,6 +351,7 @@ pub(crate) async fn resolve_branch_head(
                 &auth_mode,
                 &repository_external_id,
                 branch,
+                any_revision,
             )
             .await
         }
@@ -328,6 +360,47 @@ pub(crate) async fn resolve_branch_head(
             "The linked source provider cannot resolve branch revisions",
         )),
     }
+}
+
+/// Whether `name` can be the name of a branch, by git's own rules
+/// (`git check-ref-format`).
+pub(crate) fn is_branch_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 255
+        && !name.starts_with(['-', '/', '.'])
+        && !name.ends_with(['/', '.'])
+        && !name.ends_with(".lock")
+        && !["..", "//", "@{", "/."]
+            .iter()
+            .any(|bad| name.contains(bad))
+        && name != "@"
+        && name != "HEAD"
+        && !name.chars().any(|c| {
+            c.is_control() || matches!(c, ' ' | '~' | '^' | ':' | '?' | '*' | '[' | '\\' | '\u{7f}')
+        })
+}
+
+/// Refuses `commit` unless `branch` of the linked repository holds it.
+pub(crate) async fn require_commit_on_branch(
+    pool: &sqlx::SqlitePool,
+    encryption_key: &[u8],
+    repository_id: &str,
+    commit: &str,
+    branch: &str,
+) -> Result<(), ApiFailure> {
+    let head = resolve_branch_head(pool, encryption_key, repository_id, branch).await?;
+    if head.sha.eq_ignore_ascii_case(commit) {
+        return Ok(());
+    }
+    // What the commit has and the branch lacks: nothing, when it is on it.
+    let beyond = compare_commits(pool, encryption_key, repository_id, &head.sha, commit).await?;
+    if beyond.is_empty() {
+        return Ok(());
+    }
+    Err(bad_request(
+        "invalid_ref",
+        format!("Commit {commit} is not on branch '{branch}'. Name the branch that has it."),
+    ))
 }
 
 pub(crate) async fn compare_commits(
@@ -679,7 +752,7 @@ pub(crate) async fn delete_integration_records(
     pool: &sqlx::SqlitePool,
     id: &str,
 ) -> Result<bool, sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let repository_ids = sqlx::query_scalar::<_, String>(
         "SELECT r.id FROM integration_repositories r \
          JOIN integration_installations i ON i.id = r.installation_id \
@@ -705,6 +778,15 @@ pub(crate) async fn delete_integration_records(
         "UPDATE builds SET webhook_id = NULL WHERE webhook_id IN \
            (SELECT id FROM integration_webhooks WHERE integration_id = ?1)",
     )
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
+    // Nobody can repair a source that is gone.
+    sqlx::query(
+        "UPDATE operator_incidents SET status = 'resolved', resolved_at = ?1, updated_at = ?1 \
+         WHERE resource_kind = 'source' AND resource_id = ?2 AND status = 'open'",
+    )
+    .bind(now_unix())
     .bind(id)
     .execute(&mut *tx)
     .await?;
@@ -1085,4 +1167,51 @@ pub async fn sync_installations(
     };
 
     Ok(Json(SyncInstallationsResponse { installations }))
+}
+
+#[cfg(test)]
+mod branch_name_tests {
+    use super::is_branch_name;
+
+    #[test]
+    fn only_a_branch_name_names_a_branch() {
+        for name in [
+            "main",
+            "release/1.2",
+            "feature/a-b_c",
+            "v1.0",
+            "user@fix",
+            "ünï",
+        ] {
+            assert!(is_branch_name(name), "{name}");
+        }
+        for name in [
+            "",
+            "-x",
+            "--all",
+            "main..x",
+            "main...x",
+            "main^",
+            "main~1",
+            "main@{1}",
+            "main:path",
+            "a b",
+            "a\\b",
+            "a//b",
+            "/a",
+            "a/",
+            "a.",
+            "a.lock",
+            ".a",
+            "a/.b",
+            "@",
+            "HEAD",
+            "a\nb",
+            "a*",
+            "a?",
+            "a[",
+        ] {
+            assert!(!is_branch_name(name), "{name}");
+        }
+    }
 }

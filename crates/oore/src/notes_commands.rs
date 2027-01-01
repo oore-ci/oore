@@ -13,6 +13,7 @@ use oore_ops::Op as _;
 use oore_ops::notes::SetReleaseNotes;
 
 use crate::build_commands::{Api, ApiConnectionArgs};
+use crate::cli_contract::CliError;
 use crate::ops::OpArgs;
 
 #[derive(Debug, Args)]
@@ -143,7 +144,7 @@ fn set_notes(args: &NotesSetArgs) -> anyhow::Result<SetReleaseNotes> {
     let text = match (&args.text, &args.file) {
         (Some(text), _) => text.clone(),
         (None, Some(path)) => read_text(path)?,
-        (None, None) => anyhow::bail!("pass the notes with --text or --file"),
+        (None, None) => return Err(CliError::usage("pass the notes with --text or --file").into()),
     };
     let locales = args
         .locales

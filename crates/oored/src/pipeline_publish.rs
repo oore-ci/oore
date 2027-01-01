@@ -18,8 +18,10 @@ use crate::releases::{
 use crate::runners::{RunnerAuth, require_active_job_signing_grant};
 use crate::util::{ApiResult, internal_err, store_error};
 
-pub(crate) const PLAY_API_BASE: &str =
-    "https://androidpublisher.googleapis.com/androidpublisher/v3/applications";
+/// Why a version Play Console holds shows as blocked.
+pub(crate) const HELD_UPLOAD_REASON: &str = "Uploaded, but Play Console holds the change until someone sends it for review. \
+     Open Publishing overview in Play Console and press Send for review, then mark it sent here.";
+
 pub(crate) const PLAY_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The pipeline's Google Play settings as uploads use them: an empty service
@@ -112,7 +114,12 @@ impl PlayCheck {
 /// Each step an upload depends on, stopping at the first that fails: the
 /// secret exists, holds a service account key, Google accepts the key, and
 /// the account can open an edit for the app.
+///
+/// No edit is opened while a build uploads the app: a new edit invalidates
+/// the open edit of the same account, which would fail the build's commit.
+/// The check then says so instead of passing or failing the account.
 pub(crate) async fn check_play_credentials(
+    pool: &SqlitePool,
     http: &reqwest::Client,
     api_base: &str,
     secret_name: &str,
@@ -151,25 +158,48 @@ pub(crate) async fn check_play_credentials(
             Some(email),
         );
     };
-    match open_and_discard_edit(http, api_base, &token, package_name).await {
-        Ok(()) => PlayCheck {
+    match open_and_discard_edit(pool, http, api_base, &token, package_name).await {
+        Ok(true) => PlayCheck {
             ok: true,
             problem: None,
             message: format!("{email} can publish {package_name} on Google Play."),
             service_account_email: Some(email),
         },
+        Ok(false) => PlayCheck::failed(
+            StoreProblemCode::Unavailable,
+            "Not checked while a build uploads this app",
+            format!(
+                "Google accepted the key. Whether {email} can publish {package_name} was not checked: a build is uploading this app to Google Play, and a check now would make its upload fail. Check again when the build has finished."
+            ),
+            Some(email),
+        ),
         Err(error) => PlayCheck::refused(&error, Some(email)),
     }
 }
 
+/// Opens an edit for the app and discards it. `false` when it opened none
+/// because a build is uploading the app: the runner has an edit open then,
+/// and a new edit of the same account would invalidate it.
 async fn open_and_discard_edit(
+    pool: &SqlitePool,
     http: &reqwest::Client,
     api_base: &str,
     token: &str,
     package_name: &str,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     let lock = crate::release_store::play_edit_lock(package_name);
     let _edit = lock.lock().await;
+    // Uploads are found through the apps Oore knows, so pick up an app set
+    // up since the last vitals pass first, as the store sync does.
+    if let Err(error) = crate::store_vitals::discover_apps(pool).await {
+        warn!(
+            ?error,
+            "failed to discover store apps before the Google Play check"
+        );
+    }
+    if crate::release_store::play_upload_running(pool, package_name).await? {
+        return Ok(false);
+    }
     let edits =
         oore_google_play::PlayEdits::insert_at(http, api_base, api_base, token, package_name)
             .await?;
@@ -178,7 +208,7 @@ async fn open_and_discard_edit(
     if let Err(error) = edits.delete().await {
         warn!(%error, "failed to discard the Google Play check edit");
     }
-    Ok(())
+    Ok(true)
 }
 
 /// The environment a build's `publish.environment` names for `platform`,
@@ -597,9 +627,7 @@ pub(crate) async fn record_play_release(
         ),
     };
     let reason = if result.held_for_review {
-        "Uploaded, but Play Console holds the change until someone sends it for review. \
-         Open Publishing overview in Play Console and press Send for review, then mark it \
-         sent here."
+        HELD_UPLOAD_REASON
     } else {
         "uploaded by the runner"
     };
@@ -713,6 +741,9 @@ mod tests {
         assert_eq!(config.track, "internal");
         assert_eq!(config.package_name.as_deref(), Some("com.example.app"));
         assert_eq!(updated_at, 7);
+        let planned = job_google_play(&pool, "b1", "pl1").await.unwrap().unwrap();
+        assert_eq!(planned.service_account_secret, "PLAY");
+        assert_eq!(planned.track, "internal");
     }
 
     #[tokio::test]
@@ -748,9 +779,17 @@ mod tests {
 
     #[tokio::test]
     async fn a_missing_or_malformed_secret_fails_before_calling_google() {
+        let pool = pool().await;
         let http = reqwest::Client::new();
-        let missing =
-            check_play_credentials(&http, "http://unused", "PLAY", None, Some("com.example")).await;
+        let missing = check_play_credentials(
+            &pool,
+            &http,
+            "http://unused",
+            "PLAY",
+            None,
+            Some("com.example"),
+        )
+        .await;
         assert!(!missing.ok);
         assert!(
             missing.message.contains("No secret named PLAY"),
@@ -758,6 +797,7 @@ mod tests {
         );
 
         let malformed = check_play_credentials(
+            &pool,
             &http,
             "http://unused",
             "PLAY",
@@ -807,11 +847,13 @@ mod tests {
 
     #[tokio::test]
     async fn the_check_opens_and_discards_an_edit() {
+        let pool = pool().await;
         let (base, server) = mock_play(vec![(200, r#"{"id":"e1"}"#), (204, "")]).await;
         let http = reqwest::Client::new();
-        open_and_discard_edit(&http, &base, "token", "com.example")
+        let opened = open_and_discard_edit(&pool, &http, &base, "token", "com.example")
             .await
             .unwrap();
+        assert!(opened);
         let seen = server.await.unwrap();
         assert!(seen[0].starts_with("POST /com.example/edits "), "{seen:?}");
         assert!(
@@ -819,5 +861,42 @@ mod tests {
             "{seen:?}"
         );
         assert!(!seen.iter().any(|line| line.contains(":commit")));
+    }
+
+    #[tokio::test]
+    async fn the_check_opens_no_edit_while_a_build_uploads_the_app() {
+        let pool = pool().await;
+        for sql in [
+            // A pipeline set up to publish the app: the check finds the
+            // upload through it, before any vitals pass has seen the app.
+            "INSERT INTO pipeline_publish_targets (id, pipeline_id, store, enabled, config, created_at, updated_at) \
+             VALUES ('t1', 'pl1', 'google_play', 1, '{\"track\":\"internal\",\"service_account_secret\":\"PLAY\",\"package_name\":\"com.example\"}', 0, 0)",
+            "UPDATE builds SET status = 'running' WHERE id = 'b1'",
+            "INSERT INTO build_logs (id, build_id, sequence, content, created_at) \
+             VALUES (1, 'b1', 1, '[oore-step] {\"event\":\"start\",\"name\":\"publish-play\"}', 0)",
+        ] {
+            sqlx::query(sql).execute(&pool).await.unwrap();
+        }
+        // Every call is seen: only the other app's check may make any.
+        let (base, server) = mock_play(vec![(200, r#"{"id":"e1"}"#), (204, "")]).await;
+        let http = reqwest::Client::new();
+
+        let opened = open_and_discard_edit(&pool, &http, &base, "token", "com.example")
+            .await
+            .unwrap();
+        // Another app's check is not held back by this upload.
+        let other = open_and_discard_edit(&pool, &http, &base, "token", "com.other")
+            .await
+            .unwrap();
+
+        assert!(!opened, "the runner's edit must stay the newest");
+        assert!(other);
+        let seen = server.await.unwrap();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert!(seen[0].starts_with("POST /com.other/edits "), "{seen:?}");
+        assert!(
+            seen[1].starts_with("DELETE /com.other/edits/e1 "),
+            "{seen:?}"
+        );
     }
 }

@@ -104,6 +104,7 @@ pub(crate) async fn resolve_branch_commit(
                 "log",
                 "-1",
                 "--format=%H%x1f%s",
+                "--end-of-options",
                 &format!("refs/heads/{branch}^{{commit}}"),
                 "--",
             ])
@@ -241,7 +242,7 @@ pub(crate) async fn register_local_git_repo(
     let installation_id = Uuid::new_v4().to_string();
     let repository_id = Uuid::new_v4().to_string();
 
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     sqlx::query(
         "INSERT INTO integrations (id, provider, host_url, auth_mode, status, display_name, created_by, created_at, updated_at) \
          VALUES (?1, 'local_git', 'local://filesystem', 'local_path', 'active', ?2, ?3, ?4, ?4)",

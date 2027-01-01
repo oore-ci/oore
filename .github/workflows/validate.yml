@@ -125,7 +125,7 @@ jobs:
               - 'rust-toolchain.toml'
               - '.github/actions/setup-rust/**'
             website:
-              - 'tools/website.commit'
+              - 'tools/site-revision.sh'
               - 'tools/website/**'
               - 'tools/stage-website.sh'
               - 'tools/sync-install-scripts.sh'
@@ -135,6 +135,7 @@ jobs:
               - 'scripts/google-key.sh'
               - 'docker/compose.yaml'
               - '.github/workflows/website.yml'
+              - '.github/workflows/publish-sites.yml'
               - '.github/workflows/release.yml'
             linux_cli:
               - 'rust-toolchain.toml'
@@ -206,6 +207,23 @@ jobs:
           trap 'rm -rf "$docs"' EXIT
           bash tools/checkout-docs.sh "$docs/site"
           OORE_DOCS_CONTENT="$docs/site/content/docs" make test-rust
+
+  whole_release:
+    name: Whole releases
+    needs: changes
+    if: needs.changes.result == 'success' && needs.changes.outputs.rust == 'true' && !(github.event_name == 'push' && github.ref == 'refs/heads/alpha')
+    # Real daemons and runners against the stand-ins of crates/oore-fakes.
+    # On Linux, so the Macs that test and release are left alone.
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-latest' || vars.RUNNER_LINUX || 'oore-linux' }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+
+      - name: Release through every stand-in
+        run: make test-whole-release
 
   installer:
     name: Installer (Linux)
@@ -313,9 +331,7 @@ jobs:
     if: needs.changes.outputs.website == 'true'
     uses: ./.github/workflows/website.yml
     with:
-      revision: ${{ github.sha }}
-      preview: true
-      rehearse: true
+      rehearse: ${{ github.sha }}
 
   extracted_web:
     needs: changes
@@ -327,7 +343,7 @@ jobs:
   required:
     name: Required validation
     if: ${{ always() && !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
-    needs: [changes, frontend, docs, rust, installer, installer_macos, linux_cli, tooling, website, extracted_web]
+    needs: [changes, frontend, docs, rust, whole_release, installer, installer_macos, linux_cli, tooling, website, extracted_web]
     runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-latest' || vars.RUNNER_LINUX || 'oore-linux' }}
     timeout-minutes: 5
     env:
@@ -335,6 +351,7 @@ jobs:
       FRONTEND_RESULT: ${{ needs.frontend.result }}
       DOCS_RESULT: ${{ needs.docs.result }}
       RUST_RESULT: ${{ needs.rust.result }}
+      WHOLE_RELEASE_RESULT: ${{ needs.whole_release.result }}
       INSTALLER_RESULT: ${{ needs.installer.result }}
       INSTALLER_MACOS_RESULT: ${{ needs.installer_macos.result }}
       EXTRACTED_WEB_RESULT: ${{ needs.extracted_web.result }}
@@ -345,6 +362,6 @@ jobs:
       - name: Evaluate path-aware validation
         run: |
           test "$CHANGES_RESULT" = success
-          for result in "$FRONTEND_RESULT" "$DOCS_RESULT" "$RUST_RESULT" "$INSTALLER_RESULT" "$INSTALLER_MACOS_RESULT" "$TOOLING_RESULT" "$LINUX_CLI_RESULT" "$WEBSITE_RESULT" "$EXTRACTED_WEB_RESULT"; do
+          for result in "$FRONTEND_RESULT" "$DOCS_RESULT" "$RUST_RESULT" "$WHOLE_RELEASE_RESULT" "$INSTALLER_RESULT" "$INSTALLER_MACOS_RESULT" "$TOOLING_RESULT" "$LINUX_CLI_RESULT" "$WEBSITE_RESULT" "$EXTRACTED_WEB_RESULT"; do
             case "$result" in success|skipped) ;; *) exit 1 ;; esac
           done

@@ -220,6 +220,7 @@ pub async fn add_favorite(
     auth: AuthUser,
     Path(project_id): Path<String>,
 ) -> Result<StatusCode, ApiFailure> {
+    auth.require_manage()?;
     require_readable(&state, &auth, &project_id).await?;
     sqlx::query(
         "INSERT INTO user_favorite_projects (user_id, project_id, created_at) VALUES (?1, ?2, ?3) \
@@ -240,6 +241,7 @@ pub async fn remove_favorite(
     auth: AuthUser,
     Path(project_id): Path<String>,
 ) -> Result<StatusCode, ApiFailure> {
+    auth.require_manage()?;
     sqlx::query("DELETE FROM user_favorite_projects WHERE user_id = ?1 AND project_id = ?2")
         .bind(&auth.0.user_id)
         .bind(&project_id)
@@ -315,6 +317,11 @@ pub async fn update_preferences(
     auth: AuthUser,
     Json(preferences): Json<NotificationPreferences>,
 ) -> ApiResult<NotificationPreferencesResponse> {
+    auth.require_manage()?;
+    // They are the person's settings for every app.
+    if crate::session::current_project_limit().is_some() {
+        return Err(crate::rbac::limited_to_apps());
+    }
     let json = serde_json::to_string(&preferences)
         .map_err(|_| bad_request("invalid_input", "Invalid notification preferences"))?;
     sqlx::query(
@@ -816,6 +823,7 @@ pub async fn send_digest_now(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
 ) -> Result<StatusCode, ApiFailure> {
+    auth.require_manage()?;
     if !email_available(&state.db).await {
         return Err(conflict(
             "email_unavailable",

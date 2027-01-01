@@ -1,6 +1,6 @@
 //! The one log line that explains a failed build, with the likely cause in
 //! plain words, found by matching the failed step's log against the
-//! failures Flutter builds commonly hit.
+//! failures app builds commonly hit.
 
 use std::sync::Arc;
 
@@ -27,7 +27,28 @@ struct Pattern {
     fix: Option<&'static str>,
 }
 
+/// Lines Gradle prints above the real cause: a later known line replaces one.
+const OPENING_NEEDLES: &[&str] = &[
+    "could not resolve all",
+    // pub prints it above every SDK complaint, null safety among them.
+    "the current dart sdk version is",
+];
+
 const PATTERNS: &[Pattern] = &[
+    Pattern {
+        needle: "gradlew: permission denied",
+        category: "gradle",
+        cause: "The repository keeps `gradlew` as a file that cannot run, as Git on Windows does.",
+        fix: Some("Run `git update-index --chmod=+x gradlew` in its folder, commit and push."),
+    },
+    Pattern {
+        needle: "invalid source release: 21",
+        category: "java",
+        cause: "The app needs Java 21, and the build ran with an older one.",
+        fix: Some(
+            "Set `JAVA_HOME` under `env` in `.oore.yaml` to a Java 21 on the runner. Oore's Docker image has one in /opt/java/21.",
+        ),
+    },
     Pattern {
         needle: "no space left on device",
         category: "disk",
@@ -48,6 +69,22 @@ const PATTERNS: &[Pattern] = &[
         cause: "Xcode found no certificate to sign with.",
         fix: Some(
             "Check the signing files on the app's Settings tab: the certificate must match the profile's team and type.",
+        ),
+    },
+    Pattern {
+        needle: "profiles that are still valid",
+        category: "signing",
+        cause: "The app has no provisioning profile that is still valid.",
+        fix: Some(
+            "Make a new profile on Apple's developer site and replace the old one on the app's Settings tab.",
+        ),
+    },
+    Pattern {
+        needle: "no valid provisioning profile matches bundle id",
+        category: "signing",
+        cause: "One of the app's bundle IDs has no valid provisioning profile.",
+        fix: Some(
+            "Add a profile for the bundle ID the log names on the app's Settings tab. An app extension needs its own.",
         ),
     },
     Pattern {
@@ -84,12 +121,29 @@ const PATTERNS: &[Pattern] = &[
         cause: "pod install failed.",
         fix: Some("Run `pod install --repo-update` in ios/ locally to see the full error."),
     },
+    // Before "version solving failed": pub ends this line with it too.
+    Pattern {
+        needle: "from path which doesn't exist",
+        category: "flutter",
+        cause: "A package the app takes from a folder is not in the checkout.",
+        fix: Some(
+            "If the folder is a Git submodule, check that the runner can read its repository. Otherwise commit the folder, or add a step that fetches it.",
+        ),
+    },
     Pattern {
         needle: "version solving failed",
         category: "dart",
         cause: "pub could not find package versions that fit together.",
         fix: Some(
             "Loosen the version constraint named above, or run `flutter pub upgrade` locally.",
+        ),
+    },
+    Pattern {
+        needle: "is lower than flutter's minimum supported version",
+        category: "flutter",
+        cause: "The runner's Flutter is newer than this app's Android project allows.",
+        fix: Some(
+            "Pin the Flutter version the app is built with: `flutter: <version>` under `app:` in the pipeline file, or a .fvmrc. Or upgrade the Android project as the line above says.",
         ),
     },
     Pattern {
@@ -102,7 +156,66 @@ const PATTERNS: &[Pattern] = &[
         needle: "unsupported class file major version",
         category: "gradle",
         cause: "Gradle and the runner's Java version do not fit together.",
-        fix: Some("Use Java 17 on the runner, or upgrade the Gradle wrapper."),
+        fix: Some(
+            "Upgrade the Gradle wrapper (8.5 or newer runs on Java 21), or point JAVA_HOME at an older Java such as 17 under `env:` in the pipeline file.",
+        ),
+    },
+    Pattern {
+        needle: ".g.dart': no such file or directory",
+        category: "dart",
+        cause: "The app needs code that build_runner generates, and no step generated it.",
+        fix: Some(
+            "Add a step before the build: `dart run build_runner build --delete-conflicting-outputs`.",
+        ),
+    },
+    Pattern {
+        needle: ".freezed.dart': no such file or directory",
+        category: "dart",
+        cause: "The app needs code that build_runner generates, and no step generated it.",
+        fix: Some(
+            "Add a step before the build: `dart run build_runner build --delete-conflicting-outputs`.",
+        ),
+    },
+    Pattern {
+        needle: "or higher to enable null safety",
+        category: "flutter",
+        cause: "The app is from before Dart's null safety, and the runner's Flutter no longer builds such apps.",
+        fix: Some(
+            "Pin the Flutter the app was last built with (2.x or older): `flutter: <version>` under `app:` in the pipeline file, or a .fvmrc.",
+        ),
+    },
+    Pattern {
+        needle: "signingconfigdata.storefile' specifies file",
+        category: "signing",
+        cause: "The app's Gradle file signs this build with a keystore that is not in the repository.",
+        fix: Some(
+            "Add an Android keystore to the pipeline in Oore, which then signs the build, or make the Gradle file skip signing when its key file is missing.",
+        ),
+    },
+    Pattern {
+        needle: "gradle build daemon disappeared unexpectedly",
+        category: "gradle",
+        cause: "Gradle was killed mid-build, most often because the runner ran out of memory.",
+        fix: Some(
+            "Run fewer builds at once on the runner or give it more memory. A large `-Xmx` in android/gradle.properties can ask for more than the runner has.",
+        ),
+    },
+    // After the generated-code patterns above: those name the better fix.
+    Pattern {
+        needle: "error: error when reading '",
+        category: "dart",
+        cause: "The app imports a file that is not in the repository, often a settings or keys file that Git ignores.",
+        fix: Some(
+            "Add a step before the build that writes the file, with its values kept as secrets in Oore.",
+        ),
+    },
+    Pattern {
+        needle: "null cannot be cast to non-null type kotlin.string",
+        category: "gradle",
+        cause: "The app's Gradle file reads a value that is not there, most often from android/key.properties, which the repository does not ship.",
+        fix: Some(
+            "Make the Gradle file sign only when key.properties exists, and add the keystore to the pipeline in Oore, which then signs the build.",
+        ),
     },
     Pattern {
         needle: "java heap space",
@@ -116,11 +229,54 @@ const PATTERNS: &[Pattern] = &[
         cause: "Gradle could not find the Android SDK.",
         fix: Some("Set ANDROID_HOME on the runner."),
     },
+    // "License for package … accepted." is printed by builds that work.
     Pattern {
-        needle: "license for package",
+        needle: "licences have not been accepted",
         category: "gradle",
         cause: "An Android SDK license has not been accepted on the runner.",
         fix: Some("Run `flutter doctor --android-licenses` on the runner."),
+    },
+    Pattern {
+        needle: "licenses have not been accepted",
+        category: "gradle",
+        cause: "An Android SDK license has not been accepted on the runner.",
+        fix: Some("Run `flutter doctor --android-licenses` on the runner."),
+    },
+    Pattern {
+        needle: "status code 429",
+        category: "network",
+        cause: "A package server refused the download: too many requests came from the runner's network.",
+        fix: Some("Run the build again in a few minutes."),
+    },
+    Pattern {
+        needle: "rustbuilder: failed to invoke",
+        category: "toolchain",
+        cause: "The app builds Rust code, and the runner has no Rust.",
+        fix: Some("Install rustup on the runner (https://rustup.rs), then run the build again."),
+    },
+    Pattern {
+        needle: "starting process 'command 'cargo''",
+        category: "toolchain",
+        cause: "The app builds Rust code, and the runner has no Rust.",
+        fix: Some("Install rustup on the runner (https://rustup.rs), then run the build again."),
+    },
+    Pattern {
+        needle: "a problem occurred starting process 'command '",
+        category: "toolchain",
+        cause: "The app's Gradle build runs a program the runner does not have.",
+        fix: Some("Install the program named above on the runner, then run the build again."),
+    },
+    Pattern {
+        needle: "rustup: command not found",
+        category: "toolchain",
+        cause: "The app builds Rust code, and the runner has no Rust.",
+        fix: Some("Install rustup on the runner (https://rustup.rs), then run the build again."),
+    },
+    Pattern {
+        needle: "cargo: command not found",
+        category: "toolchain",
+        cause: "The app builds Rust code, and the runner has no Rust.",
+        fix: Some("Install rustup on the runner (https://rustup.rs), then run the build again."),
     },
     Pattern {
         needle: "could not resolve all",
@@ -216,6 +372,7 @@ pub(crate) fn find_hint<'a>(
     let mut gradle: Option<BuildFailureHint> = None;
     let mut generic: Option<BuildFailureHint> = None;
     let mut gradle_wrong_next = false;
+    let mut known_is_opening = false;
     for (sequence, text) in lines {
         for line in text.lines() {
             if let Some(name) = step_started(line) {
@@ -241,9 +398,14 @@ pub(crate) fn find_hint<'a>(
                 gradle_wrong_next = true;
                 continue;
             }
-            if known.is_none() {
+            if known.is_none() || known_is_opening {
                 if let Some(pattern) = PATTERNS.iter().find(|p| lower.contains(p.needle)) {
-                    known = found(pattern.category, pattern.cause, pattern.fix);
+                    let opening = OPENING_NEEDLES.contains(&pattern.needle);
+                    if known.is_none() || !opening {
+                        known = found(pattern.category, pattern.cause, pattern.fix);
+                        known_is_opening = opening;
+                    }
+                } else if known.is_some() {
                 } else if is_dart_error(&lower) {
                     known = found("dart", "Dart code failed to compile.", None);
                 }
@@ -364,6 +526,156 @@ mod tests {
         )
         .unwrap();
         assert_eq!((hint.category.as_str(), hint.sequence), ("disk", 3));
+    }
+
+    #[test]
+    fn an_app_older_than_the_runners_flutter_is_told_to_pin_its_version() {
+        // As flutter/samples fails on the newest Flutter.
+        let log = [
+            start("Build Android"),
+            "* What went wrong:".to_string(),
+            "An exception occurred applying plugin request [id: 'dev.flutter.flutter-gradle-plugin', version: '1.0.0']".to_string(),
+            "> Failed to apply plugin 'dev.flutter.flutter-gradle-plugin'.".to_string(),
+            "   > Error: Your project's Gradle version (8.12.0) is lower than Flutter's minimum supported version of 9.3.1. Please upgrade your Gradle version. ".to_string(),
+        ];
+        let hint = find_hint(
+            log.iter().enumerate().map(|(i, l)| (i as i64, l.as_str())),
+            Some("Build Android"),
+        )
+        .unwrap();
+        assert_eq!((hint.category.as_str(), hint.sequence), ("flutter", 4));
+        assert!(
+            hint.fix
+                .unwrap()
+                .contains("`flutter: <version>` under `app:`")
+        );
+    }
+
+    fn hint_of(log: &[&str]) -> BuildFailureHint {
+        let mut lines = vec![start("Build Android")];
+        lines.extend(log.iter().map(|line| line.to_string()));
+        find_hint(
+            lines
+                .iter()
+                .enumerate()
+                .map(|(i, l)| (i as i64, l.as_str())),
+            Some("Build Android"),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn the_cause_under_could_not_resolve_is_the_one_named() {
+        // As flutter_inappwebview's example fails: the licence line is from a
+        // check that passed.
+        let hint = hint_of(&[
+            "Checking the license for package Android SDK Build-Tools 35 in /sdk/licenses",
+            "License for package Android SDK Build-Tools 35 accepted.",
+            "* What went wrong:",
+            "Execution failed for task ':app:compileDebugJavaWithJavac'.",
+            "> Could not resolve all files for configuration ':app:debugCompileClasspath'.",
+            "   > Failed to transform arm64_v8a_debug-1.0.0.jar",
+            "         > Java heap space",
+        ]);
+        assert_eq!(hint.cause, "Gradle ran out of memory.");
+
+        let hint = hint_of(&[
+            "> Could not resolve all files for configuration ':app:debugCompileClasspath'.",
+            "   > Could not GET 'https://repo.maven.apache.org/maven2/a/b.pom'. Received status code 429 from server: Too Many Requests",
+        ]);
+        assert_eq!(hint.category, "network");
+
+        let hint = hint_of(&[
+            "> Could not resolve all files for configuration ':app:debugCompileClasspath'.",
+            "   > Could not find com.example:missing:1.0.",
+        ]);
+        assert_eq!(hint.cause, "Gradle could not download a dependency.");
+    }
+
+    #[test]
+    fn missing_generated_code_is_told_to_run_build_runner() {
+        // As harpy fails.
+        let hint = hint_of(&[
+            "License for package Android SDK Platform 29 accepted.",
+            "lib/auth.dart:6:6: Error: Error when reading 'lib/auth.freezed.dart': No such file or directory",
+        ]);
+        assert!(hint.fix.unwrap().contains("build_runner"));
+
+        // As GitJournal fails: lib/.env.dart is for each developer to write.
+        let hint = hint_of(&[
+            "lib/error_reporting.dart:12:8: Error: Error when reading 'lib/.env.dart': No such file or directory",
+        ]);
+        assert!(hint.cause.contains("not in the repository"));
+    }
+
+    #[test]
+    fn an_app_that_signs_with_a_key_it_does_not_ship_is_told_so() {
+        // As miru fails: its debug build signs with the release key.
+        let hint = hint_of(&[
+            "* What went wrong:",
+            "A problem was found with the configuration of task ':app:packageDebug' (type 'PackageApplication').",
+            "  - In plugin 'com.android.internal.version-check' type 'com.android.build.gradle.tasks.PackageApplication' property 'signingConfigData.signingConfigData.storeFile' specifies file '/w/android/app/key.jks' which doesn't exist.",
+        ]);
+        assert_eq!(hint.category, "signing");
+
+        // As FlutterDouBan fails on today's Flutter.
+        let hint = hint_of(&[
+            r#"The lower bound of "sdk: '>=2.1.0 <3.0.0'" must be 2.12.0'"#,
+            "or higher to enable null safety.",
+        ]);
+        assert!(hint.cause.contains("null safety"));
+
+        // As ollama-app fails: it casts keystoreProperties["keyAlias"].
+        let hint = hint_of(&[
+            "* What went wrong:",
+            "null cannot be cast to non-null type kotlin.String",
+        ]);
+        assert!(hint.cause.contains("key.properties"));
+
+        // As harmonoid fails without its submodule.
+        let hint = hint_of(&[
+            r#"Because harmonoid depends on taglib from path which doesn't exist (could not find package taglib at "external/taglib/taglib"), version solving failed."#,
+        ]);
+        assert!(hint.fix.unwrap().contains("submodule"));
+
+        // As flutter_ui_challenges fails: pub names the SDK first.
+        let hint = hint_of(&[
+            "The current Dart SDK version is 3.14.4.",
+            r#"The lower bound of "sdk: '>=2.0.0-dev.68.0 <3.0.0'" must be 2.12.0 or higher to enable null safety."#,
+        ]);
+        assert!(hint.cause.contains("null safety"));
+        let hint = hint_of(&["The current Dart SDK version is 3.12.2."]);
+        assert!(hint.cause.contains("newer Flutter"));
+
+        // As localsend fails on a runner with too little memory.
+        let hint = hint_of(&[
+            "* What went wrong:",
+            "Gradle build daemon disappeared unexpectedly (it may have been killed or may have crashed)",
+        ]);
+        assert!(hint.cause.contains("out of memory"));
+    }
+
+    #[test]
+    fn an_app_with_rust_code_is_told_the_runner_needs_rust() {
+        // As saber fails on a runner without rustup.
+        let hint = hint_of(&[
+            r#"[INFO] RustBuilder: Failed to invoke "/home/ci/.cargo/bin/rustup [show, active-toolchain]""#,
+            "ProcessException: No such file or directory",
+            "* What went wrong:",
+            "Execution failed for task ':app:compileFlutterBuildDebug'.",
+        ]);
+        assert_eq!(hint.category, "toolchain");
+
+        // As rustdesk fails.
+        let hint = hint_of(&[
+            "* What went wrong:",
+            "A problem occurred evaluating project ':app'.",
+            "> A problem occurred starting process 'command 'cargo''",
+        ]);
+        assert_eq!(
+            hint.cause,
+            "The app builds Rust code, and the runner has no Rust."
+        );
     }
 
     #[test]

@@ -14,7 +14,14 @@ use crate::{google_error_message, int64};
 
 pub mod crash;
 
-const BASE: &str = "https://firebasecrashlytics.googleapis.com/v1alpha";
+/// Where the Crashlytics API answers.
+fn base() -> &'static str {
+    static BASE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    BASE.get_or_init(|| {
+        let origin = crate::google_origin("https://firebasecrashlytics.googleapis.com");
+        format!("{origin}/v1alpha")
+    })
+}
 pub const CRASHLYTICS_SCOPE: &str = "https://www.googleapis.com/auth/cloud-platform";
 /// The most groups Crashlytics answers with at once.
 const PAGE: &str = "100";
@@ -31,6 +38,9 @@ pub enum CrashlyticsError {
     NoSuchApp,
     /// The text is no Firebase app ID.
     InvalidAppId,
+    /// Google did not accept the access token (401): the key was deleted,
+    /// the account disabled, or the token is no longer good.
+    SignInRefused(String),
     /// Google refused the request for another reason.
     Refused(String),
     /// Google could not be reached or was busy; a later read may work.
@@ -64,7 +74,9 @@ impl std::fmt::Display for CrashlyticsError {
             Self::InvalidAppId => f.write_str(
                 "This is not a Firebase app ID, such as 1:1234567890:android:321abc456def7890",
             ),
-            Self::Refused(reason) => write!(f, "Crashlytics refused the request: {reason}"),
+            Self::SignInRefused(reason) | Self::Refused(reason) => {
+                write!(f, "Crashlytics refused the request: {reason}")
+            }
             Self::Unavailable(reason) => write!(f, "Crashlytics did not answer: {reason}"),
         }
     }
@@ -217,10 +229,23 @@ impl Metrics {
         (self.end_time? - start <= chrono::Duration::days(1)).then(|| start.date_naive())
     }
 
+    /// Part of the users no crash hit, 0 to 1. Google leaves a zero out of its
+    /// answer, so a version that crashed for everyone has no percentage. The
+    /// counts beside it tell that from a rate there is none of, by the formula
+    /// Google documents: `(total - impacted) / total`.
+    fn crash_free_users(&self) -> Option<f64> {
+        if let Some(percentage) = self.crash_free_users_percentage {
+            return Some(percentage / 100.0);
+        }
+        let total = int64(&self.total_users_count)?;
+        let impacted = int64(&self.impacted_users_count)?;
+        (total > 0 && impacted >= total).then_some(0.0)
+    }
+
     fn app(&self) -> AppReport {
         AppReport {
             users: int64(&self.total_users_count),
-            crash_free_users: self.crash_free_users_percentage.map(|part| part / 100.0),
+            crash_free_users: self.crash_free_users(),
         }
     }
 }
@@ -256,7 +281,14 @@ fn refusal(status: reqwest::StatusCode, body: &str, project: &str) -> Crashlytic
         403 if api_off => CrashlyticsError::ApiOff {
             project: off_in(&reason).unwrap_or(project).to_string(),
         },
-        401 | 403 => CrashlyticsError::NotAllowed(reason),
+        // A 401 is about who asks, not about what they may read: the key
+        // was deleted, the account disabled, or the token is no longer good.
+        // A role would not help.
+        401 => CrashlyticsError::SignInRefused(format!(
+            "Google did not accept the service account's sign-in (401). Its key may have been \
+             deleted or the account disabled in Google Cloud; store a new key if so. Google says: {reason}"
+        )),
+        403 => CrashlyticsError::NotAllowed(reason),
         404 => CrashlyticsError::NoSuchApp,
         408 | 429 | 500..=599 => CrashlyticsError::Unavailable(format!("{status}: {reason}")),
         _ => CrashlyticsError::Refused(reason),
@@ -269,7 +301,7 @@ impl<'a> Crashlytics<'a> {
             http,
             token,
             app_id,
-            base: BASE,
+            base: base(),
         }
     }
 
@@ -430,7 +462,7 @@ fn parse_versions(report: &Value) -> Vec<VersionReport> {
                 build,
                 users: int64(&of.total_users_count),
                 sessions: int64(&of.total_sessions_count),
-                crash_free_users: of.crash_free_users_percentage.map(|part| part / 100.0),
+                crash_free_users: of.crash_free_users(),
             })
         })
         .collect()
@@ -693,6 +725,11 @@ mod tests {
                 "Requested entity was not found.",
                 "no app with this ID",
             ),
+            (
+                "401 Unauthorized",
+                "Request had invalid authentication credentials.",
+                "did not accept the service account's sign-in (401)",
+            ),
         ];
         for (status, reason, expected) in cases {
             let (base, _) = answer(status, json!({"error": {"message": reason}})).await;
@@ -700,6 +737,12 @@ mod tests {
             let error = app(&http, &base).versions(span()).await.unwrap_err();
             assert!(error.to_string().contains(expected), "{error}");
             assert!(!error.is_transient());
+            // Only a missing permission is answered with the role to give.
+            assert_eq!(
+                error.to_string().contains("Viewer role"),
+                reason.contains("permission"),
+                "{error}"
+            );
         }
         let (base, _) = answer("503 Service Unavailable", json!({})).await;
         let http = reqwest::Client::new();
