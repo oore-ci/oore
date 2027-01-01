@@ -86,6 +86,27 @@ fn server(status: &str, bodies: &[&str]) -> (String, mpsc::Receiver<String>) {
 }
 
 #[test]
+fn a_damaged_config_file_says_how_to_repair_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("cli.json");
+    std::fs::write(&config, "{\"daemon_url\": \"http").unwrap();
+    let output = oore(
+        &["logout"],
+        &[("OORE_CONFIG_FILE", &config.display().to_string())],
+    );
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr).replace('\n', " ");
+    assert!(stderr.contains("Delete that file"), "{stderr}");
+    assert!(stderr.contains("oore login"), "{stderr}");
+    std::fs::remove_file(&config).unwrap();
+    let output = oore(
+        &["logout"],
+        &[("OORE_CONFIG_FILE", &config.display().to_string())],
+    );
+    assert!(output.status.success());
+}
+
+#[test]
 fn a_usage_error_exits_64_and_is_json_with_json() {
     let output = oore(&["build", "lsit", "--json"], &[]);
     assert_eq!(output.status.code(), Some(64));
@@ -472,13 +493,47 @@ fn a_user_is_named_by_email_not_by_the_name_another_person_chose() {
 
 #[test]
 fn approving_needs_a_person_at_a_terminal() {
-    let args = ["approval", "approve", "a1", "--json"];
-    let output = oore(&args, &[("OORE_URL", "http://127.0.0.1:9")]);
-    assert_eq!(output.status.code(), Some(64), "{output:?}");
-    let error = stderr_json(&output)["error"].to_string();
-    assert!(error.contains("a person approves this"), "{error}");
+    for args in [
+        ["approval", "approve", "a1", "--json"],
+        ["build", "approve", "12", "--json"],
+    ] {
+        let output = oore(&args, &[("OORE_URL", "http://127.0.0.1:9")]);
+        assert_eq!(output.status.code(), Some(64), "{output:?}");
+        let error = stderr_json(&output)["error"].to_string();
+        assert!(error.contains("a person approves this"), "{error}");
+    }
     let yes = oore(&["approval", "approve", "a1", "--yes"], &[]);
     assert_eq!(yes.status.code(), Some(64), "{yes:?}");
+}
+
+#[test]
+fn a_held_build_is_rejected_with_its_reason() {
+    let build = |status: &str, approval: &str| {
+        format!(
+            r#"{{"build":{{"id":"b1","project_id":"p1","pipeline_id":"pl1","build_number":12,
+            "status":"{status}","trigger_type":"manual","config_snapshot":{{}},"queued_at":0,
+            "created_at":0,"updated_at":0,"approval":{{"state":"{approval}","requested_at":0}}}},
+            "events":[]}}"#
+        )
+    };
+    let held = build("queued", "pending");
+    let args = ["build", "reject", "b1", "--yes", "--reason", "Wrong branch"];
+    let (url, heads) = server("200 OK", &[&held, &build("canceled", "rejected")]);
+    let envs = [("OORE_URL", url.as_str()), ("OORE_TOKEN", "t")];
+    let output = oore(&args, &envs);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"Build #12 canceled\n");
+    let asked = String::from_utf8_lossy(&output.stderr);
+    assert!(asked.contains("waiting for approval"), "{asked}");
+    heads.recv().unwrap();
+    let sent = heads.recv().unwrap();
+    assert!(sent.starts_with("POST /v1/builds/b1/reject "), "{sent}");
+
+    let (url, _heads) = one_shot_server("200 OK", &build("running", "approved"));
+    let envs = [("OORE_URL", url.as_str()), ("OORE_TOKEN", "t")];
+    let output = oore(&["build", "reject", "b1", "--yes", "--json"], &envs);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(stderr_json(&output)["code"], "not_awaiting_approval");
 }
 
 #[test]

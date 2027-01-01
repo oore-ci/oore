@@ -466,7 +466,12 @@ fn v2_examples() -> Vec<(String, String)> {
 #[test]
 fn valid_examples_pass_the_schema() {
     let examples = v2_examples();
-    assert!(examples.len() >= 4, "too few v2 examples found");
+    // Without the docs site there are two fixtures and the reference page.
+    let least = match std::env::var_os("OORE_DOCS_CONTENT") {
+        Some(_) => 4,
+        None => 3,
+    };
+    assert!(examples.len() >= least, "too few v2 examples found");
     let mut failures = Vec::new();
     let mut checked = 0;
     for (name, raw) in examples {
@@ -480,7 +485,7 @@ fn valid_examples_pass_the_schema() {
             failures.push(format!("{name}:\n  {}", errors.join("\n  ")));
         }
     }
-    assert!(checked >= 4, "too few valid v2 examples checked");
+    assert!(checked >= least, "too few valid v2 examples checked");
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 

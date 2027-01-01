@@ -476,6 +476,31 @@ Stop a queued or running build.
 | `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
 | `--json` | Print the answer as JSON. |
 
+## `oore build approve`
+
+Let a build that waits for approval run. Asks in a terminal.
+
+| Flag | What it does |
+| --- | --- |
+| `<BUILD>` | The build: its ID, its number as Oore shows it (12, or Kite#12 when several apps have one), or latest. Required. |
+| `--reason <TEXT>` | Why, kept with the build. |
+| `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
+| `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
+| `--json` | Print the answered build as JSON. |
+
+## `oore build reject`
+
+Refuse a build that waits for approval. It ends without running.
+
+| Flag | What it does |
+| --- | --- |
+| `<BUILD>` | The build: its ID, its number as Oore shows it (12, or Kite#12 when several apps have one), or latest. Required. |
+| `--reason <TEXT>` | Why, kept with the build. |
+| `-y, --yes` | Do not ask. Required when no terminal is attached. |
+| `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
+| `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
+| `--json` | Print the answered build as JSON. |
+
 ## `oore build rerun`
 
 Start a new build of the same commit and settings.
@@ -584,7 +609,7 @@ List who was added to an app. Owners and admins open every app and are not liste
 
 | Flag | What it does |
 | --- | --- |
-| `--app <APP>` | The app, by name or ID. Required. |
+| `--app <APP>` | The app, by name or ID. Defaults to the app of the repository this runs in. |
 | `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
 | `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
 | `--json` | Print the daemon's response as JSON. |
@@ -774,7 +799,7 @@ Print the release notes of an app version.
 
 | Flag | What it does |
 | --- | --- |
-| `--app <APP>` | App the version belongs to. Required. |
+| `--app <APP>` | App the version belongs to. Defaults to the app of the repository this runs in. |
 | `--version <VERSION>` | App version, as in pubspec.yaml without the +build number, such as 2.5.1. Required. |
 | `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
 | `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
@@ -786,7 +811,7 @@ Write the release notes of an app version.
 
 | Flag | What it does |
 | --- | --- |
-| `--app <APP>` | App the version belongs to. Required. |
+| `--app <APP>` | App the version belongs to. Defaults to the app of the repository this runs in. |
 | `--version <VERSION>` | App version, as in pubspec.yaml without the +build number, such as 2.5.1. Required. |
 | `--text <TEXT>` | The notes, in the default language (en-US unless the pipeline says otherwise). |
 | `--file <PATH>` | Read the notes from a file, or from standard input with `-`. |
@@ -801,7 +826,7 @@ Print notes drafted from the commits since the last released version. Nothing is
 
 | Flag | What it does |
 | --- | --- |
-| `--app <APP>` | App the version belongs to. Required. |
+| `--app <APP>` | App the version belongs to. Defaults to the app of the repository this runs in. |
 | `--version <VERSION>` | App version, as in pubspec.yaml without the +build number, such as 2.5.1. Required. |
 | `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
 | `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
@@ -863,14 +888,14 @@ Revoke an API token. Anything using it stops working at once.
 
 ## `oore approval list`
 
-List the calls that wait for a person. A token sees its own.
+List the builds and the calls of tokens that wait for a person. A token sees its own calls.
 
 | Flag | What it does |
 | --- | --- |
-| `--all` | Include answered and expired requests. |
+| `--all` | Include answered and expired calls. |
 | `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
 | `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
-| `--json` | Print the daemon's response as JSON. |
+| `--json` | Print the calls as the daemon answers them, and the builds under `builds`, as JSON. |
 
 ## `oore approval approve`
 
@@ -942,7 +967,7 @@ List an app's signing identities. Key material is never shown.
 
 | Flag | What it does |
 | --- | --- |
-| `--app <APP>` | App whose library to list. Required. |
+| `--app <APP>` | App whose library to list. Defaults to the app of the repository this runs in. |
 | `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
 | `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
 | `--json` | Print the daemon's response as JSON. |

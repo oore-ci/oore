@@ -3,9 +3,14 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-test.each(['web', 'docs'])(
-  'only validated forward revisions advance the rolling %s pin PR',
-  (component) => {
+test.each([
+  ['web', 'oore-ci'],
+  ['docs', 'oore-ci'],
+  ['web', 'karyalabs'],
+  ['docs', 'karyalabs'],
+])(
+  'only validated forward revisions advance the rolling %s pin PR in %s',
+  (component, owner) => {
     const dir = mkdtempSync(join(tmpdir(), `${component}-sync-`))
     const pin = `tools/${component}.commit`
     const branch = `automation/oore-${component}`
@@ -26,7 +31,14 @@ test.each(['web', 'docs'])(
       git('checkout', '-q', '--detach', 'master')
       return run(
         ['bash', join(import.meta.dir, `sync-${component}-pin.sh`)],
-        { TARGET: target, component, branch, DRY_RUN: 'false', ...env },
+        {
+          TARGET: target,
+          component,
+          branch,
+          GITHUB_REPOSITORY: `${owner}/oore`,
+          DRY_RUN: 'false',
+          ...env,
+        },
         success,
       )
     }
@@ -37,7 +49,7 @@ test.each(['web', 'docs'])(
 case "\${!#}" in
   */commits/main) echo "{\\"sha\\":\\"$TARGET\\"}" ;;
   */compare/*) echo "{\\"status\\":\\"\${STATUS:-ahead}\\"}" ;;
-  */actions/*) echo '{"workflow_runs":[{"id":7,"head_sha":"'"$TARGET"'","head_repository":{"full_name":"oore-ci/oore-${component}"},"head_branch":"main","event":"'\${EVENT:-push}'","conclusion":"'\${RESULT:-success}'"}]}' ;;
+  */actions/*) echo '{"workflow_runs":[{"id":7,"head_sha":"'"$TARGET"'","head_repository":{"full_name":"${owner}/oore-${component}"},"head_branch":"main","event":"'\${EVENT:-push}'","conclusion":"'\${RESULT:-success}'"}]}' ;;
   *) exit 1 ;;
 esac`,
         { mode: 0o755 },
@@ -48,7 +60,7 @@ esac`,
 case "$1 $2" in
   'pr list') if test -f calls; then jq -n --arg state "\${STATE:-OPEN}" --arg body "$(cat body)" '{number:123, state:$state, body:$body}'; else echo '{}'; fi ;;
   'pr create') [[ " $* " == *" --head $branch "* && " $* " == *"Update the $component pin"* ]] || exit 1; echo create >> calls; echo " to $TARGET." > body ;;
-  'api --method') test "$4" = repos/oore-ci/oore/pulls/123 || exit 1; echo update >> calls; echo " to $TARGET." > body ;;
+  'api --method') test "$4" = repos/${owner}/oore/pulls/123 || exit 1; echo update >> calls; echo " to $TARGET." > body ;;
   *) exit 1 ;;
 esac`,
         { mode: 0o755 },

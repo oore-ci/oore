@@ -5,7 +5,7 @@
 # Usage: site-revision.sh <website|docs>
 set -euo pipefail
 case "${1:-}" in
-  website | docs) repo="oore-ci/oore-$1" ;;
+  website | docs) repo="${GITHUB_REPOSITORY_OWNER:-oore-ci}/oore-$1" ;;
   *) echo "Usage: $0 <website|docs>" >&2; exit 2 ;;
 esac
 sha="$(gh api "repos/$repo/actions/workflows/validate.yml/runs?branch=main&event=push&status=success&per_page=1" \

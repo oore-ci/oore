@@ -298,8 +298,11 @@ async fn a_quota_refusal_that_asks_for_a_long_wait_is_shown_and_google_is_left_a
     let app = play_app(&refused);
     let problem = &app["status"]["problem"];
     assert_eq!(problem["code"], "unavailable", "{app}");
+    // Google's own words, or that Oore waits: a second read of the app may
+    // have come after the refused one.
+    let error = app["error"].as_str().unwrap_or_default();
     assert!(
-        app["error"].as_str().unwrap_or_default().contains("429"),
+        error.contains("429") || error.contains("asked Oore to slow down; try again in"),
         "{app}"
     );
     let asked = reporting_calls(&google);

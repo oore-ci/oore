@@ -246,6 +246,15 @@ async fn is_last_maintainer(
     project_id: &str,
     user_id: &str,
 ) -> sqlx::Result<bool> {
+    let acting = acting_maintainers(connection, project_id).await?;
+    Ok(acting.len() == 1 && acting[0] == user_id)
+}
+
+/// The maintainers of the project who can act as one.
+async fn acting_maintainers(
+    connection: &mut sqlx::SqliteConnection,
+    project_id: &str,
+) -> sqlx::Result<Vec<String>> {
     let maintainers: Vec<(String, String, String)> = sqlx::query_as(
         "SELECT u.id, u.role, u.kind FROM project_members pm JOIN users u ON u.id = pm.user_id \
          WHERE pm.project_id = ?1 AND pm.role = 'maintainer' AND u.status IN ('active', 'invited')",
@@ -253,20 +262,43 @@ async fn is_last_maintainer(
     .bind(project_id)
     .fetch_all(connection)
     .await?;
-    let mut acting = maintainers
-        .iter()
-        .filter(|(_, instance_role, kind)| {
-            let source = if kind == "service" {
-                AuthSource::ApiToken
-            } else {
-                AuthSource::Session
-            };
-            matches!(instance_role.as_str(), "owner" | "admin")
-                || effective_member_role(ProjectRole::Maintainer, instance_role, &source)
-                    == ProjectRole::Maintainer
-        })
-        .map(|(id, ..)| id);
-    Ok(acting.next().is_some_and(|id| id == user_id) && acting.next().is_none())
+    let acting = maintainers.into_iter().filter(|(_, instance_role, kind)| {
+        let source = if kind == "service" {
+            AuthSource::ApiToken
+        } else {
+            AuthSource::Session
+        };
+        matches!(instance_role.as_str(), "owner" | "admin")
+            || effective_member_role(ProjectRole::Maintainer, instance_role, &source)
+                == ProjectRole::Maintainer
+    });
+    Ok(acting.map(|(id, ..)| id).collect())
+}
+
+/// The apps `user_id` is a maintainer of that have no maintainer who can act.
+/// Asked after an account is disabled: the owner and admins still manage
+/// those apps, and nobody else does until one of them names a maintainer.
+pub(crate) async fn apps_without_a_maintainer(
+    connection: &mut sqlx::SqliteConnection,
+    user_id: &str,
+) -> sqlx::Result<Vec<String>> {
+    let maintained: Vec<String> = sqlx::query_scalar(
+        "SELECT project_id FROM project_members WHERE user_id = ?1 AND role = 'maintainer' \
+         ORDER BY project_id",
+    )
+    .bind(user_id)
+    .fetch_all(&mut *connection)
+    .await?;
+    let mut left = Vec::new();
+    for project_id in maintained {
+        if acting_maintainers(connection, &project_id)
+            .await?
+            .is_empty()
+        {
+            left.push(project_id);
+        }
+    }
+    Ok(left)
 }
 
 /// `PATCH /v1/projects/{project_id}/members/{user_id}` — update a member's role.

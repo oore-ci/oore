@@ -1020,3 +1020,71 @@ async fn the_owner_of_a_new_instance_is_whoever_finishes_the_sign_in_setup_start
     let owner = daemon.store.load().await.unwrap().owner.unwrap();
     assert_eq!(owner.email, "ada@example.com");
 }
+
+/// Two accounts whose emails differ only by letter case, which older
+/// releases let an invitation make.
+const TWINS: &str = "INSERT INTO users \
+     (id, email, oidc_subject, role, status, kind, created_at, updated_at) VALUES \
+     ('tw1', 'Twin@example.com', 'trusted-proxy::Twin@example.com', 'developer', 'active', 'person', 5, 0), \
+     ('tw2', 'twin@example.com', 'trusted-proxy::twin@example.com', 'admin', 'active', 'person', 6, 0), \
+     ('tw3', 'TWIN@example.com', 'trusted-proxy::TWIN@example.com', 'developer', 'active', 'person', 4, 0)";
+
+#[tokio::test]
+async fn emails_that_differ_only_by_letter_case_open_the_account_made_first() {
+    let daemon = Daemon::behind_proxy().await;
+    daemon.sql(TWINS).await;
+    // Oore reads what the proxy says in lower case, so the spelling cannot
+    // choose. The first account is the one such a sign-in always opened: a
+    // later twin with another role must not take its place.
+    for said in ["twin@example.com", "Twin@example.com", "TWIN@example.com"] {
+        let answer = daemon.proxy_says(said).await;
+        assert_eq!(daemon.signed_in_as(&answer).await, "tw1", "{said}");
+    }
+
+    // A disabled first account keeps the address closed.
+    daemon
+        .sql("UPDATE users SET status = 'disabled' WHERE id = 'tw1'")
+        .await;
+    assert_eq!(
+        refused(daemon.proxy_says("twin@example.com").await),
+        refusal(403, "user_disabled")
+    );
+}
+
+#[tokio::test]
+async fn setup_makes_an_owner_of_the_account_that_has_the_email_in_any_letter_case() {
+    let daemon = Daemon::behind_proxy().await;
+    let people = daemon.count("SELECT COUNT(*) FROM users").await;
+    // Ada was invited as `Ada@example.com`.
+    let id = crate::store::upsert_owner(&daemon.pool, "ada@example.com", "subject-1", 9)
+        .await
+        .unwrap();
+    assert_eq!(id, "inv");
+    assert_eq!(daemon.count("SELECT COUNT(*) FROM users").await, people);
+    assert_eq!(
+        daemon.account("inv").await,
+        ("active".into(), "subject-1".into())
+    );
+
+    daemon.sql(TWINS).await;
+    let id = crate::store::upsert_owner(&daemon.pool, "twin@example.com", "subject-2", 9)
+        .await
+        .unwrap();
+    assert_eq!(id, "tw2");
+    let id = crate::store::upsert_owner(&daemon.pool, "tWiN@example.com", "subject-3", 9)
+        .await
+        .unwrap();
+    assert_eq!(id, "tw1");
+    assert_eq!(daemon.count("SELECT COUNT(*) FROM users").await, people + 3);
+
+    // Someone new still gets an account.
+    let id = crate::store::upsert_owner(&daemon.pool, "new@example.com", "subject-4", 9)
+        .await
+        .unwrap();
+    let role: String = sqlx::query_scalar("SELECT role FROM users WHERE id = ?1")
+        .bind(id)
+        .fetch_one(&daemon.pool)
+        .await
+        .unwrap();
+    assert_eq!(role, "owner");
+}

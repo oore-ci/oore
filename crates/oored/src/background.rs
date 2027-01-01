@@ -1492,6 +1492,37 @@ mod tests {
         assert_eq!(build_status(&pool, "b1").await, None);
     }
 
+    #[tokio::test]
+    async fn a_log_goes_with_its_build_and_not_with_the_files() {
+        // The count limit leaves only the newest build, b4.
+        for (target, left) in [
+            ("artifacts_only", &["b1", "b2", "b3", "b4"][..]),
+            ("full", &["b4"]),
+        ] {
+            let pool = pool().await;
+            sqlx::query(
+                "INSERT INTO build_logs (id, build_id, sequence, content, created_at) \
+                 SELECT id, id, 1, 'line', 0 FROM builds",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            set_policy(&pool, "count", target).await;
+            cleanup(&pool).await;
+            let logs: Vec<String> =
+                sqlx::query_scalar("SELECT build_id FROM build_logs ORDER BY build_id")
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(logs, left, "{target}");
+            let files: Vec<String> = sqlx::query_scalar("SELECT build_id FROM artifacts")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+            assert_eq!(files, ["b4"], "{target}");
+        }
+    }
+
     async fn statuses(pool: &SqlitePool) -> Vec<(String, String, Option<String>)> {
         sqlx::query_as("SELECT id, status, expired_from FROM builds ORDER BY build_number")
             .fetch_all(pool)

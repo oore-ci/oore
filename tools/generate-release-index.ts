@@ -89,6 +89,7 @@ export function buildReleaseIndex(
 }
 
 async function main() {
+  // Installed copies refuse any other name here. See the Makefile.
   const [input, output, repository = 'oore-ci/oore.build'] =
     process.argv.slice(2)
   if (!input || !output) {
