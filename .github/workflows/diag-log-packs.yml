@@ -21,7 +21,7 @@ jobs:
           cargo test -p oored --lib --locked --no-run
           bin=$(cargo test -p oored --lib --locked --no-run 2>&1 | sed -n 's/.*(\(target.*\))/\1/p; s/.*(\(\/.*\))/\1/p' | tail -1); echo "bin $bin"
           cd crates/oored; case "$bin" in /*) ;; *) bin="../../$bin";; esac
-          for r in 1 2; do date; pids=; for c in 1 2 3 4 5; do "$bin" every_reader_answers --nocapture > ../../o$r-$c.txt 2>&1 & done
-          "$bin" > ../../o$r-all.txt 2>&1 & wait; done; cd ../..; date
-          for f in o?-*.txt; do echo "== $f"; grep -E 'DIAG (all|too|case. logs)|DIAG last|test result|panicked' $f | tail -4; done
-          if grep -L 'test result: ok' o?-*.txt | grep .; then for f in $(grep -L 'test result: ok' o?-*.txt); do echo "##### $f"; grep -v ' ok$' $f | tail -250; done; exit 1; fi
+          for r in 1 2; do date; for c in 1 2 3; do "$bin" every_reader_answers --nocapture > ../../o$r-$c.txt 2>&1 & done
+          sleep 15; (cd ../..; tools/install-smoke-vm.sh 2>&1 | while read -r l; do echo "$(date +%T) $l"; done | grep -E 'install-smoke-vm|FAILED' ) || true; date; wait; done; cd ../..; date
+          for f in o?-*.txt; do echo "== $f"; grep -E 'DIAG (all|too|case. logs)|DIAG last|DIAG case|test result|panicked' $f | tail -5; done
+          ! grep -L 'test result: ok' o?-*.txt | grep .
