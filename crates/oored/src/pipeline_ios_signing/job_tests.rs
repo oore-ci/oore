@@ -1,6 +1,8 @@
 //! What a build of a pipeline with its own certificate and profiles gets to
 //! sign with, and when it gets nothing.
 
+use crate::store::test_db::TestSql as _;
+
 use super::tests::{expired_p12, test_p12};
 use super::*;
 
@@ -10,10 +12,7 @@ const FAR_AWAY: i64 = 253_402_300_799;
 const LONG_AGO: i64 = 1;
 
 const PIPELINE: &[&str] = &[
-    "INSERT INTO users (id, email, oidc_subject, role, created_at, updated_at) \
-     VALUES ('u1', 'lead@example.com', 'sub', 'owner', 0, 0)",
-    "INSERT INTO projects (id, name, created_by, created_at, updated_at) VALUES ('p1', 'Kite', 'u1', 0, 0)",
-    "INSERT INTO pipelines (id, project_id, name, created_at, updated_at) VALUES ('pl1', 'p1', 'iOS', 0, 0)",
+    crate::store::test_db::APP,
     "INSERT INTO builds (id, project_id, pipeline_id, build_number, status, trigger_type, queued_at, created_at, updated_at) \
      VALUES ('b1', 'p1', 'pl1', 1, 'running', 'manual', 0, 0, 0)",
 ];
@@ -100,12 +99,10 @@ async fn a_build_never_signs_with_an_expired_profile() {
 #[tokio::test]
 async fn a_build_gets_no_profile_of_an_app_the_pipeline_no_longer_signs() {
     let pool = signed_pipeline().await;
-    sqlx::query(
+    pool.exec(
         "UPDATE pipeline_ios_signing_settings SET bundle_ids_json = '[\"com.example.kite\"]'",
     )
-    .execute(&pool)
-    .await
-    .unwrap();
+    .await;
     assert_eq!(profiles(&pool).await.unwrap(), ["com.example.kite"]);
 }
 

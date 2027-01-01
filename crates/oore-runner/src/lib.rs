@@ -10140,25 +10140,7 @@ pub(crate) mod test_support {
         }
     }
 
-    /// Writes an executable script through a child process. Written from here,
-    /// the file is open for writing in this process for a moment, and a test on
-    /// another thread that starts a program in that moment hands the open file to
-    /// it. Running the script then fails with "Text file busy".
-    pub(crate) fn write_script(path: &std::path::Path, body: &str) {
-        use std::io::Write as _;
-        let mut writer = std::process::Command::new("/bin/sh")
-            .args(["-c", "cat > \"$0\" && chmod 755 \"$0\""])
-            .arg(path)
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-            .expect("start a shell to write the script");
-        let mut stdin = writer.stdin.take().expect("the shell's input");
-        stdin
-            .write_all(body.as_bytes())
-            .expect("send the script to the shell");
-        drop(stdin);
-        assert!(writer.wait().expect("wait for the shell").success());
-    }
+    pub(crate) use oore_fakes::write_script;
 
     impl Drop for TempDir {
         fn drop(&mut self) {

@@ -29,4 +29,5 @@ tokio = { workspace = true, features = ["fs", "io-util", "process", "sync", "tim
 zeroize.workspace = true
 
 [dev-dependencies]
+oore-fakes = { path = "../oore-fakes", default-features = false }
 tokio = { workspace = true, features = ["net", "io-util"] }

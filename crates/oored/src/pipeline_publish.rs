@@ -680,6 +680,8 @@ mod tests {
     use super::*;
     use crate::releases::tests::{FakeStore, pool};
     use crate::scheduler::Scheduler;
+    use crate::store::test_db::TestSql as _;
+    use oore_fakes::mock_play;
 
     #[tokio::test]
     async fn a_repeated_play_report_records_one_release() {
@@ -727,14 +729,9 @@ mod tests {
     #[tokio::test]
     async fn settings_saved_on_a_pipeline_still_drive_its_uploads() {
         let pool = pool().await;
-        sqlx::raw_sql(
-            "INSERT INTO pipeline_publish_targets (id, pipeline_id, store, enabled, config, created_at, updated_at) \
+        pool.exec("INSERT INTO pipeline_publish_targets (id, pipeline_id, store, enabled, config, created_at, updated_at) \
              VALUES ('t1', 'pl1', 'google_play', 1, \
-             '{\"enabled\":true,\"service_account_secret\":\"PLAY\",\"track\":\"internal\",\"package_name\":\"com.example.app\"}', 0, 7)",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
+             '{\"enabled\":true,\"service_account_secret\":\"PLAY\",\"track\":\"internal\",\"package_name\":\"com.example.app\"}', 0, 7)").await;
         let (config, updated_at) = load_google_play(&pool, "pl1").await.unwrap().unwrap();
         assert!(config.enabled);
         assert_eq!(config.service_account_secret, "PLAY");
@@ -749,31 +746,19 @@ mod tests {
     #[tokio::test]
     async fn an_upload_the_file_names_takes_the_apps_connection() {
         let pool = pool().await;
-        sqlx::raw_sql(
-            "INSERT INTO project_store_connections \
+        pool.exec("INSERT INTO project_store_connections \
                (id, project_id, store, service_account_secret, app_identifier, created_at, updated_at) \
              SELECT 'c1', project_id, 'google_play', 'PLAY_TEAM', 'com.example.app', 0, 0 \
-             FROM pipelines WHERE id = 'pl1'",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
+             FROM pipelines WHERE id = 'pl1'").await;
         // The build's file asks for no upload.
         assert!(job_google_play(&pool, "b1", "pl1").await.unwrap().is_none());
-        sqlx::raw_sql(
-            "UPDATE builds SET config_snapshot = '{\"play_upload\":true}' WHERE id = 'b1'",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
+        pool.exec("UPDATE builds SET config_snapshot = '{\"play_upload\":true}' WHERE id = 'b1'")
+            .await;
         let config = job_google_play(&pool, "b1", "pl1").await.unwrap().unwrap();
         assert_eq!(config.service_account_secret, "PLAY_TEAM");
         assert_eq!(config.package_name.as_deref(), Some("com.example.app"));
         // Without a connection the runner says what the file is missing.
-        sqlx::raw_sql("DELETE FROM project_store_connections")
-            .execute(&pool)
-            .await
-            .unwrap();
+        pool.exec("DELETE FROM project_store_connections").await;
         assert!(job_google_play(&pool, "b1", "pl1").await.unwrap().is_none());
     }
 
@@ -813,38 +798,6 @@ mod tests {
         assert_eq!(malformed.service_account_email, None);
     }
 
-    /// Serves `replies` (status, body) in turn, one per connection, and
-    /// returns the request lines.
-    async fn mock_play(
-        replies: Vec<(u16, &'static str)>,
-    ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move {
-            let mut seen = Vec::new();
-            for (status, body) in replies {
-                let Ok(Ok((mut socket, _))) =
-                    tokio::time::timeout(std::time::Duration::from_secs(2), listener.accept())
-                        .await
-                else {
-                    break;
-                };
-                let mut buf = vec![0u8; 16 * 1024];
-                let read = socket.read(&mut buf).await.unwrap();
-                let head = String::from_utf8_lossy(&buf[..read]).to_string();
-                seen.push(head.lines().next().unwrap_or_default().to_string());
-                let response = format!(
-                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                socket.write_all(response.as_bytes()).await.unwrap();
-            }
-            seen
-        });
-        (base, server)
-    }
-
     #[tokio::test]
     async fn the_check_opens_and_discards_an_edit() {
         let pool = pool().await;
@@ -866,7 +819,7 @@ mod tests {
     #[tokio::test]
     async fn the_check_opens_no_edit_while_a_build_uploads_the_app() {
         let pool = pool().await;
-        for sql in [
+        pool.exec_all(&[
             // A pipeline set up to publish the app: the check finds the
             // upload through it, before any vitals pass has seen the app.
             "INSERT INTO pipeline_publish_targets (id, pipeline_id, store, enabled, config, created_at, updated_at) \
@@ -874,9 +827,7 @@ mod tests {
             "UPDATE builds SET status = 'running' WHERE id = 'b1'",
             "INSERT INTO build_logs (id, build_id, sequence, content, created_at) \
              VALUES (1, 'b1', 1, '[oore-step] {\"event\":\"start\",\"name\":\"publish-play\"}', 0)",
-        ] {
-            sqlx::query(sql).execute(&pool).await.unwrap();
-        }
+        ]).await;
         // Every call is seen: only the other app's check may make any.
         let (base, server) = mock_play(vec![(200, r#"{"id":"e1"}"#), (204, "")]).await;
         let http = reqwest::Client::new();

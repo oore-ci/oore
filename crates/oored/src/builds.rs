@@ -3801,6 +3801,7 @@ pub async fn create_scheduled_build(
 mod tests {
     use super::*;
     use crate::repository_config_files::tests::{commit_files, local_pool};
+    use crate::store::test_db::TestSql as _;
 
     #[tokio::test]
     async fn an_oore_with_only_linux_builders_builds_android_and_says_what_it_left_out() {
@@ -3825,7 +3826,7 @@ mod tests {
         assert_eq!(snapshot["runs_on"], serde_json::json!(["macos"]));
         assert!(snapshot.get("platform_note").is_none());
 
-        exec(&pool, "UPDATE runners SET labels = '[\"linux\"]'").await;
+        pool.exec("UPDATE runners SET labels = '[\"linux\"]'").await;
         let snapshot = settle(&both, None).await;
         assert_eq!(snapshot["runs_on"], serde_json::json!(["linux"]));
         assert_eq!(
@@ -3860,12 +3861,11 @@ mod tests {
         assert!(snapshot.get("platform_note").is_none());
 
         // Nobody has joined yet: whoever does first decides.
-        exec(&pool, "DELETE FROM runners").await;
+        pool.exec("DELETE FROM runners").await;
         let snapshot = settle(&both, None).await;
         assert_eq!(snapshot["runs_on"], serde_json::json!(["macos"]));
         assert_eq!(snapshot[ANY_RUNNER], true);
-        exec(
-            &pool,
+        pool.exec(
             "INSERT INTO runners (id, name, token_hash, status, labels, created_at, updated_at) \
              VALUES ('lin', 'linux', 'hash2', 'online', '[\"linux\"]', 0, 0)",
         )
@@ -3885,7 +3885,7 @@ mod tests {
     #[tokio::test]
     async fn waiting_builds_go_to_linux_once_it_is_all_there_is() {
         let pool = pool("{}", "{}", 30).await;
-        exec(&pool, "UPDATE runners SET labels = '[\"macos\"]'").await;
+        pool.exec("UPDATE runners SET labels = '[\"macos\"]'").await;
         let queue = async |id: &str, platforms: &[&str], more: serde_json::Value| {
             let mut snapshot = serde_json::json!({
                 "runs_on": ["macos"],
@@ -3913,20 +3913,13 @@ mod tests {
         queue("both", &["android", "ios"], none.clone()).await;
         queue("both-early", &["android", "ios"], early.clone()).await;
         queue("gated-early", &["android", "ios"], early.clone()).await;
-        exec(
-            &pool,
-            "UPDATE builds SET approval_state = 'pending' WHERE id = 'gated-early'",
-        )
-        .await;
+        pool.exec("UPDATE builds SET approval_state = 'pending' WHERE id = 'gated-early'")
+            .await;
         queue("ios-early", &["ios"], early.clone()).await;
         queue("running", &["android", "ios"], android_picked).await;
-        exec(
-            &pool,
-            "UPDATE builds SET status = 'running' WHERE id = 'running'",
-        )
-        .await;
-        exec(
-            &pool,
+        pool.exec("UPDATE builds SET status = 'running' WHERE id = 'running'")
+            .await;
+        pool.exec(
             "INSERT INTO runners (id, name, token_hash, status, labels, created_at, updated_at) \
              VALUES ('lin', 'linux', 'hash2', 'online', '[\"linux\"]', 0, 0)",
         )
@@ -3947,7 +3940,7 @@ mod tests {
 
         // The last Mac is removed. What it would have built for iOS as well
         // still waits for one, unless there never was one.
-        exec(&pool, "DELETE FROM runners WHERE id = 'run1'").await;
+        pool.exec("DELETE FROM runners WHERE id = 'run1'").await;
         settle_waiting_builds(&pool, "lin").await.unwrap();
         settle_waiting_builds(&pool, "lin").await.unwrap();
         assert_eq!(on_linux().await, ["android", "both-early"]);
@@ -3967,7 +3960,8 @@ mod tests {
         );
 
         // A build that waits for approval settles once it has it.
-        exec(&pool, "UPDATE builds SET approval_state = 'approved'").await;
+        pool.exec("UPDATE builds SET approval_state = 'approved'")
+            .await;
         settle_waiting_builds(&pool, "lin").await.unwrap();
         assert_eq!(on_linux().await, ["android", "both-early", "gated-early"]);
     }
@@ -3977,7 +3971,7 @@ mod tests {
         let repo = tempfile::tempdir().unwrap();
         commit_files(repo.path(), &[("README.md", Some("x"))]);
         let pool = local_pool(repo.path(), false).await;
-        exec(&pool, "INSERT INTO pipelines (id, project_id, name, config_path, trigger_config, created_at, updated_at) \
+        pool.exec("INSERT INTO pipelines (id, project_id, name, config_path, trigger_config, created_at, updated_at) \
              VALUES ('pl1', 'p1', 'release', '../none.yaml', '{}', 0, 0)").await;
         // Day 1: nobody has joined. The first build is queued.
         let config: PipelineExecutionConfig =
@@ -4001,8 +3995,7 @@ mod tests {
         .await
         .unwrap();
         // A Mac joins and builds it for both platforms.
-        exec(
-            &pool,
+        pool.exec(
             "INSERT INTO runners (id, name, token_hash, status, labels, created_at, updated_at) \
              VALUES ('mac', 'mac', 'hash', 'online', '[\"macos\"]', 0, 0)",
         )
@@ -4018,13 +4011,10 @@ mod tests {
             .await
             .unwrap()
         );
-        exec(
-            &pool,
-            "UPDATE builds SET status = 'succeeded', runner_id = NULL WHERE id = 'orig'",
-        )
-        .await;
+        pool.exec("UPDATE builds SET status = 'succeeded', runner_id = NULL WHERE id = 'orig'")
+            .await;
         // Weeks later, with the Mac registered, someone re-runs it.
-        exec(&pool, "INSERT INTO integration_webhooks (id, integration_id, provider_delivery_id, event_type, payload, received_at) \
+        pool.exec("INSERT INTO integration_webhooks (id, integration_id, provider_delivery_id, event_type, payload, received_at) \
              VALUES ('wh1', 'i1', 'd1', 'check_run', '{}', 0)").await;
         let rerun = queue_rerun_by(
             &pool,
@@ -4040,9 +4030,8 @@ mod tests {
         .await
         .unwrap();
         // The Mac is re-registered (removed, to be added again); a Linux runner polls meanwhile.
-        exec(&pool, "DELETE FROM runners WHERE id = 'mac'").await;
-        exec(
-            &pool,
+        pool.exec("DELETE FROM runners WHERE id = 'mac'").await;
+        pool.exec(
             "INSERT INTO runners (id, name, token_hash, status, labels, created_at, updated_at) \
              VALUES ('lin', 'linux', 'hash2', 'online', '[\"linux\"]', 0, 0)",
         )
@@ -4061,9 +4050,9 @@ mod tests {
         );
 
         // Rerun while nobody is registered: the first to join takes it.
-        exec(&pool, "UPDATE builds SET status = 'canceled'").await;
-        exec(&pool, "DELETE FROM runners").await;
-        exec(&pool, "INSERT INTO integration_webhooks (id, integration_id, provider_delivery_id, event_type, payload, received_at) \
+        pool.exec("UPDATE builds SET status = 'canceled'").await;
+        pool.exec("DELETE FROM runners").await;
+        pool.exec("INSERT INTO integration_webhooks (id, integration_id, provider_delivery_id, event_type, payload, received_at) \
              VALUES ('wh2', 'i1', 'd2', 'check_run', '{}', 0)").await;
         let again = queue_rerun_by(
             &pool,
@@ -4087,9 +4076,9 @@ mod tests {
         std::fs::write(repo.path().join(".oore.yaml"), contents).unwrap();
         let commit = commit_files(repo.path(), &[]);
         let pool = local_pool(repo.path(), false).await;
-        exec(&pool, "INSERT INTO pipelines (id, project_id, name, config_path, trigger_config, created_at, updated_at) \
+        pool.exec("INSERT INTO pipelines (id, project_id, name, config_path, trigger_config, created_at, updated_at) \
              VALUES ('pl1', 'p1', 'release', '.oore.yaml', '{\"events\":[\"push\"],\"branches\":[\"*\"]}', 0, 0)").await;
-        exec(&pool, "INSERT INTO integration_webhooks (id, integration_id, provider_delivery_id, event_type, payload, received_at) \
+        pool.exec("INSERT INTO integration_webhooks (id, integration_id, provider_delivery_id, event_type, payload, received_at) \
              VALUES ('wh1', 'i1', 'd1', 'push', '{}', 0)").await;
         let mut last = Ok(0);
         // The delivery and two retries.
@@ -4114,10 +4103,7 @@ mod tests {
             .map(|builds| builds.len())
             .map_err(|(status, body)| format!("{status}: {}", body.0.error));
         }
-        let builds: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM builds")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+        let builds: i64 = pool.scalar("SELECT COUNT(*) FROM builds").await;
         (last, builds)
     }
 
@@ -4131,13 +4117,6 @@ mod tests {
         ] {
             assert_eq!(push_with_file(contents).await, (Ok(0), 1), "{what}");
         }
-    }
-
-    async fn exec(pool: &sqlx::SqlitePool, sql: &str) {
-        sqlx::query(sqlx::AssertSqlSafe(sql.to_string()))
-            .execute(pool)
-            .await
-            .unwrap();
     }
 
     async fn pool(
@@ -4278,11 +4257,8 @@ mod tests {
         snapshot: serde_json::Value,
     ) -> bool {
         let pool = pool(PUSH_TO_MAIN, "{}", 60).await;
-        exec(
-            &pool,
-            "UPDATE pipelines SET concurrency = '{\"cancel_previous\":true}'",
-        )
-        .await;
+        pool.exec("UPDATE pipelines SET concurrency = '{\"cancel_previous\":true}'")
+            .await;
         sqlx::query(
             "INSERT INTO builds (id, project_id, pipeline_id, build_number, status, trigger_type, branch, commit_sha, \
                  config_snapshot, queued_at, created_at, updated_at) \
@@ -4296,10 +4272,9 @@ mod tests {
         .await
         .unwrap();
         let builds = deliver_late(&pool, "aaaa").await;
-        let other: String = sqlx::query_scalar("SELECT status FROM builds WHERE id = 'other'")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+        let other: String = pool
+            .scalar("SELECT status FROM builds WHERE id = 'other'")
+            .await;
         assert_eq!(other, "queued", "a late push cancels nothing");
         builds == 1
     }
@@ -4332,7 +4307,7 @@ mod tests {
     #[tokio::test]
     async fn a_build_a_mac_joined_for_keeps_ios_while_the_mac_is_registered_again() {
         let pool = pool("{}", "{}", 30).await;
-        exec(&pool, "DELETE FROM runners").await;
+        pool.exec("DELETE FROM runners").await;
         let snapshot = serde_json::json!({
             "runs_on": ["macos"], "repository_id": "r1", ANY_RUNNER: true,
             "ui_execution_config": { "platforms": ["android", "ios"] },
@@ -4358,16 +4333,14 @@ mod tests {
             .await
             .unwrap()
         };
-        exec(
-            &pool,
+        pool.exec(
             "INSERT INTO runners (id, name, token_hash, status, labels, created_at, updated_at) \
              VALUES ('lin', 'linux', 'h2', 'online', '[\"linux\"]', 0, 0)",
         )
         .await;
         let_a_mac_decide().await;
         assert!(waits_since_before_any_runner().await, "no Mac joined");
-        exec(
-            &pool,
+        pool.exec(
             "INSERT INTO runners (id, name, token_hash, status, labels, created_at, updated_at) \
              VALUES ('mac', 'mac', 'h1', 'online', '[\"macos\"]', 0, 0)",
         )
@@ -4375,14 +4348,11 @@ mod tests {
         let_a_mac_decide().await;
         assert!(!waits_since_before_any_runner().await);
 
-        exec(&pool, "DELETE FROM runners WHERE id = 'mac'").await;
+        pool.exec("DELETE FROM runners WHERE id = 'mac'").await;
         settle_waiting_builds(&pool, "lin").await.unwrap();
-        let runs_on: String = sqlx::query_scalar(
-            "SELECT json_extract(config_snapshot, '$.runs_on') FROM builds WHERE id = 'b1'",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+        let runs_on: String = pool
+            .scalar("SELECT json_extract(config_snapshot, '$.runs_on') FROM builds WHERE id = 'b1'")
+            .await;
         assert_eq!(runs_on, "[\"macos\"]");
     }
 
@@ -4562,9 +4532,7 @@ mod tests {
     #[tokio::test]
     async fn a_superseded_build_is_notified() {
         let pool = pool("{}", "{}", 60).await;
-        exec(
-            &pool,
-            "UPDATE pipelines SET concurrency = '{\"cancel_previous\":true}'; \
+        pool.exec("UPDATE pipelines SET concurrency = '{\"cancel_previous\":true}'; \
              INSERT INTO notification_channels (id, name, channel_type, enabled, created_at, updated_at) \
              VALUES ('hook', 'hook', 'webhook', 1, 0, 0)",
         )
@@ -4688,11 +4656,8 @@ mod tests {
             Some("retry1")
         );
 
-        exec(
-            &pool,
-            "UPDATE builds SET status = 'failed' WHERE id = 'retry1'",
-        )
-        .await;
+        pool.exec("UPDATE builds SET status = 'failed' WHERE id = 'retry1'")
+            .await;
         assert!(
             execute_build_insert(&pool, &insert("retry2"))
                 .await
@@ -4707,9 +4672,7 @@ mod tests {
             .await
             .expect("no Google Play settings");
 
-        exec(
-            &pool,
-            "INSERT INTO pipeline_publish_targets (id, pipeline_id, store, enabled, config, created_at, updated_at) \
+        pool.exec("INSERT INTO pipeline_publish_targets (id, pipeline_id, store, enabled, config, created_at, updated_at) \
              VALUES ('t1', 'pl1', 'google_play', 1, \
              '{\"enabled\":true,\"service_account_secret\":\"PLAY\",\"track\":\"internal\"}', 0, 0)",
         )
@@ -4721,8 +4684,7 @@ mod tests {
         assert_eq!(error.code, "publish_secret_missing");
         assert!(error.error.contains("PLAY"));
 
-        exec(
-            &pool,
+        pool.exec(
             "INSERT INTO secrets (id, scope, name, value_encrypted, created_at, updated_at) \
              VALUES ('s1', 'instance', 'PLAY', 'ciphertext', 0, 0)",
         )
@@ -4735,11 +4697,8 @@ mod tests {
     #[tokio::test]
     async fn a_pending_build_that_ends_is_no_longer_waiting_for_approval() {
         let pool = pool("{}", r#"{"required":true,"events":[]}"#, 60).await;
-        exec(
-            &pool,
-            "UPDATE pipelines SET concurrency = '{\"cancel_previous\":true}'",
-        )
-        .await;
+        pool.exec("UPDATE pipelines SET concurrency = '{\"cancel_previous\":true}'")
+            .await;
 
         let canceled = deliver(&pool, "d1", Some("main"), None, ChangeSet::Unknown).await;
         transition_build(&pool, &canceled[0].id, BuildStatus::Canceled, None, None)
@@ -4795,7 +4754,7 @@ mod tests {
             "INSERT INTO retention_policy (id, enabled, max_age_days, cleanup_target, created_at, updated_at) \
              VALUES (1, 1, 30, 'full', 0, 0)",
         ] {
-            exec(&pool, statement).await;
+            pool.exec(statement).await;
         }
         let removed_at = async || {
             build_retention(&pool, "b1")
@@ -4806,11 +4765,8 @@ mod tests {
         };
         assert_eq!(removed_at().await, Some(100 + 30 * 86_400));
         // Stored before the API refused such a number.
-        exec(
-            &pool,
-            "UPDATE retention_policy SET max_age_days = 9223372036854775807",
-        )
-        .await;
+        pool.exec("UPDATE retention_policy SET max_age_days = 9223372036854775807")
+            .await;
         assert_eq!(removed_at().await, None);
     }
 
@@ -4849,9 +4805,7 @@ mod tests {
             (build_id.as_str(), "canceled")
         );
 
-        exec(
-            &pool,
-            "UPDATE pipelines SET approval_policy = '{\"required\":true,\"expires_after_hours\":2}'",
+        pool.exec("UPDATE pipelines SET approval_policy = '{\"required\":true,\"expires_after_hours\":2}'",
         )
         .await;
         let builds = deliver(&pool, "d2", Some("main"), None, ChangeSet::Unknown).await;
@@ -4898,8 +4852,7 @@ mod tests {
             .unwrap();
         }
 
-        exec(
-            &pool,
+        pool.exec(
             "UPDATE builds SET commit_title = 'Fix 100% crash when the cart_view is empty', \
              commit_author = 'Mina Örn', version_name = '2.5.0' WHERE id = 'b2'",
         )
@@ -4936,9 +4889,7 @@ mod tests {
     }
 
     async fn insert_filter_builds(pool: &sqlx::SqlitePool) {
-        exec(
-            pool,
-            "INSERT INTO projects (id, name, created_by, created_at, updated_at) VALUES ('p2', 'Other', 'u1', 0, 0); \
+        pool.exec("INSERT INTO projects (id, name, created_by, created_at, updated_at) VALUES ('p2', 'Other', 'u1', 0, 0); \
              INSERT INTO pipelines (id, project_id, name, created_at, updated_at) VALUES ('pl2', 'p2', 'nightly', 0, 0)",
         )
         .await;
@@ -5053,9 +5004,7 @@ mod tests {
         };
 
         assert_eq!(query_mine().await, ["manual", "rerun"]);
-        exec(
-            &pool,
-            "INSERT INTO user_favorite_projects (user_id, project_id, created_at) VALUES ('u1', 'p2', 0)",
+        pool.exec("INSERT INTO user_favorite_projects (user_id, project_id, created_at) VALUES ('u1', 'p2', 0)",
         )
         .await;
         assert_eq!(query_mine().await, ["manual", "rerun", "nightly", "hidden"]);
@@ -5083,10 +5032,8 @@ mod tests {
         }
 
         // An API token started this one.
-        sqlx::query("UPDATE builds SET trigger_token_id = 't1' WHERE id = 'rerun'")
-            .execute(&pool)
-            .await
-            .unwrap();
+        pool.exec("UPDATE builds SET trigger_token_id = 't1' WHERE id = 'rerun'")
+            .await;
         for (trigger, expected) in [
             ("api", &["rerun"][..]),
             ("manual", &["manual"]),
@@ -5129,11 +5076,8 @@ mod tests {
     async fn builds_filter_by_actor_and_creation_time() {
         let pool = default_pool().await;
         insert_filter_builds(&pool).await;
-        exec(
-            &pool,
-            "UPDATE builds SET commit_sha = 'ABCDEF1234567890' WHERE id = 'push'",
-        )
-        .await;
+        pool.exec("UPDATE builds SET commit_sha = 'ABCDEF1234567890' WHERE id = 'push'")
+            .await;
 
         for (query, expected) in [
             (
@@ -5203,9 +5147,7 @@ mod tests {
     async fn filters_and_actors_stay_inside_the_viewers_projects() {
         let pool = default_pool().await;
         insert_filter_builds(&pool).await;
-        exec(
-            &pool,
-            "INSERT INTO users (id, email, oidc_subject, role, created_at, updated_at) \
+        pool.exec("INSERT INTO users (id, email, oidc_subject, role, created_at, updated_at) \
              VALUES ('u2', 'dev@example.com', 'sub2', 'developer', 0, 0); \
              INSERT INTO project_members (id, project_id, user_id, role, created_by, created_at, updated_at) \
              VALUES ('m1', 'p1', 'u2', 'developer', 'u1', 0, 0)",
@@ -5382,17 +5324,12 @@ mod tests {
     async fn long_history() -> sqlx::SqlitePool {
         let pool = default_pool().await;
         add_pipeline(&pool, "pl2", None, "{}").await;
-        sqlx::query(
-            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 60) \
+        pool.exec("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 60) \
              INSERT INTO builds (id, project_id, pipeline_id, build_number, status, trigger_type, \
                branch, queued_at, created_at, updated_at) \
              SELECT printf('h%02d', i), 'p1', CASE WHEN i <= 3 THEN 'pl2' ELSE 'pl1' END, 100 + i, \
                CASE WHEN i <= 2 THEN 'queued' ELSE 'succeeded' END, 'manual', 'main', i, 1000 + i / 3, i \
-             FROM n",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
+             FROM n").await;
         pool
     }
 
@@ -5728,11 +5665,8 @@ mod tests {
         );
         let pool = local_pool(repo.path(), false).await;
         add_pipeline(&pool, "pl1", None, PUSH_TO_MAIN).await;
-        exec(
-            &pool,
-            "UPDATE pipelines SET config_path = '.oore/release.yaml'",
-        )
-        .await;
+        pool.exec("UPDATE pipelines SET config_path = '.oore/release.yaml'")
+            .await;
         assert!(
             built(&pool, &commit, Revision::push("main"))
                 .await
@@ -5790,8 +5724,7 @@ mod tests {
                 .unwrap()
             };
             assert_eq!(gates().await, (false, false), "{file} {workflow:?}");
-            exec(
-                &pool,
+            pool.exec(
                 "INSERT INTO pipeline_workflow_settings \
                    (pipeline_id, workflow, approval_required, publish_enabled, updated_at) \
                  VALUES ('pl1', 'release', 1, 0, 0)",

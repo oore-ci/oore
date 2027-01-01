@@ -799,6 +799,7 @@ pub(crate) mod upload_tests;
 
 #[cfg(test)]
 mod migration_tests {
+    use crate::store::test_db::TestSql as _;
     use sqlx::SqlitePool;
 
     async fn count(pool: &SqlitePool, sql: &'static str) -> i64 {
@@ -815,13 +816,8 @@ mod migration_tests {
         let migrator = &crate::store::MIGRATOR;
         // Everything before 068_aab_artifact_type.sql.
         migrator.run_to(67, &pool).await.unwrap();
-        for statement in [
-            "INSERT INTO users (id, email, oidc_subject, role, created_at, updated_at) \
-             VALUES ('u1', 'lead@example.com', 'sub', 'owner', 0, 0)",
-            "INSERT INTO projects (id, name, created_by, created_at, updated_at) \
-             VALUES ('p1', 'App', 'u1', 0, 0)",
-            "INSERT INTO pipelines (id, project_id, name, created_at, updated_at) \
-             VALUES ('pl1', 'p1', 'release', 0, 0)",
+        pool.exec_all(&[
+            crate::store::test_db::APP,
             "INSERT INTO builds (id, project_id, pipeline_id, build_number, status, trigger_type, \
              queued_at, created_at, updated_at) \
              VALUES ('b1', 'p1', 'pl1', 1, 'succeeded', 'manual', 0, 0, 0)",
@@ -831,9 +827,7 @@ mod migration_tests {
              VALUES ('t1', 'a1', 'h', 'p', 'u1', 9999999999, 0)",
             "INSERT INTO releases (id, project_id, build_id, artifact_id, store, track, state, created_at, updated_at) \
              VALUES ('r1', 'p1', 'b1', 'a1', 'google_play', 'internal', 'complete', 0, 0)",
-        ] {
-            sqlx::query(statement).execute(&pool).await.unwrap();
-        }
+        ]).await;
 
         migrator.run(&pool).await.unwrap();
 
@@ -861,18 +855,13 @@ mod migration_tests {
                 .unwrap()
                 .is_empty()
         );
-        let integrity: String = sqlx::query_scalar("PRAGMA integrity_check")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+        let integrity: String = pool.scalar("PRAGMA integrity_check").await;
         assert_eq!(integrity, "ok");
-        sqlx::query(
+        pool.exec(
             "INSERT INTO artifacts (id, build_id, name, artifact_type, file_path, created_at) \
              VALUES ('a2', 'b1', 'app-release-2.aab', 'aab', 'k2', 0)",
         )
-        .execute(&pool)
-        .await
-        .unwrap();
+        .await;
         assert!(
             sqlx::query(
                 "INSERT INTO artifacts (id, build_id, name, artifact_type, file_path, created_at) \
@@ -883,10 +872,7 @@ mod migration_tests {
             .is_err()
         );
         // Deleting still cascades, so foreign keys point at the new table.
-        sqlx::query("DELETE FROM artifacts WHERE id = 'a1'")
-            .execute(&pool)
-            .await
-            .unwrap();
+        pool.exec("DELETE FROM artifacts WHERE id = 'a1'").await;
         assert_eq!(
             count(&pool, "SELECT COUNT(*) FROM artifact_download_tokens").await,
             0
@@ -900,6 +886,7 @@ mod download_tests {
     use reqwest::{Method, Response};
     use sqlx::SqlitePool;
 
+    use crate::store::test_db::TestSql as _;
     use crate::testers::tests::daemon_with_files;
 
     async fn send(method: Method, url: &str, headers: &[(&'static str, &str)]) -> Response {
@@ -973,14 +960,13 @@ mod download_tests {
         .execute(&pool)
         .await
         .unwrap();
-        for statement in [
+        pool.exec_all(&[
             "UPDATE builds SET status = 'running', runner_id = 'r1' WHERE id = 'b1'",
             // Stored before the API refused such a number.
             "INSERT INTO retention_policy (id, enabled, artifact_ttl_days, cleanup_target, \
              created_at, updated_at) VALUES (1, 1, 9223372036854775807, 'full', 0, 0)",
-        ] {
-            sqlx::query(statement).execute(&pool).await.unwrap();
-        }
+        ])
+        .await;
         let answer: serde_json::Value = reqwest::Client::new()
             .post(format!("{base}/v1/runners/r1/jobs/b1/artifacts"))
             .bearer_auth("runner-token")
@@ -1102,10 +1088,8 @@ mod download_tests {
         assert_eq!(installs().await, 2);
 
         // A revoked or expired link does not resume either.
-        sqlx::query("UPDATE artifact_download_tokens SET expires_at = 1")
-            .execute(&pool)
-            .await
-            .unwrap();
+        pool.exec("UPDATE artifact_download_tokens SET expires_at = 1")
+            .await;
         assert_eq!(get(&link, &resume).await.status(), 401);
         let unknown = format!("{base}/install/download/unknown");
         let refused = get(&unknown, &resume).await;

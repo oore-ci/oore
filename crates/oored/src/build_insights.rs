@@ -406,6 +406,9 @@ mod kept_history_tests;
 
 #[cfg(test)]
 mod tests {
+
+    use crate::store::test_db::TestSql as _;
+
     use super::*;
 
     const NOW: i64 = 1_760_000_000;
@@ -563,13 +566,11 @@ mod tests {
         let before = load_build_insights(&pool, &OWNER, 7, 0, 5, NOW)
             .await
             .unwrap();
-        sqlx::query(
+        pool.exec(
             "UPDATE builds SET expired_from = status, status = 'expired' \
              WHERE build_number IN (1, 2)",
         )
-        .execute(&pool)
-        .await
-        .unwrap();
+        .await;
 
         let after = load_build_insights(&pool, &OWNER, 7, 0, 5, NOW)
             .await
@@ -664,10 +665,8 @@ mod tests {
         build(&pool, SHOP, 2, "queued", 300, None, None).await;
         build(&pool, SHOP, 3, "running", 600, Some(500), None).await;
         build(&pool, PAYMENTS, 1, "queued", 1_200, None, None).await;
-        sqlx::query("UPDATE builds SET approval_state = 'pending' WHERE id = 'pl2-1'")
-            .execute(&pool)
-            .await
-            .unwrap();
+        pool.exec("UPDATE builds SET approval_state = 'pending' WHERE id = 'pl2-1'")
+            .await;
 
         let insights = load_build_insights(&pool, &OWNER, 7, 0, 5, NOW)
             .await
@@ -685,13 +684,8 @@ mod tests {
         let pool = pool().await;
         finished(&pool, SHOP, 1, "succeeded", 3_600, 60).await;
         finished(&pool, PAYMENTS, 1, "failed", 3_600, 60).await;
-        sqlx::query(
-            "INSERT INTO project_members (id, project_id, user_id, role, created_by, created_at, updated_at) \
-             VALUES ('m1', 'p1', 'u2', 'developer', 'u1', 0, 0)",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
+        pool.exec("INSERT INTO project_members (id, project_id, user_id, role, created_by, created_at, updated_at) \
+             VALUES ('m1', 'p1', 'u2', 'developer', 'u1', 0, 0)").await;
         let member = Scope {
             member_user_id: Some("u2"),
             project_id: None,

@@ -2712,18 +2712,19 @@ mod workflow_tests {
 
 #[cfg(test)]
 mod delete_tests {
+
+    use crate::store::test_db::TestSql as _;
+
     use super::*;
 
     async fn pool() -> sqlx::SqlitePool {
         let pool = crate::releases::tests::pool().await;
-        for statement in [
+        pool.exec_all(&[
             "INSERT INTO artifacts (id, build_id, name, file_path, created_at) \
              VALUES ('a1', 'b1', 'app.aab', 'artifacts/b1/app.aab', 0)",
             "INSERT INTO releases (id, project_id, build_id, store, track, state, created_at, updated_at) \
              VALUES ('r1', 'p1', 'b1', 'google_play', 'production', 'rolling', 0, 0)",
-        ] {
-            sqlx::query(statement).execute(&pool).await.unwrap();
-        }
+        ]).await;
         pool
     }
 
@@ -2734,44 +2735,30 @@ mod delete_tests {
         let (status, _) = delete_pipeline_rows(&pool, "pl1").await.unwrap_err();
 
         assert_eq!(status, StatusCode::CONFLICT);
-        let builds: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM builds")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+        let builds: i64 = pool.scalar("SELECT COUNT(*) FROM builds").await;
         assert_eq!(builds, 1);
     }
 
     #[tokio::test]
     async fn deleting_a_pipeline_returns_its_artifact_files() {
         let pool = pool().await;
-        sqlx::query("UPDATE releases SET state = 'halted'")
-            .execute(&pool)
-            .await
-            .unwrap();
+        pool.exec("UPDATE releases SET state = 'halted'").await;
 
-        sqlx::query(
+        pool.exec(
             "INSERT INTO build_feedback (id, build_id, author_user_id, author_email, message, \
              screenshot_key, created_at) \
              VALUES ('f1', 'b1', 'qa', 'qa@example.com', 'hi', 'feedback/p1/b1/f1.png', 0), \
                     ('f2', 'b1', 'qa', 'qa@example.com', 'no shot', NULL, 0)",
         )
-        .execute(&pool)
-        .await
-        .unwrap();
+        .await;
 
         let files = delete_pipeline_rows(&pool, "pl1").await.unwrap();
 
         assert_eq!(files.artifact_paths, ["artifacts/b1/app.aab"]);
         assert_eq!(files.screenshot_keys, ["feedback/p1/b1/f1.png"]);
-        let feedback: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM build_feedback")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+        let feedback: i64 = pool.scalar("SELECT COUNT(*) FROM build_feedback").await;
         assert_eq!(feedback, 0);
-        let pipelines: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pipelines")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+        let pipelines: i64 = pool.scalar("SELECT COUNT(*) FROM pipelines").await;
         assert_eq!(pipelines, 0);
     }
 }

@@ -420,6 +420,9 @@ async fn adopt_ios(
 
 #[cfg(test)]
 mod tests {
+
+    use crate::store::test_db::TestSql as _;
+
     use super::*;
     use oore_contract::AndroidSigningBuildType;
 
@@ -603,12 +606,7 @@ mod tests {
         assert_eq!(identity_names(&pool, "p2").await, ["upload"]);
         assert_eq!(android_link(&pool, "pl4-release").await, None);
         // The pipeline's own columns stay stored.
-        let kept: Option<String> = sqlx::query_scalar(
-            "SELECT keystore_encrypted FROM pipeline_android_signing_profiles WHERE id = 'pl1-release'",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+        let kept: Option<String> = pool.scalar("SELECT keystore_encrypted FROM pipeline_android_signing_profiles WHERE id = 'pl1-release'").await;
         assert!(kept.is_some());
 
         // Running again changes nothing.
@@ -666,12 +664,9 @@ mod tests {
 
         // iOS: the certificate and profile became one identity, and the
         // pipeline follows its team, export method and bundles.
-        let ios_identity: String = sqlx::query_scalar(
-            "SELECT identity_id FROM pipeline_ios_signing_settings WHERE id = 'ios1'",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+        let ios_identity: String = pool
+            .scalar("SELECT identity_id FROM pipeline_ios_signing_settings WHERE id = 'ios1'")
+            .await;
         let summary: String =
             sqlx::query_scalar("SELECT summary FROM project_signing_identities WHERE id = ?1")
                 .bind(&ios_identity)

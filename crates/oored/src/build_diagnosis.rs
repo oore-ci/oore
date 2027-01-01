@@ -250,6 +250,9 @@ pub(crate) async fn load_diagnosis(
 
 #[cfg(test)]
 mod tests {
+
+    use crate::store::test_db::TestSql as _;
+
     use super::*;
 
     #[test]
@@ -262,15 +265,7 @@ mod tests {
     }
 
     async fn pool() -> SqlitePool {
-        crate::store::test_db::pool_with_sql(&[
-            "INSERT INTO users (id, email, oidc_subject, role, created_at, updated_at) \
-             VALUES ('u1', 'a@example.com', 'sub', 'owner', 0, 0)",
-            "INSERT INTO projects (id, name, created_by, created_at, updated_at) \
-             VALUES ('p1', 'App', 'u1', 0, 0)",
-            "INSERT INTO pipelines (id, project_id, name, created_at, updated_at) \
-             VALUES ('pl1', 'p1', 'Main', 0, 0)",
-        ])
-        .await
+        crate::store::test_db::pool_with_sql(&[crate::store::test_db::APP]).await
     }
 
     fn marker(name: &str) -> String {
@@ -351,13 +346,8 @@ mod tests {
         let generic = load_diagnosis(&pool, "b3", 5).await.unwrap().unwrap();
         assert_eq!(generic.hint.unwrap().category, "other");
 
-        sqlx::query(
-            "INSERT INTO build_test_failures (build_id, test_key, step, suite, name, message) \
-             VALUES ('b3', 'k', 'pre_build-2', 'test/sync_test.dart', 'a flood of answers is capped', 'Expected: 3')",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
+        pool.exec("INSERT INTO build_test_failures (build_id, test_key, step, suite, name, message) \
+             VALUES ('b3', 'k', 'pre_build-2', 'test/sync_test.dart', 'a flood of answers is capped', 'Expected: 3')").await;
         let diagnosis = load_diagnosis(&pool, "b3", 5).await.unwrap().unwrap();
         assert!(diagnosis.hint.is_none());
         assert_eq!(diagnosis.failed_tests_total, 1);

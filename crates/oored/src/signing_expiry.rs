@@ -382,6 +382,9 @@ pub(crate) fn when(expires_at: i64, now: i64) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    use crate::store::test_db::TestSql as _;
+
     use super::*;
 
     const NOW: i64 = 1_800_000_000;
@@ -399,10 +402,8 @@ mod tests {
     }
 
     async fn sign_builds(pool: &SqlitePool) {
-        sqlx::query("UPDATE pipeline_ios_signing_settings SET enabled = 1, mode = 'manual'")
-            .execute(pool)
-            .await
-            .unwrap();
+        pool.exec("UPDATE pipeline_ios_signing_settings SET enabled = 1, mode = 'manual'")
+            .await;
     }
 
     /// The reminders one scan sends.
@@ -439,10 +440,8 @@ mod tests {
             pipeline_files(&pool, "pl1").await.unwrap().is_empty(),
             "signing is off"
         );
-        sqlx::query("UPDATE pipeline_ios_signing_settings SET enabled = 1")
-            .execute(&pool)
-            .await
-            .unwrap();
+        pool.exec("UPDATE pipeline_ios_signing_settings SET enabled = 1")
+            .await;
         sqlx::query(
             "INSERT INTO pipeline_ios_provisioning_profiles (id, pipeline_id, bundle_id, expires_at, created_at, updated_at) \
              VALUES ('pp1', 'pl1', 'com.shop', ?1, 0, 0)",
@@ -467,10 +466,8 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        sqlx::query("UPDATE pipeline_ios_signing_settings SET identity_id = 'i1'")
-            .execute(&pool)
-            .await
-            .unwrap();
+        pool.exec("UPDATE pipeline_ios_signing_settings SET identity_id = 'i1'")
+            .await;
         assert_eq!(
             pipeline_files(&pool, "pl1").await.unwrap(),
             [("Distribution certificate".to_string(), NOW + 5 * DAY)]
@@ -547,10 +544,8 @@ mod tests {
     async fn files_no_build_uses_send_nothing() {
         let pool = pool().await;
         set_certificate(&pool, NOW + 5 * DAY).await;
-        sqlx::query("UPDATE pipeline_ios_signing_settings SET enabled = 0")
-            .execute(&pool)
-            .await
-            .unwrap();
+        pool.exec("UPDATE pipeline_ios_signing_settings SET enabled = 0")
+            .await;
         assert!(remind(&pool, NOW).await.is_empty());
     }
 
@@ -558,10 +553,8 @@ mod tests {
     async fn files_from_app_store_connect_send_reminders_too() {
         let pool = pool().await;
         set_certificate(&pool, NOW + 5 * DAY).await;
-        sqlx::query("UPDATE pipeline_ios_signing_settings SET enabled = 1, mode = 'api'")
-            .execute(&pool)
-            .await
-            .unwrap();
+        pool.exec("UPDATE pipeline_ios_signing_settings SET enabled = 1, mode = 'api'")
+            .await;
         sqlx::query(
             "INSERT INTO pipeline_ios_provisioning_profiles (id, pipeline_id, bundle_id, expires_at, created_at, updated_at) \
              VALUES ('pp1', 'pl1', 'com.shop', ?1, 0, 0)",

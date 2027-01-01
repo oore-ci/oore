@@ -1857,6 +1857,8 @@ pub(crate) async fn job_app_store_review(
 
 #[cfg(test)]
 mod tests {
+    use crate::store::test_db::TestSql as _;
+
     use super::*;
 
     const KEY: [u8; 32] = [3u8; 32];
@@ -1883,15 +1885,6 @@ mod tests {
             "INSERT INTO pipelines (id, project_id, name, trigger_config, created_at, updated_at) VALUES ('pl1', 'p1', 'Coin', '{}', 0, 0)",
         ])
         .await
-    }
-
-    async fn exec_all(pool: &SqlitePool, statements: &[&str]) {
-        for sql in statements {
-            sqlx::query(sqlx::AssertSqlSafe((*sql).to_string()))
-                .execute(pool)
-                .await
-                .unwrap();
-        }
     }
 
     async fn add_identity(
@@ -2054,7 +2047,7 @@ mod tests {
         assert!(err.contains("ios_distribution identity"), "{err}");
 
         // Workflow settings replace the file's names and can stop publishing.
-        exec_all(&pool, &[
+        pool.exec_all(&[
             "INSERT INTO pipeline_workflow_settings (pipeline_id, workflow, ios_identity_id, publish_enabled, updated_at) VALUES ('pl1', 'adhoc', 'i-adhoc', 0, 0)",
         ]).await;
         let binding =
@@ -2102,7 +2095,7 @@ mod tests {
         use crate::project_rbac::{EffectiveProjectRole, person_project_role};
 
         let pool = pool().await;
-        exec_all(&pool, &[
+        pool.exec_all(&[
             "INSERT INTO users (id, email, oidc_subject, role, created_at, updated_at) VALUES ('u-dev', 'dev@example.com', 'sub-dev', 'developer', 0, 0), ('u-lead', 'maint@example.com', 'sub-lead', 'developer', 0, 0)",
             "INSERT INTO project_members (id, project_id, user_id, role, created_by, created_at, updated_at) VALUES ('m1', 'p1', 'u-dev', 'developer', 'u1', 0, 0), ('m2', 'p1', 'u-lead', 'maintainer', 'u1', 0, 0)",
             "INSERT INTO project_environments (id, project_id, env_key, name, position, store, track, approval_required, policy_json, created_at, updated_at) VALUES ('e-prod', 'p1', 'production', 'Production', 1, 'google_play', 'production', 1, '{}', 0, 0)",
@@ -2116,7 +2109,7 @@ mod tests {
         )
         .await;
         add_build(&pool, "b-plain", 2, serde_json::json!({})).await;
-        exec_all(&pool, &["UPDATE builds SET status = 'queued', approval_state = 'pending', approval_requested_at = 0"]).await;
+        pool.exec_all(&["UPDATE builds SET status = 'queued', approval_state = 'pending', approval_requested_at = 0"]).await;
 
         let may = |user: &'static str, build: &'static str| {
             let pool = pool.clone();
@@ -2245,7 +2238,7 @@ mod tests {
             )
             .await;
         }
-        exec_all(&pool, &[
+        pool.exec_all(&[
             "INSERT INTO pipeline_ios_signing_settings (id, pipeline_id, enabled, mode, export_method, created_at, updated_at) VALUES ('s1', 'pl1', 1, 'manual', 'ad_hoc', 0, 0)",
         ]).await;
         sqlx::query("INSERT INTO app_store_connect_keys (id, name, key_id, issuer_id, private_key_encrypted, created_at, updated_at) VALUES ('k1', 'Team', 'APPKEY1234', 'issuer', ?1, 0, 0)")
@@ -2253,7 +2246,7 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        exec_all(&pool, &[
+        pool.exec_all(&[
             "INSERT INTO project_store_connections (id, project_id, store, app_store_connect_key_id, created_at, updated_at) VALUES ('c1', 'p1', 'app_store', 'k1', 0, 0)",
         ]).await;
 
@@ -2294,7 +2287,7 @@ mod tests {
 
         // With the settings on, the library identity decides the export and
         // the pipeline's ad hoc signing keeps other builds from uploading.
-        exec_all(&pool, &[
+        pool.exec_all(&[
             "INSERT INTO pipeline_publish_targets (id, pipeline_id, store, enabled, config, created_at, updated_at) VALUES ('t1', 'pl1', 'app_store', 1, '{\"enabled\":true,\"destination\":\"testflight\",\"testflight_groups\":[\"QA\"]}', 0, 0)",
         ]).await;
         assert_eq!(
@@ -2318,7 +2311,7 @@ mod tests {
         use oore_contract::pipeline_config::{EnvironmentPublishSpec, PlannedPublish};
 
         let pool = pool().await;
-        exec_all(&pool, &[
+        pool.exec_all(&[
             "INSERT INTO project_environments (id, project_id, env_key, name, position, store, track, approval_required, policy_json, created_at, updated_at) VALUES ('e-beta', 'p1', 'beta', 'Beta', 1, 'google_play', 'beta', 0, '{\"steps\":[0.1,0.5,1.0]}', 0, 0), ('e-prod', 'p1', 'production', 'Production', 2, 'google_play', 'production', 1, '{}', 0, 0), ('e-qa', 'p1', 'qa', 'QA', 4, 'app_store', 'QA testers', 0, '{}', 0, 0)",
             "INSERT INTO project_environments (id, project_id, env_key, name, position, store, track, approval_required, submit_for_review, policy_json, created_at, updated_at) VALUES ('e-store', 'p1', 'store', 'App Store', 3, 'app_store', 'app_store', 0, 1, '{\"steps\":[0.5,1.0]}', 0, 0)",
             "INSERT INTO pipeline_workflow_settings (pipeline_id, workflow, approval_required, updated_at) VALUES ('pl1', 'release', 0, 0)",
@@ -2429,7 +2422,7 @@ mod tests {
                 .is_empty()
         );
 
-        exec_all(&pool, &[
+        pool.exec_all(&[
             "INSERT INTO project_store_connections (id, project_id, store, service_account_secret, app_identifier, created_at, updated_at) VALUES ('c1', 'p1', 'google_play', 'PLAY_KEY', 'com.example.coin', 0, 0)",
         ]).await;
         let beta = crate::environments::load_environment(&pool, "p1", "e-beta")

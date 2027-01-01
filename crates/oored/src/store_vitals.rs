@@ -1309,6 +1309,9 @@ pub fn start_store_vitals_monitor(state: Arc<AppState>) {
 
 #[cfg(test)]
 mod tests {
+
+    use crate::store::test_db::TestSql as _;
+
     use super::*;
 
     /// Claims every due row, as one pass alone does.
@@ -1387,7 +1390,7 @@ mod tests {
     #[tokio::test]
     async fn discovers_google_play_apps_a_pipeline_is_set_up_for_before_their_first_release() {
         let pool = pool().await;
-        for statement in [
+        pool.exec_all(&[
             "INSERT INTO pipelines (id, project_id, name, created_at, updated_at) VALUES \
              ('pl4', 'p1', 'wear', 0, 0), ('pl5', 'p1', 'tv', 0, 0), \
              ('pl6', 'p1', 'android-new', 0, 0), ('pl7', 'p1', 'android-unknown', 0, 0)",
@@ -1405,9 +1408,7 @@ mod tests {
              secret_version, ok, message, package_name, checked_at) VALUES \
              ('pl5', 'PLAY', 'v1', 1, 'ok', 'com.shop.tv', 0), \
              ('pl7', 'PLAY', 'v1', 0, 'denied', 'com.shop.denied', 0)",
-        ] {
-            sqlx::query(statement).execute(&pool).await.unwrap();
-        }
+        ]).await;
 
         discover_apps(&pool).await.unwrap();
         discover_apps(&pool).await.unwrap();
@@ -1428,7 +1429,7 @@ mod tests {
         );
 
         // A pipeline that uses the app's connection publishes its package.
-        sqlx::raw_sql(
+        pool.exec(
             "INSERT INTO pipelines (id, project_id, name, created_at, updated_at) \
              VALUES ('pl10', 'p1', 'auto', 0, 0); \
              INSERT INTO pipeline_publish_targets (id, pipeline_id, store, enabled, config, \
@@ -1438,9 +1439,7 @@ mod tests {
                service_account_secret, app_identifier, created_at, updated_at) \
              VALUES ('c1', 'p1', 'google_play', 'PLAY', 'com.shop.auto', 0, 0)",
         )
-        .execute(&pool)
-        .await
-        .unwrap();
+        .await;
         discover_apps(&pool).await.unwrap();
         assert!(
             play_apps(&pool)
@@ -1464,18 +1463,11 @@ mod tests {
 
         // Moving the app to another pipeline follows it; dropping the
         // settings drops an app that was never released.
-        sqlx::query(
-            "UPDATE pipeline_publish_targets SET config = \
+        pool.exec("UPDATE pipeline_publish_targets SET config = \
              '{\"service_account_secret\":\"PLAY\",\"package_name\":\"com.shop.tv\",\"track\":\"internal\"}', \
-             updated_at = 60 WHERE id = 't6'",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
-        sqlx::query("DELETE FROM pipeline_publish_targets WHERE id = 't4'")
-            .execute(&pool)
-            .await
-            .unwrap();
+             updated_at = 60 WHERE id = 't6'").await;
+        pool.exec("DELETE FROM pipeline_publish_targets WHERE id = 't4'")
+            .await;
         discover_apps(&pool).await.unwrap();
 
         assert_eq!(
@@ -1487,7 +1479,7 @@ mod tests {
     #[tokio::test]
     async fn discovers_app_store_apps_a_pipeline_is_set_up_for_before_their_first_release() {
         let pool = pool().await;
-        for statement in [
+        pool.exec_all(&[
             "INSERT INTO pipelines (id, project_id, name, created_at, updated_at) VALUES \
              ('pl8', 'p1', 'ios-pulse', 0, 0), ('pl9', 'p1', 'ios-nokey', 0, 0)",
             "INSERT INTO pipeline_ios_signing_settings (id, pipeline_id, enabled, mode, \
@@ -1499,9 +1491,8 @@ mod tests {
              created_at, updated_at) VALUES \
              ('t8', 'pl8', 'app_store', 0, '{}', 0, 0), \
              ('t9', 'pl9', 'app_store', 1, '{}', 0, 0)",
-        ] {
-            sqlx::query(statement).execute(&pool).await.unwrap();
-        }
+        ])
+        .await;
 
         discover_apps(&pool).await.unwrap();
         discover_apps(&pool).await.unwrap();
@@ -1527,7 +1518,7 @@ mod tests {
         );
 
         // Once the app has a connection, every pipeline can read the store.
-        sqlx::raw_sql(
+        pool.exec(
             "INSERT INTO app_store_connect_keys (id, name, key_id, issuer_id, \
                private_key_encrypted, created_at, updated_at) \
              VALUES ('k1', 'Team', 'K', 'I', 'x', 0, 0); \
@@ -1535,22 +1526,18 @@ mod tests {
                app_store_connect_key_id, created_at, updated_at) \
              VALUES ('c1', 'p1', 'app_store', 'k1', 0, 0)",
         )
-        .execute(&pool)
-        .await
-        .unwrap();
+        .await;
         discover_apps(&pool).await.unwrap();
         assert!(
             app_store(pool.clone())
                 .await
                 .contains(&("com.nokey".to_string(), "pl9".to_string()))
         );
-        sqlx::raw_sql(
+        pool.exec(
             "DELETE FROM project_store_connections; \
              DELETE FROM pipeline_publish_targets WHERE id = 't8'",
         )
-        .execute(&pool)
-        .await
-        .unwrap();
+        .await;
         discover_apps(&pool).await.unwrap();
         assert_eq!(
             app_store(pool.clone()).await,
@@ -1730,20 +1717,16 @@ mod tests {
     #[tokio::test]
     async fn a_refresh_of_one_project_leaves_the_others_and_counts_what_waits() {
         let pool = pool().await;
-        sqlx::query(
+        pool.exec(
             "INSERT INTO projects (id, name, created_by, created_at, updated_at) \
              VALUES ('p2', 'Many', 'u1', 0, 0)",
         )
-        .execute(&pool)
-        .await
-        .unwrap();
-        sqlx::query(
+        .await;
+        pool.exec(
             "INSERT INTO pipelines (id, project_id, name, created_at, updated_at) \
              VALUES ('many', 'p2', 'android', 0, 0)",
         )
-        .execute(&pool)
-        .await
-        .unwrap();
+        .await;
         for n in 0..25 {
             sqlx::query(
                 "INSERT INTO builds (id, project_id, pipeline_id, build_number, status, \
@@ -1957,13 +1940,12 @@ mod tests {
     #[tokio::test]
     async fn issues_name_their_versions_and_call_an_anr_an_anr() {
         let pool = pool().await;
-        for statement in [
+        pool.exec_all(&[
             "UPDATE builds SET version_code = 141, version_name = '2.4.0-build' WHERE id = 'b1'",
             "UPDATE builds SET version_code = 145, version_name = '2.5.0' WHERE id = 'b2'",
             "UPDATE releases SET version_code = 141, version_name = '2.4.0' WHERE id = 'r1'",
-        ] {
-            sqlx::query(statement).execute(&pool).await.unwrap();
-        }
+        ])
+        .await;
         let names = version_names(&pool, "p1").await.unwrap();
 
         let issue = play_issue(

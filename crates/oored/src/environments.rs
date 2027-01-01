@@ -2051,6 +2051,7 @@ mod tests {
     use crate::releases::tests::{FakeStore, new_release, pool};
     use crate::releases::{create_release, load_release, run_rollout_tick};
     use crate::scheduler::Scheduler;
+    use crate::store::test_db::TestSql as _;
 
     fn member(
         role: ProjectRole,
@@ -2116,13 +2117,11 @@ mod tests {
     impl EnvCtx {
         async fn new() -> Self {
             let pool = pool().await;
-            sqlx::query(
+            pool.exec(
                 "INSERT INTO users (id, email, oidc_subject, role, created_at, updated_at) \
                  VALUES ('u2', 'lead@example.com', 'sub2', 'developer', 0, 0)",
             )
-            .execute(&pool)
-            .await
-            .unwrap();
+            .await;
             Self {
                 pool,
                 scheduler: Scheduler::new(16),
@@ -2177,17 +2176,11 @@ mod tests {
         }
 
         async fn exec(&self, sql: &str) {
-            sqlx::query(sqlx::AssertSqlSafe(sql.to_string()))
-                .execute(&self.pool)
-                .await
-                .unwrap();
+            self.pool.exec(sql).await;
         }
 
         async fn count(&self, sql: &str) -> i64 {
-            sqlx::query_scalar(sqlx::AssertSqlSafe(sql.to_string()))
-                .fetch_one(&self.pool)
-                .await
-                .unwrap()
+            self.pool.scalar(sql).await
         }
 
         async fn env(
@@ -2928,19 +2921,14 @@ mod tests {
         ctx.upload().await;
         let stuck = ctx.stuck_promotion(&production.id).await;
         // Another build waits for approval, and must keep waiting.
-        sqlx::raw_sql(
-            "INSERT INTO builds (id, project_id, pipeline_id, build_number, status, trigger_type, \
+        ctx.pool.exec("INSERT INTO builds (id, project_id, pipeline_id, build_number, status, trigger_type, \
                queued_at, created_at, updated_at) \
              SELECT 'b0', project_id, pipeline_id, 999, status, trigger_type, 0, 0, 0 \
              FROM builds WHERE id = 'b1'; \
              INSERT INTO environment_promotions (id, project_id, build_id, environment_id, \
                source_release_id, state, created_at, updated_at) \
              SELECT '0-waiting', project_id, 'b0', environment_id, source_release_id, 'pending', 0, 0 \
-             FROM environment_promotions WHERE build_id = 'b1'",
-        )
-        .execute(&ctx.pool)
-        .await
-        .unwrap();
+             FROM environment_promotions WHERE build_id = 'b1'").await;
         let lock = promotion_lock("b1", &production.id);
         let held = lock.lock().await;
         assert_matches!(
@@ -3540,12 +3528,12 @@ mod tests {
             .promote(&dev_role, &dev, "b1", &production.id, Some("QA is done"))
             .await
             .unwrap();
-        let recorded: String = sqlx::query_scalar(
-            "SELECT notification_json FROM notification_deliveries WHERE channel_id = 'app'",
-        )
-        .fetch_one(&ctx.pool)
-        .await
-        .unwrap();
+        let recorded: String = ctx
+            .pool
+            .scalar(
+                "SELECT notification_json FROM notification_deliveries WHERE channel_id = 'app'",
+            )
+            .await;
         let payload =
             serde_json::from_str::<serde_json::Value>(&recorded).unwrap()["payload"].take();
         assert_eq!(payload["event"], "promotion.requested");
@@ -3599,11 +3587,10 @@ mod tests {
         delete_environment(&ctx.pool, "p1", &production.id, &maintainer().1)
             .await
             .unwrap();
-        let recorded: String =
-            sqlx::query_scalar("SELECT notification_json FROM notification_deliveries")
-                .fetch_one(&ctx.pool)
-                .await
-                .unwrap();
+        let recorded: String = ctx
+            .pool
+            .scalar("SELECT notification_json FROM notification_deliveries")
+            .await;
         assert!(recorded.contains("environment deleted"), "{recorded}");
         assert_eq!(ctx.take_deliveries().await, ["prod promotion_rejected"]);
     }

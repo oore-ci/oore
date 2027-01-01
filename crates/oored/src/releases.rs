@@ -2662,6 +2662,8 @@ pub(crate) mod tests {
 
     use axum::http::StatusCode;
 
+    use crate::store::test_db::TestSql as _;
+
     use super::*;
 
     #[derive(Default)]
@@ -2919,10 +2921,7 @@ pub(crate) mod tests {
             tx.commit().await.unwrap();
             ids.push(created.release.id);
         }
-        sqlx::query("DELETE FROM release_history")
-            .execute(&pool)
-            .await
-            .unwrap();
+        pool.exec("DELETE FROM release_history").await;
         // Two earlier reviews took one and three hours; one is still open.
         for (release, state, at) in [
             (&ids[0], "in_review", 1_000),
@@ -3158,12 +3157,9 @@ pub(crate) mod tests {
             row.get::<Option<String>, _>("reason").as_deref(),
             Some("checking logs")
         );
-        let audit: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM audit_logs WHERE action = 'release_paused' AND actor_id = 'u1'",
+        let audit: i64 = ctx.pool.scalar("SELECT COUNT(*) FROM audit_logs WHERE action = 'release_paused' AND actor_id = 'u1'",
         )
-        .fetch_one(&ctx.pool)
-        .await
-        .unwrap();
+        .await;
         assert_eq!(audit, 1);
 
         let raise_paused = ctx
@@ -3808,10 +3804,7 @@ pub(crate) mod tests {
             }
             assert!(ctx.changes().is_empty(), "a freeze of {scope}");
 
-            sqlx::query("DELETE FROM release_freezes")
-                .execute(&ctx.pool)
-                .await
-                .unwrap();
+            ctx.pool.exec("DELETE FROM release_freezes").await;
             ctx.tick(1120).await;
             assert_eq!(ctx.load(&release.id).await.rollout_fraction, 0.05);
             assert_eq!(ctx.changes(), [StoreChange::Rollout { fraction: 0.05 }]);

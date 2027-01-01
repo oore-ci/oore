@@ -733,6 +733,9 @@ pub async fn deny(
 
 #[cfg(test)]
 mod tests {
+
+    use crate::store::test_db::TestSql as _;
+
     use super::*;
     use serde_json::Value;
     use sqlx::SqlitePool;
@@ -776,10 +779,9 @@ mod tests {
 
         /// Forget the last poll, so the next one is on time without waiting.
         async fn rewind_poll(&self) {
-            sqlx::query("UPDATE device_login_requests SET last_polled_at_ms = NULL")
-                .execute(&self.pool)
-                .await
-                .unwrap();
+            self.pool
+                .exec("UPDATE device_login_requests SET last_polled_at_ms = NULL")
+                .await;
         }
     }
 
@@ -856,11 +858,10 @@ mod tests {
             format!("{url}?code={code}")
         );
         // Only the hash of the device code is stored.
-        let stored: String =
-            sqlx::query_scalar("SELECT device_code_hash FROM device_login_requests")
-                .fetch_one(&d.pool)
-                .await
-                .unwrap();
+        let stored: String = d
+            .pool
+            .scalar("SELECT device_code_hash FROM device_login_requests")
+            .await;
         assert_eq!(stored, hash_token(start["device_code"].as_str().unwrap()));
 
         // The approval page sees which device asks.
@@ -1051,10 +1052,9 @@ mod tests {
     async fn expired_codes_answer_expired_token() {
         let d = daemon().await;
         let start = d.start().await;
-        sqlx::query("UPDATE device_login_requests SET expires_at = 1")
-            .execute(&d.pool)
-            .await
-            .unwrap();
+        d.pool
+            .exec("UPDATE device_login_requests SET expires_at = 1")
+            .await;
         let (status, body) = d.poll(start["device_code"].as_str().unwrap()).await;
         assert_eq!(
             (status, body["code"].clone()),

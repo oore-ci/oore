@@ -1932,6 +1932,7 @@ mod held_claim_tests;
 mod tests {
     use super::*;
     use crate::builds::transition_build;
+    use crate::store::test_db::TestSql as _;
 
     const GIB: u64 = 1024 * 1024 * 1024;
 
@@ -1991,18 +1992,10 @@ mod tests {
                               BEGIN SELECT RAISE(ABORT, 'no'); END";
                 sqlx::query(refuse).execute(&daemon.pool).await.unwrap();
                 assert_eq!(heartbeat().await, 500);
-                sqlx::query("DROP TRIGGER refuse")
-                    .execute(&daemon.pool)
-                    .await
-                    .unwrap();
+                daemon.pool.exec("DROP TRIGGER refuse").await;
             }
             assert_eq!(heartbeat().await, 200);
-            let flagged: bool = sqlx::query_scalar(
-                "SELECT json_extract(config_snapshot, '$.queued_without_runners') IS NOT NULL FROM builds",
-            )
-            .fetch_one(&daemon.pool)
-            .await
-            .unwrap();
+            let flagged: bool = daemon.pool.scalar("SELECT json_extract(config_snapshot, '$.queued_without_runners') IS NOT NULL FROM builds").await;
             assert_eq!(flagged, waits, "{id}");
         }
     }
@@ -2083,10 +2076,10 @@ mod tests {
         assert_eq!(join(&late).await.0, 401);
 
         let demoted = invite().await;
-        sqlx::query("UPDATE users SET role = 'developer' WHERE id = 'u1'")
-            .execute(&daemon.pool)
-            .await
-            .unwrap();
+        daemon
+            .pool
+            .exec("UPDATE users SET role = 'developer' WHERE id = 'u1'")
+            .await;
         assert_eq!(
             join(&demoted).await.0,
             401,
@@ -2099,10 +2092,8 @@ mod tests {
         let pool = pool().await;
         insert_runner(&pool, "mac", "macos").await;
         queue_build(&pool, "b1", 1, &[]).await;
-        sqlx::query("UPDATE builds SET status = 'running', runner_id = 'mac' WHERE id = 'b1'")
-            .execute(&pool)
-            .await
-            .unwrap();
+        pool.exec("UPDATE builds SET status = 'running', runner_id = 'mac' WHERE id = 'b1'")
+            .await;
         let identity = ReportBuildIdentityRequest {
             commit_title: Some("Fix saved addresses\nlonger body".to_string()),
             commit_author: Some(" Mina Patel ".to_string()),
@@ -2185,13 +2176,8 @@ mod tests {
     async fn builds_from_before_runs_on_match_any_runner() {
         let pool = pool().await;
         insert_runner(&pool, "linux", "linux").await;
-        sqlx::query(
-            "INSERT INTO builds (id, project_id, pipeline_id, build_number, status, trigger_type, config_snapshot, queued_at, created_at, updated_at) \
-             VALUES ('old', 'p1', 'pl1', 1, 'queued', 'manual', '{\"repository_id\":\"repo1\"}', 1, 0, 0)",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
+        pool.exec("INSERT INTO builds (id, project_id, pipeline_id, build_number, status, trigger_type, config_snapshot, queued_at, created_at, updated_at) \
+             VALUES ('old', 'p1', 'pl1', 1, 'queued', 'manual', '{\"repository_id\":\"repo1\"}', 1, 0, 0)").await;
         assert_eq!(next_build_id(&pool, "linux").await.as_deref(), Some("old"));
     }
 
@@ -2296,26 +2282,19 @@ mod tests {
     #[tokio::test]
     async fn max_concurrent_counts_only_its_own_pipeline() {
         let pool = pool().await;
-        sqlx::query(
+        pool.exec(
             "INSERT INTO pipelines (id, project_id, name, created_at, updated_at) \
              VALUES ('pl2', 'p1', 'nightly', 0, 0)",
         )
-        .execute(&pool)
-        .await
-        .unwrap();
+        .await;
         for runner in ["mac1", "mac2", "mac3"] {
             insert_runner(&pool, runner, "macos").await;
         }
         limit_pipeline(&pool, "pl1", 1).await;
         queue_build(&pool, "b1", 1, &[]).await;
         queue_build(&pool, "b2", 2, &[]).await;
-        sqlx::query(
-            "INSERT INTO builds (id, project_id, pipeline_id, build_number, status, trigger_type, config_snapshot, queued_at, created_at, updated_at) \
-             VALUES ('other', 'p1', 'pl2', 3, 'queued', 'manual', '{\"repository_id\":\"repo1\"}', 3, 0, 0)",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
+        pool.exec("INSERT INTO builds (id, project_id, pipeline_id, build_number, status, trigger_type, config_snapshot, queued_at, created_at, updated_at) \
+             VALUES ('other', 'p1', 'pl2', 3, 'queued', 'manual', '{\"repository_id\":\"repo1\"}', 3, 0, 0)").await;
 
         assert_eq!(claim(&pool, "mac1").await.as_deref(), Some("b1"));
         // The full pipeline's older build does not block the other pipeline.
@@ -2328,10 +2307,7 @@ mod tests {
         let pool = pool().await;
         insert_runner(&pool, "mac1", "macos").await;
         insert_runner(&pool, "mac2", "macos").await;
-        sqlx::query("UPDATE pipelines SET concurrency = '{\"cancel_previous\":true,\"max_concurrent\":null}'")
-            .execute(&pool)
-            .await
-            .unwrap();
+        pool.exec("UPDATE pipelines SET concurrency = '{\"cancel_previous\":true,\"max_concurrent\":null}'").await;
         queue_build(&pool, "b1", 1, &[]).await;
         queue_build(&pool, "b2", 2, &[]).await;
 
@@ -2380,11 +2356,9 @@ mod tests {
             disk_incident(&pool).await,
             Some(("open".into(), "warning".into()))
         );
-        let notified: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM operator_incident_notifications")
-                .fetch_one(&pool)
-                .await
-                .unwrap();
+        let notified: i64 = pool
+            .scalar("SELECT COUNT(*) FROM operator_incident_notifications")
+            .await;
         assert_eq!(notified, 1);
 
         let critical = metrics(5 * GIB);
@@ -2493,11 +2467,9 @@ mod tests {
             build_status(&pool, "b1").await,
             ("assigned".to_string(), Some("mac".to_string()))
         );
-        let hash: Option<String> =
-            sqlx::query_scalar("SELECT signing_token_hash FROM builds WHERE id = 'b1'")
-                .fetch_one(&pool)
-                .await
-                .unwrap();
+        let hash: Option<String> = pool
+            .scalar("SELECT signing_token_hash FROM builds WHERE id = 'b1'")
+            .await;
         assert_eq!(hash.as_deref(), Some("hash"));
         let transitions: Vec<(String, String)> = sqlx::query_as(
             "SELECT from_status, to_status FROM build_events WHERE build_id = 'b1' ORDER BY rowid",
@@ -2519,13 +2491,11 @@ mod tests {
         let pool = pool().await;
         insert_runner(&pool, "mac", "macos").await;
         queue_build(&pool, "b1", 1, &[]).await;
-        sqlx::query(
+        pool.exec(
             "CREATE TRIGGER fail_assign BEFORE UPDATE OF status ON builds \
              WHEN NEW.status = 'assigned' BEGIN SELECT RAISE(ABORT, 'busy'); END",
         )
-        .execute(&pool)
-        .await
-        .unwrap();
+        .await;
 
         assert!(
             claim_eligible_direct_runner_build(&pool, "b1", "mac", "runner:mac", "hash")
@@ -2536,16 +2506,10 @@ mod tests {
             build_status(&pool, "b1").await,
             ("queued".to_string(), None)
         );
-        let events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM build_events")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+        let events: i64 = pool.scalar("SELECT COUNT(*) FROM build_events").await;
         assert_eq!(events, 0);
 
-        sqlx::query("DROP TRIGGER fail_assign")
-            .execute(&pool)
-            .await
-            .unwrap();
+        pool.exec("DROP TRIGGER fail_assign").await;
         assert!(
             claim_eligible_direct_runner_build(&pool, "b1", "mac", "runner:mac", "hash")
                 .await
@@ -2667,10 +2631,8 @@ mod tests {
                 .unwrap()
         );
 
-        sqlx::query("UPDATE runners SET max_concurrent_builds = 2 WHERE id = 'mac'")
-            .execute(&pool)
-            .await
-            .unwrap();
+        pool.exec("UPDATE runners SET max_concurrent_builds = 2 WHERE id = 'mac'")
+            .await;
         set_build(&pool, "b1", "running", Some("mac")).await;
         assert_eq!(claim(&pool, "mac").await.as_deref(), Some("b2"));
         assert_eq!(next_build_id(&pool, "mac").await, None);
@@ -2690,14 +2652,10 @@ mod tests {
         queue_build(&pool, "b2", 2, &[]).await;
         set_build(&pool, "b1", "running", Some("gone")).await;
         set_build(&pool, "b2", "running", Some("alive")).await;
-        sqlx::query("UPDATE runners SET last_heartbeat_at = 1000 WHERE id = 'gone'")
-            .execute(&pool)
-            .await
-            .unwrap();
-        sqlx::query("UPDATE runners SET last_heartbeat_at = 1290 WHERE id = 'alive'")
-            .execute(&pool)
-            .await
-            .unwrap();
+        pool.exec("UPDATE runners SET last_heartbeat_at = 1000 WHERE id = 'gone'")
+            .await;
+        pool.exec("UPDATE runners SET last_heartbeat_at = 1290 WHERE id = 'alive'")
+            .await;
 
         assert!(
             crate::background::fail_builds_of_lost_runners(&pool, &scheduler, 1299)
@@ -2859,12 +2817,11 @@ mod tests {
 
         assert_eq!(again.status, "running");
         assert_eq!(again.started_at, first.started_at);
-        let started: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM build_events WHERE build_id = 'b1' AND to_status = 'running'",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+        let started: i64 = pool
+            .scalar(
+                "SELECT COUNT(*) FROM build_events WHERE build_id = 'b1' AND to_status = 'running'",
+            )
+            .await;
         assert_eq!(started, 1);
         report(&pool, &claim, BuildStatus::Succeeded).await.unwrap();
     }
@@ -2898,13 +2855,11 @@ mod tests {
         insert_runner(&pool, "mac", "macos").await;
         queue_build(&pool, "b1", 1, &[]).await;
         set_build(&pool, "b1", "running", Some("mac")).await;
-        sqlx::query(
+        pool.exec(
             "CREATE TRIGGER fail_events BEFORE INSERT ON build_events \
              BEGIN SELECT RAISE(ABORT, 'busy'); END",
         )
-        .execute(&pool)
-        .await
-        .unwrap();
+        .await;
 
         let results = RunnerResults {
             step_results: Some("[]"),
@@ -2927,18 +2882,13 @@ mod tests {
             build_status(&pool, "b1").await,
             ("running".to_string(), Some("mac".to_string()))
         );
-        let exit_code: Option<i64> =
-            sqlx::query_scalar("SELECT exit_code FROM builds WHERE id = 'b1'")
-                .fetch_one(&pool)
-                .await
-                .unwrap();
+        let exit_code: Option<i64> = pool
+            .scalar("SELECT exit_code FROM builds WHERE id = 'b1'")
+            .await;
         assert_eq!(exit_code, None);
 
         // Once the event can be written, the status and results land together.
-        sqlx::query("DROP TRIGGER fail_events")
-            .execute(&pool)
-            .await
-            .unwrap();
+        pool.exec("DROP TRIGGER fail_events").await;
         let results = RunnerResults {
             step_results: Some("[]"),
             exit_code: Some(0),

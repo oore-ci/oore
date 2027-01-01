@@ -9,6 +9,8 @@ use axum::http::HeaderMap;
 use axum::response::IntoResponse;
 use sqlx::SqlitePool;
 
+use crate::store::test_db::TestSql as _;
+
 use super::*;
 
 const KEY: [u8; 32] = [7; 32];
@@ -67,9 +69,10 @@ async fn source() -> (SqlitePool, Arc<GitLab>) {
             Json(commit).into_response()
         }
     });
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let host = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let host = format!(
+        "http://127.0.0.1:{}",
+        crate::store::test_db::serve(app).await
+    );
 
     let pool = crate::store::test_db::pool_with_sql(&[
         "INSERT INTO users (id, email, oidc_subject, role, created_at, updated_at) \
@@ -114,10 +117,8 @@ fn signed_in(headers: &HeaderMap) -> bool {
 }
 
 async fn status(pool: &SqlitePool) -> String {
-    sqlx::query_scalar("SELECT status FROM integrations WHERE id = 'src'")
-        .fetch_one(pool)
+    pool.scalar("SELECT status FROM integrations WHERE id = 'src'")
         .await
-        .unwrap()
 }
 
 #[tokio::test]
@@ -185,15 +186,13 @@ async fn a_scheduled_build_waits_until_its_pipeline_file_can_be_read() {
 #[tokio::test]
 async fn a_source_that_started_builds_can_be_disconnected() {
     let (pool, _gitlab) = source().await;
-    for sql in [
+    pool.exec_all(&[
         "INSERT INTO integration_webhooks (id, integration_id, provider_delivery_id, event_type, payload, received_at) \
          VALUES ('w1', 'src', 'd1', 'push', '{}', 0)",
         "INSERT INTO builds (id, project_id, pipeline_id, build_number, status, trigger_type, \
            webhook_id, queued_at, created_at, updated_at) \
          VALUES ('b1', 'p1', 'pl1', 1, 'succeeded', 'webhook', 'w1', 0, 0, 0)",
-    ] {
-        sqlx::query(sql).execute(&pool).await.unwrap();
-    }
+    ]).await;
     record_credential_health(&pool, "src", "oauth_app", "refresh_failed")
         .await
         .unwrap();
@@ -203,19 +202,15 @@ async fn a_source_that_started_builds_can_be_disconnected() {
             .unwrap()
     );
     assert_eq!(open_incidents(&pool).await, 0, "nobody can repair it now");
-    let webhook: Option<String> =
-        sqlx::query_scalar("SELECT webhook_id FROM builds WHERE id = 'b1'")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let webhook: Option<String> = pool
+        .scalar("SELECT webhook_id FROM builds WHERE id = 'b1'")
+        .await;
     assert_eq!(webhook, None);
 }
 
 async fn open_incidents(pool: &SqlitePool) -> i64 {
-    sqlx::query_scalar("SELECT COUNT(*) FROM operator_incidents WHERE status = 'open'")
-        .fetch_one(pool)
+    pool.scalar("SELECT COUNT(*) FROM operator_incidents WHERE status = 'open'")
         .await
-        .unwrap()
 }
 
 #[tokio::test]
@@ -227,10 +222,7 @@ async fn a_request_that_meets_an_ended_token_goes_again_with_the_renewed_one() {
         .execute(&pool)
         .await
         .unwrap();
-    let host: String = sqlx::query_scalar("SELECT host_url FROM integrations")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+    let host: String = pool.scalar("SELECT host_url FROM integrations").await;
     let commit = async || {
         resolve_branch_commit(&pool, &KEY, "src", &host, "oauth_app", "42", "main", true).await
     };
@@ -251,13 +243,12 @@ async fn a_request_that_meets_an_ended_token_goes_again_with_the_renewed_one() {
 
 /// The saved access token of `src`.
 async fn saved_token(pool: &SqlitePool) -> String {
-    let sealed: String = sqlx::query_scalar(
-        "SELECT encrypted_value FROM integration_credentials \
+    let sealed: String = pool
+        .scalar(
+            "SELECT encrypted_value FROM integration_credentials \
          WHERE integration_id = 'src' AND credential_type = 'access_token'",
-    )
-    .fetch_one(pool)
-    .await
-    .unwrap();
+        )
+        .await;
     crypto::decrypt(&sealed, &KEY).unwrap()
 }
 
@@ -333,10 +324,8 @@ async fn a_late_refusal_of_a_replaced_personal_token_leaves_the_source_on() {
 async fn an_expiry_warning_stays_until_the_token_is_checked_again() {
     let (pool, _gitlab) = source().await;
     let open = async || -> i64 {
-        sqlx::query_scalar("SELECT COUNT(*) FROM operator_incidents WHERE status = 'open'")
-            .fetch_one(&pool)
+        pool.scalar("SELECT COUNT(*) FROM operator_incidents WHERE status = 'open'")
             .await
-            .unwrap()
     };
     record_credential_health(&pool, "src", "personal_token", "expiring")
         .await
@@ -430,9 +419,10 @@ async fn piece_server() -> (url::Url, Pieces) {
     ))));
     let app = axum::Router::new()
         .fallback(move || async move { body.lock().unwrap().take().unwrap().into_response() });
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let url = format!(
+        "http://127.0.0.1:{}",
+        crate::store::test_db::serve(app).await
+    );
     (url.parse().unwrap(), sender)
 }
 

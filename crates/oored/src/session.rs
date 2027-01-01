@@ -458,6 +458,7 @@ pub(crate) async fn revoke_all_sessions(
 
 #[cfg(test)]
 mod tests {
+    use crate::store::test_db::TestSql as _;
     use serde_json::{Value, json};
 
     async fn daemon() -> crate::store::test_db::TestDaemon {
@@ -509,14 +510,9 @@ mod tests {
     #[tokio::test]
     async fn turning_external_access_off_signs_everyone_out() {
         let d = daemon().await;
-        sqlx::query(
-            "INSERT INTO instance_preferences (id, key_storage_mode, runtime_mode, created_at, updated_at) \
+        d.pool.exec("INSERT INTO instance_preferences (id, key_storage_mode, runtime_mode, created_at, updated_at) \
              VALUES (1, 'file', 'remote', 0, 0) \
-             ON CONFLICT(id) DO UPDATE SET runtime_mode = 'remote'",
-        )
-        .execute(&d.pool)
-        .await
-        .unwrap();
+             ON CONFLICT(id) DO UPDATE SET runtime_mode = 'remote'").await;
         let owner = d.session("own").await;
         let member = d.session("dev").await;
         let save = async |body: Value| {

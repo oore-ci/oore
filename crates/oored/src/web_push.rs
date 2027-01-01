@@ -952,6 +952,8 @@ mod send_tests {
 
     use axum::Router;
 
+    use crate::store::test_db::TestSql as _;
+
     use super::*;
 
     const KEY: [u8; 32] = [7u8; 32];
@@ -1137,10 +1139,8 @@ mod send_tests {
             device(&pool, "u1", format!("{base}{path}")).await;
         }
         device(&pool, "u1", format!("{base}/unusable-keys")).await;
-        sqlx::query("UPDATE web_push_subscriptions SET p256dh = 'AAAA' WHERE id LIKE '%unusable%'")
-            .execute(&pool)
-            .await
-            .unwrap();
+        pool.exec("UPDATE web_push_subscriptions SET p256dh = 'AAAA' WHERE id LIKE '%unusable%'")
+            .await;
         new_build(&pool, "b1").await;
         announce_new_builds(&pool, &KEY).await.unwrap();
         announce_new_builds(&pool, &KEY).await.unwrap();

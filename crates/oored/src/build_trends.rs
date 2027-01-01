@@ -264,6 +264,9 @@ async fn slower_steps(
 
 #[cfg(test)]
 mod tests {
+
+    use crate::store::test_db::TestSql as _;
+
     use super::*;
 
     const NOW: i64 = 1_760_000_000;
@@ -384,16 +387,15 @@ mod tests {
 
     async fn rerun_pool() -> SqlitePool {
         let pool = pool().await;
-        for sql in [
+        pool.exec_all(&[
             "INSERT INTO projects (id, name, created_by, created_at, updated_at) \
              VALUES ('p2', 'Bank', 'u1', 0, 0)",
             "INSERT INTO pipelines (id, project_id, name, created_at, updated_at) \
              VALUES ('pl2', 'p2', 'ios', 0, 0)",
             "INSERT INTO project_members (id, project_id, user_id, role, created_by, created_at, \
              updated_at) VALUES ('m1', 'p1', 'u2', 'developer', 'u1', 0, 0)",
-        ] {
-            sqlx::query(sql).execute(&pool).await.unwrap();
-        }
+        ])
+        .await;
         pool
     }
 
@@ -442,10 +444,8 @@ mod tests {
         build(&pool, 7, "fed", "failed", 1500, "[]").await;
         failure(&pool, 7, "no later tests").await;
         build(&pool, 8, "fed", "succeeded", 1400, "[]").await;
-        sqlx::query("DELETE FROM build_test_summaries WHERE build_id = 'b8'")
-            .execute(&pool)
-            .await
-            .unwrap();
+        pool.exec("DELETE FROM build_test_summaries WHERE build_id = 'b8'")
+            .await;
         build(&pool, 9, "fed", "succeeded", 1300, "[]").await;
         move_to_bank(&pool, 9).await;
         // A failure from before the window does not count.
