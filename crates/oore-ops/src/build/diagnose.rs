@@ -1,6 +1,7 @@
 use oore_contract::{
     BuildDetailResponse, BuildDiagnosis, BuildDiagnosisStep, BuildDiagnosisTest, BuildFailureHint,
-    BuildFailureHintResponse, BuildTestResultsResponse, ListRunnersResponse,
+    BuildFailureHintResponse, BuildTestResultsResponse, InstancePreferencesResponse,
+    ListBuildsResponse, ListRunnersResponse, PipelineDetailResponse,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -37,6 +38,9 @@ impl Op for DiagnoseBuild {
             "get_build_diagnosis",
             // What a queued build waits for.
             "list_runners",
+            "get_instance_preferences",
+            "get_pipeline",
+            "list_builds",
             // For a daemon without the one above.
             "get_build",
             "get_build_failure_hint",
@@ -97,7 +101,13 @@ async fn what_it_waits_for(
         let fix = "Someone who may approve it does so under Approvals in Oore, or with `oore build approve`.";
         return Ok(hint("It waits for approval.".into(), Some(fix.into())));
     }
-    // Not everyone may see the runners.
+    // Not everyone may see this, or the runners.
+    let request = Request::get(&["v1", "settings", "preferences"], "settings");
+    let settings: Option<InstancePreferencesResponse> = api.read(request).await.ok();
+    if settings.is_some_and(|settings| settings.preferences.direct_macos_runner_paused) {
+        let fix = "Resume builds under Settings > Runners.";
+        return Ok(hint("Builds are paused.".into(), Some(fix.into())));
+    }
     let request = Request::get(&["v1", "runners"], "runner list").query("limit", 100);
     let runners: Option<ListRunnersResponse> = api.read(request).await.ok();
     if let Some(runners) = runners {
@@ -128,14 +138,51 @@ async fn what_it_waits_for(
             ));
         }
     }
+    if let Some(limit) = full_pipeline(api, &detail.build.pipeline_id).await {
+        let cause = match limit {
+            1 => "Its pipeline runs one build at a time, and one is running.".to_string(),
+            limit => format!("Its pipeline runs {limit} builds at a time, and that many are."),
+        };
+        return Ok(hint(cause, None));
+    }
     Ok(detail.queue.and_then(|queue| {
-        let cause = match queue.ahead {
-            0 => "It is next in line.".to_string(),
-            1 => "One build is ahead of it.".to_string(),
-            ahead => format!("{ahead} builds are ahead of it."),
+        let builds = |count: i64| match count {
+            1 => "1 build".to_string(),
+            count => format!("{count} builds"),
+        };
+        let cause = match (queue.ahead, queue.running) {
+            (0, 0) => return None,
+            (0, running) => format!("{} running now.", builds(running)),
+            (ahead, 0) => format!("{} queued before it.", builds(ahead)),
+            (ahead, running) => {
+                format!(
+                    "{} queued before it, and {running} running now.",
+                    builds(ahead)
+                )
+            }
         };
         hint(cause, None)
     }))
+}
+
+/// The pipeline's own limit of builds at a time, when it is reached.
+async fn full_pipeline(api: &dyn Api, pipeline_id: &str) -> Option<u32> {
+    let request = Request::get(&["v1", "pipelines", pipeline_id], "pipeline lookup");
+    let detail: PipelineDetailResponse = api.read(request).await.ok()?;
+    let limit = detail.pipeline.concurrency.max_concurrent?;
+    if limit == 0 {
+        return None;
+    }
+    let mut active = 0;
+    for status in ["assigned", "running"] {
+        let request = Request::get(&["v1", "builds"], "build list")
+            .query("pipeline_id", pipeline_id)
+            .query("status", status)
+            .query("limit", 1);
+        let found: ListBuildsResponse = api.read(request).await.ok()?;
+        active += found.total;
+    }
+    (active >= i64::from(limit)).then_some(limit)
 }
 
 /// Builds the diagnosis from the separate calls, for a daemon without
@@ -317,6 +364,9 @@ mod tests {
     struct Queued {
         runners: Option<Value>,
         runs_on: Value,
+        paused: bool,
+        /// The pipeline's builds at a time; one is running.
+        limit: Option<u32>,
     }
 
     impl Api for Queued {
@@ -326,6 +376,22 @@ mod tests {
                 self.runners
                     .clone()
                     .ok_or_else(|| OpError::new("insufficient_role", "no"))
+            } else if target.contains("/preferences") {
+                Ok(json!({"preferences": {
+                    "key_storage_mode": "file", "runtime_mode": "local",
+                    "remote_auth_mode": "oidc", "direct_macos_runner_paused": self.paused,
+                    "restart_required": false,
+                }}))
+            } else if target.contains("/pipelines/") {
+                Ok(json!({"build_count": 2, "pipeline": {
+                    "id": "p1", "project_id": "a1", "name": "Release", "enabled": true,
+                    "config_path": ".oore.yaml", "trigger_config": {},
+                    "concurrency": {"max_concurrent": self.limit},
+                    "created_at": 0, "updated_at": 0,
+                }}))
+            } else if target.contains("status=") {
+                let total = i64::from(target.contains("status=running"));
+                Ok(json!({"builds": [], "total": total}))
             } else {
                 Ok(json!({
                     "build": {
@@ -365,14 +431,38 @@ mod tests {
             (
                 list(vec![runner("busy")], 1),
                 json!(["macos"]),
-                "2 builds are ahead of it.",
+                "2 builds queued before it, and 1 running now.",
             ),
-            (None, json!([]), "2 builds are ahead of it."),
+            (
+                None,
+                json!([]),
+                "2 builds queued before it, and 1 running now.",
+            ),
         ] {
-            let api = Queued { runners, runs_on };
+            let api = Queued {
+                runners,
+                runs_on,
+                paused: false,
+                limit: Some(2),
+            };
             let hint = what_it_waits_for(&api, "b1").await.unwrap().unwrap();
             assert_eq!(hint.cause, cause);
         }
+
+        let mut api = Queued {
+            runners: list(vec![runner("online")], 1),
+            runs_on: json!(["macos"]),
+            paused: false,
+            limit: Some(1),
+        };
+        let hint = what_it_waits_for(&api, "b1").await.unwrap().unwrap();
+        assert_eq!(
+            hint.cause,
+            "Its pipeline runs one build at a time, and one is running."
+        );
+        api.paused = true;
+        let hint = what_it_waits_for(&api, "b1").await.unwrap().unwrap();
+        assert_eq!(hint.cause, "Builds are paused.");
     }
 
     #[test]

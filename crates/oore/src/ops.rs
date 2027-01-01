@@ -182,7 +182,11 @@ pub(crate) async fn app_or_here(
         CliError::usage(message).with_hint("Pass --app. `oore app list` shows the apps.")
     };
     let Some(repository) = crate::here::repository() else {
-        let only = oore_ops::app::only(api).await.map_err(into_cli)?;
+        // A repository that says nothing may well be another app's.
+        let only = match crate::here::is_repository() {
+            true => None,
+            false => oore_ops::app::only(api).await.map_err(into_cli)?,
+        };
         return only.ok_or_else(|| unnamed("this folder does not say which app".into()).into());
     };
     let found = oore_ops::app::of_repository(api, repository).await;

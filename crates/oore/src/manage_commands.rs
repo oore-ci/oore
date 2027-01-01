@@ -11,7 +11,7 @@ use serde_json::json;
 
 use crate::admin_api::{api_url, call, confirm, decode, get, get_all, print_json};
 use crate::build_commands::{Api, ApiConnectionArgs};
-use crate::cli_contract::check_usage;
+use crate::cli_contract::{CliError, check_usage};
 use crate::ops::into_cli;
 
 #[derive(Debug, Args)]
@@ -23,7 +23,7 @@ struct DeleteOptions {
     #[command(flatten)]
     connection: ApiConnectionArgs,
 
-    /// Print `{"deleted": true}` as JSON.
+    /// Print `{"deleted": true, "id": "..."}` as JSON.
     #[arg(long)]
     json: bool,
 }
@@ -96,11 +96,12 @@ pub(crate) struct PipelineUpdateArgs {
     #[arg(long, value_name = "MINUTES", group = "change")]
     timeout: Option<u32>,
 
-    /// Let it build again.
+    /// Let pushes and schedules start it again.
     #[arg(long, group = "change")]
     enable: bool,
 
-    /// Turn it off: nothing starts it until it is enabled.
+    /// Turn it off: pushes and schedules no longer start it. A person still
+    /// can.
     #[arg(long, group = "change", conflicts_with = "enable")]
     disable: bool,
 
@@ -181,6 +182,13 @@ async fn save(
         return print_json(&answer);
     }
     println!("{saved}");
+    // A pipeline whose file is missing or broken still saves.
+    let health = &answer["pipeline"]["health"];
+    if health["state"] != "ok"
+        && let Some(message) = health["message"].as_str()
+    {
+        println!("{message}");
+    }
     Ok(())
 }
 
@@ -268,8 +276,8 @@ pub(crate) async fn update_pipeline(args: PipelineUpdateArgs) -> anyhow::Result<
         .map_err(into_cli)?;
     let name = change.name.as_deref().unwrap_or(&pipeline.name);
     let saved = match change.enabled {
-        Some(true) => format!("Saved {name}. It builds again."),
-        Some(false) => format!("Saved {name}. Nothing starts it until it is enabled."),
+        Some(true) => format!("Saved {name}. Pushes and schedules start it again."),
+        Some(false) => format!("Saved {name}. Pushes and schedules no longer start it."),
         None => format!("Saved {name}."),
     };
     let path = ["pipelines", &pipeline.id];
@@ -368,18 +376,30 @@ pub(crate) async fn delete_runner(args: RunnerDeleteArgs) -> anyhow::Result<()> 
     let api = Api::connect(&args.options.connection)?;
     let runner = find_runner(&api, &args.runner).await?;
     let question = format!(
-        "Remove runner {}? It stops taking builds until it joins again.",
+        "Remove runner {}? It can no longer connect or build until it joins again.",
         runner.name
     );
-    let deleted = format!("Removed runner {}.", runner.name);
-    let path = ["runners", &runner.id];
-    delete(
-        &api,
-        &path,
-        &args.options,
-        &question,
-        "runner delete",
-        &deleted,
-    )
-    .await
+    confirm(args.options.yes, &question)?;
+    let url = api_url(&api, &["runners", &runner.id])?;
+    let result = call(&api, Method::DELETE, url, None, "runner delete").await;
+    // The daemon keeps the row of a runner that built something, but ends its
+    // access, which is what was asked.
+    let is_kept = match result {
+        Ok(_) => false,
+        Err(error) => match error.downcast_ref::<CliError>() {
+            Some(refused) if refused.code == "runner_has_builds" => true,
+            _ => return Err(error),
+        },
+    };
+    if args.options.json {
+        return print_json(&json!({ "deleted": !is_kept, "revoked": true, "id": runner.id }));
+    }
+    match is_kept {
+        true => println!(
+            "{} can no longer connect. It stays in the list because builds ran on it.",
+            runner.name
+        ),
+        false => println!("Removed runner {}.", runner.name),
+    }
+    Ok(())
 }
