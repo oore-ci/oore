@@ -9,7 +9,8 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use anyhow::Context;
 use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region};
-use aws_sdk_s3::presigning::PresigningConfig;
+use aws_sdk_s3::operation::get_object::GetObjectOutput;
+use aws_sdk_s3::presigning::{PresignedRequest, PresigningConfig};
 use axum::body::{Body, Bytes};
 use oore_contract::{ArtifactStorageProvider, ArtifactStorageSettings, ArtifactStorageSource};
 use sha2::{Digest, Sha256};
@@ -94,21 +95,15 @@ impl StorageClient {
         key: &str,
         ttl_secs: u64,
     ) -> Result<String, anyhow::Error> {
-        let presigning_config = PresigningConfig::builder()
-            .expires_in(Duration::from_secs(ttl_secs))
-            .build()?;
-
         let presigned = self
             .client
             .put_object()
             .bucket(&self.bucket)
             .key(key)
-            .presigned(presigning_config)
+            .presigned(expires_in(ttl_secs)?)
             .await?;
 
-        let url = presigned.uri().to_string();
-        validate_s3_transport_url(&url)?;
-        Ok(url)
+        checked_url(&presigned)
     }
 
     pub async fn generate_download_url(
@@ -116,21 +111,15 @@ impl StorageClient {
         key: &str,
         ttl_secs: u64,
     ) -> Result<String, anyhow::Error> {
-        let presigning_config = PresigningConfig::builder()
-            .expires_in(Duration::from_secs(ttl_secs))
-            .build()?;
-
         let presigned = self
             .client
             .get_object()
             .bucket(&self.bucket)
             .key(key)
-            .presigned(presigning_config)
+            .presigned(expires_in(ttl_secs)?)
             .await?;
 
-        let url = presigned.uri().to_string();
-        validate_s3_transport_url(&url)?;
-        Ok(url)
+        checked_url(&presigned)
     }
 
     /// Store a small object the daemon holds in memory.
@@ -152,14 +141,9 @@ impl StorageClient {
         Ok(())
     }
 
-    /// Read a small object into memory. `None` when it is missing or larger
-    /// than `max_bytes`.
-    pub async fn get_object(
-        &self,
-        key: &str,
-        max_bytes: usize,
-    ) -> Result<Option<Vec<u8>>, anyhow::Error> {
-        let output = match self
+    /// Starts reading an object. `None` when it is missing.
+    async fn read(&self, key: &str) -> anyhow::Result<Option<GetObjectOutput>> {
+        match self
             .client
             .get_object()
             .bucket(&self.bucket)
@@ -167,17 +151,27 @@ impl StorageClient {
             .send()
             .await
         {
-            Ok(output) => output,
+            Ok(output) => Ok(Some(output)),
             Err(error)
                 if error
                     .as_service_error()
                     .is_some_and(|service| service.is_no_such_key()) =>
             {
-                return Ok(None);
+                Ok(None)
             }
-            Err(error) => {
-                return Err(error).with_context(|| format!("failed to read S3 object: {key}"));
-            }
+            Err(error) => Err(error).with_context(|| format!("failed to read S3 object: {key}")),
+        }
+    }
+
+    /// Read a small object into memory. `None` when it is missing or larger
+    /// than `max_bytes`.
+    pub async fn get_object(
+        &self,
+        key: &str,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>, anyhow::Error> {
+        let Some(output) = self.read(key).await? else {
+            return Ok(None);
         };
         if output
             .content_length()
@@ -200,25 +194,8 @@ impl StorageClient {
     /// Copies an object to a file without a name, for reading it in pieces.
     /// `None` when it is missing.
     pub async fn open_object(&self, key: &str) -> anyhow::Result<Option<std::fs::File>> {
-        let output = match self
-            .client
-            .get_object()
-            .bucket(&self.bucket)
-            .key(key)
-            .send()
-            .await
-        {
-            Ok(output) => output,
-            Err(error)
-                if error
-                    .as_service_error()
-                    .is_some_and(|service| service.is_no_such_key()) =>
-            {
-                return Ok(None);
-            }
-            Err(error) => {
-                return Err(error).with_context(|| format!("failed to read S3 object: {key}"));
-            }
+        let Some(output) = self.read(key).await? else {
+            return Ok(None);
         };
         let mut file = tokio::fs::File::from_std(tempfile::tempfile()?);
         tokio::io::copy(&mut output.body.into_async_read(), &mut file)
@@ -283,6 +260,17 @@ impl StorageClient {
             .with_context(|| format!("failed to delete S3 object: {key}"))?;
         Ok(())
     }
+}
+
+fn expires_in(ttl_secs: u64) -> anyhow::Result<PresigningConfig> {
+    Ok(PresigningConfig::builder()
+        .expires_in(Duration::from_secs(ttl_secs))
+        .build()?)
+}
+
+fn checked_url(presigned: &PresignedRequest) -> anyhow::Result<String> {
+    validate_s3_transport_url(presigned.uri())?;
+    Ok(presigned.uri().to_string())
 }
 
 fn validate_s3_transport_url(value: &str) -> anyhow::Result<()> {

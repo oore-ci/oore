@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
 use clap::{Args, ValueEnum};
-use oore_import::{Flow, Imported, Note, NoteKind, Platform, Repo, Source};
+use oore_import::{Flow, Imported, Note, NoteKind, Platform, Repo, Source, join_and};
 
 use crate::cli_contract::print_json;
 
@@ -113,14 +113,6 @@ fn summary(flow: &Flow) -> String {
         parts.push(format!("sends it to {}", stores.join(" and ")));
     }
     parts.join(", ")
-}
-
-fn join_and(items: &[&str]) -> String {
-    match items {
-        [] => String::new(),
-        [one] => (*one).to_string(),
-        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
-    }
 }
 
 /// The command with the app's name in place of `<app>`.

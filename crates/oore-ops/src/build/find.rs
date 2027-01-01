@@ -24,6 +24,11 @@ struct Shown<'a> {
     number: Option<i64>,
 }
 
+const NEWEST_OF_ALL: Shown<'_> = Shown {
+    app: None,
+    number: None,
+};
+
 fn parse(value: &str) -> Option<Shown<'_>> {
     let (app, build) = match value.rsplit_once('#').or_else(|| value.rsplit_once('/')) {
         Some((app, build)) => (Some(app.trim_end_matches('/').trim()), build),
@@ -50,7 +55,7 @@ pub(crate) async fn resolve(cx: &Cx<'_>, value: &Id) -> Result<String, OpError> 
     };
     let app = match shown.app {
         Some(name) => Some(app::resolve(cx.api, name).await?),
-        None => app::here(cx).await,
+        None => app::here(cx).await?,
     };
     let request = Request::get(&["v1", "builds"], "build lookup")
         .maybe("project_id", app.as_ref().map(|app| &app.id));
@@ -75,6 +80,23 @@ pub(crate) async fn resolve(cx: &Cx<'_>, value: &Id) -> Result<String, OpError> 
         .with_hint("See the builds with [list_builds].")),
         several => Err(ambiguous(value, several)),
     }
+}
+
+/// As [`resolve`], for what ends a build. In the folder of a repository that
+/// is not an app, a bare `latest` would end a build of some other app.
+pub async fn resolve_to_end(cx: &Cx<'_>, value: &Id) -> Result<String, OpError> {
+    let bare = parse(value.as_str()).is_some_and(|shown| shown == NEWEST_OF_ALL);
+    if let Some(repository) = cx.here
+        && bare
+        && app::here(cx).await?.is_none()
+    {
+        return Err(OpError::new(
+            "app_required",
+            format!("{repository}, the repository here, is not an app in Oore"),
+        )
+        .with_hint("Name the app, as in Kite/latest, or the build."));
+    }
+    resolve(cx, value).await
 }
 
 fn ambiguous(value: &str, builds: &[Build]) -> OpError {

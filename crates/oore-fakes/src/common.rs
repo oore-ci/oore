@@ -1,9 +1,10 @@
 //! What every stand-in shares: a local server, a record of what was asked, a
 //! clock a test can move, and faults a test can plant.
 
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::{Body, Bytes};
@@ -62,18 +63,57 @@ impl Asked {
 
 /// Every request a stand-in received, oldest first.
 #[derive(Clone, Default)]
-pub struct Requests(Arc<Mutex<Vec<Asked>>>);
+pub struct Requests(Arc<Mutex<Record>>);
+
+#[derive(Default)]
+struct Record {
+    answered: Vec<Asked>,
+    /// The requests being worked on, by the number they were given.
+    open: BTreeSet<u64>,
+    last_number: u64,
+}
 
 impl Requests {
     pub fn all(&self) -> Vec<Asked> {
-        self.0.lock().unwrap().clone()
+        self.settled().answered.clone()
+    }
+
+    /// The record with every request in it that has changed something by now. A
+    /// test that saw the change asks a moment before the answer is written
+    /// down, so this waits for the requests being worked on.
+    fn settled(&self) -> MutexGuard<'_, Record> {
+        let started = Instant::now();
+        let last = self.0.lock().unwrap().last_number;
+        loop {
+            let record = self.0.lock().unwrap();
+            let waiting = record.open.first().is_some_and(|first| *first <= last);
+            if !waiting || started.elapsed() > Duration::from_secs(1) {
+                return record;
+            }
+            drop(record);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn begin(&self) -> Open {
+        let mut record = self.0.lock().unwrap();
+        record.last_number += 1;
+        let number = record.last_number;
+        record.open.insert(number);
+        Open(self.clone(), number)
+    }
+
+    fn write_down(&self, asked: Asked) {
+        self.0.lock().unwrap().answered.push(asked);
     }
 
     /// Requests whose method is `method` and whose path matches `path`, where
     /// `*` stands for any run of characters.
     pub fn matching(&self, method: &str, path: &str) -> Vec<Asked> {
-        let all = self.0.lock().unwrap();
-        all.iter()
+        let record = self.settled();
+        record
+            .answered
+            .iter()
             .filter(|asked| asked.method.eq_ignore_ascii_case(method) && glob(path, &asked.path))
             .cloned()
             .collect()
@@ -84,7 +124,17 @@ impl Requests {
     }
 
     pub fn clear(&self) {
-        self.0.lock().unwrap().clear();
+        self.settled().answered.clear();
+    }
+}
+
+/// A request being worked on. It ends when this is dropped, also when the
+/// caller went away before the answer.
+struct Open(Requests, u64);
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        self.0.0.lock().unwrap().open.remove(&self.1);
     }
 }
 
@@ -198,6 +248,15 @@ impl Faults {
         self.0.lock().unwrap().clear();
     }
 
+    /// Whether every planted fault that applies a limited number of times has
+    /// done so. A delay counts from its start, so a test can act during it.
+    pub fn used_up(&self) -> bool {
+        let faults = self.0.lock().unwrap();
+        faults
+            .iter()
+            .all(|fault| matches!(fault.left, None | Some(0)))
+    }
+
     fn take(&self, method: &Method, path: &str) -> Option<Fault> {
         let mut faults = self.0.lock().unwrap();
         let index = faults.iter().position(|fault| {
@@ -271,6 +330,7 @@ async fn observe(State(shared): State<Shared>, request: Request, next: Next) -> 
         tokio::time::sleep(fault.delay).await;
     }
     let outcome = fault.map_or(Outcome::Pass, |fault| fault.outcome);
+    let _open = shared.requests.begin();
     let response = match outcome {
         Outcome::Reply {
             status,
@@ -280,12 +340,12 @@ async fn observe(State(shared): State<Shared>, request: Request, next: Next) -> 
         Outcome::Pass => next.run(Request::from_parts(parts, Body::from(body))).await,
         Outcome::LoseReply => {
             next.run(Request::from_parts(parts, Body::from(body))).await;
-            shared.requests.0.lock().unwrap().push(asked);
+            shared.requests.write_down(asked);
             return lost_reply();
         }
     };
     asked.status = response.status().as_u16();
-    shared.requests.0.lock().unwrap().push(asked);
+    shared.requests.write_down(asked);
     response
 }
 
@@ -382,7 +442,30 @@ pub fn serve_on(listener: tokio::net::TcpListener, router: Router, shared: Share
 
 #[cfg(test)]
 mod tests {
-    use super::glob;
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_change_a_test_can_see_has_its_request_in_the_record() {
+        let changed = Arc::new(tokio::sync::Notify::new());
+        let change = changed.clone();
+        let handler = move || async move {
+            change.notify_one();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            StatusCode::CREATED
+        };
+        let router = Router::new().route("/thing", axum::routing::post(handler));
+        let served = serve(router, Shared::default()).await;
+        let call = reqwest::Client::new()
+            .post(format!("{}/thing", served.url))
+            .send();
+        let call = tokio::spawn(call);
+
+        changed.notified().await;
+        let asked = served.shared.requests.matching("POST", "/thing");
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].status, 201);
+        call.await.unwrap().unwrap();
+    }
 
     #[test]
     fn a_star_stands_for_any_run_of_characters() {
