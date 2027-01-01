@@ -1614,9 +1614,7 @@ mod tests {
     }
 
     fn test_vm(tart: PathBuf, caches_on_disk: bool) -> TartVm {
-        let mut vm = TartVm::new(tart, "oore-r1-build".to_string(), caches_on_disk);
-        vm.copy_timeout = Duration::from_secs(1);
-        vm
+        TartVm::new(tart, "oore-r1-build".to_string(), caches_on_disk)
     }
 
     #[test]
@@ -2286,6 +2284,7 @@ mod tests {
         let dir = TempDir::new("oore-tart-hang");
         let tart = fake_tart(&dir, &[], "");
         let mut vm = test_vm(tart, false);
+        vm.copy_timeout = Duration::from_secs(1);
         vm.derived_data_sync = Some(("/share".to_string(), "/local".to_string()));
         let started = Instant::now();
         let lines = vm.save_caches().await;
