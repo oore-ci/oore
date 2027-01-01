@@ -27,6 +27,15 @@ if [[ "${1:-}" == --write-down ]]; then
 fi
 
 work="$(mktemp -d "${TMPDIR:-/tmp}/oore-tests.XXXXXX")"
+# The tests' files go to memory where Linux offers it. Each daemon waits for
+# the disk at every change, and a release building on the same machine can make
+# that take seconds. The tests use about 100 MB.
+files=
+if [[ -z "${TMPDIR:-}${OORE_WHOLE_RELEASE_KEEP:-}" && -w /dev/shm ]] &&
+  [[ "$(df --output=avail -m /dev/shm | tail -n 1)" -ge 2048 ]]; then
+  files="$(mktemp -d /dev/shm/oore-tests.XXXXXX)"
+fi
+echo "The tests keep their files in ${files:-${TMPDIR:-/tmp}}"
 pids=()
 # An interrupted run leaves no test program and no daemon of one behind. The
 # program goes first, or it would start the next daemon meanwhile.
@@ -40,7 +49,7 @@ stop() {
     # shellcheck disable=SC2086 # one word for each child
     [[ -z "$children" ]] || kill $children 2>/dev/null || true
   done
-  rm -rf "$work"
+  rm -rf "$work" ${files:+"$files"} || true
 }
 trap stop EXIT
 trap 'exit 130' INT
@@ -57,7 +66,7 @@ for program in "$work"/*.sh; do
   }
   name="$(basename "$program" .sh)"
   names+=("$name")
-  bash "$program" > "$work/$name.log" 2>&1 &
+  env ${files:+"TMPDIR=$files"} bash "$program" > "$work/$name.log" 2>&1 &
   pids+=("$!")
 done
 
