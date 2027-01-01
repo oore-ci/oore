@@ -18,7 +18,8 @@ use crate::AppState;
 use crate::credentials::Stored;
 use crate::crypto;
 use crate::extractors::AuthUser;
-use crate::project_rbac::{ProjectPermission, require_pipeline_project_permission};
+use crate::project_rbac::ProjectPermission::{self, ManagePipelines};
+use crate::project_rbac::require_pipeline_project_permission;
 use crate::rbac::check_permission;
 use crate::runners::{RunnerAuth, require_active_job_signing_grant};
 use crate::util::{
@@ -376,13 +377,7 @@ pub async fn create_project_secret(
     Path(project_id): Path<String>,
     Json(req): Json<CreateSecretRequest>,
 ) -> Result<(StatusCode, Json<SecretResponse>), ApiFailure> {
-    let target = project_target(
-        &state,
-        &auth,
-        project_id,
-        ProjectPermission::ManagePipelines,
-    )
-    .await?;
+    let target = project_target(&state, &auth, project_id, ManagePipelines).await?;
     create_for_target(&state, &auth, target, req).await
 }
 
@@ -393,13 +388,7 @@ pub async fn rotate_project_secret(
     Path((project_id, name)): Path<(String, String)>,
     Json(req): Json<RotateSecretRequest>,
 ) -> ApiResult<SecretResponse> {
-    let target = project_target(
-        &state,
-        &auth,
-        project_id,
-        ProjectPermission::ManagePipelines,
-    )
-    .await?;
+    let target = project_target(&state, &auth, project_id, ManagePipelines).await?;
     rotate_for_target(&state, &auth, target, name, req).await
 }
 
@@ -409,13 +398,7 @@ pub async fn delete_project_secret(
     auth: AuthUser,
     Path((project_id, name)): Path<(String, String)>,
 ) -> ApiResult<OkResponse> {
-    let target = project_target(
-        &state,
-        &auth,
-        project_id,
-        ProjectPermission::ManagePipelines,
-    )
-    .await?;
+    let target = project_target(&state, &auth, project_id, ManagePipelines).await?;
     delete_for_target(&state, &auth, target, name).await
 }
 
@@ -436,13 +419,7 @@ pub async fn create_pipeline_secret(
     Path(pipeline_id): Path<String>,
     Json(req): Json<CreateSecretRequest>,
 ) -> Result<(StatusCode, Json<SecretResponse>), ApiFailure> {
-    let target = pipeline_target(
-        &state,
-        &auth,
-        pipeline_id,
-        ProjectPermission::ManagePipelines,
-    )
-    .await?;
+    let target = pipeline_target(&state, &auth, pipeline_id, ManagePipelines).await?;
     create_for_target(&state, &auth, target, req).await
 }
 
@@ -453,13 +430,7 @@ pub async fn rotate_pipeline_secret(
     Path((pipeline_id, name)): Path<(String, String)>,
     Json(req): Json<RotateSecretRequest>,
 ) -> ApiResult<SecretResponse> {
-    let target = pipeline_target(
-        &state,
-        &auth,
-        pipeline_id,
-        ProjectPermission::ManagePipelines,
-    )
-    .await?;
+    let target = pipeline_target(&state, &auth, pipeline_id, ManagePipelines).await?;
     rotate_for_target(&state, &auth, target, name, req).await
 }
 
@@ -469,13 +440,7 @@ pub async fn delete_pipeline_secret(
     auth: AuthUser,
     Path((pipeline_id, name)): Path<(String, String)>,
 ) -> ApiResult<OkResponse> {
-    let target = pipeline_target(
-        &state,
-        &auth,
-        pipeline_id,
-        ProjectPermission::ManagePipelines,
-    )
-    .await?;
+    let target = pipeline_target(&state, &auth, pipeline_id, ManagePipelines).await?;
     delete_for_target(&state, &auth, target, name).await
 }
 

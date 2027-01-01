@@ -57,6 +57,36 @@ pub struct AppStarter {
     pub artifacts: Vec<String>,
 }
 
+/// Files whose presence says a platform folder of a Flutter app can be built.
+pub const FLUTTER_MARKERS: [(BuildPlatform, &[&str]); 3] = [
+    (
+        BuildPlatform::Android,
+        &["android/app/build.gradle", "android/app/build.gradle.kts"],
+    ),
+    (
+        BuildPlatform::Ios,
+        &["ios/Runner/Info.plist", "ios/Podfile"],
+    ),
+    (
+        BuildPlatform::Macos,
+        &["macos/Runner/Info.plist", "macos/Podfile"],
+    ),
+];
+
+/// The app name and whether `pubspec.yaml` depends on Flutter.
+pub fn read_pubspec(raw: &str) -> (Option<String>, bool) {
+    let name = raw.lines().find_map(|line| {
+        let value = line.strip_prefix("name:")?.trim();
+        let value = value.trim_matches(|c| c == '"' || c == '\'');
+        (!value.is_empty()).then(|| value.to_string())
+    });
+    let flutter = raw.lines().any(|line| {
+        let line = line.trim_end();
+        line == "flutter:" || line.trim_start().starts_with("sdk: flutter")
+    });
+    (name, flutter)
+}
+
 /// `folder` as a shell word.
 fn shell_word(folder: &str) -> String {
     let plain = folder

@@ -36,9 +36,10 @@ pub(crate) enum NotesSubcommand {
 /// The app version whose notes to read or write.
 #[derive(Debug, Args)]
 pub(crate) struct VersionArgs {
-    /// App the version belongs to.
+    /// App the version belongs to. Defaults to the app of the repository
+    /// this runs in.
     #[arg(long = "app", alias = "project", value_name = "APP")]
-    app: String,
+    app: Option<String>,
 
     /// App version, as in pubspec.yaml without the +build number, such as 2.5.1.
     #[arg(long = "version", value_name = "VERSION")]
@@ -90,7 +91,9 @@ async fn notes_url(api: &Api, version: &VersionArgs) -> anyhow::Result<url::Url>
         api,
         &[
             "projects",
-            &crate::ops::app_id(api, &version.app).await?,
+            &crate::ops::app_or_here(api, version.app.as_deref())
+                .await?
+                .id,
             "release-notes",
             &version.version_name,
         ],
@@ -140,7 +143,7 @@ fn read_text(path: &PathBuf) -> anyhow::Result<String> {
 }
 
 /// The operation, with the files read.
-fn set_notes(args: &NotesSetArgs) -> anyhow::Result<SetReleaseNotes> {
+fn set_notes(args: &NotesSetArgs, app: &str) -> anyhow::Result<SetReleaseNotes> {
     let text = match (&args.text, &args.file) {
         (Some(text), _) => text.clone(),
         (None, Some(path)) => read_text(path)?,
@@ -161,7 +164,7 @@ fn set_notes(args: &NotesSetArgs) -> anyhow::Result<SetReleaseNotes> {
         .collect::<anyhow::Result<Vec<_>>>()?;
     let id = |value: &str| value.parse().map_err(crate::cli_contract::CliError::usage);
     Ok(SetReleaseNotes {
-        app: id(&args.version.app)?,
+        app: id(app)?,
         version_name: id(&args.version.version_name)?,
         text: text.trim().to_string(),
         locales,
@@ -185,7 +188,14 @@ pub(crate) async fn handle_notes(args: NotesArgs) -> anyhow::Result<()> {
             }
         }
         NotesSubcommand::Set(args) => {
-            let op = set_notes(&args)?;
+            let app = match args.version.app.clone() {
+                Some(app) => app,
+                None => {
+                    let api = Api::connect(&args.connection)?;
+                    crate::ops::app_or_here(&api, None).await?.id
+                }
+            };
+            let op = set_notes(&args, &app)?;
             return crate::ops::run(OpArgs {
                 op,
                 connection: args.connection,
@@ -256,7 +266,7 @@ mod tests {
         std::fs::write(&german, "  Schneller\n").unwrap();
         let args = NotesSetArgs {
             version: VersionArgs {
-                app: "p".into(),
+                app: None,
                 version_name: "2.5.1".into(),
             },
             text: Some(" Faster sync \n".into()),
@@ -265,7 +275,7 @@ mod tests {
             connection: ApiConnectionArgs::default(),
             json: false,
         };
-        let request = set_notes(&args).unwrap();
+        let request = set_notes(&args, "p").unwrap();
         assert_eq!(request.text, "Faster sync");
         assert_eq!(request.locales[0].locale, "de-DE");
         assert_eq!(request.locales[0].text, "Schneller");
@@ -275,6 +285,6 @@ mod tests {
             locales: vec!["de-DE".into()],
             ..args
         };
-        assert!(set_notes(&missing).is_err());
+        assert!(set_notes(&missing, "p").is_err());
     }
 }
