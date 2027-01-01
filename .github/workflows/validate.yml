@@ -21,6 +21,9 @@ concurrency:
   group: validate-${{ github.ref }}
   cancel-in-progress: true
 
+# Each timeout is about twice the slowest good run of the job, so that a job
+# that hangs or has become much slower shows. Look for the cause before raising
+# one.
 jobs:
   changes:
     name: Detect changes
@@ -153,7 +156,7 @@ jobs:
     needs: changes
     if: needs.changes.result == 'success' && needs.changes.outputs.frontend == 'true'
     runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-latest' || vars.RUNNER_LINUX || 'oore-linux' }}
-    timeout-minutes: 20
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -180,7 +183,7 @@ jobs:
     # tree, and the release that it starts needs both Macs at this moment.
     if: needs.changes.result == 'success' && needs.changes.outputs.rust == 'true' && !(github.event_name == 'push' && github.ref == 'refs/heads/alpha')
     runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'macos-latest' || vars.RUNNER_MACOS || 'oore-mac' }}
-    timeout-minutes: 60
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -215,7 +218,7 @@ jobs:
     # Real daemons and runners against the stand-ins of crates/oore-fakes.
     # On Linux, so the Macs that test and release are left alone.
     runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-latest' || vars.RUNNER_LINUX || 'oore-linux' }}
-    timeout-minutes: 30
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -233,7 +236,7 @@ jobs:
     # guard with no launchd services on the host, so self-hosted oore-linux
     # runs it without waiting in the GitHub-hosted macos-latest queue.
     runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-latest' || vars.RUNNER_LINUX || 'oore-linux' }}
-    timeout-minutes: 30
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -250,7 +253,7 @@ jobs:
     # Our Macs run real Oore services, which the bootstrap guard rightly refuses
     # to install over, so there the check runs in a throwaway VM.
     runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'macos-latest' || vars.RUNNER_MACOS || 'oore-mac' }}
-    timeout-minutes: 30
+    timeout-minutes: 10
     env:
       OORE_CI_TART_ROOT: /Volumes/Vault/CI/tart
     steps:
@@ -272,7 +275,7 @@ jobs:
     needs: changes
     if: needs.changes.result == 'success' && needs.changes.outputs.linux_cli == 'true'
     runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-latest' || vars.RUNNER_LINUX || 'oore-linux' }}
-    timeout-minutes: 15
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -295,7 +298,7 @@ jobs:
     needs: changes
     if: needs.changes.result == 'success' && needs.changes.outputs.tooling == 'true'
     runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-latest' || vars.RUNNER_LINUX || 'oore-linux' }}
-    timeout-minutes: 15
+    timeout-minutes: 5
     env:
       ACTIONLINT_VERSION: 1.7.12
       ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
