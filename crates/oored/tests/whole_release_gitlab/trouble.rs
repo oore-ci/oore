@@ -137,6 +137,7 @@ async fn a_status_whose_answer_is_lost_is_not_shown_twice() {
         (posts.len() >= 2 && posts.last() == Some(&201)).then_some(())
     })
     .await;
+    lab.wait_for_status(&sha, "success").await;
     let shown = lab.shown(&sha);
     assert_eq!(shown.len(), 1, "GitLab shows one status: {shown:?}");
     assert_eq!(shown[0].state, "success");
