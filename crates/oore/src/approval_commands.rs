@@ -8,7 +8,7 @@ use std::io::{IsTerminal as _, Write as _};
 use clap::{Args, Subcommand};
 use oore_contract::{
     ApprovalRequest, ApprovalRequestStatus, Build, BuildApprovalRequest, BuildApprovalResponse,
-    EnvironmentPromotion, InboxItem, InboxItemKind, InboxResponse, ListApprovalRequestsResponse,
+    InboxItem, InboxItemKind, InboxResponse, ListApprovalRequestsResponse,
     PromotionDecisionRequest,
 };
 use oore_ops::args::Id;
@@ -267,12 +267,24 @@ async fn answer_promotion(
     let what = format!("promotion {verb}");
     let body = serde_json::to_value(PromotionDecisionRequest::default())?;
     let url = api_url(api, &path)?;
-    let answered = call(api, reqwest::Method::POST, url, Some(&body), &what).await?;
-    let promotion: EnvironmentPromotion = decode(&answered, &what)?;
-    if let Some(error) = promotion.error.filter(|_| approve) {
-        let error = CliError::new(exit::FAILED, "promotion_failed", one_line(&error));
-        return Err(anyhow::Error::from(error).context("you approved it, but it did not work"));
-    }
+    let answered = match call(api, reqwest::Method::POST, url, Some(&body), &what).await {
+        Ok(answered) => answered,
+        Err(error) => {
+            // A refusal by the store uses the approval up; a freeze does not.
+            let still_waits = held(api)
+                .await
+                .map_or(true, |(_, left)| left.iter().any(|left| left.id == item.id));
+            return Err(match error.downcast::<CliError>() {
+                Ok(mut cli) if approve && !still_waits => {
+                    let hint = "It no longer waits. Fix the cause, then promote again.";
+                    cli.hint = Some(hint.into());
+                    cli.into()
+                }
+                Ok(cli) => cli.into(),
+                Err(error) => error,
+            });
+        }
+    };
     if json {
         return print_json(&answered);
     }
@@ -314,6 +326,11 @@ async fn list(args: ListArgs) -> anyhow::Result<()> {
     print_table(&header, &rows);
     if !builds.is_empty() {
         println!("\nAnswer a build with `oore build approve <ID>` or `oore build reject <ID>`.");
+    }
+    if !promotions.is_empty() {
+        println!(
+            "\nAnswer a release with `oore approval approve <ID>` or `oore approval deny <ID>`."
+        );
     }
     Ok(())
 }
@@ -400,15 +417,20 @@ fn outcome(request: &ApprovalRequest) -> anyhow::Result<()> {
 
 async fn decide(api: &Api, id: &str, approve: bool, yes: bool, json: bool) -> anyhow::Result<()> {
     let id = id.trim();
-    let (_, promotions) = held(api).await?;
-    if let Some(item) = promotions
-        .iter()
-        .find(|item| promotion_id(item) == Some(id))
-    {
-        return answer_promotion(api, item, id, approve, yes, json).await;
-    }
+    let id = id.strip_prefix("promotion:").unwrap_or(id);
     let what = "approval request";
-    let request = get(api, api_url(api, &["approval-requests", id])?, what).await?;
+    let request = match get(api, api_url(api, &["approval-requests", id])?, what).await {
+        Ok(request) => request,
+        // Not a call of a token; a release may wait under this ID.
+        Err(error) => {
+            let promotions = held(api).await.map_or_else(|_| Vec::new(), |held| held.1);
+            let asked = |item: &&InboxItem| promotion_id(item) == Some(id);
+            return match promotions.iter().find(asked) {
+                Some(item) => answer_promotion(api, item, id, approve, yes, json).await,
+                None => Err(error),
+            };
+        }
+    };
     let request: ApprovalRequest = decode(&request, what)?;
     // With --json, stderr is for the error object alone, unless it asks.
     if !json || (!yes && std::io::stdin().is_terminal()) {

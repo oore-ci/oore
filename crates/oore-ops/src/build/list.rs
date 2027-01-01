@@ -99,6 +99,14 @@ impl Op for ListBuilds {
         };
         let commit = filled(self.commit_sha.as_deref()).map(str::to_ascii_lowercase);
         let now = chrono::Utc::now().timestamp();
+        let since = self.since.as_ref().map(|at| at.unix(now));
+        let before = self.before.as_ref().map(|at| at.unix(now));
+        if let (Some(since), Some(before)) = (since, before)
+            && since >= before
+        {
+            let message = "`since` must be earlier than `before`";
+            return Err(OpError::new("invalid_input", message));
+        }
         let request = Request::get(&["v1", "builds"], "build listing")
             .query("limit", self.limit)
             .maybe("project_id", app)
@@ -109,11 +117,8 @@ impl Op for ListBuilds {
             .maybe("commit_sha", commit.as_deref())
             .maybe("trigger", filled(self.trigger.as_deref()))
             .maybe("actor", filled(self.actor.as_deref()))
-            .maybe("created_after", self.since.as_ref().map(|at| at.unix(now)))
-            .maybe(
-                "created_before",
-                self.before.as_ref().map(|at| at.unix(now)),
-            )
+            .maybe("created_after", since)
+            .maybe("created_before", before)
             .maybe("mine", self.mine.then_some(true));
         let mut found: ListBuildsResponse = cx.api.read(request).await?;
         // A daemon without `commit_sha` ignores it; filter here too.
