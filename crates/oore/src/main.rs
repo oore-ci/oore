@@ -17,7 +17,8 @@ use oore_contract::runtime_update_preflight::{
     DAEMON_SERVICE_LABEL, SERVICE_PATH, UPDATE_SERVICE_LABEL,
 };
 use oore_contract::storage::{
-    database_holds_ciphertext, load_key_check, load_setup_state, save_setup_state,
+    database_holds_ciphertext, load_key_check, load_setup_state, save_instance_preferences,
+    save_setup_state, save_trusted_proxy_settings,
 };
 use oore_contract::{
     ApiError, BootstrapTokenVerifyRequest, BootstrapTokenVerifyResponse,
@@ -68,6 +69,7 @@ mod install_lock;
 mod install_manifest;
 mod installer;
 mod linux_runner_service;
+mod manage_commands;
 mod managed_services;
 mod mcp_bridge;
 mod notes_commands;
@@ -855,6 +857,10 @@ enum PipelineSubcommand {
     Readiness(ops::OpArgs<CheckStoreReadiness>),
     #[command(about = ListPipelines::META.about)]
     List(ops::OpArgs<ListPipelines>),
+    /// Change a pipeline's name, file or timeout, or turn it on and off.
+    Update(manage_commands::PipelineUpdateArgs),
+    /// Delete a pipeline with its builds, secrets and settings.
+    Delete(manage_commands::PipelineDeleteArgs),
 }
 
 #[derive(Debug, Args)]
@@ -869,6 +875,10 @@ enum ProjectSubcommand {
     List(ops::OpArgs<ListApps>),
     /// Add a repository as an app, with a pipeline for each Oore file in it
     Add(store_commands::AppAddArgs),
+    /// Change an app's name, description or default branch
+    Update(manage_commands::AppUpdateArgs),
+    /// Delete an app with its pipelines, builds and releases
+    Delete(manage_commands::AppDeleteArgs),
     /// List, add and remove the people who can open an app
     #[command(
         after_help = "Changing them takes an owner, an admin, or a maintainer who is signed in. A maintainer's API token cannot."
@@ -902,6 +912,10 @@ enum BuildSubcommand {
     Why(build_logs::BuildWhyArgs),
     #[command(about = CancelBuild::META.about)]
     Cancel(ops::OpArgs<CancelBuild>),
+    /// Let a build that waits for approval run. Asks in a terminal.
+    Approve(approval_commands::BuildApproveArgs),
+    /// Refuse a build that waits for approval. It ends without running.
+    Reject(approval_commands::BuildRejectArgs),
     #[command(about = RerunBuild::META.about)]
     Rerun(ops::OpArgs<RerunBuild>),
     #[command(about = RetryStep::META.about)]
@@ -1531,6 +1545,10 @@ enum RunnerSubcommand {
     Config(RunnerConfigArgs),
     /// List the runners registered with the daemon and their status
     List(tester_commands::RunnerListArgs),
+    /// Change a runner's name, labels or how many builds it runs at once
+    Update(manage_commands::RunnerUpdateArgs),
+    /// Remove a runner. Run `oore runner uninstall-service` on its machine too
+    Delete(manage_commands::RunnerDeleteArgs),
 }
 
 #[derive(Debug, Args)]
@@ -2126,30 +2144,6 @@ fn normalize_trusted_proxy_cidrs(values: Vec<String>) -> anyhow::Result<Vec<Stri
     Ok(normalized)
 }
 
-async fn persist_instance_preferences(
-    executor: impl sqlx::Executor<'_, Database = sqlx::Sqlite>,
-    runtime_mode: RuntimeMode,
-    remote_auth_mode: RemoteAuthMode,
-    now: i64,
-) -> anyhow::Result<()> {
-    sqlx::query(
-        "INSERT INTO instance_preferences (id, key_storage_mode, runtime_mode, remote_auth_mode, updated_by, created_at, updated_at)
-         VALUES (1, 'file', ?1, ?2, NULL, ?3, ?3)
-         ON CONFLICT(id) DO UPDATE SET
-            key_storage_mode = excluded.key_storage_mode,
-            runtime_mode = excluded.runtime_mode,
-            remote_auth_mode = excluded.remote_auth_mode,
-            updated_at = excluded.updated_at",
-    )
-    .bind(runtime_mode.to_string())
-    .bind(remote_auth_mode.to_string())
-    .bind(now)
-    .execute(executor)
-    .await
-    .context("failed to save instance preferences")?;
-    Ok(())
-}
-
 async fn ensure_setup_init_schema(pool: &SqlitePool) -> anyhow::Result<()> {
     for table in [
         "setup_state",
@@ -2170,37 +2164,6 @@ async fn ensure_setup_init_schema(pool: &SqlitePool) -> anyhow::Result<()> {
             );
         }
     }
-    Ok(())
-}
-
-async fn persist_trusted_proxy_settings(
-    executor: impl sqlx::Executor<'_, Database = sqlx::Sqlite>,
-    owner_email: &str,
-    user_email_header: &str,
-    trusted_proxy_cidrs: &[String],
-    encrypted_shared_secret: Option<&str>,
-    now: i64,
-) -> anyhow::Result<()> {
-    let cidrs_json = serde_json::to_string(trusted_proxy_cidrs)
-        .context("failed to serialize trusted proxy CIDRs")?;
-    sqlx::query(
-        "INSERT INTO trusted_proxy_settings (id, user_email_header, setup_owner_email, trusted_proxy_cidrs_json, encrypted_shared_secret, updated_by, created_at, updated_at)
-         VALUES (1, ?1, ?2, ?3, ?4, NULL, ?5, ?5)
-         ON CONFLICT(id) DO UPDATE SET
-            user_email_header = excluded.user_email_header,
-            setup_owner_email = excluded.setup_owner_email,
-            trusted_proxy_cidrs_json = excluded.trusted_proxy_cidrs_json,
-            encrypted_shared_secret = excluded.encrypted_shared_secret,
-            updated_at = excluded.updated_at",
-    )
-    .bind(user_email_header)
-    .bind(owner_email)
-    .bind(cidrs_json)
-    .bind(encrypted_shared_secret)
-    .bind(now)
-    .execute(executor)
-    .await
-    .context("failed to save trusted proxy settings")?;
     Ok(())
 }
 
@@ -2408,11 +2371,11 @@ async fn handle_setup_init(args: SetupInitArgs, quiet: bool) -> anyhow::Result<(
     };
     ensure_offline_setup_init_allowed(state.setup_state, args.force)?;
 
-    persist_instance_preferences(&mut *transaction, runtime_mode, remote_auth_mode, now).await?;
+    save_instance_preferences(&mut *transaction, runtime_mode, remote_auth_mode, now).await?;
     if let Some(header) = user_email_header.as_deref() {
-        persist_trusted_proxy_settings(
+        save_trusted_proxy_settings(
             &mut *transaction,
-            &owner_email,
+            Some(&owner_email),
             header,
             &trusted_proxy_cidrs,
             encrypted_shared_secret.as_deref(),
@@ -6054,23 +6017,9 @@ fn release_os() -> anyhow::Result<&'static str> {
     }
 }
 
-/// Resolve the oore install root (`OORE_INSTALL_ROOT` or `~/.oore`).
 fn resolve_install_root() -> anyhow::Result<PathBuf> {
-    if let Ok(val) = std::env::var("OORE_INSTALL_ROOT") {
-        let trimmed = val.trim();
-        if !trimmed.is_empty() {
-            return Ok(PathBuf::from(trimmed));
-        }
-    }
-
-    // Prefer deriving install root from the current executable path so `oore update` works even
-    // when users install to a non-default root and don't export `OORE_INSTALL_ROOT`.
-    if let Some(root) = oore_contract::install_root::install_root_for_current_executable() {
-        return Ok(root);
-    }
-
-    let home = dirs::home_dir().context("could not determine home directory")?;
-    Ok(home.join(".oore"))
+    oore_contract::install_root::resolve(dirs::home_dir())
+        .context("could not determine home directory")
 }
 
 /// Extract SHA-256 checksum for `filename` from checksums.txt content
@@ -11884,6 +11833,8 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 }
             }
             RunnerSubcommand::List(args) => block_on(tester_commands::list_runners(args)),
+            RunnerSubcommand::Update(args) => block_on(manage_commands::update_runner(args)),
+            RunnerSubcommand::Delete(args) => block_on(manage_commands::delete_runner(args)),
         },
         Commands::Config(config) => match config.command {
             ConfigSubcommand::List(flag) => handle_config_list(flag.json),
@@ -11908,6 +11859,8 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             PipelineSubcommand::Workflows(args) => block_on(ops::run(args)),
             PipelineSubcommand::Readiness(args) => block_on(ops::run(args)),
             PipelineSubcommand::List(args) => block_on(ops::run(args)),
+            PipelineSubcommand::Update(args) => block_on(manage_commands::update_pipeline(args)),
+            PipelineSubcommand::Delete(args) => block_on(manage_commands::delete_pipeline(args)),
         },
         Commands::Notes(args) => block_on(notes_commands::handle_notes(args)),
         Commands::Token(args) => block_on(token_commands::handle(args)),
@@ -11927,6 +11880,8 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             BuildSubcommand::Logs(args) => block_on(build_logs::handle_build_logs(args)),
             BuildSubcommand::Why(args) => block_on(build_logs::handle_build_why(args)),
             BuildSubcommand::Cancel(args) => block_on(ops::run(args)),
+            BuildSubcommand::Approve(args) => block_on(approval_commands::approve_build(args)),
+            BuildSubcommand::Reject(args) => block_on(approval_commands::reject_build(args)),
             BuildSubcommand::Rerun(args) => block_on(ops::run(args)),
             BuildSubcommand::RetryStep(args) => block_on(ops::run(args)),
             BuildSubcommand::Send(args) => block_on(ops::run(args)),
@@ -11937,6 +11892,8 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Commands::App(project) => match project.command {
             ProjectSubcommand::List(args) => block_on(ops::run(args)),
             ProjectSubcommand::Add(args) => block_on(store_commands::handle_app_add(args)),
+            ProjectSubcommand::Update(args) => block_on(manage_commands::update_app(args)),
+            ProjectSubcommand::Delete(args) => block_on(manage_commands::delete_app(args)),
             ProjectSubcommand::Member(args) => block_on(people_commands::handle_member(args)),
         },
         Commands::Artifact(artifact) => match artifact.command {

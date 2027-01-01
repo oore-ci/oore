@@ -26,7 +26,8 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::app_store_connect::{AppStoreConnect, AscApi};
 use crate::extractors::AuthUser;
-use crate::project_rbac::{ProjectPermission, require_project_permission};
+use crate::project_rbac::ProjectPermission::{self, ManagePipelines};
+use crate::project_rbac::require_project_permission;
 use crate::secrets::{
     resolve_secret_value, secret_name, visible_secret_id, visible_secret_version,
 };
@@ -625,13 +626,7 @@ pub async fn update_project_google_play_connection(
     Path(project_id): Path<String>,
     Json(request): Json<UpdateProjectGooglePlayConnectionRequest>,
 ) -> ApiResult<ProjectStoresResponse> {
-    require_project(
-        &state,
-        &auth,
-        &project_id,
-        ProjectPermission::ManagePipelines,
-    )
-    .await?;
+    require_project(&state, &auth, &project_id, ManagePipelines).await?;
     let secret = &account_reference(
         &state.db,
         &project_id,
@@ -706,35 +701,46 @@ pub async fn update_project_google_play_connection(
     respond(&state, &project_id).await
 }
 
+async fn disconnect(
+    state: &AppState,
+    auth: &AuthUser,
+    project_id: &str,
+    store: &str,
+    failure: &'static str,
+) -> ApiResult<ProjectStoresResponse> {
+    require_project(state, auth, project_id, ManagePipelines).await?;
+    sqlx::query("DELETE FROM project_store_connections WHERE project_id = ?1 AND store = ?2")
+        .bind(project_id)
+        .bind(store)
+        .execute(&state.db)
+        .await
+        .map_err(|e| store_error(failure, e))?;
+    account_changed(state, project_id).await;
+    audit(
+        state,
+        auth,
+        "project_store_disconnected",
+        project_id,
+        serde_json::json!({ "store": store, "updated_by": &auth.0.email }),
+    )
+    .await;
+    respond(state, project_id).await
+}
+
 /// `DELETE /v1/projects/{project_id}/stores/google-play`
 pub async fn delete_project_google_play_connection(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
     Path(project_id): Path<String>,
 ) -> ApiResult<ProjectStoresResponse> {
-    require_project(
+    disconnect(
         &state,
         &auth,
         &project_id,
-        ProjectPermission::ManagePipelines,
+        GOOGLE_PLAY,
+        "Failed to disconnect Google Play",
     )
-    .await?;
-    sqlx::query("DELETE FROM project_store_connections WHERE project_id = ?1 AND store = ?2")
-        .bind(&project_id)
-        .bind(GOOGLE_PLAY)
-        .execute(&state.db)
-        .await
-        .map_err(|e| store_error("Failed to disconnect Google Play", e))?;
-    account_changed(&state, &project_id).await;
-    audit(
-        &state,
-        &auth,
-        "project_store_disconnected",
-        &project_id,
-        serde_json::json!({ "store": GOOGLE_PLAY, "updated_by": &auth.0.email }),
-    )
-    .await;
-    respond(&state, &project_id).await
+    .await
 }
 
 /// `POST /v1/projects/{project_id}/stores/google-play/test`
@@ -744,13 +750,7 @@ pub async fn test_project_google_play_connection(
     Path(project_id): Path<String>,
     Json(request): Json<UpdateProjectGooglePlayConnectionRequest>,
 ) -> ApiResult<GooglePlayCredentialsTestResponse> {
-    require_project(
-        &state,
-        &auth,
-        &project_id,
-        ProjectPermission::ManagePipelines,
-    )
-    .await?;
+    require_project(&state, &auth, &project_id, ManagePipelines).await?;
     let secret = &account_reference(
         &state.db,
         &project_id,
@@ -878,13 +878,7 @@ pub async fn update_project_app_store_connection(
     Path(project_id): Path<String>,
     Json(request): Json<UpdateProjectAppStoreConnectionRequest>,
 ) -> ApiResult<ProjectStoresResponse> {
-    require_project(
-        &state,
-        &auth,
-        &project_id,
-        ProjectPermission::ManagePipelines,
-    )
-    .await?;
+    require_project(&state, &auth, &project_id, ManagePipelines).await?;
     let (key_id, bundle_id) = normalize_app_store_request(&request)?;
     require_key(&state, &project_id, &key_id).await?;
     save_connection(
@@ -923,29 +917,14 @@ pub async fn delete_project_app_store_connection(
     auth: AuthUser,
     Path(project_id): Path<String>,
 ) -> ApiResult<ProjectStoresResponse> {
-    require_project(
+    disconnect(
         &state,
         &auth,
         &project_id,
-        ProjectPermission::ManagePipelines,
+        APP_STORE,
+        "Failed to disconnect App Store Connect",
     )
-    .await?;
-    sqlx::query("DELETE FROM project_store_connections WHERE project_id = ?1 AND store = ?2")
-        .bind(&project_id)
-        .bind(APP_STORE)
-        .execute(&state.db)
-        .await
-        .map_err(|e| store_error("Failed to disconnect App Store Connect", e))?;
-    account_changed(&state, &project_id).await;
-    audit(
-        &state,
-        &auth,
-        "project_store_disconnected",
-        &project_id,
-        serde_json::json!({ "store": APP_STORE, "updated_by": &auth.0.email }),
-    )
-    .await;
-    respond(&state, &project_id).await
+    .await
 }
 
 /// `POST /v1/projects/{project_id}/stores/app-store/test`
@@ -955,13 +934,7 @@ pub async fn test_project_app_store_connection(
     Path(project_id): Path<String>,
     Json(request): Json<UpdateProjectAppStoreConnectionRequest>,
 ) -> ApiResult<AppStoreConnectionTestResponse> {
-    require_project(
-        &state,
-        &auth,
-        &project_id,
-        ProjectPermission::ManagePipelines,
-    )
-    .await?;
+    require_project(&state, &auth, &project_id, ManagePipelines).await?;
     let (key_id, bundle_id) = normalize_app_store_request(&request)?;
     require_key(&state, &project_id, &key_id).await?;
     let credentials =

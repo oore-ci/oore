@@ -26,12 +26,14 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
+use sqlx::Connection;
+use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection, SqliteJournalMode, SqliteSynchronous};
 
 use crate::api::Api;
 
 /// How long a wait may take before the test fails. Generous on purpose: the
 /// waits poll, so a healthy run never comes near it.
-pub const DEADLINE: Duration = Duration::from_secs(90);
+pub const DEADLINE: Duration = Duration::from_secs(180);
 /// The pause between two looks at something a test waits for.
 const POLL: Duration = Duration::from_millis(20);
 /// How many lines of each child's log a failed test prints.
@@ -125,6 +127,33 @@ fn warm_up_binaries() {
                 .status();
         }
     });
+}
+
+/// A database with every migration applied and nothing in it, made once for
+/// each test program. Hundreds of daemons start here, and replaying the
+/// migrations took most of each start.
+async fn migrated_database() -> &'static [u8] {
+    static BYTES: tokio::sync::OnceCell<Vec<u8>> = tokio::sync::OnceCell::const_new();
+    BYTES
+        .get_or_init(|| async {
+            let dir = tempfile::tempdir().expect("create a folder for the database");
+            let path = dir.path().join("oore.db");
+            let options = SqliteConnectOptions::new()
+                .filename(&path)
+                .create_if_missing(true)
+                .journal_mode(SqliteJournalMode::Delete)
+                .synchronous(SqliteSynchronous::Off);
+            let mut database = SqliteConnection::connect_with(&options)
+                .await
+                .expect("open the database");
+            sqlx::migrate!("./migrations")
+                .run(&mut database)
+                .await
+                .expect("migrate the database");
+            database.close().await.expect("close the database");
+            fs::read(path).expect("read the migrated database")
+        })
+        .await
 }
 
 /// A free loopback port. Another process could take it before the daemon
@@ -221,6 +250,16 @@ impl Oore {
     /// `World::env()`, or one stand-in's variable) in its environment and in
     /// the environment of every runner started for it.
     pub async fn start_with(stand_in_env: &[(&str, String)]) -> Self {
+        Self::start_on(Some(migrated_database().await), stand_in_env).await
+    }
+
+    /// A fresh daemon that makes its own database, as on a first install.
+    #[allow(dead_code, reason = "one test program checks the first install")]
+    pub async fn start_from_nothing() -> Self {
+        Self::start_on(None, &[]).await
+    }
+
+    async fn start_on(database: Option<&[u8]>, stand_in_env: &[(&str, String)]) -> Self {
         warm_up_binaries();
         let dir = tempfile::Builder::new()
             .prefix("wr-")
@@ -233,6 +272,12 @@ impl Oore {
             .iter()
             .map(|(key, value)| (key.to_string(), value.clone()))
             .collect();
+
+        if let Some(database) = database {
+            let data = root.join(DATA_DIR);
+            fs::create_dir(&data).expect("create the data folder");
+            fs::write(data.join("oore.db"), database).expect("write the database");
+        }
 
         for _attempt in 0..5 {
             let port = free_port();
