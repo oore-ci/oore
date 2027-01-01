@@ -169,6 +169,33 @@ pub(crate) async fn app_id(api: &Api, value: &str) -> anyhow::Result<String> {
     Ok(app.map_err(into_cli)?.id)
 }
 
+/// The app that is named, that of the repository this runs in, or outside a
+/// repository the only one there is.
+pub(crate) async fn app_or_here(
+    api: &Api,
+    named: Option<&str>,
+) -> anyhow::Result<oore_contract::Project> {
+    if let Some(name) = named {
+        return oore_ops::app::resolve(api, name).await.map_err(into_cli);
+    }
+    let unnamed = |message: String| {
+        CliError::usage(message).with_hint("Pass --app. `oore app list` shows the apps.")
+    };
+    let Some(repository) = crate::here::repository() else {
+        // A repository that says nothing may well be another app's.
+        let only = match crate::here::is_repository() {
+            true => None,
+            false => oore_ops::app::only(api).await.map_err(into_cli)?,
+        };
+        return only.ok_or_else(|| unnamed("this folder does not say which app".into()).into());
+    };
+    let found = oore_ops::app::of_repository(api, repository).await;
+    found.map_err(into_cli)?.ok_or_else(|| {
+        let message = format!("{repository}, the repository here, is not an app in Oore");
+        unnamed(message).into()
+    })
+}
+
 /// The ID of the pipeline that `value` names, by ID or name.
 pub(crate) async fn pipeline_id(
     api: &Api,
