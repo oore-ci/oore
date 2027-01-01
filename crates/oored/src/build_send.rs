@@ -318,18 +318,7 @@ pub async fn send_build(
     if let Some(message) = refusal {
         return Err(conflict("cannot_send", message));
     }
-    let freeze = crate::release_freezes::active_freeze(pool, &build.project_id)
-        .await
-        .map_err(|e| store_error("Failed to check release freezes", e))?;
-    if let Some(freeze) = freeze {
-        return Err(conflict(
-            "release_frozen",
-            format!(
-                "Releases are frozen for this app ({}). Store uploads wait until the freeze ends.",
-                freeze.reason
-            ),
-        ));
-    }
+    crate::release_freezes::ensure_uploads_allowed(pool, &build.project_id).await?;
 
     let environment = matching_environment(pool, &build.project_id, &to)
         .await

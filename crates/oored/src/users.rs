@@ -22,8 +22,8 @@ use crate::project_rbac::{
 use crate::rbac::check_permission;
 use crate::session::{AuthSource, SessionInfo, TokenGrant};
 use crate::util::{
-    ApiFailure, ApiResult, bad_request, conflict, forbidden, internal_err, map_store_error,
-    not_found, now_unix,
+    ApiFailure, ApiResult, ListPage, asc_or_desc, bad_request, conflict, forbidden, internal_err,
+    map_store_error, not_found, now_unix,
 };
 
 /// Nobody can be made an owner this way.
@@ -157,23 +157,17 @@ pub async fn list_users(
 
     let pool = &state.db;
 
-    let limit = params.limit.unwrap_or(20).clamp(1, 100);
-    let offset = params.offset.unwrap_or(0).max(0);
-    let search = params.q.as_deref().map(str::trim).filter(|q| !q.is_empty());
+    let page = ListPage::new(params.q.as_deref(), params.limit, params.offset);
     let order = match params.sort.as_deref() {
         Some("email") => "email",
         Some("role") => "role",
         Some("status") => "status",
         _ => "created_at",
     };
-    let direction = if params.direction.as_deref() == Some("asc") {
-        "ASC"
-    } else {
-        "DESC"
-    };
+    let direction = asc_or_desc(params.direction.as_deref());
 
     let mut count = QueryBuilder::<Sqlite>::new("SELECT COUNT(*) FROM users WHERE 1 = 1");
-    push_user_filters(&mut count, search, params.kind);
+    push_user_filters(&mut count, &page, params.kind);
     let total: i64 = count
         .build_query_scalar()
         .fetch_one(pool)
@@ -191,16 +185,8 @@ pub async fn list_users(
         query.push(" AND ").push(limit);
     }
     query.push(") AS project_count FROM users WHERE 1 = 1");
-    push_user_filters(&mut query, search, params.kind);
-    query
-        .push(" ORDER BY ")
-        .push(order)
-        .push(" ")
-        .push(direction)
-        .push(", id ASC LIMIT ")
-        .push_bind(limit)
-        .push(" OFFSET ")
-        .push_bind(offset);
+    push_user_filters(&mut query, &page, params.kind);
+    page.push_order(&mut query, format_args!("{order} {direction}, id ASC"));
 
     let rows = query
         .build()
@@ -270,14 +256,14 @@ pub async fn list_user_projects(
 
 fn push_user_filters(
     query: &mut QueryBuilder<Sqlite>,
-    search: Option<&str>,
+    page: &ListPage<'_>,
     kind: Option<UserKind>,
 ) {
-    if let Some(search) = search {
-        query
-            .push(" AND lower(email || ' ' || COALESCE(display_name, '') || ' ' || role || ' ' || status) LIKE ")
-            .push_bind(crate::util::like_contains(&search.to_lowercase())).push(" ESCAPE '\\'");
-    }
+    page.push_search(
+        query,
+        "AND",
+        "email || ' ' || COALESCE(display_name, '') || ' ' || role || ' ' || status",
+    );
     if let Some(kind) = kind {
         query.push(" AND kind = ").push_bind(kind.as_str());
     }

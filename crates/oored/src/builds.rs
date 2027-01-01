@@ -848,18 +848,6 @@ async fn load_build_row(pool: &sqlx::SqlitePool, build_id: &str) -> Result<Build
     Ok(row_to_redacted_build(&row))
 }
 
-async fn fetch_build_project_id(
-    pool: &sqlx::SqlitePool,
-    build_id: &str,
-) -> Result<String, ApiFailure> {
-    sqlx::query_scalar("SELECT project_id FROM builds WHERE id = ?1")
-        .bind(build_id)
-        .fetch_optional(pool)
-        .await
-        .map_err(map_store_error("Failed to fetch build"))?
-        .ok_or_else(|| not_found("not_found", "Build not found"))
-}
-
 /// Maximum number of retry attempts for build inserts.
 ///
 /// Concurrent webhook bursts can cause both SQLITE_BUSY and UNIQUE violations
@@ -1096,7 +1084,7 @@ fn escape_like(value: &str) -> String {
 /// title, commit author, pipeline or project name, or the start of the commit
 /// or app version. LIKE ignores the case of ASCII letters and compares others
 /// as typed, as SQLite's lower() does. Names come from subqueries so the
-/// count query needs no joins.
+/// count query needs no joins, and are searched once, not once per build.
 fn build_search_condition(query: &str, bind_values: &mut Vec<String>) -> String {
     let needle = query.trim();
     let escaped = escape_like(needle);
@@ -1111,12 +1099,12 @@ fn build_search_condition(query: &str, bind_values: &mut Vec<String>) -> String 
         format!("lower(COALESCE(builds.branch, '')) LIKE ?{contains} ESCAPE '\\'"),
         format!("lower(COALESCE(builds.commit_sha, '')) LIKE ?{prefix} ESCAPE '\\'"),
         format!(
-            "EXISTS (SELECT 1 FROM pipelines sp WHERE sp.id = builds.pipeline_id \
-             AND lower(sp.name) LIKE ?{contains} ESCAPE '\\')"
+            "builds.pipeline_id IN \
+             (SELECT id FROM pipelines WHERE lower(name) LIKE ?{contains} ESCAPE '\\')"
         ),
         format!(
-            "EXISTS (SELECT 1 FROM projects sproj WHERE sproj.id = builds.project_id \
-             AND lower(sproj.name) LIKE ?{contains} ESCAPE '\\')"
+            "builds.project_id IN \
+             (SELECT id FROM projects WHERE lower(name) LIKE ?{contains} ESCAPE '\\')"
         ),
     ];
     let number = needle.trim_prefix('#');
@@ -2110,6 +2098,13 @@ pub async fn create_build(
     Ok((StatusCode::CREATED, Json(CreateBuildResponse { build })))
 }
 
+/// How many builds match, when the page itself shows it: it holds the last
+/// one. A search reads every build, so this saves reading them all again.
+fn total_from_page(rows: usize, limit: i64, offset: i64) -> Option<i64> {
+    let rows = rows as i64;
+    (rows < limit && (rows > 0 || offset == 0)).then(|| offset + rows)
+}
+
 /// `GET /v1/builds` — list builds with filters.
 pub async fn list_builds(
     State(state): State<Arc<AppState>>,
@@ -2160,26 +2155,31 @@ pub async fn list_builds(
         &mut page_binds,
     );
     // The merged clause already skipped to the page.
-    let offset = if merged.is_some() { 0 } else { offset };
+    let page_offset = if merged.is_some() { 0 } else { offset };
     let page_where = merged.as_deref().unwrap_or(&where_clause);
     let list_query = build_list_query(page_where, &order_by, page_binds.len());
-
-    let mut count_q = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(count_query));
-    for val in &bind_values {
-        count_q = count_q.bind(val);
-    }
-    let total = count_q.fetch_one(pool).await.unwrap_or(0);
 
     let mut list_q = sqlx::query(sqlx::AssertSqlSafe(list_query));
     for val in &page_binds {
         list_q = list_q.bind(val);
     }
-    list_q = list_q.bind(limit).bind(offset);
+    list_q = list_q.bind(limit).bind(page_offset);
 
     let rows = list_q
         .fetch_all(pool)
         .await
         .map_err(map_store_error("Failed to list builds"))?;
+
+    let total = match total_from_page(rows.len(), limit, offset) {
+        Some(total) => total,
+        None => {
+            let mut count_q = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(count_query));
+            for val in &bind_values {
+                count_q = count_q.bind(val);
+            }
+            count_q.fetch_one(pool).await.unwrap_or(0)
+        }
+    };
 
     let builds = rows.iter().map(row_to_redacted_build).collect();
 
@@ -2562,7 +2562,7 @@ pub async fn cancel_build(
     Path(build_id): Path<String>,
 ) -> ApiResult<CancelBuildResponse> {
     let pool = &state.db;
-    let project_id = fetch_build_project_id(pool, &build_id).await?;
+    let project_id = crate::logs::load_build_project_id(pool, &build_id).await?;
 
     crate::project_rbac::require_project_access(
         pool,
@@ -2781,7 +2781,7 @@ async fn decide_build_approval(
         )));
     }
 
-    let project_id = fetch_build_project_id(pool, build_id).await?;
+    let project_id = crate::logs::load_build_project_id(pool, build_id).await?;
     let effective = resolve_effective_project_role(
         pool,
         &auth.0.user_id,
@@ -4820,6 +4820,15 @@ mod tests {
             cancel_event_reason(&pool, &builds[0].id).await.as_deref(),
             Some("approval request expired after 2 hours")
         );
+    }
+
+    #[test]
+    fn a_page_shows_the_total_only_when_it_holds_the_last_build() {
+        assert_eq!(total_from_page(0, 50, 0), Some(0));
+        assert_eq!(total_from_page(49, 50, 100), Some(149));
+        // More may follow, or the page starts after the last one.
+        assert_eq!(total_from_page(50, 50, 0), None);
+        assert_eq!(total_from_page(0, 50, 100), None);
     }
 
     #[tokio::test]

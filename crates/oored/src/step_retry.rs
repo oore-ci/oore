@@ -418,18 +418,7 @@ pub async fn retry_build_step(
         ));
     };
     let steps = retryable[position..].to_vec();
-    let freeze = crate::release_freezes::active_freeze(pool, &build.project_id)
-        .await
-        .map_err(|e| store_error("Failed to check release freezes", e))?;
-    if let Some(freeze) = freeze {
-        return Err(conflict(
-            "release_frozen",
-            format!(
-                "Releases are frozen for this app ({}). Store uploads wait until the freeze ends.",
-                freeze.reason
-            ),
-        ));
-    }
+    crate::release_freezes::ensure_uploads_allowed(pool, &build.project_id).await?;
 
     let build = crate::builds::queue_rerun(&state, &auth, build_id, Some(steps), None).await?;
     Ok((StatusCode::CREATED, Json(RerunBuildResponse { build })))

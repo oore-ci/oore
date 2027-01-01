@@ -33,6 +33,19 @@ pub fn install_root_for_current_executable() -> Option<PathBuf> {
     install_root_for_executable(&std::env::current_exe().ok()?)
 }
 
+/// The install root: `OORE_INSTALL_ROOT`, else the root of the running
+/// executable, so that an update also works in a root that is not the default
+/// and that nothing names, else `.oore` in `home`.
+#[must_use]
+pub fn resolve(home: Option<PathBuf>) -> Option<PathBuf> {
+    std::env::var("OORE_INSTALL_ROOT")
+        .ok()
+        .map(|raw| PathBuf::from(raw.trim()))
+        .filter(|root| !root.as_os_str().is_empty())
+        .or_else(install_root_for_current_executable)
+        .or_else(|| home.map(|home| home.join(".oore")))
+}
+
 /// Whether both paths name one file once links are followed.
 #[must_use]
 pub fn paths_refer_to_same_file(left: &Path, right: &Path) -> bool {

@@ -1058,6 +1058,10 @@ pub async fn list_recent_feedback(
         .fetch_all(&state.db)
         .await
         .map_err(store_error("Failed to load feedback"))?;
+    let ids: Vec<String> = rows.iter().map(|row| row.get("id")).collect();
+    let mut notes = crate::build_feedback::load_feedback_by_id(&state.db, &ids)
+        .await
+        .map_err(store_error("Failed to load feedback"))?;
     let mut feedback = Vec::new();
     for row in rows {
         let project_id: String = row.get("project_id");
@@ -1065,10 +1069,7 @@ pub async fn list_recent_feedback(
             continue;
         };
         let id: String = row.get("id");
-        if let Some(item) = crate::build_feedback::load_feedback(&state.db, &id)
-            .await
-            .map_err(store_error("Failed to load feedback"))?
-        {
+        if let Some(item) = notes.remove(&id) {
             feedback.push(RecentFeedback {
                 feedback: item,
                 project_id,

@@ -33,6 +33,9 @@ use crate::util::{
 use crate::version_use::{WEEK_DAYS, kept_issue, last_week};
 
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// A Google that cannot be reached is not worth the whole wait that a slow
+/// answer gets: someone is looking at the page.
+pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Crashlytics keeps reports this long. A day less, as Google counts to the
 /// second.
 const KEPT_DAYS: u64 = 89;
@@ -65,6 +68,7 @@ pub struct ListCrashesQuery {
 fn client() -> reqwest::Client {
     static CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
         reqwest::Client::builder()
+            .connect_timeout(CONNECT_TIMEOUT)
             .timeout(READ_TIMEOUT)
             .build()
             .unwrap_or_default()

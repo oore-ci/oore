@@ -303,6 +303,24 @@ async fn a_refused_oauth_token_is_renewed_once_before_the_source_is_turned_off()
 }
 
 #[tokio::test]
+async fn a_late_refusal_of_a_replaced_personal_token_leaves_the_source_on() {
+    let (pool, _gitlab) = source().await;
+    let classify = async |token| {
+        let sent = Sent {
+            encryption_key: &KEY,
+            token,
+        };
+        let code = StatusCode::UNAUTHORIZED;
+        classify_authenticated_gitlab_response(&pool, "src", "personal_token", sent, code).await
+    };
+    // The source has the token `expired`. GitLab refuses it and `old`.
+    assert_eq!(classify("old").await.unwrap(), None);
+    assert_eq!(status(&pool).await, "active");
+    assert!(classify("expired").await.unwrap().is_some());
+    assert_eq!(status(&pool).await, "error");
+}
+
+#[tokio::test]
 async fn an_expiry_warning_stays_until_the_token_is_checked_again() {
     let (pool, _gitlab) = source().await;
     let open = async || -> i64 {

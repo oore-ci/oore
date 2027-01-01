@@ -32,7 +32,6 @@ use crate::util::{
     map_store_error, now_unix,
 };
 
-pub const MAX_IOS_SIGNING_REQUEST_BYTES: usize = 10 * 1024 * 1024;
 const MAX_PROFILE_BYTES: usize = 2 * 1024 * 1024;
 #[derive(Debug, Clone, Default, FromRow)]
 struct IosSigningSettingsRow {

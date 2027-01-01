@@ -18,7 +18,7 @@ use tracing::info;
 
 use crate::AppState;
 use crate::extractors::AuthUser;
-use crate::project_rbac::ProjectPermission;
+use crate::project_rbac::ProjectPermission::{self, ManagePipelines};
 use crate::secrets::{resolve_secret_value, secret_name};
 use crate::store_connections::{account_reference, describe_account, require_project};
 use crate::store_problem::NotConnected;
@@ -316,13 +316,7 @@ pub async fn update_project_firebase(
     Path(project_id): Path<String>,
     Json(request): Json<UpdateProjectFirebaseRequest>,
 ) -> ApiResult<ProjectFirebaseResponse> {
-    require_project(
-        &state,
-        &auth,
-        &project_id,
-        ProjectPermission::ManagePipelines,
-    )
-    .await?;
+    require_project(&state, &auth, &project_id, ManagePipelines).await?;
     let connection = Connection::from_request(&request)?;
     let account = account_reference(
         &state.db,
@@ -376,16 +370,11 @@ pub async fn list_project_firebase_apps(
     Path(project_id): Path<String>,
     Query(query): Query<FirebaseAppsQuery>,
 ) -> ApiResult<ListFirebaseAppsResponse> {
-    require_project(
-        &state,
-        &auth,
-        &project_id,
-        ProjectPermission::ManagePipelines,
-    )
-    .await?;
+    require_project(&state, &auth, &project_id, ManagePipelines).await?;
     let account =
         account_reference(&state.db, &project_id, Some(&query.credential_id), None).await?;
     let http = reqwest::Client::builder()
+        .connect_timeout(crate::crashes::CONNECT_TIMEOUT)
         .timeout(LIST_TIMEOUT)
         .build()
         .map_err(|e| store_error("Failed to ask Firebase", e))?;
@@ -421,13 +410,7 @@ pub async fn delete_project_firebase(
     auth: AuthUser,
     Path(project_id): Path<String>,
 ) -> ApiResult<ProjectFirebaseResponse> {
-    require_project(
-        &state,
-        &auth,
-        &project_id,
-        ProjectPermission::ManagePipelines,
-    )
-    .await?;
+    require_project(&state, &auth, &project_id, ManagePipelines).await?;
     let secret: Option<String> = sqlx::query_scalar(
         "DELETE FROM project_firebase WHERE project_id = ?1 RETURNING service_account_secret",
     )

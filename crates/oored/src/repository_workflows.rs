@@ -10,6 +10,7 @@ use futures_util::{StreamExt, TryStreamExt, stream};
 use oore_contract::app_starter::{
     self, AppFiles, AppFramework, AppStarter, DetectedApp, StarterCommand,
 };
+use oore_contract::app_starter::{FLUTTER_MARKERS, read_pubspec};
 use oore_contract::{
     BuildPlatform, DiscoverRepositoryWorkflowsResponse, PipelineExecutionConfig, PlanRequest,
     ProjectAppDetection, RepositoryConfig, RepositoryWorkflowExecutionPreview,
@@ -1446,22 +1447,6 @@ pub async fn discover_repository_workflows(
     }))
 }
 
-/// Files whose presence says a platform folder holds a buildable app.
-const PLATFORM_MARKERS: [(BuildPlatform, &[&str]); 3] = [
-    (
-        BuildPlatform::Android,
-        &["android/app/build.gradle", "android/app/build.gradle.kts"],
-    ),
-    (
-        BuildPlatform::Ios,
-        &["ios/Runner/Info.plist", "ios/Podfile"],
-    ),
-    (
-        BuildPlatform::Macos,
-        &["macos/Runner/Info.plist", "macos/Podfile"],
-    ),
-];
-
 /// Whether a read failed on a file that is there: too large, or not text.
 pub(crate) fn file_is_unreadable((status, error): &ApiFailure) -> bool {
     *status == StatusCode::PAYLOAD_TOO_LARGE
@@ -1495,20 +1480,6 @@ async fn repository_file_exists(
     }
 }
 
-/// The app name and whether `pubspec.yaml` depends on Flutter.
-pub(crate) fn read_pubspec(raw: &str) -> (Option<String>, bool) {
-    let name = raw.lines().find_map(|line| {
-        let value = line.strip_prefix("name:")?.trim();
-        let value = value.trim_matches(|c| c == '"' || c == '\'');
-        (!value.is_empty()).then(|| value.to_string())
-    });
-    let flutter = raw.lines().any(|line| {
-        let line = line.trim_end();
-        line == "flutter:" || line.trim_start().starts_with("sdk: flutter")
-    });
-    (name, flutter)
-}
-
 type FoundApp = (Option<String>, Vec<BuildPlatform>);
 type Discovered = Result<(Vec<RepositoryWorkflowPreview>, bool), ApiFailure>;
 
@@ -1524,7 +1495,7 @@ async fn find_app(
         .await
         .or_else(unreadable_is_absent)?;
     let mut platforms = Vec::new();
-    for (platform, markers) in PLATFORM_MARKERS {
+    for (platform, markers) in FLUTTER_MARKERS {
         for marker in markers {
             if repository_file_exists(pool, key, source, marker, reference).await? {
                 platforms.push(platform);
@@ -1548,7 +1519,7 @@ async fn detect_github_app(
         let workflows = discover_github(pool, key, source, reference, None, None).await;
         return Ok((found, workflows));
     };
-    let platforms = PLATFORM_MARKERS
+    let platforms = FLUTTER_MARKERS
         .into_iter()
         .filter(|(_, markers)| markers.iter().any(|marker| tree.has_file(marker)))
         .map(|(platform, _)| platform)
@@ -1660,7 +1631,7 @@ fn app_folders(paths: &HashSet<&str>) -> Vec<String> {
         .iter()
         .filter_map(|path| path.rsplit_once('/'))
         .filter(|(folder, name)| match *name {
-            "pubspec.yaml" => PLATFORM_MARKERS
+            "pubspec.yaml" => FLUTTER_MARKERS
                 .iter()
                 .any(|(_, markers)| has_any(folder, markers)),
             // Most packages of a monorepo are no app. An Expo app may have
@@ -1774,7 +1745,7 @@ async fn read_app_in(
         let app = DetectedApp {
             framework: AppFramework::Flutter,
             name,
-            starters: PLATFORM_MARKERS
+            starters: FLUTTER_MARKERS
                 .into_iter()
                 .filter(|(_, markers)| markers.iter().any(|marker| is_there(marker)))
                 .map(|(platform, _)| flutter_starter(platform))

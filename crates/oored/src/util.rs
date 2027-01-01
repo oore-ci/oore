@@ -6,6 +6,7 @@ use axum::Json;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use oore_contract::ApiError;
+use sqlx::{QueryBuilder, Sqlite};
 
 /// The longest start of `text` that fits in `max_bytes`.
 pub fn truncate_bytes(text: &str, max_bytes: usize) -> &str {
@@ -214,6 +215,62 @@ pub fn like_contains(text: &str) -> String {
     }
     pattern.push('%');
     pattern
+}
+
+/// The page and search words a list endpoint was asked for.
+pub struct ListPage<'q> {
+    limit: i64,
+    offset: i64,
+    search: Option<&'q str>,
+}
+
+impl<'q> ListPage<'q> {
+    /// A page of 20, and at most 100, unless the list says otherwise.
+    pub fn new(search: Option<&'q str>, limit: Option<i64>, offset: Option<i64>) -> Self {
+        Self::sized(search, limit, offset, 20, 100)
+    }
+
+    pub fn sized(
+        search: Option<&'q str>,
+        limit: Option<i64>,
+        offset: Option<i64>,
+        default: i64,
+        max: i64,
+    ) -> Self {
+        Self {
+            limit: limit.unwrap_or(default).clamp(1, max),
+            offset: offset.unwrap_or(0).max(0),
+            search: search.map(str::trim).filter(|q| !q.is_empty()),
+        }
+    }
+
+    /// Keeps the rows whose `text` (SQL) has the search words in it. `joined_by`
+    /// is `WHERE` or `AND`.
+    pub fn push_search(&self, query: &mut QueryBuilder<Sqlite>, joined_by: &str, text: &str) {
+        if let Some(search) = self.search {
+            query
+                .push(format_args!(" {joined_by} lower({text}) LIKE "))
+                .push_bind(like_contains(&search.to_lowercase()))
+                .push(" ESCAPE '\\'");
+        }
+    }
+
+    pub fn push_order(&self, query: &mut QueryBuilder<Sqlite>, order: impl std::fmt::Display) {
+        query
+            .push(format_args!(" ORDER BY {order} LIMIT "))
+            .push_bind(self.limit)
+            .push(" OFFSET ")
+            .push_bind(self.offset);
+    }
+}
+
+/// `ASC` when a list was asked for `asc`, and `DESC` for anything else.
+pub fn asc_or_desc(direction: Option<&str>) -> &'static str {
+    if direction == Some("asc") {
+        "ASC"
+    } else {
+        "DESC"
+    }
 }
 
 /// Closure form of [`store_error`] for `.map_err(map_store_error("..."))`.

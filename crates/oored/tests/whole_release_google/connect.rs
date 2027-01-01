@@ -266,10 +266,12 @@ async fn the_check_opens_no_edit_while_a_build_is_uploading_the_app() {
             .then_some(())
     })
     .await;
-    let runners_edit = wait_for("the runner to open its edit", || async {
-        google.play.open_edits(PACKAGE).pop()
+    // The runner opens an edit to read the version codes before this one.
+    wait_for("Google to hold the upload", || async {
+        google.served.shared.faults.used_up().then_some(())
     })
     .await;
+    let runners_edit = google.play.open_edits(PACKAGE).pop().unwrap();
     let edits_opened = google.served.shared.requests.count("POST", EDITS_PATH);
 
     // Someone presses "Test" on the connection in the middle of the upload.
