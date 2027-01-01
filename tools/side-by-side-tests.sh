@@ -28,13 +28,17 @@ fi
 
 work="$(mktemp -d "${TMPDIR:-/tmp}/oore-tests.XXXXXX")"
 pids=()
+# An interrupted run leaves no test program and no daemon of one behind. The
+# program goes first, or it would start the next daemon meanwhile.
 # shellcheck disable=SC2329 # the trap below calls it
 stop() {
-  local pid
-  # An interrupted run leaves no test program and no daemon of one behind.
+  local pid children
   for pid in ${pids[@]+"${pids[@]}"}; do
-    pkill -P "$pid" || true
-    kill "$pid" 2>/dev/null || true
+    kill -STOP "$pid" 2>/dev/null || continue
+    children="$(pgrep -P "$pid" || true)"
+    kill -KILL "$pid" 2>/dev/null || true
+    # shellcheck disable=SC2086 # one word for each child
+    [[ -z "$children" ]] || kill $children 2>/dev/null || true
   done
   rm -rf "$work"
 }
