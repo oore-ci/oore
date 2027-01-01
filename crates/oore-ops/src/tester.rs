@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::api::{Api, OpError, Request};
 use crate::app::same_name;
 use crate::args::Id;
-use crate::text::filled;
+use crate::text::{filled, render_table};
 use crate::{Command, Cx, Effect, Meta, Op, build};
 
 #[derive(Debug, clap::Args, Deserialize, JsonSchema)]
@@ -64,7 +64,29 @@ impl Op for ListTesterGroups {
             return "No tester groups. Create one with `oore tester group create --name <name>`.\n"
                 .into();
         }
-        out.groups.iter().map(describe).collect()
+        let rows: Vec<Vec<String>> = out
+            .groups
+            .iter()
+            .map(|group| {
+                vec![
+                    group.id.clone(),
+                    group.name.clone(),
+                    group.members.len().to_string(),
+                    first_members(group),
+                ]
+            })
+            .collect();
+        render_table(&["ID", "GROUP", "PEOPLE", "MEMBERS"], &rows)
+    }
+}
+
+/// The first few members, and how many more there are. `--json` has them all.
+fn first_members(group: &TesterGroup) -> String {
+    const SHOWN: usize = 3;
+    let members: Vec<&str> = group.members.iter().map(|m| m.email.as_str()).collect();
+    match members.len().saturating_sub(SHOWN) {
+        0 => members.join(", "),
+        more => format!("{} and {more} more", members[..SHOWN].join(", ")),
     }
 }
 

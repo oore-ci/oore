@@ -431,26 +431,13 @@ pub(crate) async fn handle_store(args: StoreArgs) -> anyhow::Result<()> {
     }
 }
 
-/// The app that is named, or that of the current repository.
-async fn app(api: &Api, named: Option<&str>) -> anyhow::Result<oore_contract::Project> {
-    let name = match named {
-        Some(name) => name,
-        None => {
-            crate::here::repository().ok_or_else(|| CliError::usage("name the app with --app"))?
-        }
-    };
-    oore_ops::app::resolve(api, name)
-        .await
-        .map_err(ops::into_cli)
-}
-
 fn problem(status: &Value) -> String {
     let Ok(status) = serde_json::from_value::<StoreReadStatus>(status.clone()) else {
         return String::new();
     };
     match status.problem {
         Some(problem) => match problem.fix_url {
-            Some(url) => format!("{} Fix it at {url}", problem.message),
+            Some(url) => format!("{}. Fix it at {url}", problem.message.trim_end_matches('.')),
             None => problem.message,
         },
         None if status.reading => "reading the store now".into(),
@@ -495,7 +482,7 @@ fn connection_rows(stores: &Value, firebase: &Value) -> Vec<Vec<String>> {
 
 async fn status(args: StoreStatusArgs) -> anyhow::Result<()> {
     let api = Api::connect(&args.connection)?;
-    let app = app(&api, args.app.as_deref()).await?;
+    let app = ops::app_or_here(&api, args.app.as_deref()).await?;
     let stores = stores(&api, &app.id).await?;
     let firebase = get(
         &api,
@@ -678,7 +665,7 @@ async fn connect(args: StoreConnectArgs) -> anyhow::Result<()> {
         return Err(CliError::usage("--reports-bucket is for google-play only").into());
     }
     let api = Api::connect(&args.connection)?;
-    let app = app(&api, args.app.as_deref()).await?;
+    let app = ops::app_or_here(&api, args.app.as_deref()).await?;
     // What the app has now: a change of one thing leaves the rest as it is.
     let connected = match args.store {
         StoreKind::Firebase => Value::Null,
@@ -810,7 +797,7 @@ async fn refusal(
 
 async fn disconnect(args: StoreDisconnectArgs) -> anyhow::Result<()> {
     let api = Api::connect(&args.connection)?;
-    let app = app(&api, args.app.as_deref()).await?;
+    let app = ops::app_or_here(&api, args.app.as_deref()).await?;
     let store = args.store.title();
     confirm(args.yes, &format!("Disconnect {} from {store}?", app.name))?;
     let url = args.store.url(&api, &app.id)?;
