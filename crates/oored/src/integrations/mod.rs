@@ -121,8 +121,8 @@ use crate::extractors::AuthUser;
 use crate::rbac::check_permission;
 use crate::token::hash_token;
 use crate::util::{
-    ApiFailure, ApiResult, bad_gateway, bad_request, conflict, forbidden, html_escape,
-    log_internal_err, map_store_error, not_found, now_unix,
+    ApiFailure, ApiResult, ListPage, asc_or_desc, bad_gateway, bad_request, conflict, forbidden,
+    html_escape, log_internal_err, map_store_error, not_found, now_unix,
 };
 
 pub(crate) struct CommitSummary {
@@ -597,30 +597,20 @@ pub async fn list_integrations(
 
     let pool = &state.db;
 
-    let limit = params.limit.unwrap_or(20).clamp(1, 200);
-    let offset = params.offset.unwrap_or(0).max(0);
-    let search = params.q.as_deref().map(str::trim).filter(|q| !q.is_empty());
+    let page = ListPage::sized(params.q.as_deref(), params.limit, params.offset, 20, 200);
     let order = match params.sort.as_deref() {
         Some("name") => "COALESCE(display_name, provider)",
         Some("provider") => "provider",
         Some("status") => "status",
         _ => "updated_at",
     };
-    let direction = if params.direction.as_deref() == Some("asc") {
-        "ASC"
-    } else {
-        "DESC"
-    };
+    let direction = asc_or_desc(params.direction.as_deref());
 
     let push_filters = |query: &mut QueryBuilder<Sqlite>| {
         if let Some(provider) = &params.provider {
             query.push(" AND provider = ").push_bind(provider);
         }
-        if let Some(search) = search {
-            query
-            .push(" AND lower(COALESCE(display_name, '') || ' ' || provider || ' ' || host_url || ' ' || auth_mode || ' ' || status) LIKE ")
-            .push_bind(crate::util::like_contains(&search.to_lowercase())).push(" ESCAPE '\\'");
-        }
+        page.push_search(query, "AND", "COALESCE(display_name, '') || ' ' || provider || ' ' || host_url || ' ' || auth_mode || ' ' || status");
     };
     let mut count = QueryBuilder::<Sqlite>::new("SELECT COUNT(*) FROM integrations WHERE 1 = 1");
     push_filters(&mut count);
@@ -637,15 +627,7 @@ pub async fn list_integrations(
 
     let mut query = QueryBuilder::<Sqlite>::new("SELECT * FROM integrations WHERE 1 = 1");
     push_filters(&mut query);
-    query
-        .push(" ORDER BY ")
-        .push(order)
-        .push(" ")
-        .push(direction)
-        .push(", id ASC LIMIT ")
-        .push_bind(limit)
-        .push(" OFFSET ")
-        .push_bind(offset);
+    page.push_order(&mut query, format_args!("{order} {direction}, id ASC"));
     let rows = query
         .build()
         .fetch_all(pool)
@@ -928,19 +910,14 @@ pub async fn list_repositories(
 
     require_integration(pool, &id).await?;
 
-    let limit = params.limit.unwrap_or(20).clamp(1, 100);
-    let offset = params.offset.unwrap_or(0).max(0);
-    let search = params.q.as_deref().map(str::trim).filter(|q| !q.is_empty());
+    let page = ListPage::new(params.q.as_deref(), params.limit, params.offset);
 
+    let text = "r.full_name || ' ' || COALESCE(r.default_branch, '') || ' ' || CASE WHEN r.is_private THEN 'private' ELSE 'public' END";
     let mut count = QueryBuilder::<Sqlite>::new(
         "SELECT COUNT(*) FROM integration_repositories r JOIN integration_installations i ON i.id = r.installation_id WHERE i.integration_id = ",
     );
     count.push_bind(&id);
-    if let Some(search) = search {
-        count
-            .push(" AND lower(r.full_name || ' ' || COALESCE(r.default_branch, '') || ' ' || CASE WHEN r.is_private THEN 'private' ELSE 'public' END) LIKE ")
-            .push_bind(crate::util::like_contains(&search.to_lowercase())).push(" ESCAPE '\\'");
-    }
+    page.push_search(&mut count, "AND", text);
     let total: i64 = count
         .build_query_scalar()
         .fetch_one(pool)
@@ -951,16 +928,8 @@ pub async fn list_repositories(
         "SELECT r.* FROM integration_repositories r JOIN integration_installations i ON i.id = r.installation_id WHERE i.integration_id = ",
     );
     query.push_bind(&id);
-    if let Some(search) = search {
-        query
-            .push(" AND lower(r.full_name || ' ' || COALESCE(r.default_branch, '') || ' ' || CASE WHEN r.is_private THEN 'private' ELSE 'public' END) LIKE ")
-            .push_bind(crate::util::like_contains(&search.to_lowercase())).push(" ESCAPE '\\'");
-    }
-    query
-        .push(" ORDER BY r.full_name ASC LIMIT ")
-        .push_bind(limit)
-        .push(" OFFSET ")
-        .push_bind(offset);
+    page.push_search(&mut query, "AND", text);
+    page.push_order(&mut query, "r.full_name ASC");
     let rows = query
         .build()
         .fetch_all(pool)
@@ -984,22 +953,13 @@ pub async fn list_source_repositories(
     check_permission(&state.enforcer, &auth.0.role, "integrations", "read").await?;
 
     let pool = &state.db;
-    let limit = params.limit.unwrap_or(100).clamp(1, 100);
-    let offset = params.offset.unwrap_or(0).max(0);
-    let search = params.q.as_deref().map(str::trim).filter(|q| !q.is_empty());
-    let search_sql = "lower(r.full_name || ' ' || COALESCE(r.default_branch, '') || ' ' || i.provider || ' ' || i.host_url)";
+    let page = ListPage::sized(params.q.as_deref(), params.limit, params.offset, 100, 100);
+    let text = "r.full_name || ' ' || COALESCE(r.default_branch, '') || ' ' || i.provider || ' ' || i.host_url";
 
     let mut count = QueryBuilder::<Sqlite>::new(
         "SELECT COUNT(*) FROM integration_repositories r JOIN integration_installations x ON x.id = r.installation_id JOIN integrations i ON i.id = x.integration_id",
     );
-    if let Some(search) = search {
-        count
-            .push(" WHERE ")
-            .push(search_sql)
-            .push(" LIKE ")
-            .push_bind(crate::util::like_contains(&search.to_lowercase()))
-            .push(" ESCAPE '\\'");
-    }
+    page.push_search(&mut count, "WHERE", text);
     let total: i64 = count
         .build_query_scalar()
         .fetch_one(pool)
@@ -1009,19 +969,8 @@ pub async fn list_source_repositories(
     let mut query = QueryBuilder::<Sqlite>::new(
         "SELECT r.*, i.id AS source_integration_id, i.provider AS source_provider, i.host_url AS source_host_url FROM integration_repositories r JOIN integration_installations x ON x.id = r.installation_id JOIN integrations i ON i.id = x.integration_id",
     );
-    if let Some(search) = search {
-        query
-            .push(" WHERE ")
-            .push(search_sql)
-            .push(" LIKE ")
-            .push_bind(crate::util::like_contains(&search.to_lowercase()))
-            .push(" ESCAPE '\\'");
-    }
-    query
-        .push(" ORDER BY r.full_name ASC, r.id ASC LIMIT ")
-        .push_bind(limit)
-        .push(" OFFSET ")
-        .push_bind(offset);
+    page.push_search(&mut query, "WHERE", text);
+    page.push_order(&mut query, "r.full_name ASC, r.id ASC");
     let rows = query
         .build()
         .fetch_all(pool)

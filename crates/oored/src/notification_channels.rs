@@ -20,8 +20,8 @@ use crate::extractors::AuthUser;
 use crate::notification_dispatch::{normalize_slack_identity, parse_slack_mentions};
 use crate::rbac::check_permission;
 use crate::util::{
-    ApiFailure, ApiResult, SqliteRowExt, bad_request, log_internal_err, map_store_error, not_found,
-    now_unix,
+    ApiFailure, ApiResult, ListPage, SqliteRowExt, bad_request, log_internal_err, map_store_error,
+    not_found, now_unix,
 };
 
 pub(crate) fn channel_type(row: &sqlx::sqlite::SqliteRow) -> NotificationChannelType {
@@ -506,9 +506,7 @@ pub async fn list_notification_channels(
 
     let pool = &state.db;
 
-    let limit = params.limit.unwrap_or(20).clamp(1, 100);
-    let offset = params.offset.unwrap_or(0).max(0);
-    let search = params.q.as_deref().map(str::trim).filter(|q| !q.is_empty());
+    let page = ListPage::new(params.q.as_deref(), params.limit, params.offset);
     let order = match params.sort.as_deref() {
         Some("type") => "channel_type",
         Some("status") => "enabled",
@@ -521,15 +519,10 @@ pub async fn list_notification_channels(
         "ASC"
     };
 
-    let push_search = |qb: &mut QueryBuilder<Sqlite>| {
-        if let Some(search) = search {
-            qb.push(" WHERE lower(name || ' ' || channel_type || ' ' || COALESCE(event_filter_json, '')) LIKE ")
-                .push_bind(crate::util::like_contains(&search.to_lowercase())).push(" ESCAPE '\\'");
-        }
-    };
+    let text = "name || ' ' || channel_type || ' ' || COALESCE(event_filter_json, '')";
 
     let mut count = QueryBuilder::<Sqlite>::new("SELECT COUNT(*) FROM notification_channels");
-    push_search(&mut count);
+    page.push_search(&mut count, "WHERE", text);
     let total: i64 = count
         .build_query_scalar()
         .fetch_one(pool)
@@ -537,16 +530,8 @@ pub async fn list_notification_channels(
         .map_err(map_store_error("Failed to list notification channels"))?;
 
     let mut query = QueryBuilder::<Sqlite>::new("SELECT * FROM notification_channels");
-    push_search(&mut query);
-    query
-        .push(" ORDER BY ")
-        .push(order)
-        .push(" ")
-        .push(direction)
-        .push(", id ASC LIMIT ")
-        .push_bind(limit)
-        .push(" OFFSET ")
-        .push_bind(offset);
+    page.push_search(&mut query, "WHERE", text);
+    page.push_order(&mut query, format_args!("{order} {direction}, id ASC"));
 
     let rows = query
         .build()
