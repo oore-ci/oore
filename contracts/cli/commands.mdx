@@ -474,7 +474,11 @@ List builds, newest first, with the ID first.
 | `--status <STATUS>` | Only builds with this status, such as failed or running. |
 | `--workflow <WORKFLOW>` | Only builds of this `.oore.yaml` workflow. |
 | `--commit <SHA>` | Only builds of this commit, by full SHA or prefix. |
-| `--mine` | Only builds you started. |
+| `--trigger <TRIGGER>` | Only builds started this way: manual, api, schedule, push, pull_request or tag_push. Separate several with commas. |
+| `--actor <ACTOR>` | Only builds this person started, by email, or by name for a push. |
+| `--since <WHEN>` | Only builds created since then: how long ago, such as 12h or 7d, or a day in UTC, such as 2026-12-31. |
+| `--before <WHEN>` | Only builds created before then, written like --since. |
+| `--mine` | Only builds you started and those of apps you pinned. |
 | `--limit <LIMIT>` | How many builds to list, newest first. Default `20`. |
 | `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
 | `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
