@@ -36,6 +36,7 @@ jobs:
       website: ${{ steps.filter.outputs.website }}
       linux_cli: ${{ steps.filter.outputs.linux_cli }}
       format: ${{ steps.filter.outputs.format }}
+      docs_pin: ${{ steps.filter.outputs.docs_pin }}
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -86,10 +87,13 @@ jobs:
             # Whatever oxfmt formats. Rust has its own formatter.
             format:
               - '**/*.{md,mdx,json,ts,js,mjs,yaml,yml}'
-            rust:
+            # The unit tests read the YAML examples of the pinned docs. The
+            # whole-release tests do not, so a new pin does not start them.
+            docs_pin:
               - 'tools/docs.commit'
-              - 'tools/release-signing-key.pub'
               - 'tools/checkout-docs.sh'
+            rust:
+              - 'tools/release-signing-key.pub'
               - 'contracts/**'
               - 'crates/**'
               - 'Cargo.toml'
@@ -189,7 +193,7 @@ jobs:
     needs: changes
     # A push to alpha is the merge of a pull request that ran this on the same
     # tree, and the release that it starts needs both Macs at this moment.
-    if: needs.changes.result == 'success' && needs.changes.outputs.rust == 'true' && !(github.event_name == 'push' && github.ref == 'refs/heads/alpha')
+    if: needs.changes.result == 'success' && (needs.changes.outputs.rust == 'true' || needs.changes.outputs.docs_pin == 'true') && !(github.event_name == 'push' && github.ref == 'refs/heads/alpha')
     runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'macos-latest' || vars.RUNNER_MACOS || 'oore-mac' }}
     timeout-minutes: 60
     steps:
@@ -368,7 +372,7 @@ jobs:
         run: |
           problems="$(jq -r --arg on_purpose "$SKIPPED_ON_PURPOSE" '
             .changes.outputs as $changed
-            | {frontend: ["frontend", "format"], whole_release: ["rust"], extracted_web: ["frontend"]} as $filters
+            | {frontend: ["frontend", "format"], rust: ["rust", "docs_pin"], whole_release: ["rust"], extracted_web: ["frontend"]} as $filters
             | to_entries[]
             | .key as $job
             | [($filters[$job] // [$job])[] | $changed[.] // "true"] as $wanted
