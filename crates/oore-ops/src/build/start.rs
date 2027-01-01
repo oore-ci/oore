@@ -7,7 +7,7 @@ use oore_contract::{
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::{calls_to_find_a_build, headline, resolve};
+use super::{calls_to_find_a_build, headline, resolve, resolve_to_end};
 use crate::api::{OpError, Request};
 use crate::args::Id;
 use crate::pipeline::{self, calls_to_find_a_pipeline};
@@ -186,6 +186,7 @@ impl Op for RunBuild {
             text.push_str(&format!(", on {reference}"));
         }
         text.push_str(&format!("\nBuild id: {}\n", build.id));
+        text.push_str(&super::held_line(build).unwrap_or_default());
         if build.rehearsal {
             text.push_str("Nothing is submitted. See what the stores said on the build page.\n");
         }
@@ -221,7 +222,7 @@ impl Op for CancelBuild {
         let path = [
             "v1",
             "builds",
-            &resolve(cx, &self.build_id).await?,
+            &resolve_to_end(cx, &self.build_id).await?,
             "cancel",
         ];
         let answer: CancelBuildResponse = cx.api.read(Request::post(&path, "cancel")).await?;

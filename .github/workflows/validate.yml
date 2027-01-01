@@ -25,7 +25,9 @@ jobs:
   changes:
     name: Detect changes
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
-    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-latest' || vars.RUNNER_LINUX || 'oore-linux' }}
+    # Seconds of work that everything waits for, so not in the queue for our
+    # machines.
+    runs-on: ubuntu-latest
     outputs:
       frontend: ${{ steps.filter.outputs.frontend }}
       docs: ${{ steps.filter.outputs.docs }}
@@ -150,6 +152,7 @@ jobs:
               - '.github/workflows/release.yml'
             linux_cli:
               - 'rust-toolchain.toml'
+              - '.github/actions/setup-rust/**'
               - '.github/workflows/release.yml'
               - 'tools/check-linux-cli-link.sh'
             tooling:
@@ -292,14 +295,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-
-      - name: Read pinned Rust toolchain
-        id: rust-toolchain
-        run: echo "channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
-
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+      - uses: ./.github/actions/setup-rust
         with:
-          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
           targets: x86_64-unknown-linux-musl, aarch64-unknown-linux-musl
 
       - name: Link both Linux targets with the release's tools
@@ -362,7 +359,7 @@ jobs:
     name: ${{ github.event.pull_request.draft && 'Draft, not validated' || 'Required validation' }}
     if: ${{ always() && !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
     needs: [changes, frontend, docs, rust, whole_release, installer, installer_macos, linux_cli, tooling, website, extracted_web]
-    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-latest' || vars.RUNNER_LINUX || 'oore-linux' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     env:
       NEEDS: ${{ toJSON(needs) }}
