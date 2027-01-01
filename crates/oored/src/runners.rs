@@ -29,8 +29,8 @@ use crate::incidents::{self, IncidentInput};
 use crate::rbac::check_permission;
 use crate::token::{generate_token, hash_token};
 use crate::util::{
-    ApiFailure, ApiResult, bad_request, conflict, extract_bearer, forbidden, map_store_error,
-    not_found, now_unix, unauthorized,
+    ApiFailure, ApiResult, ListPage, asc_or_desc, bad_request, conflict, extract_bearer, forbidden,
+    map_store_error, not_found, now_unix, unauthorized,
 };
 
 /// Resolve the pipeline for a currently assigned job. Signing bundles are
@@ -1521,27 +1521,18 @@ pub async fn list_runners(
 
     let pool = &state.db;
 
-    let limit = params.limit.unwrap_or(20).clamp(1, 100);
-    let offset = params.offset.unwrap_or(0).max(0);
-    let search = params.q.as_deref().map(str::trim).filter(|q| !q.is_empty());
+    let page = ListPage::new(params.q.as_deref(), params.limit, params.offset);
     let order = match params.sort.as_deref() {
         Some("name") => "name",
         Some("status") => "status",
         Some("last_heartbeat_at") => "last_heartbeat_at",
         _ => "created_at",
     };
-    let direction = if params.direction.as_deref() == Some("asc") {
-        "ASC"
-    } else {
-        "DESC"
-    };
+    let direction = asc_or_desc(params.direction.as_deref());
 
+    let text = "name || ' ' || id || ' ' || status || ' ' || COALESCE(registered_by, 'embedded') || ' ' || capabilities || ' ' || labels";
     let mut count = QueryBuilder::<Sqlite>::new("SELECT COUNT(*) FROM runners");
-    if let Some(search) = search {
-        count
-            .push(" WHERE lower(name || ' ' || id || ' ' || status || ' ' || COALESCE(registered_by, 'embedded') || ' ' || capabilities || ' ' || labels) LIKE ")
-            .push_bind(crate::util::like_contains(&search.to_lowercase())).push(" ESCAPE '\\'");
-    }
+    page.push_search(&mut count, "WHERE", text);
     let total: i64 = count
         .build_query_scalar()
         .fetch_one(pool)
@@ -1554,20 +1545,8 @@ pub async fn list_runners(
             .map_err(map_store_error("Failed to list runners"))?;
 
     let mut query = QueryBuilder::<Sqlite>::new("SELECT * FROM runners");
-    if let Some(search) = search {
-        query
-            .push(" WHERE lower(name || ' ' || id || ' ' || status || ' ' || COALESCE(registered_by, 'embedded') || ' ' || capabilities || ' ' || labels) LIKE ")
-            .push_bind(crate::util::like_contains(&search.to_lowercase())).push(" ESCAPE '\\'");
-    }
-    query
-        .push(" ORDER BY ")
-        .push(order)
-        .push(" ")
-        .push(direction)
-        .push(", id ASC LIMIT ")
-        .push_bind(limit)
-        .push(" OFFSET ")
-        .push_bind(offset);
+    page.push_search(&mut query, "WHERE", text);
+    page.push_order(&mut query, format_args!("{order} {direction}, id ASC"));
 
     let rows = query
         .build()

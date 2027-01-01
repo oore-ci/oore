@@ -161,12 +161,19 @@ async fn a_rejected_version_is_shown_as_rejected_and_resubmitting_sends_one_subm
     stage.owner.sync_stores(&stage.app).await;
     assert_eq!(stage.apple.version_state(&version), "REJECTED");
 
-    for _ in 0..2 {
-        let answer = stage.owner.release_action(id(&release), "resubmit").await;
-        assert_eq!(
-            answer["state_reason"],
-            "Submitted the version for App Review again"
-        );
+    let sent = "Submitted the version for App Review again";
+    let answer = stage.owner.release_action(id(&release), "resubmit").await;
+    assert_eq!(answer["state_reason"], sent);
+    // Oore may have read the new review state by the time of the second press,
+    // which it then refuses. Either way nothing is sent twice.
+    let (status, again) = stage
+        .owner
+        .try_release_action(id(&release), "resubmit")
+        .await;
+    if status.is_success() {
+        assert_eq!(again["state_reason"], sent);
+    } else {
+        assert_eq!(again["code"], "invalid_release_state", "{again}");
     }
     assert_eq!(stage.apple.version_state(&version), "WAITING_FOR_REVIEW");
     let submissions = stage.apple.submissions(&stage.apple_app);

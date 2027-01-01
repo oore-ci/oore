@@ -20,6 +20,16 @@ pub(crate) fn repository() -> Option<&'static str> {
         .as_deref()
 }
 
+/// Whether the current folder is in a Git repository, known to a host or not.
+pub(crate) fn is_repository() -> bool {
+    Command::new("git")
+        .args(["rev-parse", "--git-dir"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
 /// The path of a remote on its host, without `.git`: every group of a GitLab
 /// project, and both parts of a GitHub one.
 fn full_name(remote: &str) -> Option<&str> {

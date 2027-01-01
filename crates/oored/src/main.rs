@@ -289,19 +289,8 @@ fn read_trimmed_file(path: &std::path::Path) -> Option<String> {
 }
 
 fn resolve_install_root() -> anyhow::Result<PathBuf> {
-    if let Ok(val) = std::env::var("OORE_INSTALL_ROOT") {
-        let trimmed = val.trim();
-        if !trimmed.is_empty() {
-            return Ok(PathBuf::from(trimmed));
-        }
-    }
-
-    if let Some(root) = oore_contract::install_root::install_root_for_current_executable() {
-        return Ok(root);
-    }
-
-    let home = dirs::home_dir().context("could not determine home directory")?;
-    Ok(home.join(".oore"))
+    oore_contract::install_root::resolve(dirs::home_dir())
+        .context("could not determine home directory")
 }
 
 fn refuse_manifest_managed_service_command(

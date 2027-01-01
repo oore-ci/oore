@@ -5275,7 +5275,7 @@ pub struct CreatePipelineRequest {
     pub workflow: Option<String>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct UpdatePipelineRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
