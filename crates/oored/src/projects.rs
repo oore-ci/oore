@@ -201,6 +201,8 @@ fn push_project_filters(
             .push_bind(crate::util::like_contains(search))
             .push(" ESCAPE '\\' OR p.description LIKE ")
             .push_bind(crate::util::like_contains(search))
+            .push(" ESCAPE '\\' OR r.full_name LIKE ")
+            .push_bind(crate::util::like_contains(search))
             .push(" ESCAPE '\\')");
         has_condition = true;
     }
@@ -966,6 +968,30 @@ mod delete_tests;
 mod tests {
     use super::*;
     use crate::storage::{LocalStorageClient, StorageBackend};
+
+    #[tokio::test]
+    async fn an_app_is_found_by_its_repository() {
+        let pool = crate::store::test_db::pool().await;
+        for statement in [
+            "INSERT INTO users (id, email, oidc_subject, role, created_at, updated_at) \
+             VALUES ('u1', 'lead@example.com', 'sub', 'owner', 0, 0)",
+            "INSERT INTO integrations (id, provider, host_url, auth_mode, status, created_by, created_at, updated_at) \
+             VALUES ('i1', 'github', 'https://github.com', 'github_app', 'active', 'u1', 0, 0)",
+            "INSERT INTO integration_installations (id, integration_id, external_id, account_name, account_type, created_at, updated_at) \
+             VALUES ('in1', 'i1', '1', 'acme', 'Organization', 0, 0)",
+            "INSERT INTO integration_repositories (id, installation_id, external_id, full_name, html_url, created_at, updated_at) \
+             VALUES ('r1', 'in1', '1', 'acme/kite-flutter', '', 0, 0)",
+            "INSERT INTO projects (id, name, repository_id, created_by, created_at, updated_at) \
+             VALUES ('p1', 'Kite', 'r1', 'u1', 0, 0), ('p2', 'Coin', NULL, 'u1', 0, 0)",
+        ] {
+            sqlx::query(statement).execute(&pool).await.unwrap();
+        }
+        let mut query = QueryBuilder::<Sqlite>::new(PROJECT_SELECT);
+        push_project_filters(&mut query, None, None, Some("acme/kite-flutter"));
+        let found = query.build().fetch_all(&pool).await.unwrap();
+        let names: Vec<String> = found.iter().map(|row| row.get("name")).collect();
+        assert_eq!(names, ["Kite"]);
+    }
 
     #[tokio::test]
     async fn a_deleted_projects_files_go_even_if_nobody_waits() {
