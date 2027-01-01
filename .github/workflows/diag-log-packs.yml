@@ -19,4 +19,9 @@ jobs:
       - run: |
           ulimit -n; sysctl -n hw.ncpu
           cargo test -p oored --lib --locked --no-run
-          for i in 1 2 3; do date; cargo test -p oored --lib --locked > out.txt 2>&1; code=$?; grep -vE ' ok$' out.txt | grep -E 'DIAG|test result|FAILED|panicked|seconds' | tail -60; if [ $code != 0 ]; then tail -400 out.txt; exit 1; fi; done
+          bin=$(cargo test -p oored --lib --locked --no-run 2>&1 | sed -n 's/.*(\(target.*\))/\1/p; s/.*(\(\/.*\))/\1/p' | tail -1); echo "bin $bin"
+          cd crates/oored; case "$bin" in /*) ;; *) bin="../../$bin";; esac
+          for r in 1 2; do date; pids=; for c in 1 2 3 4 5; do "$bin" every_reader_answers --nocapture > ../../o$r-$c.txt 2>&1 & done
+          "$bin" > ../../o$r-all.txt 2>&1 & wait; done; cd ../..; date
+          for f in o?-*.txt; do echo "== $f"; grep -E 'DIAG (all|too|case. logs)|DIAG last|test result|panicked' $f | tail -4; done
+          if grep -L 'test result: ok' o?-*.txt | grep .; then for f in $(grep -L 'test result: ok' o?-*.txt); do echo "##### $f"; grep -v ' ok$' $f | tail -250; done; exit 1; fi

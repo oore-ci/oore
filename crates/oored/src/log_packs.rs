@@ -787,7 +787,7 @@ mod tests {
             return;
         }
         if kind.is_empty() {
-            if spent.0.elapsed() > Duration::from_secs(230) {
+            if spent.0.elapsed() > Duration::from_secs(390) {
                 let text = format!("{:?}", spent.1);
                 drop(spent);
                 panic!("DIAG too slow: {text}");
@@ -848,7 +848,7 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(0x00e5_10c5);
         // DIAGNOSTIC, to be removed.
         std::thread::spawn(|| {
-            std::thread::sleep(Duration::from_secs(240));
+            std::thread::sleep(Duration::from_secs(400));
             diag("print", 0);
             let pid = std::process::id().to_string();
             let _ = std::process::Command::new("sample")
