@@ -937,6 +937,8 @@ struct LinkRow {
     /// Set while polls are failing; a release blocked by those failures
     /// leaves Blocked on the next poll that goes through.
     failing_since: Option<i64>,
+    /// What the last poll failed with. NULL after one that went through.
+    last_error: Option<String>,
     /// NULL until the first poll with the v0.1.51 state mapping.
     remapped_at: Option<i64>,
     /// Someone chose when to submit this release, so the monitor no longer
@@ -1125,7 +1127,7 @@ async fn advance(
                 }
                 BetaReadiness::Failed(reason) => return Ok(step.fail(reason)),
             }
-            step.may_skip_texts = failing_long(link.failing_since, now_unix());
+            step.may_skip_texts = may_skip_texts(link, now_unix());
             match config.destination {
                 AppStoreDestination::Testflight => {
                     distribute_testflight(asc, &app_id, &build_id, &beta, &config, step).await
@@ -1263,6 +1265,24 @@ fn failing_long(failing_since: Option<i64>, now: i64) -> bool {
     failing_since.is_some_and(|since| now - since >= BLOCK_AFTER_FAILING_SECS)
 }
 
+/// Starts the error of a poll that stopped at a text Apple could not take.
+const TEXTS_FAILED: &str = "Apple could not take the release's texts: ";
+
+fn texts_failed(error: AscError) -> AscError {
+    AscError(format!("{TEXTS_FAILED}{}", error.0), error.1)
+}
+
+/// Whether the release has failed for long, and the last poll did so at its
+/// texts. One that failed elsewhere tells nothing about them: after a long
+/// outage the texts get another try before the release goes on without them.
+fn may_skip_texts(link: &LinkRow, now: i64) -> bool {
+    failing_long(link.failing_since, now)
+        && link
+            .last_error
+            .as_deref()
+            .is_some_and(|error| error.starts_with(TEXTS_FAILED))
+}
+
 async fn distribute_testflight(
     asc: &impl AscApi,
     app_id: &str,
@@ -1278,7 +1298,7 @@ async fn distribute_testflight(
             .await
         {
             if !step.may_skip_texts && error.is_not_about_the_request() {
-                return Err(error);
+                return Err(texts_failed(error));
             }
             warn!(%error, locale = %note.locale, "failed to set TestFlight notes");
             notes_warning = Some(error.0);
@@ -1386,7 +1406,7 @@ async fn distribute_app_store(
             .await
         {
             if !step.may_skip_texts && error.is_not_about_the_request() {
-                return Err(error);
+                return Err(texts_failed(error));
             }
             warn!(%error, locale = %note.locale, "failed to set App Store notes");
             notes_warning = Some(error.0);
@@ -1398,7 +1418,7 @@ async fn distribute_app_store(
     for listing in &config.listing {
         if let Err(error) = asc.set_version_listing(&version_id, listing).await {
             if !step.may_skip_texts && error.is_not_about_the_request() {
-                return Err(error);
+                return Err(texts_failed(error));
             }
             warn!(%error, locale = %listing.locale, "failed to set the App Store listing");
             listing_warning = Some(error.0);
@@ -1803,7 +1823,7 @@ async fn due_links(pool: &SqlitePool) -> sqlx::Result<Vec<LinkRow>> {
     sqlx::query_as::<_, LinkRow>(
         "SELECT l.release_id, l.pipeline_id, l.bundle_id, l.version, l.build_number, l.config,
                 l.stage, l.asc_app_id, l.asc_build_id, l.asc_version_id, l.created_at,
-                r.state AS release_state, r.rollout_fraction, l.failing_since, l.remapped_at,
+                r.state AS release_state, r.rollout_fraction, l.failing_since, l.last_error, l.remapped_at,
                 EXISTS (SELECT 1 FROM submission_schedules s WHERE s.release_id = l.release_id)
                     AS submission_scheduled
          FROM app_store_release_links l
@@ -2683,6 +2703,7 @@ mod tests {
                 release_state: state.as_str().into(),
                 rollout_fraction: fraction,
                 failing_since: None,
+                last_error: None,
                 remapped_at: Some(0),
                 submission_scheduled: false,
             };
@@ -3166,7 +3187,7 @@ mod tests {
         let key = AscError::refused("TestFlight notes creation failed (401 Unauthorized): no");
         for error in [outage.clone(), key] {
             let (step, changes) = distribute(error.clone(), false).await;
-            assert_eq!(step, Err(error));
+            assert_eq!(step, Err(texts_failed(error)));
             assert!(changes.is_empty(), "nothing goes out without its notes");
         }
         let refused = AscError::refused("TestFlight notes creation failed (409): too long");
@@ -3181,6 +3202,29 @@ mod tests {
             5000
         ));
         assert!(failing_long(Some(5000 - BLOCK_AFTER_FAILING_SECS), 5000));
+    }
+
+    /// A long outage ends while Apple still stumbles over the notes: they get
+    /// another try, and only then does the release go on without them.
+    #[tokio::test]
+    async fn texts_are_given_up_only_when_they_were_what_failed_last() {
+        let ctx = MonitorCtx::new().await;
+        let (release, _) = ctx.app_store_release(ReleaseState::Processing, 0.0).await;
+        let fails = async |error: AscError, now: i64| {
+            try_record_poll_error(ctx.deps(), &release.id, &error.0, error.is_refusal(), now)
+                .await
+                .unwrap();
+            ctx.pool
+                .exec("UPDATE app_store_release_links SET next_poll_at = 0")
+                .await;
+            let links = due_links(&ctx.pool).await.unwrap();
+            may_skip_texts(&links[0], now)
+        };
+        let down = || AscError::new("App Store notes failed (503): down");
+        let long = 1000 + BLOCK_AFTER_FAILING_SECS;
+        assert!(!fails(texts_failed(down()), 1000).await, "not for long");
+        assert!(!fails(AscError::new("timeout"), long).await);
+        assert!(fails(texts_failed(down()), long + 1).await);
     }
 
     /// The answer to "submit for review" was lost: Apple has the version in
