@@ -108,6 +108,14 @@ fn render(detail: &BuildDetailResponse) -> String {
             ));
         }
     }
+    if let Some(line) = super::held_line(build) {
+        out.push_str(&format!("\n{line}"));
+    } else if build.status == "queued" {
+        out.push_str(&format!(
+            "\nRun `oore build why {}` to see what it waits for.\n",
+            build.id
+        ));
+    }
     if super::is_failure(&build.status) {
         out.push_str(&format!(
             "\nRun `oore build why {}` to see why.\n",

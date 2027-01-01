@@ -4,8 +4,8 @@ use anyhow::Context;
 use sqlx::{Row, SqlitePool};
 
 use crate::{
-    BootstrapTokenRecord, OidcConfigRecord, OidcSecretRecord, OwnerRecord, SetupSessionRecord,
-    SetupState, SetupStateFile,
+    BootstrapTokenRecord, OidcConfigRecord, OidcSecretRecord, OwnerRecord, RemoteAuthMode,
+    RuntimeMode, SetupSessionRecord, SetupState, SetupStateFile,
 };
 
 /// Loads the setup state, or `None` when the database has no row yet.
@@ -96,6 +96,63 @@ pub async fn load_setup_state<'e>(
         created_at,
         updated_at,
     }))
+}
+
+/// Saves how the instance runs, as setup decides it.
+pub async fn save_instance_preferences<'e>(
+    executor: impl sqlx::Executor<'e, Database = sqlx::Sqlite>,
+    runtime_mode: RuntimeMode,
+    remote_auth_mode: RemoteAuthMode,
+    now: i64,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        "INSERT INTO instance_preferences (id, key_storage_mode, runtime_mode, remote_auth_mode, updated_by, created_at, updated_at)
+         VALUES (1, 'file', ?1, ?2, NULL, ?3, ?3)
+         ON CONFLICT(id) DO UPDATE SET
+            key_storage_mode = excluded.key_storage_mode,
+            runtime_mode = excluded.runtime_mode,
+            remote_auth_mode = excluded.remote_auth_mode,
+            updated_at = excluded.updated_at",
+    )
+    .bind(runtime_mode.to_string())
+    .bind(remote_auth_mode.to_string())
+    .bind(now)
+    .execute(executor)
+    .await
+    .context("failed to save instance preferences")?;
+    Ok(())
+}
+
+/// Saves the trusted proxy sign-in, as setup decides it.
+pub async fn save_trusted_proxy_settings<'e>(
+    executor: impl sqlx::Executor<'e, Database = sqlx::Sqlite>,
+    owner_email: Option<&str>,
+    user_email_header: &str,
+    trusted_proxy_cidrs: &[String],
+    encrypted_shared_secret: Option<&str>,
+    now: i64,
+) -> anyhow::Result<()> {
+    let cidrs_json = serde_json::to_string(trusted_proxy_cidrs)
+        .context("failed to serialize trusted proxy CIDRs")?;
+    sqlx::query(
+        "INSERT INTO trusted_proxy_settings (id, user_email_header, setup_owner_email, trusted_proxy_cidrs_json, encrypted_shared_secret, updated_by, created_at, updated_at)
+         VALUES (1, ?1, ?2, ?3, ?4, NULL, ?5, ?5)
+         ON CONFLICT(id) DO UPDATE SET
+            user_email_header = excluded.user_email_header,
+            setup_owner_email = excluded.setup_owner_email,
+            trusted_proxy_cidrs_json = excluded.trusted_proxy_cidrs_json,
+            encrypted_shared_secret = excluded.encrypted_shared_secret,
+            updated_at = excluded.updated_at",
+    )
+    .bind(user_email_header)
+    .bind(owner_email)
+    .bind(cidrs_json)
+    .bind(encrypted_shared_secret)
+    .bind(now)
+    .execute(executor)
+    .await
+    .context("failed to save trusted proxy settings")?;
+    Ok(())
 }
 
 /// Replaces the setup state row.

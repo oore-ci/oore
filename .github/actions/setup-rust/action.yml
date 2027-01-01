@@ -6,6 +6,10 @@ inputs:
     description: Optional comma-separated rustup components to install
     required: false
     default: ''
+  targets:
+    description: Optional comma-separated targets to install
+    required: false
+    default: ''
 
 runs:
   using: composite
@@ -15,12 +19,23 @@ runs:
       shell: bash
       run: echo "channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
 
+    # Our runner services start without rustup on PATH. The step below then
+    # installs it again, over the one that a job of the machine's other runner
+    # is using: "cargo: Text file busy".
+    - name: Use the rustup of this machine
+      if: runner.environment == 'self-hosted'
+      shell: bash
+      run: |
+        cargo_bin="${CARGO_HOME:-$HOME/.cargo}/bin"
+        if [[ -x "$cargo_bin/rustup" ]]; then echo "$cargo_bin" >> "$GITHUB_PATH"; fi
+
     # Self-hosted hosts have no preinstalled toolchain guarantee. Cargo
     # still reads rust-toolchain.toml, so this only makes sure it exists.
     - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
       with:
         toolchain: ${{ steps.rust-toolchain.outputs.channel }}
         components: ${{ inputs.components }}
+        targets: ${{ inputs.targets }}
 
     # Self-hosted runners reuse a per-runner target directory outside the
     # workspace (checkout's clean would delete target/), so they skip the
