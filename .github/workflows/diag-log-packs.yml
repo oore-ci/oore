@@ -1,0 +1,18 @@
+# TEMPORARY, removed before this pull request is ready: one test on the Mac.
+name: Diagnose log packs
+on:
+  pull_request:
+    branches: [master]
+permissions:
+  contents: read
+jobs:
+  mac:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ${{ vars.RUNNER_MACOS || 'oore-mac' }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+      - run: cargo test -p oored --lib --locked every_reader_answers -- --nocapture

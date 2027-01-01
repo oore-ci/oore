@@ -731,13 +731,17 @@ mod tests {
             page_after = *sequence;
         }
         for path in paths {
+            diag("", 0);
             for accept in ["application/json", "text/plain"] {
                 if accept == "text/plain" && !path.starts_with("logs?") {
                     continue;
                 }
+                let began = std::time::Instant::now();
+                diag(&format!("asked {build} {path} {accept}"), 0);
                 let response = daemon
                     .client
                     .get(format!("{}/v1/builds/{build}/{path}", daemon.base))
+                    .timeout(Duration::from_secs(40))
                     .bearer_auth(token)
                     .header("accept", accept)
                     .send()
@@ -748,12 +752,57 @@ mod tests {
                     .headers()
                     .get("x-oore-log-total")
                     .map(|value| value.to_str().unwrap().to_string());
-                let body = response.text().await.unwrap();
+                let body = match response.text().await {
+                    Ok(body) => body,
+                    Err(error) => panic!("DIAG {build} {path} {accept}: {error:?}"),
+                };
+                diag(
+                    path.split(['=', '&']).next().unwrap(),
+                    began.elapsed().as_micros(),
+                );
                 assert!(status.is_success(), "{path}: {status} {body}");
                 answers.push(format!("{path} {accept} {total:?}\n{body}"));
             }
         }
         answers
+    }
+
+    /// DIAGNOSTIC, to be removed: time spent per kind of request.
+    #[allow(clippy::type_complexity)]
+    fn diag(kind: &str, micros: u128) {
+        use std::collections::BTreeMap;
+        use std::sync::{LazyLock, Mutex};
+        static SPENT: LazyLock<Mutex<(std::time::Instant, BTreeMap<String, (u32, u128, u128)>)>> =
+            LazyLock::new(|| Mutex::new((std::time::Instant::now(), BTreeMap::new())));
+        let mut spent = SPENT.lock().unwrap();
+        if kind == "print" {
+            for (kind, (count, total, max)) in &spent.1 {
+                eprintln!(
+                    "DIAG {kind}: {count} took {} ms, longest {} ms",
+                    total / 1000,
+                    max / 1000
+                );
+            }
+            eprintln!("DIAG all {:?}", spent.0.elapsed());
+            return;
+        }
+        if kind.is_empty() {
+            if spent.0.elapsed() > Duration::from_secs(150) {
+                let text = format!("{:?}", spent.1);
+                drop(spent);
+                panic!("DIAG too slow: {text}");
+            }
+            return;
+        }
+        if let Some(asked) = kind.strip_prefix("asked ") {
+            spent.1.retain(|kind, _| !kind.starts_with("last "));
+            spent.1.insert(format!("last {asked}"), (0, 0, 0));
+            return;
+        }
+        let entry = spent.1.entry(kind.to_string()).or_default();
+        entry.0 += 1;
+        entry.1 += micros;
+        entry.2 = entry.2.max(micros);
     }
 
     async fn assert_same(
@@ -763,6 +812,7 @@ mod tests {
         build: &str,
         when: &str,
     ) {
+        diag(&format!("asked stage {build} {when}"), 0);
         let expected = read_everything(reference, tokens.0, build).await;
         let actual = read_everything(packed, tokens.1, build).await;
         assert_eq!(expected.len(), actual.len());
@@ -796,6 +846,16 @@ mod tests {
     #[tokio::test]
     async fn every_reader_answers_the_same_for_packed_and_unpacked_logs() {
         let mut rng = StdRng::seed_from_u64(0x00e5_10c5);
+        // DIAGNOSTIC, to be removed.
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_secs(170));
+            diag("print", 0);
+            let pid = std::process::id().to_string();
+            let _ = std::process::Command::new("sample")
+                .args([pid.as_str(), "2", "-mayDie", "-file", "/dev/stdout"])
+                .status();
+            std::process::exit(1);
+        });
         let sizes = [
             0,
             1,
@@ -858,6 +918,8 @@ mod tests {
             pack_all(&packed.pool).await;
             assert_eq!(counts(&packed.pool, build).await.0, 0, "{build}");
             assert_same(&reference, &packed, tokens, build, "packed again").await;
+            eprintln!("DIAG {build} {size}");
+            diag("print", 0);
         }
 
         let marker: (i64, i64) = sqlx::query_as(
