@@ -356,7 +356,10 @@ jobs:
       revision: ${{ github.sha }}
 
   required:
-    name: Required validation
+    # GitHub counts a skipped check as passed. A draft's skipped gate must not
+    # carry the required name, or the pull request could merge, once ready,
+    # before its checks have run.
+    name: ${{ github.event.pull_request.draft && 'Draft, not validated' || 'Required validation' }}
     if: ${{ always() && !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
     needs: [changes, frontend, docs, rust, whole_release, installer, installer_macos, linux_cli, tooling, website, extracted_web]
     runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-latest' || vars.RUNNER_LINUX || 'oore-linux' }}
