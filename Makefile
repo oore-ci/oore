@@ -43,6 +43,9 @@ PAGES_COMMIT_HASH ?=
 PAGES_COMMIT_MESSAGE ?=
 RELEASE_INDEX_SOURCE ?= dist/github-releases.json
 RELEASE_INDEX_OUTPUT ?= dist/release-index
+# Not a link to update. Installed CLIs and web servers recorded this name and
+# refuse an index whose download URLs name another repository. GitHub redirects
+# it to wherever the repository lives.
 RELEASE_INDEX_REPOSITORY ?= oore-ci/oore.build
 WEB_RELEASE_ENTRY ?= tools/web/oore-web.js
 # Local development may use a sibling checkout. Releases only consume artifacts.
