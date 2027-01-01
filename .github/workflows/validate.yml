@@ -35,6 +35,7 @@ jobs:
       tooling: ${{ steps.filter.outputs.tooling }}
       website: ${{ steps.filter.outputs.website }}
       linux_cli: ${{ steps.filter.outputs.linux_cli }}
+      format: ${{ steps.filter.outputs.format }}
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -62,6 +63,7 @@ jobs:
               - 'tools/release-signing-key.pub'
               - 'tools/compile-web-release-launchers.sh'
               - 'bun.lock'
+              - 'bunfig.toml'
               - 'package.json'
               - '.oxfmtrc.json'
               - '.oxlintrc.json'
@@ -81,8 +83,12 @@ jobs:
               - '.github/workflows/release.yml'
               - 'Makefile'
               - '.github/workflows/validate.yml'
+            # Whatever oxfmt formats. Rust has its own formatter.
+            format:
+              - '**/*.{md,mdx,json,ts,js,mjs,yaml,yml}'
             rust:
               - 'tools/docs.commit'
+              - 'tools/release-signing-key.pub'
               - 'tools/checkout-docs.sh'
               - 'contracts/**'
               - 'crates/**'
@@ -101,6 +107,7 @@ jobs:
               - 'crates/oore-cli-ui/**'
               - 'crates/oore-contract/**'
               - 'crates/oore-google-play/**'
+              - 'crates/oore-import/**'
               - 'crates/oore-ops/**'
               - 'crates/oore-runner/**'
               - 'Cargo.toml'
@@ -144,6 +151,9 @@ jobs:
             tooling:
               - 'scripts/**'
               - 'tools/**'
+              - 'docker/**'
+              - 'bun.lock'
+              - 'package.json'
               - 'Makefile'
               - 'rust-toolchain.toml'
               - '.github/**'
@@ -151,7 +161,7 @@ jobs:
   frontend:
     name: Frontend
     needs: changes
-    if: needs.changes.result == 'success' && needs.changes.outputs.frontend == 'true'
+    if: needs.changes.result == 'success' && (needs.changes.outputs.frontend == 'true' || needs.changes.outputs.format == 'true')
     runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-latest' || vars.RUNNER_LINUX || 'oore-linux' }}
     timeout-minutes: 20
     steps:
@@ -164,6 +174,7 @@ jobs:
         run: make format-check
 
       - name: Check the standalone runtime
+        if: needs.changes.outputs.frontend == 'true'
         run: make lint-web-runtime test-web-runtime
 
   docs:
@@ -347,21 +358,25 @@ jobs:
     runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-latest' || vars.RUNNER_LINUX || 'oore-linux' }}
     timeout-minutes: 5
     env:
-      CHANGES_RESULT: ${{ needs.changes.result }}
-      FRONTEND_RESULT: ${{ needs.frontend.result }}
-      DOCS_RESULT: ${{ needs.docs.result }}
-      RUST_RESULT: ${{ needs.rust.result }}
-      WHOLE_RELEASE_RESULT: ${{ needs.whole_release.result }}
-      INSTALLER_RESULT: ${{ needs.installer.result }}
-      INSTALLER_MACOS_RESULT: ${{ needs.installer_macos.result }}
-      EXTRACTED_WEB_RESULT: ${{ needs.extracted_web.result }}
-      WEBSITE_RESULT: ${{ needs.website.result }}
-      TOOLING_RESULT: ${{ needs.tooling.result }}
-      LINUX_CLI_RESULT: ${{ needs.linux_cli.result }}
+      NEEDS: ${{ toJSON(needs) }}
+      # The pull request that an alpha push merges ran the Rust jobs already.
+      SKIPPED_ON_PURPOSE: ${{ github.event_name == 'push' && github.ref == 'refs/heads/alpha' && 'rust whole_release' || '' }}
     steps:
+      # A job may be skipped only when no file it checks has changed.
+      # tools/validate-gate.test.ts runs this script.
       - name: Evaluate path-aware validation
         run: |
-          test "$CHANGES_RESULT" = success
-          for result in "$FRONTEND_RESULT" "$DOCS_RESULT" "$RUST_RESULT" "$WHOLE_RELEASE_RESULT" "$INSTALLER_RESULT" "$INSTALLER_MACOS_RESULT" "$TOOLING_RESULT" "$LINUX_CLI_RESULT" "$WEBSITE_RESULT" "$EXTRACTED_WEB_RESULT"; do
-            case "$result" in success|skipped) ;; *) exit 1 ;; esac
-          done
+          problems="$(jq -r --arg on_purpose "$SKIPPED_ON_PURPOSE" '
+            .changes.outputs as $changed
+            | {frontend: ["frontend", "format"], whole_release: ["rust"], extracted_web: ["frontend"]} as $filters
+            | to_entries[]
+            | .key as $job
+            | [($filters[$job] // [$job])[] | $changed[.] // "true"] as $wanted
+            | (.value.result == "success"
+               or (.value.result == "skipped"
+                   and (($wanted | all(. == "false")) or ($on_purpose | split(" ") | index([$job])))))
+            | not
+            | select(.)
+            | "\($job) is needed for these files and did not pass"
+          ' <<<"$NEEDS")"
+          [[ -z "$problems" ]] || { echo "$problems"; exit 1; }
