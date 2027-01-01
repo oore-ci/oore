@@ -186,6 +186,7 @@ impl Op for RunBuild {
             text.push_str(&format!(", on {reference}"));
         }
         text.push_str(&format!("\nBuild id: {}\n", build.id));
+        text.push_str(&super::held_line(build).unwrap_or_default());
         if build.rehearsal {
             text.push_str("Nothing is submitted. See what the stores said on the build page.\n");
         }

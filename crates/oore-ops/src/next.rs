@@ -256,6 +256,7 @@ impl NextSteps {
         Err(OpError::new(
             "app_required",
             format!("There are several apps, so say which one:{names}"),
-        ))
+        )
+        .with_hint("Pass one of them as the app, as listed."))
     }
 }

@@ -902,6 +902,11 @@ enum BuildSubcommand {
     Why(build_logs::BuildWhyArgs),
     #[command(about = CancelBuild::META.about)]
     Cancel(ops::OpArgs<CancelBuild>),
+    /// Let a build that waits for approval run. Asks in a terminal, so a
+    /// script or an agent cannot answer for you.
+    Approve(approval_commands::BuildApproveArgs),
+    /// Refuse a build that waits for approval. It ends without running.
+    Reject(approval_commands::BuildRejectArgs),
     #[command(about = RerunBuild::META.about)]
     Rerun(ops::OpArgs<RerunBuild>),
     #[command(about = RetryStep::META.about)]
@@ -11927,6 +11932,8 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             BuildSubcommand::Logs(args) => block_on(build_logs::handle_build_logs(args)),
             BuildSubcommand::Why(args) => block_on(build_logs::handle_build_why(args)),
             BuildSubcommand::Cancel(args) => block_on(ops::run(args)),
+            BuildSubcommand::Approve(args) => block_on(approval_commands::approve_build(args)),
+            BuildSubcommand::Reject(args) => block_on(approval_commands::reject_build(args)),
             BuildSubcommand::Rerun(args) => block_on(ops::run(args)),
             BuildSubcommand::RetryStep(args) => block_on(ops::run(args)),
             BuildSubcommand::Send(args) => block_on(ops::run(args)),

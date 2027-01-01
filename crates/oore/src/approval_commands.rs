@@ -1,14 +1,20 @@
-//! `oore approval list|approve|deny`: answer the calls that tokens may make
-//! only once a person says yes, without the web UI.
+//! `oore approval list|approve|deny` and `oore build approve|reject`: answer
+//! what waits for a person, without the web UI. That is the calls that tokens
+//! may make only once a person says yes, and the builds a pipeline holds.
 
 use std::io::{IsTerminal as _, Write as _};
 
 use clap::{Args, Subcommand};
-use oore_contract::{ApprovalRequest, ApprovalRequestStatus, ListApprovalRequestsResponse};
+use oore_contract::{
+    ApprovalRequest, ApprovalRequestStatus, Build, BuildApprovalRequest, BuildApprovalResponse,
+    InboxItem, InboxItemKind, InboxResponse, ListApprovalRequestsResponse,
+};
+use oore_ops::args::Id;
+use oore_ops::build::{ShowBuild, headline, is_held};
 
 use crate::admin_api::{api_url, call, confirm, decode, format_time, get, get_all, print_table};
 use crate::build_commands::{Api, ApiConnectionArgs};
-use crate::cli_contract::{CliError, print_json};
+use crate::cli_contract::{CliError, exit, print_json};
 
 #[derive(Debug, Args)]
 pub(crate) struct ApprovalArgs {
@@ -18,7 +24,8 @@ pub(crate) struct ApprovalArgs {
 
 #[derive(Debug, Subcommand)]
 enum ApprovalSubcommand {
-    /// List the calls that wait for a person. A token sees its own.
+    /// List the builds and the calls of tokens that wait for a person. A token
+    /// sees its own calls.
     List(ListArgs),
     /// Let a waiting call run once, as the token that asked. Asks in a
     /// terminal, so a script or an agent cannot answer for you.
@@ -29,14 +36,57 @@ enum ApprovalSubcommand {
 
 #[derive(Debug, Args)]
 struct ListArgs {
-    /// Include answered and expired requests.
+    /// Include answered and expired calls.
     #[arg(long)]
     all: bool,
 
     #[command(flatten)]
     connection: ApiConnectionArgs,
 
-    /// Print the daemon's response as JSON.
+    /// Print the calls as the daemon answers them, and the builds under
+    /// `builds`, as JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct BuildApproveArgs {
+    /// The build: its ID, its number as Oore shows it (12, or Kite#12 when
+    /// several apps have one), or latest.
+    #[arg(value_name = "BUILD")]
+    build: Id,
+
+    /// Why, kept with the build.
+    #[arg(long, value_name = "TEXT")]
+    reason: Option<String>,
+
+    #[command(flatten)]
+    connection: ApiConnectionArgs,
+
+    /// Print the answered build as JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct BuildRejectArgs {
+    /// The build: its ID, its number as Oore shows it (12, or Kite#12 when
+    /// several apps have one), or latest.
+    #[arg(value_name = "BUILD")]
+    build: Id,
+
+    /// Why, kept with the build.
+    #[arg(long, value_name = "TEXT")]
+    reason: Option<String>,
+
+    /// Do not ask. Required when no terminal is attached.
+    #[arg(long, short = 'y')]
+    yes: bool,
+
+    #[command(flatten)]
+    connection: ApiConnectionArgs,
+
+    /// Print the answered build as JSON.
     #[arg(long)]
     json: bool,
 }
@@ -75,11 +125,7 @@ pub(crate) async fn handle(args: ApprovalArgs) -> anyhow::Result<()> {
     match args.command {
         ApprovalSubcommand::List(args) => list(args).await,
         ApprovalSubcommand::Approve(args) => {
-            if !std::io::stdin().is_terminal() {
-                return Err(CliError::usage("a person approves this, in a terminal")
-                    .with_hint("Or open Approvals in Oore.")
-                    .into());
-            }
+            needs_a_terminal()?;
             let api = Api::connect(&args.connection)?;
             decide(&api, &args.approval_request_id, true, false, args.json).await
         }
@@ -90,38 +136,154 @@ pub(crate) async fn handle(args: ApprovalArgs) -> anyhow::Result<()> {
     }
 }
 
+/// An agent or a script must not approve for a person.
+fn needs_a_terminal() -> anyhow::Result<()> {
+    if std::io::stdin().is_terminal() {
+        return Ok(());
+    }
+    Err(CliError::usage("a person approves this, in a terminal")
+        .with_hint("Or open Approvals in Oore.")
+        .into())
+}
+
+pub(crate) async fn approve_build(args: BuildApproveArgs) -> anyhow::Result<()> {
+    needs_a_terminal()?;
+    let api = Api::connect(&args.connection)?;
+    answer_build(&api, args.build, true, args.reason, false, args.json).await
+}
+
+pub(crate) async fn reject_build(args: BuildRejectArgs) -> anyhow::Result<()> {
+    let api = Api::connect(&args.connection)?;
+    answer_build(&api, args.build, false, args.reason, args.yes, args.json).await
+}
+
+async fn answer_build(
+    api: &Api,
+    build_id: Id,
+    approve: bool,
+    reason: Option<String>,
+    yes: bool,
+    json: bool,
+) -> anyhow::Result<()> {
+    let build = crate::ops::answer(api, &ShowBuild { build_id })
+        .await?
+        .build;
+    if !is_held(&build) {
+        return Err(CliError::new(
+            exit::FAILED,
+            "not_awaiting_approval",
+            format!("{}. It does not wait for approval.", headline(&build)),
+        )
+        .with_hint("See what waits with `oore approval list`.")
+        .into());
+    }
+    // With --json, stderr is for the error object alone, unless it asks.
+    if !json || (!yes && std::io::stdin().is_terminal()) {
+        let _ = write!(std::io::stderr(), "{}", describe_build(&build));
+    }
+    let (question, verb) = match approve {
+        true => ("Let this build run?", "approve"),
+        false => ("Reject this build? It ends without running.", "reject"),
+    };
+    confirm(yes, question)?;
+    let url = api_url(api, &["builds", &build.id, verb])?;
+    let body = serde_json::to_value(BuildApprovalRequest { reason })?;
+    let what = format!("build {verb}");
+    let answered = call(api, reqwest::Method::POST, url, Some(&body), &what).await?;
+    if json {
+        return print_json(&answered);
+    }
+    let build = decode::<BuildApprovalResponse>(&answered, &what)?.build;
+    println!("{}", headline(&build));
+    if approve {
+        println!("Follow it with `oore build watch {}`.", build.id);
+    }
+    Ok(())
+}
+
+/// What a person needs to decide on a build. Branches, titles and names come
+/// from whoever pushed.
+fn describe_build(build: &Build) -> String {
+    let context = build.context.as_ref();
+    let fields = [
+        ("App", context.and_then(|c| c.project_name.as_deref())),
+        ("Pipeline", context.and_then(|c| c.pipeline_name.as_deref())),
+        ("Workflow", build.workflow.as_deref()),
+        ("Branch", build.branch.as_deref()),
+        ("Commit", build.commit_sha.as_deref()),
+        ("Title", build.commit_title.as_deref()),
+        ("Started by", build.trigger_actor.as_deref()),
+    ];
+    let mut text = format!("{}\n", headline(build));
+    for (label, value) in fields {
+        if let Some(value) = value.map(one_line).filter(|value| !value.is_empty()) {
+            text.push_str(&format!("  {label:<10} {value}\n"));
+        }
+    }
+    text
+}
+
+/// The builds this person may let go.
+async fn held_builds(api: &Api) -> anyhow::Result<Vec<InboxItem>> {
+    let request = api.client.get(api.url("/v1/users/me/inbox"));
+    let inbox: Option<InboxResponse> = api.send_unless_forbidden(request, "inbox").await?;
+    let mut items = inbox.map(|inbox| inbox.items).unwrap_or_default();
+    items.retain(|item| item.kind == InboxItemKind::Approval && item.build_id.is_some());
+    Ok(items)
+}
+
 async fn list(args: ListArgs) -> anyhow::Result<()> {
     let api = Api::connect(&args.connection)?;
     let mut url = api_url(&api, &["approval-requests"])?;
     let status = if args.all { "all" } else { "pending" };
     url.query_pairs_mut().append_pair("status", status);
     let what = "approval request list";
-    let response = get_all(&api, url, "approval_requests", what).await?;
+    let mut response = get_all(&api, url, "approval_requests", what).await?;
+    let builds = held_builds(&api).await?;
     if args.json {
+        response["builds"] = serde_json::to_value(&builds)?;
         return print_json(&response);
     }
     let found: ListApprovalRequestsResponse = decode(&response, what)?;
-    if found.approval_requests.is_empty() {
+    if found.approval_requests.is_empty() && builds.is_empty() {
         println!("Nothing waits for approval.");
         return Ok(());
     }
-    let rows: Vec<Vec<String>> = found
-        .approval_requests
-        .iter()
-        .map(|request| {
-            vec![
-                request.id.clone(),
-                request.status.as_str().to_string(),
-                one_line(&request.summary),
-                one_line(request.project_name.as_deref().unwrap_or("-")),
-                one_line(&request.token_name),
-                format_time(Some(request.created_at)),
-            ]
-        })
-        .collect();
-    let header = ["ID", "STATUS", "CALL", "APP", "TOKEN", "ASKED"];
+    let mut rows: Vec<Vec<String>> = builds.iter().map(build_row).collect();
+    let calls = found.approval_requests.iter().map(|request| {
+        vec![
+            request.id.clone(),
+            request.status.as_str().to_string(),
+            one_line(&request.summary),
+            one_line(request.project_name.as_deref().unwrap_or("-")),
+            one_line(&request.token_name),
+            format_time(Some(request.created_at)),
+        ]
+    });
+    rows.extend(calls);
+    let header = ["ID", "STATUS", "REQUEST", "APP", "TOKEN", "ASKED"];
     print_table(&header, &rows);
+    if !builds.is_empty() {
+        println!("\nAnswer a build with `oore build approve <ID>` or `oore build reject <ID>`.");
+    }
     Ok(())
+}
+
+fn build_row(item: &InboxItem) -> Vec<String> {
+    let title = item.title.strip_suffix(" waits for your approval");
+    let title = title.unwrap_or(&item.title);
+    let what = match item.detail.is_empty() {
+        true => title.to_string(),
+        false => format!("{title}, {}", item.detail),
+    };
+    vec![
+        item.build_id.clone().unwrap_or_default(),
+        "pending".to_string(),
+        one_line(&what),
+        one_line(&item.project_name),
+        "-".to_string(),
+        format_time(Some(item.at)),
+    ]
 }
 
 /// Text from whoever holds the token, without what could fake what is asked:
@@ -266,5 +428,19 @@ mod tests {
         assert!(message.ends_with("Gone [2K"), "{message:?}");
         let failed = json!({"status": "failed", "result": {"status": 409, "body": {}}});
         assert!(outcome(&request(failed)).is_err());
+    }
+
+    #[test]
+    fn a_waiting_build_is_listed_by_what_it_is() {
+        let item: InboxItem = serde_json::from_value(json!({
+            "id": "approval:b1", "kind": "approval", "build_id": "b1", "at": 0,
+            "title": "Build #12 waits for your approval", "detail": "Android · main\u{1b}[2K",
+            "project_id": "p1", "project_name": "Kite",
+        }))
+        .unwrap();
+        let row = build_row(&item);
+        assert_eq!(row[0], "b1");
+        assert_eq!(row[2], "Build #12, Android · main [2K");
+        assert_eq!(row[3], "Kite");
     }
 }

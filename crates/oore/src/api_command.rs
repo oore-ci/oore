@@ -139,7 +139,8 @@ fn fill_path(template: &str, params: &BTreeMap<String, String>) -> anyhow::Resul
 /// The operation with this ID, or an error that names those that fit.
 fn operation(id: &str) -> anyhow::Result<&'static Operation> {
     contract::operation(id).ok_or_else(|| {
-        let found = crate::find_command::find(&crate::help::command(), &id.replace('_', " "), 20);
+        let found =
+            crate::find_command::find(&crate::help::command(), &id.replace('_', " "), usize::MAX);
         let close: Vec<&str> = found
             .iter()
             .filter_map(|found| found.command.strip_prefix("oore api "))

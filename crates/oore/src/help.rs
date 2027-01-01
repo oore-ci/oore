@@ -130,6 +130,10 @@ const EXAMPLES: &[(&str, &[&str])] = &[
         "build install-link",
         &["oore build install-link latest --platform android"],
     ),
+    (
+        "build approve",
+        &["oore build approve 12", "oore build approve Kite#12"],
+    ),
     ("build share", &["oore build share latest --group QA"]),
     (
         "secret set",
