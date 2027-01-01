@@ -5,7 +5,7 @@ use crate::harness::Oore;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_fresh_daemon_is_set_up_with_a_token_and_its_owner_creates_an_app() {
-    let oore = Oore::start().await;
+    let oore = Oore::start_from_nothing().await;
     let before = oore.api().setup_status().await;
     assert_eq!(before["state"], "bootstrap_pending");
     assert_eq!(before["is_configured"], false);
@@ -28,7 +28,7 @@ async fn a_fresh_daemon_is_set_up_with_a_token_and_its_owner_creates_an_app() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_first_local_sign_in_finishes_setup_and_nobody_else_gets_in() {
-    let oore = Oore::start().await;
+    let oore = Oore::start_from_nothing().await;
 
     let owner = oore.sign_in_owner().await;
 
