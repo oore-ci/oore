@@ -61,6 +61,17 @@ const EXAMPLES: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "pipeline update",
+        &[
+            "oore pipeline update Kite/Nightly --disable",
+            "oore pipeline update Kite/Release --config-file .oore.release.yaml",
+        ],
+    ),
+    (
+        "runner update",
+        &["oore runner update \"Mac mini\" --labels release,xcode-26 --max-builds 2"],
+    ),
+    (
         "import",
         &[
             "oore import",
