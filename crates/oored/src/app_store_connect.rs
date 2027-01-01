@@ -41,6 +41,12 @@ impl AscError {
         self.1
     }
 
+    /// Whether every other call would fail as well: Apple could not be
+    /// reached, asked to wait, or did not take the key.
+    pub fn is_not_about_the_request(&self) -> bool {
+        !self.is_refusal() || self.0.contains(" failed (401 ")
+    }
+
     /// Whether App Store Connect answered 404.
     fn is_not_found(&self) -> bool {
         self.0.contains(" failed (404 ")
@@ -167,6 +173,18 @@ pub fn version_is_editable(state: &str) -> bool {
 /// take a new version string instead of a second version being created.
 const EDITABLE_VERSION_STATES: &str =
     "PREPARE_FOR_SUBMISSION,DEVELOPER_REJECTED,REJECTED,METADATA_REJECTED,INVALID_BINARY";
+
+/// Whether a version in `state` has been released.
+fn version_is_released(state: &str) -> bool {
+    matches!(
+        state,
+        "PROCESSING_FOR_DISTRIBUTION"
+            | "PROCESSING_FOR_APP_STORE"
+            | "READY_FOR_DISTRIBUTION"
+            | "READY_FOR_SALE"
+            | "PREORDER_READY_FOR_SALE"
+    )
+}
 
 /// Version states that mean the version is already with App Review.
 fn version_is_submitted(state: &str) -> bool {
@@ -741,8 +759,53 @@ impl<'a> AppStoreConnect<'a> {
     }
 
     /// Releases an approved version that waits for the developer
-    /// (`PENDING_DEVELOPER_RELEASE`) or for its scheduled date.
+    /// (`PENDING_DEVELOPER_RELEASE`) or for its scheduled date. Fine when it
+    /// is released already: Apple's answer to an earlier try may be lost.
     pub async fn release_version(&self, version_id: &str) -> AscResult<()> {
+        let asked = self.request_release(version_id).await;
+        self.unless_version_is(version_id, version_is_released, asked)
+            .await
+    }
+
+    /// [`AscApi::submit_for_review`] for a person who asked for it: no error
+    /// when the version is with App Review after all.
+    pub async fn resubmit(
+        &self,
+        app_id: &str,
+        version_id: &str,
+        cancel_previous: bool,
+    ) -> AscResult<()> {
+        let mut asked = self
+            .submit_for_review(app_id, version_id, cancel_previous)
+            .await;
+        // The other submission is out of the way; nothing was submitted yet.
+        if matches!(&asked, Err(error) if error.0 == CANCELED_PREVIOUS_SUBMISSION) {
+            asked = self
+                .submit_for_review(app_id, version_id, cancel_previous)
+                .await;
+        }
+        self.unless_version_is(version_id, version_is_submitted, asked)
+            .await
+    }
+
+    /// `asked`, but no error when the version is where the request was to
+    /// take it.
+    async fn unless_version_is(
+        &self,
+        version_id: &str,
+        there: impl Fn(&str) -> bool,
+        asked: AscResult<()>,
+    ) -> AscResult<()> {
+        let Err(error) = asked else {
+            return Ok(());
+        };
+        match self.version_state(version_id).await {
+            Ok(state) if there(&state) => Ok(()),
+            _ => Err(error),
+        }
+    }
+
+    async fn request_release(&self, version_id: &str) -> AscResult<()> {
         self.post(
             "App Store version release",
             "/v1/appStoreVersionReleaseRequests",
@@ -776,8 +839,15 @@ impl<'a> AppStoreConnect<'a> {
     }
 
     /// Takes the version out of App Review by canceling the review
-    /// submission that holds it (a developer reject).
+    /// submission that holds it (a developer reject). Fine when it is out of
+    /// review already: Apple's answer to an earlier try may be lost.
     pub async fn cancel_review(&self, app_id: &str, version_id: &str) -> AscResult<()> {
+        let asked = self.cancel_submission_of(app_id, version_id).await;
+        self.unless_version_is(version_id, |state| state == "DEVELOPER_REJECTED", asked)
+            .await
+    }
+
+    async fn cancel_submission_of(&self, app_id: &str, version_id: &str) -> AscResult<()> {
         let submissions: ListEnvelope = self
             .get(
                 "Review submission lookup",

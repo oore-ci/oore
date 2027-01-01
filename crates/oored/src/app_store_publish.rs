@@ -22,8 +22,8 @@ use tracing::{error, info, warn};
 
 use crate::AppState;
 use crate::app_store_connect::{
-    AppStoreConnect, AscApi, AscBetaDetail, AscError, BuildProcessing,
-    CANCELED_PREVIOUS_SUBMISSION, phased_release_fraction, version_is_editable,
+    AppStoreConnect, AscApi, AscBetaDetail, AscError, BuildProcessing, phased_release_fraction,
+    version_is_editable,
 };
 use crate::app_store_screenshots::{self, Screenshots};
 use crate::apple_api::AppleApiCredentials;
@@ -960,6 +960,10 @@ struct Step {
     store_status: Option<String>,
     /// Apple's phased release state and day, when this pass read them.
     phased: Option<(Option<String>, Option<i64>)>,
+    /// Whether to go on without notes and store listings that Apple could not
+    /// take now. A short outage only delays them; a long one must not hold
+    /// the release for good.
+    may_skip_texts: bool,
 }
 
 impl Step {
@@ -992,6 +996,52 @@ fn gave_up_discovery(link: &LinkRow, now: i64) -> Option<Step> {
             link.version, link.build_number
         ))
     })
+}
+
+/// Apple's IDs of the builds of a release's version that Oore sent to the App
+/// Store after it. None for a release that is halfway through the version's
+/// screenshots: only it can finish them, and nothing is submitted until it does.
+async fn newer_builds(pool: &SqlitePool, release_id: &str) -> sqlx::Result<Vec<String>> {
+    sqlx::query_scalar(
+        "SELECT newer.asc_build_id FROM app_store_release_links newer
+         JOIN app_store_release_links this ON this.release_id = ?1
+         WHERE newer.bundle_id = this.bundle_id AND newer.version = this.version
+           AND json_extract(newer.config, '$.destination') = 'app_store'
+           AND newer.asc_build_id <> this.asc_build_id
+           AND (newer.created_at, newer.rowid) > (this.created_at, this.rowid)
+           AND NOT EXISTS (SELECT 1 FROM app_store_screenshot_changes WHERE release_id = ?1)",
+    )
+    .bind(release_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// Whether a newer build has the release's version, so it is no longer its.
+/// That happens when the release failed for a while and the newer one did not.
+async fn newer_build_attached(
+    pool: &SqlitePool,
+    asc: &AppStoreConnect<'_>,
+    release_id: &str,
+    version_id: &str,
+) -> Result<bool, AscError> {
+    let newer = newer_builds(pool, release_id)
+        .await
+        .map_err(|error| AscError::new(error.to_string()))?;
+    if newer.is_empty() {
+        return Ok(false);
+    }
+    let attached = asc.version_build_id(version_id).await?;
+    Ok(attached.is_some_and(|attached| newer.contains(&attached)))
+}
+
+fn superseded(mut step: Step, version: &str) -> Step {
+    step.stage = Some(Stage::Done);
+    step.transition = Some((
+        ReleaseState::Complete,
+        Some(1.0),
+        format!("Superseded: another build is attached to version {version} now"),
+    ));
+    step
 }
 
 /// Sets the build's screenshots on the App Store version. Returns whether
@@ -1075,35 +1125,41 @@ async fn advance(
                 }
                 BetaReadiness::Failed(reason) => return Ok(step.fail(reason)),
             }
+            step.may_skip_texts = failing_long(link.failing_since, now_unix());
             match config.destination {
                 AppStoreDestination::Testflight => {
                     distribute_testflight(asc, &app_id, &build_id, &beta, &config, step).await
                 }
                 AppStoreDestination::AppStore => {
-                    let mut version_id = link.asc_version_id.clone();
+                    let version_id = match link.asc_version_id.clone() {
+                        Some(id) => id,
+                        None => asc.find_or_create_version(&app_id, &link.version).await?,
+                    };
+                    step.asc_version_id = Some(version_id.clone());
+                    if newer_build_attached(pool, asc, &link.release_id, &version_id).await? {
+                        return Ok(superseded(step, &link.version));
+                    }
                     if let Some(screenshots) = screenshots {
-                        let id = match version_id {
-                            Some(id) => id,
-                            None => asc.find_or_create_version(&app_id, &link.version).await?,
-                        };
-                        step.asc_version_id = Some(id.clone());
                         let version = app_store_screenshots::Version {
                             pool,
-                            id: &id,
+                            id: &version_id,
                             release_id: &link.release_id,
                         };
                         if !set_screenshots(asc, &version, screenshots).await? {
                             step.next_poll_in = 1;
                             return Ok(step);
                         }
-                        version_id = Some(id);
+                        // With its set whole again it is a release like any other.
+                        if newer_build_attached(pool, asc, &link.release_id, &version_id).await? {
+                            return Ok(superseded(step, &link.version));
+                        }
                     }
                     distribute_app_store(
                         asc,
                         &app_id,
                         &build_id,
                         &link.version,
-                        version_id,
+                        Some(version_id),
                         &config,
                         step,
                     )
@@ -1165,16 +1221,7 @@ async fn follow_review(
             .await?
             .is_some_and(|attached| attached != *build_id)
     {
-        step.stage = Some(Stage::Done);
-        step.transition = Some((
-            ReleaseState::Complete,
-            Some(1.0),
-            format!(
-                "Superseded: another build is attached to version {} now",
-                link.version
-            ),
-        ));
-        return Ok(step);
+        return Ok(superseded(step, &link.version));
     }
     let mut version_state = asc.version_state(&version_id).await?;
     // Oore submits the version itself: a version still waiting for a
@@ -1211,6 +1258,11 @@ async fn follow_review(
     Ok(step)
 }
 
+/// Whether polls have failed for so long that a release says so.
+fn failing_long(failing_since: Option<i64>, now: i64) -> bool {
+    failing_since.is_some_and(|since| now - since >= BLOCK_AFTER_FAILING_SECS)
+}
+
 async fn distribute_testflight(
     asc: &impl AscApi,
     app_id: &str,
@@ -1225,6 +1277,9 @@ async fn distribute_testflight(
             .set_beta_whats_new(build_id, &note.locale, &note.whats_new)
             .await
         {
+            if !step.may_skip_texts && error.is_not_about_the_request() {
+                return Err(error);
+            }
             warn!(%error, locale = %note.locale, "failed to set TestFlight notes");
             notes_warning = Some(error.0);
         }
@@ -1330,6 +1385,9 @@ async fn distribute_app_store(
             .set_version_whats_new(&version_id, &note.locale, &note.whats_new)
             .await
         {
+            if !step.may_skip_texts && error.is_not_about_the_request() {
+                return Err(error);
+            }
             warn!(%error, locale = %note.locale, "failed to set App Store notes");
             notes_warning = Some(error.0);
         }
@@ -1339,6 +1397,9 @@ async fn distribute_app_store(
     let mut listing_warning = None;
     for listing in &config.listing {
         if let Err(error) = asc.set_version_listing(&version_id, listing).await {
+            if !step.may_skip_texts && error.is_not_about_the_request() {
+                return Err(error);
+            }
             warn!(%error, locale = %listing.locale, "failed to set the App Store listing");
             listing_warning = Some(error.0);
         }
@@ -1459,14 +1520,30 @@ async fn apply_step(deps: ReleaseDeps<'_>, link: &LinkRow, step: Step) -> anyhow
             store_readiness::forget_refusals(deps.pool, &project_id, &link.bundle_id).await?;
         }
     }
-    // Apple's status first: what the release offers depends on it, and a
-    // page that loads the release on its change of state must see both.
-    if let Some(status) = &step.store_status {
-        sqlx::query("UPDATE app_store_release_links SET store_status = ?1 WHERE release_id = ?2")
-            .bind(status)
-            .bind(&link.release_id)
-            .execute(deps.pool)
-            .await?;
+    // What Apple said first: what the release offers and can do depends on it,
+    // and whoever sees its change of state must find it.
+    let news = [
+        &step.store_status,
+        &step.asc_app_id,
+        &step.asc_build_id,
+        &step.asc_version_id,
+    ];
+    if news.into_iter().any(Option::is_some) {
+        sqlx::query(
+            "UPDATE app_store_release_links
+             SET store_status = COALESCE(?1, store_status),
+                 asc_app_id = COALESCE(?2, asc_app_id),
+                 asc_build_id = COALESCE(?3, asc_build_id),
+                 asc_version_id = COALESCE(?4, asc_version_id)
+             WHERE release_id = ?5",
+        )
+        .bind(step.store_status)
+        .bind(step.asc_app_id)
+        .bind(step.asc_build_id)
+        .bind(step.asc_version_id)
+        .bind(&link.release_id)
+        .execute(deps.pool)
+        .await?;
     }
     if let Some((target, target_fraction, reason)) = transition
         && !state_matches(
@@ -1544,26 +1621,18 @@ async fn apply_step(deps: ReleaseDeps<'_>, link: &LinkRow, step: Step) -> anyhow
     sqlx::query(
         "UPDATE app_store_release_links
          SET stage = COALESCE(?1, stage),
-             asc_app_id = COALESCE(?2, asc_app_id),
-             asc_build_id = COALESCE(?3, asc_build_id),
-             asc_version_id = COALESCE(?4, asc_version_id),
-             store_status = COALESCE(?8, store_status),
              last_error = NULL,
              failing_since = NULL,
              notified_error = NULL,
-             remapped_at = COALESCE(remapped_at, ?6),
-             next_poll_at = ?5,
-             updated_at = ?6
-         WHERE release_id = ?7",
+             remapped_at = COALESCE(remapped_at, ?3),
+             next_poll_at = ?2,
+             updated_at = ?3
+         WHERE release_id = ?4",
     )
     .bind(stage.map(Stage::as_str))
-    .bind(step.asc_app_id)
-    .bind(step.asc_build_id)
-    .bind(step.asc_version_id)
     .bind(now + next_poll_in)
     .bind(now)
     .bind(&link.release_id)
-    .bind(step.store_status)
     .execute(deps.pool)
     .await?;
     Ok(())
@@ -1607,8 +1676,7 @@ async fn try_record_poll_error(
     let Some((failing_since, notified_error)) = row else {
         return Ok(());
     };
-    let failing_long = failing_since.is_some_and(|since| now - since >= BLOCK_AFTER_FAILING_SECS);
-    if !refusal && !failing_long {
+    if !refusal && !failing_long(failing_since, now) {
         return Ok(());
     }
     if notified_error.as_deref() == Some(message) {
@@ -1968,19 +2036,8 @@ impl AppStoreReleaseClient {
             match action {
                 releases::StoreAction::ReleaseNow => asc.release_version(&version_id).await,
                 releases::StoreAction::Resubmit => {
-                    let cancel_previous = config.cancel_previous_submission;
-                    match asc
-                        .submit_for_review(&app_id, &version_id, cancel_previous)
+                    asc.resubmit(&app_id, &version_id, config.cancel_previous_submission)
                         .await
-                    {
-                        // The other submission is out of the way; nothing
-                        // was submitted yet.
-                        Err(error) if error.0 == CANCELED_PREVIOUS_SUBMISSION => {
-                            asc.submit_for_review(&app_id, &version_id, cancel_previous)
-                                .await
-                        }
-                        result => result,
-                    }
                 }
                 releases::StoreAction::PullFromReview => {
                     asc.cancel_review(&app_id, &version_id).await
@@ -1990,16 +2047,21 @@ impl AppStoreReleaseClient {
             .map_err(asc_failed)?;
         }
         // Read Apple on the next monitor pass; a resubmitted version is
-        // followed through review again.
+        // followed through review again. A version pulled before the monitor
+        // stored that it had submitted it must not be submitted once more.
         sqlx::query(
             "UPDATE app_store_release_links
              SET next_poll_at = 0,
-                 stage = CASE WHEN ?2 AND stage = 'done' THEN 'review' ELSE stage END,
+                 stage = CASE WHEN stage = ?2 THEN 'review' ELSE stage END,
                  updated_at = ?3
              WHERE release_id = ?1",
         )
         .bind(&release.id)
-        .bind(action == releases::StoreAction::Resubmit)
+        .bind(match action {
+            releases::StoreAction::Resubmit => Some(Stage::Done.as_str()),
+            releases::StoreAction::PullFromReview => Some(Stage::Distribute.as_str()),
+            _ => None,
+        })
         .bind(now_unix())
         .execute(&self.pool)
         .await?;
@@ -2081,7 +2143,7 @@ impl AppStoreReleaseClient {
         if phased.state == target || phased.state == "COMPLETE" {
             return Ok(());
         }
-        asc.set_phased_release_state(&phased.id, target)
+        phased_release::set_state(&asc, &version_id, &phased.id, target)
             .await
             .map_err(asc_failed)?;
         sqlx::query("UPDATE app_store_release_links SET next_poll_at = ?1 WHERE release_id = ?2")
@@ -2365,6 +2427,11 @@ pub(crate) async fn promote_with(
         ..AppStorePublishConfig::default()
     };
     let mut asc_version_id = None;
+    // No monitor tries a promotion again, and a missing note must not fail it.
+    let step = Step {
+        may_skip_texts: true,
+        ..Step::default()
+    };
     let step = if target.track == APP_STORE_TRACK {
         let version_id = promotion_version(asc, &app_id, &link.version).await?;
         ensure_version_free(
@@ -2384,13 +2451,13 @@ pub(crate) async fn promote_with(
             &link.version,
             Some(version_id),
             &config,
-            Step::wait(0),
+            step,
         )
         .await
     } else {
         config.destination = AppStoreDestination::Testflight;
         config.testflight_groups = track_groups(target.track);
-        distribute_testflight(asc, &app_id, &build_id, &beta, &config, Step::wait(0)).await
+        distribute_testflight(asc, &app_id, &build_id, &beta, &config, step).await
     }
     .map_err(asc_failed)?;
 
@@ -2753,6 +2820,29 @@ mod tests {
         }
     }
 
+    /// "Pull from review" is offered from the change of state on, and needs
+    /// the version's ID.
+    #[tokio::test]
+    async fn a_release_changes_state_only_once_its_apple_ids_are_stored() {
+        let ctx = MonitorCtx::new().await;
+        let (release, link) = ctx.app_store_release(ReleaseState::Processing, 0.0).await;
+        for sql in [
+            "UPDATE app_store_release_links SET asc_version_id = NULL",
+            "CREATE TRIGGER too_early BEFORE UPDATE OF state ON releases \
+             WHEN EXISTS (SELECT 1 FROM app_store_release_links WHERE asc_version_id IS NULL) \
+             BEGIN SELECT RAISE(ABORT, 'no version ID yet'); END",
+        ] {
+            sqlx::query(sql).execute(&ctx.pool).await.unwrap();
+        }
+        let step = Step {
+            transition: Some((ReleaseState::InReview, None, "Submitted".into())),
+            asc_version_id: Some("version1".into()),
+            ..Default::default()
+        };
+        apply_step(ctx.deps(), &link, step).await.unwrap();
+        assert_eq!(ctx.load(&release.id).await.state, ReleaseState::InReview);
+    }
+
     #[tokio::test]
     async fn monitor_records_apple_state_without_calling_apple_and_skips_stale_polls() {
         let ctx = MonitorCtx::new().await;
@@ -3048,6 +3138,48 @@ mod tests {
         let started = tokio::time::Instant::now();
         next_monitor_pass(&wake, started).await;
         assert_eq!(started.elapsed(), MONITOR_INTERVAL);
+    }
+
+    #[tokio::test]
+    async fn notes_wait_for_apple_for_an_hour_and_a_refused_note_holds_nothing_up() {
+        let config = AppStorePublishConfig {
+            testflight_groups: vec!["QA".into()],
+            release_notes: vec![AppStoreReleaseNote {
+                locale: "en-US".into(),
+                whats_new: "Faster sync".into(),
+            }],
+            ..AppStorePublishConfig::default()
+        };
+        let beta = AscBetaDetail::default();
+        let distribute = async |error: AscError, may_skip_texts: bool| {
+            let asc = FakeAsc::default();
+            *asc.notes_error.lock().unwrap() = Some(error);
+            let step = Step {
+                may_skip_texts,
+                ..Step::default()
+            };
+            let step = distribute_testflight(&asc, "app1", "build1", &beta, &config, step).await;
+            (step.map(|step| step.transition.unwrap().2), asc.changes())
+        };
+        let outage = AscError::new("TestFlight notes creation failed (503): down");
+        let key = AscError::refused("TestFlight notes creation failed (401 Unauthorized): no");
+        for error in [outage.clone(), key] {
+            let (step, changes) = distribute(error.clone(), false).await;
+            assert_eq!(step, Err(error));
+            assert!(changes.is_empty(), "nothing goes out without its notes");
+        }
+        let refused = AscError::refused("TestFlight notes creation failed (409): too long");
+        for (error, may_skip_texts) in [(outage, true), (refused, false)] {
+            let (step, changes) = distribute(error, may_skip_texts).await;
+            assert!(step.unwrap().contains("(notes not set: "));
+            assert_eq!(changes, ["add build1 to g-qa"]);
+        }
+        assert!(!failing_long(None, 5000));
+        assert!(!failing_long(
+            Some(5000 - BLOCK_AFTER_FAILING_SECS + 1),
+            5000
+        ));
+        assert!(failing_long(Some(5000 - BLOCK_AFTER_FAILING_SECS), 5000));
     }
 
     /// The answer to "submit for review" was lost: Apple has the version in
@@ -3364,6 +3496,7 @@ mod tests {
 
     #[derive(Default)]
     struct FakeAsc {
+        notes_error: Mutex<Option<AscError>>,
         calls: Mutex<Vec<String>>,
         beta: Mutex<AscBetaDetail>,
         version: Mutex<Option<AscVersion>>,
@@ -3416,6 +3549,9 @@ mod tests {
             Ok(self.beta.lock().unwrap().clone())
         }
         async fn set_beta_whats_new(&self, build_id: &str, locale: &str, _: &str) -> AscResult<()> {
+            if let Some(error) = self.notes_error.lock().unwrap().clone() {
+                return Err(error);
+            }
             self.record(format!("beta notes {build_id} {locale}"));
             Ok(())
         }
@@ -3472,6 +3608,9 @@ mod tests {
             locale: &str,
             _: &str,
         ) -> AscResult<()> {
+            if let Some(error) = self.notes_error.lock().unwrap().clone() {
+                return Err(error);
+            }
             self.record(format!("version notes {version_id} {locale}"));
             Ok(())
         }
@@ -3937,6 +4076,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_promotion_goes_on_without_notes_apple_could_not_take_now() {
+        let ctx = PromoCtx::new().await;
+        let (role, actor) = maintainer();
+        ctx.upload().await;
+        for sql in [
+            "UPDATE builds SET version_name = '1.2.0' WHERE id = 'b1'",
+            "INSERT INTO version_release_notes (project_id, version_name, text, source, updated_at) \
+             SELECT project_id, '1.2.0', 'Faster sync', 'manual', 0 FROM builds WHERE id = 'b1'",
+        ] {
+            sqlx::query(sql).execute(&ctx.pool).await.unwrap();
+        }
+        let production = ctx
+            .create_env(&actor, "production", "app_store", false, vec![1.0], false)
+            .await;
+        *ctx.store.asc.notes_error.lock().unwrap() =
+            Some(AscError::new("App Store notes failed (503): down"));
+        let promotion = ctx
+            .promote(&role, &actor, "b1", &production.id)
+            .await
+            .unwrap();
+        let reason = history_reason(&ctx.pool, &promotion.release_id.unwrap()).await;
+        assert!(reason.contains("(notes not set: "), "{reason}");
+    }
+
+    #[tokio::test]
     async fn an_apple_failure_mid_promotion_fails_it_and_a_retry_succeeds() {
         let ctx = PromoCtx::new().await;
         let (role, actor) = maintainer();
@@ -4102,6 +4266,33 @@ mod tests {
             "no_source_release"
         );
         assert!(ctx.store.asc.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn only_later_app_store_releases_of_the_version_are_newer_builds() {
+        let ctx = PromoCtx::new().await;
+        let older = ctx.upload_of("b1", "build1", "120").await;
+        let newer = ctx.upload_of("b1", "build2", "121").await;
+        let of = async |release: &Release| newer_builds(&ctx.pool, &release.id).await.unwrap();
+        let run = async |sql: &'static str, release: &Release| {
+            let query = sqlx::query(sql).bind(&release.id);
+            query.execute(&ctx.pool).await.unwrap();
+        };
+        assert!(of(&older).await.is_empty(), "it went to TestFlight only");
+        run(
+            "UPDATE app_store_release_links \
+             SET config = json_set(config, '$.destination', 'app_store') WHERE release_id = ?1",
+            &newer,
+        )
+        .await;
+        assert_eq!(of(&older).await, ["build2"]);
+        assert!(of(&newer).await.is_empty());
+        run(
+            "INSERT INTO app_store_screenshot_changes VALUES ('v1', 'en-US', 'APP_IPHONE_67', ?1)",
+            &older,
+        )
+        .await;
+        assert!(of(&older).await.is_empty(), "it has screenshots to finish");
     }
 
     #[tokio::test]

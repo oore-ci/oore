@@ -1918,10 +1918,16 @@ fn load_cli_config() -> anyhow::Result<CliConfigFile> {
     if !path.exists() {
         return Ok(CliConfigFile::default());
     }
-    let raw = fs::read_to_string(&path)
-        .with_context(|| format!("failed to read CLI config {}", path.display()))?;
-    serde_json::from_str::<CliConfigFile>(&raw)
-        .with_context(|| format!("failed to parse CLI config {}", path.display()))
+    // The file holds only the server's address and the sign-in, so deleting it
+    // always repairs it, also when another user of the machine owns it.
+    let broken = |what: &str| {
+        format!(
+            "failed to {what} CLI config {}. Delete that file, then run `oore login` again",
+            path.display()
+        )
+    };
+    let raw = fs::read_to_string(&path).with_context(|| broken("read"))?;
+    serde_json::from_str::<CliConfigFile>(&raw).with_context(|| broken("parse"))
 }
 
 fn save_cli_config(cfg: &CliConfigFile) -> anyhow::Result<PathBuf> {
@@ -2198,31 +2204,40 @@ async fn persist_trusted_proxy_settings(
     Ok(())
 }
 
+/// Makes `owner_email` the active owner. An account whose email differs only
+/// by letter case is the same person, as in the daemon's `upsert_owner`.
 async fn upsert_owner_user(
-    executor: impl sqlx::Executor<'_, Database = sqlx::Sqlite>,
+    connection: &mut sqlx::SqliteConnection,
     owner_email: &str,
     subject: &str,
     now: i64,
 ) -> anyhow::Result<()> {
-    let user_id = uuid::Uuid::new_v4().to_string();
-    sqlx::query(
-        "INSERT INTO users (id, email, oidc_subject, display_name, role, status, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, 'owner', 'active', ?5, ?5)
-         ON CONFLICT(email) DO UPDATE SET
-            oidc_subject = excluded.oidc_subject,
-            display_name = excluded.display_name,
-            role = 'owner',
-            status = 'active',
-            updated_at = excluded.updated_at",
+    let updated = sqlx::query(
+        "UPDATE users SET oidc_subject = ?2, display_name = ?1, role = 'owner', \
+            status = 'active', updated_at = ?3 \
+         WHERE id = (SELECT id FROM users WHERE lower(email) = lower(?1) \
+                     ORDER BY (email = ?1) DESC, rowid LIMIT 1)",
     )
-    .bind(&user_id)
     .bind(owner_email)
     .bind(subject)
-    .bind(owner_email)
     .bind(now)
-    .execute(executor)
+    .execute(&mut *connection)
     .await
-    .context("failed to create owner user")?;
+    .context("failed to create owner user")?
+    .rows_affected();
+    if updated == 0 {
+        sqlx::query(
+            "INSERT INTO users (id, email, oidc_subject, display_name, role, status, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?2, 'owner', 'active', ?4, ?4)",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(owner_email)
+        .bind(subject)
+        .bind(now)
+        .execute(&mut *connection)
+        .await
+        .context("failed to create owner user")?;
+    }
     Ok(())
 }
 
@@ -2411,7 +2426,7 @@ async fn handle_setup_init(args: SetupInitArgs, quiet: bool) -> anyhow::Result<(
         oidc_subject: Some(owner_subject.clone()),
         created_at: now,
     });
-    upsert_owner_user(&mut *transaction, &owner_email, &owner_subject, now).await?;
+    upsert_owner_user(&mut transaction, &owner_email, &owner_subject, now).await?;
     state.setup_state = SetupState::Ready;
     state.setup_session = None;
     state.bootstrap_token = None;
@@ -12108,6 +12123,50 @@ mod tests {
         .await
         .unwrap();
         pool
+    }
+
+    #[tokio::test]
+    async fn setup_makes_an_owner_of_the_account_known_in_another_letter_case() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::raw_sql(
+            "CREATE TABLE users (id TEXT PRIMARY KEY, email TEXT NOT NULL UNIQUE, \
+               oidc_subject TEXT NOT NULL UNIQUE, display_name TEXT, role TEXT NOT NULL, \
+               status TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+             INSERT INTO users VALUES ('old', 'Zed@example.com', 'invited:1', NULL, 'developer', 'invited', 1, 1);",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let mut connection = pool.acquire().await.unwrap();
+        let accounts =
+            async |connection: &mut sqlx::SqliteConnection| -> Vec<(String, String, String)> {
+                sqlx::query_as("SELECT id, role, status FROM users ORDER BY rowid")
+                    .fetch_all(connection)
+                    .await
+                    .unwrap()
+            };
+
+        upsert_owner_user(&mut connection, "zed@example.com", "local::zed", 9)
+            .await
+            .unwrap();
+        let owner = ("old".to_string(), "owner".to_string(), "active".to_string());
+        assert_eq!(
+            accounts(&mut connection).await,
+            std::slice::from_ref(&owner)
+        );
+
+        // Someone new gets an account of their own.
+        upsert_owner_user(&mut connection, "amy@example.com", "local::amy", 9)
+            .await
+            .unwrap();
+        let after = accounts(&mut connection).await;
+        assert_eq!(after.len(), 2);
+        assert_eq!(after[0], owner);
+        assert_eq!(after[1].1, "owner");
     }
 
     #[tokio::test]

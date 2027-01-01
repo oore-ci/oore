@@ -573,7 +573,8 @@ async fn try_mint_capability(
 
     let row = if let Some(email) = requested_email {
         sqlx::query(
-            "SELECT id, email FROM users WHERE lower(email) = ?1 AND status = 'active' AND kind = 'person' LIMIT 1",
+            "SELECT id, email FROM users WHERE lower(email) = ?1 AND status = 'active' AND kind = 'person' \
+             ORDER BY rowid LIMIT 1",
         )
         .bind(email)
         .fetch_optional(pool)

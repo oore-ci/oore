@@ -262,6 +262,7 @@ async fn rerunning_the_check_on_github_starts_a_new_build() {
     let first = demo.wait_for_build_of(&pushed.sha).await;
     demo.owner.wait_for_build_to_succeed(&first.id).await;
     let done = demo.wait_for_conclusion(&pushed.sha, "success").await;
+    demo.wait_until_done_reporting(&first.id).await;
 
     let rerequested = github.rerequest_check_run(REPO, done["id"].as_u64().unwrap());
     assert!(!rerequested.is_empty());

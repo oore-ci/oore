@@ -1029,6 +1029,31 @@ jobs:
           # Google makes no Android build tools for Linux on Arm.
           push runner oore-android linux/amd64
 
+      # Compose files in use name ghcr.io/oore-ci. Without this copy they
+      # would stay on the last image published there, with no error.
+      - name: Copy the images to their first address
+        if: steps.docker.outputs.build && github.repository_owner != 'oore-ci'
+        env:
+          FIRST_ADDRESS_TOKEN: ${{ secrets.OORE_CI_PACKAGES_TOKEN }}
+        run: |
+          set -euo pipefail
+          [[ -n "$FIRST_ADDRESS_TOKEN" ]] || {
+            echo '::error::Set OORE_CI_PACKAGES_TOKEN (write:packages), or installs using ghcr.io/oore-ci stop getting updates.'
+            exit 1
+          }
+          docker login ghcr.io --username devaryakjha --password-stdin <<< "$FIRST_ADDRESS_TOKEN"
+          case "$RELEASE_TAG" in
+            *-alpha.*) channel=alpha ;;
+            *-beta.*) channel=beta ;;
+            *) channel=latest ;;
+          esac
+          for image in oore oore-android; do
+            docker buildx imagetools create \
+              --tag "ghcr.io/oore-ci/$image:${RELEASE_TAG#v}" \
+              --tag "ghcr.io/oore-ci/$image:$channel" \
+              "ghcr.io/$GITHUB_REPOSITORY_OWNER/$image:${RELEASE_TAG#v}"
+          done
+
   release-index:
     name: Build release index
     needs: [source, publish-release]

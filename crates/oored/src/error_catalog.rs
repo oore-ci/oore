@@ -378,6 +378,11 @@ pub(crate) const CATALOG: &[CodeAdvice] = &[
         "Add the store credential the pipeline's publish step names, then try again.",
     ),
     advice(
+        "signing_expired",
+        false,
+        "Replace the expired certificate or profile, then run the build again.",
+    ),
+    advice(
         "signing_identity_missing",
         false,
         "Add the signing identity the pipeline uses, then try again.",
@@ -427,6 +432,11 @@ pub(crate) const CATALOG: &[CodeAdvice] = &[
         "artifact_expired",
         false,
         "Retention removed this file. Run the build again to get a new one.",
+    ),
+    advice(
+        "artifact_upload_mismatch",
+        false,
+        "The stored file is missing or is not the one announced. Reserve a new upload and send the file again.",
     ),
     advice(
         "authorization_pending",
