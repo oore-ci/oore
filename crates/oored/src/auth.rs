@@ -1261,21 +1261,19 @@ pub async fn trusted_proxy_login(
 
 #[cfg(test)]
 mod tests {
+
+    use crate::store::test_db::TestSql as _;
+
     use super::*;
 
     #[tokio::test]
     async fn a_verified_email_links_local_and_invited_accounts_only() {
         let pool = crate::store::test_db::pool().await;
-        sqlx::query(
-            "INSERT INTO users (id, email, oidc_subject, role, status, created_at, updated_at) \
+        pool.exec("INSERT INTO users (id, email, oidc_subject, role, status, created_at, updated_at) \
              VALUES ('own', 'Owner@example.com', 'local::owner@example.com', 'owner', 'active', 0, 0), \
                     ('inv', 'new@example.com', 'invited:1', 'developer', 'invited', 0, 0), \
                     ('oth', 'other@example.com', 'provider-9', 'admin', 'active', 0, 0), \
-                    ('off', 'off@example.com', 'local::off@example.com', 'admin', 'disabled', 0, 0)",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
+                    ('off', 'off@example.com', 'local::off@example.com', 'admin', 'disabled', 0, 0)").await;
         let link = async |email: &str, subject: &str| {
             link_person_by_email(&pool, email, subject, None)
                 .await
@@ -1288,10 +1286,9 @@ mod tests {
             link("owner@example.com", "sub-1").await.as_deref(),
             Some("own")
         );
-        let subject: String = sqlx::query_scalar("SELECT oidc_subject FROM users WHERE id = 'own'")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+        let subject: String = pool
+            .scalar("SELECT oidc_subject FROM users WHERE id = 'own'")
+            .await;
         assert_eq!(subject, "sub-1");
         // Once linked, another identity with that email does not take it over.
         assert_eq!(link("owner@example.com", "sub-2").await, None);

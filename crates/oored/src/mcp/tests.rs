@@ -1,5 +1,6 @@
 //! End-to-end tests of `/mcp` on a real daemon router.
 
+use crate::store::test_db::TestSql as _;
 use serde_json::{Value, json};
 
 pub(super) struct Daemon {
@@ -68,13 +69,8 @@ pub(super) async fn daemon() -> Daemon {
 
 /// Turns MCP on.
 async fn enable(pool: &sqlx::SqlitePool) {
-    sqlx::query(
-        "INSERT INTO instance_preferences (id, created_at, updated_at, mcp_enabled) VALUES (1, 0, 0, 1) \
-         ON CONFLICT(id) DO UPDATE SET mcp_enabled = 1",
-    )
-    .execute(pool)
-    .await
-    .unwrap();
+    pool.exec("INSERT INTO instance_preferences (id, created_at, updated_at, mcp_enabled) VALUES (1, 0, 0, 1) \
+         ON CONFLICT(id) DO UPDATE SET mcp_enabled = 1").await;
 }
 
 const VERSION: &str = "2026-07-28";
@@ -487,20 +483,16 @@ async fn whoami_says_what_the_token_may_do() {
 
     // An app the owner left is named by its ID alone, never left out: an
     // empty list would read as every app.
-    sqlx::query("DELETE FROM project_members WHERE id = 'm1'")
-        .execute(&d.pool)
-        .await
-        .unwrap();
+    d.pool
+        .exec("DELETE FROM project_members WHERE id = 'm1'")
+        .await;
     let me = call(&d, made["token"].as_str().unwrap(), "whoami", json!({})).await;
     assert_eq!(me["structuredContent"]["token"]["only_apps"], json!(["p1"]));
 
     // From before abilities: over MCP it reads and builds, no more.
-    sqlx::query(
-        "UPDATE api_tokens SET abilities = NULL, approval_abilities = NULL WHERE name = 'agent'",
+    d.pool.exec("UPDATE api_tokens SET abilities = NULL, approval_abilities = NULL WHERE name = 'agent'",
     )
-    .execute(&d.pool)
-    .await
-    .unwrap();
+    .await;
     let me = call(&d, made["token"].as_str().unwrap(), "whoami", json!({})).await;
     let abilities = &me["structuredContent"]["token"]["abilities"];
     assert_eq!(*abilities, json!(["read", "build"]));
@@ -510,10 +502,9 @@ async fn whoami_says_what_the_token_may_do() {
 async fn a_refused_call_keeps_what_the_api_said() {
     let d = daemon().await;
     enable(&d.pool).await;
-    sqlx::query("UPDATE users SET role = 'admin' WHERE id = 'dev'")
-        .execute(&d.pool)
-        .await
-        .unwrap();
+    d.pool
+        .exec("UPDATE users SET role = 'admin' WHERE id = 'dev'")
+        .await;
     let managing = token_with_role(&d, &d.dev, "admin", json!(["manage"])).await;
     let wrong = json!({"operation": "create_project", "body": {"name": 5}});
     let refused = failure(&call(&d, &managing, "change_data", wrong).await);
@@ -552,10 +543,10 @@ async fn build_tools_go_through_the_api_checks() {
     assert_eq!(refused["code"], "insufficient_role", "{refused}");
     // No token would help, so it does not send the agent for one.
     assert!(refused.get("needs_ability").is_none(), "{refused}");
-    let status: String = sqlx::query_scalar("SELECT status FROM builds WHERE id = 'b3'")
-        .fetch_one(&d.pool)
-        .await
-        .unwrap();
+    let status: String = d
+        .pool
+        .scalar("SELECT status FROM builds WHERE id = 'b3'")
+        .await;
     assert_eq!(status, "running");
 }
 
@@ -589,16 +580,13 @@ async fn a_call_that_waits_for_a_person_says_so() {
         text.ends_with("Ask again with get_approval_request."),
         "{text}"
     );
-    let status: String = sqlx::query_scalar("SELECT status FROM builds WHERE id = 'b3'")
-        .fetch_one(&d.pool)
-        .await
-        .unwrap();
+    let status: String = d
+        .pool
+        .scalar("SELECT status FROM builds WHERE id = 'b3'")
+        .await;
     assert_eq!(status, "running");
 
-    let id: String = sqlx::query_scalar("SELECT id FROM approval_requests")
-        .fetch_one(&d.pool)
-        .await
-        .unwrap();
+    let id: String = d.pool.scalar("SELECT id FROM approval_requests").await;
     let read = call(
         &d,
         token,
@@ -718,20 +706,19 @@ async fn release_tools_need_a_token_with_the_ability() {
     }
 
     // The API still checks every call: another person's app is out of reach.
-    sqlx::query(
-        "INSERT INTO releases (id, project_id, build_id, artifact_id, store, track, state, \
+    d.pool
+        .exec(
+            "INSERT INTO releases (id, project_id, build_id, artifact_id, store, track, state, \
          rollout_fraction, created_at, updated_at) \
          VALUES ('r2', 'p2', 'b2', NULL, 'google_play', 'production', 'rolling', 0.2, 0, 0)",
-    )
-    .execute(&d.pool)
-    .await
-    .unwrap();
+        )
+        .await;
     let result = call(&d, &operator, "pause_release", json!({"release_id": "r2"})).await;
     assert_eq!(result["isError"], true, "{result}");
-    let state: String = sqlx::query_scalar("SELECT state FROM releases WHERE id = 'r2'")
-        .fetch_one(&d.pool)
-        .await
-        .unwrap();
+    let state: String = d
+        .pool
+        .scalar("SELECT state FROM releases WHERE id = 'r2'")
+        .await;
     assert_eq!(state, "rolling");
 
     // A percentage outside 0 to 100 is refused before the API is called.
@@ -833,10 +820,9 @@ async fn other_data_is_found_and_read_as_the_caller() {
 async fn admin_data_needs_its_own_ability() {
     let d = daemon().await;
     enable(&d.pool).await;
-    sqlx::query("UPDATE users SET role = 'admin' WHERE id = 'dev'")
-        .execute(&d.pool)
-        .await
-        .unwrap();
+    d.pool
+        .exec("UPDATE users SET role = 'admin' WHERE id = 'dev'")
+        .await;
     let users = json!({"operation": "list_users"});
     // A sign-in session and a token without the ability are refused, even
     // though the person is an admin.
@@ -855,10 +841,9 @@ async fn admin_data_needs_its_own_ability() {
     );
 
     // The role still limits: a developer's token cannot list users.
-    sqlx::query("UPDATE users SET role = 'developer' WHERE id = 'dev'")
-        .execute(&d.pool)
-        .await
-        .unwrap();
+    d.pool
+        .exec("UPDATE users SET role = 'developer' WHERE id = 'dev'")
+        .await;
     let refused = call(&d, &admin, "read_data", users.clone()).await;
     assert_eq!(refused["isError"], true);
     // And no ability opens it for a tester.
@@ -870,14 +855,13 @@ async fn admin_data_needs_its_own_ability() {
 async fn changes_need_a_managing_token_and_a_labelled_operation() {
     let d = daemon().await;
     enable(&d.pool).await;
-    sqlx::query("UPDATE users SET role = 'admin' WHERE id = 'dev'")
-        .execute(&d.pool)
-        .await
-        .unwrap();
-    let app: String = sqlx::query_scalar("SELECT name FROM projects WHERE id = 'p1'")
-        .fetch_one(&d.pool)
-        .await
-        .unwrap();
+    d.pool
+        .exec("UPDATE users SET role = 'admin' WHERE id = 'dev'")
+        .await;
+    let app: String = d
+        .pool
+        .scalar("SELECT name FROM projects WHERE id = 'p1'")
+        .await;
     let rename = json!({
         "operation": "update_project",
         "parameters": {"project_id": app},
@@ -953,10 +937,9 @@ async fn changes_need_a_managing_token_and_a_labelled_operation() {
 #[tokio::test]
 async fn a_freeze_of_every_app_needs_a_token_that_manages_releases_everywhere() {
     let d = daemon().await;
-    sqlx::query("UPDATE users SET role = 'admin' WHERE id = 'dev'")
-        .execute(&d.pool)
-        .await
-        .unwrap();
+    d.pool
+        .exec("UPDATE users SET role = 'admin' WHERE id = 'dev'")
+        .await;
     let client = reqwest::Client::new();
     let url = format!("{}/v1/release-freezes", d.base);
     let set = async |token: &str| {

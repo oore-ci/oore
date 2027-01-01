@@ -722,6 +722,7 @@ mod tests {
     use super::*;
     use crate::releases::{BoxFuture, NewRelease, ReleaseStoreClient, StoreChange};
     use crate::scheduler::Scheduler;
+    use crate::store::test_db::TestSql as _;
 
     const NOW: i64 = 1_000_000;
     const AT: i64 = NOW + 600;
@@ -799,13 +800,8 @@ mod tests {
     impl Ctx {
         async fn new() -> Self {
             let pool = releases::tests::pool().await;
-            sqlx::raw_sql(
-                "INSERT INTO project_members (id, project_id, user_id, role, created_by, created_at, updated_at) \
-                 VALUES ('m1', 'p1', 'u1', 'maintainer', 'u1', 0, 0)",
-            )
-            .execute(&pool)
-            .await
-            .unwrap();
+            pool.exec("INSERT INTO project_members (id, project_id, user_id, role, created_by, created_at, updated_at) \
+                 VALUES ('m1', 'p1', 'u1', 'maintainer', 'u1', 0, 0)").await;
             let mut ctx = Self {
                 pool,
                 scheduler: Scheduler::new(16),
@@ -933,10 +929,10 @@ mod tests {
         ctx.tick(AT + 60).await;
         assert_eq!(ctx.submits(), 1);
         assert_eq!(ctx.status().await.0, "submitted");
-        let next_poll: i64 = sqlx::query_scalar("SELECT next_poll_at FROM app_store_release_links")
-            .fetch_one(&ctx.pool)
-            .await
-            .unwrap();
+        let next_poll: i64 = ctx
+            .pool
+            .scalar("SELECT next_poll_at FROM app_store_release_links")
+            .await;
         assert_eq!(next_poll, 0);
     }
 

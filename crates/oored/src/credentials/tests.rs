@@ -1,15 +1,9 @@
 use super::*;
 use crate::crypto;
+use crate::store::test_db::TestSql as _;
 
 const KEY: [u8; 32] = [7u8; 32];
 const ACCOUNT: &str = r#"{"type":"service_account","client_email":"ci@acme.iam.gserviceaccount.com","private_key":"k","token_uri":"https://oauth2.googleapis.com/token"}"#;
-
-async fn exec(pool: &SqlitePool, sql: &str) {
-    sqlx::query(sqlx::AssertSqlSafe(sql.to_string()))
-        .execute(pool)
-        .await
-        .unwrap();
-}
 
 async fn secret(pool: &SqlitePool, id: &str, scope: &str, project: Option<&str>, name: &str) {
     sqlx::query(
@@ -106,7 +100,7 @@ async fn connections_count_as_uses_of_a_google_account() {
     assert_eq!(needed(&pool, "s-org").await, ["Firebase of Kite"]);
     assert!(needed(&pool, "s-coin").await.is_empty());
 
-    exec(&pool, "DELETE FROM secrets WHERE id = 's-org'").await;
+    pool.exec("DELETE FROM secrets WHERE id = 's-org'").await;
     assert_eq!(
         needed(&pool, "s-coin").await,
         ["Google Play of Coin", "Firebase of Coin"]
@@ -136,7 +130,7 @@ async fn an_app_can_be_deleted_with_its_keys_and_signing() {
         "INSERT INTO pipeline_workflow_settings \
            (pipeline_id, workflow, android_identity_id, updated_at) VALUES ('pl1', 'w', 'i1', 0)",
     ] {
-        exec(&pool, sql).await;
+        pool.exec(sql).await;
     }
     let mut transaction = pool.begin().await.unwrap();
     release_all_of_project(&mut transaction, "p1")
@@ -147,13 +141,12 @@ async fn an_app_can_be_deleted_with_its_keys_and_signing() {
         .await
         .unwrap();
     transaction.commit().await.unwrap();
-    let left: i64 = sqlx::query_scalar(
-        "SELECT (SELECT COUNT(*) FROM app_store_connect_keys) \
+    let left: i64 = pool
+        .scalar(
+            "SELECT (SELECT COUNT(*) FROM app_store_connect_keys) \
               + (SELECT COUNT(*) FROM project_signing_identities)",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+        )
+        .await;
     assert_eq!(left, 0);
 }
 
@@ -200,10 +193,9 @@ async fn an_account_is_removed_from_one_app_or_all_before_it_is_deleted() {
     // so connecting the app again is all it takes.
     manage::detach(&pool, &play, None).await.unwrap();
     assert!(needed(&pool, "s-org").await.is_empty());
-    let enabled: i64 = sqlx::query_scalar("SELECT enabled FROM pipeline_publish_targets")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+    let enabled: i64 = pool
+        .scalar("SELECT enabled FROM pipeline_publish_targets")
+        .await;
     assert_eq!(enabled, 1);
     manage::remove(&pool, &play).await.unwrap();
     assert!(manage::find(&pool, "s-org").await.unwrap().is_none());
@@ -213,14 +205,12 @@ async fn an_account_is_removed_from_one_app_or_all_before_it_is_deleted() {
 async fn what_uses_a_secret_follows_its_new_name_and_owner() {
     use manage::Owner::{App, Same, Shared};
     let pool = pool().await;
-    exec(
-        &pool,
+    pool.exec(
         "INSERT INTO pipelines (id, project_id, name, created_at, updated_at) \
          VALUES ('pl2', 'p2', 'Beta', 0, 0)",
     )
     .await;
-    exec(
-        &pool,
+    pool.exec(
         "INSERT INTO pipeline_publish_targets \
            (id, pipeline_id, store, enabled, config, created_at, updated_at) \
          VALUES ('t2', 'pl2', 'google_play', 1, '{\"service_account_secret\":\"PLAY\"}', 0, 0)",
@@ -342,7 +332,7 @@ async fn keys_that_pipelines_held_are_listed() {
                 ('s2', 'pl2', 0, 'api', 'COIN', 'issuer', 'new', 0, 2), \
                 ('s3', 'pl3', 1, 'api', 'KITE', 'issuer', 'y', 0, 0)",
     ] {
-        exec(&pool, sql).await;
+        pool.exec(sql).await;
     }
     let migration = include_str!("../../migrations/131_credential_control.sql");
     let (_, held_keys) = migration.split_once("-- Pipelines still hold").unwrap();
@@ -385,8 +375,7 @@ async fn keys_that_pipelines_held_are_listed() {
 #[tokio::test]
 async fn files_a_pipeline_kept_can_be_deleted() {
     let pool = pool().await;
-    exec(
-        &pool,
+    pool.exec(
         "INSERT INTO pipeline_android_signing_profiles \
            (id, pipeline_id, build_type, enabled, keystore_filename, keystore_encrypted, \
             created_at, updated_at) \
@@ -426,7 +415,7 @@ async fn removing_a_key_stops_what_signed_with_it() {
            (id, pipeline_id, enabled, mode, shared_api_key_id, created_at, updated_at) \
          VALUES ('s1', 'pl1', 1, 'api', 'k1', 0, 0)",
     ] {
-        exec(&pool, sql).await;
+        pool.exec(sql).await;
     }
 
     use crate::app_store_connect_keys::credentials as keys;
@@ -463,9 +452,7 @@ async fn removing_a_key_stops_what_signed_with_it() {
 #[tokio::test]
 async fn an_app_key_is_used_by_that_app_only() {
     let pool = pool().await;
-    exec(
-        &pool,
-        "INSERT INTO app_store_connect_keys \
+    pool.exec("INSERT INTO app_store_connect_keys \
            (id, name, key_id, issuer_id, private_key_encrypted, project_id, created_at, updated_at) \
          VALUES ('k1', 'Coin', 'KEY', 'issuer', 'x', 'p1', 0, 0), \
                 ('k2', 'Team', 'KEY2', 'issuer', 'x', NULL, 0, 0)",

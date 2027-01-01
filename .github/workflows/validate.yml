@@ -18,9 +18,15 @@ permissions:
 # (arm64) runners. Fork PRs never reach them: they fall back to GitHub-hosted
 # images so untrusted code cannot touch the persistent hosts.
 concurrency:
-  group: validate-${{ github.ref }}
+  # A draft's run checks nothing. In the same group it could cancel the real
+  # run, when a push and "ready for review" come seconds apart.
+  group: validate-${{ github.ref }}${{ github.event.pull_request.draft && '-draft' || '' }}
   cancel-in-progress: true
 
+# Each timeout is about twice the slowest good run of the job, so that a job
+# that hangs or has become much slower shows. Look for the cause before raising
+# one. A fork's pull request builds Rust from nothing on GitHub's machines, so
+# it gets longer.
 jobs:
   changes:
     name: Detect changes
@@ -38,6 +44,7 @@ jobs:
       website: ${{ steps.filter.outputs.website }}
       linux_cli: ${{ steps.filter.outputs.linux_cli }}
       format: ${{ steps.filter.outputs.format }}
+      docs_pin: ${{ steps.filter.outputs.docs_pin }}
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -88,10 +95,13 @@ jobs:
             # Whatever oxfmt formats. Rust has its own formatter.
             format:
               - '**/*.{md,mdx,json,ts,js,mjs,yaml,yml}'
-            rust:
+            # The unit tests read the YAML examples of the pinned docs. The
+            # whole-release tests do not, so a new pin does not start them.
+            docs_pin:
               - 'tools/docs.commit'
-              - 'tools/release-signing-key.pub'
               - 'tools/checkout-docs.sh'
+            rust:
+              - 'tools/release-signing-key.pub'
               - 'contracts/**'
               - 'crates/**'
               - 'Cargo.toml'
@@ -100,6 +110,7 @@ jobs:
               - 'scripts/**'
               - 'tools/install-smoke.sh'
               - 'tools/release-smoke.sh'
+              - 'tools/side-by-side-tests.sh'
               - 'Makefile'
               - '.github/workflows/validate.yml'
               - '.github/actions/setup-rust/**'
@@ -148,6 +159,7 @@ jobs:
               - '.github/workflows/release.yml'
             linux_cli:
               - 'rust-toolchain.toml'
+              - '.github/actions/setup-rust/**'
               - '.github/workflows/release.yml'
               - 'tools/check-linux-cli-link.sh'
             tooling:
@@ -165,7 +177,7 @@ jobs:
     needs: changes
     if: needs.changes.result == 'success' && (needs.changes.outputs.frontend == 'true' || needs.changes.outputs.format == 'true')
     runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-latest' || vars.RUNNER_LINUX || 'oore-linux' }}
-    timeout-minutes: 20
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -191,9 +203,9 @@ jobs:
     needs: changes
     # A push to alpha is the merge of a pull request that ran this on the same
     # tree, and the release that it starts needs both Macs at this moment.
-    if: needs.changes.result == 'success' && needs.changes.outputs.rust == 'true' && !(github.event_name == 'push' && github.ref == 'refs/heads/alpha')
+    if: needs.changes.result == 'success' && (needs.changes.outputs.rust == 'true' || needs.changes.outputs.docs_pin == 'true') && !(github.event_name == 'push' && github.ref == 'refs/heads/alpha')
     runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'macos-latest' || vars.RUNNER_MACOS || 'oore-mac' }}
-    timeout-minutes: 60
+    timeout-minutes: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 60 || 15 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -228,7 +240,7 @@ jobs:
     # Real daemons and runners against the stand-ins of crates/oore-fakes.
     # On Linux, so the Macs that test and release are left alone.
     runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-latest' || vars.RUNNER_LINUX || 'oore-linux' }}
-    timeout-minutes: 30
+    timeout-minutes: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 30 || 15 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -246,7 +258,7 @@ jobs:
     # guard with no launchd services on the host, so self-hosted oore-linux
     # runs it without waiting in the GitHub-hosted macos-latest queue.
     runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-latest' || vars.RUNNER_LINUX || 'oore-linux' }}
-    timeout-minutes: 30
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -263,7 +275,7 @@ jobs:
     # Our Macs run real Oore services, which the bootstrap guard rightly refuses
     # to install over, so there the check runs in a throwaway VM.
     runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'macos-latest' || vars.RUNNER_MACOS || 'oore-mac' }}
-    timeout-minutes: 30
+    timeout-minutes: 10
     env:
       OORE_CI_TART_ROOT: /Volumes/Vault/CI/tart
     steps:
@@ -285,19 +297,13 @@ jobs:
     needs: changes
     if: needs.changes.result == 'success' && needs.changes.outputs.linux_cli == 'true'
     runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-latest' || vars.RUNNER_LINUX || 'oore-linux' }}
-    timeout-minutes: 15
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-
-      - name: Read pinned Rust toolchain
-        id: rust-toolchain
-        run: echo "channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
-
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+      - uses: ./.github/actions/setup-rust
         with:
-          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
           targets: x86_64-unknown-linux-musl, aarch64-unknown-linux-musl
 
       - name: Link both Linux targets with the release's tools
@@ -308,7 +314,7 @@ jobs:
     needs: changes
     if: needs.changes.result == 'success' && needs.changes.outputs.tooling == 'true'
     runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-latest' || vars.RUNNER_LINUX || 'oore-linux' }}
-    timeout-minutes: 15
+    timeout-minutes: 5
     env:
       ACTIONLINT_VERSION: 1.7.12
       ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
@@ -373,7 +379,7 @@ jobs:
         run: |
           problems="$(jq -r --arg on_purpose "$SKIPPED_ON_PURPOSE" '
             .changes.outputs as $changed
-            | {frontend: ["frontend", "format"], whole_release: ["rust"], extracted_web: ["frontend"]} as $filters
+            | {frontend: ["frontend", "format"], rust: ["rust", "docs_pin"], whole_release: ["rust"], extracted_web: ["frontend"]} as $filters
             | to_entries[]
             | .key as $job
             | [($filters[$job] // [$job])[] | $changed[.] // "true"] as $wanted

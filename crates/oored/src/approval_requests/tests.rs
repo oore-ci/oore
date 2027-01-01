@@ -1,6 +1,7 @@
 //! "Ask a person first": a gated call waits, runs once on approval, and
 //! never runs with more than the approver could do.
 
+use crate::store::test_db::TestSql as _;
 use serde_json::{Value, json};
 
 struct Daemon {
@@ -319,10 +320,9 @@ async fn a_person_without_the_right_cannot_approve() {
     assert_eq!(d.build_status("b1").await, "running");
 
     // Once a maintainer, they may.
-    sqlx::query("UPDATE project_members SET role = 'maintainer' WHERE id = 'm1'")
-        .execute(&d.pool)
-        .await
-        .unwrap();
+    d.pool
+        .exec("UPDATE project_members SET role = 'maintainer' WHERE id = 'm1'")
+        .await;
     let approved = d
         .post(
             &d.viewer,
@@ -389,13 +389,12 @@ async fn gates_are_checked_when_made_and_inherited() {
 /// Ask for `path` with an ask-first token of the owner, and return the
 /// request's id with the token that asked.
 async fn owner_asks(d: &Daemon, path: &str, body: Value) -> (String, String) {
-    sqlx::query(
-        "INSERT INTO users (id, email, oidc_subject, role, created_at, updated_at) \
+    d.pool
+        .exec(
+            "INSERT INTO users (id, email, oidc_subject, role, created_at, updated_at) \
          VALUES ('own', 'owner@example.com', 'own', 'owner', 0, 0)",
-    )
-    .execute(&d.pool)
-    .await
-    .unwrap();
+        )
+        .await;
     let owner = d.session("own").await;
     let agent = d
         .post(
@@ -417,10 +416,9 @@ async fn an_approved_call_does_no_more_than_the_approver_could() {
     for approver in ["adm", "dev"] {
         let d = daemon().await;
         let (id, agent) = owner_asks(&d, "/v1/api-tokens", child.clone()).await;
-        sqlx::query("UPDATE project_members SET role = 'maintainer' WHERE id = 'm1'")
-            .execute(&d.pool)
-            .await
-            .unwrap();
+        d.pool
+            .exec("UPDATE project_members SET role = 'maintainer' WHERE id = 'm1'")
+            .await;
         sqlx::query("UPDATE approval_requests SET project_id = 'p1' WHERE id = ?1")
             .bind(&id)
             .execute(&d.pool)
@@ -526,14 +524,12 @@ async fn a_token_made_by_a_token_never_outlives_it() {
 #[tokio::test]
 async fn the_release_list_follows_the_tokens_app_list() {
     let d = daemon().await;
-    for sql in [
+    d.pool.exec_all(&[
         "INSERT INTO projects (id, name, created_by, created_at, updated_at) \
          VALUES ('p2', 'Other', 'adm', 0, 0)",
         "INSERT INTO releases (id, project_id, build_id, store, track, state, created_at, updated_at) \
          VALUES ('r1', 'p1', 'b1', 'google_play', 'production', 'rolling', 0, 0)",
-    ] {
-        sqlx::query(sql).execute(&d.pool).await.unwrap();
-    }
+    ]).await;
     let token = d
         .post(
             &d.admin,

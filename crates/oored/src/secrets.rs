@@ -18,7 +18,8 @@ use crate::AppState;
 use crate::credentials::Stored;
 use crate::crypto;
 use crate::extractors::AuthUser;
-use crate::project_rbac::{ProjectPermission, require_pipeline_project_permission};
+use crate::project_rbac::ProjectPermission::{self, ManagePipelines};
+use crate::project_rbac::require_pipeline_project_permission;
 use crate::rbac::check_permission;
 use crate::runners::{RunnerAuth, require_active_job_signing_grant};
 use crate::util::{
@@ -376,13 +377,7 @@ pub async fn create_project_secret(
     Path(project_id): Path<String>,
     Json(req): Json<CreateSecretRequest>,
 ) -> Result<(StatusCode, Json<SecretResponse>), ApiFailure> {
-    let target = project_target(
-        &state,
-        &auth,
-        project_id,
-        ProjectPermission::ManagePipelines,
-    )
-    .await?;
+    let target = project_target(&state, &auth, project_id, ManagePipelines).await?;
     create_for_target(&state, &auth, target, req).await
 }
 
@@ -393,13 +388,7 @@ pub async fn rotate_project_secret(
     Path((project_id, name)): Path<(String, String)>,
     Json(req): Json<RotateSecretRequest>,
 ) -> ApiResult<SecretResponse> {
-    let target = project_target(
-        &state,
-        &auth,
-        project_id,
-        ProjectPermission::ManagePipelines,
-    )
-    .await?;
+    let target = project_target(&state, &auth, project_id, ManagePipelines).await?;
     rotate_for_target(&state, &auth, target, name, req).await
 }
 
@@ -409,13 +398,7 @@ pub async fn delete_project_secret(
     auth: AuthUser,
     Path((project_id, name)): Path<(String, String)>,
 ) -> ApiResult<OkResponse> {
-    let target = project_target(
-        &state,
-        &auth,
-        project_id,
-        ProjectPermission::ManagePipelines,
-    )
-    .await?;
+    let target = project_target(&state, &auth, project_id, ManagePipelines).await?;
     delete_for_target(&state, &auth, target, name).await
 }
 
@@ -436,13 +419,7 @@ pub async fn create_pipeline_secret(
     Path(pipeline_id): Path<String>,
     Json(req): Json<CreateSecretRequest>,
 ) -> Result<(StatusCode, Json<SecretResponse>), ApiFailure> {
-    let target = pipeline_target(
-        &state,
-        &auth,
-        pipeline_id,
-        ProjectPermission::ManagePipelines,
-    )
-    .await?;
+    let target = pipeline_target(&state, &auth, pipeline_id, ManagePipelines).await?;
     create_for_target(&state, &auth, target, req).await
 }
 
@@ -453,13 +430,7 @@ pub async fn rotate_pipeline_secret(
     Path((pipeline_id, name)): Path<(String, String)>,
     Json(req): Json<RotateSecretRequest>,
 ) -> ApiResult<SecretResponse> {
-    let target = pipeline_target(
-        &state,
-        &auth,
-        pipeline_id,
-        ProjectPermission::ManagePipelines,
-    )
-    .await?;
+    let target = pipeline_target(&state, &auth, pipeline_id, ManagePipelines).await?;
     rotate_for_target(&state, &auth, target, name, req).await
 }
 
@@ -469,13 +440,7 @@ pub async fn delete_pipeline_secret(
     auth: AuthUser,
     Path((pipeline_id, name)): Path<(String, String)>,
 ) -> ApiResult<OkResponse> {
-    let target = pipeline_target(
-        &state,
-        &auth,
-        pipeline_id,
-        ProjectPermission::ManagePipelines,
-    )
-    .await?;
+    let target = pipeline_target(&state, &auth, pipeline_id, ManagePipelines).await?;
     delete_for_target(&state, &auth, target, name).await
 }
 
@@ -718,6 +683,8 @@ pub async fn get_job_secrets(
 mod tests {
     use serde_json::{Value, json};
 
+    use crate::store::test_db::TestSql as _;
+
     use super::*;
 
     async fn pool() -> SqlitePool {
@@ -816,10 +783,9 @@ mod tests {
         let key = vec![7u8; 32];
         insert(&pool, &key, "instance", None, None, "PLAY", "shared").await;
         insert(&pool, &key, "project", Some("p1"), None, "PLAY", "own").await;
-        let shared: String = sqlx::query_scalar("SELECT id FROM secrets WHERE scope = 'instance'")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+        let shared: String = pool
+            .scalar("SELECT id FROM secrets WHERE scope = 'instance'")
+            .await;
         let value = |reference: String| {
             let (pool, key) = (pool.clone(), key.clone());
             async move {
@@ -974,10 +940,8 @@ mod tests {
             .await
             .is_empty()
         );
-        sqlx::query("DELETE FROM secrets WHERE scope = 'instance'")
-            .execute(&pool)
-            .await
-            .unwrap();
+        pool.exec("DELETE FROM secrets WHERE scope = 'instance'")
+            .await;
 
         // A project PLAY covers a pipeline-scoped one in that project.
         insert(&pool, &key, "project", Some("p1"), None, "PLAY", "{}").await;
@@ -1283,14 +1247,13 @@ mod tests {
         let first = &d.claim("mac", "b1", "pl1", &[]).await;
         let second = &d.claim("mac", "b2", "pl1", &["b1"]).await;
         let theirs = &d.claim("mini", "b3", "pl1", &[]).await;
-        sqlx::query(
-            "INSERT INTO builds (id, project_id, pipeline_id, build_number, trigger_type, \
+        d.pool
+            .exec(
+                "INSERT INTO builds (id, project_id, pipeline_id, build_number, trigger_type, \
                 config_snapshot, queued_at, created_at, updated_at, status) \
              VALUES ('waiting', 'p1', 'pl1', 9, 'manual', '{}', 0, 0, 0, 'queued')",
-        )
-        .execute(&d.pool)
-        .await
-        .unwrap();
+            )
+            .await;
         assert_eq!(d.delivered("mac", "b1", first).await.len(), 1);
 
         let (mac, mini) = (Some("mac"), Some("mini"));

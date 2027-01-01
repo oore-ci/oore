@@ -1579,6 +1579,9 @@ async fn process_webhook_event(
 mod intake_tests;
 #[cfg(test)]
 mod tests {
+
+    use crate::store::test_db::TestSql as _;
+
     use super::*;
 
     fn github_push_payload() -> serde_json::Value {
@@ -1783,10 +1786,8 @@ mod tests {
             .await
             .unwrap();
         assert!(accepted().await);
-        sqlx::query("DELETE FROM integration_credentials WHERE id = 'c2'")
-            .execute(&pool)
-            .await
-            .unwrap();
+        pool.exec("DELETE FROM integration_credentials WHERE id = 'c2'")
+            .await;
         assert!(!accepted().await, "secret removed");
     }
 
@@ -1854,10 +1855,8 @@ mod tests {
 
             // Once the file no longer stands in the way, the retry builds the
             // pipeline without building the other one twice.
-            sqlx::query("UPDATE pipelines SET config_path = '../none.yaml', workflow = NULL")
-                .execute(&pool)
-                .await
-                .unwrap();
+            pool.exec("UPDATE pipelines SET config_path = '../none.yaml', workflow = NULL")
+                .await;
             process_webhook_event(&pool, &[0; 32], webhook_id, &event)
                 .await
                 .unwrap();
@@ -1877,13 +1876,11 @@ mod tests {
         let pool = pool("github").await;
         receive(&pool, "wh1").await;
         let event = normalize_github_event("push", "wh1", "i1", &github_push_payload());
-        sqlx::query(
+        pool.exec(
             "CREATE TRIGGER fail_pl2 BEFORE INSERT ON builds WHEN NEW.pipeline_id = 'pl2' \
              BEGIN SELECT RAISE(ABORT, 'database is locked'); END",
         )
-        .execute(&pool)
-        .await
-        .unwrap();
+        .await;
 
         let error = process_webhook_event(&pool, &[0; 32], "wh1", &event)
             .await
@@ -1894,10 +1891,7 @@ mod tests {
         assert_eq!(webhook_status(&pool, "wh1").await, "received");
         assert_eq!(builds_per_pipeline(&pool).await, [("pl1".to_string(), 1)]);
 
-        sqlx::query("DROP TRIGGER fail_pl2")
-            .execute(&pool)
-            .await
-            .unwrap();
+        pool.exec("DROP TRIGGER fail_pl2").await;
         process_webhook_event(&pool, &[0; 32], "wh1", &event)
             .await
             .unwrap();
@@ -1991,13 +1985,8 @@ mod tests {
     async fn retries_start_after_seconds_and_last_for_minutes() {
         let pool = pool("github").await;
         // Payloads that cannot be read do not stop the others.
-        sqlx::query(
-            "INSERT INTO integration_webhooks (id, integration_id, provider_delivery_id, event_type, payload, received_at) \
-             VALUES ('wh1', 'i1', 'd1', 'push', 'not json', 5)",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
+        pool.exec("INSERT INTO integration_webhooks (id, integration_id, provider_delivery_id, event_type, payload, received_at) \
+             VALUES ('wh1', 'i1', 'd1', 'push', 'not json', 5)").await;
         let mut waits = Vec::new();
         for _ in 1..MAX_WEBHOOK_PROCESSING_ATTEMPTS {
             assert_eq!(claim(&pool).await, Ok("wh1".into()));
@@ -2011,10 +2000,8 @@ mod tests {
             let wait = WEBHOOK_RETRY_DELAYS_SECS[waits.len()];
             assert!((before + wait..=now_unix() + wait).contains(&due));
             waits.push(wait);
-            sqlx::query("UPDATE integration_webhooks SET next_attempt_at = 0")
-                .execute(&pool)
-                .await
-                .unwrap();
+            pool.exec("UPDATE integration_webhooks SET next_attempt_at = 0")
+                .await;
         }
         // No shorter than the five attempts 30 to 60 seconds apart it replaced.
         assert!((120..=240).contains(&waits.iter().sum::<i64>()));
@@ -2041,10 +2028,8 @@ mod tests {
     /// its quick retries are used up.
     async fn outlast_quick_retries(pool: &sqlx::SqlitePool, webhook_id: &str) {
         for _ in 0..MAX_WEBHOOK_PROCESSING_ATTEMPTS {
-            sqlx::query("UPDATE integration_webhooks SET next_attempt_at = NULL")
-                .execute(pool)
-                .await
-                .unwrap();
+            pool.exec("UPDATE integration_webhooks SET next_attempt_at = NULL")
+                .await;
             assert_eq!(claim(pool).await, Ok(webhook_id.to_string()));
             let error = SourceUnavailable("GitHub returned 502".into()).into();
             record_webhook_processing_error(pool, webhook_id, &error)
@@ -2085,10 +2070,8 @@ mod tests {
 
         // Each later attempt that fails leaves it at that.
         for _ in 0..3 {
-            sqlx::query("UPDATE integration_webhooks SET next_attempt_at = 0")
-                .execute(&pool)
-                .await
-                .unwrap();
+            pool.exec("UPDATE integration_webhooks SET next_attempt_at = 0")
+                .await;
             assert_eq!(claim(&pool).await, Ok("wh1".into()));
             let error = SourceUnavailable("GitHub returned 502".into()).into();
             record_webhook_processing_error(&pool, "wh1", &error)
@@ -2098,10 +2081,8 @@ mod tests {
         }
 
         // GitHub is back.
-        sqlx::query("UPDATE integration_webhooks SET next_attempt_at = 0")
-            .execute(&pool)
-            .await
-            .unwrap();
+        pool.exec("UPDATE integration_webhooks SET next_attempt_at = 0")
+            .await;
         assert_eq!(claim(&pool).await, Ok("wh1".into()));
         process_claimed_webhook(&pool, &[0; 32], "wh1")
             .await
@@ -2123,10 +2104,8 @@ mod tests {
         // Redelivered too early: what is shown stays true.
         assert!(is_duplicate_delivery(&pool, "i1", "wh1").await.unwrap());
         for _ in 0..MAX_WEBHOOK_PROCESSING_ATTEMPTS {
-            sqlx::query("UPDATE integration_webhooks SET next_attempt_at = 0")
-                .execute(&pool)
-                .await
-                .unwrap();
+            pool.exec("UPDATE integration_webhooks SET next_attempt_at = 0")
+                .await;
             assert_eq!(claim(&pool).await, Ok("wh1".into()));
             let error = SourceUnavailable("GitHub returned 502".into()).into();
             record_webhook_processing_error(&pool, "wh1", &error)
@@ -2155,20 +2134,16 @@ mod tests {
         arrive(&pool, "wh1", now_unix() - 600).await;
         outlast_quick_retries(&pool, "wh1").await;
         let again = async || {
-            sqlx::query("UPDATE integration_webhooks SET next_attempt_at = 0")
-                .execute(&pool)
-                .await
-                .unwrap();
+            pool.exec("UPDATE integration_webhooks SET next_attempt_at = 0")
+                .await;
             assert_eq!(claim(&pool).await, Ok("wh1".into()));
         };
 
         // The daemon stops in the middle of an attempt.
         for _ in 0..3 {
             again().await;
-            sqlx::query("UPDATE integration_webhooks SET processing_started_at = 1")
-                .execute(&pool)
-                .await
-                .unwrap();
+            pool.exec("UPDATE integration_webhooks SET processing_started_at = 1")
+                .await;
             assert_eq!(fail_exhausted_webhook_leases(&pool).await.unwrap(), 0);
         }
         // The database is busy once the source is back.
@@ -2215,10 +2190,8 @@ mod tests {
         let now = now_unix();
         arrive(&pool, "old", now - 3600).await;
         arrive(&pool, "new", now - 1800).await;
-        sqlx::query("UPDATE pipelines SET enabled = 0 WHERE id = 'pl2'")
-            .execute(&pool)
-            .await
-            .unwrap();
+        pool.exec("UPDATE pipelines SET enabled = 0 WHERE id = 'pl2'")
+            .await;
         let process = async |webhook_id: &str| {
             sqlx::query("UPDATE integration_webhooks SET processing_started_at = 1 WHERE id = ?1")
                 .bind(webhook_id)
@@ -2230,10 +2203,7 @@ mod tests {
                 .unwrap();
         };
         process("new").await;
-        sqlx::query("UPDATE pipelines SET enabled = 1")
-            .execute(&pool)
-            .await
-            .unwrap();
+        pool.exec("UPDATE pipelines SET enabled = 1").await;
         process("old").await;
         // pl1 built the newer push; pl2 has nothing newer.
         assert_eq!(
@@ -2273,10 +2243,8 @@ mod tests {
             .unwrap();
         assert_eq!(claim(&pool).await, claimed("b1"));
         assert!(matches!(claim(&pool).await, Err(Some(_))));
-        sqlx::query("UPDATE integration_webhooks SET next_attempt_at = 0 WHERE id = 'a1'")
-            .execute(&pool)
-            .await
-            .unwrap();
+        pool.exec("UPDATE integration_webhooks SET next_attempt_at = 0 WHERE id = 'a1'")
+            .await;
         assert_eq!(claim(&pool).await, claimed("a1"));
         finish_webhook(&pool, "a1", "processed", None)
             .await
@@ -2322,12 +2290,9 @@ mod tests {
         }
         let _wake = start_webhook_processor(pool.clone(), vec![0; 32]);
         for _ in 0..1000 {
-            let left: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM integration_webhooks WHERE status = 'received'",
-            )
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+            let left: i64 = pool
+                .scalar("SELECT COUNT(*) FROM integration_webhooks WHERE status = 'received'")
+                .await;
             if left == 0 {
                 break;
             }

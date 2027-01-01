@@ -7,6 +7,7 @@ use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
 
 use crate::mcp::tests::{answer, post, rpc};
+use crate::store::test_db::TestSql as _;
 use crate::util::now_unix;
 
 const VERIFIER: &str = "dBjftJeZ4CVP-mJ92K9b3_Q9kx1q0Vq5Hrc8Wf3s1ZpX";
@@ -74,15 +75,14 @@ async fn daemon_with(doc: Value) -> Daemon {
     setup.setup_state = oore_contract::SetupState::Ready;
     store.save(&setup).await.unwrap();
     let pool = store.pool().clone();
-    for statement in [
+    pool.exec_all(&[
         "INSERT INTO users (id, email, oidc_subject, role, created_at, updated_at) \
          VALUES ('adm', 'admin@example.com', 'adm', 'admin', 0, 0), \
                 ('dev', 'dev@example.com', 'dev', 'developer', 0, 0)",
         "INSERT INTO projects (id, name, created_by, created_at, updated_at) \
          VALUES ('p1', 'Kite', 'adm', 0, 0), ('p2', 'Coin', 'adm', 0, 0)",
-    ] {
-        sqlx::query(statement).execute(&pool).await.unwrap();
-    }
+    ])
+    .await;
     enable(&pool, true).await;
     let sessions = crate::session::SessionStore::new(pool.clone());
     let admin = sessions.create_session("adm", 3600).await.unwrap().0;
@@ -363,10 +363,10 @@ async fn the_whole_flow_gives_a_token_that_works_on_mcp() {
     let d = daemon().await;
     let request = d.start().await;
     // Only the hash of the request id is stored.
-    let stored: String = sqlx::query_scalar("SELECT request_hash FROM mcp_oauth_requests")
-        .fetch_one(&d.pool)
-        .await
-        .unwrap();
+    let stored: String = d
+        .pool
+        .scalar("SELECT request_hash FROM mcp_oauth_requests")
+        .await;
     assert_eq!(stored, crate::token::hash_token(&request));
 
     let (status, summary) = d
@@ -449,11 +449,10 @@ async fn the_whole_flow_gives_a_token_that_works_on_mcp() {
         .await;
     assert_eq!(status, 403, "{body}");
     assert_eq!(body["code"], json!("token_mcp_only"));
-    let audience: Option<String> =
-        sqlx::query_scalar("SELECT audience FROM api_tokens WHERE name = 'Test Chat (MCP)'")
-            .fetch_one(&d.pool)
-            .await
-            .unwrap();
+    let audience: Option<String> = d
+        .pool
+        .scalar("SELECT audience FROM api_tokens WHERE name = 'Test Chat (MCP)'")
+        .await;
     assert_eq!(audience.as_deref(), Some("mcp"));
 
     // It shows in the token list under the client's name, with an explicit
@@ -467,11 +466,10 @@ async fn the_whole_flow_gives_a_token_that_works_on_mcp() {
         .expect("token is listed");
     assert_eq!(listed["abilities"], json!(["read", "build"]));
     assert_eq!(listed["project_ids"], json!(["p1"]));
-    let stored: Option<String> =
-        sqlx::query_scalar("SELECT abilities FROM api_tokens WHERE name = 'Test Chat (MCP)'")
-            .fetch_one(&d.pool)
-            .await
-            .unwrap();
+    let stored: Option<String> = d
+        .pool
+        .scalar("SELECT abilities FROM api_tokens WHERE name = 'Test Chat (MCP)'")
+        .await;
     assert_eq!(stored.as_deref(), Some("[\"read\",\"build\"]"));
 
     // Revoked in Settings, it stops working.
@@ -544,10 +542,10 @@ async fn unknown_clients_and_redirects_get_an_error_page_never_a_redirect() {
     assert_eq!(response.status().as_u16(), 400);
     assert!(response.headers().get("location").is_none());
 
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mcp_oauth_requests")
-        .fetch_one(&d.pool)
-        .await
-        .unwrap();
+    let count: i64 = d
+        .pool
+        .scalar("SELECT COUNT(*) FROM mcp_oauth_requests")
+        .await;
     assert_eq!(count, 0);
 }
 
@@ -686,10 +684,7 @@ async fn a_wrong_verifier_is_refused_and_spends_the_code() {
         (status, body["error"].clone()),
         (400, json!("invalid_grant"))
     );
-    let tokens: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM api_tokens")
-        .fetch_one(&d.pool)
-        .await
-        .unwrap();
+    let tokens: i64 = d.pool.scalar("SELECT COUNT(*) FROM api_tokens").await;
     assert_eq!(tokens, 0);
 
     // Another client or redirect URI is refused too.
@@ -756,10 +751,9 @@ async fn expired_codes_and_requests_are_refused() {
     );
 
     let request = d.start().await;
-    sqlx::query("UPDATE mcp_oauth_requests SET expires_at = 1 WHERE status = 'pending'")
-        .execute(&d.pool)
-        .await
-        .unwrap();
+    d.pool
+        .exec("UPDATE mcp_oauth_requests SET expires_at = 1 WHERE status = 'pending'")
+        .await;
     let (status, body) = d.approve(&request, json!({})).await;
     assert_eq!(
         (status, body["code"].clone()),
@@ -839,12 +833,10 @@ async fn only_a_person_within_their_own_rights_can_approve() {
             .unwrap();
     assert_eq!((owner.as_str(), role.as_str()), ("dev", "developer"));
     // "Ask a person first" carries over to the token.
-    let ask_first: Option<String> = sqlx::query_scalar(
-        "SELECT approval_abilities FROM api_tokens WHERE name = 'Test Chat (MCP)'",
-    )
-    .fetch_one(&d.pool)
-    .await
-    .unwrap();
+    let ask_first: Option<String> = d
+        .pool
+        .scalar("SELECT approval_abilities FROM api_tokens WHERE name = 'Test Chat (MCP)'")
+        .await;
     assert_eq!(ask_first.as_deref(), Some("[\"release_operate\"]"));
 }
 

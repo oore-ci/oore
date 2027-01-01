@@ -234,6 +234,32 @@ List the runners registered with the daemon and their status.
 | `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
 | `--json` | Print the daemon's response as JSON. |
 
+## `oore runner update`
+
+Change a runner's name, labels or how many builds it runs at once.
+
+| Flag | What it does |
+| --- | --- |
+| `<RUNNER>` | The runner, by name or ID. Required. |
+| `--name <NAME>` | New name. |
+| `--labels <LABELS>` | Replace its own labels, separated by commas. An empty value removes them. The labels Oore detects stay. |
+| `--max-builds <COUNT>` | How many builds it runs at the same time, from 1 to 8. |
+| `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
+| `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
+| `--json` | Print the daemon's response as JSON. |
+
+## `oore runner delete`
+
+Remove a runner. Run `oore runner uninstall-service` on its machine too.
+
+| Flag | What it does |
+| --- | --- |
+| `<RUNNER>` | The runner, by name or ID. Required. |
+| `-y, --yes` | Delete without asking. Required when no terminal is attached. |
+| `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
+| `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
+| `--json` | Print `{"deleted": true, "id": "..."}` as JSON. |
+
 ## `oore config list`
 
 List the saved settings, without the session token itself.
@@ -370,6 +396,36 @@ List pipelines, of one app or of every app.
 | `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
 | `--json` | Print the answer as JSON. |
 
+## `oore pipeline update`
+
+Change a pipeline's name, file or timeout, or turn it on and off.
+
+| Flag | What it does |
+| --- | --- |
+| `<PIPELINE>` | The pipeline: its ID, its name, or App/Pipeline. Required. |
+| `--app <APP>` | The app the pipeline belongs to, by name or ID. |
+| `--name <NAME>` | New name. |
+| `--config-file <PATH>` | The Oore file in the repository it builds from. |
+| `--timeout <MINUTES>` | Stop a build after this many minutes. |
+| `--enable` | Let pushes and schedules start it again. |
+| `--disable` | Turn it off: pushes and schedules no longer start it. A person still can. |
+| `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
+| `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
+| `--json` | Print the daemon's response as JSON. |
+
+## `oore pipeline delete`
+
+Delete a pipeline with its builds, secrets and settings.
+
+| Flag | What it does |
+| --- | --- |
+| `<PIPELINE>` | The pipeline: its ID, its name, or App/Pipeline. Required. |
+| `--app <APP>` | The app the pipeline belongs to, by name or ID. |
+| `-y, --yes` | Delete without asking. Required when no terminal is attached. |
+| `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
+| `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
+| `--json` | Print `{"deleted": true, "id": "..."}` as JSON. |
+
 ## `oore build run`
 
 Queue a build of a pipeline, optionally naming its workflow.
@@ -418,7 +474,11 @@ List builds, newest first, with the ID first.
 | `--status <STATUS>` | Only builds with this status, such as failed or running. |
 | `--workflow <WORKFLOW>` | Only builds of this `.oore.yaml` workflow. |
 | `--commit <SHA>` | Only builds of this commit, by full SHA or prefix. |
-| `--mine` | Only builds you started. |
+| `--trigger <TRIGGER>` | Only builds started this way: manual, api, schedule, push, pull_request or tag_push. Separate several with commas. |
+| `--actor <ACTOR>` | Only builds this person started, by email, or by name for a push. |
+| `--since <WHEN>` | Only builds created since then: how long ago, such as 12h or 7d, or a day in UTC, such as 2026-12-31. |
+| `--before <WHEN>` | Only builds created before then, written like --since. |
+| `--mine` | Only builds you started and those of apps you pinned. |
 | `--limit <LIMIT>` | How many builds to list, newest first. Default `20`. |
 | `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
 | `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
@@ -453,7 +513,7 @@ Read a build's log.
 
 ## `oore build why`
 
-Explain why a build failed: the step, the likely cause and fix, the failed tests and the last lines of the log.
+Explain why a build failed: the step, the likely cause and fix, the failed tests and the last lines of the log. For a queued build, what it waits for.
 
 | Flag | What it does |
 | --- | --- |
@@ -602,6 +662,33 @@ Add a repository as an app, with a pipeline for each Oore file in it.
 | `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
 | `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
 | `--json` | Print `{"app", "pipelines"}` as JSON. |
+
+## `oore app update`
+
+Change an app's name, description or default branch.
+
+| Flag | What it does |
+| --- | --- |
+| `<APP>` | The app, by name, repository or ID. Required. |
+| `--name <NAME>` | New name. |
+| `--description <DESCRIPTION>` | What the app is, in a line. |
+| `--default-branch <BRANCH>` | The branch Oore reads the pipeline files from. |
+| `--auto-add-pipelines <BOOL>` | Whether a new Oore file in the repository becomes a pipeline by itself. One of `true`, `false`. |
+| `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
+| `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
+| `--json` | Print the daemon's response as JSON. |
+
+## `oore app delete`
+
+Delete an app with its pipelines, builds and releases.
+
+| Flag | What it does |
+| --- | --- |
+| `<APP>` | The app, by name, repository or ID. Required. |
+| `-y, --yes` | Delete without asking. Required when no terminal is attached. |
+| `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
+| `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
+| `--json` | Print `{"deleted": true, "id": "..."}` as JSON. |
 
 ## `oore app member list`
 
@@ -888,18 +975,18 @@ Revoke an API token. Anything using it stops working at once.
 
 ## `oore approval list`
 
-List the builds and the calls of tokens that wait for a person. A token sees its own calls.
+List the builds, release steps and calls of tokens that wait for a person. A token sees its own calls.
 
 | Flag | What it does |
 | --- | --- |
 | `--all` | Include answered and expired calls. |
 | `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
 | `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
-| `--json` | Print the calls as the daemon answers them, and the builds under `builds`, as JSON. |
+| `--json` | Print the calls as the daemon answers them, with the builds under `builds` and the releases under `promotions`, as JSON. |
 
 ## `oore approval approve`
 
-Let a waiting call run once, as the token that asked. Asks in a terminal, so a script or an agent cannot answer for you.
+Let a waiting call run once, as the token that asked, or a release move to the track it waits for. Asks in a terminal.
 
 | Flag | What it does |
 | --- | --- |
@@ -910,7 +997,7 @@ Let a waiting call run once, as the token that asked. Asks in a terminal, so a s
 
 ## `oore approval deny`
 
-Refuse a waiting call.
+Refuse a waiting call or release.
 
 | Flag | What it does |
 | --- | --- |

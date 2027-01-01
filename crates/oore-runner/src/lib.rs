@@ -10140,25 +10140,7 @@ pub(crate) mod test_support {
         }
     }
 
-    /// Writes an executable script through a child process. Written from here,
-    /// the file is open for writing in this process for a moment, and a test on
-    /// another thread that starts a program in that moment hands the open file to
-    /// it. Running the script then fails with "Text file busy".
-    pub(crate) fn write_script(path: &std::path::Path, body: &str) {
-        use std::io::Write as _;
-        let mut writer = std::process::Command::new("/bin/sh")
-            .args(["-c", "cat > \"$0\" && chmod 755 \"$0\""])
-            .arg(path)
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-            .expect("start a shell to write the script");
-        let mut stdin = writer.stdin.take().expect("the shell's input");
-        stdin
-            .write_all(body.as_bytes())
-            .expect("send the script to the shell");
-        drop(stdin);
-        assert!(writer.wait().expect("wait for the shell").success());
-    }
+    pub(crate) use oore_fakes::write_script;
 
     impl Drop for TempDir {
         fn drop(&mut self) {
@@ -11894,13 +11876,17 @@ mod artifact_reservation_tests {
         .await
     }
 
-    /// Uploads one file with a client that waits 100 ms for a response, to a
-    /// daemon whose storage answers after 300 ms. Returns the paths called.
-    async fn upload(state: &str) -> Vec<String> {
+    /// How long the daemon's storage takes to answer.
+    const STORAGE_TAKES: Duration = Duration::from_secs(1);
+
+    /// Uploads one file with a client that waits `patience` for a response.
+    /// Returns the paths called. A busy machine can take 100 ms to answer, and
+    /// then the client asks again, so `patience` leaves room for that.
+    async fn upload(state: &str, patience: Duration) -> Vec<String> {
         let state = state.to_string();
         let (url, daemon) = test_support::mock_http(move |_, req| {
             if req.line.contains("local-upload") {
-                std::thread::sleep(Duration::from_millis(300));
+                std::thread::sleep(STORAGE_TAKES);
             }
             let upload_url = if state == "pending" {
                 "http://x/v1/artifacts/local-upload/t"
@@ -11926,7 +11912,7 @@ mod artifact_reservation_tests {
         std::fs::write(&file, "apk").unwrap();
         let config = test_support::runner_config(&url);
         let client = reqwest::Client::builder()
-            .read_timeout(Duration::from_millis(100))
+            .read_timeout(patience)
             .build()
             .unwrap();
         upload_artifact_file(
@@ -11943,12 +11929,12 @@ mod artifact_reservation_tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn an_upload_may_outlast_the_wait_for_other_responses() {
-        assert_eq!(upload("pending").await.len(), 3);
+        assert_eq!(upload("pending", STORAGE_TAKES / 2).await.len(), 3);
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_file_the_build_already_has_is_not_sent_again() {
-        assert_eq!(upload("available").await.len(), 1);
+        assert_eq!(upload("available", STORAGE_TAKES * 30).await.len(), 1);
     }
 
     #[tokio::test(flavor = "multi_thread")]

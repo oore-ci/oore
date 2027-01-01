@@ -80,6 +80,7 @@ describe('Required validation', () => {
       gate(['rust'], { rust: 'success', whole_release: 'success' }).passed,
     ).toBe(true)
     expect(gate(['format'], { frontend: 'success' }).passed).toBe(true)
+    expect(gate(['docs_pin'], { rust: 'success' }).passed).toBe(true)
   })
 
   test('fails on a job that failed, was cancelled or was wrongly skipped', () => {
@@ -92,6 +93,7 @@ describe('Required validation', () => {
       expect(output).toContain('whole_release')
     }
     expect(gate(['format'], {}).passed).toBe(false)
+    expect(gate(['docs_pin'], {}).passed).toBe(false)
     expect(gate([], { docs: 'failure' }).passed).toBe(false)
     expect(gate([], { changes: 'skipped' }).passed).toBe(false)
   })

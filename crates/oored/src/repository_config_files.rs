@@ -836,6 +836,9 @@ pub async fn refresh_repository_config_files(
 
 #[cfg(test)]
 pub(crate) mod tests {
+
+    use crate::store::test_db::TestSql as _;
+
     use super::*;
 
     #[test]
@@ -970,10 +973,7 @@ pub(crate) mod tests {
 
         // Editing the file moves its builds; a file without runs_on leaves
         // the pipeline's labels alone.
-        sqlx::query("UPDATE pipelines SET execution_config = json_set(execution_config, '$.runs_on', json('[\"gpu\"]')) WHERE config_path = '.oore.release.yaml'")
-            .execute(&pool)
-            .await
-            .unwrap();
+        pool.exec("UPDATE pipelines SET execution_config = json_set(execution_config, '$.runs_on', json('[\"gpu\"]')) WHERE config_path = '.oore.release.yaml'").await;
         let head = commit_files(
             repo.path(),
             &[(
@@ -1023,10 +1023,8 @@ pub(crate) mod tests {
 
         // A pipeline someone deleted is not added back for a file Oore has
         // already seen; a new file is added.
-        sqlx::query("DELETE FROM pipelines WHERE config_path = '.oore.release.yaml'")
-            .execute(&pool)
-            .await
-            .unwrap();
+        pool.exec("DELETE FROM pipelines WHERE config_path = '.oore.release.yaml'")
+            .await;
         let head = commit_files(repo.path(), &[(".oore.adhoc.yml", Some(V2))]);
         // A push to another branch is not the default branch's cache.
         assert_eq!(
@@ -1093,13 +1091,8 @@ pub(crate) mod tests {
         let pool = local_pool(repo.path(), false).await;
         assert!(health_of(&pool, ".oore.yaml", None).await.is_none());
         // A pipeline from before config paths were explicit.
-        sqlx::query(
-            "INSERT INTO pipelines (id, project_id, name, config_path, config_path_explicit, created_at, updated_at) \
-             VALUES ('legacy', 'p1', 'Legacy', '.oore.yaml', 0, 0, 0)",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
+        pool.exec("INSERT INTO pipelines (id, project_id, name, config_path, config_path_explicit, created_at, updated_at) \
+             VALUES ('legacy', 'p1', 'Legacy', '.oore.yaml', 0, 0, 0)").await;
         refresh(&pool, &[0u8; 32], "p1", None, false).await.unwrap();
 
         let state = |health: Option<PipelineHealth>| health.unwrap().state;

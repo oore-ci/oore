@@ -851,6 +851,9 @@ fn event_stream(
 
 #[cfg(test)]
 mod tests {
+
+    use crate::store::test_db::TestSql as _;
+
     use super::*;
 
     #[test]
@@ -981,10 +984,8 @@ mod tests {
             other => panic!("unexpected event {other:?}"),
         }
 
-        sqlx::query("UPDATE runners SET status = 'busy' WHERE id = 'r1'")
-            .execute(&pool)
-            .await
-            .unwrap();
+        pool.exec("UPDATE runners SET status = 'busy' WHERE id = 'r1'")
+            .await;
         match next_event(&mut rx).await {
             LiveEvent::Runner(event) => {
                 assert_eq!(event.runner_id, "r1");
@@ -1014,15 +1015,9 @@ mod tests {
         let pool = pool().await;
         let mut cursor = ChangeCursor::baseline(&pool).await.unwrap();
         insert_builds(&pool, 1, 1).await;
-        sqlx::query("ALTER TABLE releases RENAME TO gone")
-            .execute(&pool)
-            .await
-            .unwrap();
+        pool.exec("ALTER TABLE releases RENAME TO gone").await;
         assert!(cursor.scan(&pool).await.is_err());
-        sqlx::query("ALTER TABLE gone RENAME TO releases")
-            .execute(&pool)
-            .await
-            .unwrap();
+        pool.exec("ALTER TABLE gone RENAME TO releases").await;
         let events = cursor.scan(&pool).await.unwrap();
         assert!(matches!(&events[..], [LiveEvent::Build(event)] if event.build_id == "b1"));
         assert!(cursor.scan(&pool).await.unwrap().is_empty());
@@ -1057,10 +1052,7 @@ mod tests {
             readable: HashMap::new(),
         };
         let build = || Event::default().event("build").data("{}");
-        sqlx::query("DROP TABLE project_members")
-            .execute(&pool)
-            .await
-            .unwrap();
+        pool.exec("DROP TABLE project_members").await;
 
         let frame = access
             .project_event(&pool, &session, "p1", build)
