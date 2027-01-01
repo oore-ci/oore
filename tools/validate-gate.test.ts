@@ -8,6 +8,7 @@ const workflow = Bun.YAML.parse(
   jobs: Record<
     string,
     {
+      name?: string
       needs?: string | string[]
       outputs?: Record<string, string>
       steps?: { id?: string; run?: string; with?: { filters?: string } }[]
@@ -57,6 +58,12 @@ function gate(
 }
 
 describe('Required validation', () => {
+  test('does not use its name on a draft, where it is skipped', () => {
+    expect(jobs.required.name).toMatch(
+      /draft && '(?!Required validation').+' \|\| 'Required validation' }}$/,
+    )
+  })
+
   test('waits for every other job', () => {
     expect([...gated, 'required'].sort()).toEqual(Object.keys(jobs).sort())
   })
