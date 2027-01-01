@@ -18,7 +18,9 @@ permissions:
 # (arm64) runners. Fork PRs never reach them: they fall back to GitHub-hosted
 # images so untrusted code cannot touch the persistent hosts.
 concurrency:
-  group: validate-${{ github.ref }}
+  # A draft's run checks nothing. In the same group it could cancel the real
+  # run, when a push and "ready for review" come seconds apart.
+  group: validate-${{ github.ref }}${{ github.event.pull_request.draft && '-draft' || '' }}
   cancel-in-progress: true
 
 # Each timeout is about twice the slowest good run of the job, so that a job
