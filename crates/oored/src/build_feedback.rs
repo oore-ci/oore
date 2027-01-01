@@ -4,6 +4,7 @@
 //! note lands on the build's timeline and goes to the project's notification
 //! channels as a `qa_feedback` event.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::Json;
@@ -157,7 +158,7 @@ macro_rules! select_feedback {
     };
 }
 
-pub(crate) async fn load_feedback(
+async fn load_feedback(
     pool: &SqlitePool,
     feedback_id: &str,
 ) -> Result<Option<BuildFeedback>, sqlx::Error> {
@@ -166,6 +167,23 @@ pub(crate) async fn load_feedback(
         .fetch_optional(pool)
         .await?;
     Ok(row.as_ref().map(row_to_feedback))
+}
+
+/// The notes with these ids, in one read.
+pub(crate) async fn load_feedback_by_id(
+    pool: &SqlitePool,
+    feedback_ids: &[String],
+) -> Result<HashMap<String, BuildFeedback>, sqlx::Error> {
+    let rows = sqlx::query(select_feedback!(
+        "WHERE f.id IN (SELECT value FROM json_each(?1))"
+    ))
+    .bind(serde_json::json!(feedback_ids).to_string())
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .iter()
+        .map(|row| (row.get("id"), row_to_feedback(row)))
+        .collect())
 }
 
 /// Storage keys of feedback screenshots on one build. Feedback rows are
