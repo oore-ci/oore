@@ -247,7 +247,8 @@ flake-hunt:
 # Whole releases on the real daemon and runner, against the stand-ins of
 # crates/oore-fakes. `test-rust` runs only the quick first set.
 test-whole-release:
-	bash tools/whole-release-tests.sh
+	cargo build -p oore --locked
+	bash tools/side-by-side-tests.sh -p oored --locked --features whole-release-tests --test 'whole_release*'
 
 run-daemon:
 	OORED_DATA_DIR=$(OORED_DEV_DATA_DIR) OORE_SETUP_STATE_FILE=$(OORE_DEV_SETUP_STATE_FILE) RUST_LOG=$(OORED_LOG_LEVEL) cargo run -p oored --bin oored -- run --listen $(OORED_DEV_LISTEN_ADDR)
