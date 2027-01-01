@@ -48,6 +48,9 @@ const WRITE_BURST: u32 = 20;
 const WRITE_PACE: Duration = Duration::from_secs(1);
 /// Tries for a report the source says is wrong.
 const MAX_REPORT_ATTEMPTS: i64 = 6;
+/// Tries while GitLab answers that the credential may not report, before Oore
+/// takes that as a missing permission. The last is 35 seconds after the first.
+const MAX_REFUSED_ATTEMPTS: i64 = 4;
 /// Tries while the source does not answer, fails, or gives no access. The
 /// last is about a day after the first.
 const MAX_OUTAGE_ATTEMPTS: i64 = 34;
@@ -74,7 +77,7 @@ impl std::error::Error for Refused {}
 /// A report the source calls wrong, such as one for a commit it does not have.
 /// Unlike an outage it is not worth trying for long.
 #[derive(Debug)]
-pub(crate) struct Rejected(String);
+pub(crate) struct Rejected(pub String);
 
 impl std::fmt::Display for Rejected {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -438,6 +441,7 @@ async fn try_report_due_build(
         pace,
         build_id,
         reported.as_deref(),
+        attempts + 1,
     )
     .await;
     let (settled, outcome) = match &result {
@@ -554,6 +558,8 @@ struct BuildContext {
     provider: String,
     integration_id: String,
     pace: Arc<WritePace>,
+    /// Which try of this report it is, from 1.
+    attempt: i64,
     host_url: String,
     auth_mode: String,
     installation_external_id: String,
@@ -691,6 +697,7 @@ async fn load_context(pool: &SqlitePool, build_id: &str) -> anyhow::Result<Optio
         provider: row.get("provider"),
         integration_id: row.get("integration_id"),
         pace: Arc::default(),
+        attempt: 1,
         host_url: row.get("host_url"),
         auth_mode: row.get("auth_mode"),
         installation_external_id: row.get("installation_external_id"),
@@ -1578,11 +1585,13 @@ async fn report_build(
     pace: Arc<WritePace>,
     build_id: &str,
     reported: Option<&str>,
+    attempt: i64,
 ) -> anyhow::Result<bool> {
     let Some(mut ctx) = load_context(pool, build_id).await? else {
         return Ok(false);
     };
     ctx.pace = pace;
+    ctx.attempt = attempt;
     // Queued, scheduled and assigned all read as queued on the source.
     let reported_phase = reported
         .and_then(|status| status.parse::<BuildStatus>().ok())
@@ -1663,8 +1672,10 @@ async fn report_build(
                 .await
             {
                 // A missing permission must not fail the checks, which did post.
-                // After an outage or a limit the comment goes again with them.
-                if !error.is::<Refused>() && !error.is::<Rejected>() {
+                // After an outage or a limit the comment goes again with them,
+                // and a few times when GitHub calls it wrong: a 404 may pass.
+                let last = error.is::<Rejected>() && ctx.attempt >= MAX_REPORT_ATTEMPTS;
+                if !last && !error.is::<Refused>() {
                     return Err(error);
                 }
                 warn!(%error, build_id = %ctx.build_id, "failed to update the pull request comment");
@@ -1696,6 +1707,7 @@ async fn report_build(
                         git_ref: ctx.branch.as_deref(),
                         target_url: report.details_url.as_deref(),
                         description: &report.description,
+                        last_try: ctx.attempt >= MAX_REFUSED_ATTEMPTS,
                     },
                 )
                 .await?;
@@ -2998,6 +3010,51 @@ mod tests {
         retry_now().await;
         assert_eq!(calls.load(SeqCst), 2, "one call per platform");
         assert_eq!(reported_status(&pool).await.as_deref(), Some("succeeded"));
+    }
+
+    #[tokio::test]
+    async fn a_refusal_that_passes_costs_no_status_and_one_that_stays_is_told_once() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let status = Arc::new(std::sync::atomic::AtomicU16::new(403));
+        let (base, calls) = faulty_server(status.clone()).await;
+        let key = vec![7u8; 32];
+        let pool = gitlab_pool(&base, &key).await;
+        insert_build(&pool, "b1", 1, 100).await;
+        set_status(&pool, "b1", "succeeded").await;
+        let try_now = async || {
+            pool.exec("UPDATE builds SET scm_report_after = NULL").await;
+            report_due_builds(&pool, &key, &base).await.unwrap();
+        };
+        let warnings = async || -> i64 {
+            pool.scalar("SELECT COUNT(*) FROM operator_incidents WHERE status = 'open'")
+                .await
+        };
+
+        try_now().await;
+        assert_eq!(calls.swap(0, SeqCst), 1);
+        assert_eq!(warnings().await, 0, "it may pass");
+        status.store(201, SeqCst);
+        try_now().await;
+        assert_eq!(calls.swap(0, SeqCst), 2, "one call per platform");
+        assert_eq!(reported_status(&pool).await.as_deref(), Some("succeeded"));
+
+        // This one does not pass: a few tries, then a warning and no more.
+        status.store(403, SeqCst);
+        set_status(&pool, "b1", "failed").await;
+        pool.exec("UPDATE builds SET scm_reported_status = 'running'")
+            .await;
+        for _ in 0..MAX_REFUSED_ATTEMPTS + 2 {
+            try_now().await;
+        }
+        assert_eq!(calls.swap(0, SeqCst) as i64, MAX_REFUSED_ATTEMPTS);
+        assert_eq!(warnings().await, 1);
+
+        // While people know of it, the next build asks once per status.
+        insert_build(&pool, "b2", 2, 200).await;
+        set_commit(&pool, "b2", "def456").await;
+        try_now().await;
+        try_now().await;
+        assert_eq!(calls.load(SeqCst), 1);
     }
 
     async fn tries(pool: &SqlitePool, id: &str) -> (i64, Option<i64>) {
