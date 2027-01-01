@@ -28,6 +28,9 @@ big = one(
 ENDPOINTS = [
     ("owner", "/v1/credentials?apps=true"),
     ("owner", "/v1/audit-logs"),
+    ("owner", "/v1/releases?limit=200"),
+    ("dev", "/v1/releases?limit=200"),
+    ("owner", "/v1/releases?state=complete&limit=200&offset=800"),
     ("owner", "/v1/builds"),
     ("dev", "/v1/builds"),
     ("dev", "/v1/builds?limit=200"),
