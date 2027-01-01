@@ -121,6 +121,7 @@ use axum::middleware as axum_mw;
 use axum::routing::{get, patch, post, put};
 use axum::{Json, Router};
 use metrics_exporter_prometheus::PrometheusHandle;
+use oore_contract::storage::{save_instance_preferences, save_trusted_proxy_settings};
 use oore_contract::{
     BootstrapTokenVerifyRequest, BootstrapTokenVerifyResponse, HealthResponse, OidcConfigRecord,
     OidcConfigureRequest, OidcConfigureResponse, OidcSecretRecord, OwnerRecord, RemoteAuthMode,
@@ -1053,21 +1054,9 @@ async fn setup_preferences(
         && (sf.oidc_config.is_some() || sf.oidc_secret.is_some())
         && (runtime_mode != RuntimeMode::Remote || remote_auth_mode != RemoteAuthMode::Oidc);
 
-    sqlx::query(
-        "INSERT INTO instance_preferences (id, key_storage_mode, runtime_mode, remote_auth_mode, updated_by, created_at, updated_at)
-         VALUES (1, 'file', ?1, ?2, NULL, ?3, ?3)
-         ON CONFLICT(id) DO UPDATE SET
-            key_storage_mode = excluded.key_storage_mode,
-            runtime_mode = excluded.runtime_mode,
-            remote_auth_mode = excluded.remote_auth_mode,
-            updated_at = excluded.updated_at",
-    )
-    .bind(runtime_mode.to_string())
-    .bind(remote_auth_mode.to_string())
-    .bind(now)
-    .execute(&mut *transaction)
-    .await
-    .map_err(map_store_error("Failed to save setup preferences"))?;
+    save_instance_preferences(&mut *transaction, runtime_mode, remote_auth_mode, now)
+        .await
+        .map_err(map_store_error("Failed to save setup preferences"))?;
 
     sf.updated_at = now;
     if leaves_unfinished_oidc {
@@ -1163,8 +1152,6 @@ async fn setup_trusted_proxy_configure(
     let setup_owner_email = normalize_optional_setup_owner_email(req.setup_owner_email)?;
     let trusted_proxy_cidrs =
         crate::instance_settings::normalize_requested_trusted_proxy_cidrs(req.trusted_proxy_cidrs)?;
-    let trusted_proxy_cidrs_json = serde_json::to_string(&trusted_proxy_cidrs)
-        .map_err(map_store_error("Failed to save trusted proxy settings"))?;
 
     let encrypted_shared_secret = crate::instance_settings::update_optional_secret(
         req.shared_secret,
@@ -1176,22 +1163,14 @@ async fn setup_trusted_proxy_configure(
     )?;
 
     let now = now_unix();
-    sqlx::query(
-        "INSERT INTO trusted_proxy_settings (id, user_email_header, setup_owner_email, trusted_proxy_cidrs_json, encrypted_shared_secret, updated_by, created_at, updated_at)
-         VALUES (1, ?1, ?2, ?3, ?4, NULL, ?5, ?5)
-         ON CONFLICT(id) DO UPDATE SET
-            user_email_header = excluded.user_email_header,
-            setup_owner_email = excluded.setup_owner_email,
-            trusted_proxy_cidrs_json = excluded.trusted_proxy_cidrs_json,
-            encrypted_shared_secret = excluded.encrypted_shared_secret,
-            updated_at = excluded.updated_at",
+    save_trusted_proxy_settings(
+        &state.db,
+        setup_owner_email.as_deref(),
+        &user_email_header,
+        &trusted_proxy_cidrs,
+        encrypted_shared_secret.as_deref(),
+        now,
     )
-    .bind(&user_email_header)
-    .bind(&setup_owner_email)
-    .bind(&trusted_proxy_cidrs_json)
-    .bind(encrypted_shared_secret.clone())
-    .bind(now)
-    .execute(&state.db)
     .await
     .map_err(map_store_error("Failed to save trusted proxy settings"))?;
 
