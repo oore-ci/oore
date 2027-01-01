@@ -1,7 +1,7 @@
 use oore_contract::{
     BuildDetailResponse, BuildDiagnosis, BuildDiagnosisStep, BuildDiagnosisTest, BuildFailureHint,
-    BuildFailureHintResponse, BuildTestResultsResponse, InstancePreferencesResponse,
-    ListBuildsResponse, ListRunnersResponse, PipelineDetailResponse,
+    BuildFailureHintResponse, BuildTestResultsResponse, ListBuildsResponse, ListRunnersResponse,
+    PipelineDetailResponse, RunnerPolicyBlockReason,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -38,7 +38,6 @@ impl Op for DiagnoseBuild {
             "get_build_diagnosis",
             // What a queued build waits for.
             "list_runners",
-            "get_instance_preferences",
             "get_pipeline",
             "list_builds",
             // For a daemon without the one above.
@@ -101,13 +100,20 @@ async fn what_it_waits_for(
         let fix = "Someone who may approve it does so under Approvals in Oore, or with `oore build approve`.";
         return Ok(hint("It waits for approval.".into(), Some(fix.into())));
     }
-    // Not everyone may see this, or the runners.
-    let request = Request::get(&["v1", "settings", "preferences"], "settings");
-    let settings: Option<InstancePreferencesResponse> = api.read(request).await.ok();
-    if settings.is_some_and(|settings| settings.preferences.direct_macos_runner_paused) {
-        let fix = "Resume builds under Settings > Runners.";
-        return Ok(hint("Builds are paused.".into(), Some(fix.into())));
+    match detail.build.runner_policy_block_reason {
+        Some(RunnerPolicyBlockReason::InstancePaused) => {
+            let fix = "An owner or admin resumes them under Settings > Runners.";
+            return Ok(hint("Builds are paused.".into(), Some(fix.into())));
+        }
+        Some(RunnerPolicyBlockReason::RepositoryUnavailable) => {
+            let fix =
+                "Connect the repository to the app again, cancel this build and start a new one.";
+            let cause = "The app no longer has the repository this build was queued for.";
+            return Ok(hint(cause.into(), Some(fix.into())));
+        }
+        None => {}
     }
+    // Not everyone may see the runners.
     let request = Request::get(&["v1", "runners"], "runner list").query("limit", 100);
     let runners: Option<ListRunnersResponse> = api.read(request).await.ok();
     if let Some(runners) = runners {
@@ -376,12 +382,6 @@ mod tests {
                 self.runners
                     .clone()
                     .ok_or_else(|| OpError::new("insufficient_role", "no"))
-            } else if target.contains("/preferences") {
-                Ok(json!({"preferences": {
-                    "key_storage_mode": "file", "runtime_mode": "local",
-                    "remote_auth_mode": "oidc", "direct_macos_runner_paused": self.paused,
-                    "restart_required": false,
-                }}))
             } else if target.contains("/pipelines/") {
                 Ok(json!({"build_count": 2, "pipeline": {
                     "id": "p1", "project_id": "a1", "name": "Release", "enabled": true,
@@ -397,6 +397,7 @@ mod tests {
                     "build": {
                         "id": "b1", "project_id": "a1", "pipeline_id": "p1", "build_number": 1,
                         "status": "queued", "trigger_type": "manual", "config_snapshot": {"runs_on": self.runs_on},
+                        "runner_policy_block_reason": self.paused.then_some("instance_paused"),
                         "queued_at": 0, "created_at": 0, "updated_at": 0,
                     },
                     "events": [],
