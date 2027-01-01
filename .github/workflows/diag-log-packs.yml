@@ -10,9 +10,13 @@ jobs:
     if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ${{ vars.RUNNER_MACOS || 'oore-mac' }}
     timeout-minutes: 20
+    defaults: {run: {shell: bash}}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-rust
-      - run: cargo test -p oored --lib --locked every_reader_answers -- --nocapture
+      - run: |
+          ulimit -n; sysctl -n hw.ncpu
+          cargo test -p oored --lib --locked --no-run
+          for i in 1 2 3; do date; cargo test -p oored --lib --locked > out.txt 2>&1; code=$?; grep -vE ' ok$' out.txt | grep -E 'DIAG|test result|FAILED|panicked|seconds' | tail -60; if [ $code != 0 ]; then tail -400 out.txt; exit 1; fi; done

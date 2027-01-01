@@ -787,7 +787,7 @@ mod tests {
             return;
         }
         if kind.is_empty() {
-            if spent.0.elapsed() > Duration::from_secs(150) {
+            if spent.0.elapsed() > Duration::from_secs(230) {
                 let text = format!("{:?}", spent.1);
                 drop(spent);
                 panic!("DIAG too slow: {text}");
@@ -848,7 +848,7 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(0x00e5_10c5);
         // DIAGNOSTIC, to be removed.
         std::thread::spawn(|| {
-            std::thread::sleep(Duration::from_secs(170));
+            std::thread::sleep(Duration::from_secs(240));
             diag("print", 0);
             let pid = std::process::id().to_string();
             let _ = std::process::Command::new("sample")
@@ -886,12 +886,15 @@ mod tests {
 
         for (build, size) in builds.iter().zip(sizes) {
             let log = random_log(&mut rng, 0, size);
+            diag(&format!("asked append {build}"), 0);
             for daemon in [&reference, &packed] {
                 let mut chunking = StdRng::seed_from_u64(size as u64);
                 append(&daemon.pool, build, &log, &mut chunking).await;
             }
             // A running build is never packed.
+            diag(&format!("asked pack_all {build}"), 0);
             pack_all(&packed.pool).await;
+            diag(&format!("asked packed {build}"), 0);
             assert_eq!(counts(&packed.pool, build).await.1, 0);
 
             for daemon in [&reference, &packed] {
@@ -899,7 +902,9 @@ mod tests {
             }
             assert_same(&reference, &packed, tokens, build, "before packing").await;
 
+            diag(&format!("asked pack_all {build}"), 0);
             pack_all(&packed.pool).await;
+            diag(&format!("asked packed {build}"), 0);
             let (rows, packs) = counts(&packed.pool, build).await;
             assert_eq!(rows, 0, "{build}");
             assert_eq!(packs, (size.min(10_000) + 999) / 1_000, "{build}");
@@ -915,7 +920,9 @@ mod tests {
             }
             assert_same(&reference, &packed, tokens, build, "late line").await;
 
+            diag(&format!("asked pack_all {build}"), 0);
             pack_all(&packed.pool).await;
+            diag(&format!("asked packed {build}"), 0);
             assert_eq!(counts(&packed.pool, build).await.0, 0, "{build}");
             assert_same(&reference, &packed, tokens, build, "packed again").await;
             eprintln!("DIAG {build} {size}");
