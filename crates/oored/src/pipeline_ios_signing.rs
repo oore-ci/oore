@@ -2212,6 +2212,7 @@ mod tests {
 
     use super::*;
     use crate::app_store_connect_keys::tests::{insert_shared_key, insert_signing, signing_pool};
+    use crate::store::test_db::TestSql as _;
 
     const KEY: [u8; 32] = [7u8; 32];
 
@@ -2461,10 +2462,8 @@ mod tests {
 
     async fn ios_pool() -> SqlitePool {
         let pool = signing_pool().await;
-        sqlx::raw_sql("INSERT INTO users VALUES ('u1'); INSERT INTO pipelines VALUES ('pl3');")
-            .execute(&pool)
-            .await
-            .unwrap();
+        pool.exec("INSERT INTO users VALUES ('u1'); INSERT INTO pipelines VALUES ('pl3');")
+            .await;
         insert_shared_key(&pool, &KEY, "team").await;
         pool
     }
@@ -2474,13 +2473,11 @@ mod tests {
     #[tokio::test]
     async fn a_pipeline_saved_with_files_from_apple_still_signs_its_builds() {
         let pool = ios_pool().await;
-        sqlx::raw_sql(
+        pool.exec(
             "CREATE TABLE IF NOT EXISTS builds (id TEXT PRIMARY KEY, config_snapshot TEXT); \
              INSERT INTO builds (id, config_snapshot) VALUES ('b1', '{}');",
         )
-        .execute(&pool)
-        .await
-        .unwrap();
+        .await;
         insert_signing(&pool, &KEY, "pl1", None).await;
         let (p12, password) = test_p12("77");
         let p12 = base64::engine::general_purpose::STANDARD.encode(p12);
@@ -2613,13 +2610,11 @@ mod tests {
         insert_signing(&pool, &KEY, "pl1", Some("team")).await;
         let team = FakeTeam::new("C0FFEE").await;
         let settings = settings(&pool, "pl1").await;
-        sqlx::raw_sql(
+        pool.exec(
             "CREATE TRIGGER refuse BEFORE UPDATE ON pipeline_ios_signing_settings \
              BEGIN SELECT RAISE(ABORT, 'disk full'); END",
         )
-        .execute(&pool)
-        .await
-        .unwrap();
+        .await;
 
         let stored = obtain_team_certificate(
             &pool,

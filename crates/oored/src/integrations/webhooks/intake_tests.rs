@@ -4,6 +4,7 @@
 use serde_json::{Value, json};
 
 use super::*;
+use crate::store::test_db::TestSql as _;
 use crate::store::test_db::{TestDaemon, pool_with_sql};
 
 const KEY: [u8; 32] = [7; 32];
@@ -73,10 +74,10 @@ async fn deliver(
 }
 
 async fn kept(daemon: &TestDaemon) -> i64 {
-    sqlx::query_scalar("SELECT COUNT(*) FROM integration_webhooks")
-        .fetch_one(&daemon.pool)
+    daemon
+        .pool
+        .scalar("SELECT COUNT(*) FROM integration_webhooks")
         .await
-        .unwrap()
 }
 
 #[tokio::test]
@@ -166,10 +167,10 @@ async fn a_webhook_over_one_megabyte_is_refused() {
 async fn a_webhook_is_refused_while_external_access_is_off() {
     let daemon = TestDaemon::start(GITLAB_SOURCE).await;
     set_secret(&daemon, "app", "local").await;
-    sqlx::query("UPDATE instance_preferences SET runtime_mode = 'local'")
-        .execute(&daemon.pool)
-        .await
-        .unwrap();
+    daemon
+        .pool
+        .exec("UPDATE instance_preferences SET runtime_mode = 'local'")
+        .await;
     let body = push(7, "main", "abc").to_string();
     let (status, answer) = deliver(&daemon, "local", Some("d1"), body).await;
     assert_eq!((status, &answer["code"]), (403, &json!("mode_restricted")));
@@ -197,16 +198,14 @@ async fn a_delivery_without_an_id_is_known_by_its_body() {
 #[tokio::test]
 async fn two_sources_may_hear_of_the_same_event() {
     let daemon = TestDaemon::start(GITLAB_SOURCE).await;
-    for sql in [
+    daemon.pool.exec_all(&[
         "INSERT INTO integrations (id, provider, host_url, auth_mode, created_by, created_at, updated_at) \
          VALUES ('src2', 'gitlab', 'https://gitlab.example.com', 'personal_token', 'u1', 0, 0)",
         "INSERT INTO integration_installations (id, integration_id, external_id, account_name, created_at, updated_at) \
          VALUES ('ins2', 'src2', '1', 'acme', 0, 0)",
         "INSERT INTO integration_repositories (id, installation_id, external_id, full_name, created_at, updated_at) \
          VALUES ('app2', 'ins2', '7', 'acme/app', 0, 0)",
-    ] {
-        sqlx::query(sql).execute(&daemon.pool).await.unwrap();
-    }
+    ]).await;
     set_secret(&daemon, "app", "first-source").await;
     set_secret(&daemon, "app2", "second-source").await;
     let body = push(7, "main", "abc").to_string();
@@ -228,13 +227,11 @@ async fn linked(provider: &str) -> sqlx::SqlitePool {
         .execute(&pool)
         .await
         .unwrap();
-    sqlx::query(
+    pool.exec(
         "INSERT INTO projects (id, name, repository_id, created_by, created_at, updated_at) \
          VALUES ('p1', 'App', 'app', 'u1', 0, 0)",
     )
-    .execute(&pool)
-    .await
-    .unwrap();
+    .await;
     for (pipeline, on) in [
         ("main", r#"{"events":["push"],"branches":["main"]}"#),
         (
@@ -400,7 +397,7 @@ async fn a_request_from_a_deleted_fork_is_not_built() {
 /// are 500 (Android) and 501 (iOS), and a second app `src2` on GitHub.
 async fn with_checks() -> sqlx::SqlitePool {
     let pool = linked("github").await;
-    for sql in [
+    pool.exec_all(&[
         "INSERT INTO integrations (id, provider, host_url, auth_mode, created_by, created_at, updated_at) \
          VALUES ('src2', 'github', 'https://github.com', 'github_app', 'u1', 0, 0)",
         "INSERT INTO builds (id, project_id, pipeline_id, build_number, status, trigger_type, commit_sha, \
@@ -409,9 +406,7 @@ async fn with_checks() -> sqlx::SqlitePool {
            '{\"repository_id\":\"app\",\"repo_url\":\"https://gitlab.example.com/acme/app.git\"}', 0, 0, 0)",
         "INSERT INTO scm_check_runs (pipeline_id, commit_sha, platform, external_id, build_id, updated_at) \
          VALUES ('main', 'abc', 'android', '500', 'b1', 0), ('main', 'abc', 'ios', '501', 'b1', 0)",
-    ] {
-        sqlx::query(sql).execute(&pool).await.unwrap();
-    }
+    ]).await;
     pool
 }
 

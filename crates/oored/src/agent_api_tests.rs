@@ -2,6 +2,7 @@
 //! router: instance meta, the served spec, log filters, the cross-app
 //! pipeline list, build wait and the error envelope.
 
+use crate::store::test_db::TestSql as _;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -96,13 +97,8 @@ async fn meta_and_spec_are_public_and_version_needs_sign_in() {
     assert!(meta.get("version").is_none());
     assert!(meta["auth_mode"].is_string());
 
-    sqlx::query(
-        "INSERT INTO instance_preferences (id, key_storage_mode, mcp_enabled, created_at, updated_at) \
-         VALUES (1, 'file', 1, 0, 0) ON CONFLICT(id) DO UPDATE SET mcp_enabled = 1",
-    )
-    .execute(&daemon.pool)
-    .await
-    .unwrap();
+    daemon.pool.exec("INSERT INTO instance_preferences (id, key_storage_mode, mcp_enabled, created_at, updated_at) \
+         VALUES (1, 'file', 1, 0, 0) ON CONFLICT(id) DO UPDATE SET mcp_enabled = 1").await;
     let (_, meta) = get(&daemon, Some(&daemon.member), "/v1/meta").await;
     assert!(meta["features"].as_array().unwrap().contains(&"mcp".into()));
     assert!(meta["version"].is_string());
@@ -115,10 +111,10 @@ async fn meta_and_spec_are_public_and_version_needs_sign_in() {
 #[tokio::test]
 async fn non_owners_cannot_turn_on_mcp() {
     let daemon = daemon().await;
-    sqlx::query("UPDATE users SET role = 'admin' WHERE id = 'dev'")
-        .execute(&daemon.pool)
-        .await
-        .unwrap();
+    daemon
+        .pool
+        .exec("UPDATE users SET role = 'admin' WHERE id = 'dev'")
+        .await;
     let path = "/v1/settings/preferences";
     let body = serde_json::json!({ "key_storage_mode": "file", "mcp_enabled": true });
     let (status, error) = daemon
@@ -281,7 +277,7 @@ async fn invalid_bodies_name_the_rejected_field() {
 async fn a_retried_rerun_with_the_same_key_starts_one_build() {
     let daemon = daemon().await;
     // A rerun needs the source the build came from.
-    for statement in [
+    daemon.pool.exec_all(&[
         "INSERT INTO integrations (id, provider, host_url, auth_mode, created_by, created_at, updated_at) \
          VALUES ('i1', 'github', 'https://github.com', 'github_app', 'owner', 0, 0)",
         "INSERT INTO integration_installations (id, integration_id, external_id, account_name, created_at, updated_at) \
@@ -290,9 +286,7 @@ async fn a_retried_rerun_with_the_same_key_starts_one_build() {
          VALUES ('r1', 'inst1', '7', 'acme/app', 0, 0)",
         "UPDATE projects SET repository_id = 'r1' WHERE id = 'p1'",
         "UPDATE builds SET config_snapshot = '{\"repository_id\":\"r1\"}' WHERE id = 'b1'",
-    ] {
-        sqlx::query(statement).execute(&daemon.pool).await.unwrap();
-    }
+    ]).await;
     let client = reqwest::Client::new();
     let rerun = |key: &'static str, body: &'static str| {
         client
@@ -315,10 +309,7 @@ async fn a_retried_rerun_with_the_same_key_starts_one_build() {
     let second_body: Value = second.json().await.unwrap();
     assert_eq!(first_body, second_body);
 
-    let builds: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM builds")
-        .fetch_one(&daemon.pool)
-        .await
-        .unwrap();
+    let builds: i64 = daemon.pool.scalar("SELECT COUNT(*) FROM builds").await;
     assert_eq!(builds, 3, "the fixture has two; the retry adds none");
 
     let reused = rerun("retry-1", "{\"other\":true}").await.unwrap();
@@ -405,10 +396,10 @@ async fn expiring_signing_shows_only_what_the_caller_may_see_in_each_app() {
         expiring_keys(&daemon, &daemon.member, "").await,
         ["library-certificate:id-p1"]
     );
-    sqlx::query("UPDATE project_members SET role = 'developer' WHERE user_id = 'dev'")
-        .execute(&daemon.pool)
-        .await
-        .unwrap();
+    daemon
+        .pool
+        .exec("UPDATE project_members SET role = 'developer' WHERE user_id = 'dev'")
+        .await;
     assert_eq!(
         expiring_keys(&daemon, &daemon.member, "").await,
         ["pipeline-certificate:pl1", "library-certificate:id-p1"]
@@ -428,10 +419,10 @@ async fn expiring_signing_shows_only_what_the_caller_may_see_in_each_app() {
     assert!(profile.get("pipeline_id").is_none());
 
     // Signing that is off is not a problem to solve.
-    sqlx::query("UPDATE pipeline_ios_signing_settings SET enabled = 0")
-        .execute(&daemon.pool)
-        .await
-        .unwrap();
+    daemon
+        .pool
+        .exec("UPDATE pipeline_ios_signing_settings SET enabled = 0")
+        .await;
     assert_eq!(
         expiring_keys(&daemon, &daemon.member, "").await,
         ["library-certificate:id-p1"]
@@ -468,18 +459,18 @@ async fn only_admins_read_which_apps_a_person_can_open() {
         }
     }
     // A stale role above what a QA viewer may do is shown as what it gives.
-    sqlx::query("UPDATE project_members SET role = 'maintainer' WHERE user_id = 'dev'")
-        .execute(&daemon.pool)
-        .await
-        .unwrap();
+    daemon
+        .pool
+        .exec("UPDATE project_members SET role = 'maintainer' WHERE user_id = 'dev'")
+        .await;
     let (_, apps) = get(&daemon, Some(&daemon.owner), path).await;
     assert_eq!(apps["projects"][0]["role"], "viewer");
 
     // A service account acts through tokens, which never administer an app.
-    sqlx::query("UPDATE users SET role = 'developer', kind = 'service' WHERE id = 'dev'")
-        .execute(&daemon.pool)
-        .await
-        .unwrap();
+    daemon
+        .pool
+        .exec("UPDATE users SET role = 'developer', kind = 'service' WHERE id = 'dev'")
+        .await;
     let (_, apps) = get(&daemon, Some(&daemon.owner), path).await;
     assert_eq!(apps["projects"][0]["role"], "developer");
 
@@ -560,10 +551,10 @@ async fn an_api_token_can_follow_a_build_log() {
     assert_eq!(stream.status(), 200);
     assert!(stream.text().await.unwrap().contains("FAILURE"));
 
-    sqlx::query("UPDATE builds SET project_id = 'p2', pipeline_id = 'pl2' WHERE id = 'b2'")
-        .execute(&daemon.pool)
-        .await
-        .unwrap();
+    daemon
+        .pool
+        .exec("UPDATE builds SET project_id = 'p2', pipeline_id = 'pl2' WHERE id = 'b2'")
+        .await;
     assert!(follow("b2").await.unwrap().status().is_client_error());
 }
 
@@ -571,10 +562,10 @@ async fn an_api_token_can_follow_a_build_log() {
 async fn a_retried_request_keeps_the_limits_of_its_token() {
     let daemon = daemon().await;
     let token = one_app_token(&daemon).await;
-    sqlx::query("UPDATE builds SET project_id = 'p2', pipeline_id = 'pl2' WHERE id = 'b1'")
-        .execute(&daemon.pool)
-        .await
-        .unwrap();
+    daemon
+        .pool
+        .exec("UPDATE builds SET project_id = 'p2', pipeline_id = 'pl2' WHERE id = 'b1'")
+        .await;
     let refused = reqwest::Client::new()
         .post(format!("{}/v1/builds/b1/rerun", daemon.base))
         .bearer_auth(&token)
@@ -593,13 +584,11 @@ async fn a_retried_request_keeps_the_limits_of_its_token() {
 #[tokio::test]
 async fn interrupted_requests_release_their_key_at_the_next_start() {
     let pool = crate::store::test_db::pool().await;
-    sqlx::query(
+    pool.exec(
         "INSERT INTO idempotency_keys (scope_hash, body_hash, status, created_at) \
          VALUES ('interrupted', 'h', NULL, 10), ('answered', 'h', 201, 10), ('new', 'h', NULL, 20)",
     )
-    .execute(&pool)
-    .await
-    .unwrap();
+    .await;
     crate::idempotency::release_interrupted_keys(&pool, 20)
         .await
         .unwrap();
@@ -629,17 +618,17 @@ async fn a_token_limited_to_apps_cannot_create_one() {
 #[tokio::test]
 async fn an_admin_added_later_sees_and_reads_open_problems() {
     let daemon = daemon().await;
-    sqlx::query(
-        "INSERT INTO operator_incidents (id, deduplication_key, status, severity, reason, \
+    daemon
+        .pool
+        .exec(
+            "INSERT INTO operator_incidents (id, deduplication_key, status, severity, reason, \
            resource_kind, resource_id, resource_name, repair_action, repair_url, \
            audience_resource, audience_action, first_occurrence_at, latest_occurrence_at, \
            occurrence_count, created_at, updated_at) \
          VALUES ('i1', 'k', 'open', 'warning', 'expiring', 'source', 's', 'GitLab', 'Replace', \
            '/', 'integrations', 'write', 0, 0, 1, 0, 0)",
-    )
-    .execute(&daemon.pool)
-    .await
-    .unwrap();
+        )
+        .await;
     let (_, list) = get(&daemon, Some(&daemon.owner), "/v1/operator-incidents").await;
     assert_eq!(list["incidents"][0]["id"], "i1");
     assert!(list["incidents"][0]["read_at"].is_null());
@@ -661,19 +650,14 @@ async fn an_admin_added_later_sees_and_reads_open_problems() {
 #[tokio::test]
 async fn recent_feedback_is_not_crowded_out_by_apps_someone_cannot_see() {
     let daemon = daemon().await;
-    sqlx::raw_sql(
-        "INSERT INTO builds (id, project_id, pipeline_id, build_number, status, trigger_type, \
+    daemon.pool.exec("INSERT INTO builds (id, project_id, pipeline_id, build_number, status, trigger_type, \
            queued_at, created_at, updated_at) \
          VALUES ('other', 'p2', 'pl2', 1, 'succeeded', 'manual', 0, 0, 0); \
          INSERT INTO build_feedback (id, build_id, author_user_id, author_email, message, created_at) \
          VALUES ('mine', 'b1', 'dev', 'dev@example.com', 'Crashes', unixepoch() - 60); \
          WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100) \
          INSERT INTO build_feedback (id, build_id, author_user_id, author_email, message, created_at) \
-         SELECT 'other-' || i, 'other', 'owner', 'owner@example.com', 'Hidden', unixepoch() FROM n",
-    )
-    .execute(&daemon.pool)
-    .await
-    .unwrap();
+         SELECT 'other-' || i, 'other', 'owner', 'owner@example.com', 'Hidden', unixepoch() FROM n").await;
     let (status, recent) = get(&daemon, Some(&daemon.member), "/v1/feedback/recent").await;
     assert_eq!(status, 200, "{recent}");
     assert_eq!(recent["feedback"].as_array().unwrap().len(), 1, "{recent}");
@@ -682,16 +666,11 @@ async fn recent_feedback_is_not_crowded_out_by_apps_someone_cannot_see() {
 #[tokio::test]
 async fn recent_feedback_is_newest_first_and_ends_with_the_window() {
     let daemon = daemon().await;
-    sqlx::raw_sql(
-        "INSERT INTO build_feedback (id, build_id, author_user_id, author_email, message, created_at) \
+    daemon.pool.exec("INSERT INTO build_feedback (id, build_id, author_user_id, author_email, message, created_at) \
          VALUES ('day', 'b2', 'dev', 'dev@example.com', 'm', unixepoch() - 86400), \
                 ('now', 'b1', 'dev', 'dev@example.com', 'm', unixepoch() - 60), \
                 ('old', 'b1', 'dev', 'dev@example.com', 'm', unixepoch() - 9 * 86400), \
-                ('hour', 'b1', 'dev', 'dev@example.com', 'm', unixepoch() - 3600)",
-    )
-    .execute(&daemon.pool)
-    .await
-    .unwrap();
+                ('hour', 'b1', 'dev', 'dev@example.com', 'm', unixepoch() - 3600)").await;
     for (path, expected) in [
         ("/v1/feedback/recent", vec!["now", "hour", "day"]),
         (
@@ -714,17 +693,17 @@ async fn recent_feedback_is_newest_first_and_ends_with_the_window() {
 #[tokio::test]
 async fn apps_are_listed_by_their_newest_build() {
     let daemon = daemon().await;
-    sqlx::raw_sql(
-        "INSERT INTO projects (id, name, created_by, created_at, updated_at) \
+    daemon
+        .pool
+        .exec(
+            "INSERT INTO projects (id, name, created_by, created_at, updated_at) \
          VALUES ('p3', 'New', 'owner', 20, 20); \
          INSERT INTO builds (id, project_id, pipeline_id, build_number, status, trigger_type, \
            queued_at, created_at, updated_at) \
          VALUES ('c1', 'p2', 'pl2', 1, 'succeeded', 'manual', 0, 50, 0), \
                 ('c2', 'p2', 'pl3', 2, 'succeeded', 'manual', 0, 40, 0)",
-    )
-    .execute(&daemon.pool)
-    .await
-    .unwrap();
+        )
+        .await;
     let (status, list) = get(&daemon, Some(&daemon.owner), "/v1/projects?sort=activity").await;
     assert_eq!(status, 200, "{list}");
     let apps: Vec<(&str, Option<i64>)> = list["projects"]
@@ -740,13 +719,13 @@ async fn apps_are_listed_by_their_newest_build() {
 #[tokio::test]
 async fn enabling_someone_who_never_signed_in_restores_the_invitation() {
     let daemon = daemon().await;
-    sqlx::query(
-        "INSERT INTO users (id, email, oidc_subject, role, status, created_at, updated_at) \
+    daemon
+        .pool
+        .exec(
+            "INSERT INTO users (id, email, oidc_subject, role, status, created_at, updated_at) \
          VALUES ('new', 'new@example.com', 'pending-new', 'developer', 'disabled', 0, 0)",
-    )
-    .execute(&daemon.pool)
-    .await
-    .unwrap();
+        )
+        .await;
     for (user, before) in [("new", "invited"), ("dev", "active")] {
         sqlx::query("UPDATE users SET status = 'disabled' WHERE id = ?1")
             .bind(user)
@@ -849,7 +828,7 @@ async fn a_token_for_one_app_cannot_delete_another_apps_pipeline() {
 #[tokio::test]
 async fn a_rerun_of_a_held_build_is_held_again() {
     let daemon = daemon().await;
-    for statement in [
+    daemon.pool.exec_all(&[
         "INSERT INTO integrations (id, provider, host_url, auth_mode, created_by, created_at, updated_at) \
          VALUES ('i1', 'github', 'https://github.com', 'github_app', 'owner', 0, 0)",
         "INSERT INTO integration_installations (id, integration_id, external_id, account_name, created_at, updated_at) \
@@ -860,9 +839,7 @@ async fn a_rerun_of_a_held_build_is_held_again() {
         // Its workflow asked for approval, and it was canceled while waiting.
         "UPDATE builds SET config_snapshot = '{\"repository_id\":\"r1\"}', status = 'canceled', \
            approval_requested_at = 1 WHERE id = 'b1'",
-    ] {
-        sqlx::query(statement).execute(&daemon.pool).await.unwrap();
-    }
+    ]).await;
     let client = reqwest::Client::new();
     let rerun = client
         .post(format!("{}/v1/builds/b1/rerun", daemon.base))
@@ -871,18 +848,17 @@ async fn a_rerun_of_a_held_build_is_held_again() {
         .await
         .unwrap();
     assert_eq!(rerun.status(), 201);
-    let held: Option<String> =
-        sqlx::query_scalar("SELECT approval_state FROM builds WHERE id NOT IN ('b1', 'b2')")
-            .fetch_one(&daemon.pool)
-            .await
-            .unwrap();
+    let held: Option<String> = daemon
+        .pool
+        .scalar("SELECT approval_state FROM builds WHERE id NOT IN ('b1', 'b2')")
+        .await;
     assert_eq!(held.as_deref(), Some("pending"));
 }
 
 #[tokio::test]
 async fn a_build_starts_only_from_a_full_commit() {
     let daemon = daemon().await;
-    for statement in [
+    daemon.pool.exec_all(&[
         "INSERT INTO integrations (id, provider, host_url, auth_mode, created_by, created_at, updated_at) \
          VALUES ('i1', 'github', 'https://github.com', 'github_app', 'owner', 0, 0)",
         "INSERT INTO integration_installations (id, integration_id, external_id, account_name, created_at, updated_at) \
@@ -890,9 +866,7 @@ async fn a_build_starts_only_from_a_full_commit() {
         "INSERT INTO integration_repositories (id, installation_id, external_id, full_name, created_at, updated_at) \
          VALUES ('r1', 'inst1', '7', 'acme/app', 0, 0)",
         "UPDATE projects SET repository_id = 'r1' WHERE id = 'p1'",
-    ] {
-        sqlx::query(statement).execute(&daemon.pool).await.unwrap();
-    }
+    ]).await;
     let client = reqwest::Client::new();
     for commit in ["main", "--upload-pack=x", "abc1234"] {
         let started = client
@@ -1001,13 +975,13 @@ async fn a_pipelines_own_signing_and_upload_routes_stay_gone() {
 async fn a_token_limited_to_apps_changes_nothing_that_reaches_every_app() {
     let daemon = daemon().await;
     let token = one_app_token(&daemon).await;
-    sqlx::query(
-        "INSERT INTO users (id, email, oidc_subject, role, created_at, updated_at) \
+    daemon
+        .pool
+        .exec(
+            "INSERT INTO users (id, email, oidc_subject, role, created_at, updated_at) \
          VALUES ('admin2', 'admin2@example.com', 'admin2', 'admin', 0, 0)",
-    )
-    .execute(&daemon.pool)
-    .await
-    .unwrap();
+        )
+        .await;
     let colleague = daemon.inner.session("admin2").await;
     let (_, other) = daemon
         .inner
@@ -1068,10 +1042,7 @@ async fn a_token_limited_to_apps_changes_nothing_that_reaches_every_app() {
         let (status, error) = daemon.inner.request(method, Some(&token), path, body).await;
         assert_eq!(status, 403, "{method} {path}: {error}");
     }
-    let runners: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM runners")
-        .fetch_one(&daemon.pool)
-        .await
-        .unwrap();
+    let runners: i64 = daemon.pool.scalar("SELECT COUNT(*) FROM runners").await;
     assert_eq!(runners, 0);
     // Its own app, and reading, still work.
     for path in ["/v1/projects/p1", "/v1/runners", "/v1/pipelines/pl1"] {
@@ -1167,23 +1138,21 @@ async fn a_read_only_token_changes_none_of_its_persons_own_settings() {
         let (status, error) = daemon.inner.request(method, Some(&token), path, body).await;
         assert_eq!(status, 403, "{method} {path}: {error}");
     }
-    let subscriptions: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM web_push_subscriptions")
-        .fetch_one(&daemon.pool)
-        .await
-        .unwrap();
+    let subscriptions: i64 = daemon
+        .pool
+        .scalar("SELECT COUNT(*) FROM web_push_subscriptions")
+        .await;
     assert_eq!(subscriptions, 0);
 }
 
 #[tokio::test]
 async fn a_release_names_only_its_own_app_in_the_store() {
     let daemon = daemon().await;
-    for statement in [
+    daemon.pool.exec_all(&[
         "UPDATE builds SET status = 'succeeded' WHERE id = 'b1'",
         "INSERT INTO project_store_connections (id, project_id, store, service_account_secret, app_identifier, created_at, updated_at) \
          VALUES ('c1', 'p1', 'google_play', 'PLAY_KEY', 'com.kite.app', 0, 0)",
-    ] {
-        sqlx::query(statement).execute(&daemon.pool).await.unwrap();
-    }
+    ]).await;
     let create = async |package: &str, track: &str| {
         let body = serde_json::json!({
             "build_id": "b1", "store": "google_play", "track": track,
@@ -1206,28 +1175,26 @@ async fn a_release_names_only_its_own_app_in_the_store() {
     assert_eq!(status, 200, "{answer}");
 
     // With no package known for the app, the caller names none.
-    sqlx::query("UPDATE project_store_connections SET app_identifier = NULL")
-        .execute(&daemon.pool)
-        .await
-        .unwrap();
+    daemon
+        .pool
+        .exec("UPDATE project_store_connections SET app_identifier = NULL")
+        .await;
     assert_eq!(create("com.coin.app", "internal").await.0, 400);
-    sqlx::query("DELETE FROM project_store_connections")
-        .execute(&daemon.pool)
-        .await
-        .unwrap();
+    daemon
+        .pool
+        .exec("DELETE FROM project_store_connections")
+        .await;
     assert_eq!(create("com.coin.app", "internal").await.0, 400);
 }
 
 #[tokio::test]
 async fn releases_made_at_the_same_time_are_all_saved() {
     let daemon = daemon().await;
-    for statement in [
+    daemon.pool.exec_all(&[
         "UPDATE builds SET status = 'succeeded' WHERE id = 'b1'",
         "INSERT INTO project_store_connections (id, project_id, store, service_account_secret, app_identifier, created_at, updated_at) \
          VALUES ('c1', 'p1', 'google_play', 'PLAY_KEY', 'com.kite.app', 0, 0)",
-    ] {
-        sqlx::query(statement).execute(&daemon.pool).await.unwrap();
-    }
+    ]).await;
     let made = futures_util::future::join_all((1..=30).map(|version| {
         let body = serde_json::json!({
             "build_id": "b1", "store": "google_play", "track": "internal",

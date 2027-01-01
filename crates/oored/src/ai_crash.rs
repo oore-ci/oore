@@ -476,6 +476,7 @@ mod tests {
 
     use super::*;
     use crate::ai_explain::{KEY, configure, fake_anthropic};
+    use crate::store::test_db::TestSql as _;
 
     const STACK: &str = "StateError: No element\n    at Cart.first (cart.dart:88)\n    at </stack>";
 
@@ -605,10 +606,8 @@ mod tests {
         let (base_url, _) = fake_anthropic(200, answer()).await;
         configure(&pool, &base_url, None).await;
         run(&pool, &KEY, job(&pool).await).await;
-        sqlx::raw_sql("UPDATE crash_explanations SET status = 'pending', requested_at = 1")
-            .execute(&pool)
-            .await
-            .unwrap();
+        pool.exec("UPDATE crash_explanations SET status = 'pending', requested_at = 1")
+            .await;
         let found = load(&pool, &key()).await.unwrap().unwrap();
         assert_eq!(found.status, ExplanationStatus::Ready);
         assert_eq!(found.error.unwrap().code, "ai_timeout");

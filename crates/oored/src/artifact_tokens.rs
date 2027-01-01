@@ -474,12 +474,13 @@ mod tests {
 
     use super::*;
     use crate::store::test_db::TestDaemon;
+    use crate::store::test_db::TestSql as _;
 
     /// The app `p1` with the files `apk` and `ipa`, the app `p2` with the
     /// file `other`, and people of every role. A person's id is their name.
     async fn daemon() -> TestDaemon {
         let (base, pool, dir) = crate::testers::tests::daemon_with_files().await;
-        for statement in [
+        pool.exec_all(&[
             "INSERT INTO users (id, email, oidc_subject, role, created_at, updated_at) \
              SELECT value, value || '@example.com', value, \
                 CASE value WHEN 'owner' THEN 'owner' WHEN 'admin' THEN 'admin' \
@@ -500,9 +501,7 @@ mod tests {
                     ('m3', 'p1', 'viewer', 'viewer', 'owner', 0, 0), \
                     ('m4', 'p1', 'tester', 'maintainer', 'owner', 0, 0), \
                     ('m5', 'p2', 'outsider', 'maintainer', 'owner', 0, 0)",
-        ] {
-            sqlx::query(statement).execute(&pool).await.unwrap();
-        }
+        ]).await;
         let files = dir.path().join("artifacts/x");
         std::fs::create_dir_all(&files).unwrap();
         for file in ["apk", "ipa", "other"] {
@@ -581,10 +580,9 @@ mod tests {
         assert_eq!(open(&d, &apk).await, dead);
         // The other link is still good, until its file expires.
         assert_eq!(open(&d, &other).await.unwrap(), "bytes of other");
-        sqlx::query("UPDATE artifacts SET expires_at = 1 WHERE id = 'other'")
-            .execute(&d.pool)
-            .await
-            .unwrap();
+        d.pool
+            .exec("UPDATE artifacts SET expires_at = 1 WHERE id = 'other'")
+            .await;
         assert_eq!(open(&d, &other).await, refused(410, "artifact_expired"));
 
         // No link outlives a week, and none is made to a file that is gone.

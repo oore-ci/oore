@@ -136,6 +136,9 @@ pub async fn estimate(
 
 #[cfg(test)]
 mod tests {
+
+    use crate::store::test_db::TestSql as _;
+
     use super::*;
 
     #[test]
@@ -151,7 +154,7 @@ mod tests {
 
     async fn pool() -> SqlitePool {
         let pool = crate::store::test_db::pool().await;
-        sqlx::raw_sql(
+        pool.exec(
             "INSERT INTO users (id, email, oidc_subject, role, created_at, updated_at) \
              VALUES ('u', 'u@example.com', 'u', 'owner', 0, 0); \
              INSERT INTO projects (id, name, created_by, created_at, updated_at) \
@@ -159,9 +162,7 @@ mod tests {
              INSERT INTO pipelines (id, project_id, name, created_at, updated_at) \
              VALUES ('pl1', 'p1', 'A', 0, 0), ('pl2', 'p1', 'B', 0, 0);",
         )
-        .execute(&pool)
-        .await
-        .unwrap();
+        .await;
         pool
     }
 

@@ -495,6 +495,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use crate::store::test_db::TestDaemon;
+    use crate::store::test_db::TestSql as _;
 
     const INSTANCE: &str = "/v1/settings/retention";
     const APP: &str = "/v1/projects/p1/retention";
@@ -555,14 +556,14 @@ mod tests {
         )
         .await;
         assert_eq!(status, 200);
-        sqlx::query("UPDATE retention_policy SET artifact_ttl_days = 40000")
-            .execute(&daemon.pool)
-            .await
-            .unwrap();
-        sqlx::query("UPDATE project_retention_overrides SET artifact_ttl_days = 40000")
-            .execute(&daemon.pool)
-            .await
-            .unwrap();
+        daemon
+            .pool
+            .exec("UPDATE retention_policy SET artifact_ttl_days = 40000")
+            .await;
+        daemon
+            .pool
+            .exec("UPDATE project_retention_overrides SET artifact_ttl_days = 40000")
+            .await;
         let (_, instance) = call(&daemon, "admin", "GET", INSTANCE, None).await;
         let (_, app) = call(&daemon, "admin", "GET", APP, None).await;
         let mut failed = Vec::new();
@@ -664,10 +665,10 @@ mod tests {
             .await
             .unwrap();
         }
-        sqlx::query("UPDATE retention_policy SET artifact_ttl_days = 40000")
-            .execute(&daemon.pool)
-            .await
-            .unwrap();
+        daemon
+            .pool
+            .exec("UPDATE retention_policy SET artifact_ttl_days = 40000")
+            .await;
         let kept = json!(["expired", "failed"]);
         let (_, instance) = call(&daemon, "admin", "GET", INSTANCE, None).await;
         assert_eq!(instance["policy"]["keep_statuses"], kept);

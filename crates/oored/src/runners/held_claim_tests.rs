@@ -8,6 +8,7 @@ use tokio::task::JoinSet;
 use super::{MAX_CLAIM_HOLD, claim_hold, claim_next_build, requeue_unconfirmed_claim};
 use crate::builds::{record_build_approval, transition_build};
 use crate::store::test_db::TestDaemon;
+use crate::store::test_db::TestSql as _;
 use crate::token::hash_token;
 
 const SEED: &[&str] = &[
@@ -155,10 +156,10 @@ async fn a_held_claim_gets_a_build_that_becomes_ready() {
     assert_eq!(held.await.unwrap()["build_id"], "gated");
 
     // Its pipeline allows one build at a time, and that one ended.
-    sqlx::query("UPDATE pipelines SET concurrency = '{\"max_concurrent\":1}'")
-        .execute(&daemon.pool)
-        .await
-        .unwrap();
+    daemon
+        .pool
+        .exec("UPDATE pipelines SET concurrency = '{\"max_concurrent\":1}'")
+        .await;
     insert_build(&daemon, "next", 11, "'queued', NULL").await;
     add_runner(&daemon, "idle").await;
     let held = tokio::spawn(claim(&daemon, "idle", 10));
@@ -255,10 +256,10 @@ async fn a_build_its_runner_does_not_confirm_goes_to_the_next_one() {
     requeue_unconfirmed_claim(&daemon.pool, "b1", &first).await;
     assert_eq!(start("mac").await, 200);
     requeue_unconfirmed_claim(&daemon.pool, "b1", &grant().await).await;
-    let status: String = sqlx::query_scalar("SELECT status FROM builds WHERE id = 'b1'")
-        .fetch_one(&daemon.pool)
-        .await
-        .unwrap();
+    let status: String = daemon
+        .pool
+        .scalar("SELECT status FROM builds WHERE id = 'b1'")
+        .await;
     assert_eq!(status, "running");
 }
 
@@ -304,10 +305,7 @@ async fn a_commit_that_no_branch_has_is_not_built() {
         let (status, answer) = start(body.clone()).await;
         assert_eq!(status, 400, "{body}: {answer}");
     }
-    let built: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM builds")
-        .fetch_one(&daemon.pool)
-        .await
-        .unwrap();
+    let built: i64 = daemon.pool.scalar("SELECT COUNT(*) FROM builds").await;
     assert_eq!(built, 0);
     let (status, answer) =
         start(json!({ "pipeline_id": "pl1", "commit_sha": on_main, "branch": "main" })).await;

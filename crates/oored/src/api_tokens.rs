@@ -811,6 +811,7 @@ pub async fn revoke_api_token_handler(
 mod tests {
     use super::*;
     use crate::project_rbac::{EffectiveProjectRole, ProjectPermission, check_project_permission};
+    use crate::store::test_db::TestSql as _;
     use oore_contract::ProjectRole;
     use serde_json::{Value, json};
 
@@ -911,13 +912,8 @@ mod tests {
             .token(json!({"name": "b", "role": "qa_viewer", "abilities": ["read"]}))
             .await;
         let token = made["token"].as_str().unwrap();
-        sqlx::query(
-            "INSERT INTO project_members (id, project_id, user_id, role, created_by, created_at, updated_at) \
-             VALUES ('m1', 'p1', 'adm', 'developer', 'adm', 0, 0)",
-        )
-        .execute(&d.pool)
-        .await
-        .unwrap();
+        d.pool.exec("INSERT INTO project_members (id, project_id, user_id, role, created_by, created_at, updated_at) \
+             VALUES ('m1', 'p1', 'adm', 'developer', 'adm', 0, 0)").await;
         let (status, refused) = d.send("POST", token, cancel, json!({})).await;
         assert_eq!(status, 403, "{refused}");
         assert!(refused.get("needs_ability").is_none(), "{refused}");
@@ -950,13 +946,12 @@ mod tests {
         let token = own["token"].as_str().unwrap();
         let (_, apps) = d.send("GET", token, "/v1/projects", json!({})).await;
         assert_eq!(ids(&apps, "projects"), ["p1", "p2"]);
-        sqlx::query(
-            "INSERT INTO users (id, email, oidc_subject, role, kind, created_at, updated_at) \
+        d.pool
+            .exec(
+                "INSERT INTO users (id, email, oidc_subject, role, kind, created_at, updated_at) \
              VALUES ('bot', 'bot', 'bot', 'developer', 'service', 0, 0)",
-        )
-        .execute(&d.pool)
-        .await
-        .unwrap();
+            )
+            .await;
         let bot = d
             .token(json!({"name": "bot", "service_account_id": "bot"}))
             .await;

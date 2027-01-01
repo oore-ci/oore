@@ -680,6 +680,7 @@ mod tests {
     use super::*;
     use crate::releases::tests::{FakeStore, pool};
     use crate::scheduler::Scheduler;
+    use crate::store::test_db::TestSql as _;
 
     #[tokio::test]
     async fn a_repeated_play_report_records_one_release() {
@@ -727,14 +728,9 @@ mod tests {
     #[tokio::test]
     async fn settings_saved_on_a_pipeline_still_drive_its_uploads() {
         let pool = pool().await;
-        sqlx::raw_sql(
-            "INSERT INTO pipeline_publish_targets (id, pipeline_id, store, enabled, config, created_at, updated_at) \
+        pool.exec("INSERT INTO pipeline_publish_targets (id, pipeline_id, store, enabled, config, created_at, updated_at) \
              VALUES ('t1', 'pl1', 'google_play', 1, \
-             '{\"enabled\":true,\"service_account_secret\":\"PLAY\",\"track\":\"internal\",\"package_name\":\"com.example.app\"}', 0, 7)",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
+             '{\"enabled\":true,\"service_account_secret\":\"PLAY\",\"track\":\"internal\",\"package_name\":\"com.example.app\"}', 0, 7)").await;
         let (config, updated_at) = load_google_play(&pool, "pl1").await.unwrap().unwrap();
         assert!(config.enabled);
         assert_eq!(config.service_account_secret, "PLAY");
@@ -749,31 +745,19 @@ mod tests {
     #[tokio::test]
     async fn an_upload_the_file_names_takes_the_apps_connection() {
         let pool = pool().await;
-        sqlx::raw_sql(
-            "INSERT INTO project_store_connections \
+        pool.exec("INSERT INTO project_store_connections \
                (id, project_id, store, service_account_secret, app_identifier, created_at, updated_at) \
              SELECT 'c1', project_id, 'google_play', 'PLAY_TEAM', 'com.example.app', 0, 0 \
-             FROM pipelines WHERE id = 'pl1'",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
+             FROM pipelines WHERE id = 'pl1'").await;
         // The build's file asks for no upload.
         assert!(job_google_play(&pool, "b1", "pl1").await.unwrap().is_none());
-        sqlx::raw_sql(
-            "UPDATE builds SET config_snapshot = '{\"play_upload\":true}' WHERE id = 'b1'",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
+        pool.exec("UPDATE builds SET config_snapshot = '{\"play_upload\":true}' WHERE id = 'b1'")
+            .await;
         let config = job_google_play(&pool, "b1", "pl1").await.unwrap().unwrap();
         assert_eq!(config.service_account_secret, "PLAY_TEAM");
         assert_eq!(config.package_name.as_deref(), Some("com.example.app"));
         // Without a connection the runner says what the file is missing.
-        sqlx::raw_sql("DELETE FROM project_store_connections")
-            .execute(&pool)
-            .await
-            .unwrap();
+        pool.exec("DELETE FROM project_store_connections").await;
         assert!(job_google_play(&pool, "b1", "pl1").await.unwrap().is_none());
     }
 
@@ -866,7 +850,7 @@ mod tests {
     #[tokio::test]
     async fn the_check_opens_no_edit_while_a_build_uploads_the_app() {
         let pool = pool().await;
-        for sql in [
+        pool.exec_all(&[
             // A pipeline set up to publish the app: the check finds the
             // upload through it, before any vitals pass has seen the app.
             "INSERT INTO pipeline_publish_targets (id, pipeline_id, store, enabled, config, created_at, updated_at) \
@@ -874,9 +858,7 @@ mod tests {
             "UPDATE builds SET status = 'running' WHERE id = 'b1'",
             "INSERT INTO build_logs (id, build_id, sequence, content, created_at) \
              VALUES (1, 'b1', 1, '[oore-step] {\"event\":\"start\",\"name\":\"publish-play\"}', 0)",
-        ] {
-            sqlx::query(sql).execute(&pool).await.unwrap();
-        }
+        ]).await;
         // Every call is seen: only the other app's check may make any.
         let (base, server) = mock_play(vec![(200, r#"{"id":"e1"}"#), (204, "")]).await;
         let http = reqwest::Client::new();

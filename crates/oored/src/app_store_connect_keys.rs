@@ -598,6 +598,9 @@ pub(crate) async fn delete_key(connection: &mut SqliteConnection, id: &str) -> s
 
 #[cfg(test)]
 pub(crate) mod tests {
+
+    use crate::store::test_db::TestSql as _;
+
     use super::*;
 
     pub(crate) const TEST_P8: &str = "-----BEGIN PRIVATE KEY-----
@@ -763,12 +766,7 @@ u7FtNIKhMcPaYJ6YVeHr1zsO6PJMj5yCh1gv5ufc+cP0Yj4BubQIax4E
             .await
             .unwrap();
         assert!(load_summary(&pool, "team").await.unwrap().is_none());
-        let remaining: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM pipeline_ios_signing_settings WHERE shared_api_key_id IS NOT NULL",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+        let remaining: i64 = pool.scalar("SELECT COUNT(*) FROM pipeline_ios_signing_settings WHERE shared_api_key_id IS NOT NULL").await;
         assert_eq!(remaining, 0);
     }
 

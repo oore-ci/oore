@@ -2734,6 +2734,9 @@ mod payload_docs_tests;
 
 #[cfg(test)]
 mod tests {
+
+    use crate::store::test_db::TestSql as _;
+
     use super::*;
 
     fn failed_build_payload() -> serde_json::Value {
@@ -3141,13 +3144,11 @@ mod tests {
         let pool = channel_pool(&[], &key).await;
         let (base, received) = capture_server().await;
 
-        sqlx::query(
+        pool.exec(
             "INSERT INTO projects (id, name, created_by, created_at, updated_at) \
              VALUES ('p2', 'Coin', 'u1', 0, 0)",
         )
-        .execute(&pool)
-        .await
-        .unwrap();
+        .await;
         for (id, channel_type, project_id, filter) in [
             ("global", "webhook", None, None),
             ("kite", "slack", Some("p1"), Some(r#"["rollout_halted"]"#)),
@@ -3227,20 +3228,16 @@ mod tests {
         let (base, received) = capture_server().await;
         let key = vec![7u8; 32];
         let pool = channel_pool(&[], &key).await;
-        sqlx::query(
+        pool.exec(
             "INSERT INTO projects (id, name, created_by, created_at, updated_at) \
              VALUES ('p2', 'Coin', 'u1', 0, 0)",
         )
-        .execute(&pool)
-        .await
-        .unwrap();
-        sqlx::query(
+        .await;
+        pool.exec(
             "INSERT INTO external_access_network_settings (id, public_url, created_at, updated_at) \
              VALUES (1, 'https://ci.example.com/', 0, 0)",
         )
-        .execute(&pool)
-        .await
-        .unwrap();
+        .await;
         let mentions = r#"[{"identity":"octocat","member_id":"U0OCTO"}]"#;
         for (id, project_id) in [("kite", "p1"), ("coin", "p2")] {
             sqlx::query(
@@ -3257,14 +3254,12 @@ mod tests {
             .await
             .unwrap();
         }
-        sqlx::query(
+        pool.exec(
             "INSERT INTO builds (id, project_id, pipeline_id, build_number, status, trigger_type, \
                  trigger_actor, branch, config_snapshot, queued_at, created_at, updated_at) \
              VALUES ('b1', 'p1', 'pl1', 7, 'failed', 'webhook', 'octocat', 'main', '{}', 0, 0, 0)",
         )
-        .execute(&pool)
-        .await
-        .unwrap();
+        .await;
 
         let ids = notify_due_builds(&pool).await.unwrap();
         deliver(pool.clone(), key.clone().into(), ids).await;
@@ -3354,10 +3349,8 @@ mod tests {
 
         // Not due yet, so a retry scan leaves it alone.
         assert!(due_deliveries(&pool).await.unwrap().is_empty());
-        sqlx::query("UPDATE notification_deliveries SET next_attempt_at = 0")
-            .execute(&pool)
-            .await
-            .unwrap();
+        pool.exec("UPDATE notification_deliveries SET next_attempt_at = 0")
+            .await;
         let due = due_deliveries(&pool).await.unwrap();
         deliver(pool.clone(), key.clone().into(), due).await;
 
@@ -3446,10 +3439,8 @@ mod tests {
         let ids = enqueue(&pool, &notification(None, None)).await.unwrap();
         for _ in 0..2 {
             deliver(pool.clone(), key.clone().into(), ids.clone()).await;
-            sqlx::query("UPDATE notification_deliveries SET next_attempt_at = 0")
-                .execute(&pool)
-                .await
-                .unwrap();
+            pool.exec("UPDATE notification_deliveries SET next_attempt_at = 0")
+                .await;
         }
 
         assert_eq!(*reached.lock().unwrap(), ["a@acme.test", "b@acme.test"]);
@@ -3535,12 +3526,9 @@ mod tests {
         let sending = tokio::spawn(deliver(pool.clone(), key.clone().into(), ids));
         let fast_delivered = async {
             loop {
-                let status: String = sqlx::query_scalar(
-                    "SELECT status FROM notification_deliveries WHERE channel_id = 'fast'",
-                )
-                .fetch_one(&pool)
-                .await
-                .unwrap();
+                let status: String = pool
+                    .scalar("SELECT status FROM notification_deliveries WHERE channel_id = 'fast'")
+                    .await;
                 if status == "delivered" {
                     break;
                 }
@@ -3581,23 +3569,17 @@ mod tests {
 
         // Writes that publish no event, like preflight failures and
         // project-wide cancels.
-        sqlx::query("UPDATE builds SET status = 'failed', finished_at = 5 WHERE id = 'b1'")
-            .execute(&pool)
-            .await
-            .unwrap();
-        sqlx::query("UPDATE builds SET status = 'canceled', finished_at = 5 WHERE id = 'b2'")
-            .execute(&pool)
-            .await
-            .unwrap();
+        pool.exec("UPDATE builds SET status = 'failed', finished_at = 5 WHERE id = 'b1'")
+            .await;
+        pool.exec("UPDATE builds SET status = 'canceled', finished_at = 5 WHERE id = 'b2'")
+            .await;
         let ids = notify_due_builds(&pool).await.unwrap();
         assert_eq!(ids.len(), 2);
         deliver(pool.clone(), key.clone().into(), ids).await;
         assert!(notify_due_builds(&pool).await.unwrap().is_empty());
 
-        sqlx::query("UPDATE builds SET status = 'expired' WHERE id IN ('b1', 'b2')")
-            .execute(&pool)
-            .await
-            .unwrap();
+        pool.exec("UPDATE builds SET status = 'expired' WHERE id IN ('b1', 'b2')")
+            .await;
         assert!(notify_due_builds(&pool).await.unwrap().is_empty());
 
         let mut events: Vec<String> = received

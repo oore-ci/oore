@@ -697,6 +697,7 @@ pub async fn re_enable_user(
 
 #[cfg(test)]
 mod service_account_tests {
+    use crate::store::test_db::TestSql as _;
     use serde_json::{Value, json};
 
     struct Daemon {
@@ -920,10 +921,9 @@ mod service_account_tests {
         assert_eq!(status, 401);
 
         // Only the owner makes admin service accounts.
-        sqlx::query("UPDATE users SET role = 'admin' WHERE id = 'dev'")
-            .execute(&d.pool)
-            .await
-            .unwrap();
+        d.pool
+            .exec("UPDATE users SET role = 'admin' WHERE id = 'dev'")
+            .await;
         let (status, _) = d
             .call(
                 "POST",
@@ -947,6 +947,7 @@ mod service_account_tests {
 
 #[cfg(test)]
 mod tests {
+    use crate::store::test_db::TestSql as _;
     use serde_json::{Value, json};
 
     struct Daemon(crate::store::test_db::TestDaemon);
@@ -1143,12 +1144,10 @@ mod tests {
         let (status, answer) = d.invite(&owner, " Mina@Example.com ", "developer").await;
         assert_eq!(status, 201, "{answer}");
         assert_eq!(answer["user"]["email"], "Mina@Example.com");
-        let stored: String = sqlx::query_scalar(
-            "SELECT email FROM users WHERE oidc_subject = 'pending-' || id AND id != 'new'",
-        )
-        .fetch_one(&d.pool)
-        .await
-        .unwrap();
+        let stored: String = d
+            .pool
+            .scalar("SELECT email FROM users WHERE oidc_subject = 'pending-' || id AND id != 'new'")
+            .await;
         assert_eq!(stored, "Mina@Example.com");
     }
 
@@ -1249,7 +1248,7 @@ mod tests {
     #[tokio::test]
     async fn disabling_the_last_maintainer_is_allowed_and_names_the_apps_left_without_one() {
         let d = daemon().await;
-        for sql in [
+        d.pool.exec_all(&[
             "INSERT INTO projects (id, name, created_by, created_at, updated_at) \
              VALUES ('p1', 'Kite', 'own', 0, 0), ('p2', 'Coin', 'own', 0, 0)",
             // Kite has nobody else. Coin has a second maintainer.
@@ -1258,21 +1257,16 @@ mod tests {
                     ('m2', 'p1', 'tst', 'maintainer', 'own', 0, 0), \
                     ('m3', 'p2', 'dev', 'maintainer', 'own', 0, 0), \
                     ('m4', 'p2', 'new', 'maintainer', 'own', 0, 0)",
-        ] {
-            sqlx::query(sql).execute(&d.pool).await.unwrap();
-        }
+        ]).await;
         let admin = d.session("adm").await;
 
         // Taking access away is never refused.
         let (status, answer) = d.send("DELETE", &admin, "/v1/users/dev", Value::Null).await;
         assert_eq!(status, 200, "{answer}");
         // A tester is a viewer everywhere, so Kite has no maintainer now.
-        let details: String = sqlx::query_scalar(
-            "SELECT details FROM audit_logs WHERE action = 'user_disabled' AND resource_id = 'dev'",
+        let details: String = d.pool.scalar("SELECT details FROM audit_logs WHERE action = 'user_disabled' AND resource_id = 'dev'",
         )
-        .fetch_one(&d.pool)
-        .await
-        .unwrap();
+        .await;
         let details: Value = serde_json::from_str(&details).unwrap();
         assert_eq!(details["apps_without_a_maintainer"], json!(["p1"]));
 
@@ -1286,12 +1280,9 @@ mod tests {
         // Someone who maintains nothing leaves no app behind.
         let (status, _) = d.send("DELETE", &admin, "/v1/users/tst", Value::Null).await;
         assert_eq!(status, 200);
-        let details: String = sqlx::query_scalar(
-            "SELECT details FROM audit_logs WHERE action = 'user_disabled' AND resource_id = 'tst'",
+        let details: String = d.pool.scalar("SELECT details FROM audit_logs WHERE action = 'user_disabled' AND resource_id = 'tst'",
         )
-        .fetch_one(&d.pool)
-        .await
-        .unwrap();
+        .await;
         let details: Value = serde_json::from_str(&details).unwrap();
         assert_eq!(details["apps_without_a_maintainer"], json!([]));
     }

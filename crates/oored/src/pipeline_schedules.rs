@@ -348,6 +348,9 @@ async fn release_claim(
 
 #[cfg(test)]
 mod tests {
+
+    use crate::store::test_db::TestSql as _;
+
     use super::*;
 
     fn at(rfc3339: &str) -> DateTime<Utc> {
@@ -528,10 +531,7 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        sqlx::query("DROP TRIGGER fail_build")
-            .execute(&pool)
-            .await
-            .unwrap();
+        pool.exec("DROP TRIGGER fail_build").await;
         assert_eq!(
             run_schedule_tick(&pool, &key, hour + 30)
                 .await
@@ -546,10 +546,7 @@ mod tests {
                 .is_empty()
         );
 
-        let builds: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM builds")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+        let builds: i64 = pool.scalar("SELECT COUNT(*) FROM builds").await;
         assert_eq!(builds, 1);
     }
 }

@@ -718,6 +718,8 @@ pub async fn get_job_secrets(
 mod tests {
     use serde_json::{Value, json};
 
+    use crate::store::test_db::TestSql as _;
+
     use super::*;
 
     async fn pool() -> SqlitePool {
@@ -816,10 +818,9 @@ mod tests {
         let key = vec![7u8; 32];
         insert(&pool, &key, "instance", None, None, "PLAY", "shared").await;
         insert(&pool, &key, "project", Some("p1"), None, "PLAY", "own").await;
-        let shared: String = sqlx::query_scalar("SELECT id FROM secrets WHERE scope = 'instance'")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+        let shared: String = pool
+            .scalar("SELECT id FROM secrets WHERE scope = 'instance'")
+            .await;
         let value = |reference: String| {
             let (pool, key) = (pool.clone(), key.clone());
             async move {
@@ -974,10 +975,8 @@ mod tests {
             .await
             .is_empty()
         );
-        sqlx::query("DELETE FROM secrets WHERE scope = 'instance'")
-            .execute(&pool)
-            .await
-            .unwrap();
+        pool.exec("DELETE FROM secrets WHERE scope = 'instance'")
+            .await;
 
         // A project PLAY covers a pipeline-scoped one in that project.
         insert(&pool, &key, "project", Some("p1"), None, "PLAY", "{}").await;
@@ -1283,14 +1282,13 @@ mod tests {
         let first = &d.claim("mac", "b1", "pl1", &[]).await;
         let second = &d.claim("mac", "b2", "pl1", &["b1"]).await;
         let theirs = &d.claim("mini", "b3", "pl1", &[]).await;
-        sqlx::query(
-            "INSERT INTO builds (id, project_id, pipeline_id, build_number, trigger_type, \
+        d.pool
+            .exec(
+                "INSERT INTO builds (id, project_id, pipeline_id, build_number, trigger_type, \
                 config_snapshot, queued_at, created_at, updated_at, status) \
              VALUES ('waiting', 'p1', 'pl1', 9, 'manual', '{}', 0, 0, 0, 'queued')",
-        )
-        .execute(&d.pool)
-        .await
-        .unwrap();
+            )
+            .await;
         assert_eq!(d.delivered("mac", "b1", first).await.len(), 1);
 
         let (mac, mini) = (Some("mac"), Some("mini"));

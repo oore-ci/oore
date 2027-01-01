@@ -2074,6 +2074,8 @@ pub(crate) mod tests {
     use std::sync::atomic::{AtomicI64, AtomicU16, AtomicUsize, Ordering};
     use std::time::Duration;
 
+    use crate::store::test_db::TestSql as _;
+
     use super::*;
 
     thread_local! {
@@ -2256,13 +2258,11 @@ Ca9NLm1llkTwYvKN5lGqSCKyAqDEZ029jVqLK/OKhcKFlj0f3lhSEg==
     pub(crate) async fn github_pool() -> (sqlx::SqlitePool, String) {
         let pool = crate::store::test_db::pool().await;
         let id = Uuid::new_v4().to_string();
-        sqlx::query(
+        pool.exec(
             "INSERT INTO users (id, email, oidc_subject, created_at, updated_at) \
              VALUES ('u1', 'dev@example.com', 'sub', 0, 0)",
         )
-        .execute(&pool)
-        .await
-        .unwrap();
+        .await;
         sqlx::query(
             "INSERT INTO integrations (id, provider, host_url, auth_mode, app_id, created_by, created_at, updated_at) \
              VALUES (?1, 'github', 'https://github.com', 'github_app', '1', 'u1', 0, 0)",

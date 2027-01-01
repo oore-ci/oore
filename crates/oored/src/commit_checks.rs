@@ -1988,6 +1988,8 @@ async fn report_github(
 mod tests {
     use std::sync::{Arc, Mutex};
 
+    use crate::store::test_db::TestSql as _;
+
     use super::*;
 
     #[test]
@@ -2107,10 +2109,8 @@ mod tests {
     }
 
     async fn reported_status(pool: &SqlitePool) -> Option<String> {
-        sqlx::query_scalar("SELECT scm_reported_status FROM builds WHERE id = 'b1'")
-            .fetch_one(pool)
+        pool.scalar("SELECT scm_reported_status FROM builds WHERE id = 'b1'")
             .await
-            .unwrap()
     }
 
     async fn report_github_build(pool: &SqlitePool, base: &str, build_id: &str) {
@@ -2152,13 +2152,11 @@ mod tests {
             assert_eq!(calls[1].2["name"], "Release (iOS)");
         }
 
-        sqlx::query(
+        pool.exec(
             "INSERT INTO artifacts (id, build_id, name, artifact_type, file_path, created_at) \
              VALUES ('a1', 'b1', 'app-release.apk', 'apk', 'k', 0)",
         )
-        .execute(&pool)
-        .await
-        .unwrap();
+        .await;
         set_status(&pool, "b1", "succeeded").await;
         report_github_build(&pool, &base, "b1").await;
         {
@@ -2398,14 +2396,12 @@ mod tests {
     async fn app_bundles_link_to_android_without_an_install_link() {
         let pool = seeded_pool("github", "https://github.com").await;
         insert_build(&pool, "b1", 1, 100).await;
-        sqlx::query(
+        pool.exec(
             "INSERT INTO artifacts (id, build_id, name, artifact_type, file_path, created_at) \
              VALUES ('a1', 'b1', 'app-release.aab', 'aab', 'k1', 0), \
                     ('a2', 'b1', 'app-release.apk', 'apk', 'k2', 0)",
         )
-        .execute(&pool)
-        .await
-        .unwrap();
+        .await;
         let url = frontend_base_url(&pool).await;
         let artifacts = load_artifacts(&pool, url.as_ref(), "b1").await.unwrap();
         let aab = artifacts
@@ -2594,10 +2590,7 @@ mod tests {
         let pool = gitlab_pool(&base, &key).await;
         insert_build(&pool, "b1", 1, 100).await;
         set_status(&pool, "b1", "succeeded").await;
-        sqlx::query("DROP TABLE build_artifact_sizes")
-            .execute(&pool)
-            .await
-            .unwrap();
+        pool.exec("DROP TABLE build_artifact_sizes").await;
 
         report_due_builds(&pool, &key, &base).await.unwrap();
 
@@ -2751,10 +2744,8 @@ mod tests {
             set_commit(&pool, &id, &id).await;
         }
         insert_build(&pool, "other", 8, 100).await;
-        sqlx::query("UPDATE builds SET project_id = 'p2', pipeline_id = 'pl2' WHERE id = 'other'")
-            .execute(&pool)
-            .await
-            .unwrap();
+        pool.exec("UPDATE builds SET project_id = 'p2', pipeline_id = 'pl2' WHERE id = 'other'")
+            .await;
 
         let mut reporter = Reporter::new(pool.clone(), &key, &base);
         reporter.load_due().await.unwrap();
@@ -2819,13 +2810,8 @@ mod tests {
 
     /// Makes builds of pull request 5, each of its own commit.
     async fn pull_request_builds(pool: &SqlitePool, ids: &[&str]) {
-        sqlx::query(
-            "INSERT INTO integration_webhooks (id, integration_id, provider_delivery_id, event_type, payload, received_at) \
-             VALUES ('w1', 'i1', 'd1', 'pull_request', '{\"number\":5}', 0)",
-        )
-        .execute(pool)
-        .await
-        .unwrap();
+        pool.exec("INSERT INTO integration_webhooks (id, integration_id, provider_delivery_id, event_type, payload, received_at) \
+             VALUES ('w1', 'i1', 'd1', 'pull_request', '{\"number\":5}', 0)").await;
         for (number, id) in ids.iter().enumerate() {
             let number = number as i64 + 1;
             insert_build(pool, id, number, number).await;
@@ -2991,10 +2977,7 @@ mod tests {
         let pool = gitlab_pool(&base, &key).await;
         insert_build(&pool, "b1", 1, 100).await;
         let retry_now = async || {
-            sqlx::query("UPDATE builds SET scm_report_after = NULL")
-                .execute(&pool)
-                .await
-                .unwrap();
+            pool.exec("UPDATE builds SET scm_report_after = NULL").await;
             report_due_builds(&pool, &key, &base).await.unwrap();
         };
         // One try short of giving up on "queued".
@@ -3048,10 +3031,7 @@ mod tests {
             let wait = after.expect("the result was given up") - now_unix();
             assert!((4..=MAX_RETRY_SECS).contains(&wait), "{wait}");
             waited += wait;
-            sqlx::query("UPDATE builds SET scm_report_after = NULL")
-                .execute(&pool)
-                .await
-                .unwrap();
+            pool.exec("UPDATE builds SET scm_report_after = NULL").await;
         }
         look(&mut reporter).await;
 
@@ -3101,10 +3081,7 @@ mod tests {
         for answer in [401, 401, 201] {
             assert_eq!(reported_status(&pool).await, None);
             status.store(answer, SeqCst);
-            sqlx::query("UPDATE builds SET scm_report_after = NULL")
-                .execute(&pool)
-                .await
-                .unwrap();
+            pool.exec("UPDATE builds SET scm_report_after = NULL").await;
             report_due_builds(&pool, &key, &base).await.unwrap();
         }
         assert_eq!(reported_status(&pool).await.as_deref(), Some("failed"));
@@ -3118,10 +3095,7 @@ mod tests {
         let pool = gitlab_pool(&base, &key).await;
         insert_build(&pool, "b1", 1, 100).await;
         for _ in 0..MAX_REPORT_ATTEMPTS + 3 {
-            sqlx::query("UPDATE builds SET scm_report_after = NULL")
-                .execute(&pool)
-                .await
-                .unwrap();
+            pool.exec("UPDATE builds SET scm_report_after = NULL").await;
             report_due_builds(&pool, &key, &base).await.unwrap();
         }
         let calls = calls.load(std::sync::atomic::Ordering::SeqCst);
@@ -3165,10 +3139,8 @@ mod tests {
     /// Finished, successful builds on `main` with their artifacts' sizes, as
     /// `(build, number, artifacts)`.
     async fn sized_builds(pool: &SqlitePool, builds: &[(&str, i64, &[SizedArtifact<'_>])]) {
-        sqlx::query("UPDATE projects SET default_branch = 'main'")
-            .execute(pool)
-            .await
-            .unwrap();
+        pool.exec("UPDATE projects SET default_branch = 'main'")
+            .await;
         for (build, number, artifacts) in builds {
             insert_build(pool, build, *number, number * 100).await;
             set_commit(pool, build, &format!("sha-{build}")).await;
@@ -3282,10 +3254,9 @@ mod tests {
         assert_eq!(ios["name"], "Release (iOS)");
         assert_eq!(ios["conclusion"], "success");
         // The build itself still succeeded.
-        let status: String = sqlx::query_scalar("SELECT status FROM builds WHERE id = 'b2'")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+        let status: String = pool
+            .scalar("SELECT status FROM builds WHERE id = 'b2'")
+            .await;
         assert_eq!(status, "succeeded");
     }
 
@@ -3419,10 +3390,8 @@ mod tests {
             serde_json::json!({ "mode": "fail", "rules": [{ "kind": "aab", "max_increase_bytes": MB }] }),
         )
         .await;
-        sqlx::query("UPDATE builds SET scm_reported_status = status WHERE id = 'b1'")
-            .execute(&pool)
-            .await
-            .unwrap();
+        pool.exec("UPDATE builds SET scm_reported_status = status WHERE id = 'b1'")
+            .await;
 
         report_due_builds(&pool, &key, &base).await.unwrap();
         assert_eq!(
@@ -3444,10 +3413,8 @@ mod tests {
             serde_json::json!({ "mode": "warn", "rules": [{ "kind": "aab", "max_increase_bytes": MB }] }),
         )
         .await;
-        sqlx::query("UPDATE builds SET scm_reported_status = NULL WHERE id = 'b2'")
-            .execute(&pool)
-            .await
-            .unwrap();
+        pool.exec("UPDATE builds SET scm_reported_status = NULL WHERE id = 'b2'")
+            .await;
         report_due_builds(&pool, &key, &base).await.unwrap();
         assert_eq!(
             gitlab_states(&received)[0],
@@ -3528,10 +3495,7 @@ mod tests {
             serde_json::json!({ "mode": "fail", "rules": [{ "kind": "aab", "max_increase_bytes": 0 }] }),
         )
         .await;
-        sqlx::query("DROP TABLE build_artifact_sizes")
-            .execute(&pool)
-            .await
-            .unwrap();
+        pool.exec("DROP TABLE build_artifact_sizes").await;
 
         let ctx = load_context(&pool, "b2").await.unwrap().unwrap();
         // The reporter passes no sizes when loading them fails.
@@ -3852,10 +3816,7 @@ mod tests {
         assert!(text.contains("| Warnings | 1 | — |"), "{text}");
 
         // A build without an analysis has no section.
-        sqlx::query("DELETE FROM build_analyses")
-            .execute(&pool)
-            .await
-            .unwrap();
+        pool.exec("DELETE FROM build_analyses").await;
         let (android, _) = report_checks(&pool).await;
         assert!(
             !summary(&android).contains("Analyzer"),
@@ -3872,10 +3833,8 @@ mod tests {
         grown_bundle(&pool).await;
         analyze(&pool, "b1", 0, 1, 4).await;
         analyze(&pool, "b2", 1, 3, 0).await;
-        sqlx::query("UPDATE builds SET scm_reported_status = status WHERE id = 'b1'")
-            .execute(&pool)
-            .await
-            .unwrap();
+        pool.exec("UPDATE builds SET scm_reported_status = status WHERE id = 'b1'")
+            .await;
 
         report_due_builds(&pool, &key, &base).await.unwrap();
         assert_eq!(

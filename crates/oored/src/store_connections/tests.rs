@@ -2,6 +2,7 @@ use sqlx::SqlitePool;
 
 use super::*;
 use crate::crypto;
+use crate::store::test_db::TestSql as _;
 
 const KEY: [u8; 32] = [7u8; 32];
 
@@ -15,15 +16,6 @@ async fn pool_before_stores() -> (SqlitePool, &'static sqlx::migrate::Migrator) 
     // Everything before 100_project_store_connections.sql.
     migrator.run_to(99, &pool).await.unwrap();
     (pool, migrator)
-}
-
-async fn exec(pool: &SqlitePool, statements: &[&str]) {
-    for statement in statements {
-        sqlx::query(sqlx::AssertSqlSafe(statement.to_string()))
-            .execute(pool)
-            .await
-            .unwrap();
-    }
 }
 
 async fn insert_signing(
@@ -58,9 +50,7 @@ fn play_target(id: &str, pipeline: &str, enabled: bool, config: &str, updated_at
 }
 
 async fn seed_apps(pool: &SqlitePool) {
-    exec(
-        pool,
-        &[
+    pool.exec_all(&[
             "INSERT INTO users (id, email, oidc_subject, role, created_at, updated_at) \
              VALUES ('u1', 'lead@example.com', 'sub', 'owner', 0, 0)",
             "INSERT INTO projects (id, name, created_by, created_at, updated_at) VALUES \
@@ -74,9 +64,7 @@ async fn seed_apps(pool: &SqlitePool) {
     )
     .await;
     // Shop: the enabled pipeline wins over a more recently updated disabled one.
-    exec(
-        pool,
-        &[
+    pool.exec_all(&[
             &play_target(
                 "t1",
                 "a1",
@@ -105,9 +93,7 @@ async fn seed_apps(pool: &SqlitePool) {
     // uploads wins although the other was updated later.
     insert_signing(pool, "a4", "KEYA", None, 10).await;
     insert_signing(pool, "a5", "KEYB", None, 99).await;
-    exec(
-        pool,
-        &["INSERT INTO pipeline_publish_targets (id, pipeline_id, store, enabled, config, created_at, updated_at) \
+    pool.exec_all(&["INSERT INTO pipeline_publish_targets (id, pipeline_id, store, enabled, config, created_at, updated_at) \
            VALUES ('t4', 'a4', 'app_store', 1, \
            '{\"enabled\":true,\"destination\":\"testflight\",\"testflight_groups\":[\"QA\"],\"release_notes\":[]}', 0, 0)"],
     )
@@ -143,10 +129,9 @@ async fn config_of(pool: &SqlitePool, pipeline: &str, store: &str) -> serde_json
 async fn the_migration_connects_each_app_once_and_keeps_disagreeing_pipelines() {
     let (pool, migrator) = pool_before_stores().await;
     seed_apps(&pool).await;
-    let keys_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM app_store_connect_keys")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+    let keys_before: i64 = pool
+        .scalar("SELECT COUNT(*) FROM app_store_connect_keys")
+        .await;
     migrator.run_to(100, &pool).await.unwrap();
 
     // Google Play: the enabled pipeline's secret and package.
@@ -156,13 +141,12 @@ async fn the_migration_connects_each_app_once_and_keeps_disagreeing_pipelines() 
         .unwrap();
     assert_eq!(play.service_account_secret, "PLAY");
     assert_eq!(play.package_name.as_deref(), Some("com.shop"));
-    let migrated_from: String = sqlx::query_scalar(
-        "SELECT migrated_from_pipeline_id FROM project_store_connections \
+    let migrated_from: String = pool
+        .scalar(
+            "SELECT migrated_from_pipeline_id FROM project_store_connections \
          WHERE project_id = 'p1' AND store = 'google_play'",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+        )
+        .await;
     assert_eq!(migrated_from, "a2");
     // Matching pipelines follow the app; their other settings stay.
     let a2 = config_of(&pool, "a2", "google_play").await;
@@ -184,10 +168,9 @@ async fn the_migration_connects_each_app_once_and_keeps_disagreeing_pipelines() 
     );
 
     // App Store Connect: own keys were copied into stored keys, once each.
-    let keys_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM app_store_connect_keys")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+    let keys_after: i64 = pool
+        .scalar("SELECT COUNT(*) FROM app_store_connect_keys")
+        .await;
     assert_eq!(keys_after, keys_before + 2, "KEYA and KEYB, not KEYS");
     let (shop_key, shop_name): (String, String) = sqlx::query_as(
         "SELECT k.key_id, k.name FROM project_store_connections c \
@@ -200,12 +183,9 @@ async fn the_migration_connects_each_app_once_and_keeps_disagreeing_pipelines() 
     assert_eq!(shop_key, "KEYA");
     assert_eq!(shop_name, "Shop (KEYA)");
     // The copy decrypts to the same private key.
-    let copied: String = sqlx::query_scalar(
-        "SELECT private_key_encrypted FROM app_store_connect_keys WHERE key_id = 'KEYA'",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+    let copied: String = pool
+        .scalar("SELECT private_key_encrypted FROM app_store_connect_keys WHERE key_id = 'KEYA'")
+        .await;
     assert_eq!(crypto::decrypt(&copied, &KEY).unwrap(), "KEYA-pem");
     // a5 uses another key: it gets publish settings, off, that keep it.
     let a5 = config_of(&pool, "a5", "app_store").await;
@@ -216,29 +196,20 @@ async fn the_migration_connects_each_app_once_and_keeps_disagreeing_pipelines() 
     assert_eq!(a4["testflight_groups"][0], "QA");
 
     // Bank reuses the shared key, and both pipelines agree with it.
-    let bank_key: String = sqlx::query_scalar(
-        "SELECT app_store_connect_key_id FROM project_store_connections \
+    let bank_key: String = pool
+        .scalar(
+            "SELECT app_store_connect_key_id FROM project_store_connections \
          WHERE project_id = 'p2' AND store = 'app_store'",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+        )
+        .await;
     assert_eq!(bank_key, "shared");
-    let bank_overrides: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM pipeline_publish_targets WHERE pipeline_id IN ('b1', 'b2')",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+    let bank_overrides: i64 = pool
+        .scalar("SELECT COUNT(*) FROM pipeline_publish_targets WHERE pipeline_id IN ('b1', 'b2')")
+        .await;
     assert_eq!(bank_overrides, 0);
 
     // The pipelines' own keys stay stored for signing.
-    let own_keys: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM pipeline_ios_signing_settings WHERE api_private_key_encrypted IS NOT NULL",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+    let own_keys: i64 = pool.scalar("SELECT COUNT(*) FROM pipeline_ios_signing_settings WHERE api_private_key_encrypted IS NOT NULL").await;
     assert_eq!(own_keys, 4);
 
     let overrides = overrides(&pool, "p1", "PLAY", true).await.unwrap();
@@ -254,11 +225,8 @@ async fn the_migration_connects_each_app_once_and_keeps_disagreeing_pipelines() 
         ]
     );
     // An app without a connection still says which pipelines have their own.
-    exec(
-        &pool,
-        &["DELETE FROM project_store_connections WHERE project_id = 'p1'"],
-    )
-    .await;
+    pool.exec_all(&["DELETE FROM project_store_connections WHERE project_id = 'p1'"])
+        .await;
     let found = super::overrides(&pool, "p1", "", false).await.unwrap();
     let names: Vec<_> = found.iter().map(|o| o.pipeline_name.as_str()).collect();
     assert_eq!(names, ["Play beta", "iOS", "iOS ad hoc"]);
@@ -299,13 +267,11 @@ async fn uploads_resolve_through_the_app_connection_with_a_fallback() {
         .unwrap();
     assert_eq!(a1.service_account_secret, "PLAY_OLD");
     // Changing the app's secret moves every following pipeline.
-    sqlx::query(
+    pool.exec(
         "UPDATE project_store_connections SET service_account_secret = 'PLAY_NEW' \
          WHERE project_id = 'p1' AND store = 'google_play'",
     )
-    .execute(&pool)
-    .await
-    .unwrap();
+    .await;
     let (a2, _) = crate::pipeline_publish::load_google_play(&pool, "a2")
         .await
         .unwrap()
@@ -326,20 +292,16 @@ async fn uploads_resolve_through_the_app_connection_with_a_fallback() {
     assert_eq!(creds("a4").await, "KEYA");
     assert_eq!(creds("a5").await, "KEYB");
     // Point the app at another key: a4 follows, a5 keeps its own.
-    sqlx::query(
+    pool.exec(
         "UPDATE project_store_connections SET app_store_connect_key_id = 'shared' \
          WHERE project_id = 'p1' AND store = 'app_store'",
     )
-    .execute(&pool)
-    .await
-    .unwrap();
+    .await;
     assert_eq!(creds("a4").await, "KEYS");
     assert_eq!(creds("a5").await, "KEYB");
     // Without a connection, pipelines fall back to their signing key.
-    sqlx::query("DELETE FROM project_store_connections WHERE project_id = 'p1'")
-        .execute(&pool)
-        .await
-        .unwrap();
+    pool.exec("DELETE FROM project_store_connections WHERE project_id = 'p1'")
+        .await;
     assert_eq!(creds("a4").await, "KEYA");
     let (a2, _) = crate::pipeline_publish::load_google_play(&pool, "a2")
         .await

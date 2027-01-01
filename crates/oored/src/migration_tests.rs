@@ -6,6 +6,7 @@
 //! transaction sqlx opens, unless the migration starts with
 //! `-- no-transaction` and opens its own, as 068 and 091 do.
 
+use crate::store::test_db::TestSql as _;
 use std::collections::BTreeMap;
 
 use sqlx::{AssertSqlSafe, Row, SqlitePool};
@@ -136,12 +137,11 @@ async fn no_migration_loses_stored_rows() {
         if version == 16 {
             // It stops with an error, and loses nothing, once an app or a
             // build refers to what an integration brought in.
-            for unlink in [
+            pool.exec_all(&[
                 "UPDATE projects SET repository_id = NULL",
                 "UPDATE builds SET webhook_id = NULL",
-            ] {
-                sqlx::query(unlink).execute(&pool).await.unwrap();
-            }
+            ])
+            .await;
         }
         let mut stored = BTreeMap::new();
         for table in &before {

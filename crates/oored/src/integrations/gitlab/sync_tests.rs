@@ -6,6 +6,7 @@ use oore_fakes::gitlab::{Commit, GitLab, Namespace};
 use sqlx::SqlitePool;
 
 use super::*;
+use crate::store::test_db::TestSql as _;
 use crate::store::test_db::{TestDaemon, pool_with_sql};
 use crate::token::hash_token;
 
@@ -53,13 +54,11 @@ async fn link_app(pool: &SqlitePool, name: &str) {
     .execute(pool)
     .await
     .unwrap();
-    sqlx::query(
+    pool.exec(
         "INSERT INTO pipelines (id, project_id, name, created_at, updated_at) \
          VALUES ('pl1', 'p1', 'Android', 0, 0)",
     )
-    .execute(pool)
-    .await
-    .unwrap();
+    .await;
 }
 
 async fn add_build(pool: &SqlitePool, id: &str, number: i64, status: &str, runner: Option<&str>) {
@@ -79,17 +78,13 @@ async fn add_build(pool: &SqlitePool, id: &str, number: i64, status: &str, runne
 }
 
 async fn repositories(pool: &SqlitePool) -> i64 {
-    sqlx::query_scalar("SELECT COUNT(*) FROM integration_repositories")
-        .fetch_one(pool)
+    pool.scalar("SELECT COUNT(*) FROM integration_repositories")
         .await
-        .unwrap()
 }
 
 async fn app_has_a_source(pool: &SqlitePool) -> bool {
-    sqlx::query_scalar("SELECT repository_id IS NOT NULL FROM projects WHERE id = 'p1'")
-        .fetch_one(pool)
+    pool.scalar("SELECT repository_id IS NOT NULL FROM projects WHERE id = 'p1'")
         .await
-        .unwrap()
 }
 
 #[tokio::test]
@@ -150,10 +145,8 @@ async fn a_deleted_project_ends_its_waiting_builds_and_not_the_running_one() {
     // The running build still reads its repository from here.
     assert_eq!(repositories(&pool).await, 1);
 
-    sqlx::query("UPDATE builds SET status = 'succeeded' WHERE id = 'running'")
-        .execute(&pool)
-        .await
-        .unwrap();
+    pool.exec("UPDATE builds SET status = 'succeeded' WHERE id = 'running'")
+        .await;
     sync(&pool).await.unwrap();
     assert_eq!(repositories(&pool).await, 0);
 }
@@ -239,9 +232,9 @@ async fn a_checkout_is_only_for_the_runner_of_a_running_build() {
     let ask = async |runner| ask_refs(&daemon, runner, "ada/app", "git-upload-pack").await;
     assert_eq!(ask("mac").await.0, 200);
     assert_eq!(ask("linux").await, gone);
-    sqlx::query("UPDATE builds SET status = 'canceled'")
-        .execute(&daemon.pool)
-        .await
-        .unwrap();
+    daemon
+        .pool
+        .exec("UPDATE builds SET status = 'canceled'")
+        .await;
     assert_eq!(ask("mac").await, gone);
 }
