@@ -235,7 +235,7 @@ ifneq ($(wildcard $(DOCS_DIR)/content/docs),)
 test-rust: export OORE_DOCS_CONTENT ?= $(abspath $(DOCS_DIR))/content/docs
 endif
 test-rust:
-	cargo test --workspace --locked --lib --bins --tests
+	bash tools/side-by-side-tests.sh --workspace --locked --lib --bins --tests
 	# The MCP tests again, through `oore mcp`, with what was just built.
 	OORE_BRIDGE="$(abspath $(or $(CARGO_TARGET_DIR),target))/debug/oore" cargo test --workspace --locked --lib --bins --tests mcp::tests
 
