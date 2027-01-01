@@ -2648,9 +2648,10 @@ mod tests {
             let status = axum::http::StatusCode::from_u16(status.load(SeqCst)).unwrap();
             (status, axum::Json(serde_json::json!({ "id": 42 })))
         });
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let base = format!(
+            "http://127.0.0.1:{}",
+            crate::store::test_db::serve(app).await
+        );
         (base, calls)
     }
 
@@ -2675,9 +2676,10 @@ mod tests {
                 )
             },
         );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let base = format!(
+            "http://127.0.0.1:{}",
+            crate::store::test_db::serve(app).await
+        );
         (base, received)
     }
 

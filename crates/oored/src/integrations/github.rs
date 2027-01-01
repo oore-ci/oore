@@ -2194,9 +2194,10 @@ Ca9NLm1llkTwYvKN5lGqSCKyAqDEZ029jVqLK/OKhcKFlj0f3lhSEg==
             let app = axum::Router::new()
                 .fallback(Self::handle)
                 .with_state(github.clone());
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let base = format!("http://{}", listener.local_addr().unwrap());
-            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let base = format!(
+                "http://127.0.0.1:{}",
+                crate::store::test_db::serve(app).await
+            );
             API_BASE_URL.set(Some(base));
             github
         }

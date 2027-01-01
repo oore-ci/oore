@@ -558,6 +558,7 @@ impl ReleaseStoreClient for PlayReleaseStoreClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use oore_fakes::mock_play;
 
     fn release(status: ReleaseStatus, codes: &[i64], fraction: Option<f64>) -> TrackRelease {
         TrackRelease {
@@ -568,41 +569,6 @@ mod tests {
             release_notes: Vec::new(),
             in_app_update_priority: None,
         }
-    }
-
-    /// Serves `replies` (status, body) in turn, one per connection; status 0
-    /// reads the request and hangs up without an answer. Returns the request
-    /// lines.
-    async fn mock_play(
-        replies: Vec<(u16, &'static str)>,
-    ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move {
-            let mut seen = Vec::new();
-            for (status, body) in replies {
-                let Ok(Ok((mut socket, _))) =
-                    tokio::time::timeout(Duration::from_secs(2), listener.accept()).await
-                else {
-                    break;
-                };
-                let mut buf = vec![0u8; 16 * 1024];
-                let read = socket.read(&mut buf).await.unwrap();
-                let head = String::from_utf8_lossy(&buf[..read]).to_string();
-                seen.push(head.lines().next().unwrap_or_default().to_string());
-                if status == 0 {
-                    continue;
-                }
-                let response = format!(
-                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                socket.write_all(response.as_bytes()).await.unwrap();
-            }
-            seen
-        });
-        (base, server)
     }
 
     const OPEN_EDIT: (u16, &str) = (200, r#"{"id":"e1"}"#);

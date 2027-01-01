@@ -69,9 +69,10 @@ async fn source() -> (SqlitePool, Arc<GitLab>) {
             Json(commit).into_response()
         }
     });
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let host = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let host = format!(
+        "http://127.0.0.1:{}",
+        crate::store::test_db::serve(app).await
+    );
 
     let pool = crate::store::test_db::pool_with_sql(&[
         "INSERT INTO users (id, email, oidc_subject, role, created_at, updated_at) \
@@ -400,9 +401,10 @@ async fn piece_server() -> (url::Url, Pieces) {
     ))));
     let app = axum::Router::new()
         .fallback(move || async move { body.lock().unwrap().take().unwrap().into_response() });
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let url = format!(
+        "http://127.0.0.1:{}",
+        crate::store::test_db::serve(app).await
+    );
     (url.parse().unwrap(), sender)
 }
 
