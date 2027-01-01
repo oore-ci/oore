@@ -374,6 +374,7 @@ pub async fn list_project_firebase_apps(
     let account =
         account_reference(&state.db, &project_id, Some(&query.credential_id), None).await?;
     let http = reqwest::Client::builder()
+        .connect_timeout(crate::crashes::CONNECT_TIMEOUT)
         .timeout(LIST_TIMEOUT)
         .build()
         .map_err(|e| store_error("Failed to ask Firebase", e))?;
