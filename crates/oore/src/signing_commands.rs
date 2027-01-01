@@ -41,9 +41,10 @@ pub(crate) enum SigningSubcommand {
 
 #[derive(Debug, Args)]
 pub(crate) struct SigningListArgs {
-    /// App whose library to list.
+    /// App whose library to list. Defaults to the app of the repository this
+    /// runs in.
     #[arg(long = "app", alias = "project", value_name = "APP")]
-    app: String,
+    app: Option<String>,
 
     #[command(flatten)]
     connection: ApiConnectionArgs,
@@ -140,7 +141,7 @@ fn identity_detail(identity: &SigningIdentity) -> String {
 
 async fn list(args: SigningListArgs) -> anyhow::Result<()> {
     let api = Api::connect(&args.connection)?;
-    let app = crate::ops::app_id(&api, &args.app).await?;
+    let app = crate::ops::app_or_here(&api, args.app.as_deref()).await?.id;
     let response = get(
         &api,
         api_url(&api, &["projects", &app, "signing-identities"])?,

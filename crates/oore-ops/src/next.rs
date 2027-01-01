@@ -245,7 +245,7 @@ impl NextSteps {
         if let Some(app) = &self.app {
             return Ok(Some(app::resolve(cx.api, app.as_str()).await?));
         }
-        if let Some(app) = app::here(cx).await {
+        if let Some(app) = app::here(cx).await? {
             return Ok(Some(app));
         }
         let mut apps = app::list(cx.api, None).await?;
@@ -256,6 +256,7 @@ impl NextSteps {
         Err(OpError::new(
             "app_required",
             format!("There are several apps, so say which one:{names}"),
-        ))
+        )
+        .with_hint("Pass one of them as the app, as listed."))
     }
 }
