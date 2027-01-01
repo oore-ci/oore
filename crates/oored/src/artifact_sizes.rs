@@ -417,6 +417,9 @@ pub(crate) fn format_delta_with(delta: i64, baseline: i64, decimals: usize) -> S
 
 #[cfg(test)]
 mod tests {
+
+    use crate::store::test_db::TestSql as _;
+
     use super::*;
 
     fn size(id: &str, name: &str, artifact_type: &str, bytes: i64) -> SizeRow {
@@ -597,10 +600,8 @@ mod tests {
         assert_eq!(report.artifacts[0].delta_bytes, Some(500));
 
         // Retention deleting the baseline's files keeps its recorded sizes.
-        sqlx::query("DELETE FROM artifacts WHERE build_id = 'dev1'")
-            .execute(&pool)
-            .await
-            .unwrap();
+        pool.exec("DELETE FROM artifacts WHERE build_id = 'dev1'")
+            .await;
         let report = load_size_report(&pool, "pr").await.unwrap().unwrap();
         assert_eq!(report.artifacts[0].baseline_size_bytes, Some(2_000));
     }
@@ -608,14 +609,9 @@ mod tests {
     #[tokio::test]
     async fn pull_requests_from_a_branch_named_main_are_never_the_baseline() {
         let pool = seeded_pool().await;
-        sqlx::query(
-            "INSERT INTO integration_webhooks (id, integration_id, provider_delivery_id, event_type, payload, received_at) \
+        pool.exec("INSERT INTO integration_webhooks (id, integration_id, provider_delivery_id, event_type, payload, received_at) \
              VALUES ('w2', 'i1', 'd2', 'pull_request', \
-                 '{\"pull_request\":{\"base\":{\"ref\":\"release\"}}}', 0)",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
+                 '{\"pull_request\":{\"base\":{\"ref\":\"release\"}}}', 0)").await;
         seed(&pool, push("main1", 1, "main", "succeeded", Some(1_000))).await;
         // A fork's pull request whose head branch is also called `main`.
         let fork_pr = Seed {

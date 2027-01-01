@@ -1164,6 +1164,9 @@ pub fn start_personal_mailer(pool: SqlitePool, encryption_key: Vec<u8>) {
 
 #[cfg(test)]
 mod tests {
+
+    use crate::store::test_db::TestSql as _;
+
     use super::*;
 
     #[test]
@@ -1342,10 +1345,8 @@ mod tests {
         assert_eq!(inbox[0].kind, InboxItemKind::FailedBuild);
 
         // The owner can approve; pinning the app adds its release change.
-        sqlx::query("INSERT INTO user_favorite_projects VALUES ('u1', 'p1', 0)")
-            .execute(&pool)
-            .await
-            .unwrap();
+        pool.exec("INSERT INTO user_favorite_projects VALUES ('u1', 'p1', 0)")
+            .await;
         let inbox = inbox_for(&pool, "u1", "lead@example.com", "owner", now)
             .await
             .unwrap();
@@ -1423,14 +1424,9 @@ mod tests {
         );
 
         // Email reaches only the owner of a failed build who asked for it.
-        sqlx::query(
-            "INSERT INTO user_notification_preferences (user_id, preferences_json, updated_at) \
+        pool.exec("INSERT INTO user_notification_preferences (user_id, preferences_json, updated_at) \
              VALUES ('u2', '{\"my_builds\":\"failed\",\"approvals\":true,\"followed_releases\":true,\
-             \"email\":true,\"browser\":true,\"weekly_digest\":true}', 0)",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
+             \"email\":true,\"browser\":true,\"weekly_digest\":true}', 0)").await;
         let mut conn = pool.acquire().await.unwrap();
         queue_for_audience(
             &mut conn,
@@ -1452,18 +1448,12 @@ mod tests {
         .await
         .unwrap();
         drop(conn);
-        let queued: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM personal_emails")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+        let queued: i64 = pool.scalar("SELECT COUNT(*) FROM personal_emails").await;
         assert_eq!(queued, 1);
 
         // Someone who follows an app hears of its releases until they are
         // removed from it.
-        sqlx::query("INSERT OR IGNORE INTO user_favorite_projects (user_id, project_id, created_at) VALUES ('u2', 'p1', 0)")
-            .execute(&pool)
-            .await
-            .unwrap();
+        pool.exec("INSERT OR IGNORE INTO user_favorite_projects (user_id, project_id, created_at) VALUES ('u2', 'p1', 0)").await;
         for expected in [2, 2] {
             let mut conn = pool.acquire().await.unwrap();
             queue_for_audience(
@@ -1475,15 +1465,10 @@ mod tests {
             .await
             .unwrap();
             drop(conn);
-            let queued: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM personal_emails")
-                .fetch_one(&pool)
-                .await
-                .unwrap();
+            let queued: i64 = pool.scalar("SELECT COUNT(*) FROM personal_emails").await;
             assert_eq!(queued, expected);
-            sqlx::query("DELETE FROM project_members WHERE user_id = 'u2'")
-                .execute(&pool)
-                .await
-                .unwrap();
+            pool.exec("DELETE FROM project_members WHERE user_id = 'u2'")
+                .await;
         }
 
         // However much fails after it, a build that waits stays in the inbox.

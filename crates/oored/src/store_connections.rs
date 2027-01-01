@@ -783,6 +783,7 @@ pub async fn test_project_google_play_connection(
         .await
         .map_err(|e| store_error("Failed to load the service account", e))?;
     let http = reqwest::Client::builder()
+        .connect_timeout(crate::crashes::CONNECT_TIMEOUT)
         .timeout(crate::pipeline_publish::PLAY_CHECK_TIMEOUT)
         .build()
         .map_err(|e| store_error("Failed to start the Google Play check", e))?;

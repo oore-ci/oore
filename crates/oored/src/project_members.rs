@@ -488,6 +488,7 @@ pub async fn remove_project_member(
 
 #[cfg(test)]
 mod tests {
+    use crate::store::test_db::TestSql as _;
     use serde_json::{Value, json};
 
     /// The app everything happens in; `p2` is the app next to it.
@@ -571,13 +572,8 @@ mod tests {
     async fn only_an_apps_maintainers_and_admins_manage_its_members() {
         let d = daemon().await;
         // Older data can hold a tester with a higher app role.
-        sqlx::query(
-            "INSERT INTO project_members (id, project_id, user_id, role, created_by, created_at, updated_at) \
-             VALUES ('m6', 'p1', 'tst', 'maintainer', 'own', 0, 0)",
-        )
-        .execute(&d.pool)
-        .await
-        .unwrap();
+        d.pool.exec("INSERT INTO project_members (id, project_id, user_id, role, created_by, created_at, updated_at) \
+             VALUES ('m6', 'p1', 'tst', 'maintainer', 'own', 0, 0)").await;
         let owner = d.session("own").await;
         let maintainer = d.session("mai").await;
         let manage = json!(["read", "manage"]);
@@ -867,15 +863,13 @@ mod tests {
     #[tokio::test]
     async fn a_demoted_or_removed_member_is_no_longer_a_named_approver() {
         let d = daemon().await;
-        for statement in [
+        d.pool.exec_all(&[
             "INSERT INTO project_environments (id, project_id, env_key, name, store, track, approval_required, created_at, updated_at) \
              VALUES ('e1', 'p1', 'production', 'Production', 'google_play', 'production', 1, 0, 0), \
                     ('e2', 'p2', 'production', 'Production', 'google_play', 'production', 1, 0, 0)",
             "INSERT INTO environment_approvers (environment_id, user_id, created_at) \
              VALUES ('e1', 'mai', 0), ('e1', 'dev', 1), ('e2', 'dev', 0)",
-        ] {
-            sqlx::query(statement).execute(&d.pool).await.unwrap();
-        }
+        ]).await;
         let owner = d.session("own").await;
         let dev = format!("{MEMBERS}/dev");
         assert_eq!(d.approvers(&owner, "p1").await, ["dev", "mai"]);
@@ -899,10 +893,9 @@ mod tests {
         assert_eq!(d.approvers(&owner, "p1").await, ["mai"]);
 
         // The same after leaving the app.
-        sqlx::query("INSERT INTO environment_approvers VALUES ('e1', 'dev', 1)")
-            .execute(&d.pool)
-            .await
-            .unwrap();
+        d.pool
+            .exec("INSERT INTO environment_approvers VALUES ('e1', 'dev', 1)")
+            .await;
         assert_eq!(d.send("DELETE", &owner, &dev, Value::Null).await.0, 200);
         let body = json!({"user_id": "dev", "role": "developer"});
         assert_eq!(d.send("POST", &owner, MEMBERS, body).await.0, 201);
@@ -915,15 +908,13 @@ mod tests {
     #[tokio::test]
     async fn a_removed_member_loses_only_that_app_and_at_once() {
         let d = daemon().await;
-        for statement in [
+        d.pool.exec_all(&[
             "INSERT INTO pipelines (id, project_id, name, created_at, updated_at) \
              VALUES ('pl1', 'p1', 'Release', 0, 0), ('pl2', 'p2', 'Release', 0, 0)",
             "INSERT INTO builds (id, project_id, pipeline_id, build_number, status, trigger_type, queued_at, created_at, updated_at) \
              VALUES ('b1', 'p1', 'pl1', 1, 'failed', 'manual', 0, 0, 0), \
                     ('b2', 'p2', 'pl2', 1, 'failed', 'manual', 0, 0, 0)",
-        ] {
-            sqlx::query(statement).execute(&d.pool).await.unwrap();
-        }
+        ]).await;
         // Signed in before the removal, and an API token of theirs.
         let session = d.session("dev").await;
         let token = d

@@ -391,6 +391,15 @@ pub(crate) mod test_db {
 
     use super::MIGRATOR;
 
+    /// Owner `u1`, their app `p1` and its pipeline `pl1`.
+    pub(crate) const APP: &str = "\
+        INSERT INTO users (id, email, oidc_subject, role, created_at, updated_at) \
+            VALUES ('u1', 'lead@example.com', 'sub', 'owner', 0, 0); \
+        INSERT INTO projects (id, name, created_by, created_at, updated_at) \
+            VALUES ('p1', 'App', 'u1', 0, 0); \
+        INSERT INTO pipelines (id, project_id, name, created_at, updated_at) \
+            VALUES ('pl1', 'p1', 'main', 0, 0)";
+
     static TEMPLATE_DB_BYTES: OnceCell<Vec<u8>> = OnceCell::const_new();
 
     async fn empty_pool() -> SqlitePool {
@@ -423,15 +432,46 @@ pub(crate) mod test_db {
         pool
     }
 
-    /// Returns an isolated in-memory SQLite pool with migrations applied and `statements` executed.
-    pub(crate) async fn pool_with_sql(statements: &[&'static str]) -> SqlitePool {
-        let pool = pool().await;
-        for &statement in statements {
-            sqlx::raw_sql(statement)
-                .execute(&pool)
+    /// SQL that must work, for setting up a test and looking at what it left.
+    pub(crate) trait TestSql {
+        /// Runs one or more statements.
+        async fn exec(&self, sql: &str);
+        async fn exec_all(&self, statements: &[&str]);
+        /// The one value `sql` finds.
+        async fn scalar<T>(&self, sql: &str) -> T
+        where
+            T: for<'r> sqlx::Decode<'r, sqlx::Sqlite> + sqlx::Type<sqlx::Sqlite> + Send + Unpin;
+    }
+
+    impl TestSql for SqlitePool {
+        async fn exec(&self, sql: &str) {
+            sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_string()))
+                .execute(self)
                 .await
-                .expect("seed test sqlite fixture");
+                .unwrap_or_else(|error| panic!("{sql}: {error}"));
         }
+
+        async fn exec_all(&self, statements: &[&str]) {
+            for statement in statements {
+                self.exec(statement).await;
+            }
+        }
+
+        async fn scalar<T>(&self, sql: &str) -> T
+        where
+            T: for<'r> sqlx::Decode<'r, sqlx::Sqlite> + sqlx::Type<sqlx::Sqlite> + Send + Unpin,
+        {
+            sqlx::query_scalar(sqlx::AssertSqlSafe(sql.to_string()))
+                .fetch_one(self)
+                .await
+                .unwrap_or_else(|error| panic!("{sql}: {error}"))
+        }
+    }
+
+    /// Returns an isolated in-memory SQLite pool with migrations applied and `statements` executed.
+    pub(crate) async fn pool_with_sql(statements: &[&str]) -> SqlitePool {
+        let pool = pool().await;
+        pool.exec_all(statements).await;
         pool
     }
 
@@ -502,9 +542,7 @@ pub(crate) mod test_db {
                 }
             }
             let pool = store.pool().clone();
-            for &statement in seed_sql {
-                sqlx::query(statement).execute(&pool).await.unwrap();
-            }
+            pool.exec_all(seed_sql).await;
             let base = spawn_router(store, vec![7u8; 32]).await;
             Self {
                 base,

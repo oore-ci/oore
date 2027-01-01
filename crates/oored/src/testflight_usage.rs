@@ -128,12 +128,7 @@ mod tests {
             link("old", "done", "'b-old'", 30 * DAY),
         ];
         let pool = crate::store::test_db::pool_with_sql(&[
-            "INSERT INTO users (id, email, oidc_subject, role, created_at, updated_at) \
-             VALUES ('u1', 'lead@example.com', 'sub', 'owner', 0, 0)",
-            "INSERT INTO projects (id, name, created_by, created_at, updated_at) \
-             VALUES ('p1', 'Shop', 'u1', 0, 0)",
-            "INSERT INTO pipelines (id, project_id, name, created_at, updated_at) \
-             VALUES ('pl1', 'p1', 'ios', 0, 0)",
+            crate::store::test_db::APP,
             "INSERT INTO builds (id, project_id, pipeline_id, build_number, status, trigger_type, \
              queued_at, created_at, updated_at) \
              VALUES ('b1', 'p1', 'pl1', 1, 'succeeded', 'manual', 0, 0, 0)",

@@ -374,6 +374,7 @@ pub async fn list_project_firebase_apps(
     let account =
         account_reference(&state.db, &project_id, Some(&query.credential_id), None).await?;
     let http = reqwest::Client::builder()
+        .connect_timeout(crate::crashes::CONNECT_TIMEOUT)
         .timeout(LIST_TIMEOUT)
         .build()
         .map_err(|e| store_error("Failed to ask Firebase", e))?;
@@ -436,6 +437,9 @@ pub async fn delete_project_firebase(
 
 #[cfg(test)]
 mod tests {
+
+    use crate::store::test_db::TestSql as _;
+
     use super::*;
 
     fn request(android: Option<&str>, ios: Option<&str>) -> UpdateProjectFirebaseRequest {
@@ -482,12 +486,7 @@ mod tests {
         .await;
         let both = connection(Some("1:42:android:ab"), Some("1:42:ios:cd"));
         save(&pool, "p1", "s1", &both, "u1").await.unwrap();
-        sqlx::query(
-            "UPDATE firebase_apps SET versions_json = '[]', read_at = 5, error = 'x', next_read_at = 9",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
+        pool.exec("UPDATE firebase_apps SET versions_json = '[]', read_at = 5, error = 'x', next_read_at = 9").await;
 
         let moved = connection(Some("1:42:android:ab"), Some("1:42:ios:ee"));
         save(&pool, "p1", "s1", &moved, "u1").await.unwrap();
@@ -510,11 +509,9 @@ mod tests {
                 app(IOS, "1:42:ios:ee", None)
             ]
         );
-        let due: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM firebase_apps WHERE next_read_at = 0")
-                .fetch_one(&pool)
-                .await
-                .unwrap();
+        let due: i64 = pool
+            .scalar("SELECT COUNT(*) FROM firebase_apps WHERE next_read_at = 0")
+            .await;
         assert_eq!(due, 2);
 
         save(

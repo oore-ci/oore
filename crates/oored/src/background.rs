@@ -1157,6 +1157,9 @@ async fn expired_artifact_monitor(pool: SqlitePool, storage: Arc<RwLock<StorageB
 
 #[cfg(test)]
 mod tests {
+
+    use crate::store::test_db::TestSql as _;
+
     use super::*;
 
     const DAY: i64 = 86_400;
@@ -1225,14 +1228,9 @@ mod tests {
     /// A newer complete release on the same track, so earlier ones are no
     /// longer the live version.
     async fn supersede_live_release(pool: &SqlitePool) {
-        sqlx::query(
-            "INSERT INTO releases (id, project_id, build_id, artifact_id, store, track, state, \
+        pool.exec("INSERT INTO releases (id, project_id, build_id, artifact_id, store, track, state, \
              rollout_fraction, created_at, updated_at, origin) \
-             VALUES ('r-newer', 'p1', NULL, NULL, 'google_play', 'production', 'complete', 1.0, 1, 1, 'adopted')",
-        )
-        .execute(pool)
-        .await
-        .unwrap();
+             VALUES ('r-newer', 'p1', NULL, NULL, 'google_play', 'production', 'complete', 1.0, 1, 1, 'adopted')").await;
     }
 
     async fn set_policy(pool: &SqlitePool, limit: &str, target: &str) {
@@ -1390,10 +1388,8 @@ mod tests {
     async fn the_live_release_and_kept_builds_keep_their_files() {
         let pool = pool().await;
         add_release(&pool, "b1", "complete").await;
-        sqlx::query("UPDATE builds SET kept_at = 1 WHERE id = 'b2'")
-            .execute(&pool)
-            .await
-            .unwrap();
+        pool.exec("UPDATE builds SET kept_at = 1 WHERE id = 'b2'")
+            .await;
         set_policy(&pool, "count", "full").await;
 
         cleanup(&pool).await;
@@ -1447,10 +1443,8 @@ mod tests {
         let pool = pool().await;
         add_release(&pool, "b1", "rolling").await;
         add_release(&pool, "b2", "complete").await;
-        sqlx::query("UPDATE builds SET kept_at = 1 WHERE id = 'b3'")
-            .execute(&pool)
-            .await
-            .unwrap();
+        pool.exec("UPDATE builds SET kept_at = 1 WHERE id = 'b3'")
+            .await;
 
         let expired = async || -> Vec<String> {
             load_expired_artifacts(&pool, NOW)
@@ -1471,23 +1465,16 @@ mod tests {
     async fn an_apps_own_limits_apply_while_the_instance_cleanup_is_off() {
         let pool = pool().await;
         set_policy(&pool, "age", "full").await;
-        sqlx::query("UPDATE retention_policy SET enabled = 0, max_age_days = NULL")
-            .execute(&pool)
-            .await
-            .unwrap();
+        pool.exec("UPDATE retention_policy SET enabled = 0, max_age_days = NULL")
+            .await;
         let (storage, _dir) = folder();
         let storage = Arc::new(RwLock::new(storage));
 
         run_retention_cleanup(&pool, &storage).await.unwrap();
         assert!(build_status(&pool, "b1").await.is_some());
 
-        sqlx::query(
-            "INSERT INTO project_retention_overrides (project_id, enabled, max_builds_per_project, created_at, updated_at) \
-             VALUES ('p1', 1, 1, 0, 0)",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
+        pool.exec("INSERT INTO project_retention_overrides (project_id, enabled, max_builds_per_project, created_at, updated_at) \
+             VALUES ('p1', 1, 1, 0, 0)").await;
         run_retention_cleanup(&pool, &storage).await.unwrap();
         assert_eq!(build_status(&pool, "b1").await, None);
     }
@@ -1500,13 +1487,11 @@ mod tests {
             ("full", &["b4"]),
         ] {
             let pool = pool().await;
-            sqlx::query(
+            pool.exec(
                 "INSERT INTO build_logs (id, build_id, sequence, content, created_at) \
                  SELECT id, id, 1, 'line', 0 FROM builds",
             )
-            .execute(&pool)
-            .await
-            .unwrap();
+            .await;
             set_policy(&pool, "count", target).await;
             cleanup(&pool).await;
             let logs: Vec<String> =
@@ -1537,16 +1522,12 @@ mod tests {
     #[tokio::test]
     async fn expired_builds_keep_their_outcome_and_full_cleanup_removes_them() {
         let pool = pool().await;
-        sqlx::query("UPDATE builds SET status = 'failed' WHERE id = 'b2'")
-            .execute(&pool)
-            .await
-            .unwrap();
+        pool.exec("UPDATE builds SET status = 'failed' WHERE id = 'b2'")
+            .await;
         set_policy(&pool, "count", "artifacts_only").await;
         // count keeps one build; raise it so b4 and b3 stay.
-        sqlx::query("UPDATE retention_policy SET max_builds_per_project = 2")
-            .execute(&pool)
-            .await
-            .unwrap();
+        pool.exec("UPDATE retention_policy SET max_builds_per_project = 2")
+            .await;
 
         cleanup(&pool).await;
         assert_eq!(
@@ -1559,10 +1540,8 @@ mod tests {
             ]
         );
 
-        sqlx::query("UPDATE retention_policy SET cleanup_target = 'full'")
-            .execute(&pool)
-            .await
-            .unwrap();
+        pool.exec("UPDATE retention_policy SET cleanup_target = 'full'")
+            .await;
         cleanup(&pool).await;
         assert_eq!(
             statuses(&pool).await,
@@ -1573,17 +1552,10 @@ mod tests {
     #[tokio::test]
     async fn keep_statuses_still_protect_expired_builds_under_full_cleanup() {
         let pool = pool().await;
-        sqlx::query(
-            "UPDATE builds SET status = 'expired', expired_from = 'succeeded' WHERE id IN ('b1', 'b2')",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
+        pool.exec("UPDATE builds SET status = 'expired', expired_from = 'succeeded' WHERE id IN ('b1', 'b2')").await;
         set_policy(&pool, "count", "full").await;
-        sqlx::query("UPDATE retention_policy SET keep_statuses = '[\"succeeded\"]'")
-            .execute(&pool)
-            .await
-            .unwrap();
+        pool.exec("UPDATE retention_policy SET keep_statuses = '[\"succeeded\"]'")
+            .await;
 
         cleanup(&pool).await;
 
@@ -1593,19 +1565,15 @@ mod tests {
     #[tokio::test]
     async fn size_limit_ignores_uploads_that_hold_no_file() {
         let pool = pool().await;
-        sqlx::query(
+        pool.exec(
             "INSERT INTO artifacts (id, build_id, name, file_path, file_size, state, created_at) \
              VALUES ('pending', 'b4', 'big.ipa', 'artifacts/b4/big.ipa', 10000, 'pending', 0), \
                     ('failed', 'b4', 'big2.ipa', 'artifacts/b4/big2.ipa', 10000, 'failed', 0)",
         )
-        .execute(&pool)
-        .await
-        .unwrap();
+        .await;
         set_policy(&pool, "size", "artifacts_only").await;
-        sqlx::query("UPDATE retention_policy SET max_artifact_size_bytes = 400")
-            .execute(&pool)
-            .await
-            .unwrap();
+        pool.exec("UPDATE retention_policy SET max_artifact_size_bytes = 400")
+            .await;
 
         cleanup(&pool).await;
 
@@ -1626,10 +1594,8 @@ mod tests {
             (300, vec!["expired", "succeeded", "succeeded", "succeeded"]),
         ] {
             let pool = pool().await;
-            sqlx::query("UPDATE builds SET status = 'failed' WHERE id = 'b1'")
-                .execute(&pool)
-                .await
-                .unwrap();
+            pool.exec("UPDATE builds SET status = 'failed' WHERE id = 'b1'")
+                .await;
             // A newer failed build must survive too.
             sqlx::query(
                 "INSERT INTO builds (id, project_id, pipeline_id, build_number, status, trigger_type, \
@@ -1689,13 +1655,11 @@ mod tests {
             .await
             .unwrap();
         }
-        sqlx::query(
+        pool.exec(
             "INSERT OR REPLACE INTO retention_policy (id, enabled, max_builds_per_project, \
              cleanup_target, created_at, updated_at) VALUES (1, 1, 2, 'full', 0, 0)",
         )
-        .execute(&pool)
-        .await
-        .unwrap();
+        .await;
 
         let mut totals = CleanupTotals::default();
         cleanup_project(&pool, &storage, "p1", NOW, &mut totals)
@@ -1876,14 +1840,12 @@ mod tests {
         for limit in ["age", "count", "size"] {
             for target in ["artifacts_only", "full"] {
                 let pool = pool().await;
-                sqlx::query(
+                pool.exec(
                     "UPDATE builds SET finished_at = NULL, \
                      status = CASE id WHEN 'b1' THEN 'running' ELSE 'queued' END \
                      WHERE id IN ('b1', 'b2')",
                 )
-                .execute(&pool)
-                .await
-                .unwrap();
+                .await;
                 set_policy(&pool, limit, target).await;
                 cleanup(&pool).await;
                 assert_eq!(
@@ -1926,10 +1888,7 @@ mod tests {
                     .unwrap();
                 }
                 run_retention_cleanup(&daemon.pool, &storage).await.unwrap();
-                let builds: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM builds")
-                    .fetch_one(&daemon.pool)
-                    .await
-                    .unwrap();
+                let builds: i64 = daemon.pool.scalar("SELECT COUNT(*) FROM builds").await;
                 assert_eq!(builds, 8, "{table} {days}");
                 assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 8);
             }
