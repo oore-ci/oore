@@ -537,6 +537,26 @@ fn a_held_build_is_rejected_with_its_reason() {
 }
 
 #[test]
+fn deleting_finds_the_runner_by_name_and_needs_a_yes() {
+    let runners = r#"{"runners":[
+        {"id":"r1","name":"Mac 1","status":"offline","capabilities":{},"created_at":0,"updated_at":0},
+        {"id":"r2","name":"Mac 2","status":"offline","capabilities":{},"created_at":0,"updated_at":0}],
+        "total":2,"online_total":0}"#;
+    let (url, _heads) = server("200 OK", &[runners]);
+    let envs = [("OORE_URL", url.as_str()), ("OORE_TOKEN", "t")];
+    let output = oore(&["runner", "delete", "mac 2"], &envs);
+    assert_eq!(output.status.code(), Some(64), "{output:?}");
+
+    let (url, heads) = server("200 OK", &[runners, "{}"]);
+    let envs = [("OORE_URL", url.as_str()), ("OORE_TOKEN", "t")];
+    let output = oore(&["runner", "delete", "mac 2", "--yes"], &envs);
+    assert_eq!(output.stdout, b"Removed runner Mac 2.\n", "{output:?}");
+    heads.recv().unwrap();
+    let sent = heads.recv().unwrap();
+    assert!(sent.starts_with("DELETE /v1/runners/r2 "), "{sent}");
+}
+
+#[test]
 fn an_empty_or_missing_value_is_a_usage_error() {
     let envs = [("OORE_URL", "http://127.0.0.1:9"), ("OORE_TOKEN", "t")];
     for args in [
@@ -544,6 +564,15 @@ fn an_empty_or_missing_value_is_a_usage_error() {
         &["secret", "set", "KEY", "--app", "Kite"],
         &["token", "create", "--name", " "],
         &["tester", "group", "create", "--name", ""],
+        &["app", "update", "Kite"],
+        &["pipeline", "update", "Kite/Release", "--name", " "],
+        &[
+            "pipeline",
+            "update",
+            "Kite/Release",
+            "--enable",
+            "--disable",
+        ],
     ] {
         let output = oore(args, &envs);
         assert_eq!(output.status.code(), Some(64), "{args:?} {output:?}");
