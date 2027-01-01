@@ -495,6 +495,35 @@ impl<'a> AppStoreConnect<'a> {
         .map_err(AscError::or_name_the_role)
     }
 
+    /// The app's first iOS version that `filter` lets through.
+    async fn first_version(
+        &self,
+        scope: &str,
+        app_id: &str,
+        filter: (&str, &str),
+    ) -> AscResult<Option<AscVersion>> {
+        let versions: ListEnvelope = self
+            .get(
+                scope,
+                &format!("/v1/apps/{app_id}/appStoreVersions"),
+                &[
+                    filter,
+                    ("filter[platform]", "IOS"),
+                    (
+                        "fields[appStoreVersions]",
+                        "versionString,appVersionState,appStoreState",
+                    ),
+                    ("limit", "1"),
+                ],
+            )
+            .await?;
+        Ok(versions
+            .data
+            .into_iter()
+            .next()
+            .map(AscVersion::from_resource))
+    }
+
     pub(crate) async fn patch_attributes(
         &self,
         scope: &str,
@@ -1302,51 +1331,23 @@ impl AscApi for AppStoreConnect<'_> {
     /// The app's App Store version with this version string, in any state,
     /// with its state.
     async fn find_version(&self, app_id: &str, version: &str) -> AscResult<Option<AscVersion>> {
-        let versions: ListEnvelope = self
-            .get(
-                "App Store version lookup",
-                &format!("/v1/apps/{app_id}/appStoreVersions"),
-                &[
-                    ("filter[versionString]", version),
-                    ("filter[platform]", "IOS"),
-                    (
-                        "fields[appStoreVersions]",
-                        "versionString,appVersionState,appStoreState",
-                    ),
-                    ("limit", "1"),
-                ],
-            )
-            .await?;
-        Ok(versions
-            .data
-            .into_iter()
-            .next()
-            .map(AscVersion::from_resource))
+        self.first_version(
+            "App Store version lookup",
+            app_id,
+            ("filter[versionString]", version),
+        )
+        .await
     }
 
     /// The app's version that Apple still lets the developer edit, if any,
     /// with its version string and state.
     async fn find_editable_version(&self, app_id: &str) -> AscResult<Option<AscVersion>> {
-        let editable: ListEnvelope = self
-            .get(
-                "Editable App Store version lookup",
-                &format!("/v1/apps/{app_id}/appStoreVersions"),
-                &[
-                    ("filter[appVersionState]", EDITABLE_VERSION_STATES),
-                    ("filter[platform]", "IOS"),
-                    (
-                        "fields[appStoreVersions]",
-                        "versionString,appVersionState,appStoreState",
-                    ),
-                    ("limit", "1"),
-                ],
-            )
-            .await?;
-        Ok(editable
-            .data
-            .into_iter()
-            .next()
-            .map(AscVersion::from_resource))
+        self.first_version(
+            "Editable App Store version lookup",
+            app_id,
+            ("filter[appVersionState]", EDITABLE_VERSION_STATES),
+        )
+        .await
     }
 
     async fn attach_build_to_version(&self, version_id: &str, build_id: &str) -> AscResult<()> {

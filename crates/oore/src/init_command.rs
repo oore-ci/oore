@@ -105,36 +105,6 @@ fn handle_agents(args: &InitArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Files whose presence says a platform folder holds a buildable app; the
-/// same markers the backend reads for app detection.
-const PLATFORM_MARKERS: [(BuildPlatform, &[&str]); 3] = [
-    (
-        BuildPlatform::Android,
-        &["android/app/build.gradle", "android/app/build.gradle.kts"],
-    ),
-    (
-        BuildPlatform::Ios,
-        &["ios/Runner/Info.plist", "ios/Podfile"],
-    ),
-    (
-        BuildPlatform::Macos,
-        &["macos/Runner/Info.plist", "macos/Podfile"],
-    ),
-];
-
-fn read_pubspec(raw: &str) -> (Option<String>, bool) {
-    let name = raw.lines().find_map(|line| {
-        let value = line.strip_prefix("name:")?.trim();
-        let value = value.trim_matches(|c| c == '"' || c == '\'');
-        (!value.is_empty()).then(|| value.to_string())
-    });
-    let flutter = raw.lines().any(|line| {
-        let line = line.trim_end();
-        line == "flutter:" || line.trim_start().starts_with("sdk: flutter")
-    });
-    (name, flutter)
-}
-
 /// Texts of the files the shared detection reads, from a folder.
 fn app_files(dir: &Path) -> AppFiles {
     let mut files = AppFiles::new();
@@ -168,7 +138,7 @@ fn detect_flutter(dir: &Path, name: Option<String>) -> anyhow::Result<DetectedAp
             run: "flutter test".to_string(),
         });
     }
-    let starters = PLATFORM_MARKERS
+    let starters = app_starter::FLUTTER_MARKERS
         .into_iter()
         .filter(|(_, markers)| markers.iter().any(|marker| dir.join(marker).is_file()))
         .map(|(platform, _)| {
@@ -209,7 +179,7 @@ fn detect_flutter(dir: &Path, name: Option<String>) -> anyhow::Result<DetectedAp
 
 pub fn detect(dir: &Path) -> anyhow::Result<DetectedApp> {
     if let Ok(raw) = fs::read_to_string(dir.join("pubspec.yaml")) {
-        let (name, flutter) = read_pubspec(&raw);
+        let (name, flutter) = app_starter::read_pubspec(&raw);
         if flutter {
             return detect_flutter(dir, name);
         }
@@ -735,7 +705,7 @@ pub fn handle_init(args: InitArgs) -> anyhow::Result<()> {
         );
     }
     println!(
-        "Next: commit and push it, then add the app in Oore. Oore finds the file and builds from it."
+        "Next: commit and push it, then run `oore app add` here or add the app in the web app. Oore finds the file and builds from it."
     );
     if platforms.contains(&BuildPlatform::Ios) {
         println!("iOS builds need signing: add a certificate and profiles to the pipeline first.");

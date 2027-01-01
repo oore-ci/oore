@@ -43,6 +43,9 @@ PAGES_COMMIT_HASH ?=
 PAGES_COMMIT_MESSAGE ?=
 RELEASE_INDEX_SOURCE ?= dist/github-releases.json
 RELEASE_INDEX_OUTPUT ?= dist/release-index
+# Not a link to update. Installed CLIs and web servers recorded this name and
+# refuse an index whose download URLs name another repository. GitHub redirects
+# it to wherever the repository lives.
 RELEASE_INDEX_REPOSITORY ?= oore-ci/oore.build
 WEB_RELEASE_ENTRY ?= tools/web/oore-web.js
 # Local development may use a sibling checkout. Releases only consume artifacts.
@@ -369,9 +372,10 @@ install-actionlint:
 validate-workflows:
 	actionlint .github/workflows/*.yml
 
+SHELL_SCRIPTS = scripts/*.sh tools/*.sh tools/perf/*.sh docker/scripts/*
 validate-shell:
-	shellcheck scripts/*.sh tools/*.sh
-	@for script in scripts/*.sh tools/*.sh; do bash -n "$$script" || exit 1; done
+	shellcheck $(SHELL_SCRIPTS)
+	@for script in $(SHELL_SCRIPTS); do bash -n "$$script" || exit 1; done
 
 test-tools:
 	bun test ./tools/

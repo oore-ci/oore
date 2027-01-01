@@ -848,18 +848,6 @@ async fn load_build_row(pool: &sqlx::SqlitePool, build_id: &str) -> Result<Build
     Ok(row_to_redacted_build(&row))
 }
 
-async fn fetch_build_project_id(
-    pool: &sqlx::SqlitePool,
-    build_id: &str,
-) -> Result<String, ApiFailure> {
-    sqlx::query_scalar("SELECT project_id FROM builds WHERE id = ?1")
-        .bind(build_id)
-        .fetch_optional(pool)
-        .await
-        .map_err(map_store_error("Failed to fetch build"))?
-        .ok_or_else(|| not_found("not_found", "Build not found"))
-}
-
 /// Maximum number of retry attempts for build inserts.
 ///
 /// Concurrent webhook bursts can cause both SQLITE_BUSY and UNIQUE violations
@@ -2574,7 +2562,7 @@ pub async fn cancel_build(
     Path(build_id): Path<String>,
 ) -> ApiResult<CancelBuildResponse> {
     let pool = &state.db;
-    let project_id = fetch_build_project_id(pool, &build_id).await?;
+    let project_id = crate::logs::load_build_project_id(pool, &build_id).await?;
 
     crate::project_rbac::require_project_access(
         pool,
@@ -2793,7 +2781,7 @@ async fn decide_build_approval(
         )));
     }
 
-    let project_id = fetch_build_project_id(pool, build_id).await?;
+    let project_id = crate::logs::load_build_project_id(pool, build_id).await?;
     let effective = resolve_effective_project_role(
         pool,
         &auth.0.user_id,

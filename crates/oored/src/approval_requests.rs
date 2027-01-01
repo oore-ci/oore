@@ -49,7 +49,7 @@ use crate::session::{
     Ability, Approver, AuthSource, GateCheck, GatedCall, SessionInfo, current_gate,
 };
 use crate::util::{
-    ApiFailure, api_err, bad_request, conflict, forbidden, internal_err, map_store_error,
+    ApiFailure, ListPage, api_err, bad_request, conflict, forbidden, internal_err, map_store_error,
     not_found, now_unix,
 };
 
@@ -697,8 +697,7 @@ pub async fn list_approval_requests(
     expire_due(pool)
         .await
         .map_err(store_error("Failed to list approval requests"))?;
-    let limit = params.limit.unwrap_or(50).clamp(1, 100);
-    let offset = params.offset.unwrap_or(0).max(0);
+    let page = ListPage::sized(None, params.limit, params.offset, 50, 100);
     let status = match params.status.as_deref().map(str::trim) {
         None | Some("") | Some("all") => None,
         Some(value) => {
@@ -746,11 +745,10 @@ pub async fn list_approval_requests(
 
     let mut query = QueryBuilder::<Sqlite>::new(format!("{SELECT_VIEW} WHERE 1 = 1"));
     push_filters(&mut query);
-    query
-        .push(" ORDER BY CASE a.status WHEN 'pending' THEN 0 ELSE 1 END, a.created_at DESC, a.id LIMIT ")
-        .push_bind(limit)
-        .push(" OFFSET ")
-        .push_bind(offset);
+    page.push_order(
+        &mut query,
+        "CASE a.status WHEN 'pending' THEN 0 ELSE 1 END, a.created_at DESC, a.id",
+    );
     let rows = query
         .build()
         .fetch_all(pool)
