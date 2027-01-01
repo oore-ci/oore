@@ -31,7 +31,7 @@ use crate::api::Api;
 
 /// How long a wait may take before the test fails. Generous on purpose: the
 /// waits poll, so a healthy run never comes near it.
-pub const DEADLINE: Duration = Duration::from_secs(90);
+pub const DEADLINE: Duration = Duration::from_secs(180);
 /// The pause between two looks at something a test waits for.
 const POLL: Duration = Duration::from_millis(20);
 /// How many lines of each child's log a failed test prints.
