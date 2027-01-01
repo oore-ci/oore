@@ -17,7 +17,8 @@ use oore_contract::runtime_update_preflight::{
     DAEMON_SERVICE_LABEL, SERVICE_PATH, UPDATE_SERVICE_LABEL,
 };
 use oore_contract::storage::{
-    database_holds_ciphertext, load_key_check, load_setup_state, save_setup_state,
+    database_holds_ciphertext, load_key_check, load_setup_state, save_instance_preferences,
+    save_setup_state, save_trusted_proxy_settings,
 };
 use oore_contract::{
     ApiError, BootstrapTokenVerifyRequest, BootstrapTokenVerifyResponse,
@@ -2143,30 +2144,6 @@ fn normalize_trusted_proxy_cidrs(values: Vec<String>) -> anyhow::Result<Vec<Stri
     Ok(normalized)
 }
 
-async fn persist_instance_preferences(
-    executor: impl sqlx::Executor<'_, Database = sqlx::Sqlite>,
-    runtime_mode: RuntimeMode,
-    remote_auth_mode: RemoteAuthMode,
-    now: i64,
-) -> anyhow::Result<()> {
-    sqlx::query(
-        "INSERT INTO instance_preferences (id, key_storage_mode, runtime_mode, remote_auth_mode, updated_by, created_at, updated_at)
-         VALUES (1, 'file', ?1, ?2, NULL, ?3, ?3)
-         ON CONFLICT(id) DO UPDATE SET
-            key_storage_mode = excluded.key_storage_mode,
-            runtime_mode = excluded.runtime_mode,
-            remote_auth_mode = excluded.remote_auth_mode,
-            updated_at = excluded.updated_at",
-    )
-    .bind(runtime_mode.to_string())
-    .bind(remote_auth_mode.to_string())
-    .bind(now)
-    .execute(executor)
-    .await
-    .context("failed to save instance preferences")?;
-    Ok(())
-}
-
 async fn ensure_setup_init_schema(pool: &SqlitePool) -> anyhow::Result<()> {
     for table in [
         "setup_state",
@@ -2187,37 +2164,6 @@ async fn ensure_setup_init_schema(pool: &SqlitePool) -> anyhow::Result<()> {
             );
         }
     }
-    Ok(())
-}
-
-async fn persist_trusted_proxy_settings(
-    executor: impl sqlx::Executor<'_, Database = sqlx::Sqlite>,
-    owner_email: &str,
-    user_email_header: &str,
-    trusted_proxy_cidrs: &[String],
-    encrypted_shared_secret: Option<&str>,
-    now: i64,
-) -> anyhow::Result<()> {
-    let cidrs_json = serde_json::to_string(trusted_proxy_cidrs)
-        .context("failed to serialize trusted proxy CIDRs")?;
-    sqlx::query(
-        "INSERT INTO trusted_proxy_settings (id, user_email_header, setup_owner_email, trusted_proxy_cidrs_json, encrypted_shared_secret, updated_by, created_at, updated_at)
-         VALUES (1, ?1, ?2, ?3, ?4, NULL, ?5, ?5)
-         ON CONFLICT(id) DO UPDATE SET
-            user_email_header = excluded.user_email_header,
-            setup_owner_email = excluded.setup_owner_email,
-            trusted_proxy_cidrs_json = excluded.trusted_proxy_cidrs_json,
-            encrypted_shared_secret = excluded.encrypted_shared_secret,
-            updated_at = excluded.updated_at",
-    )
-    .bind(user_email_header)
-    .bind(owner_email)
-    .bind(cidrs_json)
-    .bind(encrypted_shared_secret)
-    .bind(now)
-    .execute(executor)
-    .await
-    .context("failed to save trusted proxy settings")?;
     Ok(())
 }
 
@@ -2425,11 +2371,11 @@ async fn handle_setup_init(args: SetupInitArgs, quiet: bool) -> anyhow::Result<(
     };
     ensure_offline_setup_init_allowed(state.setup_state, args.force)?;
 
-    persist_instance_preferences(&mut *transaction, runtime_mode, remote_auth_mode, now).await?;
+    save_instance_preferences(&mut *transaction, runtime_mode, remote_auth_mode, now).await?;
     if let Some(header) = user_email_header.as_deref() {
-        persist_trusted_proxy_settings(
+        save_trusted_proxy_settings(
             &mut *transaction,
-            &owner_email,
+            Some(&owner_email),
             header,
             &trusted_proxy_cidrs,
             encrypted_shared_secret.as_deref(),
@@ -6071,23 +6017,9 @@ fn release_os() -> anyhow::Result<&'static str> {
     }
 }
 
-/// Resolve the oore install root (`OORE_INSTALL_ROOT` or `~/.oore`).
 fn resolve_install_root() -> anyhow::Result<PathBuf> {
-    if let Ok(val) = std::env::var("OORE_INSTALL_ROOT") {
-        let trimmed = val.trim();
-        if !trimmed.is_empty() {
-            return Ok(PathBuf::from(trimmed));
-        }
-    }
-
-    // Prefer deriving install root from the current executable path so `oore update` works even
-    // when users install to a non-default root and don't export `OORE_INSTALL_ROOT`.
-    if let Some(root) = oore_contract::install_root::install_root_for_current_executable() {
-        return Ok(root);
-    }
-
-    let home = dirs::home_dir().context("could not determine home directory")?;
-    Ok(home.join(".oore"))
+    oore_contract::install_root::resolve(dirs::home_dir())
+        .context("could not determine home directory")
 }
 
 /// Extract SHA-256 checksum for `filename` from checksums.txt content

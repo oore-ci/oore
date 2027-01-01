@@ -406,14 +406,22 @@ async fn classify_authenticated_gitlab_response(
             }
         }
     }
-    let expires_at: Option<i64> = sqlx::query_scalar(
-        "SELECT expires_at FROM integration_credentials \
+    let saved: Option<(String, Option<i64>)> = sqlx::query_as(
+        "SELECT encrypted_value, expires_at FROM integration_credentials \
          WHERE integration_id = ?1 AND credential_type = 'access_token'",
     )
     .bind(integration_id)
     .fetch_optional(pool)
-    .await?
-    .flatten();
+    .await?;
+    // A late 401 for a token that has been replaced says nothing about the new
+    // one.
+    if let Some((encrypted, _)) = &saved
+        && crypto::decrypt(encrypted, sent.encryption_key)
+            .is_ok_and(|current| current != sent.token)
+    {
+        return Ok(None);
+    }
+    let expires_at = saved.and_then(|(_, expires_at)| expires_at);
     let reason = authenticated_rejection_reason(expires_at, now_unix());
     record_credential_health(pool, integration_id, auth_mode, reason).await?;
     Ok(Some(reason))
