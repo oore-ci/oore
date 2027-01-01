@@ -78,6 +78,23 @@ pub async fn ensure_not_frozen(pool: &SqlitePool, project_id: &str) -> Result<()
     }
 }
 
+/// Fails while a freeze holds the project's store uploads.
+pub async fn ensure_uploads_allowed(pool: &SqlitePool, project_id: &str) -> Result<(), ApiFailure> {
+    match active_freeze(pool, project_id)
+        .await
+        .map_err(store_err("Failed to check release freezes"))?
+    {
+        Some(freeze) => Err(conflict(
+            "release_frozen",
+            format!(
+                "Releases are frozen for this app ({}). Store uploads wait until the freeze ends.",
+                freeze.reason
+            ),
+        )),
+        None => Ok(()),
+    }
+}
+
 fn is_instance_admin(auth: &AuthUser) -> bool {
     auth.0.role == "owner" || auth.0.role == "admin"
 }

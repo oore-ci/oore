@@ -97,7 +97,9 @@ impl Op for NextSteps {
             "A runner is online",
             is_online,
             match runners.runners.is_empty() {
-                true => "Run `oore install` on the machine that should build.",
+                true => {
+                    "On the machine that should build, run `oore install` on a Mac, or the command that Settings > Runners > Add runner shows."
+                }
                 false => "Every runner is offline. Run `oore status` on its machine.",
             },
             &[],

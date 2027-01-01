@@ -345,7 +345,7 @@ pub async fn update_preferences(
     }))
 }
 
-/// The most waiting builds one inbox lists.
+/// The most waiting builds one inbox lists, and the most promotions.
 const MAX_INBOX_APPROVALS: usize = 100;
 
 /// "Google Play · production", "TestFlight" or "App Store".
@@ -379,6 +379,83 @@ fn store_words(store: &str) -> &str {
         "app_store" => "App Store",
         _ => "Google Play",
     }
+}
+
+/// The promotions that wait for this person's answer, newest first. They name
+/// no build, which would read as a build to approve.
+async fn waiting_promotions(
+    pool: &SqlitePool,
+    user_id: &str,
+    role: &str,
+    names: &HashMap<String, String>,
+) -> Result<Vec<InboxItem>, sqlx::Error> {
+    let rows = sqlx::query(
+        "SELECT pr.id, pr.project_id, pr.environment_id, pr.source_release_id, pr.created_at, \
+                e.name AS environment_name, e.store, e.track, sr.version_name, b.build_number \
+         FROM environment_promotions pr \
+         JOIN project_environments e ON e.id = pr.environment_id \
+         JOIN releases sr ON sr.id = pr.source_release_id \
+         JOIN builds b ON b.id = pr.build_id \
+         WHERE pr.state = 'pending' ORDER BY pr.created_at DESC",
+    )
+    .fetch_all(pool)
+    .await?;
+    let mut items = Vec::new();
+    // Promotions into the same environment share one answer.
+    let mut decided: HashMap<String, bool> = HashMap::new();
+    for row in rows {
+        if items.len() == MAX_INBOX_APPROVALS {
+            break;
+        }
+        let project_id: String = row.get("project_id");
+        let Some(project_name) = names.get(&project_id) else {
+            continue;
+        };
+        let environment_id: String = row.get("environment_id");
+        let can_decide = match decided.get(&environment_id) {
+            Some(can) => *can,
+            None => {
+                let can = crate::builds::person_may_approve_for_environments(
+                    pool,
+                    &project_id,
+                    user_id,
+                    role,
+                    std::slice::from_ref(&environment_id),
+                )
+                .await
+                .unwrap_or_else(|error| {
+                    warn!(%error, environment_id, "could not check the track's approvers");
+                    false
+                });
+                decided.insert(environment_id, can);
+                can
+            }
+        };
+        if !can_decide {
+            continue;
+        }
+        let version: Option<String> = row.get("version_name");
+        let what = version.unwrap_or_else(|| {
+            let number: i64 = row.try_get("build_number").unwrap_or_default();
+            format!("Build #{number}")
+        });
+        let to: String = row.get("environment_name");
+        items.push(InboxItem {
+            id: format!("promotion:{}", row.get::<String, _>("id")),
+            kind: InboxItemKind::Approval,
+            title: format!("{what} to {to} waits for your approval"),
+            detail: release_place(
+                &row.get::<String, _>("store"),
+                &row.get::<String, _>("track"),
+            ),
+            project_id,
+            project_name: project_name.clone(),
+            build_id: None,
+            release_id: Some(row.get("source_release_id")),
+            at: row.get("created_at"),
+        });
+    }
+    Ok(items)
 }
 
 /// The inbox for one person, newest first.
@@ -478,6 +555,8 @@ pub async fn inbox_for(
             });
         }
     }
+
+    items.extend(waiting_promotions(pool, user_id, role, &names).await?);
 
     let rows = sqlx::query(
         "SELECT b.id, b.project_id, b.build_number, b.status, b.branch, \
@@ -1201,6 +1280,53 @@ mod tests {
             release_place("google_play", "production"),
             "Google Play · production"
         );
+    }
+
+    #[tokio::test]
+    async fn a_promotion_waits_in_the_inbox_of_its_approvers_only() {
+        let now = now_unix();
+        let pool = seeded(now).await;
+        for statement in [
+            "INSERT INTO project_environments (id, project_id, env_key, name, position, store, track, \
+             approval_required, created_at, updated_at) \
+             VALUES ('e1', 'p1', 'beta', 'Beta', 1, 'google_play', 'beta', 1, 0, 0)",
+            "INSERT INTO environment_promotions (id, project_id, build_id, environment_id, \
+             source_release_id, state, requested_by, created_at, updated_at) \
+             VALUES ('pr1', 'p1', 'b2', 'e1', 'r1', 'pending', 'u2', 5, 5)",
+        ] {
+            sqlx::query(statement).execute(&pool).await.unwrap();
+        }
+        let waiting = async |user: &str, email: &str, role: &str| {
+            let inbox = inbox_for(&pool, user, email, role, now).await.unwrap();
+            inbox.into_iter().find(|item| item.id == "promotion:pr1")
+        };
+        let item = waiting("u1", "lead@example.com", "owner").await.unwrap();
+        assert_eq!(item.title, "2.1.0 to Beta waits for your approval");
+        assert_eq!(item.detail, "Google Play · beta");
+        assert_eq!(
+            (item.build_id, item.release_id.as_deref()),
+            (None, Some("r1"))
+        );
+        // Who asked may not answer, until the track names them.
+        assert!(
+            waiting("u2", "dev@example.com", "developer")
+                .await
+                .is_none()
+        );
+        sqlx::query("UPDATE project_environments SET approver_role = 'developer'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(
+            waiting("u2", "dev@example.com", "developer")
+                .await
+                .is_some()
+        );
+        sqlx::query("UPDATE environment_promotions SET state = 'rejected'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(waiting("u1", "lead@example.com", "owner").await.is_none());
     }
 
     #[tokio::test]
