@@ -234,9 +234,10 @@ enum MemberSubcommand {
 
 #[derive(Debug, Args)]
 struct MemberListArgs {
-    /// The app, by name or ID.
+    /// The app, by name or ID. Defaults to the app of the repository this
+    /// runs in.
     #[arg(long, alias = "project")]
-    app: String,
+    app: Option<String>,
 
     #[command(flatten)]
     connection: ApiConnectionArgs,
@@ -698,7 +699,7 @@ async fn enable(args: EnableArgs) -> anyhow::Result<()> {
 
 async fn list_members(args: MemberListArgs) -> anyhow::Result<()> {
     let api = Api::connect(&args.connection)?;
-    let app_id = crate::ops::app_id(&api, &args.app).await?;
+    let app_id = crate::ops::app_or_here(&api, args.app.as_deref()).await?.id;
     let url = api_url(&api, &["projects", &app_id, "members"])?;
     let response = get(&api, url, "app member list").await?;
     if args.json {

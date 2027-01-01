@@ -170,10 +170,37 @@ pub async fn resolve(api: &dyn Api, value: &str) -> Result<Project, OpError> {
     )
 }
 
+/// The app that is built from `repository`, such as `zerodha/kite`. An app
+/// that only has the name of the repository is another app.
+pub async fn of_repository(api: &dyn Api, repository: &str) -> Result<Option<Project>, OpError> {
+    let mut apps = list(api, Some(repository)).await?;
+    apps.retain(|app| {
+        let full_name = app.repository_full_name.as_deref();
+        full_name.is_some_and(|full_name| same_name(full_name, repository))
+    });
+    if apps.len() < 2 {
+        return Ok(apps.pop());
+    }
+    let count = apps.len();
+    let names: String = apps.iter().map(|app| format!("\n  {}", app.name)).collect();
+    Err(OpError::new(
+        "ambiguous_name",
+        format!("{count} apps are built from {repository}:{names}"),
+    )
+    .with_hint("Name one of them."))
+}
+
 /// The app of the repository the caller works in, when it is known and is an
 /// app here.
-pub(crate) async fn here(cx: &Cx<'_>) -> Option<Project> {
-    resolve(cx.api, cx.here?).await.ok()
+pub(crate) async fn here(cx: &Cx<'_>) -> Result<Option<Project>, OpError> {
+    let Some(repository) = cx.here else {
+        return Ok(None);
+    };
+    match of_repository(cx.api, repository).await {
+        // Not every token may list the apps.
+        Err(error) if error.status == Some(403) => Ok(None),
+        found => found,
+    }
 }
 
 /// The ID of the app that `value` names, when one is named.
@@ -222,7 +249,64 @@ pub fn pick_one<T>(
 
 #[cfg(test)]
 mod tests {
+    use serde_json::{Value, json};
+
     use super::*;
+    use crate::{BoxFuture, build};
+
+    /// Apps with their repositories, which the daemon finds by either.
+    struct Apps(&'static [(&'static str, &'static str)]);
+
+    impl Api for Apps {
+        fn send(&self, request: Request) -> BoxFuture<'_, Result<Value, OpError>> {
+            assert!(request.target().contains("/projects?"), "{request:?}");
+            let projects: Vec<Value> = self
+                .0
+                .iter()
+                .map(|(name, repository)| {
+                    json!({
+                        "id": name, "name": name, "repository_full_name": repository,
+                        "settings": {}, "created_by": "u1", "created_at": 0, "updated_at": 0,
+                        "current_user_role": "maintainer",
+                    })
+                })
+                .collect();
+            let answer = json!({"total": projects.len(), "projects": projects});
+            Box::pin(std::future::ready(Ok(answer)))
+        }
+    }
+
+    fn cx(api: &Apps) -> Cx<'_> {
+        Cx {
+            api,
+            longest_wait: None,
+            poll: std::time::Duration::ZERO,
+            here: Some("acme/kite"),
+            report: &|_, _| Ok(()),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_folder_means_the_one_app_of_its_repository() {
+        // An app that is called like the repository is not that app.
+        let apps = Apps(&[("acme/kite", "acme/other"), ("Kite", "Acme/Kite")]);
+        assert_eq!(here(&cx(&apps)).await.unwrap().unwrap().id, "Kite");
+
+        let fork = Apps(&[("Kite", "someone/kite")]);
+        assert!(here(&cx(&fork)).await.unwrap().is_none());
+
+        let monorepo = Apps(&[("Kite", "acme/kite"), ("Coin", "acme/kite")]);
+        let error = here(&cx(&monorepo)).await.unwrap_err();
+        assert_eq!(error.code, "ambiguous_name");
+    }
+
+    #[tokio::test]
+    async fn latest_never_ends_a_build_of_some_other_app() {
+        let others = Apps(&[("Coin", "acme/coin")]);
+        let latest = crate::args::Id::from("latest");
+        let error = build::resolve_to_end(&cx(&others), &latest).await;
+        assert_eq!(error.unwrap_err().code, "app_required");
+    }
 
     #[test]
     fn a_name_must_match_exactly_one() {

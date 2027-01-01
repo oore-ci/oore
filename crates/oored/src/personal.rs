@@ -564,7 +564,17 @@ pub async fn inbox_for(
     }
 
     items.sort_by_key(|item| std::cmp::Reverse(item.at));
-    items.truncate(INBOX_LIMIT);
+    // News never pushes out what waits for an answer.
+    let waiting = |item: &InboxItem| item.kind == InboxItemKind::Approval;
+    let mut room = INBOX_LIMIT.saturating_sub(items.iter().filter(|item| waiting(item)).count());
+    items.retain(|item| {
+        if waiting(item) {
+            return true;
+        }
+        let fits = room > 0;
+        room = room.saturating_sub(1);
+        fits
+    });
     Ok(items)
 }
 
@@ -1349,5 +1359,24 @@ mod tests {
                 .await
                 .unwrap();
         }
+
+        // However much fails after it, a build that waits stays in the inbox.
+        sqlx::query(
+            "WITH RECURSIVE n(i) AS (SELECT 100 UNION ALL SELECT i + 1 FROM n WHERE i < 160) \
+             INSERT INTO builds (id, project_id, pipeline_id, build_number, status, trigger_type, \
+             trigger_actor, queued_at, started_at, finished_at, created_at, updated_at) \
+             SELECT 'f' || i, 'p1', 'pl1', i, 'failed', 'manual', 'lead@example.com', ?1, ?1, ?1, ?1, ?1 FROM n",
+        )
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let inbox = inbox_for(&pool, "u1", "lead@example.com", "owner", now)
+            .await
+            .unwrap();
+        let held = inbox
+            .iter()
+            .filter(|item| item.build_id.as_deref() == Some("b3"));
+        assert_eq!((inbox.len(), held.count()), (INBOX_LIMIT, 1));
     }
 }
