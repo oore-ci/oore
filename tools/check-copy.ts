@@ -57,6 +57,12 @@ export const COPY_RULES: ReadonlyArray<CopyRule> = [
     message: 'Use "Android runner" instead of "Android builder".',
   },
   {
+    id: 'stale-web-app',
+    pattern: /\bin the web app\b/gi,
+    message:
+      'Use "in the web UI" instead of "in the web app" (see shared/brand/BRAND.md).',
+  },
+  {
     id: 'stale-ui-tab',
     pattern: /\*\*(?:Stores|Credentials)\*\*\s+tab\b/g,
     message:
