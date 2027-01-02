@@ -283,17 +283,16 @@ pub(crate) async fn load_step_log_rows(
     pool: &sqlx::SqlitePool,
     build_id: &str,
 ) -> sqlx::Result<Vec<StepLogRow>> {
-    let rows: Vec<(i64, String, String)> = sqlx::query_as(
-        "SELECT sequence, content, stream FROM build_logs \
-         WHERE build_id = ?1 ORDER BY sequence ASC",
-    )
-    .bind(build_id)
-    .fetch_all(pool)
-    .await?;
+    let rows = crate::log_packs::load_lines(pool, build_id).await?;
     let mut current: Option<String> = None;
     Ok(rows
         .into_iter()
-        .map(|(sequence, content, stream)| {
+        .map(|line| {
+            let crate::log_packs::LogLine {
+                sequence,
+                content,
+                stream,
+            } = line;
             if let Some(name) = content
                 .lines()
                 .rev()
@@ -451,30 +450,14 @@ async fn require_current_stream_authorization(
     Ok(session)
 }
 
-async fn load_pending_log_page(
+pub(crate) async fn load_pending_log_page(
     pool: &sqlx::SqlitePool,
     build_id: &str,
     after_sequence: i64,
 ) -> Result<Vec<BuildLogChunk>, sqlx::Error> {
-    let rows = sqlx::query(
-        "SELECT sequence, content, stream FROM build_logs \
-         WHERE build_id = ?1 AND sequence > ?2 \
-         ORDER BY sequence ASC LIMIT ?3",
-    )
-    .bind(build_id)
-    .bind(after_sequence)
-    .bind(SSE_LOG_PAGE_SIZE)
-    .fetch_all(pool)
-    .await?;
-
-    Ok(rows
-        .iter()
-        .map(|row| BuildLogChunk {
-            sequence: row.get("sequence"),
-            content: row.get("content"),
-            stream: row.get("stream"),
-        })
-        .collect())
+    let lines =
+        crate::log_packs::load_page(pool, build_id, after_sequence, SSE_LOG_PAGE_SIZE).await?;
+    Ok(lines.into_iter().map(BuildLogChunk::from).collect())
 }
 
 async fn load_build_status(
@@ -559,13 +542,16 @@ pub async fn append_build_logs(
 
 /// Insert log chunks and trim the build's log back under the cap in one
 /// transaction, so concurrent appends cannot push it past the limit.
-async fn store_log_chunks(
+pub(crate) async fn store_log_chunks(
     pool: &sqlx::SqlitePool,
     build_id: &str,
     chunks: &[BuildLogChunk],
     now: i64,
 ) -> Result<i64, sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    // A late line for a build whose log is packed: its lines become rows
+    // again, so resends, the cap and the marker work as for any build.
+    crate::log_packs::unpack_build(&mut tx, build_id).await?;
     let mut appended: i64 = 0;
 
     // Batch insert to reduce per-row SQL overhead. 100 keeps us safely under
@@ -693,33 +679,27 @@ pub async fn get_build_logs(
     };
 
     let response = if step.is_none() && search.is_none() && tail.is_none() {
-        let rows = sqlx::query(
-            "SELECT sequence, content, stream FROM build_logs \
-             WHERE build_id = ?1 AND sequence > ?2 \
-             ORDER BY sequence ASC LIMIT ?3",
-        )
-        .bind(&build_id)
-        .bind(after_seq)
-        .bind(limit)
-        .fetch_all(&pool)
-        .await
-        .map_err(store_error)?;
-
-        let logs: Vec<BuildLogChunk> = rows
-            .iter()
-            .map(|r| BuildLogChunk {
-                sequence: r.get("sequence"),
-                content: r.get("content"),
-                stream: r.get("stream"),
-            })
-            .collect();
-
-        let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM build_logs WHERE build_id = ?1")
-            .bind(&build_id)
-            .fetch_one(&pool)
+        let logs: Vec<BuildLogChunk> =
+            crate::log_packs::load_page(&pool, &build_id, after_seq, limit)
+                .await
+                .map_err(store_error)?
+                .into_iter()
+                .map(BuildLogChunk::from)
+                .collect();
+        let total = crate::log_packs::count_lines(&pool, &build_id)
             .await
             .map_err(store_error)?;
         BuildLogsResponse { logs, total }
+    } else if let (None, None, Some(tail)) = (step, search.as_deref(), tail) {
+        // The end of the log alone: no step names or search to work out, so
+        // the lines before it are counted, not read.
+        let (lines, total) = crate::log_packs::load_tail(&pool, &build_id, after_seq, tail)
+            .await
+            .map_err(store_error)?;
+        BuildLogsResponse {
+            logs: lines.into_iter().map(BuildLogChunk::from).collect(),
+            total,
+        }
     } else {
         let rows = load_step_log_rows(&pool, &build_id)
             .await

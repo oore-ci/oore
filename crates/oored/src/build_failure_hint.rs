@@ -15,7 +15,7 @@ use crate::logs::require_build_log_read;
 use crate::util::{ApiResult, map_store_error};
 
 /// Log rows read from the end of a build; the failure is near the end.
-const MAX_LOG_ROWS: i64 = 20_000;
+const MAX_LOG_ROWS: usize = 20_000;
 const MAX_LINE_CHARS: usize = 400;
 const STEP_MARKER: &str = "[oore-step] ";
 
@@ -457,17 +457,12 @@ pub(crate) async fn load_failure_hint(
         .rev()
         .find(|step| step.status == "failed")
         .map(|step| step.name.clone());
-    let rows: Vec<(i64, String)> = sqlx::query_as(
-        "SELECT sequence, content FROM (SELECT sequence, content FROM build_logs \
-         WHERE build_id = ?1 ORDER BY sequence DESC LIMIT ?2) ORDER BY sequence",
-    )
-    .bind(build_id)
-    .bind(MAX_LOG_ROWS)
-    .fetch_all(pool)
-    .await?;
+    let mut rows = crate::log_packs::load_lines(pool, build_id).await?;
+    let skip = rows.len().saturating_sub(MAX_LOG_ROWS);
+    rows.drain(..skip);
     let lines = || {
         rows.iter()
-            .map(|(sequence, content)| (*sequence, content.as_str()))
+            .map(|line| (line.sequence, line.content.as_str()))
     };
     // The step's start marker may be older than the rows read; then any
     // line counts.

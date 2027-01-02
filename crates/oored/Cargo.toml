@@ -25,6 +25,7 @@ oore-google-play = { path = "../oore-google-play" }
 openidconnect.workspace = true
 plist.workspace = true
 rand.workspace = true
+flate2.workspace = true
 reqwest.workspace = true
 url.workspace = true
 urlencoding.workspace = true

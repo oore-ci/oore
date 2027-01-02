@@ -2606,6 +2606,7 @@ dependencies = [
  "chrono",
  "clap",
  "dirs",
+ "flate2",
  "futures-util",
  "hex",
  "image",

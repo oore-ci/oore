@@ -101,6 +101,7 @@ pub(crate) async fn play_upload_running(pool: &SqlitePool, package: &str) -> any
     .fetch_all(pool)
     .await?;
     for (build_id, pipeline_id) in builds {
+        // A running build's lines are rows: only finished builds are packed.
         let lines: Vec<String> = sqlx::query_scalar(
             "SELECT content FROM build_logs WHERE build_id = ?1 ORDER BY sequence DESC LIMIT ?2",
         )
