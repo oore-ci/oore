@@ -92,7 +92,7 @@ const printHelp = () =>
 Usage:
   oore-web [serve] [--listen <host:port>] [--backend-url <url>] [--dist-dir <path>]
   oore-web status [--url <frontend-url>] [--json]
-  oore-web update [--channel stable|beta|alpha] [--repo owner/name] [--check] [--force]
+  oore-web update [--channel stable|beta|alpha [--switch-channel]] [--repo owner/name] [--check] [--force]
   oore-web recover-update [--lifecycle-lock-held]
   oore-web version
 
@@ -140,7 +140,7 @@ Options:
   --repo            GitHub repo. Defaults to the installed frontend repository, then ${DEFAULT_GITHUB_REPO}.
   --check           Only print whether an update is available.
   --force           Reinstall the latest release even if already current.
-  --help            Show this help text
+  --help            Show this help text.
 `)
 
 function resolveSecret(value, filePath, label) {
@@ -2745,7 +2745,7 @@ async function authorizeOwner(
   }
 }
 
-// Explains why the backend did not recognise the session behind oore-web.
+// Explains why the backend did not recognize the session behind oore-web.
 // Behind a trusted proxy the identity header only reaches the backend when
 // the upstream proxy proves itself with the shared secret.
 export function ownerCheckFailureReason(request, status, config) {
@@ -2754,18 +2754,18 @@ export function ownerCheckFailureReason(request, status, config) {
     const proofHeader = config.upstreamTrustedProxySecretHeader
     const upstreamSecret = config.upstreamTrustedProxySecret?.trim() || ''
     if (!upstreamSecret) {
-      return `The backend did not recognise this session. oore-web strips the ${identityHeader} header because it has no upstream trusted proxy secret; set --upstream-trusted-proxy-secret-file on oore-web.`
+      return `The backend did not recognize this session. oore-web strips the ${identityHeader} header because it has no upstream trusted proxy secret; set --upstream-trusted-proxy-secret-file on oore-web.`
     }
     if (!request.headers.get(identityHeader)?.trim()) {
-      return `The backend did not recognise this session. The upstream proxy did not send the ${identityHeader} header to oore-web.`
+      return `The backend did not recognize this session. The upstream proxy did not send the ${identityHeader} header to oore-web.`
     }
     const proof = request.headers.get(proofHeader)?.trim() || ''
     if (!timingSafeStringEqual(proof, upstreamSecret)) {
-      return `The backend did not recognise this session. The upstream proxy sent ${identityHeader} without a matching ${proofHeader} header, so oore-web stripped it.`
+      return `The backend did not recognize this session. The upstream proxy sent ${identityHeader} without a matching ${proofHeader} header, so oore-web stripped it.`
     }
   }
   if (status === 401) {
-    return 'The backend did not recognise this session. Sign in again, then retry.'
+    return 'The backend did not recognize this session. Sign in again, then retry.'
   }
   return `The backend rejected the owner check (HTTP ${status}).`
 }

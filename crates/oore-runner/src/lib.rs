@@ -5415,7 +5415,7 @@ git checkout FETCH_HEAD
             ("OORE_BRANCH", branch.to_string()),
         )
     } else {
-        anyhow::bail!("Build has neither commit_sha nor branch — cannot checkout source");
+        anyhow::bail!("Build has neither a commit SHA nor a branch — cannot check out source");
     };
     Ok(CheckoutInvocation {
         preview_command: format!("{preview_prefix} && {SUBMODULE_PREVIEW}"),
@@ -5803,7 +5803,7 @@ async fn run_checkout(
         .and_then(|v| v.as_str())
         .unwrap_or("");
     if repo_url.is_empty() {
-        anyhow::bail!("Build config snapshot has no repo_url — cannot checkout source");
+        anyhow::bail!("Build config snapshot has no repository URL — cannot check out source");
     }
 
     let proxy_path = snapshot.get("checkout_proxy_path").and_then(|v| v.as_str());
@@ -12502,7 +12502,7 @@ mod file_publish_tests {
             oore_contract::RETRY_PUBLISH_FROM_FILE: true,
         }))
         .await;
-        assert!(error.contains("no repo_url"), "{error}");
+        assert!(error.contains("no repository URL"), "{error}");
         assert!(steps.is_empty());
     }
 

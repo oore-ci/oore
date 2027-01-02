@@ -105,16 +105,16 @@ read_projects() { # filter
 
 choose_project() {
   [[ -z "$PROJECT" ]] || return 0
-  has_terminal || fail 'Say which project to use: --project ID'
+  has_terminal || fail 'Specify a project to use: --project ID'
   local listed ids=() id answer
   listed="$(read_projects 'lifecycleState:ACTIVE')" ||
-    fail 'Google did not list your projects. The line above says why.'
+    fail 'Google did not list your projects. See the error above.'
   while IFS= read -r id; do
     # Projects that Apps Script makes are not meant for this.
     [[ -z "$id" || "$id" == sys-* ]] || ids+=("$id")
   done <<<"$listed"
   ((${#ids[@]} > 0)) ||
-    fail 'You have no Google Cloud project yet. Make one, then run this again: https://console.cloud.google.com/projectcreate'
+    fail 'You have no Google Cloud project yet. Create one, then run this again: https://console.cloud.google.com/projectcreate'
   step 'Which project should hold the service account? Any one works, for all your apps.'
   show_list "${ids[@]}"
   while [[ -z "$PROJECT" ]]; do
@@ -145,9 +145,9 @@ choose_firebase() {
 }
 
 turn_on_apis() {
-  step "Turning on the Google Play and Crashlytics APIs in $PROJECT"
+  step "Enabling the Google Play and Crashlytics APIs in $PROJECT..."
   gcloud services enable "${APIS[@]}" --project="$PROJECT" --quiet ||
-    fail "The APIs could not be turned on. You need the Owner or Editor role in $PROJECT."
+    fail "The APIs could not be enabled. You need the Owner or Editor role in $PROJECT."
 }
 
 make_account() {
@@ -160,10 +160,10 @@ make_account() {
     step "Using the service account $EMAIL"
     return 0
   fi
-  step "Making the service account $EMAIL"
+  step "Creating the service account $EMAIL..."
   gcloud iam service-accounts create "$ACCOUNT_NAME" --project="$PROJECT" \
     --display-name='Oore' --description='Publishes builds and reads crashes for Oore' --quiet ||
-    fail "The service account could not be made. You need the Service Account Admin role in $PROJECT."
+    fail "The service account could not be created. You need the Service Account Admin role in $PROJECT."
 }
 
 # A new account takes a few seconds until other projects know it.
@@ -186,7 +186,7 @@ grant_firebase() {
   local id
   MISSED=()
   for id in ${FIREBASE//,/ }; do
-    step "Letting it read crashes in $id"
+    step "Granting Crashlytics read access in $id..."
     grant_crashes "$id" || MISSED+=("$id")
   done
 }
@@ -196,8 +196,8 @@ make_key() {
   if [[ -z "$KEY_FILE" ]]; then
     KEY_FILE="$HOME/oore-google-key-$(date +%Y%m%d-%H%M%S).json"
   fi
-  [[ ! -e "$KEY_FILE" ]] || fail "$KEY_FILE exists already. Pick another name with --out."
-  step 'Making the key'
+  [[ ! -e "$KEY_FILE" ]] || fail "$KEY_FILE already exists. Pick another name with --out."
+  step 'Creating the key...'
   umask 077
   if error="$(gcloud iam service-accounts keys create "$KEY_FILE" \
     --iam-account="$EMAIL" --project="$PROJECT" --quiet 2>&1)"; then
@@ -208,14 +208,14 @@ make_key() {
     *isableServiceAccountKeyCreation* | *'Key creation is not allowed'*)
       say '' >&2
       say 'Your Google Cloud organization does not allow keys for service accounts.' >&2
-      say 'Two ways on:' >&2
-      say "  - Ask an Organization Policy Administrator to turn off" >&2
+      say 'Options:' >&2
+      say "  - Ask an Organization Policy Administrator to disable" >&2
       say "    iam.disableServiceAccountKeyCreation for the project $PROJECT," >&2
       say '    then run this again.' >&2
       say '  - Run this again and pick a project outside the organization.' >&2
       exit 1
       ;;
-    *) fail "The key could not be made. An account holds ten keys at most: https://console.cloud.google.com/iam-admin/serviceaccounts?project=$PROJECT" ;;
+    *) fail "The key could not be created. An account holds ten keys at most: https://console.cloud.google.com/iam-admin/serviceaccounts?project=$PROJECT" ;;
   esac
 }
 
@@ -232,17 +232,17 @@ finish() {
     done
   fi
   say ''
-  say 'Left to do:'
+  say 'Next steps:'
   say "  1. Google Play: invite the account as a user at $PLAY_USERS"
-  say '     with these rights: View app information, Release apps to testing tracks,'
+  say '     with these permissions: View app information, Release apps to testing tracks,'
   say '     Release to production.'
   say '  2. Oore: choose the file where it asks for the Google key.'
   say "  3. Then delete this copy: rm '$KEY_FILE'"
   # Cloud Shell hands the file to the browser.
   if command -v cloudshell >/dev/null 2>&1; then
     say ''
-    say 'Your browser asks to download the key now.'
-    cloudshell download "$KEY_FILE" || say 'It did not. Use the ⋮ menu, then Download.'
+    say 'Your browser should prompt you to download the key now.'
+    cloudshell download "$KEY_FILE" || say 'Automatic download failed. Use the ⋮ menu, then Download.'
   fi
 }
 
