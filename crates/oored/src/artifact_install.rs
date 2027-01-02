@@ -180,14 +180,14 @@ fn public_base_url(
         api_err(
             StatusCode::PRECONDITION_FAILED,
             "external_access_required",
-            "Configure an Artifact delivery URL or External Access public URL before installing artifacts on a device",
+            "Configure an Artifact delivery URL or Remote mode public URL before installing artifacts on a device",
         )
     })?;
     let parsed = Url::parse(raw).map_err(|_| {
         api_err(
             StatusCode::PRECONDITION_FAILED,
             "external_access_invalid",
-            "The configured External Access public URL is invalid",
+            "The configured Remote mode public URL is invalid",
         )
     })?;
     if require_https && parsed.scheme() != "https" {

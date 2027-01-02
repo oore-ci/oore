@@ -556,7 +556,7 @@ async fn try_mint_capability(
     if runtime_mode != RuntimeMode::Remote && !crate::util::in_container() {
         return Err((
             "mode_restricted",
-            "Recovery capabilities are only available in External Access mode",
+            "Recovery capabilities are only available in Remote mode",
         ));
     }
 

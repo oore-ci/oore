@@ -130,7 +130,7 @@ pub async fn create_sample_project(
     if mode != RuntimeMode::Local {
         return Err(forbidden(
             "mode_restricted",
-            "The sample app is a local repository, so it is only available in Local Only mode",
+            "The sample app is a local repository, so it is only available in Local mode",
         ));
     }
 
