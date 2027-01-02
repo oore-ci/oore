@@ -361,10 +361,10 @@ workflows:
   its release follows the track's schedule. An App Store upload submits for
   review when the track does, with phased release when its rollout has more
   than one step.
-- Credentials come from the app's connections on its **Stores** tab. The
+- Credentials come from the app's connections on its **Releases** tab. The
   pipeline's Publish settings still supply release notes, the expected
-  package and the export compliance answer when they are set; their track,
-  rollout and destination do not apply.
+  package, and the export compliance answer when they are set; their track,
+  rollout, and destination do not apply.
 - A track that requires approval holds the build before it runs, whatever
   the workflow's approval setting says, and only the track's approvers can
   approve it.
@@ -395,12 +395,12 @@ Publish settings for that store:
 - **Google Play**: the file's `track` replaces the settings' track, and its
   other fields replace the settings' own where the file sets them. A pipeline
   needs no saved Google Play settings: the upload then uses
-  `service_account`, or the account connected on the app's **Stores** tab, and
+  `service_account`, or the account connected on the app's **Releases** tab, and
   sends the app version's release notes. When the pipeline has saved settings
   that are on, the expected package and rollout policy come from them, and so
   does each field the file leaves out.
 - **App Store Connect** (`app_store` or `testflight`): the file's destination,
-  groups and other fields replace the settings' own.
+  groups, and other fields replace the settings' own.
   The App Store Connect API key comes from the app's App Store Connect
   connection (or the pipeline's own key with `upload_with_signing_key`). The build must export App Store IPAs: the workflow's
   `signing.ios` identity holds App Store profiles, or the pipeline's iOS
@@ -408,7 +408,7 @@ Publish settings for that store:
   pipeline is optional; when it is on, each field the file leaves out comes
   from it. Release notes come from the app version.
 
-Stores the file does not name, version 1 files and files without `publish`
+Stores the file does not name, version 1 files, and files without `publish`
 keep the pipeline's Publish settings exactly. Turning a workflow's
 `publish_enabled` off in the pipeline's
 [workflow settings](/reference/config/pipeline-settings#workflow-settings)
@@ -449,8 +449,8 @@ workflow publishes, with the plan's notes.
 
 ## Signing
 
-`signing` names identities from the app's signing library (**Signing
-files** on the app's **Credentials** tab), so each workflow can sign with its
+`signing` names identities from the app's signing library (under the app's
+**Settings > Signing files**), so each workflow can sign with its
 own keys:
 
 ```yaml
@@ -459,7 +459,7 @@ signing:
 
 workflows:
   adhoc:
-    signing: { ios: coin-adhoc } # ad hoc certificate and profiles
+    signing: { ios: coin-adhoc } # Ad Hoc certificate and profiles
   release:
     signing: { ios: coin-app-store } # App Store certificate and profiles
     targets:
@@ -488,8 +488,8 @@ before you push, and `oore pipeline plan` prints the identities each workflow
 names.
 
 The iOS export follows the identity: an identity with App Store profiles
-exports App Store IPAs, one with ad hoc profiles exports ad hoc IPAs. A
-workflow that uploads to App Store Connect with an ad hoc identity is
+exports App Store IPAs; one with Ad Hoc profiles exports Ad Hoc IPAs. A
+workflow that uploads to App Store Connect with an Ad Hoc identity is
 refused. A build command's own `--export-method` is dropped when it agrees
 with the identity and fails the build when it does not.
 

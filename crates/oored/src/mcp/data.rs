@@ -77,7 +77,10 @@ pub static TOOLS: LazyLock<[Tool; 4]> = LazyLock::new(|| {
             "read_guide",
             "Read a guide",
             "Reads one short guide that find returned.",
-            input(json!({"topic": {"type": "string"}}), json!(["topic"])),
+            input(
+                json!({"topic": {"type": "string", "description": "Guide topic name returned by find."}}),
+                json!(["topic"]),
+            ),
         ),
         // What it answers depends on the operation, so no schema fits.
         tool(
@@ -86,7 +89,7 @@ pub static TOOLS: LazyLock<[Tool; 4]> = LazyLock::new(|| {
             "Reads one operation that find returned. Changes nothing.",
             input(
                 json!({
-                    "operation": {"type": "string"},
+                    "operation": {"type": "string", "description": "Operation name returned by find."},
                     "parameters": parameters,
                     "path": {"type": "string", "description": "Only this part of the answer, such as build.config_snapshot or entries.0."},
                 }),
@@ -97,11 +100,11 @@ pub static TOOLS: LazyLock<[Tool; 4]> = LazyLock::new(|| {
             CHANGE,
             "Change something else",
             "Runs one operation that find returned for change_data: add an app or pipeline, \
-             connect a store with a saved key, freeze releases and more. Do it only when the \
+             connect a store with a saved key, freeze releases, and more. Do it only when the \
              person asked for that change.",
             input(
                 json!({
-                    "operation": {"type": "string"},
+                    "operation": {"type": "string", "description": "Operation name returned by find."},
                     "parameters": parameters,
                     "body": {"type": "object", "additionalProperties": true, "description": "The fields to send. find with the operation's name lists them."},
                     "dry_run": {"type": "boolean", "description": "Only check the arguments and show the request."},

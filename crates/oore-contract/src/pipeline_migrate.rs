@@ -243,7 +243,7 @@ fn convert(config: &PipelineExecutionConfig) -> Result<Converted, String> {
         push_comment(
             &mut out,
             0,
-            "Some version 1 behaviour cannot be expressed exactly; see the WARNING comments below.",
+            "Some version 1 behavior cannot be expressed exactly; see the WARNING comments below.",
         );
     }
     out.push_str("version: 2\n");

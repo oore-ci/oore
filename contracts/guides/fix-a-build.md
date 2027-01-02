@@ -7,6 +7,6 @@ Find the step that failed, why, and run it again.
 3. Fix the code or the pipeline file, push, and build again. Check a changed pipeline file first: `[validate_pipeline_file]`.
 4. The same commit again, after a problem outside the code: `[rerun_build]`. Only one step, such as a store upload: `[retry_step]`.
 
-A build that does not start: `[get_build]` shows its place in the queue and what holds it. Often no runner is online or none fits, see `[list_runners]`, or a person has to approve it in Oore.
+A build that does not start: `[get_build]` shows its place in the queue and what holds it. Often no runner is online or none fits (see `[list_runners]`), or a person has to approve it in Oore.
 
-Do not run an unchanged build more than once more. It fails the same way.
+Do not rerun an unchanged build more than once. It fails the same way.

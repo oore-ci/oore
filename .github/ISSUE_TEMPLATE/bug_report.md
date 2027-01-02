@@ -1,21 +1,21 @@
 ---
-name: Bug Report
-about: Something isn't working
+name: Bug report
+about: Report something that is not working.
 labels: bug
 ---
 
-**What happened?**
+## What happened
 
+## Expected behavior
 
-**What did you expect?**
+## Steps to reproduce
 
-
-**Steps to reproduce**
 1.
 2.
 3.
 
-**Environment**
-- OS:
-- Rust version:
-- Bun version:
+## Environment
+
+- Oore version:
+- OS (macOS, Linux, or Docker):
+- Relevant logs:

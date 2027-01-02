@@ -10,7 +10,7 @@ Use [GitHub Issues](https://github.com/oore-ci/oore.build/issues) for bugs and f
 
 - Use the **Bug report** template.
 - Include reproduction steps, expected behavior, and actual behavior.
-- Include the Oore version, macOS version, and relevant logs.
+- Include the Oore version, OS version (macOS, Linux, or Docker), and relevant logs.
 
 ## Documentation feedback
 

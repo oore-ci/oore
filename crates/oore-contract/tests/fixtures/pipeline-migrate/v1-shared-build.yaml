@@ -2,7 +2,7 @@
 # It runs the same commands in the same order. Review it before committing:
 # steps have new names, which logs and checks show, and comments from the old
 # file are not carried over.
-# Some version 1 behaviour cannot be expressed exactly; see the WARNING
+# Some version 1 behavior cannot be expressed exactly; see the WARNING
 # comments below.
 version: 2
 

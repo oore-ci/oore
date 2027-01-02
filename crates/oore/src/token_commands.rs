@@ -96,7 +96,7 @@ pub(crate) struct TokenCreateArgs {
     #[arg(long)]
     name: String,
 
-    /// The token's role, which can't be above yours. Without it the token
+    /// The token's role, which cannot be above yours. Without it the token
     /// has your role, or the service account's when that is lower.
     #[arg(long, value_enum)]
     role: Option<TokenRole>,

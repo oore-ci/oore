@@ -190,11 +190,11 @@ enum Commands {
     Setup(Box<SetupArgs>),
     /// Create a short-lived frontend pairing invitation
     Frontend(FrontendArgs),
-    /// Create a Local Only session or import an existing session
+    /// Sign in locally, via device code, or with an existing API or session token
     Login(LoginArgs),
-    /// Forget the saved session and end it on the server
+    /// Forget the saved session and end it on the daemon
     Logout(JsonFlag),
-    /// Mint a single-use browser recovery link over the local management socket.
+    /// Mint a single-use browser recovery link over the local management socket
     Recovery(RecoveryArgs),
     /// Show public setup status and authenticated runtime details
     Status(StatusArgs),
@@ -1221,28 +1221,28 @@ fn render_pipeline_plan(plan: &oore_contract::PipelinePlan) -> String {
 
 #[derive(Debug, Args)]
 struct UpdateArgs {
-    /// Only check for updates, don't install
+    /// Only check for updates; do not install.
     #[arg(long, default_value = "false")]
     check: bool,
 
-    /// Reinstall even if already on the latest version
+    /// Reinstall even if already on the latest version.
     #[arg(long, default_value = "false")]
     force: bool,
 
-    /// Release channel to update from: stable, beta, alpha
+    /// Release channel to update from: `stable`, `beta`, or `alpha`.
     ///
     /// If not specified, this defaults to the installed channel (if available) or infers it from
     /// the installed VERSION file; falls back to stable.
     #[arg(long)]
     channel: Option<String>,
 
-    /// Move this installation to the --channel release channel in place
+    /// Move this installation to the `--channel` release channel in place.
     ///
     /// The target release must be the same as or newer than the installed version.
     #[arg(long, default_value = "false", requires = "channel")]
     switch_channel: bool,
 
-    /// GitHub repository in `owner/name` format
+    /// GitHub repository in `owner/name` format.
     ///
     /// If not specified, this defaults to the installed GITHUB_REPO file (if available) or
     /// `oore-ci/oore.build`.
@@ -1266,6 +1266,7 @@ struct UpdateSupervisorArgs {
 
 #[derive(Debug, Args)]
 struct SetupArgs {
+    /// Daemon URL to configure.
     #[arg(long, env = "OORE_DAEMON_URL")]
     daemon_url: Option<String>,
 
@@ -1441,54 +1442,59 @@ struct SetupInitArgs {
 
 #[derive(Debug, Args)]
 struct SetupTokenArgs {
+    /// How long the setup token stays valid (for example, `15m`).
     #[arg(long, default_value = "15m")]
     ttl: String,
 
+    /// Print the setup token as JSON on stdout.
     #[arg(long, default_value = "false")]
     json: bool,
 
+    /// Path to the local setup database file.
     #[arg(long, env = "OORE_SETUP_STATE_FILE")]
     state_file: Option<String>,
 }
 
 #[derive(Debug, Args)]
 struct StatusArgs {
-    /// Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, then the saved
+    /// Daemon URL. Falls back to `OORE_URL`, `OORE_DAEMON_URL`, then the saved
     /// login.
     #[arg(long = "url", visible_alias = "daemon-url", env = "OORE_URL")]
     daemon_url: Option<String>,
 
     /// API or session token for authenticated status details. Falls back to
-    /// OORE_TOKEN, OORE_SESSION_TOKEN, then the saved login.
+    /// `OORE_TOKEN`, `OORE_SESSION_TOKEN`, then the saved login.
     #[arg(long, env = "OORE_TOKEN")]
     token: Option<String>,
 
+    /// Print the status as JSON on stdout.
     #[arg(long, default_value = "false")]
     json: bool,
 }
 
 #[derive(Debug, Args)]
 struct LoginArgs {
-    /// Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, then the saved
+    /// Daemon URL. Falls back to `OORE_URL`, `OORE_DAEMON_URL`, then the saved
     /// login.
     #[arg(long = "url", visible_alias = "daemon-url", env = "OORE_URL")]
     daemon_url: Option<String>,
 
     /// Import an existing API or session token and validate it against
-    /// /v1/users/me.
+    /// `/v1/users/me`.
     #[arg(long)]
     token: Option<String>,
 
-    /// Optional local-login email (local mode). Defaults to owner@local server-side.
+    /// Optional local-login email (local mode). Defaults to `owner@local` server-side.
     #[arg(long)]
     email: Option<String>,
 
     /// Sign in from another device: print a code, approve it in the web
-    /// app, and save the API token it creates. Used by itself when local
+    /// UI, and save the API token it creates. Used by itself when local
     /// sign-in is not available.
     #[arg(long, default_value = "false", conflicts_with_all = ["token", "email"])]
     device: bool,
 
+    /// Print the login result as JSON on stdout.
     #[arg(long, default_value = "false")]
     json: bool,
 }
@@ -1569,12 +1575,16 @@ enum RunnerConfigCommand {
     Show,
     /// Set a runner setting
     Set {
-        /// Setting name, such as OORE_RUNNER_CACHE_MAX_GB
+        /// Setting name, such as `OORE_RUNNER_CACHE_MAX_GB`.
         key: String,
+        /// New value for the setting.
         value: String,
     },
     /// Remove a runner setting, so the runner uses its default
-    Unset { key: String },
+    Unset {
+        /// Setting name to remove.
+        key: String,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -1614,12 +1624,13 @@ struct RunnerJoinArgs {
 
 #[derive(Debug, Args)]
 struct RunnerInviteArgs {
+    /// Daemon URL included in the join command.
     #[arg(long, env = "OORE_DAEMON_URL")]
     daemon_url: Option<String>,
-    /// How long the code works
+    /// How long the invite code stays valid.
     #[arg(long, default_value = "1h")]
     ttl: String,
-    /// Path to the setup database file used to locate the management socket
+    /// Path to the setup database file used to locate the management socket.
     #[arg(long, env = "OORE_SETUP_STATE_FILE")]
     state_file: Option<String>,
     /// Print the result as JSON on stdout.
@@ -1722,6 +1733,7 @@ struct WithJson<T: Args> {
 
 #[derive(Debug, Args)]
 struct DoctorArgs {
+    /// Print the diagnostics report as JSON on stdout.
     #[arg(long, default_value = "false")]
     json: bool,
 
@@ -10421,7 +10433,7 @@ async fn prepare_update_release(
     let actual_hash = hex::encode(Sha256::digest(&archive_bytes));
     anyhow::ensure!(
         actual_hash == expected_hash,
-        "Checksum mismatch!\n  Expected: {expected_hash}\n  Actual:   {actual_hash}"
+        "checksum mismatch\n  Expected: {expected_hash}\n  Actual:   {actual_hash}"
     );
     println!("Checksum verified (SHA-256).");
 
@@ -12063,6 +12075,59 @@ mod tests {
             committed == page,
             "contracts/cli/commands.mdx is out of date; run \
              `make gen-cli-reference`"
+        );
+    }
+
+    #[test]
+    fn every_visible_command_and_flag_has_help_text() {
+        use clap::CommandFactory;
+
+        fn walk(cmd: &clap::Command, path: &str, missing: &mut Vec<String>) {
+            for arg in cmd.get_arguments() {
+                if arg.is_hide_set() {
+                    continue;
+                }
+                let id = arg.get_id().as_str();
+                if matches!(id, "help" | "version") {
+                    continue;
+                }
+                let has_help = arg
+                    .get_help()
+                    .or_else(|| arg.get_long_help())
+                    .is_some_and(|h| !h.to_string().trim().is_empty());
+                if !has_help {
+                    missing.push(format!("{path} arg `{id}`"));
+                }
+            }
+            for sub in cmd.get_subcommands() {
+                if sub.is_hide_set() || sub.get_name() == "help" {
+                    continue;
+                }
+                let sub_path = format!("{path} {}", sub.get_name());
+                let has_about = sub
+                    .get_about()
+                    .or_else(|| sub.get_long_about())
+                    .is_some_and(|a| !a.to_string().trim().is_empty());
+                if !has_about {
+                    missing.push(format!("{sub_path} (missing about)"));
+                }
+                walk(sub, &sub_path, missing);
+            }
+        }
+
+        let mut missing = Vec::new();
+        let root = Cli::command();
+        walk(&root, "oore", &mut missing);
+        assert!(
+            missing.is_empty(),
+            "Visible CLI commands or flags are missing help text:\n  {}",
+            missing.join("\n  ")
+        );
+
+        let page = command_tree::markdown(Cli::command());
+        assert!(
+            !page.contains("&lt;"),
+            "contracts/cli/commands.mdx contains raw `&lt;`; wrap placeholders in backticks"
         );
     }
 
