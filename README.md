@@ -34,19 +34,19 @@ Oore builds mobile apps on machines you control and ships them to testers, Googl
 Oore has three parts:
 
 - A daemon (`oored`) that serves the API and schedules builds.
-- A runner (`oore-runner`) that runs builds directly on the Mac or in a fresh macOS VM.
+- A runner (`oore runner`) that runs builds directly on the host or in a fresh macOS VM.
 - An operator CLI (`oore`) for install, setup, upgrades, and runner management, and a web UI for everything else.
 
 ## What you can do
 
 - **Start the day from Home.** It lists what needs attention across every app, the worst first, then the builds and releases under way. The sidebar marks each app that needs you. [Tour the demo](https://demo.oore.build).
 - **Keep pipelines in the repository.** A `.oore.yaml` file names one or more workflows. Oore finds the files in the repository, shows what will run, and lets you pick the workflow when you start a build. Pushes and pull requests fan out to every workflow they trigger. [Files, pipelines, and workflows](https://docs.oore.build/concepts/files-pipelines-workflows).
-- **Sign once per project.** Store Android keystores and iOS certificates in the project's signing library, and let each workflow sign by name. The runner injects the keystore into Gradle, so apps need no committed keys. [Use the project signing library](https://docs.oore.build/build/sign/project-library).
+- **Sign once per app.** Store Android keystores and iOS certificates in the app's signing library, and let each workflow sign by name. The runner injects the keystore into Gradle, so apps need no committed keys. [Use the project signing library](https://docs.oore.build/build/sign/project-library).
 - **See why a build failed.** The build page leads with the step and the tests that failed, then the steps, the log, the tests, the files, and the release notes. Pull request checks report app size against the base branch and can fail on a size budget. [See builds on pull requests](https://docs.oore.build/build/run/pull-request-checks).
 - **Ship through environments.** Promote a build from internal testing to beta and production, with approvers per environment. Set staged rollouts to an exact percentage. Releases puts every rollout and review in one list, stopped ones first, with store refusals and crash rates on each release. [Promote builds between environments](https://docs.oore.build/build/distribute/environments).
 - **Hand builds to testers.** QA Viewers sign in on their phone, install the latest build from any iPhone browser or on Android, and send feedback that lands on the build. A share link sends one file without an account. [Share builds with testers](https://docs.oore.build/build/distribute/testers).
-- **Scale out on your own Macs.** Run several builds at once on one Mac, add runners on other Macs, and isolate builds in VMs that start from a warm image per project. [Run builds in VMs](https://docs.oore.build/operate/runners/vm-isolation).
-- **Let the team in.** Turn on External Access with OIDC, invite people, and give many of them project roles at once. [Let the team sign in](https://docs.oore.build/team/access).
+- **Scale out on your own Macs.** Run several builds at once on one Mac, add runners on other Macs, and isolate builds in VMs that start from a warm image per app. [Run builds in VMs](https://docs.oore.build/operate/runners/vm-isolation).
+- **Let the team in.** Turn on Remote mode with OIDC, invite people, and give many of them app roles at once. [Let the team sign in](https://docs.oore.build/team/access).
 
 ## Screenshots
 
@@ -68,7 +68,7 @@ For source development, also install [Rust](https://rustup.rs/) and [Bun](https:
 
 `oore install` manages macOS hosts only. A Web node can also run on Linux from the published web archive; see [Run a Web node on Linux](https://docs.oore.build/operate/deploy/linux-web-node).
 
-## Quick Start
+## Quick start
 
 ```bash
 # Install the latest stable Oore CLI
@@ -90,7 +90,7 @@ The download script verifies a signed release manifest and installs only the `oo
 
 Interactive installation continues to `oore setup`. SSH sessions use terminal setup. Local Complete installations use browser setup by default.
 
-Or run Oore and an Android builder in Docker, on Linux or anywhere else, and add a Mac later for iOS:
+Or run Oore and an Android runner in Docker, on Linux or anywhere else, and add a Mac later for iOS:
 
 ```bash
 curl -fsSLO https://oore.build/compose.yaml
@@ -127,7 +127,7 @@ Check for an update:
 oore update --check
 ```
 
-`oore update` updates Ready Complete and Control plane installations in place. It drains active runner work, creates a backup, restarts managed services, and restores the prior release if verification fails. Use `oore-web update` on a separate Web node. See [Upgrade Oore](https://docs.oore.build/operate/maintain/upgrade) for the full procedure.
+`oore update` updates ready Complete and Control plane installations in place. It drains active runner work, creates a backup, restarts managed services, and restores the prior release if verification fails. Use `oore-web update` on a separate Web node. See [Upgrade Oore](https://docs.oore.build/operate/maintain/upgrade) for the full procedure.
 
 ## Development (from source)
 
@@ -139,7 +139,7 @@ make dev
 Open the local URL printed by Vite. Run `make setup-token` in another terminal
 if you need a setup token. Ctrl-C stops both processes. See the
 [contributor guide](CONTRIBUTING.md#working-across-core-and-web) for custom
-checkouts, preview SDKs and the web update workflow.
+checkouts, preview SDKs, and the web update workflow.
 
 To explore the UI with seeded data and no daemon, run `make dev-demo`. It opens signed in as the owner; sign out to pick another demo account. This is the same demo as [demo.oore.build](https://demo.oore.build).
 
@@ -152,18 +152,20 @@ Notes:
 - Use `OORE_DEV_SETUP_MODE=cli make dev-fresh-setup` for CLI-based OIDC setup.
 - Development commands store state in `~/.oore/dev.noindex`.
 
-## Project Structure
+## Project structure
 
 ```
 tools/web/               Standalone oore-web server and updater
-contracts/               Core API, CLI, pipeline and daemon reference files
+contracts/               Core API, CLI, pipeline, and daemon reference files
 crates/oored/            Daemon — Axum HTTP server
-crates/oore/             Operator CLI — Clap
-crates/oore-runner/      Build runner agent
+crates/oore/             Operator CLI — Clap (includes `oore runner`)
+crates/oore-runner/      Build execution library
 crates/oore-contract/    Shared data types (Serde structs)
 crates/oore-ops/         Operations shared by the CLI and the MCP server
 crates/oore-google-play/ Google Play Developer API client
+crates/oore-import/      `oore import` from other CI systems
 crates/oore-cli-ui/      Shared terminal presentation for the CLIs
+crates/oore-fakes/       Stand-ins for Apple, Google, GitHub, and GitLab (tests only)
 shared/media/            Product screenshots used by the README
 ```
 
@@ -207,7 +209,7 @@ Merging to its `main` puts the change live a few minutes later, with no Oore
 release. The **Publish sites** workflow here does that for the website
 and the docs. The site repository starts it once the commit has passed CI,
 with the `PUBLISH_SITES_TOKEN` secret. You can also dispatch it yourself. To take a change back, revert it on `main`.
-Core owns the Pages worker, headers and installer endpoints.
+Core owns the Pages worker, headers, and installer endpoints.
 
 ## Releases
 
@@ -216,7 +218,7 @@ Releases are published via GitHub Actions.
 - A merge to `alpha` creates a `vX.Y.Z-alpha.N` prerelease.
 - A merge to `beta` creates a `vX.Y.Z-beta.N` prerelease.
 - A merge to `stable` creates a `vX.Y.Z` release.
-- A tag builds macOS artifacts, deploys the hosted app, demo and installer, and publishes a GitHub release.
+- A tag builds macOS artifacts, deploys the hosted app, demo, and installer, and publishes a GitHub release.
 
 The release workflow requires two protected secrets:
 

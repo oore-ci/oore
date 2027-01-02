@@ -52,6 +52,7 @@ Decisions and their reasons are in `docs/adr/`.
 | Measure daemon speed         | `make perf-instance`, `make perf-compare` (`tools/perf/README.md`) |
 | One Rust test                | `cargo test -p <crate> --locked <name>`                            |
 | Workflows, shell, tool tests | `make validate-ci` (needs actionlint and ShellCheck)               |
+| Copy and terminology check   | `make check-copy`                                                  |
 | Web app and client match     | `make validate-frontend`                                           |
 | Docs site                    | `make validate-docs`                                               |
 | Regenerate contracts         | `make gen-docs-reference`                                          |
@@ -112,6 +113,7 @@ CLI command or MCP tool, and releases.
 
 ## Maintenance
 
+- Follow `shared/brand/BRAND.md` for user-facing copy, terminology, and US English mechanics. Run `make check-copy` after editing docs or user-facing strings.
 - This file and `.claude/skills/` are tracked. Fix them in the change that makes
   them wrong.
 - Add a root Make target for each build, test, lint, or development command.

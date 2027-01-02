@@ -14,4 +14,4 @@ Hold every release for a while: `oore release freeze set --app Kite --reason "Sa
 
 Check before the upload what the store would refuse: `[get_store_readiness]`. Crash rates and ratings: `[get_store_vitals]`.
 
-A token needs the ability release_operate to pause, halt and retry, and release_manage for the rest.
+A token needs the ability `release_operate` to pause, halt, and retry, and `release_manage` for the rest.
