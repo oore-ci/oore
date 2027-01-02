@@ -12,7 +12,9 @@ One operation serves both (`docs/adr/0001-one-definition-for-cli-and-mcp.md`).
    nulls), `run`, `view`, `text`. Writes use `Act`, which adds dry-run and a
    question first. Add it to `REGISTRY`.
 2. The struct is the clap arguments and the tool's input schema. Give every
-   argument a doc comment: it is the help text.
+   argument a doc comment: it is the help text. Follow the terminology and
+   writing mechanics in `shared/brand/BRAND.md` (US English, `app` not
+   `project`, no contractions, no leaked MCP arg names in CLI help).
 3. In hints write `[operation]`, such as `[list_apps]`. Each side shows its own
    name for it.
 4. Add sample arguments in `crates/oored/src/mcp/ops.rs`
