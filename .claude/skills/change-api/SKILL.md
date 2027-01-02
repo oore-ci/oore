@@ -9,7 +9,9 @@ description: Change an HTTP API route, request or response type in Oore, and car
 2. Label the operation in `crates/oored/src/mcp/exposure.rs`: what agents may
    read or change, or why only a person does. Unlabelled operations fail tests.
 3. `make gen-openapi`, and commit `contracts/openapi.json`.
-4. If errors changed, `make gen-error-codes`.
+4. If errors changed, `make gen-error-codes`. Keep error messages and hints
+   aligned with `shared/brand/BRAND.md` (US English, `app` not `project`,
+   sentence-case hints ending with a period).
 5. Try the web app against it before any publish: `make preview-sdk`, then
    `make check-web-preview`.
 6. `make validate-rust lint-rust-full test-whole-release`.

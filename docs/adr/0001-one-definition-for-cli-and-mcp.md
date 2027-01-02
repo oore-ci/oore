@@ -9,7 +9,7 @@ and help from it, and the daemon's MCP server takes its tool and schema from it.
 
 ## Why
 
-Two hand-written surfaces drift: names, arguments and behaviour differ, and a
+Two hand-written surfaces drift: names, arguments, and behavior differ, and a
 feature reaches people without reaching agents.
 
 ## Consequences

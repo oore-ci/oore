@@ -6,6 +6,6 @@ contact_links:
   - name: Security vulnerability report
     url: https://github.com/oore-ci/oore.build/security/advisories/new
     about: Report security issues privately.
-  - name: Public alpha onboarding guide
+  - name: Getting started guide
     url: https://docs.oore.build/start
     about: Follow the quickest path for first-time setup.

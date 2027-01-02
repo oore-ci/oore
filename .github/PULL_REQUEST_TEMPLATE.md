@@ -8,4 +8,4 @@
 
 ## Testing
 
-<!-- Automated checks and commands, with their outcomes -->
+<!-- Automated checks and commands, with their outcomes. For user-facing copy changes, confirm terminology and mechanics match shared/brand/BRAND.md and run `make check-copy`. -->

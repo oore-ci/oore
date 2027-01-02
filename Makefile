@@ -1,6 +1,6 @@
 .PHONY: \
 	build build-demo build-docs build-release-index build-web bump-version \
-	check check-docs-dist check-docs-reference check-docs-types check-openapi check-rust \
+	check check-copy check-docs-dist check-docs-reference check-docs-types check-openapi check-rust \
 	clean-dev-state compile-web-release-launchers deployment-header-smoke dev-demo dev-docs dev-fresh-setup dev-web doctor \
 	deploy-demo deploy-demo-dist deploy-docs deploy-docs-dist \
 	deploy-release-index-dist deploy-site-dist deploy-web deploy-web-dist \
@@ -380,7 +380,10 @@ validate-shell:
 test-tools:
 	bun test ./tools/
 
-validate-ci: validate-workflows validate-shell test-tools
+check-copy:
+	bun tools/check-copy.ts
+
+validate-ci: validate-workflows validate-shell test-tools check-copy
 
 # Bootstraps the CLI built from this checkout through scripts/install.sh and
 # scripts/uninstall.sh over the unsigned loopback path. macOS and Linux.
