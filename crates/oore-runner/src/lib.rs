@@ -12502,7 +12502,7 @@ mod file_publish_tests {
             oore_contract::RETRY_PUBLISH_FROM_FILE: true,
         }))
         .await;
-        assert!(error.contains("no repo_url"), "{error}");
+        assert!(error.contains("no repository URL"), "{error}");
         assert!(steps.is_empty());
     }
 
