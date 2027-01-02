@@ -338,7 +338,7 @@ pub(crate) async fn handle_artifact_download(args: ArtifactDownloadArgs) -> anyh
             let name = std::path::PathBuf::from(file_name(&response).unwrap_or(args.artifact_id));
             if name.exists() {
                 return Err(
-                    CliError::usage(format!("{} is already here", name.display()))
+                    CliError::usage(format!("{} already exists", name.display()))
                         .with_hint("Pass --output to write the file somewhere else.")
                         .into(),
                 );

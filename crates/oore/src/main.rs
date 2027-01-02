@@ -586,7 +586,7 @@ async fn handle_install(
             None => return Ok(()),
         },
         None => anyhow::bail!(
-            "no interactive terminal was detected; choose a device role with --profile\nRun 'oore install --help' to see the available roles."
+            "no interactive terminal was detected; choose a device role with `--profile`\nRun `oore install --help` to see the available roles."
         ),
     };
     if !cfg!(target_os = "macos") && profile == InstallProfile::Runner {

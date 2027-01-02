@@ -529,7 +529,7 @@ async fn save_key(
             .ok_or_else(|| CliError::usage("say which key it is with --key-id"))?;
         let issuer = args.issuer_id.as_deref().ok_or_else(|| {
             CliError::usage("an App Store Connect key needs --issuer-id")
-                .with_hint("It stands above the keys at https://appstoreconnect.apple.com/access/integrations/api.")
+                .with_hint("It is shown above the keys at https://appstoreconnect.apple.com/access/integrations/api.")
         })?;
         let body = json!({
             "name": key_id,

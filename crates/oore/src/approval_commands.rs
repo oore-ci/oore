@@ -307,7 +307,7 @@ async fn list(args: ListArgs) -> anyhow::Result<()> {
     }
     let found: ListApprovalRequestsResponse = decode(&response, what)?;
     if found.approval_requests.is_empty() && builds.is_empty() && promotions.is_empty() {
-        println!("Nothing waits for approval.");
+        println!("Nothing is waiting for approval.");
         return Ok(());
     }
     let mut rows: Vec<Vec<String>> = builds.iter().chain(&promotions).map(held_row).collect();
