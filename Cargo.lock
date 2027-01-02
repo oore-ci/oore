@@ -2443,7 +2443,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
 name = "oore"
-version = "0.1.56"
+version = "0.1.57"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2479,7 +2479,7 @@ dependencies = [
 
 [[package]]
 name = "oore-cli-ui"
-version = "0.1.56"
+version = "0.1.57"
 dependencies = [
  "cliclack",
  "console",
@@ -2487,7 +2487,7 @@ dependencies = [
 
 [[package]]
 name = "oore-contract"
-version = "0.1.56"
+version = "0.1.57"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2506,7 +2506,7 @@ dependencies = [
 
 [[package]]
 name = "oore-fakes"
-version = "0.1.56"
+version = "0.1.57"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -2527,7 +2527,7 @@ dependencies = [
 
 [[package]]
 name = "oore-google-play"
-version = "0.1.56"
+version = "0.1.57"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -2547,7 +2547,7 @@ dependencies = [
 
 [[package]]
 name = "oore-import"
-version = "0.1.56"
+version = "0.1.57"
 dependencies = [
  "oore-contract",
  "serde",
@@ -2556,7 +2556,7 @@ dependencies = [
 
 [[package]]
 name = "oore-ops"
-version = "0.1.56"
+version = "0.1.57"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2571,7 +2571,7 @@ dependencies = [
 
 [[package]]
 name = "oore-runner"
-version = "0.1.56"
+version = "0.1.57"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -2596,7 +2596,7 @@ dependencies = [
 
 [[package]]
 name = "oored"
-version = "0.1.56"
+version = "0.1.57"
 dependencies = [
  "anyhow",
  "async-stream",
