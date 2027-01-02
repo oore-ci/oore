@@ -108,7 +108,7 @@ pub(crate) const CATALOG: &[CodeAdvice] = &[
     advice(
         "invalid_session",
         false,
-        "The token is unknown, revoked or expired. Sign in again or create a new API token.",
+        "The token is unknown, revoked, or expired. Sign in again or create a new API token.",
     ),
     advice(
         "session_expired",
@@ -119,7 +119,7 @@ pub(crate) const CATALOG: &[CodeAdvice] = &[
     advice(
         "invalid_token",
         false,
-        "The token is unknown, revoked or expired. Create a new one.",
+        "The token is unknown, revoked, or expired. Create a new one.",
     ),
     advice(
         "missing_token",
@@ -405,7 +405,7 @@ pub(crate) const CATALOG: &[CodeAdvice] = &[
     advice(
         "external_access_owner_required",
         false,
-        "Only the owner can change External Access sign-in settings.",
+        "Only the owner can change Remote mode sign-in settings.",
     ),
     advice(
         "loopback_required",
@@ -971,5 +971,59 @@ mod tests {
             return;
         }
         panic!("the error code table in errors.mdx is stale; run make gen-error-codes");
+    }
+
+    #[test]
+    fn catalog_hints_follow_copy_standards() {
+        const BANNED: [&str; 12] = [
+            "behaviour",
+            "colour",
+            "cancelled",
+            "recognise",
+            "licences",
+            "any more",
+            "External Access",
+            "Local Only",
+            "don't",
+            "can't",
+            "doesn't",
+            "isn't",
+        ];
+        let mut issues = Vec::new();
+        for entry in CATALOG {
+            let hint = entry.hint;
+            let first = hint.chars().next().unwrap_or_default();
+            if !(first.is_ascii_uppercase() || matches!(first, '`' | '"')) {
+                issues.push(format!(
+                    "{}: hint should start capitalized: {hint:?}",
+                    entry.code
+                ));
+            }
+            if !hint.ends_with('.') {
+                issues.push(format!(
+                    "{}: hint should end with a period: {hint:?}",
+                    entry.code
+                ));
+            }
+            if hint.contains('!') {
+                issues.push(format!(
+                    "{}: hint should not contain '!': {hint:?}",
+                    entry.code
+                ));
+            }
+            for banned in BANNED {
+                if hint.contains(banned) {
+                    issues.push(format!(
+                        "{}: hint contains banned copy {banned:?}: {hint:?}",
+                        entry.code
+                    ));
+                }
+            }
+        }
+        assert!(
+            issues.is_empty(),
+            "Error catalog copy issues:\n  {}",
+            issues.join("\n  ")
+        );
     }
 }

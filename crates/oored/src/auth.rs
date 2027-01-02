@@ -1126,7 +1126,7 @@ pub async fn trusted_proxy_login(
     if runtime_mode != RuntimeMode::Remote {
         return Err(forbidden(
             "mode_restricted",
-            "Trusted proxy login is only available in External Access mode",
+            "Trusted proxy login is only available in Remote mode",
         ));
     }
 
