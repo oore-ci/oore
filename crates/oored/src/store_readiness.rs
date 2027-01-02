@@ -22,7 +22,7 @@ use sqlx::SqlitePool;
 use tracing::warn;
 
 use crate::AppState;
-use crate::app_store_connect::{AppStoreConnect, AscApi};
+use crate::app_store_connect::{AppStoreConnect, AscApi, AscResult};
 use crate::app_store_publish;
 use crate::extractors::AuthUser;
 use crate::pipeline_publish;
@@ -275,7 +275,27 @@ async fn app_store_connect_items(
     let app_info_url = Some(format!(
         "https://appstoreconnect.apple.com/apps/{app_id}/distribution/info"
     ));
-    match asc.age_rating_gaps(&app_id).await {
+    // Apple takes a while to answer each question, so those that do not wait
+    // for another's answer are asked together.
+    let (age_rating, promotion, review) = tokio::join!(
+        asc.age_rating_gaps(&app_id),
+        async {
+            match submission.promoted_version {
+                Some(version) => {
+                    app_store_publish::promotion_version_problem(&asc, &app_id, version).await
+                }
+                None => Ok(None),
+            }
+        },
+        async {
+            if submission.submit_for_review {
+                Some(review_answers(&asc, &app_id).await)
+            } else {
+                None
+            }
+        },
+    );
+    match age_rating {
         Ok(gaps) if !gaps.is_empty() => items.push(item(
             "age_rating",
             ReadinessLevel::Block,
@@ -286,44 +306,29 @@ async fn app_store_connect_items(
         Ok(_) => {}
         Err(error) => warn!(%error, pipeline_id, "age rating check failed"),
     }
-    if let Some(version) = submission.promoted_version {
-        match app_store_publish::promotion_version_problem(&asc, &app_id, version).await {
-            Ok(Some(problem)) => items.push(item(
-                "promotion_version",
+    match promotion {
+        Ok(Some(problem)) => items.push(item(
+            "promotion_version",
+            ReadinessLevel::Block,
+            "The App Store version is not ready for this build",
+            Some(problem),
+            version_url.clone(),
+        )),
+        Ok(None) => {}
+        Err(error) => warn!(%error, pipeline_id, "promotion version check failed"),
+    }
+    if let Some((review_gaps, open_submission)) = review {
+        match review_gaps {
+            Ok(gaps) if !gaps.is_empty() => items.push(item(
+                "review_details",
                 ReadinessLevel::Block,
-                "The App Store version is not ready for this build",
-                Some(problem),
+                "App Review contact details are missing",
+                Some(format!("Missing: {}.", gaps.join(", "))),
                 version_url.clone(),
             )),
-            Ok(None) => {}
-            Err(error) => warn!(%error, pipeline_id, "promotion version check failed"),
+            Ok(_) => {}
+            Err(error) => warn!(%error, pipeline_id, "review details check failed"),
         }
-    }
-    if submission.submit_for_review {
-        let editable = asc.find_editable_version(&app_id).await;
-        if let Ok(Some(version)) = &editable {
-            match asc.review_detail_gaps(&version.id).await {
-                Ok(gaps) if !gaps.is_empty() => items.push(item(
-                    "review_details",
-                    ReadinessLevel::Block,
-                    "App Review contact details are missing",
-                    Some(format!("Missing: {}.", gaps.join(", "))),
-                    version_url.clone(),
-                )),
-                Ok(_) => {}
-                Err(error) => warn!(%error, pipeline_id, "review details check failed"),
-            }
-        }
-        let open_submission = match &editable {
-            Ok(version) => {
-                asc.open_submission_has_other_items(
-                    &app_id,
-                    version.as_ref().map(|version| version.id.as_str()),
-                )
-                .await
-            }
-            Err(error) => Err(error.clone()),
-        };
         match open_submission {
             Ok(true) => items.push(item(
                 "open_submission",
@@ -346,6 +351,29 @@ async fn app_store_connect_items(
         }
     }
     items
+}
+
+/// What App Review contact details are missing, and whether another review
+/// submission is open.
+async fn review_answers(
+    asc: &AppStoreConnect<'_>,
+    app_id: &str,
+) -> (AscResult<Vec<String>>, AscResult<bool>) {
+    let version = match asc.find_editable_version(app_id).await {
+        Ok(version) => version,
+        // One failure, reported once, as the submission's.
+        Err(error) => return (Ok(Vec::new()), Err(error)),
+    };
+    let version_id = version.as_ref().map(|version| version.id.as_str());
+    tokio::join!(
+        async {
+            match version_id {
+                Some(id) => asc.review_detail_gaps(id).await,
+                None => Ok(Vec::new()),
+            }
+        },
+        asc.open_submission_has_other_items(app_id, version_id),
+    )
 }
 
 /// What would stop a pipeline's next store submission: refusals remembered

@@ -237,7 +237,7 @@ pub async fn choose(
     }
     let app = match app {
         Some(app) => Some(app::resolve(cx.api, app.as_str()).await?),
-        None => app::here(cx).await,
+        None => app::here(cx).await?,
     };
     let (mut pipelines, apps) = match app {
         Some(app) => {

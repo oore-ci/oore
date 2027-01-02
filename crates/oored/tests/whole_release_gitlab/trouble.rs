@@ -137,6 +137,7 @@ async fn a_status_whose_answer_is_lost_is_not_shown_twice() {
         (posts.len() >= 2 && posts.last() == Some(&201)).then_some(())
     })
     .await;
+    lab.wait_for_status(&sha, "success").await;
     let shown = lab.shown(&sha);
     assert_eq!(shown.len(), 1, "GitLab shows one status: {shown:?}");
     assert_eq!(shown[0].state, "success");
@@ -163,7 +164,7 @@ async fn a_slow_gitlab_slows_the_build_down_and_loses_nothing() {
 /// "Create commit status" needs the Developer role
 /// (<https://docs.gitlab.com/user/permissions/>). A Reporter reads the code.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_token_of_a_reporter_builds_and_is_refused_the_status_once() {
+async fn a_token_of_a_reporter_builds_and_people_learn_why_the_status_is_missing() {
     let gitlab = GitLab::start().await;
     let (oore, owner) = start_oore().await;
     let ada = gitlab.user("ada");
@@ -178,25 +179,8 @@ async fn a_token_of_a_reporter_builds_and_is_refused_the_status_once() {
 
     let (first_sha, build) = lab.build_a_push("One").await;
     assert_eq!(build.status, "succeeded");
-    let (second_sha, build) = lab.build_a_push("Two").await;
-    assert_eq!(build.status, "succeeded");
 
-    // Once Oore has been refused the second commit's status, it has long
-    // stopped asking about the first: no status, and no try after try.
-    let requests = &lab.gitlab.served.shared.requests;
-    let posts_for = |sha: &str| requests.matching("POST", &format!("*/statuses/{sha}"));
-    // Reports are sent beside the build, so neither commit's comes first.
-    wait_for("the refusals for both commits", || async {
-        (!posts_for(&second_sha).is_empty() && !posts_for(&first_sha).is_empty()).then_some(())
-    })
-    .await;
-    let first_posts = posts_for(&first_sha);
-    assert!((1..=3).contains(&first_posts.len()), "{first_posts:?}");
-    assert!(first_posts.iter().all(|asked| asked.status == 403));
-    assert!(lab.shown(&first_sha).is_empty());
-    // The token itself is fine, and Oore does not say otherwise.
-    assert_eq!(lab.owner.source(&lab.source).await["status"], "active");
-    // Oore stores what an answer means after GitLab has sent it.
+    // A refusal may pass, so Oore asks a few times before it says so.
     let incidents = wait_for("the warning", || async {
         let incidents = lab.owner.incidents().await;
         (!incidents.is_empty()).then_some(incidents)
@@ -212,6 +196,22 @@ async fn a_token_of_a_reporter_builds_and_is_refused_the_status_once() {
             .contains("Developer role"),
         "{incidents:?}"
     );
+    let requests = &lab.gitlab.served.shared.requests;
+    let posts_for = |sha: &str| requests.matching("POST", &format!("*/statuses/{sha}"));
+    let first_posts = posts_for(&first_sha);
+    assert!(first_posts.len() >= 4, "{first_posts:?}");
+    assert!(first_posts.iter().all(|asked| asked.status == 403));
+    assert!(lab.shown(&first_sha).is_empty());
+    // The token itself is fine, and Oore does not say otherwise.
+    assert_eq!(lab.owner.source(&lab.source).await["status"], "active");
+
+    // Now that people know, the next build asks once for each of its states.
+    let (second_sha, build) = lab.build_a_push("Two").await;
+    assert_eq!(build.status, "succeeded");
+    wait_for("the refusal for the second commit", || async {
+        (!posts_for(&second_sha).is_empty()).then_some(())
+    })
+    .await;
     // The daemon's log names the role: the token has the `api` scope.
     // Oore writes that line after it has stored the warning.
     wait_for("the log line that names the role", || async {
@@ -220,6 +220,9 @@ async fn a_token_of_a_reporter_builds_and_is_refused_the_status_once() {
             .then_some(())
     })
     .await;
+
+    let second_posts = posts_for(&second_sha);
+    assert!((1..=3).contains(&second_posts.len()), "{second_posts:?}");
 
     // Someone gives Rita the role: the next status is taken and it clears.
     lab.gitlab.add_member(lab.project, rita, Role::Developer);

@@ -332,12 +332,7 @@ mod tests {
     #[tokio::test]
     async fn reports_are_those_of_the_connected_package_and_bucket() {
         let pool = crate::store::test_db::pool_with_sql(&[
-            "INSERT INTO users (id, email, oidc_subject, role, created_at, updated_at) \
-             VALUES ('u1', 'lead@example.com', 'sub', 'owner', 0, 0)",
-            "INSERT INTO projects (id, name, created_by, created_at, updated_at) \
-             VALUES ('p1', 'Shop', 'u1', 0, 0)",
-            "INSERT INTO pipelines (id, project_id, name, created_at, updated_at) \
-             VALUES ('pl1', 'p1', 'android', 0, 0)",
+            crate::store::test_db::APP,
             "INSERT INTO project_store_connections \
                (id, project_id, store, service_account_secret, app_identifier, reports_bucket, \
                 created_at, updated_at) \

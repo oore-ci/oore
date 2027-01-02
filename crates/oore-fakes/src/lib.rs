@@ -18,6 +18,7 @@
 #![allow(clippy::result_large_err)]
 
 pub mod common;
+mod helpers;
 pub mod keys;
 
 #[cfg(feature = "apple")]
@@ -30,6 +31,7 @@ pub mod gitlab;
 pub mod google;
 
 pub use common::{Asked, Clock, Fault, Faults, Requests, Served, Shared};
+pub use helpers::{mock_play, write_script};
 
 /// Every stand-in, started together.
 #[cfg(all(

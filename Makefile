@@ -235,7 +235,7 @@ ifneq ($(wildcard $(DOCS_DIR)/content/docs),)
 test-rust: export OORE_DOCS_CONTENT ?= $(abspath $(DOCS_DIR))/content/docs
 endif
 test-rust:
-	cargo test --workspace --locked --lib --bins --tests
+	bash tools/side-by-side-tests.sh --workspace --locked --lib --bins --tests
 	# The MCP tests again, through `oore mcp`, with what was just built.
 	OORE_BRIDGE="$(abspath $(or $(CARGO_TARGET_DIR),target))/debug/oore" cargo test --workspace --locked --lib --bins --tests mcp::tests
 
@@ -248,7 +248,7 @@ flake-hunt:
 # crates/oore-fakes. `test-rust` runs only the quick first set.
 test-whole-release:
 	cargo build -p oore --locked
-	cargo test -p oored --locked --features whole-release-tests --test 'whole_release*'
+	bash tools/side-by-side-tests.sh -p oored --locked --features whole-release-tests --test 'whole_release*'
 
 run-daemon:
 	OORED_DATA_DIR=$(OORED_DEV_DATA_DIR) OORE_SETUP_STATE_FILE=$(OORE_DEV_SETUP_STATE_FILE) RUST_LOG=$(OORED_LOG_LEVEL) cargo run -p oored --bin oored -- run --listen $(OORED_DEV_LISTEN_ADDR)
@@ -372,9 +372,10 @@ install-actionlint:
 validate-workflows:
 	actionlint .github/workflows/*.yml
 
+SHELL_SCRIPTS = scripts/*.sh tools/*.sh tools/perf/*.sh docker/scripts/*
 validate-shell:
-	shellcheck scripts/*.sh tools/*.sh
-	@for script in scripts/*.sh tools/*.sh; do bash -n "$$script" || exit 1; done
+	shellcheck $(SHELL_SCRIPTS)
+	@for script in $(SHELL_SCRIPTS); do bash -n "$$script" || exit 1; done
 
 test-tools:
 	bun test ./tools/

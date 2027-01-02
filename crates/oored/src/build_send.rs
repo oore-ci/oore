@@ -318,18 +318,7 @@ pub async fn send_build(
     if let Some(message) = refusal {
         return Err(conflict("cannot_send", message));
     }
-    let freeze = crate::release_freezes::active_freeze(pool, &build.project_id)
-        .await
-        .map_err(|e| store_error("Failed to check release freezes", e))?;
-    if let Some(freeze) = freeze {
-        return Err(conflict(
-            "release_frozen",
-            format!(
-                "Releases are frozen for this app ({}). Store uploads wait until the freeze ends.",
-                freeze.reason
-            ),
-        ));
-    }
+    crate::release_freezes::ensure_uploads_allowed(pool, &build.project_id).await?;
 
     let environment = matching_environment(pool, &build.project_id, &to)
         .await
@@ -442,18 +431,13 @@ async fn matching_environment(
 
 #[cfg(test)]
 mod tests {
+
+    use crate::store::test_db::TestSql as _;
+
     use super::*;
 
     async fn pool(steps: Value) -> SqlitePool {
-        let pool = crate::store::test_db::pool_with_sql(&[
-            "INSERT INTO users (id, email, oidc_subject, role, created_at, updated_at) \
-             VALUES ('u1', 'lead@example.com', 'sub', 'owner', 0, 0)",
-            "INSERT INTO projects (id, name, created_by, created_at, updated_at) \
-             VALUES ('p1', 'App', 'u1', 0, 0)",
-            "INSERT INTO pipelines (id, project_id, name, created_at, updated_at) \
-             VALUES ('pl1', 'p1', 'release', 0, 0)",
-        ])
-        .await;
+        let pool = crate::store::test_db::pool_with_sql(&[crate::store::test_db::APP]).await;
         insert_build(&pool, "b1", 1, "succeeded", None, json!({}), steps).await;
         pool
     }
@@ -497,14 +481,9 @@ mod tests {
     }
 
     async fn connect_play(pool: &SqlitePool) {
-        sqlx::query(
-            "INSERT INTO pipeline_publish_targets (id, pipeline_id, store, enabled, config, created_at, updated_at) \
+        pool.exec("INSERT INTO pipeline_publish_targets (id, pipeline_id, store, enabled, config, created_at, updated_at) \
              VALUES ('t1', 'pl1', 'google_play', 0, \
-               '{\"enabled\":false,\"service_account_secret\":\"PLAY\",\"track\":\"internal\"}', 0, 0)",
-        )
-        .execute(pool)
-        .await
-        .unwrap();
+               '{\"enabled\":false,\"service_account_secret\":\"PLAY\",\"track\":\"internal\"}', 0, 0)").await;
     }
 
     async fn stands(pool: &SqlitePool) -> Vec<(ReleaseStore, BuildDestinationState)> {
@@ -583,10 +562,8 @@ mod tests {
         );
         insert_build(&pool, "b3", 3, "running", Some("b1"), upload, json!([])).await;
         assert_eq!(stands(&pool).await[0], (GooglePlay, Sending));
-        sqlx::query("UPDATE builds SET status = 'succeeded' WHERE id = 'b3'")
-            .execute(&pool)
-            .await
-            .unwrap();
+        pool.exec("UPDATE builds SET status = 'succeeded' WHERE id = 'b3'")
+            .await;
         assert_eq!(stands(&pool).await[0], (GooglePlay, Sent));
     }
 
@@ -651,14 +628,9 @@ mod tests {
     #[tokio::test]
     async fn the_apps_own_step_on_that_track_keeps_its_approval_rule() {
         let pool = pool(json!([])).await;
-        sqlx::query(
-            "INSERT INTO project_environments (id, project_id, env_key, name, position, store, track, \
+        pool.exec("INSERT INTO project_environments (id, project_id, env_key, name, position, store, track, \
              approval_required, policy_json, created_at, updated_at) \
-             VALUES ('e1', 'p1', 'production', 'Production', 0, 'google_play', 'production', 1, '{}', 0, 0)",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
+             VALUES ('e1', 'p1', 'production', 'Production', 0, 'google_play', 'production', 1, '{}', 0, 0)").await;
         let to = to_play("production");
         let environment = matching_environment(&pool, "p1", &to).await.unwrap();
         let mut snapshot = json!({});

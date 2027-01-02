@@ -388,6 +388,9 @@ pub async fn require_pipeline_project_permission(
 
 #[cfg(test)]
 mod tests {
+
+    use crate::store::test_db::TestSql as _;
+
     use super::*;
 
     #[tokio::test]
@@ -400,14 +403,10 @@ mod tests {
             .connect("sqlite::memory:")
             .await
             .unwrap();
-        sqlx::query("CREATE TABLE project_members (project_id TEXT, user_id TEXT, role TEXT)")
-            .execute(&pool)
-            .await
-            .unwrap();
-        sqlx::query("INSERT INTO project_members VALUES ('project', 'member', 'viewer')")
-            .execute(&pool)
-            .await
-            .unwrap();
+        pool.exec("CREATE TABLE project_members (project_id TEXT, user_id TEXT, role TEXT)")
+            .await;
+        pool.exec("INSERT INTO project_members VALUES ('project', 'member', 'viewer')")
+            .await;
 
         for (instance_role, source, expected) in [
             ("developer", Session, [Maintainer, Developer, Viewer]),

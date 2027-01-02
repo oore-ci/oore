@@ -883,15 +883,11 @@ mod read_tests {
 
     use super::*;
     use crate::google_tokens::tests::{Google, service_account};
+    use crate::store::test_db::TestSql as _;
 
     async fn pool() -> SqlitePool {
         crate::store::test_db::pool_with_sql(&[
-            "INSERT INTO users (id, email, oidc_subject, role, created_at, updated_at) \
-             VALUES ('u1', 'lead@example.com', 'sub', 'owner', 0, 0)",
-            "INSERT INTO projects (id, name, created_by, created_at, updated_at) \
-             VALUES ('p1', 'Shop', 'u1', 0, 0)",
-            "INSERT INTO pipelines (id, project_id, name, created_at, updated_at) \
-             VALUES ('pl1', 'p1', 'android', 0, 0)",
+            crate::store::test_db::APP,
             "INSERT INTO store_app_vitals (project_id, store, app_identifier, pipeline_id) \
              VALUES ('p1', 'google_play', 'com.shop', 'pl1')",
             "INSERT INTO builds (id, project_id, pipeline_id, build_number, status, trigger_type, \
@@ -1003,14 +999,12 @@ mod read_tests {
     #[tokio::test]
     async fn only_the_app_being_uploaded_is_left_alone() {
         let pool = pool().await;
-        for sql in [
+        pool.exec_all(&[
             "INSERT INTO store_app_vitals (project_id, store, app_identifier, pipeline_id) \
              VALUES ('p1', 'google_play', 'com.shop.lite', 'pl1')",
             "INSERT INTO pipeline_publish_targets (id, pipeline_id, store, enabled, config, created_at, updated_at) \
              VALUES ('t1', 'pl1', 'google_play', 1, '{\"track\":\"internal\",\"service_account_secret\":\"PLAY\",\"package_name\":\"com.shop\"}', 0, 0)",
-        ] {
-            sqlx::query(sql).execute(&pool).await.unwrap();
-        }
+        ]).await;
         log(
             &pool,
             1,
@@ -1021,10 +1015,7 @@ mod read_tests {
         assert!(!play_upload_running(&pool, "com.shop.lite").await.unwrap());
 
         // Without a package in its settings it might be either.
-        sqlx::query("UPDATE pipeline_publish_targets SET config = '{\"track\":\"internal\",\"service_account_secret\":\"PLAY\"}'")
-            .execute(&pool)
-            .await
-            .unwrap();
+        pool.exec("UPDATE pipeline_publish_targets SET config = '{\"track\":\"internal\",\"service_account_secret\":\"PLAY\"}'").await;
         assert!(play_upload_running(&pool, "com.shop.lite").await.unwrap());
     }
 

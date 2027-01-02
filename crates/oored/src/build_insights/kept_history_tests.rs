@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::session::{TokenGrant, scope_request};
+use crate::store::test_db::TestSql as _;
 
 const START: i64 = 1_760_000_000;
 const APPS: u64 = 4;
@@ -301,10 +302,9 @@ async fn catches_up_after_more_changes_than_the_list_holds() {
     run(&pool, "DELETE FROM builds WHERE id = 'b0'".into()).await;
 
     assert_same_as_afresh(&pool, &kept, (90, 0), START, "many builds").await;
-    let listed: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM build_history_changes")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+    let listed: i64 = pool
+        .scalar("SELECT COUNT(*) FROM build_history_changes")
+        .await;
     assert_eq!(listed, 1_000);
 }
 
@@ -322,10 +322,9 @@ async fn waiting_builds_change_the_queue_but_not_the_history() {
         .await
         .unwrap();
     assert_eq!(answer.queue.running, 1);
-    let listed: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM build_history_changes")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+    let listed: i64 = pool
+        .scalar("SELECT COUNT(*) FROM build_history_changes")
+        .await;
     assert_eq!(listed, 0);
 }
 

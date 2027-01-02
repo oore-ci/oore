@@ -107,11 +107,11 @@ async fn a_build_whose_script_fails_reports_failure_at_that_step() {
 async fn a_build_with_more_to_say_than_a_check_run_holds_still_reports_its_result() {
     let github = GitHub::start().await;
     let mirror = Mirror::new();
-    // Each stored file is a line of the summary: 400 names of 200
-    // characters are more than the 65535 characters GitHub takes.
+    // Each stored file is a line of the summary: 300 names of about
+    // 240 characters are more than the 65535 characters GitHub takes.
     let script = "mkdir -p out\n\
-                  name=$(printf 'a%.0s' $(seq 1 190))\n\
-                  for i in $(seq 1 400); do echo $i > \"out/$name-$i.txt\"; done";
+                  name=$(printf 'a%.0s' $(seq 1 235))\n\
+                  for i in $(seq 1 300); do echo $i > \"out/$name-$i.txt\"; done";
     let file = format!(
         "{}on:\n  push: {{ branches: [main] }}\n",
         android_pipeline(script, "out/*.txt", "")
@@ -122,7 +122,7 @@ async fn a_build_with_more_to_say_than_a_check_run_holds_still_reports_its_resul
     let pushed = demo.push("main", "a change", &[("README.md", b"1")]).await;
     let build = demo.wait_for_build_of(&pushed.sha).await;
     demo.owner.wait_for_build_to_succeed(&build.id).await;
-    assert_eq!(demo.owner.artifacts(&build.id).await.len(), 400);
+    assert_eq!(demo.owner.artifacts(&build.id).await.len(), 300);
 
     let done = demo.wait_for_conclusion(&pushed.sha, "success").await;
     let summary = done["output"]["summary"].as_str().unwrap();

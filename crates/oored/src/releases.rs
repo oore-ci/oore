@@ -2040,9 +2040,13 @@ pub async fn list_releases(
         .await
         .map_err(store_err("Failed to count releases"))?;
 
+    // The page is cut first: what the other tables add to a release is looked
+    // up for its releases only, not for every one that has to be sorted.
     let mut list = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT r.*, {columns}, pm.role AS member_role {from} {joins} \
-         {where_clause} ORDER BY r.created_at DESC, r.id LIMIT ?{} OFFSET ?{}",
+         WHERE r.id IN (SELECT r.id {from} {where_clause} \
+           ORDER BY r.created_at DESC, r.id LIMIT ?{} OFFSET ?{}) \
+         ORDER BY r.created_at DESC, r.id",
         binds.len() + 1,
         binds.len() + 2,
         columns = release_columns!(),
@@ -2658,6 +2662,8 @@ pub(crate) mod tests {
 
     use axum::http::StatusCode;
 
+    use crate::store::test_db::TestSql as _;
+
     use super::*;
 
     #[derive(Default)]
@@ -2852,6 +2858,49 @@ pub(crate) mod tests {
         }
     }
 
+    /// Five releases, two of them made in the same second, and one of an app
+    /// the developer is not a member of.
+    #[tokio::test]
+    async fn pages_of_releases_join_up_in_order_and_hold_only_what_the_caller_sees() {
+        let daemon = crate::store::test_db::TestDaemon::start(&[
+            "INSERT INTO users (id, email, oidc_subject, role, created_at, updated_at) \
+             VALUES ('dev', 'dev@example.com', 'dev', 'developer', 0, 0), \
+                    ('boss', 'boss@example.com', 'boss', 'owner', 0, 0)",
+            "INSERT INTO projects (id, name, created_by, created_at, updated_at) \
+             VALUES ('p1', 'App', 'boss', 0, 0), ('p2', 'Secret', 'boss', 0, 0)",
+            "INSERT INTO project_members (id, project_id, user_id, role, created_by, created_at, updated_at) \
+             VALUES ('m1', 'p1', 'dev', 'developer', 'boss', 0, 0)",
+            "INSERT INTO releases (id, project_id, store, track, origin, state, created_at, updated_at) \
+             VALUES ('old', 'p1', 'google_play', 'production', 'adopted', 'complete', 10, 10), \
+                    ('tie-b', 'p1', 'google_play', 'production', 'adopted', 'complete', 20, 20), \
+                    ('tie-a', 'p1', 'google_play', 'production', 'adopted', 'complete', 20, 20), \
+                    ('moving', 'p1', 'google_play', 'production', 'adopted', 'rolling', 30, 30), \
+                    ('hidden', 'p2', 'google_play', 'production', 'adopted', 'complete', 40, 40)",
+        ])
+        .await;
+        let dev = daemon.session("dev").await;
+        let boss = daemon.session("boss").await;
+        let cases = [
+            (&dev, "limit=3", 4, vec!["moving", "tie-a", "tie-b"]),
+            (&dev, "limit=3&offset=3", 4, vec!["old"]),
+            (
+                &dev,
+                "state=complete&limit=2&offset=1",
+                3,
+                vec!["tie-b", "old"],
+            ),
+            (&dev, "project_id=p2", 0, vec![]),
+            (&boss, "state=complete&limit=2", 4, vec!["hidden", "tie-a"]),
+        ];
+        for (token, query, total, expected) in cases {
+            let (status, listed) = daemon.get(token, &format!("/v1/releases?{query}")).await;
+            assert_eq!(status, 200, "{listed}");
+            let listed: ListReleasesResponse = serde_json::from_value(listed).unwrap();
+            let ids: Vec<_> = listed.releases.iter().map(|r| r.id.as_str()).collect();
+            assert_eq!((listed.total, ids), (total, expected), "{query}");
+        }
+    }
+
     #[tokio::test]
     async fn a_release_in_review_says_how_long_reviews_usually_take() {
         let pool = pool().await;
@@ -2872,10 +2921,7 @@ pub(crate) mod tests {
             tx.commit().await.unwrap();
             ids.push(created.release.id);
         }
-        sqlx::query("DELETE FROM release_history")
-            .execute(&pool)
-            .await
-            .unwrap();
+        pool.exec("DELETE FROM release_history").await;
         // Two earlier reviews took one and three hours; one is still open.
         for (release, state, at) in [
             (&ids[0], "in_review", 1_000),
@@ -3111,12 +3157,9 @@ pub(crate) mod tests {
             row.get::<Option<String>, _>("reason").as_deref(),
             Some("checking logs")
         );
-        let audit: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM audit_logs WHERE action = 'release_paused' AND actor_id = 'u1'",
+        let audit: i64 = ctx.pool.scalar("SELECT COUNT(*) FROM audit_logs WHERE action = 'release_paused' AND actor_id = 'u1'",
         )
-        .fetch_one(&ctx.pool)
-        .await
-        .unwrap();
+        .await;
         assert_eq!(audit, 1);
 
         let raise_paused = ctx
@@ -3761,10 +3804,7 @@ pub(crate) mod tests {
             }
             assert!(ctx.changes().is_empty(), "a freeze of {scope}");
 
-            sqlx::query("DELETE FROM release_freezes")
-                .execute(&ctx.pool)
-                .await
-                .unwrap();
+            ctx.pool.exec("DELETE FROM release_freezes").await;
             ctx.tick(1120).await;
             assert_eq!(ctx.load(&release.id).await.rollout_fraction, 0.05);
             assert_eq!(ctx.changes(), [StoreChange::Rollout { fraction: 0.05 }]);

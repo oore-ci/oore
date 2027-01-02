@@ -17,7 +17,9 @@ use crate::extractors::AuthUser;
 use crate::rbac;
 use crate::session::{Ability, AuthSource, SessionInfo, TokenGrant};
 use crate::token::{api_token_display_prefix, generate_api_token, hash_token};
-use crate::util::{bad_request, conflict, forbidden, log_internal_err, not_found, now_unix};
+use crate::util::{
+    ListPage, asc_or_desc, bad_request, conflict, forbidden, log_internal_err, not_found, now_unix,
+};
 
 pub(crate) fn role_level(role: &str) -> u8 {
     match role {
@@ -273,9 +275,7 @@ pub async fn list_api_tokens_handler(
     let is_admin = (auth.0.role == "owner" || auth.0.role == "admin")
         && crate::session::current_project_limit().is_none();
 
-    let limit = params.limit.unwrap_or(20).clamp(1, 100);
-    let offset = params.offset.unwrap_or(0).max(0);
-    let search = params.q.as_deref().map(str::trim).filter(|q| !q.is_empty());
+    let page = ListPage::new(params.q.as_deref(), params.limit, params.offset);
     let status_sql = format!(
         "CASE WHEN t.revoked_at IS NOT NULL THEN 'revoked' WHEN t.expires_at IS NOT NULL AND t.expires_at <= {now} THEN 'expired' ELSE 'active' END"
     );
@@ -286,11 +286,7 @@ pub async fn list_api_tokens_handler(
         Some("last_used_at") => "COALESCE(t.last_used_at, 0)",
         _ => "t.created_at",
     };
-    let direction = if params.direction.as_deref() == Some("asc") {
-        "ASC"
-    } else {
-        "DESC"
-    };
+    let direction = asc_or_desc(params.direction.as_deref());
 
     let push_filters = |query: &mut QueryBuilder<Sqlite>| {
         if !is_admin {
@@ -298,13 +294,11 @@ pub async fn list_api_tokens_handler(
                 .push(" AND t.created_by = ")
                 .push_bind(&auth.0.user_id);
         }
-        if let Some(search) = search {
-            query
-            .push(" AND lower(t.name || ' ' || t.prefix || ' ' || t.role || ' ' || u.email || ' ' || COALESCE(u.display_name, '') || ' ' || ")
-            .push(&status_sql)
-            .push(") LIKE ")
-            .push_bind(crate::util::like_contains(&search.to_lowercase())).push(" ESCAPE '\\'");
-        }
+        page.push_search(
+            query,
+            "AND",
+            &format!("t.name || ' ' || t.prefix || ' ' || t.role || ' ' || u.email || ' ' || COALESCE(u.display_name, '') || ' ' || {status_sql}"),
+        );
     };
     let mut count = QueryBuilder::<Sqlite>::new(
         "SELECT COUNT(*) FROM api_tokens t JOIN users u ON u.id = t.created_by WHERE 1 = 1",
@@ -320,15 +314,7 @@ pub async fn list_api_tokens_handler(
         "SELECT t.id, t.name, t.prefix, t.role, t.created_by, t.created_at, t.expires_at, t.last_used_at, t.revoked_at, t.abilities, t.project_ids, t.approval_abilities, t.audience, CASE WHEN u.kind = 'service' THEN COALESCE(u.display_name, u.email) ELSE u.email END AS created_by_email, u.kind AS created_by_kind, ib.email AS issued_by_email FROM api_tokens t JOIN users u ON u.id = t.created_by LEFT JOIN users ib ON ib.id = t.issued_by WHERE 1 = 1",
     );
     push_filters(&mut query);
-    query
-        .push(" ORDER BY ")
-        .push(order)
-        .push(" ")
-        .push(direction)
-        .push(", t.id ASC LIMIT ")
-        .push_bind(limit)
-        .push(" OFFSET ")
-        .push_bind(offset);
+    page.push_order(&mut query, format_args!("{order} {direction}, t.id ASC"));
 
     let rows = query.build().fetch_all(&pool).await;
 
@@ -811,6 +797,7 @@ pub async fn revoke_api_token_handler(
 mod tests {
     use super::*;
     use crate::project_rbac::{EffectiveProjectRole, ProjectPermission, check_project_permission};
+    use crate::store::test_db::TestSql as _;
     use oore_contract::ProjectRole;
     use serde_json::{Value, json};
 
@@ -911,13 +898,8 @@ mod tests {
             .token(json!({"name": "b", "role": "qa_viewer", "abilities": ["read"]}))
             .await;
         let token = made["token"].as_str().unwrap();
-        sqlx::query(
-            "INSERT INTO project_members (id, project_id, user_id, role, created_by, created_at, updated_at) \
-             VALUES ('m1', 'p1', 'adm', 'developer', 'adm', 0, 0)",
-        )
-        .execute(&d.pool)
-        .await
-        .unwrap();
+        d.pool.exec("INSERT INTO project_members (id, project_id, user_id, role, created_by, created_at, updated_at) \
+             VALUES ('m1', 'p1', 'adm', 'developer', 'adm', 0, 0)").await;
         let (status, refused) = d.send("POST", token, cancel, json!({})).await;
         assert_eq!(status, 403, "{refused}");
         assert!(refused.get("needs_ability").is_none(), "{refused}");
@@ -950,13 +932,12 @@ mod tests {
         let token = own["token"].as_str().unwrap();
         let (_, apps) = d.send("GET", token, "/v1/projects", json!({})).await;
         assert_eq!(ids(&apps, "projects"), ["p1", "p2"]);
-        sqlx::query(
-            "INSERT INTO users (id, email, oidc_subject, role, kind, created_at, updated_at) \
+        d.pool
+            .exec(
+                "INSERT INTO users (id, email, oidc_subject, role, kind, created_at, updated_at) \
              VALUES ('bot', 'bot', 'bot', 'developer', 'service', 0, 0)",
-        )
-        .execute(&d.pool)
-        .await
-        .unwrap();
+            )
+            .await;
         let bot = d
             .token(json!({"name": "bot", "service_account_id": "bot"}))
             .await;

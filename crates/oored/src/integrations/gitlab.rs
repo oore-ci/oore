@@ -406,14 +406,22 @@ async fn classify_authenticated_gitlab_response(
             }
         }
     }
-    let expires_at: Option<i64> = sqlx::query_scalar(
-        "SELECT expires_at FROM integration_credentials \
+    let saved: Option<(String, Option<i64>)> = sqlx::query_as(
+        "SELECT encrypted_value, expires_at FROM integration_credentials \
          WHERE integration_id = ?1 AND credential_type = 'access_token'",
     )
     .bind(integration_id)
     .fetch_optional(pool)
-    .await?
-    .flatten();
+    .await?;
+    // A late 401 for a token that has been replaced says nothing about the new
+    // one.
+    if let Some((encrypted, _)) = &saved
+        && crypto::decrypt(encrypted, sent.encryption_key)
+            .is_ok_and(|current| current != sent.token)
+    {
+        return Ok(None);
+    }
+    let expires_at = saved.and_then(|(_, expires_at)| expires_at);
     let reason = authenticated_rejection_reason(expires_at, now_unix());
     record_credential_health(pool, integration_id, auth_mode, reason).await?;
     Ok(Some(reason))
@@ -1177,6 +1185,9 @@ pub(crate) struct CommitStatus<'a> {
     pub git_ref: Option<&'a str>,
     pub target_url: Option<&'a str>,
     pub description: &'a str,
+    /// Whether a refusal now means that the credential may not do this. Before
+    /// that it may be one that passes.
+    pub last_try: bool,
 }
 
 fn commit_status_incident_key(integration_id: &str, repository_external_id: &str) -> String {
@@ -1219,6 +1230,25 @@ async fn record_commit_status_refusal(
     )
     .await?;
     Ok(())
+}
+
+/// Whether people were already told that GitLab refuses the commit statuses of
+/// this repository.
+async fn commit_status_refusal_is_known(
+    pool: &sqlx::SqlitePool,
+    integration_id: &str,
+    repository_external_id: &str,
+) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM operator_incidents \
+         WHERE deduplication_key = ?1 AND status = 'open')",
+    )
+    .bind(commit_status_incident_key(
+        integration_id,
+        repository_external_id,
+    ))
+    .fetch_one(pool)
+    .await
 }
 
 /// After the credential changed: whether GitLab still refuses commit statuses
@@ -1323,7 +1353,17 @@ pub(crate) async fn set_commit_status(
     if http_status == reqwest::StatusCode::FORBIDDEN {
         // GitLab names a missing scope in its answer. Any other 403 is about
         // what the credential's user may do in the project.
-        let (why, repair) = if message.contains("insufficient_scope") {
+        let lacks_scope = message.contains("insufficient_scope");
+        if !lacks_scope
+            && !status.last_try
+            && !commit_status_refusal_is_known(pool, integration_id, repository_external_id).await?
+        {
+            return Err(crate::commit_checks::Rejected(
+                "GitLab refused the commit status; trying again in case that passes".to_string(),
+            )
+            .into());
+        }
+        let (why, repair) = if lacks_scope {
             (
                 "GitLab refused the commit status; the source credential needs the api scope",
                 "Give the GitLab credential the api scope",

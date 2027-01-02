@@ -418,18 +418,7 @@ pub async fn retry_build_step(
         ));
     };
     let steps = retryable[position..].to_vec();
-    let freeze = crate::release_freezes::active_freeze(pool, &build.project_id)
-        .await
-        .map_err(|e| store_error("Failed to check release freezes", e))?;
-    if let Some(freeze) = freeze {
-        return Err(conflict(
-            "release_frozen",
-            format!(
-                "Releases are frozen for this app ({}). Store uploads wait until the freeze ends.",
-                freeze.reason
-            ),
-        ));
-    }
+    crate::release_freezes::ensure_uploads_allowed(pool, &build.project_id).await?;
 
     let build = crate::builds::queue_rerun(&state, &auth, build_id, Some(steps), None).await?;
     Ok((StatusCode::CREATED, Json(RerunBuildResponse { build })))
@@ -522,6 +511,9 @@ pub async fn get_job_retry_artifacts(
 
 #[cfg(test)]
 mod tests {
+
+    use crate::store::test_db::TestSql as _;
+
     use super::*;
 
     fn artifact(name: &str) -> StoredArtifact {
@@ -570,12 +562,7 @@ mod tests {
 
     async fn pool_with_failed_publish(step_results: &str) -> SqlitePool {
         let pool = crate::store::test_db::pool_with_sql(&[
-            "INSERT INTO users (id, email, oidc_subject, role, created_at, updated_at) \
-             VALUES ('u1', 'lead@example.com', 'sub', 'owner', 0, 0)",
-            "INSERT INTO projects (id, name, created_by, created_at, updated_at) \
-             VALUES ('p1', 'App', 'u1', 0, 0)",
-            "INSERT INTO pipelines (id, project_id, name, created_at, updated_at) \
-             VALUES ('pl1', 'p1', 'release', 0, 0)",
+            crate::store::test_db::APP,
             "INSERT INTO pipeline_publish_targets (id, pipeline_id, store, enabled, config, created_at, updated_at) \
              VALUES ('t1', 'pl1', 'google_play', 1, \
                '{\"enabled\":true,\"service_account_secret\":\"PLAY\",\"track\":\"internal\"}', 0, 0)",
@@ -640,13 +627,11 @@ mod tests {
             vec![PUBLISH_PLAY_STEP.to_string()]
         );
 
-        sqlx::query(
+        pool.exec(
             "UPDATE pipeline_publish_targets SET config = \
              '{\"enabled\":false,\"service_account_secret\":\"PLAY\",\"track\":\"internal\"}'",
         )
-        .execute(&pool)
-        .await
-        .unwrap();
+        .await;
         assert!(
             retryable_steps(&pool, &build(&pool).await)
                 .await
@@ -798,10 +783,8 @@ mod tests {
             step("rehearse-play", "failed"),
         ]);
         let pool = pool_with_failed_publish(&steps.to_string()).await;
-        sqlx::query("UPDATE builds SET config_snapshot = '{\"rehearsal\":true}' WHERE id = 'b1'")
-            .execute(&pool)
-            .await
-            .unwrap();
+        pool.exec("UPDATE builds SET config_snapshot = '{\"rehearsal\":true}' WHERE id = 'b1'")
+            .await;
         store_artifact(&pool, "app-release.aab").await;
         assert!(
             retryable_steps(&pool, &build(&pool).await)

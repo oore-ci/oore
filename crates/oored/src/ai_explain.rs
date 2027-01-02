@@ -1614,6 +1614,9 @@ pub(crate) use tests::{KEY, configure, fake_anthropic};
 
 #[cfg(test)]
 mod tests {
+
+    use crate::store::test_db::TestSql as _;
+
     use super::*;
     use axum::Router;
     use axum::routing::post;
@@ -1827,10 +1830,8 @@ mod tests {
         let (base_url, _) = fake_anthropic(200, answer()).await;
         configure(&pool, &base_url, None).await;
         let first = explain_now(&pool, "b1", false).await;
-        sqlx::raw_sql("UPDATE build_explanations SET finished_at = 1")
-            .execute(&pool)
-            .await
-            .unwrap();
+        pool.exec("UPDATE build_explanations SET finished_at = 1")
+            .await;
         let (broken, _) = fake_anthropic(401, answer()).await;
         sqlx::query("UPDATE ai_settings SET base_url = ?1")
             .bind(broken)

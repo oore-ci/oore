@@ -937,6 +937,8 @@ struct LinkRow {
     /// Set while polls are failing; a release blocked by those failures
     /// leaves Blocked on the next poll that goes through.
     failing_since: Option<i64>,
+    /// What the last poll failed with. NULL after one that went through.
+    last_error: Option<String>,
     /// NULL until the first poll with the v0.1.51 state mapping.
     remapped_at: Option<i64>,
     /// Someone chose when to submit this release, so the monitor no longer
@@ -1125,7 +1127,7 @@ async fn advance(
                 }
                 BetaReadiness::Failed(reason) => return Ok(step.fail(reason)),
             }
-            step.may_skip_texts = failing_long(link.failing_since, now_unix());
+            step.may_skip_texts = may_skip_texts(link, now_unix());
             match config.destination {
                 AppStoreDestination::Testflight => {
                     distribute_testflight(asc, &app_id, &build_id, &beta, &config, step).await
@@ -1263,6 +1265,24 @@ fn failing_long(failing_since: Option<i64>, now: i64) -> bool {
     failing_since.is_some_and(|since| now - since >= BLOCK_AFTER_FAILING_SECS)
 }
 
+/// Starts the error of a poll that stopped at a text Apple could not take.
+const TEXTS_FAILED: &str = "Apple could not take the release's texts: ";
+
+fn texts_failed(error: AscError) -> AscError {
+    AscError(format!("{TEXTS_FAILED}{}", error.0), error.1)
+}
+
+/// Whether the release has failed for long, and the last poll did so at its
+/// texts. One that failed elsewhere tells nothing about them: after a long
+/// outage the texts get another try before the release goes on without them.
+fn may_skip_texts(link: &LinkRow, now: i64) -> bool {
+    failing_long(link.failing_since, now)
+        && link
+            .last_error
+            .as_deref()
+            .is_some_and(|error| error.starts_with(TEXTS_FAILED))
+}
+
 async fn distribute_testflight(
     asc: &impl AscApi,
     app_id: &str,
@@ -1278,7 +1298,7 @@ async fn distribute_testflight(
             .await
         {
             if !step.may_skip_texts && error.is_not_about_the_request() {
-                return Err(error);
+                return Err(texts_failed(error));
             }
             warn!(%error, locale = %note.locale, "failed to set TestFlight notes");
             notes_warning = Some(error.0);
@@ -1386,7 +1406,7 @@ async fn distribute_app_store(
             .await
         {
             if !step.may_skip_texts && error.is_not_about_the_request() {
-                return Err(error);
+                return Err(texts_failed(error));
             }
             warn!(%error, locale = %note.locale, "failed to set App Store notes");
             notes_warning = Some(error.0);
@@ -1398,7 +1418,7 @@ async fn distribute_app_store(
     for listing in &config.listing {
         if let Err(error) = asc.set_version_listing(&version_id, listing).await {
             if !step.may_skip_texts && error.is_not_about_the_request() {
-                return Err(error);
+                return Err(texts_failed(error));
             }
             warn!(%error, locale = %listing.locale, "failed to set the App Store listing");
             listing_warning = Some(error.0);
@@ -1803,7 +1823,7 @@ async fn due_links(pool: &SqlitePool) -> sqlx::Result<Vec<LinkRow>> {
     sqlx::query_as::<_, LinkRow>(
         "SELECT l.release_id, l.pipeline_id, l.bundle_id, l.version, l.build_number, l.config,
                 l.stage, l.asc_app_id, l.asc_build_id, l.asc_version_id, l.created_at,
-                r.state AS release_state, r.rollout_fraction, l.failing_since, l.remapped_at,
+                r.state AS release_state, r.rollout_fraction, l.failing_since, l.last_error, l.remapped_at,
                 EXISTS (SELECT 1 FROM submission_schedules s WHERE s.release_id = l.release_id)
                     AS submission_scheduled
          FROM app_store_release_links l
@@ -2586,6 +2606,7 @@ mod tests {
     use crate::app_store_connect_keys::tests::{insert_shared_key, insert_signing, signing_pool};
     use crate::environments::{self, EnvironmentError};
     use crate::project_rbac::EffectiveProjectRole;
+    use crate::store::test_db::TestSql as _;
 
     struct MonitorCtx {
         pool: SqlitePool,
@@ -2682,6 +2703,7 @@ mod tests {
                 release_state: state.as_str().into(),
                 rollout_fraction: fraction,
                 failing_since: None,
+                last_error: None,
                 remapped_at: Some(0),
                 submission_scheduled: false,
             };
@@ -2826,14 +2848,14 @@ mod tests {
     async fn a_release_changes_state_only_once_its_apple_ids_are_stored() {
         let ctx = MonitorCtx::new().await;
         let (release, link) = ctx.app_store_release(ReleaseState::Processing, 0.0).await;
-        for sql in [
-            "UPDATE app_store_release_links SET asc_version_id = NULL",
-            "CREATE TRIGGER too_early BEFORE UPDATE OF state ON releases \
+        ctx.pool
+            .exec_all(&[
+                "UPDATE app_store_release_links SET asc_version_id = NULL",
+                "CREATE TRIGGER too_early BEFORE UPDATE OF state ON releases \
              WHEN EXISTS (SELECT 1 FROM app_store_release_links WHERE asc_version_id IS NULL) \
              BEGIN SELECT RAISE(ABORT, 'no version ID yet'); END",
-        ] {
-            sqlx::query(sql).execute(&ctx.pool).await.unwrap();
-        }
+            ])
+            .await;
         let step = Step {
             transition: Some((ReleaseState::InReview, None, "Submitted".into())),
             asc_version_id: Some("version1".into()),
@@ -3013,10 +3035,10 @@ mod tests {
             events.try_recv().unwrap().kind,
             crate::scheduler::ReleaseEventKind::Blocked
         );
-        let code: String = sqlx::query_scalar("SELECT code FROM store_readiness_memory")
-            .fetch_one(&ctx.pool)
-            .await
-            .unwrap();
+        let code: String = ctx
+            .pool
+            .scalar("SELECT code FROM store_readiness_memory")
+            .await;
         assert_eq!(code, "age_rating");
 
         try_record_poll_error(ctx.deps(), &release.id, "Something else (409)", true, 2_000)
@@ -3165,7 +3187,7 @@ mod tests {
         let key = AscError::refused("TestFlight notes creation failed (401 Unauthorized): no");
         for error in [outage.clone(), key] {
             let (step, changes) = distribute(error.clone(), false).await;
-            assert_eq!(step, Err(error));
+            assert_eq!(step, Err(texts_failed(error)));
             assert!(changes.is_empty(), "nothing goes out without its notes");
         }
         let refused = AscError::refused("TestFlight notes creation failed (409): too long");
@@ -3180,6 +3202,29 @@ mod tests {
             5000
         ));
         assert!(failing_long(Some(5000 - BLOCK_AFTER_FAILING_SECS), 5000));
+    }
+
+    /// A long outage ends while Apple still stumbles over the notes: they get
+    /// another try, and only then does the release go on without them.
+    #[tokio::test]
+    async fn texts_are_given_up_only_when_they_were_what_failed_last() {
+        let ctx = MonitorCtx::new().await;
+        let (release, _) = ctx.app_store_release(ReleaseState::Processing, 0.0).await;
+        let fails = async |error: AscError, now: i64| {
+            try_record_poll_error(ctx.deps(), &release.id, &error.0, error.is_refusal(), now)
+                .await
+                .unwrap();
+            ctx.pool
+                .exec("UPDATE app_store_release_links SET next_poll_at = 0")
+                .await;
+            let links = due_links(&ctx.pool).await.unwrap();
+            may_skip_texts(&links[0], now)
+        };
+        let down = || AscError::new("App Store notes failed (503): down");
+        let long = 1000 + BLOCK_AFTER_FAILING_SECS;
+        assert!(!fails(texts_failed(down()), 1000).await, "not for long");
+        assert!(!fails(AscError::new("timeout"), long).await);
+        assert!(fails(texts_failed(down()), long + 1).await);
     }
 
     /// The answer to "submit for review" was lost: Apple has the version in
@@ -3350,13 +3395,12 @@ mod tests {
     #[tokio::test]
     async fn an_upload_records_its_release_and_monitor_link_together() {
         let ctx = MonitorCtx::upload().await;
-        sqlx::raw_sql(
-            "CREATE TRIGGER fail_link BEFORE INSERT ON app_store_release_links \
+        ctx.pool
+            .exec(
+                "CREATE TRIGGER fail_link BEFORE INSERT ON app_store_release_links \
              BEGIN SELECT RAISE(ABORT, 'link insert failed'); END",
-        )
-        .execute(&ctx.pool)
-        .await
-        .unwrap();
+            )
+            .await;
 
         assert!(
             record_upload(ctx.deps(), "b1", &reported("QA", None))
@@ -3369,10 +3413,7 @@ mod tests {
             0
         );
 
-        sqlx::raw_sql("DROP TRIGGER fail_link")
-            .execute(&ctx.pool)
-            .await
-            .unwrap();
+        ctx.pool.exec("DROP TRIGGER fail_link").await;
         let release_id = record_upload(ctx.deps(), "b1", &reported("QA", None))
             .await
             .unwrap()
@@ -3384,10 +3425,10 @@ mod tests {
             None
         );
         assert_eq!(count(&ctx.pool, "SELECT COUNT(*) FROM releases").await, 1);
-        let linked: String = sqlx::query_scalar("SELECT release_id FROM app_store_release_links")
-            .fetch_one(&ctx.pool)
-            .await
-            .unwrap();
+        let linked: String = ctx
+            .pool
+            .scalar("SELECT release_id FROM app_store_release_links")
+            .await;
         assert_eq!(linked, release_id);
     }
 
@@ -3408,28 +3449,23 @@ mod tests {
     }
 
     async fn recorded(pool: &SqlitePool) -> (String, AppStorePublishConfig) {
-        let track: String = sqlx::query_scalar("SELECT track FROM releases")
-            .fetch_one(pool)
-            .await
-            .unwrap();
-        let config: String = sqlx::query_scalar("SELECT config FROM app_store_release_links")
-            .fetch_one(pool)
-            .await
-            .unwrap();
+        let track: String = pool.scalar("SELECT track FROM releases").await;
+        let config: String = pool
+            .scalar("SELECT config FROM app_store_release_links")
+            .await;
         (track, serde_json::from_str(&config).unwrap())
     }
 
     #[tokio::test]
     async fn an_upload_records_the_groups_the_runner_reports() {
         let ctx = MonitorCtx::upload().await;
-        sqlx::query(
-            "UPDATE builds SET config_snapshot = \
+        ctx.pool
+            .exec(
+                "UPDATE builds SET config_snapshot = \
              json_set(COALESCE(config_snapshot, '{}'), '$.export_compliance', json('true')) \
              WHERE id = 'b1'",
-        )
-        .execute(&ctx.pool)
-        .await
-        .unwrap();
+            )
+            .await;
         record_upload(ctx.deps(), "b1", &reported("Beta", Some(&["Beta"])))
             .await
             .unwrap()
@@ -3751,13 +3787,11 @@ mod tests {
     impl PromoCtx {
         async fn new() -> Self {
             let pool = crate::releases::tests::pool().await;
-            sqlx::query(
+            pool.exec(
                 "INSERT INTO users (id, email, oidc_subject, role, created_at, updated_at) \
                  VALUES ('u2', 'lead@example.com', 'sub2', 'developer', 0, 0)",
             )
-            .execute(&pool)
-            .await
-            .unwrap();
+            .await;
             let store = AscStore {
                 pool: pool.clone(),
                 asc: FakeAsc::default(),
@@ -4080,13 +4114,11 @@ mod tests {
         let ctx = PromoCtx::new().await;
         let (role, actor) = maintainer();
         ctx.upload().await;
-        for sql in [
+        ctx.pool.exec_all(&[
             "UPDATE builds SET version_name = '1.2.0' WHERE id = 'b1'",
             "INSERT INTO version_release_notes (project_id, version_name, text, source, updated_at) \
              SELECT project_id, '1.2.0', 'Faster sync', 'manual', 0 FROM builds WHERE id = 'b1'",
-        ] {
-            sqlx::query(sql).execute(&ctx.pool).await.unwrap();
-        }
+        ]).await;
         let production = ctx
             .create_env(&actor, "production", "app_store", false, vec![1.0], false)
             .await;
@@ -4142,13 +4174,8 @@ mod tests {
     async fn a_second_build_cannot_take_a_version_another_build_holds() {
         let ctx = PromoCtx::new().await;
         let (role, actor) = maintainer();
-        sqlx::query(
-            "INSERT INTO builds (id, project_id, pipeline_id, build_number, status, trigger_type, queued_at, created_at, updated_at) \
-             VALUES ('b2', 'p1', 'pl1', 8, 'succeeded', 'manual', 0, 0, 0)",
-        )
-        .execute(&ctx.pool)
-        .await
-        .unwrap();
+        ctx.pool.exec("INSERT INTO builds (id, project_id, pipeline_id, build_number, status, trigger_type, queued_at, created_at, updated_at) \
+             VALUES ('b2', 'p1', 'pl1', 8, 'succeeded', 'manual', 0, 0, 0)").await;
         ctx.upload().await;
         ctx.upload_of("b2", "build2", "121").await;
         let production = ctx
@@ -4577,12 +4604,12 @@ mod tests {
             crate::scheduler::ReleaseEventKind::RolloutCompleted
         );
         assert!(events.try_recv().is_err());
-        let audits: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM audit_logs WHERE action = 'release_phased_completed_early'",
-        )
-        .fetch_one(&ctx.pool)
-        .await
-        .unwrap();
+        let audits: i64 = ctx
+            .pool
+            .scalar(
+                "SELECT COUNT(*) FROM audit_logs WHERE action = 'release_phased_completed_early'",
+            )
+            .await;
         assert_eq!(audits, 1);
     }
 
@@ -4726,18 +4753,14 @@ mod tests {
     #[tokio::test]
     async fn phased_policy_waits_out_a_freeze_and_survives_a_refusal() {
         let (ctx, release) = phased(true).await;
-        sqlx::query(
-            "INSERT INTO release_freezes (id, project_id, scope, reason, created_at) \
+        ctx.pool
+            .exec(
+                "INSERT INTO release_freezes (id, project_id, scope, reason, created_at) \
              VALUES ('f1', 'p1', 'p1', 'Holidays', 0)",
-        )
-        .execute(&ctx.pool)
-        .await
-        .unwrap();
+            )
+            .await;
         assert_held(&ctx, &release, "frozen: Holidays").await;
-        sqlx::query("DELETE FROM release_freezes")
-            .execute(&ctx.pool)
-            .await
-            .unwrap();
+        ctx.pool.exec("DELETE FROM release_freezes").await;
 
         *ctx.store.asc.complete_refused.lock().unwrap() = true;
         assert_held(&ctx, &release, "Phased release update failed (409)").await;

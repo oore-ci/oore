@@ -1058,6 +1058,10 @@ pub async fn list_recent_feedback(
         .fetch_all(&state.db)
         .await
         .map_err(store_error("Failed to load feedback"))?;
+    let ids: Vec<String> = rows.iter().map(|row| row.get("id")).collect();
+    let mut notes = crate::build_feedback::load_feedback_by_id(&state.db, &ids)
+        .await
+        .map_err(store_error("Failed to load feedback"))?;
     let mut feedback = Vec::new();
     for row in rows {
         let project_id: String = row.get("project_id");
@@ -1065,10 +1069,7 @@ pub async fn list_recent_feedback(
             continue;
         };
         let id: String = row.get("id");
-        if let Some(item) = crate::build_feedback::load_feedback(&state.db, &id)
-            .await
-            .map_err(store_error("Failed to load feedback"))?
-        {
+        if let Some(item) = notes.remove(&id) {
             feedback.push(RecentFeedback {
                 feedback: item,
                 project_id,
@@ -1131,6 +1132,9 @@ async fn set_kept(
 
 #[cfg(test)]
 pub(crate) mod tests {
+
+    use crate::store::test_db::TestSql as _;
+
     use super::*;
 
     #[test]
@@ -1201,7 +1205,7 @@ pub(crate) mod tests {
             })
             .to_string()
         };
-        for statement in [
+        pool.exec_all(&[
             "INSERT INTO users (id, email, oidc_subject, role, created_at, updated_at) \
              VALUES ('dev', 'dev@example.com', 'dev', 'developer', 0, 0)",
             "INSERT INTO projects (id, name, created_by, created_at, updated_at) \
@@ -1213,9 +1217,8 @@ pub(crate) mod tests {
              VALUES ('b1', 'p1', 'pl1', 12, 'succeeded', 'manual', 0, 0, 0, 'succeeded')",
             "INSERT INTO external_access_network_settings (id, public_url, created_at, updated_at) \
              VALUES (1, 'https://oore.example.com', 0, 0)",
-        ] {
-            sqlx::query(statement).execute(&pool).await.unwrap();
-        }
+        ])
+        .await;
         sqlx::query(
             "INSERT INTO artifact_storage_settings (id, provider, local_base_dir, created_at, updated_at) \
              VALUES (1, 'local', ?1, 0, 0)",
@@ -1297,11 +1300,9 @@ pub(crate) mod tests {
         // The page is not an install, and its token ends with the share link.
         let installs = || sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM artifact_installs");
         assert_eq!(installs().fetch_one(&pool).await.unwrap(), 0);
-        let latest: i64 =
-            sqlx::query_scalar("SELECT MAX(expires_at) FROM artifact_download_tokens")
-                .fetch_one(&pool)
-                .await
-                .unwrap();
+        let latest: i64 = pool
+            .scalar("SELECT MAX(expires_at) FROM artifact_download_tokens")
+            .await;
         assert!(latest <= now_unix() + 600);
 
         // An install link opens another install page, with a link of its own.
@@ -1344,23 +1345,19 @@ pub(crate) mod tests {
 
         // Revoking the share link ends every install link opened from it,
         // also once the revoked rows are cleaned up.
-        sqlx::query(
+        pool.exec(
             "INSERT INTO users (id, email, oidc_subject, role, created_at, updated_at) \
              VALUES ('owner', 'owner@example.com', 'owner', 'owner', 0, 0)",
         )
-        .execute(&pool)
-        .await
-        .unwrap();
+        .await;
         let daemon_token = crate::session::SessionStore::new(pool.clone())
             .create_session("owner", 3600)
             .await
             .unwrap()
             .0;
-        let share_id: String =
-            sqlx::query_scalar("SELECT id FROM artifact_download_tokens WHERE made_from IS NULL")
-                .fetch_one(&pool)
-                .await
-                .unwrap();
+        let share_id: String = pool
+            .scalar("SELECT id FROM artifact_download_tokens WHERE made_from IS NULL")
+            .await;
         let revoked = reqwest::Client::new()
             .delete(format!("{base}/v1/artifact-tokens/{share_id}"))
             .bearer_auth(&daemon_token)
@@ -1374,12 +1371,9 @@ pub(crate) mod tests {
                 .status(),
             401
         );
-        let live: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM artifact_download_tokens WHERE revoked_at IS NULL",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+        let live: i64 = pool
+            .scalar("SELECT COUNT(*) FROM artifact_download_tokens WHERE revoked_at IS NULL")
+            .await;
         assert_eq!(live, 0);
         assert_eq!(
             open(&format!("{base}{manifest}"), installer, "*/*")
@@ -1404,12 +1398,11 @@ pub(crate) mod tests {
         assert_eq!(open(&url, IPHONE, PAGE).await.status(), 401);
         assert_eq!(open(&url, "curl/8", "*/*").await.status(), 401);
         // The install link behind it cannot work once only, so it is short.
-        let latest: i64 = sqlx::query_scalar(
-            "SELECT MAX(expires_at) FROM artifact_download_tokens WHERE made_from IS NOT NULL",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+        let latest: i64 = pool
+            .scalar(
+                "SELECT MAX(expires_at) FROM artifact_download_tokens WHERE made_from IS NOT NULL",
+            )
+            .await;
         assert!(latest <= now_unix() + 600);
     }
 
@@ -1459,10 +1452,8 @@ pub(crate) mod tests {
         let api = open(&format!("{base}/v1/artifacts/dl/{share}"), IPHONE, PAGE).await;
         assert!(is_file(&api));
         // Without HTTPS an iPhone cannot install, so the link stays a download.
-        sqlx::query("UPDATE external_access_network_settings SET public_url = 'http://oore.local'")
-            .execute(&pool)
-            .await
-            .unwrap();
+        pool.exec("UPDATE external_access_network_settings SET public_url = 'http://oore.local'")
+            .await;
         let plain = open(&format!("{base}/install/artifact/{share}"), IPHONE, PAGE).await;
         assert!(is_file(&plain));
         let bad = open(&format!("{base}/install/artifact/nope"), IPHONE, PAGE).await;

@@ -789,6 +789,9 @@ pub async fn draft_release_notes(
 
 #[cfg(test)]
 mod tests {
+
+    use crate::store::test_db::TestSql as _;
+
     use super::*;
 
     fn commit(title: &str) -> CommitSummary {
@@ -894,12 +897,7 @@ mod tests {
 
     async fn pool() -> SqlitePool {
         crate::store::test_db::pool_with_sql(&[
-            "INSERT INTO users (id, email, oidc_subject, role, created_at, updated_at) \
-             VALUES ('u1', 'owner@example.com', 'sub', 'owner', 0, 0)",
-            "INSERT INTO projects (id, name, created_by, created_at, updated_at) \
-             VALUES ('p1', 'App', 'u1', 0, 0)",
-            "INSERT INTO pipelines (id, project_id, name, created_at, updated_at) \
-             VALUES ('pl1', 'p1', 'main', 0, 0)",
+            crate::store::test_db::APP,
             "INSERT INTO builds (id, project_id, pipeline_id, build_number, status, trigger_type, \
              version_name, queued_at, created_at, updated_at) \
              VALUES ('b1', 'p1', 'pl1', 1, 'succeeded', 'manual', '2.5.1', 0, 0, 0)",
@@ -1003,14 +1001,12 @@ mod tests {
         ]);
         let head = git(&["rev-parse", "HEAD"]);
 
-        for sql in [
+        pool.exec_all(&[
             "INSERT INTO integrations (id, provider, host_url, auth_mode, status, created_by, created_at, updated_at) \
              VALUES ('i1', 'local_git', 'local://filesystem', 'local_path', 'active', 'u1', 0, 0)",
             "INSERT INTO integration_installations (id, integration_id, external_id, account_name, account_type, created_at, updated_at) \
              VALUES ('in1', 'i1', 'local', 'local', 'local', 0, 0)",
-        ] {
-            sqlx::query(sql).execute(pool).await.unwrap();
-        }
+        ]).await;
         let path = dir.path().to_str().unwrap();
         sqlx::query(
             "INSERT INTO integration_repositories (id, installation_id, external_id, full_name, html_url, created_at, updated_at) \
@@ -1020,10 +1016,7 @@ mod tests {
         .execute(pool)
         .await
         .unwrap();
-        sqlx::query("UPDATE projects SET repository_id = 'r1'")
-            .execute(pool)
-            .await
-            .unwrap();
+        pool.exec("UPDATE projects SET repository_id = 'r1'").await;
         (dir, base, head)
     }
 
@@ -1077,26 +1070,22 @@ mod tests {
         assert_eq!(notes.source, ReleaseNotesSource::Commits);
         assert_eq!(notes.drafted_since.as_deref(), Some("2.5.1"));
         assert_eq!(notes.updated_by, None);
-        let changes: Option<String> =
-            sqlx::query_scalar("SELECT changelog FROM builds WHERE id = 'b2'")
-                .fetch_one(&pool)
-                .await
-                .unwrap();
+        let changes: Option<String> = pool
+            .scalar("SELECT changelog FROM builds WHERE id = 'b2'")
+            .await;
         assert!(changes.unwrap().contains("keep people signed in"));
     }
 
     #[tokio::test]
     async fn notes_written_with_a_build_name_who_started_it() {
         let pool = pool().await;
-        sqlx::query(
+        pool.exec(
             "INSERT INTO users (id, email, oidc_subject, role, created_at, updated_at) \
              VALUES ('u2', 'mina@example.com', 'sub2', 'developer', 0, 0), \
                     ('u3', 'Sam@example.com', 'sub3', 'developer', 0, 0), \
                     ('u4', 'sam@example.com', 'sub4', 'developer', 0, 0)",
         )
-        .execute(&pool)
-        .await
-        .unwrap();
+        .await;
         for (number, version, actor, expected) in [
             (
                 2,

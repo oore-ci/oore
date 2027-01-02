@@ -182,9 +182,10 @@ pub(crate) mod tests {
             let app = Router::new()
                 .fallback(answer)
                 .with_state(std::sync::Arc::clone(&google));
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let base = format!("http://{}", listener.local_addr().unwrap());
-            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let base = format!(
+                "http://127.0.0.1:{}",
+                crate::store::test_db::serve(app).await
+            );
             (google, base)
         }
 

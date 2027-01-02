@@ -212,6 +212,34 @@ async fn a_lost_answer_to_a_new_comment_on_a_busy_pull_request_does_not_make_a_s
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_404_that_passes_delays_the_comment_and_does_not_lose_it() {
+    let github = GitHub::start().await;
+    let mirror = Mirror::new();
+    let demo = Demo::start(&github, &mirror, ON).await;
+    demo.start_runner().await;
+    let branch = demo.push("feature", "work", &[("lib.dart", b"1")]).await;
+    let opened = github.open_pull(REPO, PullRequest::new("Add work", "feature", "main"));
+    let comments = format!("/repos/{REPO}/issues/{}/comments", opened.number);
+    github.served.shared.faults.plant(
+        Fault::on("POST", &comments)
+            .reply(404, r#"{"message":"Not Found"}"#)
+            .once(),
+    );
+
+    demo.deliver(&opened.webhooks).await;
+    let build = demo.wait_for_build_of(&branch.sha).await;
+    demo.owner.wait_for_build_to_succeed(&build.id).await;
+
+    wait_for("the comment", || async {
+        (!github.comments(REPO, opened.number).is_empty()).then_some(())
+    })
+    .await;
+    assert_eq!(github.comments(REPO, opened.number).len(), 1);
+    assert_eq!(github.served.shared.requests.count("POST", &comments), 2);
+    demo.wait_for_conclusion(&branch.sha, "success").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_slow_github_delays_the_check_and_not_the_build() {
     let github = GitHub::start().await;
     let mirror = Mirror::new();

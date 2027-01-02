@@ -18,6 +18,7 @@ mod shell;
 mod stores;
 mod yaml;
 
+pub use assemble::join_and;
 pub use emit::SCHEMA_LINE;
 pub use model::{Flow, Imported, Note, NoteKind, Platform, Repo, Source};
 

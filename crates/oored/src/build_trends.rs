@@ -147,6 +147,9 @@ async fn flaky_tests(
         b.occurrences
             .cmp(&a.occurrences)
             .then(b.last_seen_at.cmp(&a.last_seen_at))
+            // Tests that failed in the same builds tie. Keep their order fixed.
+            .then_with(|| (&a.suite, &a.name).cmp(&(&b.suite, &b.name)))
+            .then_with(|| a.pipeline_id.cmp(&b.pipeline_id))
     });
     flaky.truncate(MAX_FLAKY);
     Ok(flaky)
@@ -256,7 +259,10 @@ async fn slower_steps(
         })
         .collect();
     slower.sort_by(|a, b| {
-        (b.after_seconds - b.before_seconds).cmp(&(a.after_seconds - a.before_seconds))
+        (b.after_seconds - b.before_seconds)
+            .cmp(&(a.after_seconds - a.before_seconds))
+            .then_with(|| a.step.cmp(&b.step))
+            .then_with(|| a.pipeline_id.cmp(&b.pipeline_id))
     });
     slower.truncate(MAX_SLOWER);
     Ok(slower)
@@ -264,6 +270,9 @@ async fn slower_steps(
 
 #[cfg(test)]
 mod tests {
+
+    use crate::store::test_db::TestSql as _;
+
     use super::*;
 
     const NOW: i64 = 1_760_000_000;
@@ -382,18 +391,51 @@ mod tests {
         );
     }
 
+    /// Both lists come out of a hash map, and the page reads them again and
+    /// again: rows that tie must not change places, nor which ones are cut.
+    #[tokio::test]
+    async fn rows_that_tie_keep_their_order() {
+        let pool = pool().await;
+        let names: Vec<String> = (0..25).map(|n| format!("row {n:02}")).collect();
+        build(&pool, 1, "abc", "failed", 3 * DAY, "[]").await;
+        for name in names.iter().rev() {
+            failure(&pool, 1, name).await;
+        }
+        build(&pool, 2, "abc", "succeeded", 3 * DAY - 600, "[]").await;
+        for (number, ago, seconds) in [(10, 25, 300), (20, 2, 480)] {
+            let steps: Vec<_> = names
+                .iter()
+                .map(|name| {
+                    serde_json::json!({
+                        "name": name, "status": "succeeded", "started_at": 0, "finished_at": 0,
+                        "duration_ms": seconds * 1000
+                    })
+                })
+                .collect();
+            let steps = serde_json::Value::from(steps).to_string();
+            for n in 0..4 {
+                let sha = format!("s{}", number + n);
+                build(&pool, number + n, &sha, "succeeded", ago * DAY, &steps).await;
+            }
+        }
+        let trends = load_build_trends(&pool, None, 30, NOW).await.unwrap();
+        let flaky: Vec<_> = trends.flaky_tests.iter().map(|test| &test.name).collect();
+        let slower: Vec<_> = trends.slower_steps.iter().map(|step| &step.step).collect();
+        assert_eq!(flaky, names.iter().take(MAX_FLAKY).collect::<Vec<_>>());
+        assert_eq!(slower, names.iter().take(MAX_SLOWER).collect::<Vec<_>>());
+    }
+
     async fn rerun_pool() -> SqlitePool {
         let pool = pool().await;
-        for sql in [
+        pool.exec_all(&[
             "INSERT INTO projects (id, name, created_by, created_at, updated_at) \
              VALUES ('p2', 'Bank', 'u1', 0, 0)",
             "INSERT INTO pipelines (id, project_id, name, created_at, updated_at) \
              VALUES ('pl2', 'p2', 'ios', 0, 0)",
             "INSERT INTO project_members (id, project_id, user_id, role, created_by, created_at, \
              updated_at) VALUES ('m1', 'p1', 'u2', 'developer', 'u1', 0, 0)",
-        ] {
-            sqlx::query(sql).execute(&pool).await.unwrap();
-        }
+        ])
+        .await;
         pool
     }
 
@@ -442,10 +484,8 @@ mod tests {
         build(&pool, 7, "fed", "failed", 1500, "[]").await;
         failure(&pool, 7, "no later tests").await;
         build(&pool, 8, "fed", "succeeded", 1400, "[]").await;
-        sqlx::query("DELETE FROM build_test_summaries WHERE build_id = 'b8'")
-            .execute(&pool)
-            .await
-            .unwrap();
+        pool.exec("DELETE FROM build_test_summaries WHERE build_id = 'b8'")
+            .await;
         build(&pool, 9, "fed", "succeeded", 1300, "[]").await;
         move_to_bank(&pool, 9).await;
         // A failure from before the window does not count.
