@@ -87,7 +87,7 @@ Usage:
 Options:
   --version <version>      Install a release tag or version instead of latest.
   --channel <channel>      Resolve latest from stable, beta, or alpha.
-  --install-root <path>    Install under this directory. Default: ~/.oore
+  --install-root <path>    Install under this directory. Default: ~/.oore.
   --modify-path            Add the Oore bin directory to the shell PATH.
   --no-modify-path         Do not change shell configuration.
   -h, --help               Show this help.
@@ -96,14 +96,14 @@ Environment variables:
   OORE_VERSION
   OORE_CHANNEL
   OORE_INSTALL_ROOT
-  OORE_MODIFY_PATH         auto, true, or false
+  OORE_MODIFY_PATH         auto, true, or false.
   OORE_GITHUB_REPO
   OORE_RELEASE_BASE_URL
   OORE_RELEASE_INDEX_BASE_URL
   OORE_RELEASE_MANIFEST_URL
   OORE_LEGACY_UPGRADE      true permits confirmed legacy removal without a terminal.
   OORE_ALLOW_UNSIGNED_LOCAL_RELEASE
-                           true permits an unsigned exact release from literal loopback for acceptance.
+                           true permits an unsigned exact release from literal loopback for testing.
 EOF
 }
 
@@ -122,7 +122,7 @@ cleanup() {
   set +e
   if [[ "$INSTALL_TRANSACTION_ACTIVE" -eq 1 ]]; then
     if ! rollback_install; then
-      printf 'Oore install failed: the previous bootstrap state could not be fully restored.\n' >&2
+      printf 'Oore install failed: The previous install state could not be fully restored.\n' >&2
     fi
   fi
   if [[ -n "$LIFECYCLE_LOCK_HOLDER_PID" ]]; then
@@ -422,7 +422,7 @@ resolve_release() {
       || die 'The signed release index uses an unsupported schema.'
     tag="$(json_string_field tag "$manifest")"
     [[ -n "$tag" ]] || tag="$(json_string_field tag_name "$manifest")"
-    [[ -n "$tag" ]] || die 'The release manifest does not contain a tag.'
+    [[ -n "$tag" ]] || die 'The signed release index does not contain a tag.'
     manifest_channel="$(json_string_field channel "$manifest")"
     [[ "$manifest_channel" == "$OORE_CHANNEL" ]] \
       || die "The signed release index does not match the $OORE_CHANNEL channel."
@@ -1110,7 +1110,7 @@ print_next_step() {
   printf '\nOore CLI %s is ready.\n' "$RELEASE_VERSION"
   if [[ "$RELEASE_OS" == linux ]]; then
     # Linux has no device roles to set up: this is the cli-only profile.
-    printf 'On Linux, Oore installs the CLI only. It can run a runner for Android builds. To run Oore itself on Linux, use Docker (https://docs.oore.build/start/docker). iOS builds need a Mac.\n'
+    printf 'On Linux, Oore installs the CLI only. It can host a runner for Android builds. To run Oore itself on Linux, use Docker (https://docs.oore.build/start/docker). iOS builds need a Mac.\n'
     subcommand=login
   elif [[ "$GUIDED_INSTALL_SUPPORTED" -eq 0 ]]; then
     printf 'This release predates guided device setup.\n'
