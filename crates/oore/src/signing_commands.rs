@@ -77,7 +77,7 @@ pub(crate) struct SigningAddArgs {
     p12: Option<PathBuf>,
 
     /// iOS: a provisioning profile (.mobileprovision). Repeat for each
-    /// bundle id.
+    /// bundle ID.
     #[arg(long = "profile", value_name = "PATH")]
     profiles: Vec<PathBuf>,
 

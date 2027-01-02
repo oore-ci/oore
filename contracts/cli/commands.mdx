@@ -36,7 +36,7 @@ Configure this device and finish first-run setup.
 
 | Flag | What it does |
 | --- | --- |
-| `--daemon-url <DAEMON_URL>` | Env `OORE_DAEMON_URL`. |
+| `--daemon-url <DAEMON_URL>` | Daemon URL to configure. Env `OORE_DAEMON_URL`. |
 | `--config <PATH>` | Read setup values from a YAML or JSON file. |
 | `--plan` | Show the setup plan without changing this device. |
 | `--json` | Print the final setup state as JSON. |
@@ -75,9 +75,9 @@ Generate a bootstrap token for web UI setup.
 
 | Flag | What it does |
 | --- | --- |
-| `--ttl <TTL>` | Default `15m`. |
-| `--json` |  |
-| `--state-file <STATE_FILE>` | Env `OORE_SETUP_STATE_FILE`. |
+| `--ttl <TTL>` | How long the setup token stays valid (for example, `15m`). Default `15m`. |
+| `--json` | Print the setup token as JSON on stdout. |
+| `--state-file <STATE_FILE>` | Path to the local setup database file. Env `OORE_SETUP_STATE_FILE`. |
 
 ## `oore frontend invite`
 
@@ -91,19 +91,19 @@ Create a short-lived, single-use frontend pairing code.
 
 ## `oore login`
 
-Create a Local Only session or import an existing session.
+Sign in locally, via device code, or with an existing API or session token.
 
 | Flag | What it does |
 | --- | --- |
-| `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, then the saved login. Env `OORE_URL`. |
-| `--token <TOKEN>` | Import an existing API or session token and validate it against /v1/users/me. |
-| `--email <EMAIL>` | Optional local-login email (local mode). Defaults to owner@local server-side. |
-| `--device` | Sign in from another device: print a code, approve it in the web app, and save the API token it creates. Used by itself when local sign-in is not available. |
-| `--json` |  |
+| `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to `OORE_URL`, `OORE_DAEMON_URL`, then the saved login. Env `OORE_URL`. |
+| `--token <TOKEN>` | Import an existing API or session token and validate it against `/v1/users/me`. |
+| `--email <EMAIL>` | Optional local-login email (local mode). Defaults to `owner@local` server-side. |
+| `--device` | Sign in from another device: print a code, approve it in the web UI, and save the API token it creates. Used by itself when local sign-in is not available. |
+| `--json` | Print the login result as JSON on stdout. |
 
 ## `oore logout`
 
-Forget the saved session and end it on the server.
+Forget the saved session and end it on the daemon.
 
 | Flag | What it does |
 | --- | --- |
@@ -127,9 +127,9 @@ Show public setup status and authenticated runtime details.
 
 | Flag | What it does |
 | --- | --- |
-| `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, then the saved login. Env `OORE_URL`. |
-| `--token <TOKEN>` | API or session token for authenticated status details. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the saved login. Env `OORE_TOKEN`. |
-| `--json` |  |
+| `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to `OORE_URL`, `OORE_DAEMON_URL`, then the saved login. Env `OORE_URL`. |
+| `--token <TOKEN>` | API or session token for authenticated status details. Falls back to `OORE_TOKEN`, `OORE_SESSION_TOKEN`, then the saved login. Env `OORE_TOKEN`. |
+| `--json` | Print the status as JSON on stdout. |
 
 ## `oore runner join`
 
@@ -160,8 +160,8 @@ Make a join code that registers one runner. Run it on the host that runs oored.
 
 | Flag | What it does |
 | --- | --- |
-| `--daemon-url <DAEMON_URL>` | Env `OORE_DAEMON_URL`. |
-| `--ttl <TTL>` | How long the code works. Default `1h`. |
+| `--daemon-url <DAEMON_URL>` | Daemon URL included in the join command. Env `OORE_DAEMON_URL`. |
+| `--ttl <TTL>` | How long the invite code stays valid. Default `1h`. |
 | `--state-file <STATE_FILE>` | Path to the setup database file used to locate the management socket. Env `OORE_SETUP_STATE_FILE`. |
 | `--json` | Print the result as JSON on stdout. |
 
@@ -213,8 +213,8 @@ Set a runner setting.
 
 | Flag | What it does |
 | --- | --- |
-| `<KEY>` | Setting name, such as OORE_RUNNER_CACHE_MAX_GB. Required. |
-| `<VALUE>` | Required. |
+| `<KEY>` | Setting name, such as `OORE_RUNNER_CACHE_MAX_GB`. Required. |
+| `<VALUE>` | New value for the setting. Required. |
 
 ## `oore runner config unset`
 
@@ -222,7 +222,7 @@ Remove a runner setting, so the runner uses its default.
 
 | Flag | What it does |
 | --- | --- |
-| `<KEY>` | Required. |
+| `<KEY>` | Setting name to remove. Required. |
 
 ## `oore runner list`
 
@@ -293,7 +293,7 @@ Check the host and selected build-platform toolchains.
 
 | Flag | What it does |
 | --- | --- |
-| `--json` |  |
+| `--json` | Print the diagnostics report as JSON on stdout. |
 | `--platform <PLATFORM>` | Check requirements for a build platform. Repeat for multiple platforms. One of `android`, `ios`, `macos`. |
 | `--all` | Check Android, iOS, and macOS requirements. |
 | `--update` | Run the one-click backend update preflight that the web UI shows. Run it as the account that owns the install, without sudo. |
@@ -435,9 +435,9 @@ Queue a build of a pipeline, optionally naming its workflow.
 | `--pipeline <PIPELINE>` | Pipeline to build, by name (Kite/Android) or ID. May be left out when the app has only one. |
 | `--app <APP>` | App the pipeline belongs to, by name or ID, when its name is not unique. |
 | `--workflow <WORKFLOW>` | `.oore.yaml` version 2 workflow to build. Defaults to the pipeline's default workflow, then the file's only workflow. |
-| `--branch <BRANCH>` | Branch to build. Defaults to the project's default branch. |
+| `--branch <BRANCH>` | Branch to build. Defaults to the app's default branch. |
 | `--commit <COMMIT>` | Exact commit to build. Overrides the branch head. |
-| `--platform <PLATFORM>` | Build only `android`, `ios` or `macos`. Repeat for several. |
+| `--platform <PLATFORM>` | Build only `android`, `ios`, or `macos`. Repeat for several. |
 | `--notes <TEXT>` | Release notes for the app version this build makes. Its other builds, testers and the stores get them too, unless the repository's CHANGELOG.md already has notes. |
 | `--rehearsal` | Rehearse the release: build, sign and let the stores check it, but submit nothing. |
 | `--idempotency-key <KEY>` | Send the same key when retrying, so it runs once. |
@@ -450,7 +450,7 @@ Queue a build of a pipeline, optionally naming its workflow.
 
 ## `oore build watch`
 
-Follow a build to its result, or with `store` to the store's answer.
+Follow a build to its result, or wait until its store release settles.
 
 | Flag | What it does |
 | --- | --- |
@@ -816,17 +816,17 @@ Connect an app to Google Play, the App Store or Firebase.
 
 | Flag | What it does |
 | --- | --- |
-| `<STORE>` | Required. One of `google-play`, `app-store`, `firebase`. |
+| `<STORE>` | Store or crash service to connect (`google-play`, `app-store`, or `firebase`). Required. One of `google-play`, `app-store`, `firebase`. |
 | `--app <APP>` | The app, by name or ID. Not needed in a clone of its repository. |
-| `--key <FILE>` | A new key: the service account's .json for Google Play and Firebase, or the App Store Connect key's .p8. Without it, a key Oore already has is used. |
-| `--shared` | With --key, let every app use the key. |
-| `--account <NAME>` | Which saved key to use, by its name, email or key ID, when there are several. |
-| `--key-id <ID>` | App Store: the key's ID. Read from the file name AuthKey_&lt;ID>.p8 when left out. |
+| `--key <FILE>` | A new key: the service account's `.json` for Google Play and Firebase, or the App Store Connect key's `.p8`. Without it, a key Oore already has is used. |
+| `--shared` | With `--key`, let every app use the key. |
+| `--account <NAME>` | Which saved key to use, by its name, email, or key ID, when there are several. |
+| `--key-id <ID>` | App Store: the key's ID. Read from the file name `AuthKey_<ID>.p8` when left out. |
 | `--issuer-id <ID>` | App Store: the issuer ID, shown above the keys in App Store Connect. |
 | `--package <PACKAGE>` | The app at the store: its package name on Google Play or its bundle ID on the App Store. Oore reads it from the last build when left out. |
 | `--reports-bucket <URI>` | Google Play: the bucket with the account's monthly reports, as "Copy Cloud Storage URI" in Play Console gives it. Oore reads the devices that have each version installed from it. "" forgets a saved one. |
-| `--android-app-id <ID>` | Firebase: the Android app's ID, such as 1:123:android:abc. |
-| `--ios-app-id <ID>` | Firebase: the iOS app's ID, such as 1:123:ios:abc. |
+| `--android-app-id <ID>` | Firebase: the Android app's ID, such as `1:123:android:abc`. |
+| `--ios-app-id <ID>` | Firebase: the iOS app's ID, such as `1:123:ios:abc`. |
 | `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
 | `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
 | `--json` | Print the connection as JSON. |
@@ -837,7 +837,7 @@ Disconnect an app from a store. Its pipelines stop uploading there.
 
 | Flag | What it does |
 | --- | --- |
-| `<STORE>` | Required. One of `google-play`, `app-store`, `firebase`. |
+| `<STORE>` | Store or crash service to disconnect (`google-play`, `app-store`, or `firebase`). Required. One of `google-play`, `app-store`, `firebase`. |
 | `--app <APP>` | The app, by name or ID. Not needed in a clone of its repository. |
 | `-y, --yes` | Disconnect without asking. Required when no terminal is attached. |
 | `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
@@ -926,7 +926,7 @@ Create an API token. It is printed once and never again.
 | Flag | What it does |
 | --- | --- |
 | `--name <NAME>` | A name that says who or what uses the token, such as "release agent". Required. |
-| `--role <ROLE>` | The token's role, which can't be above yours. Without it the token has your role, or the service account's when that is lower. One of `owner`, `admin`, `developer`, `qa-viewer`. |
+| `--role <ROLE>` | The token's role, which cannot be above yours. Without it the token has your role, or the service account's when that is lower. One of `owner`, `admin`, `developer`, `qa-viewer`. |
 | `--expires <DURATION>` | How long the token lives, such as 30d or 12h, or `never`. Default `90d`. |
 | `--app <APP>` | Limit the token to this app. Repeat for several. Without it the token reaches every app you can. |
 | `--ability <ABILITY>` | What the token may do. Repeat for several. Without it the token may read and build. `read` is always included. One of `read`, `read-admin`, `build`, `release-operate`, `release-manage`, `manage`. |
@@ -1070,7 +1070,7 @@ Add an Android keystore (--keystore) or an iOS distribution certificate with its
 | `--keystore <PATH>` | Android: the keystore file (.jks or .keystore). |
 | `--alias <ALIAS>` | Android: the key alias in the keystore. |
 | `--p12 <PATH>` | iOS: the distribution certificate (.p12). |
-| `--profile <PATH>` | iOS: a provisioning profile (.mobileprovision). Repeat for each bundle id. |
+| `--profile <PATH>` | iOS: a provisioning profile (.mobileprovision). Repeat for each bundle ID. |
 | `--url <DAEMON_URL>, --daemon-url` | Daemon URL. Falls back to OORE_URL, OORE_DAEMON_URL, the URL saved by `oore login`, then http://127.0.0.1:8787. Env `OORE_URL`. |
 | `--token <TOKEN>` | API or session token. Falls back to OORE_TOKEN, OORE_SESSION_TOKEN, then the session saved by `oore login`. Env `OORE_TOKEN`. |
 | `--json` | Print the saved identity as JSON. |
@@ -1447,10 +1447,10 @@ Update oore and oored to the latest release.
 
 | Flag | What it does |
 | --- | --- |
-| `--check` | Only check for updates, don't install. |
+| `--check` | Only check for updates; do not install. |
 | `--force` | Reinstall even if already on the latest version. |
-| `--channel <CHANNEL>` | Release channel to update from: stable, beta, alpha. |
-| `--switch-channel` | Move this installation to the --channel release channel in place. |
+| `--channel <CHANNEL>` | Release channel to update from: `stable`, `beta`, or `alpha`. |
+| `--switch-channel` | Move this installation to the `--channel` release channel in place. |
 | `--repo <REPO>` | GitHub repository in `owner/name` format. Env `OORE_GITHUB_REPO`. |
 | `--json` | Print the result as JSON on stdout; progress goes to stderr. |
 

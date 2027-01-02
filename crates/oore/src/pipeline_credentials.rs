@@ -538,7 +538,7 @@ pub(crate) fn check_credentials(
                 push_once(
                     &mut outcome.errors,
                     format!(
-                        "{} names signing identity '{}', which project {project_id} does not have; add it under Signing files on the app's Settings tab",
+                        "{} names signing identity '{}', which app {project_id} does not have; add it under Signing files on the app's Settings tab",
                         named.field, named.name
                     ),
                 );
@@ -1187,7 +1187,7 @@ workflows:
             vec![
                 // Inherited by both workflows, reported once.
                 "signing.android names 'upload-key', which is an iOS distribution identity; android signing needs an Android keystore identity".to_string(),
-                "workflows.adhoc.signing.ios names signing identity 'coin-adhoc', which project proj-1 does not have; add it under Signing files on the app's Settings tab".to_string(),
+                "workflows.adhoc.signing.ios names signing identity 'coin-adhoc', which app proj-1 does not have; add it under Signing files on the app's Settings tab".to_string(),
                 "workflow release uploads to App Store Connect, but workflows.release.signing.ios names 'coin-store', which holds ad hoc profiles; use an identity with App Store profiles".to_string(),
                 "workflows.release.targets.android.publish.play.service_account names secret 'PLAY_RELEASE', which is not a project, pipeline or instance secret".to_string(),
             ]

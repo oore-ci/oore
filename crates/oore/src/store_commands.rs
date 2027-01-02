@@ -126,6 +126,7 @@ pub(crate) struct StoreStatusArgs {
 
 #[derive(Debug, Args)]
 pub(crate) struct StoreConnectArgs {
+    /// Store or crash service to connect (`google-play`, `app-store`, or `firebase`).
     #[arg(value_enum)]
     store: StoreKind,
 
@@ -133,22 +134,22 @@ pub(crate) struct StoreConnectArgs {
     #[arg(long)]
     app: Option<String>,
 
-    /// A new key: the service account's .json for Google Play and Firebase,
-    /// or the App Store Connect key's .p8. Without it, a key Oore already has
+    /// A new key: the service account's `.json` for Google Play and Firebase,
+    /// or the App Store Connect key's `.p8`. Without it, a key Oore already has
     /// is used.
     #[arg(long, value_name = "FILE")]
     key: Option<PathBuf>,
 
-    /// With --key, let every app use the key.
+    /// With `--key`, let every app use the key.
     #[arg(long, requires = "key")]
     shared: bool,
 
-    /// Which saved key to use, by its name, email or key ID, when there are
+    /// Which saved key to use, by its name, email, or key ID, when there are
     /// several.
     #[arg(long, value_name = "NAME", conflicts_with = "key")]
     account: Option<String>,
 
-    /// App Store: the key's ID. Read from the file name AuthKey_<ID>.p8 when
+    /// App Store: the key's ID. Read from the file name `AuthKey_<ID>.p8` when
     /// left out.
     #[arg(long, value_name = "ID", requires = "key")]
     key_id: Option<String>,
@@ -168,11 +169,11 @@ pub(crate) struct StoreConnectArgs {
     #[arg(long, value_name = "URI")]
     reports_bucket: Option<String>,
 
-    /// Firebase: the Android app's ID, such as 1:123:android:abc.
+    /// Firebase: the Android app's ID, such as `1:123:android:abc`.
     #[arg(long, value_name = "ID")]
     android_app_id: Option<String>,
 
-    /// Firebase: the iOS app's ID, such as 1:123:ios:abc.
+    /// Firebase: the iOS app's ID, such as `1:123:ios:abc`.
     #[arg(long, value_name = "ID")]
     ios_app_id: Option<String>,
 
@@ -186,6 +187,7 @@ pub(crate) struct StoreConnectArgs {
 
 #[derive(Debug, Args)]
 pub(crate) struct StoreDisconnectArgs {
+    /// Store or crash service to disconnect (`google-play`, `app-store`, or `firebase`).
     #[arg(value_enum)]
     store: StoreKind,
 
@@ -218,7 +220,7 @@ async fn find_source(api: &Api, source: Option<&str>) -> anyhow::Result<Source> 
         None => crate::here::repository()
             .ok_or_else(|| {
                 CliError::usage("this folder has no GitHub or GitLab repository, so name one")
-                    .with_hint("Use `oore app add owner/name`, or the path of a Git folder on the Oore Mac.")
+                    .with_hint("Use `oore app add owner/name`, or the path of a Git folder on the Oore host.")
             })?
             .to_string(),
     };

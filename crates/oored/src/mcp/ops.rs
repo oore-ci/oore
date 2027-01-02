@@ -67,7 +67,7 @@ pub async fn call(
     let cx = context(api);
     tokio::select! {
         answer = (entry.call)(arguments, &cx) => answer.map_err(Into::into),
-        () = cancel.cancelled() => Err(ToolError::usage("The call was cancelled.")),
+        () = cancel.cancelled() => Err(ToolError::usage("The call was canceled.")),
     }
 }
 

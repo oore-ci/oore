@@ -164,7 +164,7 @@ pub(crate) const CATALOG: &[CodeAdvice] = &[
     advice(
         "invalid_request",
         false,
-        "The parameters or JSON body do not match the operation. See `fields` and the operation in /v1/openapi.json.",
+        "The parameters or JSON body do not match the operation. See `fields` and the operation in `/v1/openapi.json`.",
     ),
     advice(
         "invalid_input",
@@ -335,7 +335,7 @@ pub(crate) const CATALOG: &[CodeAdvice] = &[
     advice(
         "not_awaiting_approval",
         false,
-        "The build is not waiting for approval any more.",
+        "The build is not waiting for approval anymore.",
     ),
     advice(
         "release_frozen",
@@ -501,17 +501,17 @@ pub(crate) const CATALOG: &[CodeAdvice] = &[
     advice(
         "invalid_approval_abilities",
         false,
-        "\"Ask a person first\" works for build, release_operate, release_manage and manage, and only for abilities the token holds.",
+        "\"Ask a person first\" works for `build`, `release_operate`, `release_manage`, and `manage`, and only for abilities the token holds.",
     ),
     advice(
         "mcp_oauth_not_pending",
         false,
-        "The app's request was already approved, denied or expired. Connect the app again from the chat client.",
+        "The client's request was already approved, denied, or expired. Connect again from the chat client.",
     ),
     advice(
         "token_mcp_only",
         false,
-        "Tokens from an MCP client's sign-in work only on /mcp. For the API or the oore CLI, create an API token in Settings.",
+        "Tokens from an MCP client's sign-in work only on `/mcp`. For the API or the `oore` CLI, create an API token in Settings.",
     ),
 ];
 

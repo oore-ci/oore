@@ -83,7 +83,7 @@ pub struct RunBuild {
     #[arg(long)]
     pub workflow: Option<String>,
 
-    /// Branch to build. Defaults to the project's default branch.
+    /// Branch to build. Defaults to the app's default branch.
     #[arg(long)]
     pub branch: Option<String>,
 
@@ -91,7 +91,7 @@ pub struct RunBuild {
     #[arg(long = "commit", value_name = "COMMIT")]
     pub commit_sha: Option<String>,
 
-    /// Build only `android`, `ios` or `macos`. Repeat for several.
+    /// Build only `android`, `ios`, or `macos`. Repeat for several.
     #[arg(long = "platform", value_name = "PLATFORM", value_parser = platform)]
     #[serde(default)]
     pub platforms: Vec<BuildPlatform>,

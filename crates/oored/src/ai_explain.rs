@@ -269,7 +269,7 @@ pub(crate) fn optional_body<T: DeserializeOwned + Default>(body: &Bytes) -> Resu
         return Ok(T::default());
     }
     serde_json::from_slice(body)
-        .map_err(|e| bad_request("invalid_input", format!("Invalid request body: {e}")))
+        .map_err(|_| bad_request("invalid_input", "Request body must be valid JSON"))
 }
 
 /// `GET /v1/settings/ai`

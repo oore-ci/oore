@@ -246,7 +246,15 @@ pub fn handle_import(args: ImportArgs) -> anyhow::Result<()> {
     let found = oore_import::detect(&repo);
     let source = args.from.map(Source::from);
     let imported = oore_import::import(&repo, source).map_err(|error| {
-        anyhow::anyhow!("{}. oore import reads codemagic.yaml, bitrise.yml, .github/workflows and fastlane/Fastfile in {}; for a new app, run oore init", error.trim_end_matches('.'), args.dir.display())
+        if error.contains("oore init") {
+            anyhow::anyhow!("{error}")
+        } else {
+            anyhow::anyhow!(
+                "{}. `oore import` reads `codemagic.yaml`, `bitrise.yml`, `.github/workflows`, and `fastlane/Fastfile` in {}; for a new app, run `oore init`",
+                error.trim_end_matches('.'),
+                args.dir.display()
+            )
+        }
     })?;
     let also: Vec<Source> = found
         .into_iter()
