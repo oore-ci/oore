@@ -2,7 +2,7 @@
 
 The settled identity for Oore. It applies to the web app, the site, the docs,
 the README, and anything else that carries the name. Decided in
-[#1098](https://github.com/oore-ci/oore.build/issues/1098).
+[#1098](https://github.com/karyalabs/oore/issues/1098).
 
 ## Logo
 
@@ -18,7 +18,7 @@ ring for the source and a solid disc for the build that came out of it.
 | `og-image.png`                                                     | Social card.                                                |
 
 In product code, draw the wordmark inline so it takes the text colour
-(`Wordmark` in `oore-ci/oore-web/src/shell`).
+(`Wordmark` in `karyalabs/oore-web/src/shell`).
 
 - The logo is ink on a light ground or near-white on a dark ground. It is never
   tinted.
@@ -40,7 +40,7 @@ Oore has no brand hue. Colour appears only to report state.
 | Failed                             | `#C4281C` | `#FF7A6B` |
 | Needs you                          | `#9A5B00` | `#F0B14A` |
 
-The product tokens live in `oore-ci/oore-web/src/kit/kit.css`. Red and amber never
+The product tokens live in `karyalabs/oore-web/src/kit/kit.css`. Red and amber never
 decorate; they mean failed and needs you.
 
 ## Type

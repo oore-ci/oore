@@ -21,7 +21,7 @@ cd oore
 make setup
 ```
 
-The UI lives in [oore-web](https://github.com/oore-ci/oore-web). Set
+The UI lives in [oore-web](https://github.com/karyalabs/oore-web). Set
 `WEB_DIR` to use a checkout outside the default `../oore-web` location.
 `make setup-web` installs dependencies without switching an existing checkout.
 
@@ -66,7 +66,7 @@ checkout is available. CI checks those examples at the exact docs pin.
 
 ## Building documentation
 
-The Astro site lives in [Oore Docs](https://github.com/oore-ci/oore-docs).
+The Astro site lives in [Oore Docs](https://github.com/karyalabs/oore-docs).
 Run `make setup-docs` to create a sibling checkout at the pinned revision
 and install its locked dependencies. An existing checkout stays on its
 current branch. Set `DOCS_DIR` to use a different path.
@@ -85,7 +85,7 @@ it merge before its stable release.
 
 ### Rolling docs updates
 
-**Sync Oore Docs** checks the tip of `oore-ci/oore-docs` main every 30 minutes.
+**Sync Oore Docs** checks the tip of `karyalabs/oore-docs` main every 30 minutes.
 It requires a successful Validate push run for that exact SHA and a forward
 change from `tools/docs.commit`. The release bot maintains one
 `automation/oore-docs` PR. Review the linked range, preview and core checks

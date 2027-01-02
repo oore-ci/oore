@@ -16,7 +16,7 @@ resolver = "2"
 version = "0.1.57"
 edition = "2024"
 license = "MIT"
-repository = "https://github.com/oore-ci/oore.build"
+repository = "https://github.com/karyalabs/oore"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

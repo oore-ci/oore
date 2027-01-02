@@ -103,7 +103,7 @@ setup-web:
 	@if [ ! -e "$(WEB_DIR)" ]; then \
 		sha="$$(cat tools/web.commit)" && \
 		printf '%s\n' "$$sha" | grep -Eq '^[0-9a-f]{40}$$' && \
-		git clone --no-checkout https://github.com/oore-ci/oore-web.git "$(WEB_DIR)" && \
+		git clone --no-checkout https://github.com/karyalabs/oore-web.git "$(WEB_DIR)" && \
 		git -C "$(WEB_DIR)" checkout --detach "$$sha"; \
 	fi
 	cd "$(WEB_DIR)" && bun install --frozen-lockfile
@@ -283,8 +283,8 @@ docker-context:
 
 # For this computer's own architecture. Then: OORE_VERSION=dev docker compose -f docker/compose.yaml up
 docker-images: docker-context
-	docker build dist/docker --file docker/Dockerfile --target server --tag ghcr.io/oore-ci/oore:dev
-	docker build dist/docker --file docker/Dockerfile --target runner --tag ghcr.io/oore-ci/oore-android:dev
+	docker build dist/docker --file docker/Dockerfile --target server --tag ghcr.io/karyalabs/oore:dev
+	docker build dist/docker --file docker/Dockerfile --target runner --tag ghcr.io/karyalabs/oore-android:dev
 
 install-local:
 	bash tools/sync-install-scripts.sh dist/website

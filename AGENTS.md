@@ -35,8 +35,8 @@
 | `contracts/`                    | OpenAPI, CLI reference, guides, pipeline schema                      |
 | `tools/`, `scripts/`, `docker/` | Release and dev tooling, installer, images                           |
 
-The web app is oore-ci/oore-web, the docs oore-ci/oore-docs, the website
-oore-ci/oore-website and the TypeScript client oore-ci/oore-client-js.
+The web app is karyalabs/oore-web, the docs karyalabs/oore-docs, the website
+karyalabs/oore-website and the TypeScript client karyalabs/oore-client-js.
 Decisions and their reasons are in `docs/adr/`.
 
 ## Commands
@@ -85,12 +85,12 @@ CLI command or MCP tool, and releases.
 ## Frontend
 
 - Use Bun for frontend package and tool commands.
-- The product UI lives in oore-ci/oore-web. Pin a reviewed full commit in `tools/web.commit`.
+- The product UI lives in karyalabs/oore-web. Pin a reviewed full commit in `tools/web.commit`.
 - Keep the standalone server and updater in `tools/web`. Keep demo output out of release bundles.
 - Never commit PR screenshots to the repository. Attach them to the pull request instead.
-- The Astro and Fumadocs site lives in oore-ci/oore-docs. Pin its reviewed SHA in `tools/docs.commit`.
+- The Astro and Fumadocs site lives in karyalabs/oore-docs. Pin its reviewed SHA in `tools/docs.commit`.
 - Keep contract files in `contracts/`. Build the pinned docs with the release revision’s contracts.
-- The website lives in oore-ci/oore-website. Keep installer and Pages routing here.
+- The website lives in karyalabs/oore-website. Keep installer and Pages routing here.
 - `publish-sites.yml` puts the main branch of oore-website and oore-docs live. Neither needs a release.
 
 ## Backend

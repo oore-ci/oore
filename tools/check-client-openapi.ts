@@ -68,7 +68,7 @@ function fail(
     `@oore/client ${version} was generated from a different spec than ${specPath}.`,
     ...missing.map((operation) => `  missing from the client: ${operation}`),
     ...extra.map((operation) => `  only in the client: ${operation}`),
-    'Publish @oore/client from the current spec (oore-ci/oore-client-js), then update oore-ci/oore-web and pin its commit in tools/web.commit.',
+    'Publish @oore/client from the current spec (karyalabs/oore-client-js), then update karyalabs/oore-web and pin its commit in tools/web.commit.',
   ]
   console.error(lines.join('\n'))
   process.exit(1)

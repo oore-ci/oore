@@ -4,7 +4,7 @@
 
 Do not open a public issue for a security report.
 
-Use [GitHub Security Advisories](https://github.com/oore-ci/oore.build/security/advisories/new) for private disclosure.
+Use [GitHub Security Advisories](https://github.com/karyalabs/oore/security/advisories/new) for private disclosure.
 
 If you cannot use an advisory, request a private contact channel in a minimal issue.
 Do not include exploit details, secrets, or sensitive logs.
@@ -14,7 +14,7 @@ Do not include exploit details, secrets, or sensitive logs.
 - The daemon (`oored`).
 - The operator CLI (`oore`).
 - The runner (`oore-runner`).
-- The web UI ([oore-web](https://github.com/oore-ci/oore-web)) and standalone server and updater (`tools/web`).
+- The web UI ([oore-web](https://github.com/karyalabs/oore-web)) and standalone server and updater (`tools/web`).
 
 Hosted UI at `ci.oore.build` is UI-only and does not accept backend secrets.
 

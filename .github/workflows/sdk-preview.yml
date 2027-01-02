@@ -38,6 +38,6 @@ jobs:
         run: |
           sha="$(cat tools/web.commit)"
           [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || exit 1
-          git clone --quiet --no-checkout https://github.com/oore-ci/oore-web.git ../oore-web
+          git clone --quiet --no-checkout https://github.com/karyalabs/oore-web.git ../oore-web
           git -C ../oore-web checkout --detach "$sha"
           make check-web-preview
