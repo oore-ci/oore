@@ -93,17 +93,17 @@ pub fn get(
     let build = arg("build").ok_or("build is required")?;
     let find = match arg("app") {
         Some(app) => format!(
-            "First call list_builds with app {app:?} and find build {build}; use its id below."
+            "First call list_builds with app {app:?} and find build {build}; use its ID below."
         ),
         None if build.chars().all(|c| c.is_ascii_digit()) => format!(
-            "Build {build} is a number. Ask which app it belongs to, or call list_builds to find it, then use its id."
+            "Build {build} is a number. Ask which app it belongs to, or call list_builds to find it, then use its ID."
         ),
         None => format!("The build ID is {build:?}."),
     };
     let text = format!(
         "Find out why this Oore build failed and how to fix it.\n\n{find}\n\n\
          1. Call diagnose_build with the build ID. It gives the failed step, its exit code, the likely \
-         cause, the last lines of that step and any failed tests.\n\
+         cause, the last lines of that step, and any failed tests.\n\
          2. If that is not enough, call get_build_logs with the failed step's name, and search for \
          words from the error.\n\
          3. If the cause is in .oore.yaml, read the oore-yaml-v2 resource and check the fix with \

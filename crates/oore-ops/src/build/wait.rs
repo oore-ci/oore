@@ -105,7 +105,7 @@ impl Op for WaitForBuild {
         tool: "wait_for_build",
         command: Command::Is("build watch"),
         title: "Wait for a build",
-        about: "Follow a build to its result, or with `store` to the store's answer.",
+        about: "Follow a build to its result, or wait until its store release settles.",
         for_agents: "Answers within a minute. If done is false, call it again after \
                      next_check_seconds. Builds take 10 to 40 minutes.",
         calls: calls_to_find_a_build!["get_build", "stream_build_logs"],

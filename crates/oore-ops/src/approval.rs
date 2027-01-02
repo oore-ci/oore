@@ -71,8 +71,8 @@ impl Op for GetApprovalRequest {
         tool: "get_approval_request",
         command: Command::None("a command waits for the answer itself with `--wait`"),
         title: "Get an approval request",
-        about: "Whether a call that waits for a person's approval was approved, denied or \
-                expired, and once approved, the call's answer.",
+        about: "Check whether a call waiting for a person's approval was approved, denied, or \
+                expired, and once approved, return the call's answer.",
         for_agents: "",
         calls: &["get_approval_request"],
         effect: Effect::Read,

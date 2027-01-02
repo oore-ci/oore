@@ -176,9 +176,9 @@ async fn answer_build(
         return Err(CliError::new(
             exit::FAILED,
             "not_awaiting_approval",
-            format!("{}. It does not wait for approval.", headline(&build)),
+            format!("{}: not waiting for approval", headline(&build)),
         )
-        .with_hint("See what waits with `oore approval list`.")
+        .with_hint("See what is waiting for approval with `oore approval list`.")
         .into());
     }
     // With --json, stderr is for the error object alone, unless it asks.

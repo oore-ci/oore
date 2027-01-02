@@ -257,7 +257,7 @@ impl NextSteps {
         let names: String = apps.iter().map(|app| format!("\n  {}", app.name)).collect();
         Err(OpError::new(
             "app_required",
-            format!("There are several apps, so say which one:{names}"),
+            format!("there are several apps, so specify which one:{names}"),
         )
         .with_hint("Pass one of them as the app, as listed."))
     }

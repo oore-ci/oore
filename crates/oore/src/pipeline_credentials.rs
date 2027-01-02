@@ -538,7 +538,7 @@ pub(crate) fn check_credentials(
                 push_once(
                     &mut outcome.errors,
                     format!(
-                        "{} names signing identity '{}', which project {project_id} does not have; add it under Signing files on the app's Settings tab",
+                        "{} names signing identity '{}', which app {project_id} does not have; add it under Signing files on the app's Settings tab",
                         named.field, named.name
                     ),
                 );
